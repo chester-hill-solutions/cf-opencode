@@ -10,7 +10,10 @@ import { annotate, traceId } from "./telemetry"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { isOnboardingProxyPath } from "./onboarding"
 import { handleSlackInteraction } from "./slack-interactivity"
-import { conversationKey, resolveAgentForChannel } from "./tenancy"
+import { conversationKey } from "./tenancy"
+import { agentsRoute } from "./agents-api"
+import { credentialsRoute } from "./credentials-api"
+import { resolveSlackEventAgent } from "./slack-ingress"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { bearerAuthorized } from "./control-auth"
 import { enforceRateLimit } from "./rate-limit"
@@ -20,7 +23,7 @@ import { validateOpencodeKey } from "./opencode-key-validation"
 import { handleCheckCollector } from "./workspace-check-collector"
 import { handleSlackCanaryRoute } from "./slack-canary"
 import {
-  alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnStatusRoute,
+  alertsRoute, postRoute, conversationStub, decodePathSegments, invalidApiKeyResponse, questionsRoute, safeDecode, settingsDo, turnStatusRoute, validApiConversationKey,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
@@ -112,13 +115,8 @@ export default {
       // A channel binding selects the agent, which namespaces the conversation
       // (and therefore its state, checkpoints and account seed). Unbound
       // channels stay on the legacy single-tenant key during the migration.
-      const agent = await resolveAgentForChannel(env, payload.team_id, event.channel).catch(
-        (error) => {
-          logEvent("tenancy.resolve_failed", { error: String(error) })
-          return undefined
-        },
-      )
-      if (!agent && env.TENANCY) logEvent("tenancy.unbound", { channel: event.channel })
+      const agent = await resolveSlackEventAgent(env, payload.team_id, { ...event, channel: event.channel }, ctx)
+      if (agent === false) return new Response("ok")
       const key = agent ? conversationKey(agent, legacyKey) : legacyKey
 
       // The registry is the only way to answer "what conversations exist?";
@@ -160,22 +158,21 @@ export default {
   },
 }
 
-/**
- * Conversation DO handle that carries the key with every call. The DO checks
- * this forwarded value against its canonical id name before routing or seeding.
- */
-const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
+const API_OR_MCP = new RegExp("^(?:/api/|/mcp$|/connect/)")
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  const parts = url.pathname.split("/")
+  const credentialLink = await credentialsRoute(request, env, parts)
+  if (credentialLink) return credentialLink
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
-  const parts = url.pathname.split("/")
-  const key = parts[3] ?? ""
-  const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
+  const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key: parts[3] ?? "" }).catch(() => undefined))
   const questions = request.method === "GET" ? await questionsRoute(request, env, parts, record) : undefined
   if (questions) return questions
   const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
   if (posted) return posted
+  const agents = await agentsRoute(request, env, parts)
+  if (agents) return agents
   return handleApi(request, env, url, ctx)
 }
 
@@ -260,9 +257,7 @@ async function handleApi(
     return Response.json({ error: "not found" }, { status: 404 })
   }
   const key = safeDecode(parts[2])
-  if (!key || !KEY_PATTERN.test(key)) {
-    return Response.json({ error: "invalid conversation key" }, { status: 400 })
-  }
+  if (!validApiConversationKey(key)) return invalidApiKeyResponse(key)
   annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(parts)}` })
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))

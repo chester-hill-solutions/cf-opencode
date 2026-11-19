@@ -45,6 +45,26 @@ export interface SystemOneConfig {
 
 const DEFAULT_TIMEOUT_MS = 5_000
 
+/** The deployment knobs every decision-backed feature reads. */
+export interface DecisionEnv {
+  DECISION_URL?: string
+  DECISION_API_KEY?: string
+  DECISION_MODEL?: string
+}
+
+/**
+ * Build the configured provider, or `undefined` when the deployment has none.
+ *
+ * One place decides the default model id: two features silently disagreeing
+ * about which model judges their evidence is a calibration bug, not a config.
+ */
+export function decisionPortFromEnv(env: DecisionEnv): DecisionPort | undefined {
+  const url = env.DECISION_URL
+  const apiKey = env.DECISION_API_KEY
+  if (!url || !apiKey) return undefined
+  return systemOneDecision({ url, apiKey, model: env.DECISION_MODEL ?? "jev-1.13" })
+}
+
 export function systemOneDecision(config: SystemOneConfig): DecisionPort {
   const send = config.fetch ?? fetch
   return {

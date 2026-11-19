@@ -1,4 +1,11 @@
-import { memoryCandidateRequest, memoryVerdict, rulesDecision, systemOneDecision, type DecisionPort } from "../decision"
+import {
+  decisionPortFromEnv,
+  memoryCandidateRequest,
+  memoryVerdict,
+  rulesDecision,
+  type DecisionEnv,
+  type DecisionPort,
+} from "../decision"
 
 /**
  * Shadow memory review: decide, after a turn, whether that turn would have been
@@ -93,17 +100,12 @@ export class ConversationMemoryShadow {
 /** Build the shadow from deployment configuration; no provider means no review. */
 export function memoryShadowFor(
   storage: DurableObjectStorage,
-  env: { DECISION_URL?: string; DECISION_API_KEY?: string; DECISION_MODEL?: string },
+  env: DecisionEnv,
 ): ConversationMemoryShadow {
   return new ConversationMemoryShadow({
     storage,
     // Built per call so a settings-driven restart or a test override is honoured.
-    model: () => {
-      const url = env.DECISION_URL
-      const apiKey = env.DECISION_API_KEY
-      if (!url || !apiKey) return undefined
-      return systemOneDecision({ url, apiKey, model: env.DECISION_MODEL ?? "jev-1.13" })
-    },
+    model: () => decisionPortFromEnv(env),
     rules: () => rulesDecision(),
   })
 }

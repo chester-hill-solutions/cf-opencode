@@ -1,10 +1,12 @@
 import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
 import type { SlackContextMessage } from "../adapters/slack"
-import { chunkText, formatSlackContext, mrkdwnEscape } from "../adapters/slack"
+import { chunkText, formatSlackContext, mrkdwnEscape, toSlackMrkdwn } from "../adapters/slack"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
+import { parseConversationKey } from "../tenancy"
+import { recordTurnShape } from "../turn-shape"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
@@ -31,7 +33,7 @@ import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./
 const GENERAL_WORKSPACE = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
 const WORKSPACE_PATH = "/workspace is this conversation's working directory; files, checkouts and scripts live there. Keep a new checkout in its own subdirectory, copy only the work the user asked for, and report conflicts before overwriting."
 /** Facts about the machine, so capability is not discovered by probing. */
-const ENVIRONMENT = "This container ships a fixed toolset. Only the tools that are installed are available: there is no package manager configured for adding others, so do not install packages to work around a missing tool; name the missing tool and stop. No credentials are configured unless the workspace profile or the user names them: do not hunt for tokens in environment variables, home directories or /data. Outbound network access may be restricted per workspace; when a host is unreachable, say which one and stop instead of retrying. If the data, repository or service a task needs is not in /workspace and no credential is configured for it, say so in your first reply rather than searching filesystem roots."
+const ENVIRONMENT = "This container ships a fixed toolset. Only the tools that are installed are available: there is no package manager configured for adding others, so do not install packages to work around a missing tool. No credentials are configured unless the workspace profile or the user names them: do not hunt for tokens in environment variables, home directories or /data. Outbound network access may be restricted per workspace. Before telling the user something is unavailable, check /workspace, the conversation's repository binding and the configured integrations once each. If it is still missing, answer once with three things: what you checked, what is missing, and the single action that would unblock you — a URL or a command, not a list of questions. Never ask for a secret in the thread: point the user at `!setup` and say which connection is needed."
 
 const CARRY_WORK = "If the user explicitly asks to clone, use or create a repository within /workspace and carry existing work, keep a new checkout in a separate subdirectory unless the user chose an existing checkout. Copy only requested work, excluding workspace/runtime metadata; preserve originals and report conflicts before overwriting. Creating a checkout with tools does not register a conversation repository binding or establish credential access. Push or publish only when the user instructs it."
 
@@ -73,10 +75,31 @@ export interface ConversationSlackAdapterOptions {
   deliver(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
   waitUntil(promise: Promise<unknown>): void
   conversationKey(): string
-  env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID">
+  env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID" | "SETTINGS">
 }
 
 /** Slack event policy, commands, model/session controls, and delivery. */
+async function createCredentialLink(
+  settings: Env["SETTINGS"],
+  request: { name: string; service: string; baseUrl: string },
+  agent: string | undefined,
+): Promise<{ ok: true; token: string; expiresAt?: number } | { ok: false; error: string }> {
+  if (!agent) return { ok: false, error: "This thread isn't bound to an agent yet. Bind the channel in Agents first." }
+  const response = await settings.getByName("global").fetch("https://settings/credential-link/create", {
+    method: "POST",
+    body: JSON.stringify({ ...request, agent }),
+  })
+  const data: unknown = await response.json().catch(() => undefined)
+  if (!response.ok || !isRecord(data) || typeof data.token !== "string") {
+    return { ok: false, error: isRecord(data) && typeof data.code === "string" ? data.code : "link creation failed" }
+  }
+  return { ok: true, token: data.token, ...(typeof data.expiresAt === "number" ? { expiresAt: data.expiresAt } : {}) }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 export class ConversationSlackAdapter {
   constructor(private readonly options: ConversationSlackAdapterOptions) {}
 
@@ -84,8 +107,11 @@ export class ConversationSlackAdapter {
     const workspace = this.options.workspaceCommands
     const workspaceEnabled = workspace && (!workspace.enabled || workspace.enabled(target))
     const memory = this.options.memory
+    const agent = parseConversationKey(this.options.conversationKey())?.agentID
+    const appOrigin = input.appUrl ? new URL(input.appUrl).origin : undefined
+    const settings = this.options.env().SETTINGS
     await handleSlackCommand(text, {
-      getState: async () => ({ ...await this.options.store.get(), turnObservation: await this.options.observation() }),
+      getState: async () => ({ ...await this.options.store.get(), agent, turnObservation: await this.options.observation() }),
       runtime: () => ({ warm: this.options.runtimeWarm() }),
       getDefaultModel: async () => (await this.options.settings()).model,
       getModels: async () => (await this.options.withWarmClient((client) => client.model.list({ location: { directory: "/workspace" } }))).data,
@@ -106,7 +132,10 @@ export class ConversationSlackAdapter {
       cancelForm: (sessionID, formID) => this.options.controlPlane.replyToForm(sessionID, formID),
       usageText: () => this.usageText(),
       reply: (message) => this.postChunked(target.channel, message, target.replyTs),
-      setupUrl: input.appUrl ? `${new URL(input.appUrl).origin}/onboarding/` : "the web app's /onboarding/ page",
+      setupUrl: appOrigin ? `${appOrigin}/onboarding/` : "the web app's /onboarding/ page",
+      ...(appOrigin ? { appOrigin } : {}),
+      credentialLink: (request: { name: string; service: string; baseUrl: string }) =>
+        createCredentialLink(settings, request, agent),
       ...(workspaceEnabled ? { workspace: {
         ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
         discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), input.eventID ?? `slack:${target.channel}:${input.event.ts}`),
@@ -165,7 +194,7 @@ export class ConversationSlackAdapter {
     if (event.bot_id || (event.subtype && !isFileShare)) return Response.json({ ok: true })
     if (!event.text && !hasImage) return Response.json({ ok: true })
     const strippedText = this.stripMention(event.text ?? "")
-    const text = strippedText || (hasImage ? "Describe the attached image." : "")
+    const text = recordTurnShape(strippedText || (hasImage ? "Describe the attached image." : ""), "slack", hasImage)
     if (!text) return Response.json({ ok: true })
     if (await this.options.upgrades.hasPending()) {
       const target = { channel: event.channel, ...(input.replyTs ? { replyTs: input.replyTs } : {}) }
@@ -204,7 +233,7 @@ export class ConversationSlackAdapter {
         if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
         return Response.json({ ok: true })
       }
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.options.admissions.enqueue(text, target, { prompt })
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -217,7 +246,7 @@ export class ConversationSlackAdapter {
         if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
         return Response.json({ ok: true, queued: false })
       }
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.options.admissions.enqueue(text, target, { prompt })
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -277,7 +306,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.options.admissions.enqueue(text, target, { prompt })
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -345,7 +374,9 @@ export class ConversationSlackAdapter {
   async deliverToSlack(event: ConversationEvent): Promise<void> {
     const state = await this.options.store.get()
     if (!state.slack || !this.options.env().SLACK_BOT_TOKEN) return
-    if (event.type === "assistant") await this.postChunked(state.slack.channel, event.text, state.slack.replyTs)
+    // Model replies are GitHub Markdown; adapter-authored control replies are
+    // already Slack mrkdwn and must not be rewritten.
+    if (event.type === "assistant") await this.postChunked(state.slack.channel, toSlackMrkdwn(event.text), state.slack.replyTs)
     if (event.type === "permission") await this.postPermission(state.slack, event)
     if (event.type === "error") await this.postChunked(state.slack.channel, `⚠️ ${event.message}`, state.slack.replyTs)
   }

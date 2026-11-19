@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import { useState } from "react"
 import {
   Button,
   Checkbox,
@@ -16,6 +16,7 @@ import {
 } from "@aboiteau/ui"
 import { useSettings, ruleLines, type PermissionKind } from "./use-settings"
 import { SiteHeader } from "../shared/site-header"
+import { Section } from "../shared/section"
 
 const sections: ReadonlyArray<{
   id: string
@@ -38,42 +39,6 @@ const sections: ReadonlyArray<{
   },
   { id: "permissions", number: "04", title: "Permissions", accent: "pink" },
 ]
-
-function Section({
-  id,
-  number,
-  accent,
-  title,
-  description,
-  children,
-}: {
-  id: string
-  number: string
-  accent: BrandAccent
-  title: string
-  description: string
-  children: ReactNode
-}) {
-  return (
-    <section
-      className="settings-section"
-      id={id}
-      data-accent={accent}
-      aria-labelledby={id + "-heading"}
-    >
-      <div className="section-heading">
-        <span className="section-number" aria-hidden="true">
-          {number}
-        </span>
-        <div>
-          <h2 id={id + "-heading"}>{title}</h2>
-          <p>{description}</p>
-        </div>
-      </div>
-      {children}
-    </section>
-  )
-}
 
 export function SettingsApp() {
   const state = useSettings()

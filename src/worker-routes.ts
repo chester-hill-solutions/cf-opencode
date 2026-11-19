@@ -6,6 +6,7 @@
 
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
+import { isInvalidTenantConversationKey } from "./tenancy"
 
 /** Tenant-namespaced conversation keys, including Slack channel:thread pairs. */
 export const KEY_PATTERN = /^[A-Za-z0-9:.\\_-]{1,256}$/
@@ -99,6 +100,9 @@ export async function questionsRoute(
   if (denied) return denied
   const key = safeDecode(parts[3] ?? "")
   if (!key || !KEY_PATTERN.test(key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
+  if (isInvalidTenantConversationKey(key)) {
+    return Response.json({ error: "invalid tenant conversation key", code: "INVALID_TENANT_KEY" }, { status: 400 })
+  }
   record()
   return conversationStub(env, key).fetch("https://conversation/questions")
 }
@@ -142,6 +146,9 @@ export async function postRoute(
   const denied = authorizeToken(request, env)
   if (denied) return denied
   if (!KEY_PATTERN.test(target.key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
+  if (isInvalidTenantConversationKey(target.key)) {
+    return Response.json({ error: "invalid tenant conversation key", code: "INVALID_TENANT_KEY" }, { status: 400 })
+  }
   record()
   const path = target.kind === "answer"
     ? `/questions/${encodeURIComponent(target.id)}`
@@ -151,6 +158,18 @@ export async function postRoute(
     headers: { "content-type": "application/json" },
     body: await request.text(),
   })
+}
+
+/** A malformed `tenant:` key is a different refusal from a merely invalid key. */
+export function invalidApiKeyResponse(key: string | undefined): Response {
+  return isInvalidTenantConversationKey(key)
+    ? Response.json({ error: "invalid tenant conversation key", code: "INVALID_TENANT_KEY" }, { status: 400 })
+    : Response.json({ error: "invalid conversation key" }, { status: 400 })
+}
+
+/** Syntactically addressable, and never a broken tenant key. */
+export function validApiConversationKey(key: string | undefined): key is string {
+  return typeof key === "string" && KEY_PATTERN.test(key) && !isInvalidTenantConversationKey(key)
 }
 
 /** Decode `a/b/c` path segments, refusing anything that could escape the route. */

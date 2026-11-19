@@ -16,6 +16,10 @@ function slackEvent(text: string, id: string, options: { dm?: boolean; followUp?
 function send(instance: Conversation, input: SlackEventRequest) {
   return instance.fetch(new Request("https://conversation/slack", { method: "POST", body: JSON.stringify(input) }))
 }
+/** The composed payload, whether it was dispatched or is still waiting in the queue. */
+function composedPrompt(prompts: string[], queue?: Array<{ prompt?: string; text?: string }>): string {
+  return prompts[0] ?? queue?.[0]?.prompt ?? queue?.[0]?.text ?? ""
+}
 function fixture(instance: Conversation) {
   const replies: string[] = [], calls: string[] = [], prompts: string[] = [], configured: Record<string, unknown>[] = []
   const adapter: ConversationSlackAdapter = Reflect.get(instance, "slackAdapter")
@@ -68,9 +72,10 @@ describe("Slack repository controls reuse the guarded binding core", () => {
     await runInDurableObject(env.CONVERSATION.getByName("slack-general-workspace"), async (instance, state) => {
       const f = fixture(instance), store = new ConversationStore(state.storage)
       const input = slackEvent("Pick up an easier task", "general-work")
-      expect(await (await send(instance, input)).json()).not.toMatchObject({ repositoryRequired: true })
+      const response = await send(instance, input)
+      expect(await response.json()).not.toMatchObject({ repositoryRequired: true })
       expect(f.calls.length).toBeGreaterThan(0)
-      const current = await store.get(), prompt = f.prompts[0] ?? current.queue?.[0]?.text
+      const current = await store.get(), prompt = composedPrompt(f.prompts, current.queue)
       expect(prompt).toContain("/workspace is this conversation's general workspace")
       expect(prompt).toContain("existing files or checkouts may still be present")
       expect(prompt).toContain("Do not blindly search other filesystem roots")
@@ -112,7 +117,8 @@ describe("Slack repository controls reuse the guarded binding core", () => {
         expect(await response.json()).not.toMatchObject({ repositoryRequired: true })
         expect(f.calls.length).toBeGreaterThan(0)
         const current = await new ConversationStore(state.storage).get()
-        const prompt = f.prompts[0] ?? current.queue?.[0]?.text ?? ""
+        const prompt = composedPrompt(f.prompts, current.queue)
+        // A queued entry keeps the person's text; the composed brief is its dispatch prompt.
         if (mode === "default") expect(prompt).not.toContain("No repository is configured")
         if (mode === "default") expect(prompt).toContain("Workspace retention is explicitly persistent")
         // The brief no longer depends on the check-channel feature gate: every

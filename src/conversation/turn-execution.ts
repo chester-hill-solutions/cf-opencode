@@ -9,6 +9,7 @@ import {
   isSettled,
   lastTurnPair,
   latestAssistantReply,
+  latestUserPrompt,
   turnMessages,
   turnFailure,
   type MessageInfo,
@@ -22,6 +23,7 @@ import type { ConversationControlPlane } from "./control-plane"
 import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
 import type { HarnessSettings } from "../settings"
 import { answerHint, describeForm, formButtons, type Form } from "../slack-forms"
+import { PERMISSION_EVIDENCE_BYTES } from "../permission-evidence"
 import { logEvent } from "../log"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
@@ -73,6 +75,17 @@ export interface ConversationTurnExecutionOptions {
   waitUntil(promise: Promise<unknown>): void
   /** Post-turn review of the user prompt and reply. It must never affect settlement. */
   memoryReview?(turn: { user: string; assistant: string }): void
+  /**
+   * Shadow judgement of pending permission requests. Fire-and-forget: it records
+   * a recommendation and must never reply, block delivery, or fail a turn. The
+   * reader is supplied so the judge can settle a "runs unknown code" request
+   * instead of escalating it.
+   */
+  permissionReview?(
+    subjects: PermissionSummary[],
+    context: { task: string; workspace: string },
+    read: (paths: string[]) => Promise<Record<string, string>>,
+  ): void
   telemetry?(input: ConversationTelemetryInput): void
 }
 
@@ -253,7 +266,7 @@ export class ConversationTurnExecution {
         await this.options.store.patch({ lastReply: reply })
       }
       // An unavailable list is not an empty authoritative snapshot.
-      if (pending) await this.pollPermissions(sessionID, pending).catch(() => this.reportPermissionFailure())
+      if (pending) await this.pollPermissions(sessionID, pending, messages).catch(() => this.reportPermissionFailure())
       // Connector delivery and its bookkeeping must never prevent accounting.
       await this.pollQuestions(sessionID, questions).catch((error) => this.reportQuestionFailure(error))
       if (settled || failure) {
@@ -297,7 +310,13 @@ export class ConversationTurnExecution {
           message,
         })
       }
-      await this.options.delivery.event({ type: "error", message: `Settlement paused: ${message}` }).catch(() => {})
+      // The recorded reason stays in state and logs; the thread gets the
+      // consequence and the next action instead of internal settlement jargon.
+      await this.options.delivery.event({
+        type: "error",
+        message: "I couldn't confirm this turn's cost yet, so it is on hold and new messages wait. " +
+          "It keeps retrying on its own; `!status` shows the hold. Nothing was lost.",
+      }).catch(() => {})
     }
   }
 
@@ -427,7 +446,13 @@ export class ConversationTurnExecution {
     })
   }
 
-  private async pollPermissions(sessionID: string, pending: PermissionSummary[]): Promise<void> {    await this.options.store.syncPermissions(sessionID, pending.map((request) => request.id))
+  private async pollPermissions(
+    sessionID: string,
+    pending: PermissionSummary[],
+    messages?: MessageInfo[],
+  ): Promise<void> {
+    await this.options.store.syncPermissions(sessionID, pending.map((request) => request.id))
+    this.reviewPermissions(pending, messages)
     for (const request of pending) {
       try {
         const state = await this.options.store.get()
@@ -448,6 +473,52 @@ export class ConversationTurnExecution {
       } catch {
         await this.reportPermissionFailure()
       }
+    }
+  }
+
+  /**
+   * Shadow judgement rides the poll rather than a new round trip. It is not
+   * awaited: a slow or failing provider must never delay delivery of the request
+   * a human is waiting for, and its failure is never a turn failure.
+   */
+  private reviewPermissions(pending: PermissionSummary[], messages?: MessageInfo[]): void {
+    if (!this.options.permissionReview || !messages) return
+    try {
+      this.options.permissionReview(
+        pending,
+        { task: latestUserPrompt(messages), workspace: "/workspace" },
+        (paths) => this.readWorkspaceExcerpts(paths),
+      )
+    } catch {
+      // Synchronous failure is a bug in the review, not an outage to report.
+    }
+  }
+
+  /**
+   * Bounded excerpts of workspace files, for the judge's evidence loop.
+   *
+   * This is the only place the harness reads the agent's files on the judge's
+   * behalf, so it is deliberately narrow: workspace-relative paths only, a byte
+   * cap per file, one failure omits one file rather than the batch, and an
+   * unavailable runtime returns nothing. Nothing here executes anything.
+   */
+  private async readWorkspaceExcerpts(paths: string[]): Promise<Record<string, string>> {
+    if (paths.length === 0) return {}
+    try {
+      return await this.options.runtime.withClient(async (client) => {
+        const excerpts = await Promise.all(paths.map(async (path) => {
+          try {
+            // Relative to the server's working directory first, absolute as a fallback.
+            const bytes = await client.file.read({ path }).catch(() => client.file.read({ path: `/workspace/${path}` }))
+            return [path, new TextDecoder().decode(bytes.slice(0, PERMISSION_EVIDENCE_BYTES))] as const
+          } catch {
+            return undefined
+          }
+        }))
+        return Object.fromEntries(excerpts.filter((entry) => entry !== undefined))
+      })
+    } catch {
+      return {}
     }
   }
 

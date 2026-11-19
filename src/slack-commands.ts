@@ -22,6 +22,7 @@ import {
 import type { MemoryEntry, MemoryScope } from "./memory"
 import type { TurnObservation } from "./turn-observation"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
+import { validateCredentialName } from "./workspace-credentials"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 
 export interface SlackCommandServices {
@@ -34,6 +35,8 @@ export interface SlackCommandServices {
     workspaceRepository?: unknown
     queue?: Array<{ id?: string; text: string; enqueuedAt?: number }>
     turnObservation?: TurnObservation
+    /** Agent id parsed from the conversation key; absent for a legacy key. */
+    agent?: string
   }>
   /**
    * Whether a code runtime is already warm. Commands must read this rather than
@@ -62,6 +65,12 @@ export interface SlackCommandServices {
   }
   reply(text: string): Promise<void>
   setupUrl: string
+  /** Origin for browser links; absent when Slack did not supply one. */
+  appOrigin?: string
+  /** One-time credential link for this conversation's agent. */
+  credentialLink?(input: { name: string; service: string; baseUrl: string }): Promise<
+    { ok: true; token: string; expiresAt?: number } | { ok: false; error: string }
+  >
   workspace?: SlackWorkspaceCommandServices
 }
 
@@ -101,7 +110,8 @@ const HELP = [
   "• `!check` / `!check [\"bun\",\"test\",...]` — request isolated checks on a registered root's committed snapshot; nested agent checkouts are not eligible",
   "• `!checks` — inspect this thread's check requests and results",
   "• `!publish [title]` — push the bound working branch and open a draft pull request; requires an idle, warm workspace",
-  "• `!setup` / `!connect` — open account setup",
+  "• `!setup` — open account setup",
+  "• `!connect <name> <https-url>` — one-time link to store a service key for this agent",
   "• Images — one PNG or JPEG up to 5 MiB; the selected model must support images. If the bot is busy, resend when it is ready.",
 ].join("\n")
 
@@ -371,13 +381,23 @@ async function retentionLines(services: SlackCommandServices): Promise<string[]>
   }
 }
 
+/**
+ * The person's message from a queue entry. Older entries stored the composed
+ * prompt (soul, memory, workspace brief) in `text`; status shows only the
+ * `<message>` block so an operator never sees internal context.
+ */
+function userMessageText(text: string): string {
+  const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(text)
+  return message?.[1] ?? text
+}
+
 function queueLines(queue: NonNullable<ConversationState["queue"]>): string[] {
   if (!queue.length) return []
   const lines = [`⏳ ${queue.length} message${queue.length === 1 ? "" : "s"} queued.`]
   const head = queue[0]
   if (head) {
     const id = typeof head.id === "string" ? ` [${boundedSlackText(head.id, 80)}]` : ""
-    const queueText = typeof head.text === "string" ? head.text : "(message text unavailable)"
+    const queueText = typeof head.text === "string" ? userMessageText(head.text) : "(message text unavailable)"
     const boundedText = queueText.length > 180 ? `${queueText.slice(0, 177)}…` : queueText
     lines.push(`Next: ${boundedSlackText(boundedText, 180)}${id}`)
   }
@@ -410,6 +430,43 @@ function describeSession(lines: string[], sessionID: string, session: SessionDet
   if (forms.length) lines.push(`Pending question${forms.length === 1 ? "" : `s (${forms.length})`}: use \`!answer\` or \`!cancel\`.`)
 }
 
+function connectTarget(args: string): { name: string; service: string; baseUrl: string } | string {
+  const [name, baseUrl, ...extra] = args.trim().split(/\s+/).filter(Boolean)
+  if (!name || !baseUrl || extra.length > 0) {
+    return "Use `!connect <name> <https-url>`, for example `!connect callcaster.live https://callcaster.ca`. The key is entered on a one-time page, never here."
+  }
+  if (!validateCredentialName(name)) {
+    return "Use a scoped lowercase name like `callcaster.live` — letters, numbers and `-`, at most three dot-separated parts."
+  }
+  if (!/^https:\/\/[^\s]+$/.test(baseUrl)) return "The base URL must be an https address."
+  return { name, service: name.split(".")[0] ?? "", baseUrl }
+}
+
+async function replyConnect(_name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
+  if (!services.credentialLink || !services.appOrigin) {
+    await reply("Service connections aren't available in this deployment yet.")
+    return
+  }
+  const target = connectTarget(args)
+  if (typeof target === "string") {
+    await reply(target)
+    return
+  }
+  const result = await services.credentialLink(target)
+  if (!result.ok) {
+    await reply(`⚠️ Couldn't create the link: ${mrkdwnEscape(result.error)}.`)
+    return
+  }
+  const minutes = result.expiresAt ? Math.max(1, Math.round((result.expiresAt - Date.now()) / 60_000)) : 10
+  await reply(`🔗 Open this within ${minutes} minutes to store the key for *${mrkdwnEscape(target.name)}*:\n${services.appOrigin}/connect/${result.token}\nThe key is entered there, never in this thread.`)
+}
+
+function agentLine(state: ConversationState): string {
+  return state.agent
+    ? `Agent: \`${mrkdwnEscape(state.agent)}\``
+    : "Agent: none (legacy conversation key)"
+}
+
 async function replyStatus(_name: string, _args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
   const state = await services.getState()
   const warm = services.runtime().warm
@@ -417,6 +474,7 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
   const lines = [
     state.sessionID ? `Session \`${state.sessionID}\`` : "No session mapped here yet.",
     `Phase: ${state.phase ?? "idle"}`,
+    agentLine(state),
     runtimeLine(warm),
     workspaceLines(state),
     ...await retentionLines(services),
@@ -543,7 +601,7 @@ async function replyForm(name: string, args: string, services: SlackCommandServi
 const COMMANDS: Record<string, CommandHandler> = {
   help: replyHelp,
   setup: replySetup,
-  connect: replySetup,
+  connect: replyConnect,
   usage: replyUsage,
   new: replyNew,
   leave: replyLeave,

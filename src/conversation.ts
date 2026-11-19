@@ -32,10 +32,10 @@ import { ConversationReconciliation } from "./conversation/reconciliation"
 import { ConversationAccountingCutover } from "./conversation/accounting-cutover"
 import { ConversationDeliveryControls, stopMessage } from "./conversation/delivery-controls"
 import { ConversationMessagePipeline } from "./conversation/message-pipeline"
-import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
+import { conversationShadows, type ConversationShadows } from "./conversation/shadows"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
-import { queueCapacity, queueRetryDelay } from "./queue"
+import { publicConversationState, queueCapacity, queueRetryDelay } from "./queue"
 import { projectTurnObservation, type PersistedTurnTimeout } from "./turn-observation"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
@@ -98,7 +98,7 @@ export class Conversation extends DurableObject<Env> {
   private readonly runtime: ConversationRuntime
   private readonly idleClose: ConversationIdleClose
   private readonly runtimeAccess: ConversationRuntimeAccess
-  private readonly memoryShadow: ConversationMemoryShadow
+  private readonly shadows: ConversationShadows
   private readonly scheduler: ConversationScheduler
   private readonly store: ConversationStore
   private readonly eventStream: ConversationEventStream
@@ -315,7 +315,7 @@ export class Conversation extends DurableObject<Env> {
       releaseBudgetReservation: (reservation) => this.releaseBudgetReservation(reservation),
       finalReply: (state, text, assistantID) => this.finalReplies.prepare(state, text, assistantID),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
-      memoryReview: (turn) => { void this.memoryShadow.review(turn).catch(() => {}) },
+      memoryReview: (turn) => { void this.shadows.memory.review(turn).catch(() => {}) }, permissionReview: (pending, context, read) => { void this.shadows.permission.review(pending, context, { read }).catch(() => {}) },
     })
     this.readiness = new ConversationReadiness({
       storage: ctx.storage,
@@ -458,7 +458,7 @@ export class Conversation extends DurableObject<Env> {
       },
       event: (event) => this.deliver(event, { slack: false }),
     })
-    this.memoryShadow = memoryShadowFor(ctx.storage, env)
+    this.shadows = conversationShadows(ctx.storage, env)
     this.slackAdapter = new ConversationSlackAdapter({
       workspaceCommands: {
         enabled: target => Boolean(env.CHECK_SLACK_CHANNEL_ID && target.channel === env.CHECK_SLACK_CHANNEL_ID),
@@ -512,7 +512,7 @@ export class Conversation extends DurableObject<Env> {
       deliver: (event, options) => this.deliver(event, options),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       conversationKey: () => this.key ?? this.ctx.id.name ?? this.ctx.id.toString(),
-      env: () => ({ SLACK_BOT_TOKEN: this.env.SLACK_BOT_TOKEN, SLACK_BOT_USER_ID: this.env.SLACK_BOT_USER_ID }),
+      env: () => ({ SLACK_BOT_TOKEN: this.env.SLACK_BOT_TOKEN, SLACK_BOT_USER_ID: this.env.SLACK_BOT_USER_ID, SETTINGS: this.env.SETTINGS }),
     })
 
     this.reconciliation = new ConversationReconciliation({
@@ -740,7 +740,7 @@ export class Conversation extends DurableObject<Env> {
       }
       return this.recoveryActions.act(parsed.action, parsed.expectedSnapshotID)
     }
-    if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await this.stopObservation() })
+    if (url.pathname === "/state") return Response.json({ ...publicConversationState(await this.store.get()), turnObservation: await this.turnObservation(), stop: await this.stopObservation() })
     if (url.pathname === "/health") return Response.json({ ok: true })
     if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
     if (url.pathname === "/provider-status") {
@@ -767,7 +767,7 @@ export class Conversation extends DurableObject<Env> {
         startMode: this.runtime.startMode,
         snapshot: Boolean(await this.images.snapshotHandle()),
         events: Object.fromEntries(this.turnExecution.observedEvents),
-        memoryShadow: await this.memoryShadow.list(),
+        memoryShadow: await this.shadows.memory.list(), permissionShadow: await this.shadows.permission.list(),
       })
     }
     if (url.pathname === "/debug/messages" && request.method === "GET") {

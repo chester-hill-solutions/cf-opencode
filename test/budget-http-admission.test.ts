@@ -372,7 +372,7 @@ describe("HTTP budget admission", () => {
       }
       const events = await state.storage.get<Array<{ event: { type: string; message?: string } }>>("events")
       return { current, prompts: fake.counters.prompts, warnings: events?.filter((entry) =>
-        entry.event.type === "error" && entry.event.message?.includes("exceeded its time limit"),
+        entry.event.type === "error" && entry.event.message?.includes("couldn't confirm this turn's cost"),
       ).length }
     })
     const usage = await (await settings().fetch("https://settings/usage/today")).json() as { reservedUSD?: number }

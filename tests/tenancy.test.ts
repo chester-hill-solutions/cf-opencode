@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   accountStateKey,
   agentKeyPrefix,
+  classifyConversationKey,
   conversationKey,
   parseConversationKey,
   resolveAgentForChannel,
@@ -39,6 +40,26 @@ describe("conversation namespacing", () => {
     expect(parseConversationKey(key)).toEqual(AGENT)
     expect(parseConversationKey("C1:dm")).toBeUndefined()
     expect(parseConversationKey(undefined)).toBeUndefined()
+  })
+
+  test("classifies legacy, agent and invalid keys without ambiguity", () => {
+    expect(classifyConversationKey("C1:dm")).toEqual({ kind: "legacy", key: "C1:dm" })
+    expect(classifyConversationKey("demo")).toEqual({ kind: "legacy", key: "demo" })
+    expect(classifyConversationKey(conversationKey(AGENT, "C1:123.456"))).toEqual({
+      kind: "agent", agent: AGENT, legacyKey: "C1:123.456",
+    })
+    expect(classifyConversationKey(undefined)).toEqual({ kind: "invalid", reason: "empty" })
+    expect(classifyConversationKey("   ")).toEqual({ kind: "invalid", reason: "empty" })
+  })
+
+  test("never classifies a tenant-prefixed key as legacy", () => {
+    for (const key of ["tenant:", "tenant:a", "tenant:a:agent", "tenant:a:agent:", "tenant:a:agent:b:"]) {
+      const classified = classifyConversationKey(key)
+      expect(classified.kind).toBe("invalid")
+    }
+    expect(classifyConversationKey("tenant::agent:b:C1")).toEqual({ kind: "invalid", reason: "malformed-tenant-prefix" })
+    expect(classifyConversationKey("tenant:a:agent::C1")).toEqual({ kind: "invalid", reason: "malformed-tenant-prefix" })
+    expect(classifyConversationKey("tenant:a b:agent:c:C1")).toEqual({ kind: "invalid", reason: "invalid-ids" })
   })
 
   test("rejects malformed or unsafe ids", () => {

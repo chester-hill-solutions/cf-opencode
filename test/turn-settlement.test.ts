@@ -352,8 +352,8 @@ describe("turn settlement", () => {
       instance.transport = fakeContainer({ beforePrompt: messages, afterPrompt: () => answers })
       // The provider call is covered by its own tests; here the turn must reach
       // the review hook and store what it decided, with no transport involved.
-      const internal = instance as unknown as { memoryShadow: ConversationMemoryShadow }
-      internal.memoryShadow = new ConversationMemoryShadow({
+      const internal = instance as unknown as { shadows: Record<string, unknown> & { memory: ConversationMemoryShadow } }
+      internal.shadows = { ...internal.shadows, memory: new ConversationMemoryShadow({
         storage: runtime.storage,
         model: () => ({
           async decide() {
@@ -368,7 +368,7 @@ describe("turn settlement", () => {
           },
         }),
         rules: rulesDecision,
-      })
+      }) }
 
       const sent = await instance.fetch(
         new Request("https://conversation/message", {

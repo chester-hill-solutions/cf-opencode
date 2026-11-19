@@ -1,11 +1,12 @@
 import { BrandLockup } from "@aboiteau/ui"
 import type { ReactNode } from "react"
 
-export type Page = "home" | "workspace" | "onboarding" | "settings" | "ui-kit"
+export type Page = "home" | "workspace" | "agents" | "onboarding" | "settings" | "ui-kit"
 
 const pages = [
   { id: "home", href: "/", label: "Overview" },
   { id: "workspace", href: "/workspace/", label: "Workspace" },
+  { id: "agents", href: "/agents/", label: "Agents" },
   { id: "onboarding", href: "/onboarding/", label: "Get started" },
   { id: "settings", href: "/settings/", label: "Settings" },
 ] as const

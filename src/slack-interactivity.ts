@@ -3,7 +3,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import { approvalVerdict, fetchChannelMembers } from "./slack-auth"
-import { parseConversationKey, resolveAgentForChannel } from "./tenancy"
+import { isInvalidTenantConversationKey, parseConversationKey, resolveAgentForChannel } from "./tenancy"
 
 const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject" } as const
 type Options = {
@@ -44,15 +44,9 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
   }
 
   try {
-    const sourceAgent = parseConversationKey(parsed.key)
-    if (sourceAgent) {
-      const bound = await resolveAgentForChannel(options.env, payload?.team?.id, channel)
-      if (!bound || bound.tenantID !== sourceAgent.tenantID || bound.agentID !== sourceAgent.agentID) {
-        logEvent("permission.tenant_mismatch", { channel })
-        await notify("This response belongs to another agent.")
-        return
-      }
-    }
+    if (!await authorizeInteractionTenant(parsed.key, {
+      env: options.env, teamID: payload?.team?.id, channel, notify,
+    })) return
     const membershipSignal = AbortSignal.timeout(5000)
     const members = await fetchChannelMembers(channel ?? "", token ?? "", (input, init) =>
       fetch(input, { ...init, signal: membershipSignal }),
@@ -109,4 +103,30 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
     logEvent("slack.interaction.update_failed", { action: action.action_id })
     await notify("Your response was recorded, but I couldn't remove the old buttons. Don't submit it again.")
   }
+}
+
+async function authorizeInteractionTenant(
+  key: string,
+  options: {
+    env: Options["env"]
+    teamID: string | undefined
+    channel: string | undefined
+    notify: (text: string) => Promise<void>
+  },
+): Promise<boolean> {
+  if (isInvalidTenantConversationKey(key)) {
+    await options.notify("This response belongs to a malformed request.")
+    return false
+  }
+  const sourceAgent = parseConversationKey(key)
+  if (options.env.TENANCY && !sourceAgent) {
+    await options.notify("This control belongs to a conversation from before tenancy was enabled. Send the request again in a new message.")
+    return false
+  }
+  if (!sourceAgent) return true
+  const bound = await resolveAgentForChannel(options.env, options.teamID, options.channel)
+  if (bound && bound.tenantID === sourceAgent.tenantID && bound.agentID === sourceAgent.agentID) return true
+  logEvent("permission.tenant_mismatch", { channel: options.channel })
+  await options.notify("This response belongs to another agent.")
+  return false
 }

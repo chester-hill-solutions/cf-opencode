@@ -145,7 +145,9 @@ describe("ConversationSlackAdapter delivery controls", () => {
     // Capability is stated, not discovered: no installs, no credential hunt, no root crawl.
     expect(prompt).toContain("do not install packages to work around a missing tool")
     expect(prompt).toContain("do not hunt for tokens")
-    expect(prompt).toContain("say so in your first reply")
+    expect(prompt).toContain("check /workspace, the conversation's repository binding and the configured integrations once each")
+    expect(prompt).toContain("the single action that would unblock you")
+    expect(prompt).toContain("Never ask for a secret in the thread")
     expect(prompt).toContain("/workspace is this conversation's working directory")
     expect(prompt.indexOf("<soul>")).toBeLessThan(prompt.indexOf("<workspace_context>"))
     expect(prompt.indexOf("<workspace_context>")).toBeLessThan(prompt.indexOf("hello"))

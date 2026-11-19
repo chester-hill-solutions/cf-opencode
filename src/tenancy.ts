@@ -25,6 +25,17 @@ export interface TenancyDatabase {
   }
 }
 
+/** D1 surface needed by the operator-facing agent identity API. */
+export interface AgentsDatabase extends TenancyDatabase {
+  prepare(query: string): {
+    bind(...values: unknown[]): {
+      first<T = unknown>(): Promise<T | null>
+      all<T = unknown>(): Promise<{ results?: T[] }>
+      run(): Promise<{ meta?: { changes?: number } }>
+    }
+  }
+}
+
 const TENANT_PREFIX = "tenant:"
 const AGENT_SEGMENT = ":agent:"
 export const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"
@@ -49,18 +60,50 @@ export function conversationKey(agent: AgentRef, legacyKey: string): string {
   return `${agentKeyPrefix(agent)}${legacyKey}`
 }
 
-/** Recover the agent from a namespaced conversation key, if there is one. */
-export function parseConversationKey(key: string | undefined): AgentRef | undefined {
-  if (!key?.startsWith(TENANT_PREFIX)) return undefined
+/**
+ * What a conversation key actually is.
+ *
+ * `legacy` stays supported for installations without tenancy. `invalid` exists
+ * because a key that begins with `tenant:` is never a free-form key: silently
+ * treating it as legacy is how a malformed key reached global settings, the
+ * vault and the legacy account seed. Callers that accept a key must refuse
+ * `invalid` instead of falling through.
+ */
+export type ConversationKeyClass =
+  | { kind: "legacy"; key: string }
+  | { kind: "agent"; agent: AgentRef; legacyKey: string }
+  | { kind: "invalid"; reason: "empty" | "malformed-tenant-prefix" | "invalid-ids" | "empty-legacy" }
+
+export function classifyConversationKey(key: string | undefined): ConversationKeyClass {
+  if (typeof key !== "string" || key.trim() === "") return { kind: "invalid", reason: "empty" }
+  if (!key.startsWith(TENANT_PREFIX)) return { kind: "legacy", key }
+  const malformed: ConversationKeyClass = { kind: "invalid", reason: "malformed-tenant-prefix" }
   const rest = key.slice(TENANT_PREFIX.length)
   const marker = rest.indexOf(AGENT_SEGMENT)
-  if (marker <= 0) return undefined
+  if (marker <= 0) return malformed
   const tenantID = rest.slice(0, marker)
   const after = rest.slice(marker + AGENT_SEGMENT.length)
   const end = after.indexOf(":")
-  if (end <= 0) return undefined
+  if (end <= 0) return malformed
   const agent: AgentRef = { tenantID, agentID: after.slice(0, end) }
-  return validAgentRef(agent) ? agent : undefined
+  if (!validAgentRef(agent)) return { kind: "invalid", reason: "invalid-ids" }
+  const legacyKey = after.slice(end + 1)
+  if (legacyKey === "") return { kind: "invalid", reason: "empty-legacy" }
+  return { kind: "agent", agent, legacyKey }
+}
+
+/** Recover the agent from a namespaced conversation key, if there is one. */
+export function parseConversationKey(key: string | undefined): AgentRef | undefined {
+  const classified = classifyConversationKey(key)
+  return classified.kind === "agent" ? classified.agent : undefined
+}
+
+/**
+ * A `tenant:`-prefixed key that is not a valid agent key. Callers must refuse
+ * these; treating one as legacy is how it reached global settings and seeds.
+ */
+export function isInvalidTenantConversationKey(key: string | undefined): boolean {
+  return typeof key === "string" && key.startsWith(TENANT_PREFIX) && classifyConversationKey(key).kind !== "agent"
 }
 
 /**

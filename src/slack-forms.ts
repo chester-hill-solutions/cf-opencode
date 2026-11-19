@@ -51,24 +51,48 @@ function fieldLabel(field: FormField): string {
   return field.title ?? field.key
 }
 
-function describeOptions(field: FormField): string {
+/**
+ * Options read as a numbered list a person can answer by number. The option
+ * `value` stays accepted by the parser but is not shown: printing both the
+ * value and the label produced cards like `1) \`Send to all 17\` Send to all 17`.
+ */
+function describeOptions(field: FormField, indent: string): string {
   const options = field.options ?? []
   if (options.length === 0) return ""
-  const rendered = options
-    .map((option, index) => `${index + 1}) \`${mrkdwnEscape(option.value)}\` ${mrkdwnEscape(option.label)}`)
-    .join(" · ")
-  return `\n   options: ${rendered}`
+  return options
+    .map((option, index) => {
+      const label = option.label || option.value
+      const detail = option.description ? ` — _${mrkdwnEscape(option.description)}_` : ""
+      return `\n${indent}${index + 1}. ${mrkdwnEscape(label)}${detail}`
+    })
+    .join("")
+}
+
+/** Only the type matters when it changes what the person has to type. */
+function typeHint(field: FormField): string | undefined {
+  if (field.type === "boolean") return "yes/no"
+  if (field.type === "number" || field.type === "integer") return "number"
+  if (field.type === "multiselect") return "one or more"
+  return undefined
 }
 
 /** Human-readable question card, used both for `form.created` and `!answer` with no argument. */
 export function describeForm(form: Form): string {
   const fields = visibleFields(form)
   const lines = [`❓ *${mrkdwnEscape(form.title)}*`]
+  const single = fields.length === 1
   for (const field of fields) {
-    const flags = [field.type, field.required ? "required" : "optional"].join(", ")
-    lines.push(`• \`${field.key}\` — *${mrkdwnEscape(fieldLabel(field))}* _(${flags})_`)
-    if (field.description) lines.push(`   ${mrkdwnEscape(field.description)}`)
-    const options = describeOptions(field)
+    const label = fieldLabel(field)
+    if (single) {
+      // One question needs no field key: `!answer` already means this field.
+      if (mrkdwnEscape(label) !== mrkdwnEscape(form.title)) lines.push(`*${mrkdwnEscape(label)}*`)
+    } else {
+      const flags = [typeHint(field), field.required ? "required" : undefined].filter(Boolean)
+      const suffix = flags.length > 0 ? ` _(${flags.join(", ")})_` : ""
+      lines.push(`• \`${field.key}\` — *${mrkdwnEscape(label)}*${suffix}`)
+    }
+    if (field.description) lines.push(`${single ? "" : "   "}${mrkdwnEscape(field.description)}`)
+    const options = describeOptions(field, single ? "   " : "     ")
     if (options) lines.push(options)
   }
   return lines.join("\n")
@@ -77,16 +101,20 @@ export function describeForm(form: Form): string {
 /** How to answer this particular form, appended to the card. */
 export function answerHint(form: Form): string {
   const fields = visibleFields(form)
-  if (fields.length === 1 && (fields[0]?.options?.length ?? 0) > 0) {
-    return "Reply `!answer <option>`, or `!cancel` to skip the question."
+  const field = fields[0]
+  if (fields.length === 1 && field) {
+    const options = field.options?.length ?? 0
+    if (options > 0) {
+      return `Reply \`!answer 1\`–\`${options}\` with the option number, or tap a button. \`!cancel\` skips.`
+    }
+    if (field.type === "boolean") {
+      return "Reply `!answer yes` or `!answer no`, or tap a button. `!cancel` skips."
+    }
+    return "Reply `!answer <value>`, or `!cancel` to skip."
   }
-  if (fields.length === 1 && fields[0]?.type === "boolean") {
-    return "Reply `!answer yes` or `!answer no`, or `!cancel` to skip the question."
-  }
-  if (fields.length === 1) {
-    return `Reply \`!answer <${fields[0]?.key} value>\`, or \`!cancel\` to skip the question.`
-  }
-  return "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+  const keys = fields.map((candidate) => candidate.key)
+  const example = keys.map((key) => `${key}=…`).join(", ")
+  return `Reply \`!answer ${example}\` — one \`key=value\` per field. \`!cancel\` skips.`
 }
 
 export interface FormButton {

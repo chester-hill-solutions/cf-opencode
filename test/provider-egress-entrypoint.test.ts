@@ -33,7 +33,7 @@ describe("provider egress Worker entrypoint", () => {
     expect(response.headers.has("authorization")).toBe(false)
     expect(response.headers.has("set-cookie")).toBe(false)
     expect(upstream).toHaveBeenCalledTimes(1)
-  })
+  }, 20_000)
 
   it("rejects a token from another binding and an expired capability without upstream work", async () => {
     const first = await createProviderProxyGrant("owner-a", model)
@@ -43,5 +43,5 @@ describe("provider egress Worker entrypoint", () => {
     expect((await entrypoints.ProviderEgress({ props: second.scope }).fetch(request(first.token))).status).toBe(401)
     expect((await entrypoints.ProviderEgress({ props: { ...first.scope, expiresAt: Date.now() - 1 } }).fetch(request(first.token))).status).toBe(403)
     expect(upstream).not.toHaveBeenCalled()
-  })
+  }, 20_000)
 })

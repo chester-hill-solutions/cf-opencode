@@ -55,6 +55,20 @@ export function latestAssistantReply(messages: MessageInfo[], afterID?: string):
     .trim()
 }
 
+/**
+ * The user's most recent instruction, with no assistant narration.
+ *
+ * A permission judge is given this as the task. The agent writes its own
+ * justification for the command it is asking about, so including that narration
+ * would let the party being judged supply the standard it is judged against.
+ */
+export function latestUserPrompt(messages: MessageInfo[]): string {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.type === "user") return textOf(messages[index])
+  }
+  return ""
+}
+
 /** The user prompt and the assistant reply that belong to the latest turn. */
 export function lastTurnPair(messages: MessageInfo[]): { user: string; assistant: string } | undefined {
   let lastUser = -1

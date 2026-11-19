@@ -109,6 +109,81 @@ export function mrkdwnEscape(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/
+const HEADING = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/
+
+function splitRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "")
+  return trimmed.split("|").map((cell) => cell.trim())
+}
+
+/** A numeric table stays readable as a monospace block; Slack has no table. */
+function renderTable(rows: string[][]): string {
+  const header = rows[0] ?? []
+  const body = rows.slice(1)
+  const widths = header.map((_, column) => Math.min(26, Math.max(
+    ...rows.map((row) => (row[column] ?? "").length),
+  )))
+  const line = (row: string[]) => row
+    .map((cell, column) => (cell.length > (widths[column] ?? 0) ? `${cell.slice(0, Math.max(0, (widths[column] ?? 0) - 1))}…` : cell)
+      .padEnd(widths[column] ?? 0))
+    .join("  ")
+    .trimEnd()
+  const render = [header, header.map((_, index) => "-".repeat(widths[index] ?? 0)), ...body]
+    .map(line)
+    .join("\n")
+  return `\`\`\`\n${render}\n\`\`\``
+}
+
+function proseToMrkdwn(prose: string): string {
+  const lines = prose.split("\n")
+  const out: string[] = []
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index] ?? ""
+    if (!line.trimStart().startsWith("|")) {
+      out.push(line)
+      index++
+      continue
+    }
+    // A table is a run of pipe rows; the second row is the alignment marker.
+    const run: string[] = []
+    while (index < lines.length && (lines[index] ?? "").trimStart().startsWith("|")) {
+      run.push(lines[index] ?? "")
+      index++
+    }
+    const rows = run.filter((row) => !TABLE_SEPARATOR.test(row)).map(splitRow)
+    if (rows.length >= 2) {
+      out.push(renderTable(rows))
+    } else {
+      out.push(...run)
+    }
+  }
+  return out
+    .map((line) => {
+      const heading = HEADING.exec(line)
+      return heading ? `*${heading[1]}*` : line
+    })
+    .join("\n")
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>")
+    .replace(/\*\*(.+?)\*\*/g, "*$1*")
+    .replace(/__(.+?)__/g, "*$1*")
+    .replace(/~~(.+?)~~/g, "~$1~")
+}
+
+/**
+ * Model output is GitHub-flavoured Markdown; Slack mrkdwn is a different dialect.
+ * Without this, `**bold**`, `### Heading`, `[text](url)` and pipe tables reach
+ * the thread literally. Fenced code is left byte-for-byte alone.
+ */
+export function toSlackMrkdwn(text: string): string {
+  return text
+    .split(/(```[\s\S]*?```)/)
+    .map((segment) => segment.startsWith("```") ? segment : proseToMrkdwn(segment))
+    .join("")
+}
+
 export interface SlackContextMessage {
   user?: string
   text?: string

@@ -1,4 +1,4 @@
-import { ConversationStore, type BudgetReservation, type ConversationPhase, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
+import { ConversationStore, type BudgetReservation, type ConversationPhase, type ConversationState, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
 import type { ConversationBudgetReservations } from "./budget-reservations"
 import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
 import type { HarnessSettings } from "../settings"
@@ -66,6 +66,57 @@ export interface ConversationAdmissionsOptions {
 }
 
 /** Owns local admission state, queue retry, and accepted-turn transition bookkeeping. */
+/**
+ * The payload a queued entry dispatches. Kept separate from `text` so status
+ * and state can show the person's message without the composed context.
+ */
+function dispatchPrompt(queued: QueuedMessage): string {
+  return queued.prompt ?? queued.text
+}
+
+/** Omit the composed prompt when it adds nothing to the person's text. */
+function promptField(text: string, prompt: string | undefined): { prompt?: string } {
+  if (!prompt || prompt === text) return {}
+  return { prompt }
+}
+
+function minutesWaiting(startedAt: number | undefined, now = Date.now()): number | undefined {
+  if (typeof startedAt !== "number" || startedAt <= 0) return undefined
+  return Math.max(1, Math.round((now - startedAt) / 60_000))
+}
+
+function behind(waiting: number): string {
+  if (waiting <= 1) return ""
+  return ` behind ${waiting - 1} other message${waiting === 2 ? "" : "s"}`
+}
+
+/** A paused settlement retains a dispatched reservation and blocks every drain. */
+function settlementWait(state: ConversationState | undefined): string | undefined {
+  if (!state?.settlementError || !state.budgetReservation?.dispatched) return undefined
+  return "⏳ Queued, but this thread is waiting on an unsettled previous turn " +
+    `(${state.settlementError}). It will not start on its own: that turn has to settle first. ` +
+    "`!status` shows the details."
+}
+
+/** Capacity is the one wait a user can understand: every slot is held elsewhere. */
+function capacityWait(state: ConversationState | undefined): string | undefined {
+  const queue = state?.queue ?? []
+  if (queue[0]?.lastError !== CAPACITY_ERROR) return undefined
+  return `⏳ No container slot is free right now (${queue.length} queued). ` +
+    "Your message retries every 30 seconds; `!status` shows the queue. Nothing was lost."
+}
+
+/** Last resort: say what the wait is for and how to act on it. */
+function waitingNotice(state: ConversationState | undefined): string {
+  const waiting = state?.queue?.length ?? 0
+  const minutes = minutesWaiting(state?.runStartedAt)
+  return "⏳ This thread is still finishing its previous turn" +
+    `${minutes ? ` (${minutes} min so far)` : ""}; your message is queued` +
+    `${behind(waiting)} ` +
+    "and starts automatically when that turn settles. " +
+    "`!steer <text>` adds guidance now; `!stop` cancels."
+}
+
 export class ConversationAdmissions {
   private admissionTail: Promise<unknown> = Promise.resolve()
   private admitting = false
@@ -116,7 +167,7 @@ export class ConversationAdmissions {
     })
   }
 
-  async enqueue(text: string, slack?: SlackTarget, options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord } = {}): Promise<QueueAdmissionOutcome> {
+  async enqueue(text: string, slack?: SlackTarget, options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord; prompt?: string } = {}): Promise<QueueAdmissionOutcome> {
     try {
       if (this.options.recovery.active()) return { kind: "unavailable", message: "conversation recovery is active" }
       if (await this.options.recovery.pendingUpgrade()) return { kind: "unavailable", message: "runtime upgrade is pending" }
@@ -129,6 +180,7 @@ export class ConversationAdmissions {
       enqueuedAt: Date.now(),
       source: slack ? "slack" : "http",
       text,
+      ...promptField(text, options.prompt),
       ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
       ...(options.turn ? { turnID: options.turn.id } : {}),
       ...(slack ? { slack } : {}),
@@ -241,18 +293,7 @@ export class ConversationAdmissions {
    */
   private async queuedNotice(): Promise<string> {
     const state = await this.options.store.get().catch(() => undefined)
-    if (state?.settlementError && state.budgetReservation?.dispatched) {
-      return "⏳ Queued, but this thread is waiting on an unsettled previous turn " +
-        `(${state.settlementError}). It will not start on its own: that turn has to settle first. ` +
-        "`!status` shows the details."
-    }
-    // Capacity is the one wait a user can understand: every slot is held by
-    // another conversation, so this stays harness-only until one frees.
-    if (state?.queue?.[0]?.lastError === CAPACITY_ERROR) {
-      return `⏳ No container slot is free right now (${state.queue.length} queued). ` +
-        "Your message retries every 30 seconds; `!status` shows the queue. Nothing was lost."
-    }
-    return "⏳ Container busy — queued; I'll retry shortly."
+    return settlementWait(state) ?? capacityWait(state) ?? waitingNotice(state)
   }
 
   async scheduleQueuedRetry(
@@ -406,7 +447,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text)
+      await this.options.prompt(sessionID, dispatchPrompt(queued))
     } catch (error) {
       this.admitting = false
       await this.recordAccepted(baseline, "ambiguous")

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { canTransition, ConversationStore, hasBenignSlackControlHistory, type KeyValueStorage, type QueuedMessage } from "../src/state"
+import { publicConversationState } from "../src/queue"
 import { DEFAULT_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY, queueCapacity } from "../src/queue"
 
 function fakeStorage(): KeyValueStorage & { map: Map<string, unknown> } {
@@ -358,5 +359,24 @@ describe("ConversationStore", () => {
     // A claim must not throw on the missing `seen` field.
     expect(await store.claimEvent("evt_1")).toBe(true)
     expect((await store.get()).seen).toEqual(["evt_1"])
+  })
+})
+
+describe("publicConversationState", () => {
+  test("drops the composed dispatch prompt but keeps the person's text", () => {
+    const state = {
+      queue: [
+        { id: "q1", enqueuedAt: 1, source: "slack" as const, text: "how did the campaigns do?", prompt: "<soul>\nprivate\n</soul>\n\n<message>\nhow did the campaigns do?\n</message>", attempts: 0 },
+      ],
+    }
+    const shown = publicConversationState(state)
+    expect(shown.queue[0]).not.toHaveProperty("prompt")
+    expect(shown.queue[0]?.text).toBe("how did the campaigns do?")
+    expect(JSON.stringify(shown)).not.toContain("<soul>")
+  })
+
+  test("returns state without a queue unchanged", () => {
+    const state: { phase: string; queue?: QueuedMessage[] } = { phase: "idle" }
+    expect(publicConversationState(state)).toBe(state)
   })
 })

@@ -43,12 +43,20 @@ const details: Form = {
 }
 
 describe("describeForm", () => {
-  test("renders title, fields, flags and options", () => {
+  test("renders one question without its schema key or type", () => {
     const out = describeForm(chooseRepo)
     expect(out).toContain("❓ *Which repository?*")
-    expect(out).toContain("`repo` — *Repository* _(string, required)_")
-    expect(out).toContain("1) `callcaster` CallCaster")
-    expect(out).toContain("2) `opencode-slack` OpenCode Slack")
+    expect(out).toContain("1. CallCaster")
+    expect(out).toContain("2. OpenCode Slack")
+    expect(out).not.toContain("`repo`")
+    expect(out).not.toContain("string")
+    expect(out).not.toContain("optional")
+  })
+
+  test("keeps keys and typed flags only where several fields need them", () => {
+    const out = describeForm(details)
+    expect(out).toContain("`branch` — *Branch* _(required)_")
+    expect(out).toContain("`count` — *Commits* _(number)_")
   })
 
   test("hides hidden fields", () => {
@@ -57,8 +65,8 @@ describe("describeForm", () => {
 })
 
 describe("answerHint", () => {
-  test("suggests buttons for option fields and key=value for multi-field forms", () => {
-    expect(answerHint(chooseRepo)).toContain("!answer <option>")
+  test("points at option numbers and buttons for one choice", () => {
+    expect(answerHint(chooseRepo)).toContain("!answer 1`–`2")
     expect(answerHint(chooseRepo)).toContain("!cancel")
     expect(answerHint(confirm)).toContain("!answer yes")
     expect(answerHint(confirm)).toContain("!cancel")

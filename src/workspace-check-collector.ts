@@ -2,6 +2,8 @@ import type { Env } from "./env"
 import { bearerAuthorized } from "./control-auth"
 import { CHECK_UUID, parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
+import { isInvalidTenantConversationKey } from "./tenancy"
+import { logEvent } from "./log"
 
 export interface CheckCollectorOwner { conversationKey: string; collectorID: string; claimRequestID: string; imageID: string; claimedAt: number }
 const KEY = /^[A-Za-z0-9:.\\_-]{1,256}$/
@@ -18,12 +20,36 @@ export function checkCollectorConfig(env: Env): { collectorID: string; imageID: 
 export function sameCheckCollectorOwner(left: CheckCollectorOwner, right: CheckCollectorOwner): boolean {
   return left.conversationKey === right.conversationKey && left.collectorID === right.collectorID && left.claimRequestID === right.claimRequestID && left.imageID === right.imageID
 }
+function hasValidCheckCollectorOwnerShape(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const body = value as Record<string, unknown>
+  return Object.keys(body).length === 5 && typeof body.conversationKey === "string" && KEY.test(body.conversationKey) &&
+    Number.isSafeInteger(body.claimedAt) && (body.claimedAt as number) >= 0
+}
+function decodeCollectorConversationKey(raw: string): string | Response {
+  let key: string
+  try { key = decodeURIComponent(raw) } catch { return json({ error: "invalid conversation key" }, 400) }
+  if (!KEY.test(key)) return json({ error: "invalid conversation key" }, 400)
+  if (isInvalidTenantConversationKey(key)) return json({ error: "invalid tenant conversation key", code: "INVALID_TENANT_KEY" }, 400)
+  return key
+}
 export function parseCheckCollectorOwner(value: unknown): CheckCollectorOwner {
   const body = value as Record<string, unknown>
-  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 5 || typeof body.conversationKey !== "string" || !KEY.test(body.conversationKey) ||
-    !Number.isSafeInteger(body.claimedAt) || (body.claimedAt as number) < 0) throw new Error("Invalid collector owner")
+  const key = typeof body?.conversationKey === "string" ? body.conversationKey : undefined
+  if (isInvalidTenantConversationKey(key)) throw new Error("Invalid collector owner")
+  if (!hasValidCheckCollectorOwnerShape(value)) throw new Error("Invalid collector owner")
+  const conversationKey = body.conversationKey as string
   const claim = parseWorkspaceCheckCollectorClaimRequest({ collectorID: body.collectorID, claimRequestID: body.claimRequestID, imageID: body.imageID })
-  return { conversationKey: body.conversationKey, ...claim, claimedAt: body.claimedAt as number }
+  return { conversationKey, ...claim, claimedAt: body.claimedAt as number }
+}
+
+/** A corrupt registry entry is skipped; it must not take discovery down for everyone. */
+function executableConversations(conversations: { key: string }[]): { key: string }[] {
+  return conversations.filter((item) => {
+    if (!isInvalidTenantConversationKey(item.key)) return true
+    logEvent("check.discovery.key_invalid", {})
+    return false
+  })
 }
 
 /** Host-only HTTP authority: ordinary API authorization cannot reach actor completion. */
@@ -47,7 +73,7 @@ export async function handleCheckCollector(request: Request, env: Env): Promise<
       if (!page.ok) return json({ error: "check discovery unavailable" }, 503)
       const { conversations, nextCursor } = await page.json() as { conversations: { key: string }[]; nextCursor: string | null }
       const pending: unknown[] = []
-      for (const item of conversations) {
+      for (const item of executableConversations(conversations)) {
         const result = await actor(item.key, "/pending")
         // Do not silently hide an owned/queued actor if its state cannot be read.
         if (!result.ok) return json({ error: "check discovery unavailable" }, 503)
@@ -59,9 +85,9 @@ export async function handleCheckCollector(request: Request, env: Env): Promise<
     }
     const match = /^\/api\/check-collector\/conversations\/([^/]+)\/(claim|attempts\/([a-f0-9-]+)\/(source|freshness|complete|reconcile))$/.exec(url.pathname)
     if (!match) return json({ error: "not found" }, 404)
-    let key: string
-    try { key = decodeURIComponent(match[1]!) } catch { return json({ error: "invalid conversation key" }, 400) }
-    if (!KEY.test(key)) return json({ error: "invalid conversation key" }, 400)
+    const decodedKey = decodeCollectorConversationKey(match[1]!)
+    if (decodedKey instanceof Response) return decodedKey
+    const key = decodedKey
     if (match[2] === "claim") {
       if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
       const body = parseWorkspaceCheckCollectorClaimRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readWorkspaceCheckBytes(request.body, 2048))))

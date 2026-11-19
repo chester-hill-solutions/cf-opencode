@@ -931,6 +931,98 @@
   font-size: 0.875rem;
   overflow-wrap: anywhere;
 }
+.agents-layout {
+  padding-bottom: 4rem;
+}
+.agent-list {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  list-style: none;
+}
+.agent-list-button {
+  width: 100%;
+  min-height: 4.25rem;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  white-space: normal;
+  text-align: left;
+}
+.agent-list-copy {
+  display: grid;
+  min-width: 0;
+  gap: 0.25rem;
+}
+.agent-list-copy strong {
+  overflow-wrap: anywhere;
+}
+.agent-list-copy code {
+  color: var(--muted-foreground);
+  font: 0.75rem var(--style-font-mono);
+  overflow-wrap: anywhere;
+}
+.agent-statuses {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  justify-content: flex-end;
+}
+.agent-editor {
+  display: grid;
+  gap: 1.25rem;
+}
+.agent-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+.agent-check-field {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+}
+.agents-empty {
+  margin: 0;
+  padding: 1.25rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+.agents-empty h3 {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 1rem;
+  font-weight: 700;
+}
+.agents-empty p {
+  margin: 0.35rem 0 0;
+}
+.agents-error {
+  margin-block-end: 1.5rem;
+}
+.agents-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 0 1.5rem;
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+}
+@media (max-width: 38rem) {
+  .agent-list-button {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .agent-statuses {
+    justify-content: flex-start;
+  }
+}
 
 /* Marketing is editorial, with a concrete conversation instead of decorative UI. */
 .marketing-main {

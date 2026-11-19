@@ -7,8 +7,7 @@
  */
 import type { Vault, VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
 
-import type { Env } from "./env"
-import { accountVault } from "./vault"
+import { accountVault, type VaultEnv } from "./vault"
 
 /**
  * The workspace vault, or the `Response` that explains why it is unavailable.
@@ -17,7 +16,7 @@ import { accountVault } from "./vault"
  * vault is a 500 carrying the vault's own message, which never contains a secret value.
  */
 export function vaultOrErrorResponse(
-  env: Env,
+  env: VaultEnv,
   storage: VaultKeyValueStorage,
 ): Vault | Response {
   try {

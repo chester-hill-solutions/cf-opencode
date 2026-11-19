@@ -38,6 +38,8 @@ function fake(overrides: Partial<SlackCommandServices> = {}) {
     usageText: async () => "Usage information",
     reply: async (text) => { replies.push(text) },
     setupUrl: "https://example.test/setup?token=never-in-chat",
+    appOrigin: "https://example.test",
+    credentialLink: async (input) => { calls.push(["credentialLink", input]); return { ok: true, token: "tok_1", expiresAt: Date.now() + 600_000 } },
     ...overrides,
   }
   return { service, replies, calls }
@@ -73,13 +75,51 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("!help")
   })
 
-  test("setup/connect only posts the setup URL and never its token", async () => {
+  test("setup only posts the setup URL and never its token", async () => {
     const { service, replies } = fake()
-    await handleSlackCommand("!connect", service)
+    await handleSlackCommand("!setup", service)
     expect(replies[0]).toContain("https://example.test/setup")
     expect(replies[0]).not.toContain("token=")
-    await handleSlackCommand("!setup", service)
-    expect(replies[1]).not.toContain("token=")
+  })
+
+  test("connect explains the one-time link when arguments are missing", async () => {
+    const { service, replies } = fake()
+    await handleSlackCommand("!connect", service)
+    expect(replies[0]).toContain("!connect <name> <https-url>")
+    expect(replies[0]).toContain("never here")
+  })
+
+  test("connect creates a one-time link for the agent and never posts the key", async () => {
+    const { service, replies, calls } = fake()
+    await handleSlackCommand("!connect callcaster.live https://callcaster.ca", service)
+    expect(calls).toContainEqual(["credentialLink", { name: "callcaster.live", service: "callcaster", baseUrl: "https://callcaster.ca" }])
+    expect(replies[0]).toContain("https://example.test/connect/tok_1")
+    expect(replies[0]).toContain("callcaster.live")
+    expect(replies[0]).not.toContain("secret")
+  })
+
+  test("connect refuses a bad name or a non-https URL without calling the store", async () => {
+    const { service, replies, calls } = fake()
+    await handleSlackCommand("!connect Callcaster.live https://callcaster.ca", service)
+    expect(replies[0]).toContain("scoped lowercase name")
+    await handleSlackCommand("!connect callcaster.live http://callcaster.ca", service)
+    expect(replies[1]).toContain("https")
+    expect(calls).toHaveLength(0)
+  })
+
+  test("connect reports a store refusal", async () => {
+    const { service, replies } = fake({ credentialLink: async () => ({ ok: false, error: "TENANCY_UNAVAILABLE" }) })
+    await handleSlackCommand("!connect callcaster.live https://callcaster.ca", service)
+    expect(replies[0]).toContain("TENANCY_UNAVAILABLE")
+  })
+
+  test("status names the agent, or says the key is legacy", async () => {
+    const bound = fake({ getState: async () => ({ phase: "idle", agent: "research" }) })
+    await handleSlackCommand("!status", bound.service)
+    expect(bound.replies[0]).toContain("Agent: `research`")
+    const legacy = fake({ getState: async () => ({ phase: "idle" }) })
+    await handleSlackCommand("!status", legacy.service)
+    expect(legacy.replies[0]).toContain("Agent: none (legacy conversation key)")
   })
 
   test("model listing works without a session and does not depend on usage", async () => {
@@ -178,6 +218,28 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("Last turn error")
     expect(replies[0]).toContain("Settlement error")
     expect(replies[0]).not.toContain("private input")
+  })
+
+  test("status never shows the soul or memory block from a legacy composed prompt", async () => {
+    const composed = "<soul>\nHow we work here.\n</soul>\n\n<message>\ngive me the export\n</message>"
+    const { service, replies } = fake({ getState: async () => ({
+      phase: "queued",
+      queue: [{ id: "q1", text: composed, prompt: composed, attempts: 0 }],
+    }) })
+    await handleSlackCommand("!status", service)
+    expect(replies[0]).toContain("Next: give me the export")
+    expect(replies[0]).not.toContain("<soul>")
+    expect(replies[0]).not.toContain("How we work here")
+  })
+
+  test("status shows only the person's text when a dispatch prompt is stored separately", async () => {
+    const { service, replies } = fake({ getState: async () => ({
+      phase: "queued",
+      queue: [{ id: "q1", text: "give me the export", prompt: "<soul>\nprivate\n</soul>", attempts: 0 }],
+    }) })
+    await handleSlackCommand("!status", service)
+    expect(replies[0]).toContain("Next: give me the export")
+    expect(replies[0]).not.toContain("<soul>")
   })
 
   test("status distinguishes a general workspace from an immutable registered root without dispatching work", async () => {

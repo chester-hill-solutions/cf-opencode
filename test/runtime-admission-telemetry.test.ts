@@ -126,6 +126,20 @@ describe("runtime and admission lifecycle telemetry", () => {
     expect(events.state.phase).toBe("running")
   })
 
+  it("keeps the person's text separate from the composed dispatch prompt", async () => {
+    const stub = env.CONVERSATION.getByName("C1:queue-prompt-privacy")
+    const state = await runInDurableObject(stub, async (_instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const admissions = makeAdmissions(runtime, { store })
+      await admissions.enqueue("show the queue", { channel: "C1", replyTs: "1.1" }, {
+        prompt: "<soul>\nprivate context\n</soul>\n\n<message>\nshow the queue\n</message>",
+      })
+      return store.get()
+    })
+    expect(state.queue?.[0]?.text).toBe("show the queue")
+    expect(state.queue?.[0]?.prompt).toContain("<soul>")
+  })
+
   it("does not promise a retry while the previous turn is unsettled", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-notice-paused-settlement")
     const posted = await runInDurableObject(stub, async (_instance, runtime) => {
@@ -141,9 +155,9 @@ describe("runtime and admission lifecycle telemetry", () => {
       await admissions.enqueue("second", slack)
       return replies
     })
-    expect(posted[0]).toContain("I'll retry shortly")
+    expect(posted[0]).toContain("starts automatically")
     expect(posted[1]).toContain("waiting on an unsettled previous turn")
-    expect(posted[1]).not.toContain("I'll retry shortly")
+    expect(posted[1]).not.toContain("starts automatically")
   })
 
   it("names a capacity wait instead of a generic busy notice", async () => {

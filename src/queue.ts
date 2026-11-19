@@ -1,3 +1,5 @@
+import type { SlackTarget, Transport } from "./state"
+
 /**
  * Queue helpers, kept pure so capacity handling is testable without a
  * Durable Object.
@@ -45,3 +47,65 @@ export function isCapacityRejection(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "")
   return message.includes(CAPACITY_ERROR)
 }
+
+/** One admission held while the container could not accept it. */
+export interface QueuedMessage {
+  /** Stable owner fence for its Lifecycle admission/retry intent. */
+  id: string
+  /** Stable FIFO ordering timestamp. */
+  enqueuedAt: number
+  /** Original admission transport. */
+  source: Transport
+  /**
+   * The person's own message. This is what status, receipts and state expose:
+   * never the composed dispatch prompt.
+   */
+  text: string
+  /**
+   * Composed prompt (memory, workspace brief, conversation context) used when
+   * this entry is dispatched. Internal: strip it before returning state.
+   */
+  prompt?: string
+  /** Optional request id used to return the same pending queue receipt. */
+  idempotencyKey?: string
+  /** Turn this entry will become once dispatched. */
+  turnID?: string
+  slack?: SlackTarget
+  attempts: number
+  /** When the next admission attempt is due. */
+  nextAttemptAt?: number
+  /** Why the last attempt failed, for operators. */
+  lastError?: string
+}
+
+/** Legacy singleton queue shape accepted only while normalizing stored records. */
+export interface LegacyQueuedMessage extends Partial<Pick<QueuedMessage, "id" | "enqueuedAt" | "source">> {
+  text: string
+  idempotencyKey?: string
+  slack?: SlackTarget
+  attempts: number
+  nextAttemptAt?: number
+  lastError?: string
+}
+
+/**
+ * State safe to hand back to a caller or render in status. A queued entry keeps
+ * the person's text and drops the composed dispatch prompt (soul, memory,
+ * workspace brief and conversation context).
+ */
+export function publicConversationState<T extends { queue?: QueuedMessage[] }>(state: T): T {
+  if (!state.queue?.length) return state
+  return {
+    ...state,
+    queue: state.queue.map((entry) => {
+      if (!entry.prompt) return entry
+      const copy = { ...entry }
+      delete copy.prompt
+      return copy
+    }),
+  }
+}
+
+export type QueueEnqueueResult =
+  | { kind: "enqueued"; id: string; position: number; depth: number; limit: number }
+  | { kind: "queue_full" | "admission_in_progress"; depth: number; limit: number }

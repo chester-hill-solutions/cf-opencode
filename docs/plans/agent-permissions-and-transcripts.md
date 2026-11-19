@@ -56,6 +56,11 @@ Options, in order of preference:
    `permission_unroutable` and record the command. Better than hanging.
 3. **Auto-approve window**: an opt-in setting that approves `ask` requests for
    N minutes. Useful for scheduled agents; must be explicit and logged.
+   Investigated as a System One judgement rather than a blanket window:
+   [system-one-permission-approval-2026-11-19](../evidence/system-one-permission-approval-2026-11-19.md).
+   The finding is "not first": a single approval question does not separate benign
+   from risky requests, the decomposed axes do, and only a narrow conjunction is
+   safe to act on. Presets (1) and fail-fast (2) remain the right first steps.
 
 The current workaround (an external Worker polling `/permissions` every two
 minutes) should not be the long-term path; it is slow and invisible.

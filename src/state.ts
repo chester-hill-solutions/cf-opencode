@@ -15,6 +15,8 @@ import {
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import { abandonedTurn, admitTurn, dispatchedTurn, transitionedTurn, turnByID, withoutQueueEntry, type TurnBeginResult, type TurnKey, type TurnRecord } from "./turns"
+import type { LegacyQueuedMessage, QueuedMessage, QueueEnqueueResult } from "./queue"
+export type { LegacyQueuedMessage, QueuedMessage, QueueEnqueueResult } from "./queue"
 
 export type Transport = "slack" | "http"
 
@@ -42,41 +44,6 @@ export interface SlackTarget {
   /** Thread root replies are posted under. Absent for DMs. */
   replyTs?: string
 }
-
-/** One admission held while the container could not accept it. */
-export interface QueuedMessage {
-  /** Stable owner fence for its Lifecycle admission/retry intent. */
-  id: string
-  /** Stable FIFO ordering timestamp. */
-  enqueuedAt: number
-  /** Original admission transport. */
-  source: Transport
-  text: string
-  /** Optional request id used to return the same pending queue receipt. */
-  idempotencyKey?: string
-  /** Turn this entry will become once dispatched. */
-  turnID?: string
-  slack?: SlackTarget
-  attempts: number
-  /** When the next admission attempt is due. */
-  nextAttemptAt?: number
-  /** Why the last attempt failed, for operators. */
-  lastError?: string
-}
-
-/** Legacy singleton queue shape accepted only while normalizing stored records. */
-export interface LegacyQueuedMessage extends Partial<Pick<QueuedMessage, "id" | "enqueuedAt" | "source">> {
-  text: string
-  idempotencyKey?: string
-  slack?: SlackTarget
-  attempts: number
-  nextAttemptAt?: number
-  lastError?: string
-}
-
-export type QueueEnqueueResult =
-  | { kind: "enqueued"; id: string; position: number; depth: number; limit: number }
-  | { kind: "queue_full" | "admission_in_progress"; depth: number; limit: number }
 
 /** Durable reference to the one Settings-owned hold for this conversation. */
 export interface BudgetReservation {

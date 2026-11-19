@@ -8,6 +8,7 @@ import type { HarnessSettings } from "../settings"
 import { ConversationStore, type BudgetReservation } from "../state"
 import { newTurn, publicTurn, turnDigest, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
+import { recordTurnShape } from "../turn-shape"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError } from "../workspace-repository"
 import {
   queueAcceptedReceipt,
@@ -74,6 +75,7 @@ export class ConversationMessagePipeline {
     }
     const body = messageBody(input)
     if (!body.ok) return body.response
+    recordTurnShape(body.value.text, "http")
     const blocked = await this.maintenance(body.value.delivery)
     if (blocked) return blocked
     const key = messageKey(input.idempotencyKey)
@@ -167,7 +169,8 @@ export class ConversationMessagePipeline {
 
   private async queuedReceipt(message: TurnMessage): Promise<Response> {
     const queuedTurn = newTurn({ delivery: "queue", digest: message.digest, state: "queued" })
-    const result = await this.options.admissions.enqueue(message.prompt, undefined, {
+    const result = await this.options.admissions.enqueue(message.text, undefined, {
+      prompt: message.prompt,
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,

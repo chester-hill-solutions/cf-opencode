@@ -29,6 +29,7 @@ import {
   type OperatorReconciliationReceipt,
   type OperatorReconciliationSource,
 } from "./operator-reconciliation"
+import { credentialStoreRoute } from "./credential-store"
 
 /** How long a GitHub OAuth state value stays usable. */
 const OAUTH_STATE_TTL_MS = 10 * 60_000
@@ -56,15 +57,14 @@ export class Settings extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const run = this.tail.then(
-      () => this.handle(request),
-      () => this.handle(request),
-    )
-    this.tail = run.then(
-      () => undefined,
-      () => undefined,
-    )
+    const run = this.tail.then(() => this.route(request), () => this.route(request))
+    this.tail = run.then(() => undefined, () => undefined)
     return run
+  }
+
+  private async route(request: Request): Promise<Response> {
+    const credentialResponse = await credentialStoreRoute(request, { storage: this.ctx.storage, env: this.env })
+    return credentialResponse ?? this.handle(request)
   }
 
   private async handle(request: Request): Promise<Response> {

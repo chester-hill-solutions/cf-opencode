@@ -3,6 +3,7 @@ import {
   chunkText,
   formatSlackContext,
   mrkdwnEscape,
+  toSlackMrkdwn,
   verifySlackSignature,
 } from "../src/adapters/slack"
 
@@ -82,5 +83,30 @@ describe("text helpers", () => {
 
   test("mrkdwnEscape escapes the three characters", () => {
     expect(mrkdwnEscape("a & <b>")).toBe("a &amp; &lt;b&gt;")
+  })
+})
+
+describe("toSlackMrkdwn", () => {
+  test("converts GitHub emphasis, headings and links", () => {
+    const out = toSlackMrkdwn("### Results\n**Bold** and __also bold__ and ~~gone~~\n[docs](https://example.com/a)")
+    expect(out).toBe("*Results*\n*Bold* and *also bold* and ~gone~\n<https://example.com/a|docs>")
+  })
+
+  test("renders a pipe table as an aligned code block", () => {
+    const out = toSlackMrkdwn([
+      "| Campaign | Sent |",
+      "| --- | ---: |",
+      "| Donate | 1019 |",
+      "| Verify | 1141 |",
+    ].join("\n"))
+    expect(out.startsWith("```")).toBe(true)
+    expect(out).toContain("Campaign")
+    expect(out).toContain("Donate")
+    expect(out).not.toContain("| ---")
+  })
+
+  test("leaves fenced code untouched", () => {
+    const code = "```sh\necho **not bold** | column\n```"
+    expect(toSlackMrkdwn(code)).toBe(code)
   })
 })

@@ -3,6 +3,7 @@ import type { StatelessMcpHandler } from "agents/mcp"
 import { McpServer } from "@modelcontextprotocol/server"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
+import { isInvalidTenantConversationKey } from "./tenancy"
 
 /**
  * R1-4e: an opt-in MCP connector so another agent can offload a turn here.
@@ -50,6 +51,9 @@ class ContractError extends Error {
 }
 
 async function call(env: Env, key: string, path: string, body?: unknown): Promise<unknown> {
+  if (isInvalidTenantConversationKey(key)) {
+    throw new ContractError(400, "INVALID_TENANT_KEY")
+  }
   const response = await conversationStub(env, key).fetch(`https://conversation${path}`, {
     method: body === undefined ? "GET" : "POST",
     ...(body === undefined ? {} : {

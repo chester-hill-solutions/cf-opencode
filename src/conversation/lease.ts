@@ -1,6 +1,7 @@
 import { traceId } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
 import { isConversationLeaseRecord, type ConversationLeaseRecord } from "./lease-state"
+import { SerializedWrites } from "./serialized-writes"
 export type { ConversationLeaseRecord } from "./lease-state"
 
 const LEASE_TTL_MS = 10 * 60_000
@@ -28,7 +29,7 @@ export interface ConversationLeaseOptions {
 
 /** Conversation-side intent and retry layer; Settings remains lease authority. */
 export class ConversationLease {
-  private tail: Promise<unknown> = Promise.resolve()
+  private readonly writes = new SerializedWrites()
 
   constructor(private readonly options: ConversationLeaseOptions) {}
 
@@ -45,12 +46,6 @@ export class ConversationLease {
     }, undefined, traceId)
   }
 
-  private serialize<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(task, task)
-    this.tail = run.then(() => undefined, () => undefined)
-    return run
-  }
-
   async status(): Promise<ConversationLeaseRecord | undefined> {
     const value = await this.options.storage.get<unknown>("containerLease")
     if (value === undefined) return undefined
@@ -59,7 +54,7 @@ export class ConversationLease {
   }
 
   ensureHeld(): Promise<void> {
-    return this.serialize(async () => {
+    return this.writes.serial(async () => {
       const record = await this.status()
       const enabled = this.options.identity.enabled()
       if (!enabled && !record) return
@@ -79,7 +74,7 @@ export class ConversationLease {
   }
 
   renew(): Promise<void> {
-    return this.serialize(async () => {
+    return this.writes.serial(async () => {
       const record = await this.status()
       if (!record) return
       if (record.desired === "released") {
@@ -96,7 +91,7 @@ export class ConversationLease {
   }
 
   releaseAfterStop(): Promise<boolean> {
-    return this.serialize(async () => {
+    return this.writes.serial(async () => {
       const existing = await this.status()
       if (!this.options.identity.enabled() && !existing) return true
       if (!this.options.identity.confirmedStopped()) return false
@@ -117,7 +112,7 @@ export class ConversationLease {
    * its runtime must never keep renewing against the harness-wide cap.
    */
   releaseUnused(): Promise<boolean> {
-    return this.serialize(async () => {
+    return this.writes.serial(async () => {
       const existing = await this.status()
       if (!existing) return true
       const record: ConversationLeaseRecord = {
@@ -133,7 +128,7 @@ export class ConversationLease {
 
   /** Retry only durable intent; a missing record never reacquires a lease. */
   maintain(): Promise<void> {
-    return this.serialize(async () => {
+    return this.writes.serial(async () => {
       const record = await this.status()
       if (!record) return
       if (record.desired === "released") {
