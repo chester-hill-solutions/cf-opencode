@@ -1,2 +1,2 @@
 Aboiteau branch sync qualification
-Stage: automatic
+Stage: protected
