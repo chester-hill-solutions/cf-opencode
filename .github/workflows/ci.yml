@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      native_handoff:
+        description: Transfer an inspected synthetic Stow checkpoint to a second Linux runner
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -39,4 +45,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build the image and smoke-test the control plane
+        env:
+          STOW_HANDOFF_EXPORT: ${{ inputs.native_handoff && format('{0}/native-stow-handoff', runner.temp) || '' }}
+        run: bash scripts/smoke-container.sh
+      - uses: actions/upload-artifact@v4
+        if: inputs.native_handoff
+        with:
+          name: native-stow-handoff
+          path: |
+            ${{ runner.temp }}/native-stow-handoff/workspace.tar.gz
+            ${{ runner.temp }}/native-stow-handoff/state.tar.gz
+            ${{ runner.temp }}/native-stow-handoff/workspace-id.txt
+            ${{ runner.temp }}/native-stow-handoff/source-host.txt
+            ${{ runner.temp }}/native-stow-handoff/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+
+  container-handoff:
+    if: inputs.native_handoff
+    runs-on: ubuntu-latest
+    needs: container-smoke
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-stow-handoff
+          path: ${{ runner.temp }}/native-stow-handoff
+      - name: Restore the synthetic checkpoint on a fresh native runner
+        env:
+          STOW_HANDOFF_IMPORT: ${{ runner.temp }}/native-stow-handoff
         run: bash scripts/smoke-container.sh
