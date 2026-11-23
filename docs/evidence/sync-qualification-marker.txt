@@ -1,2 +1,2 @@
 Aboiteau branch sync qualification
-Stage: baseline
+Stage: manual
