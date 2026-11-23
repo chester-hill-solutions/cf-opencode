@@ -45,8 +45,6 @@ describe("staging qualification safety contract", () => {
     const transformed = new Bun.Transpiler({ loader: "ts" }).transformSync(NATIVE_STORAGE_PROBE)
     expect(transformed).toContain(QUALIFICATION_ARTIFACT.controllerSHA256)
     expect(transformed).toContain(QUALIFICATION_ARTIFACT.binarySHA256)
-    const dockerfile = readFileSync(resolve(import.meta.dir, "../../Dockerfile"), "utf8")
-    expect(dockerfile).toContain(`ARG STOW_VERSION=${QUALIFICATION_ARTIFACT.stowVersion}\n`)
     const template = JSON.parse(readFileSync(resolve(import.meta.dir, "wrangler.template.jsonc"), "utf8")
       .replace(/^\s*\/\/.*$/gm, ""))
     expect(template.vars.CONTAINER_INSTANCE_PROFILE).toBe(QUALIFICATION_ARTIFACT.profile)

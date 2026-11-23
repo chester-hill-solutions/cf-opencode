@@ -25,10 +25,8 @@ BASE="http://127.0.0.1:${CONTROL_PORT}"
 SECOND_NAME="${SECOND_NAME:-${NAME}-account-seed}"
 SECOND_CONTROL_PORT="${SECOND_CONTROL_PORT:-$((CONTROL_PORT + 10))}"
 SECOND_BASE="http://127.0.0.1:${SECOND_CONTROL_PORT}"
-# Source-pinned f74d071e (journal + metadata fixes, no local patches), Go 1.25.6,
-# CGO disabled, linux/amd64, trimpath and no build VCS metadata. The build is
-# reproducible: a darwin/arm64 cross-build gives this same digest.
-EXPECTED_STOW_SHA256="90e5f1762944b19fc88616e9c50ed4e7be702733b8f80de07adacf98610e39ed"
+# Binary digest from the verified public v0.4.3 linux/amd64 archive.
+EXPECTED_STOW_SHA256="a5b5c610953ef38511f4138db0db30ce603bb39ade85eee09fa58160b041f07a"
 EXPECTED_KERNEL_EXECUTABLE="/usr/local/bin/stow-s3"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cf-opencode-smoke.XXXXXX")"
 WS_ARCHIVE="${WORK}/workspace.tar.gz"
