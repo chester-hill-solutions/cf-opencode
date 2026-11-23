@@ -6,7 +6,7 @@ reference; none of them schedules work. If another document disagrees with this
 one, this one wins. The reconciliation record in §8 says what each former plan
 became.
 
-Updated: 2026-11-15. Previous planning authorities folded in:
+Updated: 2026-11-23. Previous planning authorities folded in:
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -37,7 +37,10 @@ work in a disposable or persistent workspace through a public API or connector.
 Work can start from nothing and remain repository-free; repository integration
 is optional. **OpenCode** remains the execution runtime; the service owns
 admission, persistence, accounting, recovery and upgrades. **Slack** is the first
-connector, not the execution model.
+connector, not the execution model. **ChatGPT/other AI surfaces** are planned
+first-class *delegation clients*, not execution owners: work and question state
+live in Aboiteau, even when the initiating client closes. The client neither
+owns a local worktree nor acquires implicit access to the user's entire chat.
 
 **Comparative position.** The candidate distinction is the integrated operator
 workflow: owned usage holds, settlement/reconciliation, portable encrypted
@@ -180,6 +183,7 @@ These constrain every slice. Breaking one is a regression even if its own tests 
 | I10 | **Connector parity does not duplicate the engine.** Slack and HTTP render the same admission, questions, permissions, cancellation and accounting outcomes. |
 | I11 | **Slack image slice stays bounded.** One PNG/JPEG ≤5 MiB, DMs and engaged threads, immediate admission only, capability checked before reservation, never auto-switch the model. |
 | I12 | **Operator reconciliation is separate and privileged.** Not available through Slack or ordinary connectors; evidence-digested, quiescence-proven and permanently recorded. |
+| I13 | **Delegation is a scoped, explicit handoff, not shared authority.** Caller-provided context, source references and permissions are authenticated and provenance-tagged; never infer full chat access, mirror secrets into agent files, create an enduring client-local worktree, or allow cross-client answers without the run owner's authorization. Remote execution, notifications and publication have separate consent boundaries. |
 
 ## 4. Current state — 2026-11-14
 
@@ -382,6 +386,9 @@ independent design, fixtures and security checks can proceed.
 | **W3** | **R1-4c** | Reference CLI and non-Slack conformance | M | R1-4b | CLI uses only public HTTP/SSE, no Slack credentials, passes submit/follow-up/retry/question/permission/cancel/reconnect/restart/recovery cases against shared fixtures |
 | **W3** | **R1-4d** | Re-scope protected extraction | S | R1-4c | Audit-24 extraction is either closed as consumed by the lifecycle refactor or limited to a demonstrated seam; no speculative backend interfaces |
 | **W3** | **R1-4e** | Opt-in MCP connector for agent offload | M | R1-4b | `MCP_ENABLED` (default off) with `MCP_TOKEN ?? API_TOKEN`; Streamable HTTP at `/mcp`; a stateless `createMcpHandler` server with tools `submit`/`status`/`wait`/`read`/`cancel`/`questions`/`answer` reusing the public contract through the client shared with R1-4c; `submit` returns a turn immediately and `wait` is bounded; no credential, digest, queue id, R2 key or reservation id in any tool result; shared conformance fixtures; the route is added outside `handleApi` so the lint ratchet does not grow |
+| **W3** | **R1-4f** | Structured AI-surface delegation and portable return handle | M | R1-4e; R1-4b interaction parity; design alignment with R2-9 | Explicit scoped handoff (goal, relevant context with provenance, repo/base if authorized, constraints, acceptance, allowed actions, publication policy); returns an authenticated Aboiteau conversation/turn/workspace reference immediately, not a long-running MCP call. Same handle supports resume/questions/review from another authorized client; retry cannot double-dispatch; no local worktree and no implicit chat-history transfer. See §5.9 |
+| **W3** | **R1-4g** | ChatGPT personal plugin + delegation skill | M | R1-4f; current R1-4e pilot for operator-only proof; per-account OAuth/scopes before external use (R1-5/6, G1) | Install/connect on supported ChatGPT/Codex plugin surface, invoke a natural-language offload, inspect its run, answer a question and retrieve a result. Model must present the delegated context and authorization boundary truthfully. Package standard MCP connection + skill; no extra task engine. See §5.9 |
+| **W3** | **R1-4h** | Optional event-triggered callback for pending input/completion | M | R1-4g; durable event state and scoped authorization | MCP Events opt-in subscriptions filter by owned run, persist/recover, verify signed HTTPS callback and replay/retry safely; notify supported Work/cloud or dot conversations only, without claiming arbitrary ChatGPT-chat injection. Existing questions/answer is always available when no subscription exists. See §5.9 |
 | **W4** | **SL-1.2/1.5** | Turn, memory and cost evidence; 2 vs 3 GiB decision | M | — | Turn latency and RSS on a representative repo; cost per active hour; OOM alert; chosen default recorded |
 | **W4** | **SL-1.4/SL-3.x/SL-4.x** | Prewarm, measured boot wins, restore path | M | SL-A | No-provider-spend prewarm with capacity respect; each boot/restore change kept only with before/after numbers; security tests unchanged |
 | **W4** | **INFRA-1** | Publish the static guards and RatchetStrap; consume by version | M | RatchetStrap #262 | The Callcaster guards and `ratchet-strap` are consumed from their registries with lockfile integrity; `tools/vendor` and the tarball override are gone; CI holds registry credentials; improvements arrive as version bumps instead of re-vendored copies |
@@ -390,6 +397,7 @@ independent design, fixtures and security checks can proceed.
 | **W4** | **SL-5.x** | Bounded Computer spike | L | C0, SL-A, SL-6.1 | Gate SL-C evidence: workerd host boots, bundle fits, file ops measured, no credential/token leak, gap report; then stop or continue to SL-D |
 | **W5** | **R2-2/3/4** | Own-account bootstrap, install, minimal operator view | M slices | C0, G1 + G1-C | Scoped key bootstrap; prerequisite diagnostics → repo/provider → verified task; active work/recovery/held usage/limits/revocation visible without source imports |
 | **W5** | **R2-9** | General disposable/persistent workspace → optional repository, tested branch and draft PR | M slices | C0, R0-15, G1, G1-C | General work starts without Git; persistent/disposable selection, naming, promotion and safe explicit discard; repo/base optional, with public/private scoped clone/fetch/push and draft-PR creation; checks and commit recorded; restart/retry reconciles publication without duplicate PRs; HTTP/Slack parity; caller receives review/check evidence, patch/PR URL and can request a checked revision. See §5.2 and §5.7 |
+| **W5** | **R2-10** | ChatGPT extension panel and workspace list (optional UI) | M | R1-4g; G1 before multi-user rollout; R2-9 review output for full diff/PR | An authorized user can open an Aboiteau run beside their conversation or from a sidebar, see active/blocked/review states, answer a pending question and open the scoped artifact; no new backend lifecycle or mandatory UI for MCP-only clients. See §5.9 |
 | **W5** | **R2-6/7/8** | Operating measurements, security review, install/upgrade guide | M | R1-8, R1-7 | Cost/intervention baseline; no critical security findings; versioned install/upgrade/rollback/export/restore runbook with pilot attempts |
 | **W5** | **R2-1/R2-5** | Optional Slack OAuth install; tenant export/removal | M | R1-5, R1-6; demand-sequenced | Per-workspace install/uninstall if demanded; invite/remove/export/delete tenant with checkpoints; not a core onboarding prerequisite |
 | **W5** | **G2 pilots** | Five external own-account teams | L | C0 + G1 + G1-C + R2 | Predeclared tasks, later-day repeat use, prescribed upgrade/restore, one independent non-Slack integration; every failure kept |
@@ -1771,6 +1779,130 @@ which is documentary only because research made no authenticated call. The first
 adapter call settles the key question; the rest bind only the writes that rely on
 them.
 
+### 5.9 Delegation from AI surfaces — ChatGPT first-class client (2026-11-23)
+
+**User outcome.** From an existing AI conversation, say "spin this up in an
+Aboiteau." The originating assistant delegates a bounded job to a remote or
+operator-owned Aboiteau environment and receives a durable return reference.
+The user can close the initiating conversation, later inspect progress, answer
+a question, authorize a publication or request a revision from any supported,
+authorized client. No enduring local agent worktree is created. Aboiteau owns
+execution and conversation state, not the originating AI surface. Remote
+continuation remains subject to explicit quotas, leases, permissions and host
+availability; a handoff is not a guarantee of uninterrupted execution.
+
+**Reconciliation, not a second product or task engine.**
+- **R1-4e already exists and is deployed for a one-operator pilot.** Its seven
+  MCP tools expose existing turn/question/cancel routes, and the shared bearer
+  token is not fit for external tenants. Keep it as the transport baseline.
+- **R1-4a/b/c own turn identity, event replay, questions, permissions, stop and
+  read semantics.** Do not add another FIFO, chat database, retry runner or
+  independent message settlement flow. A durable project/workspace reference
+  may outlive a bounded turn receipt; explicitly document retention/expiry and
+  fetch remaining work through existing owned workspace/conversation APIs.
+- **R2-9 owns repository attachment, readiness, change evidence, review package,
+  revision and explicit PR publication.** Delegation may begin without Git.
+  A ChatGPT plugin cannot silently grant GitHub access or publish a PR.
+- **PORT owns hosting changes.** MCP, handoff, events and the plugin must target
+  the public caller contract, not Cloudflare-specific DO internals. Current
+  deployment remains supported until qualified replacement.
+- **G1/G1-C are still open.** Operator-only prototyping may use the current
+  scoped environment, but external plugin installation requires verified
+  per-principal authorization, tenant separation and least-privilege operations.
+
+**R1-4f — structured handoff contract (first implementation).** Add one
+idempotent, immediately returning delegate operation or envelope over the
+shared public API/MCP adapter. Input has a user-approved target workspace
+(create disposable / keep / existing), goal, concise selected context with
+source/provenance, acceptance criteria, known constraints, repository and base
+when chosen, allowed tools/actions, limits, and publication authority.
+Avoid shipping the whole upstream transcript by default; no assumption that
+ChatGPT exposes the original conversation ID or prior messages to the plugin.
+Record the originating client as optional opaque metadata, never as a trusted
+identity or a required callback address. Use authenticated account/workspace
+identity for all reads and writes. A client-generated idempotency key and
+payload digest must preserve replay/conflict semantics across a restart. Return
+the existing conversation/turn reference plus an owned workspace identity and
+a stable user-visible link/handle; avoid a second mutable "run" authority.
+Status exposes accepted/running/blocked/reviewable/failed/cancel-requested,
+current question, last meaningful progress, known/reserved/unknown usage,
+retention and next user action from existing states. Do not imply exactly-once
+side effects or permanent turn receipts.
+
+**Questions and answers.** R1-4b's pending question/permission surface is the
+single truth. Aboiteau records every interaction with a scoped first-answer-wins
+acknowledgement; an authorized second client can reconnect and continue.
+Notifications never decide on behalf of the user. Sensitive actions (credential
+connections, expanded execution permissions, destructive discard, remote
+publication) require their own policy/explicit approval. Do not copy provider
+secrets into the execution filesystem. A client that disconnects is not a lost
+approval; the pending question remains discoverable through status/polling.
+
+**R1-4g — ChatGPT plugin and delegation skill (first launch surface).** Package
+an authenticated remote MCP server with a small skill explaining when to
+delegate, how to select *only* relevant context, how to explain ongoing costs,
+and how to read, answer and review. Use the existing HTTP/MCP contract; optional
+MCP Apps UI is not a substitute for accessible tool results. First prove a
+private one-operator ChatGPT Work/Codex flow with no privileged admin tools,
+then replace the shared bearer with OAuth and account/workspace-bound scopes
+(e.g. run:create/read/answer/cancel) before external distribution. Validate all
+authorization server-side on every call. Skill instructions cannot authorize
+extra access or manufacture context not supplied by the host.
+
+**R1-4h — optional MCP Events for the conversation loop.** The MCP Events
+integration supports subscribed ChatGPT Work/cloud chats and dots, not arbitrary
+Instant chats; implement only with explicit subscription. Advertise and filter
+`run.needs_input`, `run.review_ready` and `run.failed` by authorized run;
+store subscription identity, signing secret reference, expiry and cursor outside
+the agent execution and survive restart. Verify HTTPS callbacks (challenge,
+destination/SSRF restrictions), sign deliveries with Standard Webhooks, dedupe
+event IDs, handle retry/backoff, revoke on permission loss and prevent loops.
+A payload is a short status+run reference, never hidden prompts, credentials or
+unfiltered repository content. Polling/status and the user's own Aboiteau view
+remain sufficient without events or an active subscribed chat.
+
+**R2-10 — ChatGPT extension UI (after the tool flow works).** Optional
+conversation-side panel for one run and sidebar list for owned workspaces:
+progress, current question, spend/unknowns, review artifacts, resume/stop and
+retention/discard. Make the same capabilities available from plain tools and
+HTTP; no promise that every plugin extension surface is on every ChatGPT
+client. Composer integration and cross-conversation message sending are
+capabilities to qualify on supported hosts, not requirements of delegation.
+
+**Acceptance fixture and sequence.**
+1. Start a bounded bug-fix from an originating AI surface using explicitly
+   selected context. Confirm task is admitted, local worktree count/bytes do
+   not grow, the remote workspace is owned and the accepted reference survives
+   source-client closure and controller restart.
+2. While execution is blocked, produce a permission/question. A second
+   authorized surface reads and answers it once; stale/foreign/racing answers
+   fail safely. No subscription is needed to recover the question.
+3. Read an attributable result with verified/unknown checks, diff or patch when
+   applicable, cost status, residual risks and any PR URL. Explicitly authorized
+   publication/revision reuses R2-9; cancelling preserves proper settlement.
+4. Verify replay/conflicting retries, expired bounded turn receipts, restored
+   workspace continuity, notification duplication/out-of-order delivery,
+   account revocation, cross-tenant refusal and callback failures. Tests use
+   deterministic providers first; one live supported ChatGPT client and real
+   external auth are separate recorded acceptance checks. No G1/G1-C/G2 gate
+   closes on a local mock or plugin installation alone.
+
+**Priority.** Implement R1-4f against the current running MCP/public API
+first; a personal ChatGPT plugin and skill (R1-4g) can follow without waiting for
+the optional panel. Events (R1-4h) are the next step when pull-based conversation
+recovery is working; R2-10 is polish rather than a prerequisite. Do not block
+security repairs or the PORT controller tracer for UI work. Measure
+handoff-to-accepted time, return-to-reviewable time, local disk avoided,
+questions answered after reconnect and user intervention minutes alongside
+the existing R0-3/G2 measures.
+
+**External integration references (capability claims, not implementation
+evidence):** [OpenAI plugin/MCP quickstart](https://developers.openai.com/plugins/build/app-quickstart),
+[plugin extensions](https://developers.openai.com/plugins/build/extensions),
+[MCP Events](https://developers.openai.com/plugins/build/mcp-events),
+[plugin packaging](https://developers.openai.com/plugins/build/plugins).
+These APIs and host availability must be checked again during implementation.
+
 ## 6. Gate definitions and exit criteria
 
 ### G0 — dependable task completion
@@ -2037,6 +2169,15 @@ status field.
     portable hosting and training data do not substitute for task completion.
 
 ## 11. Change log
+
+- **2026-11-23 (AI-surface delegation / ChatGPT plugin)** — reconciled the
+  already-deployed R1-4e MCP route with structured AI handoffs (R1-4f), a
+  private-first ChatGPT plugin/skill (R1-4g), opt-in MCP Events (R1-4h) and
+  optional extension UI (R2-10). Added the no-local-worktree and scoped-context
+  contract, remote question/reconnect fixture and host/security gates. Existing
+  caller, R2-9, PORT, G1/G1-C/G2 authorities remain unchanged; no implementation
+  or live plugin verification is claimed.
+
 
 - **2026-11-15 (disposable and net-new persistent work)** — made repository-free
   work an independent product outcome; added names, persistent defaults,
