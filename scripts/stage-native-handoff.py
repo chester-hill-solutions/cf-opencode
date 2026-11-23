@@ -77,6 +77,7 @@ def index(raw):
                 "unexpected Stow index entry fields")
         media = {METADATA_TYPE} if name == "b1-metadata.json" else {
             "", "application/octet-stream", "text/plain", "text/plain; charset=utf-8",
+            "text/plain;charset=utf-8",
         }
         require(entry.get("form") == "natural" and entry.get("size") == len(FIXTURES[name])
                 and entry.get("etag") == etag and
