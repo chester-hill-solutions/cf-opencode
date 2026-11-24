@@ -1,6 +1,6 @@
 import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
-import { settlementStatus, turnAttention, turnProgress } from "../work-progress"
+import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
 import { WORK_REPLY_CURSOR_HEADER } from "../events"
 import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
@@ -219,6 +219,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string)
       progress: turnProgress(state, turn),
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
+      retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
       output: await turnOutput(store, turn),
     },
   })

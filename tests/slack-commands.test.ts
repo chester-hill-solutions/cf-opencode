@@ -364,6 +364,25 @@ describe("harness-first commands with no execution", () => {
     expect(exhaustedText).toContain("The usage hold remains.")
   })
 
+  test("!status reports an automatic retry with its attempt and reason", async () => {
+    const f = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "running",
+        lastProgress: { turnID: "turn_active", kind: "retrying", observedAt: 1_760_000_060_000 },
+        retry: {
+          attempts: 1, limit: 3, nextAttemptAt: 1_760_000_060_000,
+          reason: "Service unavailable", prompted: false,
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", f.service)).toBe(true)
+    const text = f.replies[0] ?? ""
+    expect(text).toContain("Transient failure; retrying automatically")
+    expect(text).toContain("Automatic retry 1/3")
+    expect(text).toContain("Service unavailable")
+  })
+
   test("harness-only commands answer in one reply each", async () => {
     const f = cold({
       usageText: async () => "Usage information",

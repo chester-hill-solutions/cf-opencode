@@ -209,6 +209,14 @@ For November 23 workspace and Review qualification, see §5.7 and the
   with 578 models, and a fresh conversation completed a turn. The same defect
   had kept the harness-feedback tool absent. [Receipt](evidence/runtime-plugin-paths-2026-11-24.md).
 
+- **Turn retries** (2026-11-24): a retryable runtime or provider failure resumes
+  the same turn in the same session, with the failed step fenced, three bounded
+  attempts (5, 15 and 45 seconds), and the usage hold retained. Credential,
+  balance, model-selection, content-policy and malformed-request failures stay
+  terminal, as does an unrecognised message. A requested stop never retries.
+  [Policy](../src/conversation/failure-policy.ts) ·
+  [Regression](../test/turn-retry.test.ts).
+
 - **Current checkout reconciliation** (working tree based on `14a4229`): CLI
   file input and per-turn model selection passed the isolated Worker check.
   The queued turn kept its selected model through a controller restart and a

@@ -257,6 +257,17 @@ export interface ConversationState {
     nextRetryAt?: number
     exhausted?: true
   }
+  /** Same-turn resume after a transient runtime or provider failure. */
+  turnRetry?: {
+    turnID: string
+    attempts: number
+    /** Messages up to this id belong to the failed step; later ones to the resume. */
+    afterMessageID: string
+    nextAttemptAt: number
+    promptedAt?: number
+    promptFailures?: number
+    reason: string
+  }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */
   seen: string[]

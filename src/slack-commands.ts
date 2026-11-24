@@ -21,7 +21,7 @@ import {
 } from "./slack-forms"
 import type { MemoryEntry, MemoryScope } from "./memory"
 import type { TurnObservation } from "./turn-observation"
-import { workAttentionLabel, workProgressLabel, type SettlementStatus, type WorkAttention, type WorkProgress } from "./work-progress"
+import { workAttentionLabel, workProgressLabel, type SettlementStatus, type TurnRetryStatus, type WorkAttention, type WorkProgress } from "./work-progress"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 
@@ -38,6 +38,7 @@ export interface SlackCommandServices {
     lastProgress?: WorkProgress | null
     attention?: WorkAttention | null
     settlement?: SettlementStatus | null
+    retry?: TurnRetryStatus | null
   }>
   /**
    * Whether a code runtime is already warm. Commands must read this rather than
@@ -448,7 +449,7 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
   await reply(lines.join("\n"))
 }
 
-function workStatusLines({ lastProgress, attention, settlement }: Awaited<ReturnType<SlackCommandServices["getState"]>>) {
+function workStatusLines({ lastProgress, attention, settlement, retry }: Awaited<ReturnType<SlackCommandServices["getState"]>>) {
   const lines: string[] = []
   if (lastProgress) {
     const label = workProgressLabel[lastProgress.kind]
@@ -458,6 +459,12 @@ function workStatusLines({ lastProgress, attention, settlement }: Awaited<Return
   // The settlement line carries its own hold statement; the generic attention
   // label would say the same thing twice.
   if (attention && !(attention === "settlement" && settlement)) lines.push(workAttentionLabel[attention])
+  if (retry) {
+    const when = retry.prompted
+      ? "resumed"
+      : `next attempt <!date^${Math.floor(retry.nextAttemptAt / 1000)}^{time}|${new Date(retry.nextAttemptAt).toISOString()}>`
+    lines.push(`Automatic retry ${retry.attempts}/${retry.limit} (${when}): ${retry.reason}`)
+  }
   if (settlement) lines.push(...settlementLines(settlement))
   return lines
 }

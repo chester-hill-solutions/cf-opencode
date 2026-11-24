@@ -94,6 +94,8 @@ export interface TurnFailure {
   message: string
   /** Creation time of the failing message, for at-most-once delivery. */
   at?: number
+  /** The failing message's id, so a retried step's error can be excluded. */
+  id?: string
 }
 
 /**
@@ -122,7 +124,7 @@ export function turnFailure(
   if (assistant?.error) {
     const at = assistant.time?.created
     if (!runStartedAt || typeof at !== "number" || toMillis(at) >= runStartedAt) {
-      return { message: errorText(assistant.error), at }
+      return { message: errorText(assistant.error), at, id: assistant.id }
     }
   }
 
@@ -130,7 +132,7 @@ export function turnFailure(
   if (!idle?.error) return undefined
   const at = idle.time?.created
   if (runStartedAt && typeof at === "number" && toMillis(at) < runStartedAt) return undefined
-  return { message: errorText(idle.error), at }
+  return { message: errorText(idle.error), at, id: idle.id }
 }
 
 function errorText(error: NonNullable<MessageInfo["error"]>): string {
