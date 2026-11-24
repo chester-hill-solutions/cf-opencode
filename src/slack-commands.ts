@@ -21,6 +21,7 @@ import {
 } from "./slack-forms"
 import type { MemoryEntry, MemoryScope } from "./memory"
 import type { TurnObservation } from "./turn-observation"
+import { workAttentionLabel, workProgressLabel, type WorkAttention, type WorkProgress } from "./work-progress"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 
@@ -34,6 +35,8 @@ export interface SlackCommandServices {
     workspaceRepository?: unknown
     queue?: Array<{ id?: string; text: string; enqueuedAt?: number }>
     turnObservation?: TurnObservation
+    lastProgress?: WorkProgress | null
+    attention?: WorkAttention | null
   }>
   /**
    * Whether a code runtime is already warm. Commands must read this rather than
@@ -48,7 +51,7 @@ export interface SlackCommandServices {
   selectSession(id: string): Promise<void>
   newSession(): Promise<void>
   steer(text: string): Promise<string>
-  stop(followUp?: string): Promise<string>
+  stop(followUp?: string): Promise<string | undefined>
   leave(): Promise<string>
   listForms(sessionID: string): Promise<Form[]>
   answerForm(sessionID: string, formID: string, answer: FormAnswer): Promise<void>
@@ -85,7 +88,7 @@ const HELP = [
   "• `!answer` — show the waiting question; `!answer <value>` answers it",
   "• `!cancel` — dismiss the waiting question",
   "• `!steer <text>` — add guidance to the active turn",
-  "• `!stop` — interrupt the active turn and clear queued follow-ups",
+  "• `!stop` — interrupt the active turn and keep queued follow-ups. When idle, clear the queue",
   "• `!stop <text>` — interrupt and use the text as the follow-up message",
   "• `!new` — start a fresh session",
   "• `!leave` — detach this thread; in DMs, use `!new` for a fresh session",
@@ -232,7 +235,8 @@ async function replySteer(_name: string, args: string, services: SlackCommandSer
 
 async function replyStop(_name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
   const followUp = args.trim()
-  await reply(await (followUp ? services.stop(followUp) : services.stop()))
+  const message = await (followUp ? services.stop(followUp) : services.stop())
+  if (message) await reply(message)
 }
 
 async function replyWorkspace(name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
@@ -417,6 +421,7 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
   const lines = [
     state.sessionID ? `Session \`${state.sessionID}\`` : "No session mapped here yet.",
     `Phase: ${state.phase ?? "idle"}`,
+    ...workStatusLines(state),
     runtimeLine(warm),
     workspaceLines(state),
     ...await retentionLines(services),
@@ -440,6 +445,17 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
   }
   describeSession(lines, state.sessionID, session, forms)
   await reply(lines.join("\n"))
+}
+
+function workStatusLines({ lastProgress, attention }: ConversationState) {
+  const lines: string[] = []
+  if (lastProgress) {
+    const label = workProgressLabel[lastProgress.kind]
+    const at = lastProgress.observedAt
+    lines.push(`Last progress: ${label}${at === null ? "" : ` · <!date^${Math.floor(at / 1000)}^{date_short} {time}|${new Date(at).toISOString()}>`}`)
+  }
+  if (attention) lines.push(workAttentionLabel[attention])
+  return lines
 }
 
 async function replyRemember(_name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {

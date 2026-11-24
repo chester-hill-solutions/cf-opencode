@@ -5,6 +5,8 @@ import { usageLogResponse } from "./helpers/usage-log"
 import type { ConversationState } from "../src/state"
 import type { Form } from "../src/slack-forms"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { newTurn } from "../src/turns"
+import { driveConversationJobs } from "./helpers/conversation-jobs"
 
 type Call = { method: string; path: string; body?: unknown }
 
@@ -173,13 +175,15 @@ describe("Slack commands in the Conversation DO", () => {
 
   it("refuses model/session changes with a retained hold and interrupts without releasing it", async () => {
     const stub = env.CONVERSATION.getByName("slack-command-hold-test")
-    await seed(stub, { sessionID: "ses_1", phase: "running", budgetReservation: { reservationID: "keep-me", dispatched: true }, slack: { channel: "C_TEST" } })
+    const active = newTurn({ delivery: "queue", digest: "slack", state: "running" })
+    await seed(stub, { sessionID: "ses_1", phase: "running", turns: [active], turnID: active.id,
+      budgetReservation: { reservationID: "keep-me", dispatched: true }, slack: { channel: "C_TEST" } })
     const calls: Call[] = []
     const result = await runInDurableObject(stub, async (instance, runtime) => {
       warm(instance, calls)
       const posts: string[] = []
       ;(instance as unknown as { slackAdapter: { slack: unknown } }).slackAdapter.slack = async (_method: string, body: Record<string, unknown>) => { posts.push(String(body.text)); return { ok: true } }
-      for (const [id, text] of [["blocked-model", "!model p/chat-b"], ["blocked-session", "!sessions 1"], ["stop", "!stop"]]) {
+      for (const [id, text] of [["blocked-model", "!model p/chat-b"], ["blocked-session", "!sessions 1"], ["stop", "!stop continue"], ["status", "!status"]]) {
         await instance.fetch(new Request("https://conversation/slack", { method: "POST", body: JSON.stringify({ eventID: id, event: { type: "message", channel: "C_TEST", channel_type: "im", ts: id, text } }) }))
       }
       const state = await runtime.storage.get<ConversationState>("state")
@@ -188,8 +192,13 @@ describe("Slack commands in the Conversation DO", () => {
     })
     expect(result.posts.join("\n")).toContain("unfinished work")
     expect(result.posts.join("\n")).toContain("Stop requested")
+    expect(result.posts.join("\n")).toContain("Last progress: Stop requested")
     expect(calls.some((call) => call.path.endsWith("/interrupt"))).toBe(true)
     expect(result.state.budgetReservation).toEqual({ reservationID: "keep-me", dispatched: true })
+    expect(result.state.turns).toEqual([
+      expect.objectContaining({ id: active.id, cancellation: expect.objectContaining({ requested: true, settled: false }) }),
+      expect.objectContaining({ id: result.state.queue?.[0]?.turnID, state: "queued", delivery: "interrupt" }),
+    ])
     expect(calls.some((call) => call.method === "POST" && call.path.endsWith("/model"))).toBe(false)
   })
 
@@ -253,6 +262,7 @@ describe("Slack commands in the Conversation DO", () => {
       return { state: await runtime.storage.get("state"), calls }
     })
     expect(result.state).toMatchObject({ modelOverride: "p/chat-b", sessionID: "ses_new" })
+    expect(result.state).toMatchObject({ turns: [expect.objectContaining({ sessionID: "ses_new", state: "running" })] })
     expect(result.calls.some((call) => call.path === "/api/session/ses_new/model")).toBe(true)
     expect(result.calls.some((call) => call.path.endsWith("/prompt"))).toBe(true)
   })
@@ -341,6 +351,55 @@ describe("Slack commands in the Conversation DO", () => {
     ])
     expect(result.state.announcedForms).toContain("form-choice")
   })
+
+  it("records the first stop after reset and preserves the waiting turn until observation reconnects", async () => {
+    const stub = () => env.CONVERSATION.getByName("slack-stop-after-controller-reset")
+    const active = { ...newTurn({ delivery: "queue", digest: "active", state: "running" }), sessionID: "ses_1" }
+    const waiting = { ...newTurn({ delivery: "queue", digest: "waiting", state: "queued" }), queueID: "waiting" }
+    const reservation = { reservationID: "stop-reconnect-hold", date: "2026-11-23", dispatched: true }
+    const queue = [{ id: "waiting", turnID: waiting.id, enqueuedAt: Date.now(), source: "slack", text: "queued follow-up", attempts: 0 }]
+    await seed(stub(), {
+      phase: "running", sessionID: "ses_1", runStartedAt: Date.now(), turnID: active.id,
+      turns: [active, waiting], queue, budgetReservation: reservation,
+    })
+    let aborted = false
+    try {
+      await runInDurableObject(stub(), (_instance, runtime) => runtime.abort())
+    } catch (error) {
+      aborted = /abort\(\)/i.test(String(error))
+    }
+    expect(aborted).toBe(true)
+
+    await runInDurableObject(stub(), async (instance, runtime) => {
+      const calls: Call[] = []
+      instance.transport = fakeContainer(calls, "running")
+      const replies: Record<string, unknown>[] = []
+      ;(instance as unknown as { slackAdapter: { slack: unknown } }).slackAdapter.slack = async (_method: string, body: Record<string, unknown>) => {
+        replies.push(body); return { ok: true, ts: "1795470084.449779" }
+      }
+      await instance.fetch(new Request("https://conversation/slack", { method: "POST", body: JSON.stringify({
+        eventID: "stop-after-reset", event: { type: "message", channel: "D_TEST", channel_type: "im", ts: "stop-after-reset", text: "!stop" },
+      }) }))
+      expect(replies).toEqual([expect.objectContaining({
+        channel: "D_TEST", text: expect.stringContaining("Stop requested. Waiting to reconnect"),
+        blocks: [expect.objectContaining({ type: "section" }), expect.objectContaining({ type: "context" })],
+      })])
+      expect(calls).toEqual([])
+      expect(await runtime.storage.get("interruptIntent")).toMatchObject({ status: "waiting_for_runtime", turnID: active.id })
+      expect(await runtime.storage.get<ConversationState>("state")).toMatchObject({
+        queue, budgetReservation: reservation, turns: [
+          { id: active.id, cancellation: { requested: true, settled: false }, slackStopNotice: { channel: "D_TEST", messageTs: "1795470084.449779" } },
+          { id: waiting.id, state: "queued" },
+        ],
+      })
+
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(calls.filter(({ path }) => path.endsWith("/interrupt"))).toHaveLength(1)
+      expect(await runtime.storage.get("interruptIntent")).toMatchObject({ status: "acknowledged", turnID: active.id })
+      expect(await runtime.storage.get<ConversationState>("state")).toMatchObject({ queue, budgetReservation: reservation })
+    })
+  }, 12_000)
 
   it("answers status, refusals and stop from saved state without touching a runtime", async () => {
     const stub = env.CONVERSATION.getByName("slack-command-harness-first-test")

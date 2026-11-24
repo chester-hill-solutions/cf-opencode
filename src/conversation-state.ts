@@ -46,6 +46,16 @@ export interface SlackTarget {
   replyTs?: string
 }
 
+export interface AutomationScope {
+  profileID: string
+  bindingID: string | null
+}
+
+export interface AutomationQueueOwner {
+  runID: string
+  scope: AutomationScope
+}
+
 /** One admission held while the container could not accept it. */
 export interface QueuedMessage {
   /** Stable owner fence for its Lifecycle admission/retry intent. */
@@ -60,6 +70,7 @@ export interface QueuedMessage {
   /** Turn this entry will become once dispatched. */
   turnID?: string
   slack?: SlackTarget
+  automation?: AutomationQueueOwner
   attempts: number
   /** When the next admission attempt is due. */
   nextAttemptAt?: number
@@ -208,7 +219,15 @@ export interface ConversationState {
   /** Latest acknowledged billable step for terminal settlement proof. */
   usageTerminal?: { sessionID: string; assistantMessageID: string; seq: number }
   /** Latest durable execution fences observed while replaying this session. */
-  usageExecution?: { sessionID: string; startedSeq: number; terminalSeq: number; latestStepSeq: number }
+  usageExecution?: {
+    sessionID: string
+    startedSeq: number
+    terminalSeq: number
+    latestStepSeq: number
+    latestStepAt?: number
+    /** An interrupted outcome requires OpenCode's explicit user-stop reason. */
+    terminalOutcome?: "succeeded" | "failed" | "interrupted"
+  }
   /** Why the last usage refresh failed, for operators. */
   usageError?: string
   /** Why terminal settlement is paused, or why a closed turn keeps its reservation. */

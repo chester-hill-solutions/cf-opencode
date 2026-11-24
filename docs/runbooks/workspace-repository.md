@@ -111,3 +111,21 @@ verifies the bound checkout, refuses a branch with no commits beyond the base,
 pushes without force and opens a draft pull request, recording a receipt so a
 retry with the same request ID returns the first one. Local CLI/tests do not
 constitute deployment or live checkout qualification.
+
+## Sync a published working branch
+
+Open **Review workspace** on a bound checkout. **Manual Sync** is the default.
+Use **Sync branch** to fetch and fast-forward to the latest GitHub working branch
+tip. Choose **Keep synced** and save the mode to let the controller check about
+once a minute while the workspace is running and idle. The saved preference
+applies to this binding across browser sessions and controller restarts.
+
+Both modes preserve dirty and diverged checkouts, keep local commits, and defer
+to active or queued work. Automatic sync resumes after the workspace runs again.
+The GitHub credential stays in the controller's isolated fetch. Review updates
+to the new commit after a successful sync. Checks remain associated with their
+recorded commit and tree, so review the new head before requesting a revision.
+
+The authenticated HTTP interface uses `GET /api/conversations/:key/workspace/sync`
+for the saved mode and last result, `PUT` with `{"mode":"manual"}` or
+`{"mode":"keep-synced"}` to save a mode, and `POST` to sync once.

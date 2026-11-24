@@ -1,3 +1,4 @@
+import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
@@ -46,29 +47,64 @@ export interface ControlPlaneOptions {
   }): Promise<void>
 }
 
-/** The two answer shapes the public question route accepts. */
-function answerInput(body: unknown):
-  | { kind: "permission"; decision: "once" | "always" | "reject" }
-  | { kind: "question"; answer: FormAnswer }
-  | undefined {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined
-  const input = body as { decision?: unknown; answer?: unknown }
-  if (input.decision === "once" || input.decision === "always" || input.decision === "reject") {
-    return { kind: "permission", decision: input.decision }
-  }
-  if (input.answer && typeof input.answer === "object" && !Array.isArray(input.answer)) {
-    return { kind: "question", answer: input.answer as FormAnswer }
-  }
-  return undefined
+type Decision = PermissionRequest["decision"]
+type QuestionAnswer = { turnID?: string } & (
+  { kind: "permission"; decision: Decision } | { kind: "question"; answer: FormAnswer }
+)
+
+interface QuestionOwner {
+  sessionID: string
+  turnID?: string
 }
 
-function questionConflict(error: "stale" | "not_pending" | "foreign_turn"): Response {
+type Conflict = "stale" | "not_pending" | "foreign_turn"
+
+class QuestionConflict extends Error {
+  constructor(readonly code: Conflict, message: string = code) { super(message) }
+}
+
+/** The two answer shapes the public question route accepts. */
+function answerObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+function answerInput(body: unknown): QuestionAnswer | undefined {
+  if (!answerObject(body)) return undefined
+  const { turnID, decision, answer } = body
+  if (turnID !== undefined && (typeof turnID !== "string" || !turnID)) return undefined
+  if (decision === "once" || decision === "always" || decision === "reject") {
+    return { kind: "permission", decision, turnID }
+  }
+  return answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined
+}
+
+function questionConflict(error: Conflict): Response {
   return Response.json({ error }, { status: 409 })
+}
+
+function questionsUnavailable(): Response {
+  return Response.json({ error: "questions_unavailable" }, { status: 503 })
 }
 
 /** Phases in which a turn can be blocked waiting for an answer. */
 function isBlockingPhase(phase: ConversationState["phase"]): boolean {
   return phase === "running" || phase === "settling" || phase === "admitting"
+}
+
+function assertQuestionOwner(state: ConversationState, owner: QuestionOwner): void {
+  if (state.sessionID !== owner.sessionID) throw new QuestionConflict("stale", "This question belongs to an older session.")
+  if (owner.turnID && (state.turnID !== owner.turnID || !isBlockingPhase(state.phase))) {
+    throw new QuestionConflict("foreign_turn")
+  }
+}
+
+function answerError(error: unknown): Response {
+  if (error instanceof QuestionConflict) return questionConflict(error.code)
+  if (isFormNotFoundError(error) || isFormAlreadySettledError(error) || isPermissionNotFoundError(error)) {
+    return questionConflict("not_pending")
+  }
+  if (isFormInvalidAnswerError(error)) return Response.json({ error: "invalid_answer" }, { status: 400 })
+  return questionsUnavailable()
 }
 
 /** Durable control token and session-scoped permission/form operations. */
@@ -135,19 +171,25 @@ export class ConversationControlPlane {
     const state = await this.options.store.get()
     if (!state.sessionID || !isBlockingPhase(state.phase)) return Response.json({ questions: [] })
     const sessionID = state.sessionID
+    const signal = AbortSignal.timeout(10_000)
     try {
       const [forms, permissions] = await Promise.all([
-        this.pendingForms(sessionID),
-        this.options.withClient((client) => client.permission.list({ sessionID }), false),
+        this.pendingForms(sessionID, "warm", signal),
+        this.options.withWarmClient((client) => client.permission.list({ sessionID }, { signal })),
       ])
+      if (signal.aborted) return questionsUnavailable()
+      // The matching state must be read after the runtime snapshot.
+      const current = await this.options.store.get()
+      if (current.sessionID !== sessionID || current.turnID !== state.turnID) return questionsUnavailable()
+      if (!isBlockingPhase(current.phase)) return Response.json({ questions: [] })
       const questions: PendingQuestion[] = projectQuestions({
         forms,
-        permissions: permissions.filter((request) => state.pending[request.id] === sessionID),
+        permissions: permissions.filter((request) => current.pending[request.id] === sessionID),
         ...(state.turnID ? { turnID: state.turnID } : {}),
       })
       return Response.json({ questions })
     } catch {
-      return Response.json({ error: "questions_unavailable" }, { status: 503 })
+      return questionsUnavailable()
     }
   }
 
@@ -161,62 +203,44 @@ export class ConversationControlPlane {
     if (!state.sessionID) return questionConflict("stale")
     const input = answerInput(body)
     if (!input) return Response.json({ error: "answer or decision is required" }, { status: 400 })
-    return input.kind === "permission"
-      ? this.answerPermission(state.sessionID, requestID, input.decision)
-      : this.answerForm(state.sessionID, requestID, input.answer)
-  }
-
-  private async answerPermission(
-    sessionID: string,
-    requestID: string,
-    decision: "once" | "always" | "reject",
-  ): Promise<Response> {
-    const owner = (await this.options.store.get()).pending[requestID]
-    if (owner !== undefined && owner !== sessionID) return questionConflict("foreign_turn")
-    if (owner === undefined) return questionConflict("not_pending")
-    const response = await this.onPermission({ requestID, decision })
-    if (response.status === 404) return questionConflict("not_pending")
-    return response.ok ? new Response(null, { status: 204 }) : response
-  }
-
-  private async answerForm(sessionID: string, formID: string, answer: FormAnswer): Promise<Response> {
+    const owner = { sessionID: state.sessionID, turnID: input.turnID }
     try {
-      await this.replyToForm(sessionID, formID, answer)
+      if (input.kind === "permission") {
+        const response = await this.onPermission({ requestID, decision: input.decision }, owner)
+        if (!response.ok) return response
+      } else {
+        await this.replyToForm(owner.sessionID, requestID, input.answer, owner.turnID)
+      }
       return new Response(null, { status: 204 })
     } catch (error) {
-      const message = errorMessage(error)
-      if (message.includes("older session")) return questionConflict("stale")
-      if (message.includes("no longer waiting")) return questionConflict("not_pending")
-      return Response.json({ error: "questions_unavailable" }, { status: 503 })
+      return answerError(error)
     }
   }
 
   /** `warm` reads on the runtime that is already running instead of preparing one. */
-  async pendingForms(sessionID: string, access: "prepare" | "warm" = "prepare"): Promise<Form[]> {
+  async pendingForms(sessionID: string, access: "prepare" | "warm" = "prepare", signal?: AbortSignal): Promise<Form[]> {
     const read = access === "warm" ? this.options.withWarmClient : this.options.withClient
-    const rows = await read((client) => client.session.form.list({ sessionID }), false)
+    const rows = await read((client) => client.session.form.list({ sessionID }, { signal }), false)
     const pending: Form[] = []
     for (const row of rows) {
-      const form = await read((client) => client.session.form.get({ sessionID, formID: row.id }), false)
+      const form = await read((client) => client.session.form.get({ sessionID, formID: row.id }, { signal }), false)
       if (form.sessionID === sessionID && form.state.status === "pending") pending.push(form)
     }
     return pending
   }
 
-  async replyToForm(sessionID: string, formID: string, answer?: FormAnswer): Promise<void> {
+  async replyToForm(sessionID: string, formID: string, answer?: FormAnswer, turnID?: string): Promise<void> {
     await this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
         throw new Error("A runtime upgrade is pending. Resume it before answering or cancelling a form.")
       }
-      if ((await this.options.store.get()).sessionID !== sessionID) {
-        throw new Error("This question belongs to an older session.")
-      }
+      assertQuestionOwner(await this.options.store.get(), { sessionID, turnID })
       const form = await this.options.withClient(
         (client) => client.session.form.get({ sessionID, formID }),
         false,
       )
       if (form.sessionID !== sessionID || form.state.status !== "pending") {
-        throw new Error("This question is no longer waiting for an answer.")
+        throw new QuestionConflict("not_pending", "This question is no longer waiting for an answer.")
       }
       if (answer) await this.options.withClient(
         (client) => client.session.form.reply({ sessionID, formID, answer }),
@@ -266,13 +290,23 @@ export class ConversationControlPlane {
     }
   }
 
-  async onPermission(input: PermissionRequest): Promise<Response> {
+  private async permissionSession(input: PermissionRequest, owner?: QuestionOwner): Promise<string | undefined> {
+    if (!owner) return (await this.options.store.peekPermission(input.requestID)) ?? input.sessionID
+    const state = await this.options.store.get()
+    assertQuestionOwner(state, owner)
+    const pending = state.pending[input.requestID]
+    if (!pending) throw new QuestionConflict("not_pending")
+    if (pending !== owner.sessionID) throw new QuestionConflict("foreign_turn")
+    return pending
+  }
+
+  async onPermission(input: PermissionRequest, owner?: QuestionOwner): Promise<Response> {
     return this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "runtime_upgrade_pending")
         return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
       }
-      const sessionID = (await this.options.store.peekPermission(input.requestID)) ?? input.sessionID
+      const sessionID = await this.permissionSession(input, owner)
       if (!sessionID) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "unknown_request")
         return Response.json({ ok: false, error: "unknown request" }, { status: 404 })
@@ -280,6 +314,7 @@ export class ConversationControlPlane {
       try {
         await this.options.withClient((client) =>
           client.permission.reply({ sessionID, requestID: input.requestID, decision: input.decision }),
+          owner === undefined,
         )
       } catch (error) {
         this.emitPermissionTelemetry("permission.reply.failed", "failed", "upstream_rejected")

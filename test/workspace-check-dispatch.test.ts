@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import type { Conversation } from "../src/conversation"
@@ -7,6 +7,8 @@ import { ConversationStore } from "../src/state"
 import { workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
+import type { WorkspaceReview } from "../src/workspace-review"
+import { parseWorkspacePatch } from "../src/workspace-patch"
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { runtimeCache } from "./helpers/runtime-cache"
 
@@ -80,6 +82,110 @@ async function completion(claim: WorkspaceCheckCollectorClaim, cleanup = true) {
 beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
 
 describe("trusted workspace check dispatch", () => {
+  it("reads an unbound workspace without registering it or starting jobs", async () => {
+    const key = "review-unbound"
+    const url = `https://harness.test/api/conversations/${key}/workspace/review`
+    const apiHeaders = { authorization: "Bearer test-token" }
+    expect((await SELF.fetch(url, { headers })).status).toBe(401)
+    expect((await SELF.fetch(url, { method: "POST", headers: apiHeaders })).status).toBe(405)
+    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
+    const result = await SELF.fetch(url, { headers: apiHeaders })
+    expect(result.headers.get("cache-control")).toBe("no-store")
+    expect(await result.json()).toMatchObject({ repository: null, head: null, checks: [] })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+      expect((await state.storage.list()).size).toBe(0)
+      expect(await state.storage.getAlarm()).toBeNull()
+    })
+    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+  })
+
+  it("keeps authenticated check receipts tied to their tree as the live head changes or goes cold", async () => {
+    const key = "review-receipt"
+    await queue(key)
+    const claimed = await claim(key)
+    const intent = claimed.workspaceCheck
+    const accepted = await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", await completion(claimed))
+    expect(accepted.status).toBe(200)
+    const url = `https://harness.test/api/conversations/${key}/workspace/review`
+    const read = () => SELF.fetch(url, { headers: { authorization: "Bearer test-token" } })
+    const current = await read()
+    expect(current.status).toBe(200)
+    const evidence = await current.json() as WorkspaceReview
+    expect(evidence).toMatchObject({
+      repository: { baseCommit: intent.binding.baseCommit },
+      head: { commit: intent.commitOID, tree: intent.source?.treeOID },
+      checks: [{
+        commit: intent.commitOID, argv: intent.argv, comparison: "matches", status: "completed",
+        result: { outcome: "passed", exitCode: 0, cleanup: "confirmed" },
+      }],
+    })
+    expect(JSON.stringify(evidence)).not.toMatch(/stdoutBase64|collectorID|claimRequestID|sourceSHA256|\.logs\.json/)
+
+    const differentTree = "e".repeat(40)
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance) => {
+      instance.transport = () => ({ async fetch(input) {
+        const pathname = new URL(input instanceof Request ? input.url : input).pathname
+        expect(pathname).toBe("/workspace/checks/head")
+        return Response.json({ workspaceRepository: intent.binding, commit: intent.commitOID, tree: differentTree,
+          mode: "committed_only", worktreeChanges: "unverified" })
+      } })
+    })
+    expect(await (await read()).json()).toMatchObject({
+      head: { tree: differentTree },
+      checks: [{ comparison: "different", result: { outcome: "passed" } }],
+    })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      runtimeCache(instance).resetAfterStop()
+      expect((await new ConversationStore(state.storage).get()).budgetReservation).toBeUndefined()
+    })
+    expect(await (await read()).json()).toMatchObject({
+      head: null, checks: [{ comparison: "unknown", result: { outcome: "passed" } }],
+    })
+  })
+
+  it("downloads only the requested warm binding, commit and tree through the review endpoint", async () => {
+    const key = "review-patch", url = `https://harness.test/api/conversations/${key}/workspace/review/patch`
+    const auth = { authorization: "Bearer test-token" }
+    const payload = Uint8Array.of(255, 128, 10)
+    let requests = 0
+    const selection = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const { graph } = await fixture(instance, state)
+      instance.transport = () => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        expect(new URL(request.url).pathname).toBe("/workspace/review/patch")
+        expect(request.method).toBe("POST")
+        const base = graph.workspaceRepository.baseCommit
+        const body = await request.json<{ base: string; commit: string; tree: string }>()
+        expect(body).toMatchObject({ workspaceRepository: graph.workspaceRepository, base, commit: graph.commit })
+        requests++
+        if (body.tree !== graph.tree) return new Response(null, { status: 409 })
+        return new Response(payload, { headers: { "content-type": "application/octet-stream" } })
+      } })
+      return { bindingID: graph.workspaceRepository.bindingID, base: graph.workspaceRepository.baseCommit, commit: graph.commit, tree: graph.tree }
+    })
+    const query = (changes?: Partial<typeof selection>) => `${url}?${new URLSearchParams({ ...selection, ...changes })}`
+    expect((await SELF.fetch(query(), { headers })).status).toBe(401)
+    expect((await SELF.fetch(query(), { headers: auth, method: "POST" })).status).toBe(405)
+    expect((await SELF.fetch(url, { headers: auth })).status).toBe(400)
+    expect((await SELF.fetch(query({ base: "e".repeat(40) }), { headers: auth })).status).toBe(409)
+    expect(requests).toBe(0)
+
+    const result = await SELF.fetch(query(), { headers: auth })
+    expect(result.status).toBe(200)
+    expect(result.headers.get("content-disposition")).toBe(`attachment; filename="aboiteau-${selection.commit.slice(0, 12)}.patch"`)
+    expect(result.headers.get("cache-control")).toBe("no-store")
+    const { bindingID: _bindingID, ...revision } = selection
+    expect(parseWorkspacePatch(new Uint8Array(await result.arrayBuffer()))).toEqual({ revision, diff: payload })
+    expect((await SELF.fetch(query({ tree: "e".repeat(40) }), { headers: auth })).status).toBe(409)
+
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      runtimeCache(instance).resetAfterStop()
+      expect(await state.storage.getAlarm()).toBeNull()
+    })
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
+    expect(requests).toBe(2)
+  })
+
   it("keeps ordinary API/Slack authority out of collector routes and rejects equal capabilities", async () => {
     expect((await api("pending", "GET", undefined, { authorization: "Bearer test-token", "content-type": "application/json" })).status).toBe(401)
     expect((await api("pending", "GET", undefined, headers, { API_TOKEN: token })).status).toBe(503)

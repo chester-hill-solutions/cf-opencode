@@ -19,10 +19,13 @@ import { parseObjectJson } from "./http-json"
 import { validateOpencodeKey } from "./opencode-key-validation"
 import { handleCheckCollector } from "./workspace-check-collector"
 import {
-  alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnStatusRoute,
+  alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
+import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
+import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
+import { harnessFeedbackRoute } from "./harness-feedback-routes"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -37,6 +40,13 @@ export default {
     const url = new URL(request.url)
     if (url.pathname === "/health") return new Response("ok")
     if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollector(request, env)
+    if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
+    if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
+      master: env.GITHUB_REVIEW_WEBHOOK_KEY,
+      forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
+      }),
+    })
 
     // GitHub redirects the browser here without our bearer token; the OAuth
     // state value is the credential, and it is single-use.
@@ -60,6 +70,10 @@ export default {
  * this forwarded value against its canonical id name before routing or seeding.
  */
 const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
+
+function isManualAdmission(parts: string[]): boolean {
+  return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
+}
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
@@ -93,7 +107,7 @@ async function handleApi(
 
   // Message creation is the cost-driving endpoint; keep it behind the
   // per-client rate limit before any container work is scheduled.
-  if (request.method === "POST" && parts[1] === "conversations" && parts[3] === "messages") {
+  if (request.method === "POST" && isManualAdmission(parts)) {
     const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
     if (limited) return limited
   }
@@ -176,14 +190,16 @@ async function handleApi(
       ...(request.method === "POST" ? { headers: { "content-type": "application/json" }, body: request.body } : {}) })
   }
 
-  if (suffix[0] === "workspace" && ["checks", "publish"].includes(String(suffix[1]))) {
+  if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
     // The DO owns strict routing and bounded parsing; preserve the body stream.
-    return conversation.fetch(`https://conversation/${suffix.join("/")}`, {
+    const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
       method: request.method,
       ...(request.method === "GET" || request.method === "HEAD" ? {} : {
         headers: { "content-type": "application/json" }, body: request.body,
       }),
     })
+    if (suffix[1] === "automation" && request.method === "PUT" && response.ok) recordConversation()
+    return response
   }
 
   if (suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "repository") {
@@ -318,6 +334,7 @@ async function handleApi(
       ...(body.replaceQueue !== undefined ? { replaceQueue: body.replaceQueue as boolean } : {}),
       text: body.text,
       transport: "http",
+      revision: body.revision,
       ...(body.user ? { user: body.user as string } : {}),
       ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
     }
@@ -338,10 +355,8 @@ async function handleApi(
     })
   }
 
-  if (request.method === "GET" && suffix.length === 2 && suffix[0] === "turns") {
-    const rawID = suffix[1]
-    return turnStatusRoute(conversation, rawID, recordConversation)
-  }
+  const turnRead = request.method === "GET" ? turnReadRoute(conversation, suffix, recordConversation) : undefined
+  if (turnRead) return turnRead
 
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "context") {
     recordConversation()

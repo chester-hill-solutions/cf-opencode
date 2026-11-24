@@ -3,7 +3,7 @@ FROM oven/bun:1.3-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821
 LABEL org.aboiteau.check.profile="committed-offline-v1"
 WORKDIR /opt/aboiteau-check
 COPY runtime/check/bootstrap.ts ./runtime/check/bootstrap.ts
-COPY src/workspace-check-snapshot.ts src/workspace-repository.ts ./src/
+COPY src/workspace-check-snapshot.ts src/workspace-repository.ts src/log.ts ./src/
 RUN printf '[install]\nauto = "disable"\n' > bunfig.toml
 ENV PATH=/usr/local/bin:/usr/bin:/bin BUN_OPTIONS=""
 USER 65532:65532

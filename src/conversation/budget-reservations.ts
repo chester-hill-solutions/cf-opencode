@@ -1,4 +1,6 @@
 import { ConversationStore, type BudgetReservation } from "../state"
+import { WorkspaceRevisionBlocked } from "../workspace-revision"
+import type { DispatchTurnOptions } from "../turns"
 
 const POLL_MS = 2000
 
@@ -139,17 +141,18 @@ export class ConversationBudgetReservations {
   async markDispatched(
     reservation: BudgetReservation,
     turnBaseline: string | undefined,
-    queueID?: string,
+    options: DispatchTurnOptions & { verify?: () => Promise<void> } = {},
   ): Promise<boolean> {
     if (!reservation.date) return false
     try {
       await this.options.beforeDispatch()
+      await options.verify?.()
       return await this.options.storage.transaction(async () => {
         const marked = await this.options.store.markBudgetReservationDispatched(
           reservation.reservationID,
           reservation.date!,
           turnBaseline,
-          queueID,
+          options,
         )
         if (!marked) return false
         const state = await this.options.store.get()
@@ -158,11 +161,12 @@ export class ConversationBudgetReservations {
           reservationID: reservation.reservationID,
           reservationDate: reservation.date!,
           sessionID: state.sessionID,
-          reason: queueID ? "queued-prompt-dispatched" : "prompt-dispatched",
+          reason: options.queueID ? "queued-prompt-dispatched" : "prompt-dispatched",
         })
         return true
       })
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkspaceRevisionBlocked) throw error
       return false
     }
   }

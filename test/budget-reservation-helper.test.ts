@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { newTurn } from "../src/turns"
 
 const settings = () => env.SETTINGS.getByName("global")
 
@@ -29,11 +30,14 @@ describe("conversation budget reservation helpers", () => {
       const before = await (await instance.fetch(new Request("https://conversation/state"))).json() as {
         budgetReservation?: unknown
       }
-      const firstDispatch = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline-1")
+      const turn = newTurn({ delivery: "queue", digest: "slack-request", state: "accepted" })
+      const firstDispatch = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline-1", { turn })
       const state = await (await instance.fetch(new Request("https://conversation/state"))).json() as {
         budgetReservation?: unknown
         runStartedAt?: number
         turnBaseline?: string
+        turnID?: string
+        turns?: unknown[]
       }
       const duplicateDispatch = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline-1")
       const retry = await instance.acquireBudgetReservation()
@@ -51,6 +55,7 @@ describe("conversation budget reservation helpers", () => {
     expect(result.state.budgetReservation).toEqual({ ...result.reservation, dispatched: true })
     expect(result.state.turnBaseline).toBe("baseline-1")
     expect(result.state.runStartedAt).toEqual(expect.any(Number))
+    expect(result.state.turns).toEqual([expect.objectContaining({ id: result.state.turnID, state: "dispatched", reservationID: result.reservation.reservationID })])
     expect(result.firstDispatch).toBe(true)
     expect(result.duplicateDispatch).toBe(false)
     expect(result.retryKind).toBe("already-dispatched")

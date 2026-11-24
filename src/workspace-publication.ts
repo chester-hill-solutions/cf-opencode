@@ -1,3 +1,5 @@
+import { readPublicGitHead } from "./public-git-refs"
+
 /**
  * Draft pull-request publication for a bound workspace repository.
  *
@@ -134,11 +136,11 @@ function githubPull(value: unknown): PullRequest {
   }
 }
 
-async function github(fetcher: typeof fetch, token: string, path: string, init: RequestInit = {}): Promise<Response> {
+async function github(fetcher: typeof fetch, token: string | undefined, path: string, init: RequestInit = {}): Promise<Response> {
   return fetcher(`https://api.github.com${path}`, {
     ...init,
     headers: {
-      authorization: `Bearer ${token}`,
+      ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
       accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28",
       "user-agent": "aboiteau",
@@ -148,6 +150,59 @@ async function github(fetcher: typeof fetch, token: string, path: string, init: 
     signal: AbortSignal.timeout(20_000),
     redirect: "manual",
   })
+}
+
+function unexpectedReferences(): WorkspacePublicationError {
+  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected branch reference result.")
+}
+
+function referenceRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw unexpectedReferences()
+  return value as Record<string, unknown>
+}
+
+function branchReference(value: unknown, prefix: string): { ref: string; sha: string } {
+  const { ref, object } = referenceRecord(value)
+  const { type, sha } = referenceRecord(object)
+  if (typeof ref !== "string" || !ref.startsWith(prefix) || type !== "commit" ||
+      typeof sha !== "string" || !COMMIT.test(sha)) throw unexpectedReferences()
+  return { ref, sha }
+}
+
+function matchingBranch(matches: unknown, branch: string): string | null {
+  if (!Array.isArray(matches)) throw unexpectedReferences()
+  const exact = `refs/heads/${branch}`
+  let head: string | null = null
+  for (const match of matches) {
+    const { ref, sha } = branchReference(match, exact)
+    if (ref !== exact) continue
+    if (head !== null) throw unexpectedReferences()
+    head = sha
+  }
+  return head
+}
+
+/** Read the exact working ref. Public Git transport avoids the shared anonymous REST quota. */
+export async function readWorkspaceRemoteHead(input: {
+  repository: string
+  branch: string
+  token?: string
+  fetcher?: typeof fetch
+}): Promise<string | null> {
+  const { owner, repo } = repositoryIdentity(input.repository)
+  const fetcher = input.fetcher ?? fetch
+  if (input.token === undefined) {
+    try { return await readPublicGitHead({ owner, repo, branch: input.branch }, fetcher) }
+    catch { throw unexpectedReferences() }
+  }
+  const response = await github(fetcher, input.token,
+    `/repos/${owner}/${repo}/git/matching-refs/heads/${encodeURIComponent(input.branch)}`,
+    { method: "GET", headers: { "cache-control": "no-cache" } })
+  if (response.status !== 200 || response.headers.has("link")) {
+    await response.body?.cancel().catch(() => {})
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub branch reference lookup failed (${response.status}).`)
+  }
+  return matchingBranch(await response.json().catch(() => undefined), input.branch)
 }
 
 async function openPullRequest(input: PullLookup): Promise<PullRequest | undefined> {

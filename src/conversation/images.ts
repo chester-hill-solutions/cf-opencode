@@ -68,7 +68,7 @@ export interface ConversationImagesOptions {
     EVENTED_FRESH_CONVERSATIONS?: string
     CONTAINER_INSTANCE_PROFILE?: string
   }
-  cachedToken(): string | undefined
+  startupEnvironment(): Record<string, string>
   count(name: string): Promise<void>
 }
 
@@ -82,7 +82,7 @@ export class ConversationImages {
     const image = eventedCanary ? images?.evented : images?.base
     if (eventedCanary && !image) throw new Error("evented canary image is not configured")
     if (!eventedCanary && !image) throw new Error("base container image is not configured")
-    const token = this.options.cachedToken()
+    const env = this.options.startupEnvironment()
     return {
       enableInternet: true,
       image,
@@ -90,7 +90,7 @@ export class ConversationImages {
       // measured cold-start bottleneck. 2 GiB is enough for the observed
       // ~240-280 MB runtime with headroom; 8 GB protects dependency installs.
       instance: instanceForProfile(this.options.env().CONTAINER_INSTANCE_PROFILE),
-      ...(token ? { env: { CONTROL_TOKEN: token } } : {}),
+      ...(Object.keys(env).length ? { env } : {}),
     } as ContainerStartupOptions
   }
 

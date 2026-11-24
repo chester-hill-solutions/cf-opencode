@@ -7,6 +7,8 @@ import {
   parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt,
 } from "./src/workspace-repository"
+import { workspaceSyncCommit, workspaceSyncOutcome, type WorkspaceSyncOutcome } from "./src/workspace-sync"
+import { applyWorkspaceSync, withSyncBundle, type SyncCommits } from "./workspace-sync"
 
 const conflict = () => new WorkspaceRepositoryConflictError()
 const BOUND_FILE = "workspace-repository.json"
@@ -16,8 +18,8 @@ const environment = {
   GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "https",
   GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null",
 }
-type Action = { action: "empty" | "clone" | "copy" | "verify" | "cleanup" | "publish"; workspace: string; staging: string; binding: WorkspaceRepositoryBinding; authorization?: string }
-type ActionResult = { baseCommit?: string; commit?: string; pushed?: boolean }
+type Action = { action: "empty" | "clone" | "copy" | "verify" | "cleanup" | "publish" | "sync"; workspace: string; staging: string; binding: WorkspaceRepositoryBinding; authorization?: string; commits?: SyncCommits; bundle?: string }
+type ActionResult = { baseCommit?: string; commit?: string; pushed?: boolean; sync?: WorkspaceSyncOutcome }
 export type RepositoryGitRunner = (args: string[], cwd: string) => Promise<string>
 
 async function observedExit(exited: Promise<unknown>): Promise<boolean> {
@@ -58,11 +60,27 @@ async function boundedCommand(command: string[], cwd: string, timeout = 90_000, 
   }
 }
 
-const git: RepositoryGitRunner = (args, cwd) => boundedCommand([
+const gitCommand = [
   "git", "--no-pager", "--no-optional-locks", "-c", "core.hooksPath=/dev/null",
   "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false", "-c", "credential.helper=",
-  "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", ...args,
-], cwd, 90_000, { ...environment, GIT_ALLOW_PROTOCOL: ["clone", "push"].includes(gitSubcommand(args) ?? "") ? "https" : "" })
+  "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+]
+
+const git: RepositoryGitRunner = (args, cwd) => boundedCommand([...gitCommand, ...args], cwd, 90_000, {
+  ...environment, GIT_ALLOW_PROTOCOL: ["clone", "push"].includes(gitSubcommand(args) ?? "") ? "https" : "",
+})
+
+/** Runs outside the agent checkout. Git credentials stay in the controller child's environment. */
+function syncGit(token?: string): RepositoryGitRunner {
+  return (args, cwd) => {
+    const fetch = gitSubcommand(args) === "fetch"
+    const auth = fetch && token ? githubAuthorization(token) : undefined
+    return boundedCommand([...gitCommand, ...args], cwd, 30_000, {
+      ...environment, GIT_ALLOW_PROTOCOL: fetch ? "https" : "",
+      ...(auth ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: auth } : {}),
+    })
+  }
+}
 
 /** A bounded, single-line reason from a failed action. */
 function boundedDetail(text: string): string | undefined {
@@ -96,7 +114,11 @@ function cloneAuthorization(input: Action, binding: WorkspaceRepositoryBinding):
 
 /** A one-shot credential header for github.com; never persisted by Git. */
 function authorizationHeader(authorization: string): string[] {
-  return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${authorization}`).toString("base64")}`]
+  return ["-c", `http.https://github.com/.extraheader=${githubAuthorization(authorization)}`]
+}
+
+function githubAuthorization(authorization: string) {
+  return `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${authorization}`).toString("base64")}`
 }
 
 /** Clone arguments. A credential, when present, is a one-shot HTTP header. */
@@ -168,32 +190,50 @@ async function verifyCheckout(root: string, binding: WorkspaceRepositoryReceipt,
   await run(["-C", root, "merge-base", "--is-ancestor", binding.baseCommit, "HEAD"], root)
 }
 
+function repositoryActionPaths(input: Action) {
+  const root = resolve(input.workspace), staging = resolve(input.staging)
+  if (!isAbsolute(input.workspace) || !isAbsolute(input.staging) || !/^aboiteau-bound-[0-9a-f-]{36}$/.test(staging.split("/").pop() ?? "")) throw conflict()
+  return { root, staging }
+}
+
+async function cloneRepository(input: Action, binding: WorkspaceRepositoryBinding, staging: string, run: RepositoryGitRunner) {
+  await rm(staging, { recursive: true, force: true })
+  await run(cloneArguments(binding, cloneAuthorization(input, binding), staging), dirname(staging))
+  // Keep the canonical credential-free URL even when a test transport is used.
+  await run(["-C", staging, "remote", "set-url", "origin", binding.repository], staging)
+  const baseCommit = await run(["-C", staging, "rev-parse", "--verify", `refs/remotes/origin/${binding.baseBranch}`], staging)
+  const receipt = parseWorkspaceRepositoryReceipt({ ...binding, status: "bound", baseCommit })
+  await run(["-C", staging, "checkout", "--no-recurse-submodules", "--no-track", "-b", binding.workingBranch, receipt.baseCommit], staging)
+  await safeCheckout(staging)
+  await verifyCheckout(staging, receipt, run)
+  return { baseCommit }
+}
+
+async function syncRepository(input: Action, binding: WorkspaceRepositoryBinding, root: string, run: RepositoryGitRunner) {
+  const { commits, bundle } = input
+  if (!commits || !workspaceSyncCommit(commits.expected) || !workspaceSyncCommit(commits.target) ||
+    (bundle !== undefined && !/^\/tmp\/aboiteau-sync-[a-zA-Z0-9]+\/remote\.bundle$/.test(bundle))) throw conflict()
+  await verifyCheckout(root, parseWorkspaceRepositoryReceipt(binding), run)
+  return { sync: await applyWorkspaceSync(run, root, commits, bundle) }
+}
+
+async function emptyWorkspace(root: string) {
+  const stat = await lstat(root)
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (await readdir(root)).some(name => name !== ".stow")) throw conflict()
+  return {}
+}
+
 /** Fixed agent-side operations. Test injection maps only the clone transport. */
 export async function executeRepositoryAction(input: Action, run: RepositoryGitRunner = git): Promise<ActionResult> {
   const binding = parseWorkspaceRepositoryBinding(input.binding)
-  const root = resolve(input.workspace), staging = resolve(input.staging)
-  if (!isAbsolute(input.workspace) || !isAbsolute(input.staging) || !/^aboiteau-bound-[0-9a-f-]{36}$/.test(staging.split("/").pop() ?? "")) throw conflict()
+  const { root, staging } = repositoryActionPaths(input)
   if (input.action === "cleanup") { await rm(staging, { recursive: true, force: true }); return {} }
-  if (input.action === "empty") {
-    const stat = await lstat(root)
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (await readdir(root)).some(name => name !== ".stow")) throw conflict()
-    return {}
-  }
-  if (input.action === "clone") {
-    await rm(staging, { recursive: true, force: true })
-    await run(cloneArguments(binding, cloneAuthorization(input, binding), staging), dirname(staging))
-    // Keep the canonical credential-free URL even when a test transport is used.
-    await run(["-C", staging, "remote", "set-url", "origin", binding.repository], staging)
-    const baseCommit = await run(["-C", staging, "rev-parse", "--verify", `refs/remotes/origin/${binding.baseBranch}`], staging)
-    const receipt = parseWorkspaceRepositoryReceipt({ ...binding, status: "bound", baseCommit })
-    await run(["-C", staging, "checkout", "--no-recurse-submodules", "--no-track", "-b", binding.workingBranch, receipt.baseCommit], staging)
-    await safeCheckout(staging)
-    await verifyCheckout(staging, receipt, run)
-    return { baseCommit }
-  }
+  if (input.action === "empty") return emptyWorkspace(root)
+  if (input.action === "clone") return cloneRepository(input, binding, staging, run)
   if (input.action === "publish") return publishBound(input, binding, root, run)
+  if (input.action === "sync") return syncRepository(input, binding, root, run)
   if (input.action === "copy") {
-    await executeRepositoryAction({ ...input, action: "empty" }, run)
+    await emptyWorkspace(root)
     await boundedCommand(["cp", "-a", `${staging}/.`, root], dirname(root), 30_000)
     return {}
   }
@@ -233,7 +273,7 @@ export async function invokeRepositoryAction(input: Action, agentCommand: (args:
 }
 
 type Intent = { phase: "intent" | "copying" | "bound"; binding: WorkspaceRepositoryBinding; staging: string }
-interface HostOptions { workspace: string; stateRoot: string; runDir: string; perform: (input: Action) => Promise<ActionResult>; authorization?: () => string }
+interface HostOptions { workspace: string; stateRoot: string; runDir: string; perform: (input: Action) => Promise<ActionResult>; authorization?: () => string; syncGit?: RepositoryGitRunner }
 
 /** Root-owned receipt survives controller restarts; archived mirror is untrusted. */
 export class WorkspaceRepositoryHost {
@@ -317,6 +357,22 @@ export class WorkspaceRepositoryHost {
     if (typeof result.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.commit) ||
       typeof result.pushed !== "boolean") throw conflict()
     return { commit: result.commit, pushed: result.pushed }
+  }
+  async syncBranch(binding: WorkspaceRepositoryReceipt, commits: SyncCommits, token?: string, signal?: AbortSignal): Promise<WorkspaceSyncOutcome> {
+    const receipt = this.boundReceipt(binding), intent = this.intent()
+    if (!intent || (token !== undefined && !/^[A-Za-z0-9_]{20,255}$/.test(token))) throw conflict()
+    const input: Action = { action: "sync", workspace: this.options.workspace, staging: intent.staging, binding: receipt, commits }
+    const initial = (await this.options.perform(input)).sync
+    if (initial === "dirty" || initial === "changed") return initial
+    if (initial !== "current") throw conflict()
+    signal?.throwIfAborted()
+    return withSyncBundle(receipt, commits.target, this.options.syncGit ?? syncGit(token), async (bundle) => {
+      if (!bundle) return "changed"
+      signal?.throwIfAborted()
+      const { sync } = await this.options.perform({ ...input, bundle })
+      if (workspaceSyncOutcome(sync)) return sync
+      throw conflict()
+    })
   }
   selection(): WorkspaceRepositoryBinding | undefined { const intent = this.intent(); return intent?.phase === "bound" ? intent.binding : this.requested ?? intent?.binding }
   async prepare(): Promise<WorkspaceRepositoryReceipt> {

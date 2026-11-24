@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { githubTokenRoute, onboardingRoute, type CredentialSettings } from "../src/onboarding-github-token"
 
-const token = `gho_${"a".repeat(36)}`
+const token = `github_pat_${"a".repeat(82)}`
 
 function settings(fail = false) {
   const calls: Array<{ path: string; body?: unknown }> = []
@@ -61,7 +61,9 @@ describe("github token onboarding", () => {
     const delegated: string[] = []
     const fallback = async (request: Request) => { delegated.push(new URL(request.url).pathname); return Response.json({ ok: true }) }
     const parts = (path: string) => ["api", "onboarding", ...path.split("/")]
-    await onboardingRoute({ request: post({ token }), env, url: new URL("https://worker/api/onboarding/github/token"), parts: parts("github/token"), fallback })
+    const refused = await onboardingRoute({ request: post({}), env, url: new URL("https://worker/api/onboarding/github/token"), parts: parts("github/token"), fallback })
+    expect(refused.status).toBe(400)
+    expect(await refused.json()).toMatchObject({ code: "INVALID_GITHUB_TOKEN" })
     await onboardingRoute({ request: new Request("https://worker/api/onboarding/status"), env, url: new URL("https://worker/api/onboarding/status"), parts: parts("status"), fallback })
     expect(delegated).toEqual(["/api/onboarding/status"])
   })

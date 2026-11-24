@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
+import { sendAnswer } from "../web/workspace/work-data"
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
 afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
@@ -49,5 +50,19 @@ describe("workspace API boundary", () => {
     await expect(api("test", "/api/usage")).rejects.toThrow("Check your connection")
     fetchMock.mockResolvedValue(new Response("not-json"))
     await expect(api("test", "/api/usage")).rejects.toThrow("unreadable response")
+  })
+
+  test("sends a turn-checked answer and distinguishes acknowledgement from a stale request", async () => {
+    const question = { kind: "permission" as const, id: "permission/1", prompt: "Run checks", options: [], turnID: "turn_2" }
+    fetchMock = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ error: "foreign_turn" }, { status: 409 }))
+    await expect(sendAnswer("test", "work:1", question, { decision: "once" })).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/conversations/work%3A1/questions/permission%2F1", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ decision: "once", turnID: "turn_2" }),
+    }))
+    await expect(sendAnswer("test", "work:1", question, { decision: "once" })).rejects.toMatchObject({
+      status: 409, message: "foreign_turn",
+    })
   })
 })

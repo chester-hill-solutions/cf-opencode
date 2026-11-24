@@ -3,6 +3,9 @@
  *
  * Usage:
  *   cf-opencode submit --conversation <key> --text <text> [--key <idempotency>] [--delivery queue|steer|interrupt]
+ *   cf-opencode review --conversation <key>
+ *   cf-opencode revise --conversation <key> --key <idempotency> --text <feedback> --binding <id> --base <sha> --commit <sha> --tree <sha> --remote-head <sha|absent>
+ *   cf-opencode turns --conversation <key>
  *   cf-opencode status  --conversation <key> --turn <id>
  *   cf-opencode wait    --conversation <key> --turn <id> [--timeout 45]
  *   cf-opencode read    --conversation <key> --turn <id>
@@ -70,6 +73,19 @@ function submitCommand(api: CliClient, conversation: string, flags: Options): Pr
   })
 }
 
+function workspaceCommand(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
+  if (command === "review") return api.review(conversation)
+  if (command !== "revise") throw new Error(`unknown command: ${command}`)
+  const remoteHead = required(flags, "remote-head")
+  return api.revise(conversation, {
+    text: required(flags, "text"), idempotencyKey: required(flags, "key"),
+    revision: {
+      bindingID: required(flags, "binding"), base: required(flags, "base"), commit: required(flags, "commit"),
+      tree: required(flags, "tree"), remoteHead: remoteHead === "absent" ? null : remoteHead,
+    },
+  })
+}
+
 function answerCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
   const decision = optional(flags, "decision")
   const answer = optional(flags, "answer")
@@ -96,13 +112,14 @@ async function waitCommand(api: CliClient, conversation: string, flags: Options)
 function dispatch(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
   switch (command) {
     case "submit": return submitCommand(api, conversation, flags)
+    case "turns": return api.turns(conversation)
     case "status": return api.status(conversation, required(flags, "turn"))
     case "read": return api.reply(conversation, required(flags, "turn"))
     case "cancel": return api.cancel(conversation, required(flags, "turn"))
     case "questions": return api.questions(conversation)
     case "answer": return answerCommand(api, conversation, flags)
     case "wait": return waitCommand(api, conversation, flags)
-    default: throw new Error(`unknown command: ${command}`)
+    default: return workspaceCommand(api, command, conversation, flags)
   }
 }
 

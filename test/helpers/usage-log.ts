@@ -30,6 +30,8 @@ interface UsageLogItem {
   data: Record<string, unknown>
 }
 
+const executionReasons: Partial<Record<NonNullable<UsageLogOptions["execution"]>, string>> = { interrupted: "user" }
+
 export function usageLogResponse(
   request: Request | string | URL,
   sessionID: string,
@@ -126,7 +128,7 @@ export function usageLogResponse(
       created: lastTime + 1,
       type: `session.execution.${execution}`,
       durable: { aggregateID: sessionID, seq, version: 1 },
-      data: { sessionID },
+      data: { sessionID, reason: executionReasons[execution] },
     })
   }
   const replay = items.filter((item) => item.durable.seq > after)

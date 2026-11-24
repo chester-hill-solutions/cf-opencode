@@ -23,6 +23,9 @@ export interface FormField {
   required?: boolean
   hidden?: boolean
   options?: FormOption[]
+  custom?: boolean
+  when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[]
+  default?: FormValue
   minimum?: number | "Infinity" | "-Infinity" | "NaN"
   maximum?: number | "Infinity" | "-Infinity" | "NaN"
   minItems?: number

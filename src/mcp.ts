@@ -2,7 +2,8 @@ import { z } from "zod"
 import type { StatelessMcpHandler } from "agents/mcp"
 import { McpServer } from "@modelcontextprotocol/server"
 import type { Env } from "./env"
-import { conversationStub } from "./worker-routes"
+import { conversationStub, KEY_PATTERN } from "./worker-routes"
+import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
 
 /**
  * R1-4e: an opt-in MCP connector so another agent can offload a turn here.
@@ -89,6 +90,14 @@ function server(): McpServer {
   const env = bound
   if (!env) throw new Error("MCP environment is not bound")
   const mcp = new McpServer({ name: "cf-opencode", version: "1.0.0" })
+
+  mcp.registerTool("preview_github_review", {
+    title: "Preview GitHub review conditions",
+    description: "Check a pull request in the repository selected in Work against the proposed reviewer, target branch, and labels. Returns its exact head and the match reason.",
+    annotations: { readOnlyHint: true },
+    inputSchema: githubReviewPreviewInput.extend({ conversation: conversation.regex(KEY_PATTERN) }),
+    outputSchema: githubReviewPreviewOutput,
+  }, async ({ conversation: key, ...input }) => structured(await call(env, key, GITHUB_REVIEW_PREVIEW_PATH, input)))
 
   mcp.registerTool("submit", {
     title: "Submit a turn",

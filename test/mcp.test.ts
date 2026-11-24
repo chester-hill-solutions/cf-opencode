@@ -50,7 +50,7 @@ describe("MCP connector", () => {
     ) as Promise<Response>)
     const body = await response.text()
     expect(response.status).toBe(200)
-    for (const name of ["submit", "status", "wait", "read", "cancel", "questions", "answer"]) {
+    for (const name of ["submit", "status", "wait", "read", "cancel", "questions", "answer", "preview_github_review"]) {
       expect(body).toContain(`"${name}"`)
     }
   }, 15_000)

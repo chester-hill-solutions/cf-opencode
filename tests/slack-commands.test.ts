@@ -59,7 +59,8 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("!leave")
     expect(replies[0]).toContain("queue while a turn is active")
     expect(replies[0]).toContain("!steer <text>")
-    expect(replies[0]).toContain("clear queued follow-ups")
+    expect(replies[0]).toContain("interrupt the active turn and keep queued follow-ups")
+    expect(replies[0]).toContain("When idle, clear the queue")
     expect(replies[0]).toContain("!stop <text>")
     expect(replies[0]).toContain("Workspace first")
     expect(replies[0]).toContain("repository is optional")
@@ -218,7 +219,7 @@ describe("handleSlackCommand", () => {
     expect(replies[1]).toContain("Guidance added")
   })
 
-  test("stop clears queued follow-ups by default and delegates explicit follow-up text", async () => {
+  test("stop delegates bare and explicit follow-up requests", async () => {
     const { service, calls } = fake()
     await handleSlackCommand("!stop", service)
     await handleSlackCommand("!stop   continue with the summary  ", service)
@@ -307,6 +308,8 @@ describe("harness-first commands with no execution", () => {
     const f = cold({
       getState: async () => ({
         sessionID: "ses_current", phase: "idle", modelOverride: "p/chat-b",
+        lastProgress: { turnID: "turn_stop", kind: "stop_confirmed", observedAt: 1760000000000 },
+        attention: "settlement",
         queue: [{ id: "q1", text: "queued follow-up" }],
       }),
     })
@@ -314,6 +317,8 @@ describe("harness-first commands with no execution", () => {
     expect(f.replies[0]).toContain("Runtime: cold (harness mode)")
     expect(f.replies[0]).toContain("Session `ses_current`")
     expect(f.replies[0]).toContain("Phase: idle")
+    expect(f.replies[0]).toContain("Last progress: Interruption confirmed")
+    expect(f.replies[0]).toContain("The usage hold remains active.")
     expect(f.replies[0]).toContain("Model: `p/chat-b`")
     expect(f.replies[0]).toContain("1 message queued")
     expect(f.replies[0]).toContain("not shown while it is cold")

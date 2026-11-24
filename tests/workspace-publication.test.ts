@@ -3,6 +3,7 @@ import {
   ensureDraftPullRequest,
   parsePublicationRequest,
   parsePublicationReceipt,
+  readWorkspaceRemoteHead,
   repositoryIdentity,
   WorkspacePublicationError,
 } from "../src/workspace-publication"
@@ -97,5 +98,66 @@ describe("draft pull request", () => {
     const fetcher = (async () => json({ message: "nope" }, 403)) as unknown as typeof fetch
     await expect(ensureDraftPullRequest({ repository, branch: "b", baseBranch: "main", title: "t", body: "b", token, fetcher }))
       .rejects.toBeInstanceOf(WorkspacePublicationError)
+  })
+})
+
+describe("remote working branch", () => {
+  const branch = "aboiteau/task"
+  const sha = "a".repeat(40)
+  const reference = { ref: `refs/heads/${branch}`, object: { type: "commit", sha } }
+  const longer = { ...reference, ref: `${reference.ref}-later` }
+
+  function advertised(...refs: string[]) {
+    const packet = (line: string) => (4 + new TextEncoder().encode(line).length).toString(16).padStart(4, "0") + line
+    return "001e# service=git-upload-pack\n0000" + packet(`${sha} HEAD\0multi_ack\n`) +
+      refs.map(ref => packet(`${sha} ${ref}\n`)).join("") + "0000"
+  }
+  const gitReply = (body: string) => new Response(body, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } })
+
+  test("reads the exact slash-named ref with the configured credential", async () => {
+    const fetcher = (async (url: Request | string | URL, init?: RequestInit) => {
+      expect(String(url)).toBe("https://api.github.com/repos/chester-hill-solutions/callcaster/git/matching-refs/heads/aboiteau%2Ftask")
+      expect(init?.method).toBe("GET")
+      expect(init?.redirect).toBe("manual")
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${token}`)
+      expect(new Headers(init?.headers).get("cache-control")).toBe("no-cache")
+      return json([longer, reference])
+    }) as typeof fetch
+    expect(await readWorkspaceRemoteHead({ repository, branch, token, fetcher })).toBe(sha)
+  })
+
+  test("reads the exact public Git ref and confirms absence even when a longer ref shares its prefix", async () => {
+    const fetcher = (body: string) => (async (url: Request | string | URL, init?: RequestInit) => {
+      expect(String(url)).toBe("https://github.com/chester-hill-solutions/callcaster.git/info/refs?service=git-upload-pack")
+      expect(new Headers(init?.headers).has("authorization")).toBe(false)
+      expect(init?.redirect).toBe("manual")
+      return gitReply(body)
+    }) as typeof fetch
+    expect(await readWorkspaceRemoteHead({ repository, branch, fetcher: fetcher(advertised("refs/heads/café", longer.ref, reference.ref)) })).toBe(sha)
+    expect(await readWorkspaceRemoteHead({ repository, branch, fetcher: fetcher(advertised(longer.ref)) })).toBeNull()
+  })
+
+  test("refuses truncated, duplicate, oversized and non-Git public advertisements", async () => {
+    for (const response of [
+      gitReply(advertised(reference.ref).slice(0, -4)), gitReply(advertised(reference.ref, reference.ref)),
+      gitReply(advertised(reference.ref) + "x".repeat(512 * 1024)), gitReply("no service marker"), json([], 404),
+    ]) {
+      const fetcher = (async () => response) as unknown as typeof fetch
+      await expect(readWorkspaceRemoteHead({ repository, branch, fetcher })).rejects.toBeInstanceOf(WorkspacePublicationError)
+    }
+  })
+
+  test("refuses inaccessible, incomplete and malformed lookups", async () => {
+    for (const response of [
+      json([], 404), json([], 403), json([], 206),
+      Response.json([], { headers: { link: '<https://api.github.com/test?page=2>; rel="next"' } }),
+      json({ ref: reference }), json([reference, reference]),
+      json([{ ...reference, ref: "refs/heads/another" }]),
+      json([{ ...reference, object: { type: "tag", sha } }]),
+      json([{ ...reference, object: { type: "commit", sha: "short" } }]),
+    ]) {
+      const fetcher = (async () => response) as unknown as typeof fetch
+      await expect(readWorkspaceRemoteHead({ repository, branch, token, fetcher })).rejects.toBeInstanceOf(WorkspacePublicationError)
+    }
   })
 })

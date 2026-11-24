@@ -1,0 +1,19 @@
+# Live workspace revision qualification
+
+On November 23, 2026, Aboiteau completed one revision of a live public draft PR on an isolated Cloudflare Worker. The fixture contains three synthetic files. The PR remained open on `codex/revision-canary` with `main` as its base. [Fixture PR #1](https://github.com/chester-hill-solutions/aboiteau-revision-fixture-c1c028/pull/1)
+
+The Worker used a dedicated checkpoint bucket and agent manifest `sha256:875c8b3811cb755455a7f8b3c2683847126024d38f5e430912ce6c4994f81f5f`. Controller restart was observed on Worker version `878749db-bf2b-4a97-a173-603552f280b9`. The accepted revision and fresh check used final Worker version `58042606-da73-46d1-93bb-c5164583ebf5`.
+
+| Step | Observed result |
+| --- | --- |
+| Baseline | An initial turn fast-forwarded to PR head `a5dba760115bd3ca98b8a45d377675d9fb0e8c7d`. Offline check `b338f6fb-1156-4605-ac6d-f78484f74bfc` passed and matched the reviewed head before and after execution. |
+| Controller restart | `POST /recycle?restart=1` returned HTTP 500 when the controller aborted its own request. The next reads observed a cold runtime, the retained repository and session, and the baseline check with unknown freshness. Rewarming produced a new runtime generation and restored the same session, binding, commit, and tree. The baseline again matched the reviewed head. |
+| Independent edit | A separate operator checkout advanced the draft branch to `0c17e47c316756d8e253b4fdcd04999619fed649`. Git ref and PR readbacks confirmed the new tip. A revision against the old review returned `WORKSPACE_REVISION_REMOTE_CHANGED` before prompt dispatch, with unchanged spend and no remaining reservation. |
+| Reconcile and revise | The original session fast-forwarded to the operator commit. Review marked the baseline check `different`. A fresh revision using the operator commit as the expected remote head completed in that session. The revised commit has the operator's commit as its parent and preserves the operator's edit. |
+| Fresh check and PR readback | Check `9358b1c7-36aa-424e-a5a1-68e0fa1578c8` passed both fixture tests on commit `9434433bc5b201aea14a11f6eecc6d662dd91ddf`, tree `06bb023a9cfb3d292bd9f9afa5677308e74b8cb5`. The Docker result confirmed cleanup and matched the deployed head before and after execution. The review marked this export `matches`. The operator reconstructed and rehashed the verified objects, fast-forwarded the existing draft PR, and posted the successful `Aboiteau / exact revision` status on that exact commit. |
+
+The first baseline attempt retained a failed receipt because the checker image omitted the logger imported by the repository-binding module. The rebuilt checker included the module and used immutable image `sha256:fe29180e88ee72f62475523d19b85f048c4caf97b7ca03f56f857d5a6fbc899b` for both passing checks.
+
+The first stale request stopped with `WORKSPACE_REVISION_REMOTE_UNVERIFIED`. An authenticated diagnostic on the isolated Worker confirmed that unauthenticated GitHub REST requests returned HTTP 403 with zero quota at the Worker's egress IP. Public Git smart HTTP returned the exact reference advertisement from the same Worker. The candidate then used bounded Git advertisements for uncredentialed branch reads. The repeated stale request returned the expected conflict, and the temporary diagnostic route was removed. [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) · [Git HTTP reference discovery](https://git-scm.com/docs/http-protocol)
+
+Four model turns ran within the approved five-turn scope. The isolated usage ledger recorded $0.00145827 and no outstanding hold. The qualification budget was set to $0 after the run. The run exercised public branch revision, standalone exact-commit check receipts, and an explicit operator fast-forward. Managed publication, private repositories, and broader release qualification retain their separate gates.

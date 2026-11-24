@@ -11,6 +11,11 @@ Updated: 2026-11-23. Previous planning authorities folded in:
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
+Start with the [current product sequence](#current-product-sequence). The
+[gate ledger](#current-gate-ledger) records release prerequisites, and
+[Agent automations](#agent-automations) defines the schedule and event slices.
+[CLI work submission](#cli-work-submission) defines the next core build slice.
+
 ---
 
 ## 1. How this plan works
@@ -37,10 +42,10 @@ work in a disposable or persistent workspace through a public API or connector.
 Work can start from nothing and remain repository-free; repository integration
 is optional. **OpenCode** remains the execution runtime; the service owns
 admission, persistence, accounting, recovery and upgrades. **Slack** is the first
-connector, not the execution model. **ChatGPT/other AI surfaces** are planned
-first-class *delegation clients*, not execution owners: work and question state
-live in Aboiteau, even when the initiating client closes. The client neither
-owns a local worktree nor acquires implicit access to the user's entire chat.
+connector. Aboiteau keeps work and pending input available when a delegation
+client closes. ChatGPT and other AI surfaces delegate through explicitly selected
+context and an authenticated handle (§5.9). R2-9.7 adds owner-configured agent
+runs on a schedule or when an authorized event matches a saved rule (§5.7.1).
 
 **Comparative position.** The candidate distinction is the integrated operator
 workflow: owned usage holds, settlement/reconciliation, portable encrypted
@@ -175,7 +180,7 @@ These constrain every slice. Breaking one is a regression even if its own tests 
 | I2 | **Dispatch may have happened is recorded before the prompt.** An ambiguous outcome retains the hold; no automatic prompt resend; a confirmed stop does not zero prior spend. |
 | I3 | **Unknown cost is `null`, never zero.** A permanent, visible marker survives restarts, day change, pruning and reset. No TTL reopens a closed unknown. |
 | I4 | **Terminal usage is acknowledged before release.** `settleTurn` is never called while the usage queue is held. Actual, reserved and admitted amounts are reported separately; the $0.10 estimate is not a provider cap and accounting is not billing-grade. |
-| I5 | **One active turn plus a durable, bounded FIFO queue.** The Lifecycle queue (standalone: transactional jobs table) holds internal wake intents only — no provider job engine or parallel turn dispatch. Messages default to `queue`; `steer` belongs to the active turn; `interrupt` is explicit and settles before the follow-up. `singleflight` is not a side-effect lock. |
+| I5 | **One active turn plus a durable, bounded FIFO queue.** The Lifecycle queue (standalone: transactional jobs table) holds internal wake intents. User-configured automations create ordinary turn requests through the same admission path (§5.7.1). Messages default to `queue`; `steer` belongs to the active turn; `interrupt` is explicit and settles before the follow-up. `singleflight` is not a side-effect lock. |
 | I6 | **Recovery restores files and history, not process memory.** A checkpoint proves persisted bytes; it never implies resumed processes, replayed external effects or zero spend. |
 | I7 | **Idempotency is bounded, not exactly-once.** 200 claims plus a 24 h tombstone are dedupe bookkeeping. A public turn record is bounded status, not a permanent receipt or a provider-success guarantee. |
 | I8 | **Isolation claims require OS/network proof.** Permission-pattern strings are UX guardrails. No G1 or multi-tenant claim from glob rules, a single-tenant deployment or a local mock. |
@@ -185,7 +190,10 @@ These constrain every slice. Breaking one is a regression even if its own tests 
 | I12 | **Operator reconciliation is separate and privileged.** Not available through Slack or ordinary connectors; evidence-digested, quiescence-proven and permanently recorded. |
 | I13 | **Delegation is a scoped, explicit handoff, not shared authority.** Caller-provided context, source references and permissions are authenticated and provenance-tagged; never infer full chat access, mirror secrets into agent files, create an enduring client-local worktree, or allow cross-client answers without the run owner's authorization. Remote execution, notifications and publication have separate consent boundaries. |
 
-## 4. Current state — 2026-11-14
+## 4. Evidence and gate status
+
+The November 14–15 platform receipts below describe their tested revisions.
+For November 23 workspace and Review qualification, see §5.7.
 
 ### 4.1 What is verified
 
@@ -309,7 +317,7 @@ supporting receipts do not schedule separate work.
 |---|---|---|---|---|
 | **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staging rehearsal; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout | platform + operator |
 | **G1** | Do credential, egress and strict tenant boundaries hold, including resolver outages and repository-controlled probes? | **OPEN** | R1-3 deployed lifecycle proof; R1-5/6/8 strict identity, scoped keys, quotas; R1-7a/7/9 real-container egress and cross-tenant enforcement; [R0-19 confirms current exposure](evidence/r0-19-2026-11-14.json) | security + platform |
-| **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | R1-4a sign-off and implementation; R0-22 timeout policy reflected in R1-4b status/cancellation; R1-4b neutral interactions; R1-4c reference-client conformance | API + connector |
+| **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | R1-4a sign-off and broader deployed verification of neutral interactions, timeout, cancellation and reconnect. The isolated run verified Work and CLI progress recovery and the first Slack stop after restart. See §5.3 and §5.7 | API + connector |
 | **G2** | Can five external teams install in their own accounts, integrate, repeat work, and upgrade/restore without builder intervention? | **NOT STARTED** | C0 investment decision before W5/pilot expansion; R2-2/3/4/6/7/8; R2-9; five pilots including one independent public-API repo-to-draft-PR integration | pilot owner |
 | **G3** | Before broad R3 investment, do pilot workloads demonstrate a need for specific image, size, workspace or network changes? | **NO DEMAND EVIDENCE** | Recorded blocked workloads from pilots or controlled observations | product owner |
 
@@ -346,14 +354,15 @@ does not require a competitive win. Independent correctness fixes, scoped
 credential enforcement, qualified storage rehearsals and public-contract work
 continue; benchmarking must not delay repair of a demonstrated defect.
 
-## 5. Next steps — one ordered queue
+## 5. Delivery sequence
 
-Waves express priority and prerequisites, not a serial calendar. W0 starts now.
-W1 and W2 may overlap where their dependencies allow. W4 efficiency evidence runs
-alongside W1–W3 but closes no product gate. W5 expansion waits for C0 + G1 + G1-C;
-independent design, fixtures and security checks can proceed.
+§5.1 records the foundation and release prerequisites. §5.3 gives the current
+product execution order. Foundation waves may overlap where their dependencies
+allow. Broad W5 expansion retains C0, G1 and G1-C as prerequisites. Independent
+design, isolated qualification and security checks can proceed within their
+approved scope.
 
-### 5.1 Queue
+### 5.1 Foundation and release waves
 
 | Wave | ID | Work | Size | Depends | Done when |
 |---|---|---|---|---|---|
@@ -386,7 +395,7 @@ independent design, fixtures and security checks can proceed.
 | **W3** | **R1-4c** | Reference CLI and non-Slack conformance | M | R1-4b | CLI uses only public HTTP/SSE, no Slack credentials, passes submit/follow-up/retry/question/permission/cancel/reconnect/restart/recovery cases against shared fixtures |
 | **W3** | **R1-4d** | Re-scope protected extraction | S | R1-4c | Audit-24 extraction is either closed as consumed by the lifecycle refactor or limited to a demonstrated seam; no speculative backend interfaces |
 | **W3** | **R1-4e** | Opt-in MCP connector for agent offload | M | R1-4b | `MCP_ENABLED` (default off) with `MCP_TOKEN ?? API_TOKEN`; Streamable HTTP at `/mcp`; a stateless `createMcpHandler` server with tools `submit`/`status`/`wait`/`read`/`cancel`/`questions`/`answer` reusing the public contract through the client shared with R1-4c; `submit` returns a turn immediately and `wait` is bounded; no credential, digest, queue id, R2 key or reservation id in any tool result; shared conformance fixtures; the route is added outside `handleApi` so the lint ratchet does not grow |
-| **W3** | **R1-4f** | Structured AI-surface delegation and portable return handle | M | R1-4e; R1-4b interaction parity; design alignment with R2-9 | Explicit scoped handoff (goal, relevant context with provenance, repo/base if authorized, constraints, acceptance, allowed actions, publication policy); returns an authenticated Aboiteau conversation/turn/workspace reference immediately, not a long-running MCP call. Same handle supports resume/questions/review from another authorized client; retry cannot double-dispatch; no local worktree and no implicit chat-history transfer. See §5.9 |
+| **W3** | **R1-4f** | Structured work submission and portable return handle | M slices | R1-4a/b/c/e and R2-9 repository binding | Start with a Markdown file, durable per-turn model selection, then GitHub issue input (§5.7.2). Carry selected context, scoped authority and acceptance criteria through the shared CLI and MCP contract, and return an authenticated conversation and turn handle that another authorized client can resume (§5.9). |
 | **W3** | **R1-4g** | ChatGPT personal plugin + delegation skill | M | R1-4f; current R1-4e pilot for operator-only proof; per-account OAuth/scopes before external use (R1-5/6, G1) | Install/connect on supported ChatGPT/Codex plugin surface, invoke a natural-language offload, inspect its run, answer a question and retrieve a result. Model must present the delegated context and authorization boundary truthfully. Package standard MCP connection + skill; no extra task engine. See §5.9 |
 | **W3** | **R1-4h** | Optional event-triggered callback for pending input/completion | M | R1-4g; durable event state and scoped authorization | MCP Events opt-in subscriptions filter by owned run, persist/recover, verify signed HTTPS callback and replay/retry safely; notify supported Work/cloud or dot conversations only, without claiming arbitrary ChatGPT-chat injection. Existing questions/answer is always available when no subscription exists. See §5.9 |
 | **W4** | **SL-1.2/1.5** | Turn, memory and cost evidence; 2 vs 3 GiB decision | M | — | Turn latency and RSS on a representative repo; cost per active hour; OOM alert; chosen default recorded |
@@ -397,6 +406,7 @@ independent design, fixtures and security checks can proceed.
 | **W4** | **SL-5.x** | Bounded Computer spike | L | C0, SL-A, SL-6.1 | Gate SL-C evidence: workerd host boots, bundle fits, file ops measured, no credential/token leak, gap report; then stop or continue to SL-D |
 | **W5** | **R2-2/3/4** | Own-account bootstrap, install, minimal operator view | M slices | C0, G1 + G1-C | Scoped key bootstrap; prerequisite diagnostics → repo/provider → verified task; active work/recovery/held usage/limits/revocation visible without source imports |
 | **W5** | **R2-9** | General disposable/persistent workspace → optional repository, tested branch and draft PR | M slices | C0, R0-15, G1, G1-C | General work starts without Git; persistent/disposable selection, naming, promotion and safe explicit discard; repo/base optional, with public/private scoped clone/fetch/push and draft-PR creation; checks and commit recorded; restart/retry reconciles publication without duplicate PRs; HTTP/Slack parity; caller receives review/check evidence, patch/PR URL and can request a checked revision. See §5.2 and §5.7 |
+| **W5** | **R2-9.7** | Owner-configured agent automations | M slices | Hosted Actionable Status for daily runs. Scoped event source and exact-head verification for GitHub. W5 release gates apply | Daily schedules first, then conditional PR review requests. Add cron and other webhook sources through the same rule and admission path. See §5.7.1 |
 | **W5** | **R2-10** | ChatGPT extension panel and workspace list (optional UI) | M | R1-4g; G1 before multi-user rollout; R2-9 review output for full diff/PR | An authorized user can open an Aboiteau run beside their conversation or from a sidebar, see active/blocked/review states, answer a pending question and open the scoped artifact; no new backend lifecycle or mandatory UI for MCP-only clients. See §5.9 |
 | **W5** | **R2-6/7/8** | Operating measurements, security review, install/upgrade guide | M | R1-8, R1-7 | Cost/intervention baseline; no critical security findings; versioned install/upgrade/rollback/export/restore runbook with pilot attempts |
 | **W5** | **R2-1/R2-5** | Optional Slack OAuth install; tenant export/removal | M | R1-5, R1-6; demand-sequenced | Per-workspace install/uninstall if demanded; invite/remove/export/delete tenant with checkpoints; not a core onboarding prerequisite |
@@ -443,7 +453,8 @@ hold, emit a steer event; if idle/settling return `no_active_turn` (Slack
 guidance). Interrupt: call `session.interrupt({resume:false})`, keep the
 interrupted hold until normal settlement, fence the follow-up behind settlement,
 and never duplicate on ambiguity. Slack: normal messages queue; `!steer <text>`;
-`!stop` interrupts and clears; `!stop <text>` replaces the queue with the
+`!stop` interrupts the active turn and preserves its queue. An idle `!stop`
+clears the queue. `!stop <text>` replaces the queue with the
 follow-up; `!status` shows depth and head. HTTP preserves existing entries by
 default and takes an explicit `replaceQueue` when desired. Always pass OpenCode's
 `delivery`; its default is `steer`. Tests: FIFO across restart, full-queue
@@ -696,7 +707,7 @@ MCP must still pass that gate.
 
 **R0-15 — one storage cutover, on the current artifacts.**
 Re-state provenance: all earlier C1/C2 evidence used Stow 0.3.7 and `standard-1`;
-the current image pins Stow 0.4.0 and the custom shape. Re-run the split
+the controller Dockerfile pins Stow 0.4.3 and the custom shape. Re-run the split
 checkpoint/restore and Cloudflare/R2 cold recovery on the current pair. Complete
 the recovery inventory: natural and escaped/reserved keys, object metadata,
 unfinished multipart, background-writer consistency, registry identity. For each,
@@ -785,18 +796,18 @@ prerequisite. [Live receipts, source identities and limits](evidence/workspace-r
 [workspace usage](runbooks/workspace-first.md). Broad product/security/runtime
 gates remain open.
 
-**Branch publication — IMPLEMENTED, NOT YET LIVE-QUALIFIED (2026-11-18).**
+**Branch publication — LIVE-QUALIFIED ON AN ISOLATED PRIVATE DRAFT (2026-11-23).**
 A bound workspace pushes its working branch and opens a draft pull request as one
 operation: `POST /api/conversations/:key/workspace/publish` and `!publish
 [title]`. The container verifies the bound checkout, refuses a branch with no
 commits beyond the base, and pushes without force using the stored GitHub token
 as a one-shot HTTP header (never in `.git/config`); the Durable Object opens the
-draft through the GitHub API and stores a receipt keyed by the caller's request
-ID, so a retry returns the first pull request and an existing open head is
-reused. Slack and HTTP share the operation. Not live-qualified: the deployment's
-GitHub credential is still pre-v2 ciphertext and must be reconnected before a
-real push/PR run, and no pilot has exercised the path. Merging, review acceptance
-and caller-requested revision checks remain open.
+draft through the GitHub API and stores the latest receipt with the caller's
+request ID. A matching retry replays that receipt, and further publications reuse
+the branch's open PR. Slack and HTTP share the operation. The isolated HTTP run created a
+private draft, replayed its receipt across a controller restart, and updated the
+same draft to the exact checked revision. Production and Slack qualification,
+merging and review acceptance remain open. [Live evidence](evidence/workspace-private-publication-live-2026-11-23.md)
 
 **Workspace first — IMPLEMENTED FOR THE INTERNAL CANARY (2026-11-15).**
 The thread owns a general workspace independently of repository membership. A
@@ -1016,17 +1027,14 @@ review/revision or publication, and closes no G0/G1/G1-C/C0 gate.
 User outcome: **choose repo → choose base branch → create working branch → make
 and test changes → publish draft PR → receive URL**. Implement the smallest
 supported GitHub workflow before external pilots. Design, fixtures and contract
-work can start alongside earlier waves; live credential-bearing publication
-depends on C0, R0-15, G1 and G1-C. This does not displace the current correctness,
-storage and credential-boundary queue.
+work can start alongside earlier waves. Production credential-bearing
+publication depends on C0, R0-15, G1 and G1-C.
 
-Remaining gap: `HarnessSettings.workspaceRepo/workspaceBranch` remain legacy
-global defaults; the new opt-in binding snapshots defaults once and overrides
-them for its task. The legacy path shallow-clones the configured branch and
-wires its saved GitHub token only into that clone. Bound public checkout uses a
-separate credential-free Git path. The image does not install `gh`; there is no
-first-class scoped authenticated push/draft-PR operation. Local clone/binding
-proof and shell permission prompts do not prove the complete workflow.
+The opt-in binding snapshots legacy repository defaults once. Isolated hosted
+runs verified revision on public and private drafts, managed private publication,
+and private sync with a fresh exact-tree check after restart. The remaining work
+includes deployed patch handoff, live Slack invocation, and production
+credential and tenancy enforcement. See the evidence and acceptance in §5.7.
 
 Deliver in these bounded slices:
 
@@ -1076,12 +1084,46 @@ configurability, not the product default. Treat the Computer spike as a bounded
 experiment behind C0, SL-A and SL-6.1, with the current container path retained as
 fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recovery.
 
-### 5.3 Start here — this week
+<a id="current-product-sequence"></a>
+### 5.3 Current product sequence — 2026-11-23
 
-Items 1–6 retain completed local evidence and outstanding rollout obligations.
-R0-21 and R0-22 need deployed verification; native CI is recorded in the batch
-receipt. R0-22's policy is confirmed as observe-and-alert with manual stop.
-Independent R0-15 rehearsal work can continue alongside these.
+1. **Actionable Status restart qualification verified.** The isolated `cf`
+   deployment retained Work and CLI progress through restart. The first Slack
+   `!stop` registered while reconnecting and preserved the existing queue entry
+   and usage hold. The pending stop settled and the same queued turn completed
+   in the same session with one Slack reply. A later run verified that
+   interrupted partial text stays in turn history and out of Slack delivery.
+   The Slack status test also verified that the original card changed in place
+   from **Stop requested** to **Stopped** and only the queued answer posted.
+   [Progress recovery](evidence/workspace-actionable-status-live-2026-11-23.md) ·
+   [First-stop qualification](evidence/workspace-stop-reconnect-live-2026-11-23.md) ·
+   [Slack reply qualification](evidence/workspace-slack-final-reply-live-2026-11-23.md).
+2. **Daily agent runs are verified on the isolated Worker (R2-9.7a).** The
+   Conversation alarm admitted one due report after a restart. Work and Codex
+   MCP both read the resulting turn. [Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
+3. **Conditional PR review runs (R2-9.7b) have local restart evidence.** Signed
+   event replay through a controller restart produced one report and one settled
+   reservation in Workerd. Hosted qualification on public and private fixtures
+   remains in R2-9.7b.5. The signed GitHub issue trigger for harness feedback is
+   implemented as an opt-in workflow under R2-9.7c, with hosted qualification
+   pending. See §5.7.1 for remaining gates.
+4. **Make live dispatches actionable (R1-4b/c/e).** CivicSignal exposed missed
+   permission requests and repeated routine approvals. Start with turn-scoped
+   `status` and `wait` that surface pending input, then qualify scoped approvals
+   and the hosted submit and reconnect paths. [Dispatch friction](#dispatch-friction).
+5. **CLI work submission (R1-4f) is the next submission build.** Submit a Markdown work
+   order to a repository-bound conversation and select the model for that turn.
+   Qualify queued execution through a controller restart and a deployment
+   default change. Add GitHub issue input after the core submission path passes.
+   [CLI work submission](#cli-work-submission).
+
+The foundation work in §5.1 and owned-host work in §5.6 continue alongside these
+slices. Use §4.3 for release gates and §5.7 for remaining product acceptance.
+
+#### Foundation checkpoint — 2026-11-14/15
+
+This dated checkpoint records completed work and outstanding rollout checks
+from the batch below.
 
 1. **R0-17 — DONE locally**: reproduced both Slack post failures, fixed delivery
    isolation/backoff and passed the integrated gate. [Receipt](evidence/w0-correctness-2026-11-14.md).
@@ -1121,15 +1163,13 @@ Independent R0-15 rehearsal work can continue alongside these.
    budget. Matched-stratum equivalence and C0/G0 remain open; no backend cutover.
    Keep completed R0-20/R0-21 parity evidence. Complete C0 before optional backend
    or broad W5/R3 expansion.
-9. **R1-4a**: circulate the seven decisions (including the delivery model) for
-   API/product sign-off. No code until they are locked.
+9. **R1-4a**: API/product sign-off on the seven decisions remains open in the
+   G1-C ledger. [Decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock).
 
-### 5.4 Active orchestrated batch — 2026-11-14
+### 5.4 Correctness and workflow batch — 2026-11-14
 
-**Mission.** Deliver a substantial correctness and workflow slice using the
-existing engine: durable multi-message delivery, truthful timeout/budget status,
-and a ready encrypted account-seed rehearsal. This section executes the queue
-above; it is not a second planning authority.
+**Scope.** The batch covered durable multi-message delivery, timeout and budget
+status, and preparation for the encrypted account-seed rehearsal.
 
 **Verified outcome.** Implementation and cross-owner review are complete. The user
 confirmed observe-and-alert with manual stop as the timeout policy. FIFO,
@@ -1190,7 +1230,7 @@ release script is permission to deploy production. Never roll old singleton-only
 code back onto a queue with multiple entries: preserve/export or drain it first.
 Keep schema/retry migration limits and remaining R0-15/G1/G1-C/G2 gates open.
 
-### 5.5 Active credential-proxy slice — R1-7a
+### 5.5 Credential-proxy feasibility — R1-7a
 
 **Mission.** Implement one usable provider boundary and a disposable native
 qualification path: OpenCode uses a scoped proxy token, while the upstream key
@@ -1333,7 +1373,7 @@ an independent virtual filesystem cannot become a second writable source.
 | Wrangler build/deploy/config | Our release manifest, installer, schema migrations, systemd units and health/upgrade/restore commands | Fresh-host install, restart, upgrade and matched-data backout repeatable; no dependency on Wrangler at standalone runtime |
 | Logs/traces/analytics | Our versioned correlated trace records, local query/export, private SQLite index + encrypted Stow bundles; journald logs and optional OTLP export | Operator can inspect/export offline without a vendor account; trace context survives queued work/restart; content/retention/access explicit; loss of diagnostic telemetry cannot lose authoritative usage/receipts |
 | Rate-limit binding | Our authenticated-principal limiter; SQL-backed admission/quotas remain authoritative | Stable 429 contract, bounded limiter memory, restart behavior recorded; do not trust client-supplied forwarding headers; no platform DDoS-equivalence claim |
-| Cron Triggers | Our persisted maintenance jobs; systemd timer can trigger an extra overdue sweep | Missed-run/coalescing policy explicit; no duplicate alert/maintenance effects or dependence on continuously alive process timers |
+| Cron Triggers | Persisted maintenance jobs and R2-9.7 schedule occurrences. A systemd timer can wake an overdue sweep. | Explicit missed-run policy and one durable effect per alert, maintenance operation, or admitted occurrence |
 
 **Ownership and persistence rules.**
 
@@ -1666,11 +1706,12 @@ Do not start with a broad file move or a Cloudflare-shaped API emulation.
 
 ### 5.7 Product usefulness — complete the coding job
 
-**Assessment (2026-11-15).** Portability, owned traces and optional contribution
-enable the product. The next user-facing outcome remains R2-9: a request becomes
-a checked change that a person can review and continue. That workflow is already
-planned; refine its readiness, verification and revision acceptance below. These
-are product hypotheses, not observed demand or implemented capabilities.
+**Product status (2026-11-23).** R2-9 turns a work request into a checked change
+that a person can review and continue. Isolated hosted runs qualified revision,
+private publication and branch sync. Patch handoff has local coverage. Hosted
+Actionable Status verified progress recovery, stop during runtime reconnection,
+and live Slack delivery. The isolated daily run is qualified. See §5.3 for the
+next CLI build and the remaining hosted automation work.
 
 **Target experience.** Connect a repo, prove the environment ready, describe the
 outcome and checks, work on an isolated branch, inspect the result/evidence, then
@@ -1681,27 +1722,36 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 | Priority / parent work | Existing coverage | Missing acceptance to add |
 |---|---|---|
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General workspaces can start without a repository and carry requested work into child checkouts through agent tools; file/Git/session cold recovery and unbound Slack admission are verified in the internal canary. Read-only preflight and opt-in public root binding remain implemented; local sequential proofs and internal canary warm/cold binding/restore passed. Provider onboarding/legacy clone exist; private credential boundaries, setup and broader deployed qualification remain open | Extend readiness with approved setup/check commands and required services/network. Run authorized setup without service credentials, distinguish broken baseline from task regression, and invalidate caches by repo/lockfile/image identity. Measure ready-to-work time including clone/setup, not only VM boot; initial bound clone currently retrieves the selected branch's history. |
-| **2 — Completion criteria (R1-4, R2-9)** | Public task repo/base/working-branch binding, messages and interactions exist; complete turn/status contracts remain planned | Add requested outcome, checks, constraints and publication authority to the bound task. Ask focused questions when needed; support investigation/plan before edits when requested. Use existing conversation/turn records. Results distinguish completed, partial, blocked and unverified work. |
-| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable intent, owned offline checker, separately authenticated service completion and durable Slack results implemented and verified in the internal canary. Warm-only export avoids ordinary preparation. HEAD stale/unknown and unverified worktree remain explicit; the approved login collector is running, with Mac/Docker availability required | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
-| **4 — Review/local handoff (R2-9, R1-4c)** | PR URL and reference client are planned | Deliver base/head, focused diff/patch, rationale, checks, unfinished criteria/risks, cost/unknown usage and trace ID. Export a patch for a matching clean checkout; refuse dirty/base-conflicting application. Publication stays explicit. No in-app Git review platform required. |
-| **5 — Requested revision (extend R2-9)** | Continuing sessions and publication reconciliation exist or are planned | Accept feedback against the same branch/PR, preserve context and produce a newly checked revision. Check remote head before writes; surface conflicting human edits. Feed authorized/deduplicated follow-ups through existing admission. No force-push, merge or unlimited self-repair loop. |
-| **6 — Actionable status (R1-4b/c, R2-4, PORT traces)** | Queue, question/permission and recovery pieces exist; non-Slack parity is open | Show activity, last meaningful progress, blocker/waiting input, known/reserved/unknown spend and resume/stop action. Preserve work through steering and distinguish stop requested/observed/settled. Retain the user-confirmed observe-and-alert policy; no hidden automatic stop or hard-cap claim. |
+| **2 — Completion criteria (R1-4, R2-9)** | Public task repository binding, turn reads and typed interactions exist. CLI `submit --text` accepts a full work order. Stable caller-contract sign-off and deployed conformance remain open under G1-C. | Add direct file input and a persisted per-turn model in R1-4f. Carry requested outcomes, checks and constraints in the work order and keep publication authority explicit. Use the existing conversation and turn records to track completed, partial, blocked and unverified work. |
+| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable check intent, offline collector and authenticated completion are implemented. The private fixture has a passing hosted Review receipt. This repository's full-tree collector run passed locally against its live draft head, with hosted export verified independently. Stale and unknown input remain visible in Review. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
+| **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, recorded acceptance criteria, cost and trace ID. Qualify the handoff on a deployed runtime. Publication stays explicit. |
+| **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
+| **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | **Hosted restart and first stop during reconnection verified on this repository.** Work and CLI kept the exact progress timestamp. The first `!stop` preserved the waiting turn and hold through reconnect and settlement. The pre-queued turn completed and Slack delivered one follow-up reply. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted queue and stop receipt](evidence/workspace-stop-reconnect-live-2026-11-23.md) | Surface pending input on the exact turn in CLI and MCP. Qualify live Slack button-answer routing and steering consumption separately. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
+| **8 — Agent automations (R2-9.7)** | The service has operational cron, durable conversation jobs, and signed Slack ingress. | Let an owner schedule an agent or start it when a GitHub pull request event matches a rule. Surface the trigger, progress, result, and cost in the existing Work view. See §5.7.1. |
 
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Add **R2-9.5 review package/local patch handoff** and
 **R2-9.6 caller-requested revision on an existing branch/PR**. The first revision
-entry is explicit API/CLI input; automatic GitHub review/webhook ingestion is a
-later scoped integration. Reuse the same workspace, queue, usage, trace and
-permission contracts. Repository instructions/scripts remain untrusted inputs,
-not authorization grants. No new task engine, agent loop, merge/force-push,
-cross-repo publication or UI suite is introduced.
+entry is explicit API/CLI input. **R2-9.7 agent automations** adds opted-in
+scheduled and event-driven runs through the same workspace, queue, usage, trace,
+and permission contracts. An owner explicitly authorizes any write or
+publication that the agent may perform.
 
-**Sequence and demonstration.** Continue correctness/credential repairs and the
-PORT-0/1/2 core tracer. In parallel, design/exercise the shared R2-9 task/result
-contract with deterministic providers and isolated fixtures. Do not wait for
-complete host replacement to improve this workflow; qualify it on each supported
-host. Live provider/publication and release/pilot prerequisites remain unchanged.
+**Related Ingress experiments (2026-10-22).** The former GangCode repository
+(`chester-hill-solutions/ingress` at `5ab390e`) recorded each published output's
+declared input revisions and exposed stale dependents. Its deterministic replay
+improved correctness on the selected invalidation workload. Its deployed
+recovery trial also found that two of six regenerations produced identical
+bytes. Use that evidence to guide revision freshness and explicit rechecks in
+R2-9.6. Ingress also retained independent grader results and supported regrading
+the same frozen artifacts. See `docs/checkout-invalidation-results.md`,
+`docs/mission-recovery-results.md`, and `docs/mission-analytics-results.md`
+in Ingress.
+
+**Demonstration.** Follow the current product sequence in §5.3 and qualify the
+shared task and result contract on each supported host. See §4.3 for hosted
+release and pilot gates.
 
 The first demonstration is one bounded bug fix: ready a repo, freeze base and
 regression criterion, make the change, record checks, export a reviewable result,
@@ -1722,15 +1772,212 @@ teams, custom context engines, arbitrary images, multi-repo changes and preview
 platforms remain demand-gated. Browser/check artifacts for a web task can start
 as bounded task outputs before building preview hosting.
 
-**Evidence boundary.** Source inspection found onboarding/settings, global repo
-defaults, shell access and lifecycle/accounting primitives, not the complete
-task/review/revision experience. Upstream capabilities are reuse references and
-must be qualified against our pinned integration:
+**Harness reuse.** Qualify upstream capabilities against the pinned integration.
 [OpenCode instructions](https://opencode.ai/docs/instructions/),
 [skills](https://opencode.ai/docs/skills/),
 [MCP](https://opencode.ai/docs/mcp-servers/).
 Iterative research/plan/diff/revision is also a peer capability, not a unique
 feature claim: [GitHub workflow](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/research-plan-iterate).
+
+<a id="agent-automations"></a>
+#### 5.7.1 Agent automations (R2-9.7)
+
+**User outcome.** In Workspace, choose an agent, save its task and allowed
+workspace or repository scope, and choose when it should run. Preview the next
+scheduled occurrence or explain whether a sample event would match. Enable or
+pause the rule, run it on demand, and see why a run started, was skipped, or was
+blocked. An on-demand run uses the saved permissions and budget. Each run opens
+a Work view with the same progress, stop controls, and results as a submitted
+task.
+
+| Slice | First supported workflow | Hosted acceptance |
+|---|---|---|
+| **R2-9.7a — Scheduled runs** | Run a saved task daily at a chosen local time and IANA time zone. For example, run a repository health report at 09:00 America/Toronto and save the result in Work. Show the next run and let the owner choose whether to skip missed occurrences or catch up once. Default to skipping missed occurrences. Run once when a local time repeats and skip a local time that does not occur. | Save and enable a daily rule, observe one run and one usage reservation for a due occurrence, and find its result after a controller restart. Test both daylight-saving cases, downtime under each missed-run policy, pause and resume, and an on-demand run. |
+| **R2-9.7b — Conditional GitHub runs** | Start with a pull request review request on a connected repository. Match the requested reviewer or team, target branch, draft status, and required labels. For example, start an agent review when the selected reviewer is requested on a non-draft PR targeting `main` with the `agent-review` label. Pin the PR head commit and save the review in Work. | A matching review request starts one run for its exact head. A nonmatching event shows which rule failed. Duplicate deliveries, a repeated request for the same head, and a restart between receipt and dispatch still produce one run. Revalidate the PR head and conditions before dispatch. A changed head supersedes stale queued work, and each result remains attributable to its own commit. Qualify on dedicated public and private fixtures. |
+| **R2-9.7c — Additional triggers** | Extend the same rule model to weekday or cron schedules, other approved PR events such as ready-for-review, and signed webhooks with a declared payload and scoped credentials. Add event filters such as changed paths as their data can be validated. | Each new trigger defines its allowed source, match conditions, duplicate and replay policy, and supported result delivery. It passes the same restart, pause, budget, and audit checks as the initial triggers. |
+
+**Harness feedback (R2-9.7c).** An opted-in coding agent reports harness friction
+through `report_harness_feedback`. A GitHub collaborator applies `feedback-ready`
+to authorize one Work turn on the issue's own branch. The agent investigates,
+makes a focused fix when warranted, and reports the result for Review. Local
+Workerd tests cover report deduplication, lost write responses, current approval,
+and redelivery across a restart. Hosted acceptance requires a synthetic report,+signed label event, the same turn on redelivery after a restart, and a visible
+result in Work. [Harness feedback runbook](runbooks/harness-feedback.md).
+
+**Execution and recovery.** Store the trigger rule and its version, owner, agent,
+task, scope, and limits. Persist a unique run intent before admission. Use the
+rule and occurrence for scheduled work, and the rule, repository, PR, and head
+commit for the initial GitHub review policy. Verify webhook authenticity and the
+connected repository before evaluating rules. Record the match or skip reason
+and link the trigger to the turn, usage receipt, and result. The saved task and
+scoped grant define the agent's instructions and allowed actions. Webhook
+contents are input data. The first review workflow returns a report in Work.
+Apply existing admission limits, cancellation, and spend controls. A denied
+budget or revoked grant yields a blocked receipt before dispatch. Pausing
+affects future admissions. An active run retains its ordinary stop control.
+
+**Runtime path.** The Conversation controller persists each enabled rule and
+uses its Lifecycle job queue to arm a Durable Object alarm for the next due
+instant. The alarm dispatches `automation:run`, which checks the rule revision
+and occurrence before admitting a turn and scheduling the next wake. Workspace
+edits take effect in application state without a deployment. Fixed UTC duties
+that apply to the whole Worker, such as alert checks, use source-controlled
+Cron Triggers and the Worker’s `scheduled()` handler. PORT-2 carries the same
+durable wake contract to the standalone host. See §5.3 for the build order.
+[Durable Object alarms](https://developers.cloudflare.com/durable-objects/api/alarms/) ·
+[Worker Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/).
+
+##### Daily runs build sequence (R2-9.7a)
+
+**Current status.** The calendar, durable admission, and Workspace controls
+(R2-9.7a.1–.3) are locally verified. Worker tests recover an occurrence through
+a controller restart with one Work turn and one usage reservation. Budget
+denial leaves a blocked receipt. The browser flow covers preview, save, pause,
+resume, retrying Run now, and opening the exact Work turn from run history.
+Hosted verification (R2-9.7a.4) passed on the isolated Worker. The alarm fired
+after a restart, a replay left one receipt and one reservation, and the live
+Work UI and Codex MCP opened the same completed turn.
+[Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
+
+Start with one daily rule on a selected persistent Work conversation. The rule
+uses that conversation's configured agent and granted workspace or repository
+scope. Store rule revisions and occurrence receipts with the Conversation
+controller. The existing Lifecycle scheduler re-arms from that state on
+startup and recovery. Workspace controls use the existing owner authentication,
+and run history opens the same Work view as manual runs. The initial rule
+applies to Work conversations with no active Slack delivery target.
+
+Use the rule ID and local date as the scheduled occurrence identity. Keep the
+rule revision in the receipt and fence older wakes after edits. Claim the date
+and link the run receipt to the ordinary queue entry and turn in one serialized
+storage transaction. Keep a processed-date cursor when pruning receipts. The
+ordinary message idempotency window is 24 hours. A replayed wake must still
+recognize a consumed date after that window. Recheck scope before admitting the
+turn and use the existing budget gate before dispatch. Blocked runs record a
+reason. Serialize pause, edits and cleanup against automatic admission. Reset
+or discard retires the rule with its original workspace profile. A controller
+restart or container recycle retains it.
+
+| ID | Owner | Work and acceptance |
+|---|---|---|
+| **R2-9.7a.1** | Calendar and rule batch · `gpt-6-luna` medium | Add the daily occurrence calculation and revisioned rule contract in `src/automation-schedule.ts` with pure tests. Resolve local time in the saved IANA zone. Run once at the first instant of a repeated local time and skip a nonexistent local time. Use five minutes as the initial late-wake tolerance. After that, skip missed dates by default or catch up once using the latest eligible occurrence. |
+| **R2-9.7a.2** | Durable admission batch · `gpt-6-luna` high, parent owns the transaction contract and review | After .1, add `src/conversation/automations.ts` and wire the Lifecycle job and queue receipt through `src/conversation.ts`, `src/conversation/jobs.ts`, `src/conversation/scheduler.ts`, and `src/conversation/admissions.ts`. In `src/index.ts`, route owner reads and writes through `/api/conversations/:key/workspace/automation`, with a separate `/run` action. Exercise early and duplicate wakes, restart before and after queue commit, stale revisions, workspace discard, and denied spend. The same due date creates one turn and one usage reservation. |
+| **R2-9.7a.3** | Workspace batch · `gpt-6-luna` medium | Add owner controls to the Work panel and use typed calls in `web/workspace/work-data.ts`. Save the task, preview next run, set missed-run behavior, enable or pause, and run now with a separate request ID and the saved grant and budget. Link admitted receipts to the existing Work turn. Show why a skipped or blocked run did not start. |
+| **R2-9.7a.4** | Parent integration and hosted verification | Run `bun run typecheck`, `bun run build:ui`, `bun run check:quality`, and the affected Worker suites. Extend `test/lifecycle-jobs.test.ts`, `test/admission.test.ts`, and `test/budget-http-admission.test.ts` where they cover the relevant boundaries. Use `cf` on the isolated Worker for one due repository health report, replay the wake across a restart, and verify one reservation and one visible Work result. Pause the rule before restoring the prior Worker version. |
+
+Run now is an explicit owner action and remains available while automatic
+runs are paused. Pause stops future automatic admissions. Active work retains
+its ordinary stop control. The hosted example uses the public repository
+fixture. Conditional GitHub review requests, cron expressions, and signed
+webhooks remain in R2-9.7b and R2-9.7c.
+
+##### Conditional GitHub review build sequence (R2-9.7b)
+
+The owner can preview a proposed reviewer or team, target branch, and required
+labels against a PR in the repository selected in Work. Workspace and Codex
+show the first match failure and the exact head observed on GitHub. Preview
+does not create a rule, reserve usage, or start a turn.
+
+| ID | Owner | Work and acceptance |
+|---|---|---|
+| **R2-9.7b.1** | Event contract · `gpt-6-luna` medium | Normalize signed review-request data and check repository, reviewer or team, target branch, draft status, and labels. Identify occurrences by rule, repository, PR, and head SHA. Test signature rejection, changed conditions, and superseded heads. |
+| **R2-9.7b.2** | Snapshot and Workspace preview · `gpt-6-luna` medium, parent owns API and Codex | Read current PR state from the selected repository. Return a match reason and exact head through the authenticated Workspace API and `preview_github_review` MCP tool. Verify that preview creates no turn, budget hold, or alarm. |
+| **R2-9.7b.3** | Immutable source and text-only report · parent, `gpt-6-luna` high for GitHub source | Read and validate a bounded comparison between commit SHAs. Bind the report to the verified base, merge base, head, tree, and input digest. Recheck GitHub before admission and send one text-only model request through the scoped provider route. The model receives no tools, checkout, or GitHub credential. |
+| **R2-9.7b.4** | Durable event-driven admission | Save revisioned rules and verify raw webhook signatures before parsing. Require the saved repository identity. Commit the event receipt and queue intent atomically. Confirm the durable usage owner before starting inference. Store the returned report and settle observed usage. Keep unconfirmed charges for reconciliation. Supersede stale queued work and exercise retries, restart, pause, revoked access, and denied budget. |
+| **R2-9.7b.5** | Parent integration and hosted verification | Exercise matching and skipped GitHub deliveries on dedicated public and private PRs. Verify one report and reservation per head, restart recovery, new head attribution, and exact-turn read from Codex. |
+
+The contract and preview checks passed locally for .1 and .2. The .3 source
+reader verified head `9434433bc5b201aea14a11f6eecc6d662dd91ddf` and tree
+`06bb023a9cfb3d292bd9f9afa5677308e74b8cb5` on the public fixture. Local tests
+verified report execution with a synthetic provider, including stale PR state,
+incomplete diffs, requests for tools, and lost acknowledgements. The first
+report path uses the scoped OpenAI provider and complete textual comparisons.
+The .4 backend accepts signed events into its durable journal and uses the
+Conversation Lifecycle scheduler. The rule, repository, PR and head identify a
+run across GitHub delivery IDs. Local Workerd verification aborted the controller
+after journaling, replayed the signed event in the new incarnation, and observed
+one provider call, one retained report and one settled reservation. A changed
+head was skipped before reservation, and a head change during admission released
+the granted hold before inference. Pause, lost repository access, and budget
+denial also produced no provider call. An unknown dispatch kept its hold through
+controller restart and replay. Hosted public and private delivery and operator
+recovery for an unknown charge remain release gates.
+[Public fixture PR](https://github.com/chester-hill-solutions/aboiteau-revision-fixture-c1c028/pull/1) ·
+[GitHub commit comparisons](https://docs.github.com/en/rest/commits/commits#compare-two-commits) ·
+[GitHub webhook signature verification](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) ·
+[Review request event](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request).
+
+<a id="cli-work-submission"></a>
+#### 5.7.2 CLI work submission (R1-4f)
+
+**Status.** Planned. The reference CLI already accepts Markdown with
+`submit --text`. Repository selection saves the base and working branch on a fresh
+conversation. The CLI currently leaves model selection to the conversation's
+existing configuration. [CLI reference](../README.md#reference-cli) ·
+[Repository binding](runbooks/workspace-repository.md).
+
+1. **Submit from a file.** Add `submit --file <path>` for a Markdown work
+   order. Accept exactly one of `--text` and `--file`, and send its contents
+   through the existing authenticated message route. Keep the explicit
+   conversation key, queue behavior, idempotency key, and returned turn ID.
+2. **Select a model for the turn.** Add `--model provider/model` to `submit`
+   and carry the optional reference through the public submission contract.
+   Validate the reference at admission. Persist an explicit choice on the
+   queued turn, include it in the idempotency comparison, and use it for
+   execution and applicable accounting. Before inference, fail clearly if the
+   selected model is unavailable. Record the requested and applied model in
+   turn status using credential-free references. Submissions that omit the
+   option continue to use existing conversation and deployment configuration.
+3. **Qualify on the isolated Worker.** Use `cf` to exercise a repo-bound work
+   order with an explicitly selected model. Queue it behind an active turn,
+   restart the controller, change the isolated deployment's default and verify
+   that the same queued turn uses its selected model. Confirm through turn
+   status and runtime evidence. Verify that retrying the same text and model
+   returns the same turn, changing the model under the same key conflicts, and
+   a following turn without `--model` uses the existing model resolution. Run
+   the CLI and Worker conformance cases for invalid input and restart replay.
+4. **Add GitHub issue input.** Resolve `--issue <url>` on the client with the
+   caller's GitHub access. Submit the issue title, body and source URL through
+   the same work-order path. Repository routing uses the explicit conversation
+   binding. This is manual submission under R1-4f. Signed PR events and
+   scheduled runs are covered in §5.7.1.
+
+Keep implementation in the public API, CLI and existing conversation execution
+path. Use the same job contract when the Codex connector exposes this option.
+
+<a id="dispatch-friction"></a>
+#### 5.7.3 Friction observed in dispatched work
+
+**Evidence (2026-11-23 ET).** The CivicSignal chat dispatched the GEDS work order
+through the authenticated CLI after selecting the repository and branch. An
+exact-turn status read confirmed it was running. The deployed turn-list endpoint
+returned `404` for both CivicSignal and the Cloudflare monitor smoke conversation.
+The monitor chat recorded a timed-out synthetic submit and checked whether it had
+been accepted before retrying. It independently verified a synthetic reply. The
+isolated daily run demonstrated that Work and Codex can already read a recovered
+result by turn ID. [Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
+
+| Observed friction | Roadmap acceptance |
+|---|---|
+| **Starting and finding work.** Aboiteau Work was installed in CivicSignal, but the chat lacked a callable `submit` tool. The operator had to supply the conversation key, the CLI needed the deployment credential loader, and the turn status check relied on the exact ID retained in chat. | **R1-4c/e/f.** Check connector capability and authenticated deployment before dispatch. Offer the CLI path when MCP is missing. Resolve an authorized repository binding or create a new one with explicit operator intent, then return one reusable conversation and turn handle. Qualify repository selection, turn listing and exact-turn recovery on the same hosted candidate. |
+| **Blocked work looked like running work.** The CivicSignal chat reported `running` while approval was pending. `wait` polls turn status and the chat had to poll `questions` separately and relay requests by hand. | **R1-4b/c/e.** Return a turn-scoped `needs_input` indication and pending request kinds through `status` and bounded `wait`, and wake `wait` on input or a terminal result. Preserve execution and accounting state and use the existing questions and answer contract. Prove an authorized second client can answer once after reconnect and that callers refresh stale or resolved requests. Qualify polling first, then opt-in notification in the originating surface for input, review-ready work and failure. |
+| **Routine steps kept interrupting CivicSignal.** Checking archive headers, downloading official sources, extracting into task scratch, and profiling local data each required separate decisions. The operator asked to reuse approval for routine work. A request to save a persistent search provider remained a separate decision. | **R1-4b with R1-4f authority.** Let an operator grant repeatable actions for a single task by action, destination or path, and expiry. Verify approved checkout reads, bounded fetches from declared sources and inspection in task scratch continue without another prompt. Surface out-of-scope and persistent changes for a separate decision. Retain an audit of the grant and its uses. Keep sandbox and credential enforcement under G1. |
+| **The monitor had to reconcile a timed-out submit.** Its HTTP caller already uses a stable idempotency key and keeps the primary Slack alert independent of agent triage. | **R1-4a/c, R2-9.7.** Return a durable admission receipt on cold start within the monitor's 12-second client deadline. After a lost response or restart, replay the same key and verify one accepted turn, one prompt dispatch and one settled usage record. Keep budget denial and unknown outcomes distinguishable. [Monitor integration](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/apps/cloudflare-monitor). |
+| **Slack controls could look active after a click.** Isolated readback verified the stop card update, queue survival and a single final reply. The earlier answer-card test required a separate edit after the question stayed pending. | **R1-4b, Actionable Status.** Use the real Slack click callback to prove that an accepted answer clears the pending request and removes the action buttons in place. Recheck across controller restart and on repeated clicks. [Slack answer-card evidence](evidence/workspace-actionable-status-live-2026-11-23.md#slack-delivery-and-answer-card). |
+
+Use the CivicSignal sequence and monitor retry as hosted acceptance cases for the
+shared HTTP, CLI and MCP contract. The existing CLI slice in §5.7.2 is the first
+submission entry point for the broader structured handoff tracked in
+[Issue #134](https://github.com/chester-hill-solutions/cf-opencode/issues/134).
+[PR #133](https://github.com/chester-hill-solutions/cf-opencode/pull/133) added
+the private integration and notification plan. Keep client presentation after
+the core dispatch and follow-up flow.
+
+Once the harness feedback workflow is enabled on the isolated Worker, use a
+sanitized reproduction of one of these cases to verify the loop from agent
+report to GitHub issue, approved investigation and Review result. Record the
+related roadmap item with the issue and compare the same dispatch before and
+after the fix. [Harness feedback runbook](runbooks/harness-feedback.md).
 
 ### 5.8 Memory — soul, team, user, and a decision filter
 
@@ -1810,7 +2057,8 @@ availability; a handoff is not a guarantee of uninterrupted execution.
   scoped environment, but external plugin installation requires verified
   per-principal authorization, tenant separation and least-privilege operations.
 
-**R1-4f — structured handoff contract (first implementation).** Add one
+**R1-4f — structured handoff contract.** Start with the reference CLI slice in
+§5.7.2 and use the same fields in the MCP adapter. Add one
 idempotent, immediately returning delegate operation or envelope over the
 shared public API/MCP adapter. Input has a user-approved target workspace
 (create disposable / keep / existing), goal, concise selected context with
@@ -1887,9 +2135,9 @@ capabilities to qualify on supported hosts, not requirements of delegation.
    external auth are separate recorded acceptance checks. No G1/G1-C/G2 gate
    closes on a local mock or plugin installation alone.
 
-**Priority.** Implement R1-4f against the current running MCP/public API
-first; a personal ChatGPT plugin and skill (R1-4g) can follow without waiting for
-the optional panel. Events (R1-4h) are the next step when pull-based conversation
+**Priority.** Follow §5.3 for pending input and CLI work submission. Qualify
+R1-4f on the shared public API and MCP before the personal ChatGPT plugin and
+skill (R1-4g). Events (R1-4h) follow when pull-based conversation
 recovery is working; R2-10 is polish rather than a prerequisite. Do not block
 security repairs or the PORT controller tracer for UI work. Measure
 handoff-to-accepted time, return-to-reviewable time, local disk avoided,
@@ -2074,13 +2322,15 @@ status field.
 
 1. **Several documents claimed to be "canonical."** Only this file is. The
    sandbox, storage and delivery documents are evidence; their open work is in §5.
-2. **"No scheduler" vs the Lifecycle queue.** The roadmap now states the actual
-   scope: a durable internal wake-intent scheduler, not a provider job engine or
-   parallel prompt queue (I5).
+2. **Lifecycle queue and agent automations.** I5 defines durable wake intents
+   and one active turn per conversation. R2-9.7 uses that path to admit
+   owner-configured scheduled and event-driven work (§5.7.1).
 3. **Idle close 30 s vs 5/10 minutes.** Production default is 300 s (SL-1.3);
    the runbook now matches. R3-6 is per-tenant configurability, not the default.
-4. **Stow 0.3.7 evidence vs the 0.4.0 pin.** Current image pins 0.4.0. R0-15 must
-   re-qualify on 0.4.0 and the custom shape; earlier receipts stay historical.
+4. **Stow build pin and deployment.** The controller Dockerfile pins the
+   published Stow 0.4.3 archives. Native CI verified the pinned binary and a
+   two-runner synthetic restore. R0-15 still needs current-image rollout and
+   custom-shape evidence. [Stow pin PR](https://github.com/chester-hill-solutions/cf-opencode/pull/135).
 5. **C2 evidence on `standard-1` vs the custom shape.** The cold-recovery proof
    must be repeated on the current shape before production cutover.
 6. **R1-4d extraction before/after the lifecycle refactor.** The lifecycle work
@@ -2116,8 +2366,8 @@ status field.
 - Our own agent loop or model as part of PORT. OpenCode remains the harness;
   TRAIN plans optional trace contribution, not an authorized training run or
   harness replacement.
-- Our own VM kernel or general-purpose scheduler. PORT owns only durable
-  supervisory wake bookkeeping; execution runtimes remain replaceable.
+- Our own VM kernel or general-purpose scheduler. Durable supervisory wakes and
+  the scoped agent runs in §5.7.1 cover the scheduling requirements.
 - An unbounded execution rewrite, stow POSIX shim or full WASI/POSIX layer. PORT
   explicitly authorizes planning owned supervision and runtime adapters under
   §5.6; the separate Computer/workerd experiment retains SL-C/SL-D gates.
@@ -2138,9 +2388,9 @@ status field.
    gap as evidence, not a fix. R0-22 keeps the confirmed observe-and-alert/manual
    stop policy; observability is not cancellation.
 3. **G1 order**: R1-7a before R1-7; R1-5/6/8 before R1-9; R1-3 before R1-4a.
-4. **Caller contract**: lock the six R1-4a decisions before coding; bounded status,
-   not a permanent receipt; snapshot output, not token deltas.
-5. **Storage**: one supported native path; re-qualify on 0.4.0 + current shape;
+4. **Caller contract.** G1-C requires sign-off on all seven R1-4a decisions.
+   The caller receives bounded status and snapshot output.
+5. **Storage**: one supported native path; re-qualify on the current pin and shape;
    name retained/reset data at cutover.
 6. **Sandbox**: keep the current container path and 300 s warmth until SL-A
    evidence or qualified PORT cutover; Computer spike stays bounded and optional.
@@ -2178,6 +2428,40 @@ status field.
   caller, R2-9, PORT, G1/G1-C/G2 authorities remain unchanged; no implementation
   or live plugin verification is claimed.
 
+- **2026-11-23 (dispatch friction)** — captured evidence from CivicSignal, the
+  Cloudflare monitor and the isolated Slack tests. Added acceptance for work
+  discovery, pending input, scoped approvals and lost-submit recovery in §5.7.3.
+
+- **2026-11-23 (CLI work submission)** — added R1-4f for Markdown file input,
+  durable per-turn model selection and subsequent GitHub issue input. Updated
+  the current sequence to reflect local conditional PR review evidence and its
+  pending hosted qualification.
+
+- **2026-11-23 (current product sequence)** — reconciled isolated PR revision,
+  private publication and sync evidence with the local Actionable Status and
+  patch handoff results. Sequenced hosted Actionable Status, daily agent runs,
+  and conditional PR review runs in §5.3.
+
+- **2026-11-23 (browser stop and resume)** — added removal of one waiting
+  turn and fenced active cancellation to the requesting turn. Confirmed
+  interruption comes from the durable execution log. Usage settlement
+  follows the normal accounting path. Resume work opens a new follow-up
+  in the same conversation. Deployment and live-provider verification
+  remain open.
+
+- **2026-11-23 (browser questions and approvals)** — added typed form answers
+  and explicit permission decisions to the workspace. The public read uses an
+  already running runtime, and the answer checks the requesting turn under the
+  admission lock. Local browser fixtures verified validation, stale conflicts,
+  and refresh after a lost acknowledgement. Deployment and live-provider
+  qualification remain open.
+
+- **2026-11-23 (browser work and turn history)** — added browser submission and
+  follow-up for API conversations, passive turn listing for HTTP and CLI, and
+  public reads of the latest retained assistant snapshot. The browser fixture
+  verified retry with the same request key, queue-to-completion refresh, and
+  reopening work at desktop and mobile widths. The full local Worker suite
+  passed 602 tests. Live provider and deployment qualification remain open.
 
 - **2026-11-15 (disposable and net-new persistent work)** — made repository-free
   work an independent product outcome; added names, persistent defaults,

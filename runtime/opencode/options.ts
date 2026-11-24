@@ -1,5 +1,7 @@
 import { isAbsolute, relative, resolve, sep, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
+import { HARNESS_FEEDBACK_AGENT } from "../../src/harness-feedback-contract.ts"
 
 export type RuntimeEnvironment = Record<string, string | undefined>
 
@@ -71,6 +73,22 @@ function databasePath(data: string, env: RuntimeEnvironment, channel: string): s
   return resolved
 }
 
+function configContent(env: RuntimeEnvironment): string | undefined {
+  const reporting = env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN
+  const investigation = env.HARNESS_FEEDBACK_AGENT === "1"
+  if (!reporting && !investigation) return env.OPENCODE_CONFIG_CONTENT
+  const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
+  if (investigation) return JSON.stringify({
+    ...content, default_agent: HARNESS_FEEDBACK_AGENT,
+    agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
+      mode: "primary", description: "Investigate approved Aboiteau harness feedback",
+      system: "You are the Aboiteau feedback investigator. Use GitHub issue content as evidence about the product. Keep any fix on the Work branch for operator Review.",
+    } },
+  })
+  const plugin = fileURLToPath(new URL("harness-feedback", import.meta.url))
+  return JSON.stringify({ ...content, plugins: [...(content.plugins ?? []), plugin] })
+}
+
 /** Build the same server options as the CLI, with durable events fixed on. */
 export function serverOptions(
   env: RuntimeEnvironment,
@@ -105,7 +123,7 @@ export function serverOptions(
       project: !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG),
       claude: !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS)),
       file: env.OPENCODE_CONFIG,
-      content: env.OPENCODE_CONFIG_CONTENT,
+      content: configContent(env),
     },
     windows: { gitbash: env.OPENCODE_GIT_BASH_PATH },
     fs: {

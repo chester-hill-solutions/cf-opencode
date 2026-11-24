@@ -17,41 +17,58 @@ export function rememberToken(token: string): boolean {
   }
 }
 
-export async function api<T>(
-  token: string,
-  path: string,
-  init?: {
-    method?: string
-    body?: unknown
-    signal?: AbortSignal
+type ApiOptions = { method?: string; body?: unknown; signal?: AbortSignal }
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+function requestOptions(token: string, init?: ApiOptions): RequestInit {
+  const { method, body, signal } = init ?? {}
+  return {
+    method: method ?? (body === undefined ? "GET" : "POST"),
+    headers: { authorization: "Bearer " + token, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: signal ?? AbortSignal.timeout(60000),
+    cache: "no-store",
   }
-): Promise<T> {
+}
+
+async function responseError(response: Response): Promise<ApiError> {
+  if (response.status === 401) {
+    return new ApiError(401, "The API token was rejected. Check the token and try again.")
+  }
+  const payload: unknown = await response.json().catch(() => null)
+  const detail = payload && typeof payload === "object" && "error" in payload ? payload.error : null
+  return new ApiError(response.status, typeof detail === "string" ? detail : `Request failed (${response.status}). Try again.`)
+}
+
+async function apiResponse(token: string, path: string, init?: ApiOptions): Promise<Response> {
   let response: Response
   try {
-    response = await fetch(path, {
-      method: init?.method ?? (init?.body === undefined ? "GET" : "POST"),
-      headers: {
-        authorization: "Bearer " + token,
-        ...(init?.body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(init?.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      signal: init?.signal ?? AbortSignal.timeout(60000),
-      cache: "no-store",
-    })
+    response = await fetch(path, requestOptions(token, init))
   } catch (cause) {
     if (init?.signal?.aborted) throw cause
     throw new Error("Couldn’t reach Aboiteau. Check your connection and try again.")
   }
+  if (!response.ok) throw await responseError(response)
+  return response
+}
+
+export async function api<T>(token: string, path: string, init?: ApiOptions): Promise<T> {
+  const response = await apiResponse(token, path, init)
   const payload: unknown = await response.json().catch(() => null)
-  if (response.status === 401)
-    throw new Error("The API token was rejected. Check the token and try again.")
-  if (!response.ok) {
-    const detail =
-      payload && typeof payload === "object" && "error" in payload ? payload.error : null
-    throw new Error(
-      typeof detail === "string" ? detail : `Request failed (${response.status}). Try again.`
-    )
-  }
   if (payload === null) throw new Error("The server returned an unreadable response. Try again.")
   return payload as T
+}
+
+export async function apiBlob(token: string, path: string, signal: AbortSignal): Promise<Blob> {
+  const response = await apiResponse(token, path, { signal })
+  if (response.headers.get("content-type") !== "application/octet-stream") throw new Error("The server did not return a patch file.")
+  return response.blob()
+}
+
+export async function apiAck(token: string, path: string, body: unknown): Promise<void> {
+  const response = await apiResponse(token, path, { body })
+  if (response.status !== 204) throw new Error("The server returned no answer acknowledgement.")
 }

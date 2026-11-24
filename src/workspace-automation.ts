@@ -1,0 +1,31 @@
+import type { DailyOccurrence, DailyScheduleRule } from "./automation-schedule"
+import type { AutomationScope } from "./conversation-state"
+
+export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy">
+
+export interface AutomationUpdate extends AutomationDraft {
+  expectedRevision: number | null
+  expectedProfileID: string
+  expectedBindingID: string | null
+  enabled: boolean
+}
+
+export interface AutomationRun {
+  runID: string
+  trigger: "scheduled" | "manual"
+  ruleID: string
+  ruleRevision: number
+  localDate: string | null
+  dueAt: number | null
+  at: number
+  status: "queued" | "skipped" | "blocked"
+  turnID?: string
+  reason?: string
+}
+
+export interface AutomationStatus {
+  rule: DailyScheduleRule | null
+  scope: AutomationScope | null
+  nextRun: (DailyOccurrence & { disposition: "scheduled" | "due" | "catch-up" | "missed" }) | null
+  runs: AutomationRun[]
+}

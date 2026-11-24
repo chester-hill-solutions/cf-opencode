@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   Alert,
   AlertDescription,
@@ -10,21 +10,18 @@ import {
   LinkButton,
   Status,
 } from "@aboiteau/ui"
-import type { ConversationState } from "../../src/state"
 import { SiteHeader } from "../shared/site-header"
 import { TokenForm } from "../shared/token-form"
-import { api, readToken, rememberToken } from "../shared/api"
+import { readToken, rememberToken } from "../shared/api"
 import { loadOverview, type Overview } from "./data"
+import { dateTime } from "./work-data"
+import { WorkPanel } from "./work-panel"
 
 type LoadState =
   | { kind: "empty" }
   | { kind: "loading" }
   | { kind: "loaded"; token: string; data: Overview; at: number }
-type Inspection =
-  | { kind: "empty" }
-  | { kind: "loading"; key: string }
-  | { kind: "loaded"; key: string; data: ConversationState }
-  | { kind: "error"; key: string; message: string }
+type Selection = { key: string; fresh: boolean }
 const money = (amount: number) =>
   new Intl.NumberFormat("en-CA", {
     style: "currency",
@@ -32,35 +29,27 @@ const money = (amount: number) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   }).format(amount)
-const dateTime = (timestamp: number) =>
-  new Date(timestamp).toLocaleString("en-CA", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  })
 
 export function WorkspaceApp() {
   const [token, setToken] = useState(readToken)
   const [state, setState] = useState<LoadState>({ kind: "empty" })
-  const [inspection, setInspection] = useState<Inspection>({ kind: "empty" })
+  const [selection, select] = useState<Selection | null>(null)
   const [filter, setFilter] = useState("")
   const [storageNote, setStorageNote] = useState("")
   const request = useRef<AbortController | null>(null)
-  const detailRequest = useRef<AbortController | null>(null)
-  const detailHeading = useRef<HTMLHeadingElement>(null)
+  const opener = useRef<HTMLElement | null>(null)
   const pending = state.kind === "loading"
   const data = state.kind === "loaded" && state.token === token.trim() ? state.data : null
   const conversations = data?.conversations.kind === "ready" ? data.conversations.data : null
   const usage = data?.usage.kind === "ready" ? data.usage.data : null
   const bothFailed = data?.conversations.kind === "error" && data.usage.kind === "error"
 
-  async function load(value = token) {
+  const load = useCallback(async (value: string) => {
     if (!value.trim()) return
     request.current?.abort()
-    detailRequest.current?.abort()
     const controller = new AbortController()
     request.current = controller
     setState({ kind: "loading" })
-    setInspection({ kind: "empty" })
     const next = await loadOverview(
       value.trim(),
       AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
@@ -78,61 +67,49 @@ export function WorkspaceApp() {
     ) {
       setStorageNote("Browser storage is unavailable. Enter your token again next time.")
     }
+  }, [])
+
+  function recordAccepted(key: string) {
+    const lastSeenAt = Date.now()
+    setState((current) => {
+      if (current.kind !== "loaded" || current.token !== token.trim()) return current
+      const previous = current.data.conversations
+      if (previous.kind !== "ready") return current
+      const data = [{ key, lastSeenAt }, ...previous.data.filter((item) => item.key !== key)]
+      return { ...current, data: { ...current.data, conversations: { ...previous, data } } }
+    })
   }
 
-  async function inspect(key: string) {
-    detailRequest.current?.abort()
-    const controller = new AbortController()
-    detailRequest.current = controller
-    setInspection({ kind: "loading", key })
-    try {
-      const next = await api<ConversationState>(
-        token.trim(),
-        `/api/conversations/${encodeURIComponent(key)}`,
-        {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-        }
-      )
-      if (
-        !next ||
-        typeof next !== "object" ||
-        !Array.isArray(next.seen) ||
-        !next.pending ||
-        typeof next.pending !== "object"
-      )
-        throw new Error("The conversation state could not be read. Try inspecting again.")
-      if (!controller.signal.aborted) setInspection({ kind: "loaded", key, data: next })
-    } catch (cause) {
-      if (!controller.signal.aborted)
-        setInspection({
-          kind: "error",
-          key,
-          message: cause instanceof Error ? cause.message : "Conversation unavailable. Try again.",
-        })
-    }
+  function openConversation(key: string, fresh: boolean, target: Element) {
+    opener.current = target instanceof HTMLElement ? target : null
+    select({ key, fresh })
   }
 
+  function closeConversation() {
+    select(null)
+    opener.current?.focus()
+  }
+
+  /**
+   * @effect Reconnect the workspace with a token already stored in this browser.
+   * @effect-deps load
+   * @effect-side-effects Read browser storage and abort the overview request on unmount.
+   * @effect-why-not-loader The saved token is available only in the browser.
+   */
   useEffect(() => {
     const value = readToken()
     if (value) void load(value)
-    return () => {
-      request.current?.abort()
-      detailRequest.current?.abort()
-    }
-  }, [])
-  useEffect(() => {
-    if (inspection.kind !== "empty") detailHeading.current?.focus()
-  }, [inspection.kind === "empty" ? "" : inspection.key])
+    return () => request.current?.abort()
+  }, [load])
 
   return (
     <>
       <SiteHeader page="workspace" />
       <main id="main" className="content-layout workspace-layout">
         <div className="page-heading">
-          <p className="eyebrow">Your deployment / At a glance</p>
-          <h1>Room to work.</h1>
+          <h1>Workspace</h1>
           <p className="lead">
-            Reported usage and known conversations, straight from your deployment.
+            Start agent work, return to a conversation, and review its replies.
           </p>
         </div>
         <section className="settings-section token-section" aria-labelledby="workspace-connect">
@@ -146,13 +123,12 @@ export function WorkspaceApp() {
             token={token}
             setToken={(value) => {
               request.current?.abort()
-              detailRequest.current?.abort()
               setToken(value)
               setState({ kind: "empty" })
-              setInspection({ kind: "empty" })
+              select(null)
             }}
             pending={pending}
-            connect={() => void load()}
+            connect={() => void load(token)}
             label={data ? "Refresh workspace" : "Connect workspace"}
           />
           {storageNote && (
@@ -189,13 +165,102 @@ export function WorkspaceApp() {
             <span>Last checked {dateTime(state.at)}. Refresh for updates.</span>
           )}
         </div>
+        {data && !bothFailed && (
+          <div className="work-actions">
+            <Button onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, event.target)}>
+              New conversation
+            </Button>
+          </div>
+        )}
+        {selection && (
+          <WorkPanel
+            key={selection.key}
+            token={token.trim()}
+            conversation={selection.key}
+            fresh={selection.fresh}
+            onAccepted={recordAccepted}
+            onClose={closeConversation}
+          />
+        )}
         {pending && <p className="loading-panel">Loading usage and conversations…</p>}
         {data && (
           <>
+            <section className="overview-section" aria-labelledby="conversations-heading">
+              <div className="overview-section-heading">
+                <div>
+                  <h2 id="conversations-heading">Conversations</h2>
+                </div>
+                {conversations && <Status>{conversations.length} known</Status>}
+              </div>
+              {data.conversations.kind === "error" ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Conversations unavailable</AlertTitle>
+                  <AlertDescription>{data.conversations.message}</AlertDescription>
+                </Alert>
+              ) : (
+                conversations && (
+                  <>
+                    {!conversations.length ? (
+                      <div className="empty-panel">
+                        <h3>No conversations yet</h3>
+                        <p>
+                          Start a conversation here. Slack and API conversations also appear here.
+                        </p>
+                        <LinkButton href="/onboarding/" variant="outline">
+                          Review setup
+                        </LinkButton>
+                      </div>
+                    ) : (
+                      <>
+                        <Field className="conversation-filter">
+                          <FieldLabel htmlFor="conversation-filter">Find a conversation</FieldLabel>
+                          <Input
+                            id="conversation-filter"
+                            type="search"
+                            value={filter}
+                            onChange={(event) => setFilter(event.target.value)}
+                            placeholder="Filter by conversation key"
+                          />
+                        </Field>
+                        <ul className="conversation-list">
+                          {conversations
+                            .filter((item) => item.key.toLowerCase().includes(filter.toLowerCase()))
+                            .map((item) => (
+                              <li key={item.key}>
+                                <div>
+                                  <strong>{item.key}</strong>
+                                  <span>Last API activity {dateTime(item.lastSeenAt)}</span>
+                                </div>
+                                <Button
+                                  variant="outline"
+                                  onPress={(event) => openConversation(item.key, false, event.target)}
+                                  aria-label={`Open conversation ${item.key}`}
+                                >
+                                  Open
+                                </Button>
+                              </li>
+                            ))}
+                        </ul>
+                        {!conversations.some((item) =>
+                          item.key.toLowerCase().includes(filter.toLowerCase())
+                        ) && (
+                          <p className="empty-panel" role="status">
+                            No conversations match “{filter}”. Clear the search to see all
+                            conversations.
+                          </p>
+                        )}
+                        <p className="connection-note">
+                          Open a conversation to see its queue, recent turns, and retained replies.
+                        </p>
+                      </>
+                    )}
+                  </>
+                )
+              )}
+            </section>
             <section className="overview-section" aria-labelledby="usage-heading">
               <div className="overview-section-heading">
                 <div>
-                  <p className="eyebrow">01 / Usage</p>
                   <h2 id="usage-heading">Today’s reported usage</h2>
                 </div>
                 <LinkButton href="/settings/#model-runtime" variant="outline">
@@ -250,160 +315,11 @@ export function WorkspaceApp() {
                 )
               )}
             </section>
-            <section className="overview-section" aria-labelledby="conversations-heading">
-              <div className="overview-section-heading">
-                <div>
-                  <p className="eyebrow">02 / Conversations</p>
-                  <h2 id="conversations-heading">Pick up the thread.</h2>
-                </div>
-                {conversations && <Status>{conversations.length} known</Status>}
-              </div>
-              {data.conversations.kind === "error" ? (
-                <Alert variant="destructive">
-                  <AlertTitle>Conversations unavailable</AlertTitle>
-                  <AlertDescription>{data.conversations.message}</AlertDescription>
-                </Alert>
-              ) : (
-                conversations && (
-                  <>
-                    {!conversations.length ? (
-                      <div className="empty-panel">
-                        <h3>No conversations yet</h3>
-                        <p>
-                          After setup, send a DM or mention Aboiteau in a Slack thread on a
-                          deployment with Slack configured. Conversations started over the API
-                          appear here too.
-                        </p>
-                        <LinkButton href="/onboarding/" variant="outline">
-                          Review setup
-                        </LinkButton>
-                      </div>
-                    ) : (
-                      <>
-                        <Field className="conversation-filter">
-                          <FieldLabel htmlFor="conversation-filter">Find a conversation</FieldLabel>
-                          <Input
-                            id="conversation-filter"
-                            type="search"
-                            value={filter}
-                            onChange={(event) => setFilter(event.target.value)}
-                            placeholder="Filter by conversation key"
-                          />
-                        </Field>
-                        <ul className="conversation-list">
-                          {conversations
-                            .filter((item) => item.key.toLowerCase().includes(filter.toLowerCase()))
-                            .map((item) => (
-                              <li key={item.key}>
-                                <div>
-                                  <strong>{item.key}</strong>
-                                  <span>Last API activity {dateTime(item.lastSeenAt)}</span>
-                                </div>
-                                <Button
-                                  variant="outline"
-                                  onPress={() => void inspect(item.key)}
-                                  pending={
-                                    inspection.kind === "loading" && inspection.key === item.key
-                                  }
-                                  pendingLabel="Inspecting…"
-                                >
-                                  Inspect
-                                </Button>
-                              </li>
-                            ))}
-                        </ul>
-                        {!conversations.some((item) =>
-                          item.key.toLowerCase().includes(filter.toLowerCase())
-                        ) && (
-                          <p className="empty-panel" role="status">
-                            No conversations match “{filter}”. Clear the search to see all
-                            conversations.
-                          </p>
-                        )}
-                        <p className="connection-note">
-                          This is the conversation registry, not a live activity list. Inspecting a
-                          conversation records API activity; it does not start a turn.
-                        </p>
-                      </>
-                    )}
-                  </>
-                )
-              )}
-            </section>
           </>
-        )}
-        {data && inspection.kind !== "empty" && (
-          <section
-            className="settings-section inspection-panel"
-            aria-labelledby="inspection-heading"
-          >
-            <h2 ref={detailHeading} tabIndex={-1} id="inspection-heading">
-              Conversation details
-            </h2>
-            <p className="conversation-key">{inspection.key}</p>
-            {inspection.kind === "loading" && <p role="status">Reading conversation state…</p>}
-            {inspection.kind === "error" && (
-              <Alert variant="destructive">
-                <AlertTitle>Could not inspect conversation</AlertTitle>
-                <AlertDescription>{inspection.message}</AlertDescription>
-              </Alert>
-            )}
-            {inspection.kind === "loaded" && (
-              <>
-                <Status>{inspection.data.phase ?? "idle"}</Status>
-                <dl className="inspection-grid">
-                  <div>
-                    <dt>Session</dt>
-                    <dd>{inspection.data.sessionID ?? "Not started"}</dd>
-                  </div>
-                  <div>
-                    <dt>Queued messages</dt>
-                    <dd>{inspection.data.queue?.length ?? 0}</dd>
-                  </div>
-                  <div>
-                    <dt>Pending approvals</dt>
-                    <dd>{Object.keys(inspection.data.pending).length}</dd>
-                  </div>
-                  <div>
-                    <dt>Last checkpoint</dt>
-                    <dd>
-                      {inspection.data.checkpointManifest
-                        ? dateTime(inspection.data.checkpointManifest.createdAt)
-                        : "Not recorded"}
-                    </dd>
-                  </div>
-                </dl>
-                {inspection.data.lastTurnError && (
-                  <p className="field-error">Last turn: {inspection.data.lastTurnError}</p>
-                )}
-                {inspection.data.settlementError && (
-                  <p className="field-error">Settlement: {inspection.data.settlementError}</p>
-                )}
-                <p className="connection-note">
-                  Continue the conversation and answer approvals in its original Slack thread or API
-                  client.
-                </p>
-              </>
-            )}
-            <div className="setup-actions">
-              <Button variant="outline" onPress={() => void inspect(inspection.key)}>
-                Refresh details
-              </Button>
-              <Button
-                variant="ghost"
-                onPress={() => {
-                  detailRequest.current?.abort()
-                  setInspection({ kind: "empty" })
-                }}
-              >
-                Close details
-              </Button>
-            </div>
-          </section>
         )}
         {!data && !pending && (
           <p className="connection-note">
-            New here? <a href="/onboarding/">Connect a provider and repository first →</a>
+            New here? <a href="/onboarding/">Connect a provider →</a>
           </p>
         )}
       </main>

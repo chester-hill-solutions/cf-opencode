@@ -33,6 +33,7 @@ export interface TurnObservationOptions {
     pauseSettlement(message: string): Promise<void>
     finishTimedOutTurn(state: ConversationState, reply: string, failure: { message: string }): Promise<void>
   }
+  resumeDeferredStop(): Promise<void>
   count(name: string): Promise<void>
   settings(): Promise<HarnessSettings | undefined>
   /** Settles a turn whose runtime lost its session; false when it is another error. */
@@ -148,7 +149,9 @@ export class ConversationTurnObservation {
 
   private async poll(): Promise<TurnObservationOutcome> {
     const settled = await this.options.turnExecution.pumpOnce()
-    return settled ? this.settledOutcome() : this.nextPoll()
+    if (settled) return this.settledOutcome()
+    await this.options.resumeDeferredStop()
+    return this.nextPoll()
   }
 
   /** A settled turn keeps observing only while it still holds a dispatch. */

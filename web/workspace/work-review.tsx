@@ -1,0 +1,193 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+import { Button, Status } from "@aboiteau/ui"
+import type { WorkspaceReview, WorkspaceReviewCheck } from "../../src/workspace-review"
+import { workspacePatchFilename } from "../../src/workspace-patch"
+import { dateTime, errorMessage, readPatch, readReview } from "./work-data"
+import { WorkSync } from "./work-sync"
+
+type ReviewSource = { token: string; conversation: string }
+type CheckResult = NonNullable<WorkspaceReviewCheck["result"]>
+
+const outcomeLabel: Record<CheckResult["outcome"], string> = {
+  passed: "Passed", failed: "Failed", timeout: "Timed out", oom: "Out of memory",
+  collector_error: "Checker error", not_run: "Not run", cleanup_unknown: "Cleanup could not be confirmed",
+}
+const statusLabel: Record<WorkspaceReviewCheck["status"], string> = {
+  requested: "Requested", exported: "Source exported", queued: "Queued", claimed: "Claimed by checker", completed: "Completed",
+}
+const cleanupLabel: Record<CheckResult["cleanup"], string> = {
+  confirmed: "Cleanup confirmed", reconciled: "Cleanup reconciled after the run", unconfirmed: "Cleanup unconfirmed",
+}
+
+function ReviewRepository({ review }: { review: WorkspaceReview }) {
+  const { repository, head } = review
+  if (!repository) return <p className="connection-note">This conversation has no bound repository.</p>
+
+  return (
+    <>
+      <dl className="review-facts">
+        <div><dt>Repository</dt><dd>{repository.repository}</dd></div>
+        <div><dt>Branches</dt><dd>{repository.baseBranch} → {repository.workingBranch}</dd></div>
+        <div><dt>Base commit</dt><dd>{repository.baseCommit ? <code>{repository.baseCommit}</code> : "Binding pending"}</dd></div>
+        <div>
+          <dt>Observed head</dt>
+          <dd>{head ? <code>{head.commit}</code> : "Unavailable"}</dd>
+        </div>
+        {head && <div><dt>Observed tree</dt><dd><code>{head.tree}</code></dd></div>}
+      </dl>
+      {head && <p className="connection-note">Head observed {dateTime(head.observedAt)}.</p>}
+      {head?.commit === repository.baseCommit && <p className="connection-note">The observed head equals the base commit.</p>}
+      {!head && repository.status === "bound" && (
+        <p className="connection-note">Retained checks are shown by their recorded commit. Refresh when the checkout is available to compare them with the head.</p>
+      )}
+    </>
+  )
+}
+
+function ReviewCheck({ check }: { check: WorkspaceReviewCheck }) {
+  const { result } = check
+  const label = result ? outcomeLabel[result.outcome] : statusLabel[check.status]
+  return (
+    <li className="review-check">
+      <div className="work-actions">
+        <Status>{label}</Status>
+        {result && result.exitCode !== null && <span>Exit code {result.exitCode}</span>}
+        {result && <span>{cleanupLabel[result.cleanup]}</span>}
+      </div>
+      <p><code>{check.argv.join(" ")}</code></p>
+      <p className="connection-note">Commit <code>{check.commit}</code></p>
+      {result && <p className="connection-note">Recorded by the local checker at {dateTime(result.finishedAt)}.</p>}
+    </li>
+  )
+}
+
+function CheckGroup({ title, checks, empty }: { title: string; checks: WorkspaceReviewCheck[]; empty: string }) {
+  if (!checks.length && !empty) return null
+  return (
+    <div className="review-check-group">
+      <h3>{title}</h3>
+      {checks.length
+        ? <ul>{checks.map((check) => <ReviewCheck key={check.requestID} check={check} />)}</ul>
+        : <p className="connection-note">{empty}</p>}
+    </div>
+  )
+}
+
+function ReviewResults({ review }: { review: WorkspaceReview }) {
+  if (review.repository?.status !== "bound") return null
+  const current = review.checks.filter((check) => check.comparison === "matches")
+  const different = review.checks.filter((check) => check.comparison === "different")
+  const unknown = review.checks.filter((check) => check.comparison === "unknown")
+  return (
+    <>
+      {review.head && <CheckGroup title="Checks for the observed head" checks={current} empty="No retained check matches this commit and tree." />}
+      <CheckGroup title="Checks for a different commit or tree" checks={different} empty="" />
+      <CheckGroup title="Checks without a verified head match" checks={unknown}
+        empty={review.head ? "" : "No checks recorded for this workspace."} />
+      <div className="review-check-group">
+        <h3>Review coverage</h3>
+        <dl className="review-facts">
+          <div><dt>Working-tree edits</dt><dd>Unverified</dd></div>
+          <div><dt>Baseline checks</dt><dd>Not run by the workspace checker</dd></div>
+          <div><dt>Test or configuration changes</dt><dd>Not evaluated</dd></div>
+          <div><dt>Task acceptance criteria</dt><dd>Not recorded</dd></div>
+        </dl>
+      </div>
+    </>
+  )
+}
+
+function ReviewDetails({ review, token, conversation, onSync }: ReviewSource & { review: WorkspaceReview | null; onSync(): void }) {
+  if (!review) return null
+  const repository = review.repository
+  return <>
+    {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
+      warm={Boolean(review.head)} onSync={onSync} />}
+    <ReviewRepository review={review} />
+    <ReviewResults review={review} />
+  </>
+}
+
+function ReviewBody({ token, conversation }: ReviewSource) {
+  const [review, setReview] = useState<WorkspaceReview | null>(null)
+  const [error, setError] = useState("")
+  const [revision, setRevision] = useState(0)
+  const [downloading, setDownloading] = useState(false)
+  const downloadRequest = useRef<AbortController | null>(null)
+  const reviewSyncedHead = useCallback(() => setRevision((current) => current + 1), [])
+
+  /**
+   * @effect Read the review after the user opens or refreshes it.
+   * @effect-deps token, conversation, revision
+   * @effect-side-effects Abort review and patch requests when the disclosure closes or its inputs change.
+   * @effect-why-not-loader The check and head read is user-triggered within the current conversation.
+   */
+  useEffect(() => {
+    const controller = new AbortController()
+    void readReview(token, conversation, controller.signal).then(
+      (result) => { if (!controller.signal.aborted) setReview(result) },
+      (cause: unknown) => { if (!controller.signal.aborted) setError(errorMessage(cause)) },
+    )
+    return () => { controller.abort(); downloadRequest.current?.abort() }
+  }, [token, conversation, revision])
+
+  function refresh() {
+    downloadRequest.current?.abort()
+    setReview(null)
+    setError("")
+    setRevision((current) => current + 1)
+  }
+
+  const head = review?.head
+  const repository = review?.repository
+  const canDownload = Boolean(head && repository?.baseCommit && repository.bindingID)
+  async function download() {
+    if (!head || !repository?.baseCommit || downloadRequest.current) return
+    const controller = new AbortController()
+    downloadRequest.current = controller
+    setDownloading(true)
+    setError("")
+    try {
+      const patch = await readPatch(token, conversation, {
+        bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree,
+      }, controller.signal)
+      if (!controller.signal.aborted) savePatch(patch, head.commit)
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(errorMessage(cause))
+    } finally {
+      downloadRequest.current = null
+      setDownloading(false)
+    }
+  }
+
+  const pending = !review && !error
+  return (
+    <div className="review-body">
+      <div className="work-actions">
+        <Button size="sm" variant="outline" pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
+        {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
+      </div>
+      <p role="alert" className="field-error">{error}</p>
+      <ReviewDetails review={review} token={token} conversation={conversation} onSync={reviewSyncedHead} />
+    </div>
+  )
+}
+
+function savePatch(patch: Blob, commit: string) {
+  const url = URL.createObjectURL(patch)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = workspacePatchFilename(commit)
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
+}
+
+export function WorkReview({ token, conversation }: ReviewSource) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>Review workspace</summary>
+      {open && <ReviewBody token={token} conversation={conversation} />}
+    </details>
+  )
+}
