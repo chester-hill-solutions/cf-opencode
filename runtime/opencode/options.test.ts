@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { statSync } from "node:fs"
 import { runtimePaths, serverOptions, type RuntimeEnvironment } from "./options.ts"
 
 const base: RuntimeEnvironment = {
@@ -62,6 +63,25 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PASSWORD: undefined }, runtimePaths(base), "2.2.5")).toThrow()
     expect(() => serverOptions({ ...base, OPENCODE_SERVER_PASSWORD: "different" }, runtimePaths(base), "2.2.5")).toThrow()
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
+  })
+
+  test("points configured plugins at importable server files", () => {
+    const env: RuntimeEnvironment = {
+      ...base,
+      WORKSPACE: "/workspace",
+      OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}',
+      HARNESS_FEEDBACK_REPORTERS: "one",
+      HARNESS_FEEDBACK_REPOSITORY: "example/feedback",
+      HARNESS_FEEDBACK_GITHUB_TOKEN: "synthetic-github-token",
+      HARNESS_FEEDBACK_REPORT_TOKEN: "r".repeat(32),
+      HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
+    }
+    const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
+    expect(content.plugins).toHaveLength(2)
+    expect(content.plugins?.[0]?.endsWith("repository-inspection/server.ts")).toBe(true)
+    expect(content.plugins?.[1]?.endsWith("harness-feedback/server.ts")).toBe(true)
+    // A directory fails to import and silently empties the provider catalogue.
+    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isFile()).toBe(true)
   })
 
   test("selects the named feedback agent and preserves the accounting policy", () => {

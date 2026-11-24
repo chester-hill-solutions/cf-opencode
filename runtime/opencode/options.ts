@@ -93,8 +93,10 @@ function configContent(env: RuntimeEnvironment): string | undefined {
 
 function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean) {
   const plugins = [...(existing ?? [])]
-  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
-  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback", import.meta.url)))
+  // OpenCode imports each entry as a module; a directory is not importable, and
+  // a failed reload leaves the runtime with no provider catalogue at all.
+  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
+  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 
