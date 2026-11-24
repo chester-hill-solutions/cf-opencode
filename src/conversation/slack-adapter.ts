@@ -494,6 +494,7 @@ export class ConversationSlackAdapter {
           lastReply: undefined, lastSlackReply: undefined, reportedError: undefined, lastTurnError: undefined,
           usage: undefined, usageCursor: undefined, usageTerminal: undefined,
           usageExecution: undefined, usageError: undefined, settlementError: undefined,
+          turnRetry: undefined,
         })
         return Response.json({ ok: true })
       })

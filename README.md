@@ -318,6 +318,20 @@ narrower instruction; without one the harness supplies a default denial note.
 Use `!stop` or the cancel endpoint to end a turn deliberately. One-time and
 always approvals are unchanged.
 
+## Failures and retries
+
+A turn that ends with a transient runtime or provider failure resumes in the same
+session and keeps its usage reservation. Transport errors, timeouts, `429`/`5xx`,
+plugin activation, interrupted streams and container restarts are retryable:
+three attempts, backed off at 5, 15 and 45 seconds, with a continuation prompt
+that tells the agent to resume without repeating completed work.
+
+Credential, balance, model-selection, content-policy and malformed-request
+failures stay terminal, and an unrecognised message is terminal as well. The
+failed step is fenced so only the resumed step can settle the turn. The exact
+turn status and `/turns` expose `retry: { attempts, limit, nextAttemptAt,
+reason, prompted }`, and `!status` reports the same.
+
 ## Settings UI
 
 `/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` is the settings page, `/onboarding/` the first-run wizard, and `/ui-kit/` the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.

@@ -2,11 +2,14 @@ import type { ConversationState } from "./conversation-state"
 import type { TurnRecord, TurnState } from "./turns"
 import { isTerminalTurn, reconcileLostQueueTurn } from "./turns"
 import { settlementStatus } from "./settlement"
+import { turnRetryStatus } from "./conversation/failure-policy"
 
 export { settlementStatus }
 export type { SettlementState, SettlementStatus } from "./settlement"
+export { turnRetryStatus }
+export type { TurnRetryStatus } from "./conversation/failure-policy"
 
-type ProgressKind = TurnState | "step_observed" | "completed_unsettled" | "failed_unsettled" |
+type ProgressKind = TurnState | "step_observed" | "completed_unsettled" | "failed_unsettled" | "retrying" |
   "stop_requested" | "stop_confirmed" | "stop_settled" | "removed_from_queue"
 export interface WorkProgress {
   turnID: string
@@ -26,6 +29,7 @@ export const workProgressLabel: Record<ProgressKind, string> = {
   stop_confirmed: "Interruption confirmed",
   stop_settled: "Turn stopped and usage settled",
   removed_from_queue: "Request removed from queue",
+  retrying: "Transient failure; retrying automatically",
   completed_unsettled: "Turn completed; usage settlement pending",
   failed_unsettled: "Turn ended with an error; usage settlement pending",
   completed: "Turn completed",
@@ -87,10 +91,16 @@ function completionMilestone(state: ConversationState, turn: TurnRecord): Milest
   }
 }
 
+function retryMilestone(state: ConversationState, turn: TurnRecord): Milestone | undefined {
+  const retry = state.turnRetry
+  if (!retry || retry.turnID !== turn.id) return undefined
+  return { kind: "retrying", observedAt: retry.nextAttemptAt }
+}
+
 export function turnProgress(state: ConversationState, turn: TurnRecord): WorkProgress {
   return {
     turnID: turn.id,
-    ...(turnMilestone(turn) ?? completionMilestone(state, turn) ?? observedStep(state, turn) ?? {
+    ...(turnMilestone(turn) ?? retryMilestone(state, turn) ?? completionMilestone(state, turn) ?? observedStep(state, turn) ?? {
       kind: turn.state,
       observedAt: acceptanceTime(turn),
     }),
@@ -116,6 +126,7 @@ export function conversationProgress(state: ConversationState) {
     attention: workAttention(state, pendingApprovals, turn),
     pendingApprovals,
     settlement: settlementStatus(state),
+    retry: turnRetryStatus(state),
   }
 }
 

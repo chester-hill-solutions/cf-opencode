@@ -49,6 +49,7 @@ export async function settleMissingSession(ports: MissingSessionPorts, error: un
     phase: "idle",
     runStartedAt: undefined,
     settlementError: reservationRetained ? MISSING_SESSION_RETAINED : undefined,
+    turnRetry: undefined,
     ...(reservationRetained
       ? {
         closedTurn: {

@@ -226,6 +226,7 @@ export class ConversationRecoveryActions {
       runStartedAt: undefined,
       settlementError: undefined,
       closedTurn: undefined,
+      turnRetry: undefined,
       turnID: undefined,
       ...orphanFreeState(current),
     })

@@ -27,6 +27,7 @@ import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
 import { hasVerifiedStop } from "../turns"
 import { SETTLEMENT_BACKOFF_AFTER_MS } from "../settlement"
+import { ConversationTurnRetry } from "./turn-retry"
 import type { RepositoryPermissionSummary } from "../repository-inspection"
 
 export type PermissionSummary = RepositoryPermissionSummary
@@ -112,8 +113,17 @@ export class ConversationTurnExecution {
   private streamState = "idle"
   private streamOwner?: StreamOwner
   private nextStreamToken = 0
+  private readonly retry: ConversationTurnRetry
 
-  constructor(private readonly options: ConversationTurnExecutionOptions) {}
+  constructor(private readonly options: ConversationTurnExecutionOptions) {
+    this.retry = new ConversationTurnRetry({
+      conversationID: options.conversationID,
+      store: options.store,
+      runtime: options.runtime,
+      delivery: options.delivery,
+      jobs: options.jobs,
+    })
+  }
 
   get isStreaming(): boolean { return this.streaming }
   private get observeTimeout(): number { return this.options.observeTimeoutMs ?? OBSERVE_TIMEOUT_MS }
@@ -254,37 +264,77 @@ export class ConversationTurnExecution {
       const phase = state.phase ?? "idle"
       if (phase !== "running" && phase !== "settling") return true
       const sessionID = state.sessionID
-      const [messages, pending, questions] = await Promise.all([
-        this.options.runtime.withClient((client) =>
-          client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-        ) as Promise<MessageInfo[]>,
-        this.options.runtime.withClient((client) =>
-          client.permission.list({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-        ).catch(
-          () => undefined,
-        ),
-        state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
-      ])
+      const resumed = await this.retry.resume(state)
+      if (!resumed) return false
+      const observed = await this.observe(state, sessionID, resumed.baseline)
       await this.observeRequestedStop(state.turnID, sessionID)
-      const reply = latestAssistantReply(messages, state.turnBaseline)
-      const settled = isSettled(messages, state.turnBaseline)
-      const failure = turnFailure(messages, state.turnBaseline, state.runStartedAt)
-      if (reply && reply !== state.lastReply) {
-        await this.options.delivery.event({ type: "assistant", text: reply }, { slack: false })
-        await this.options.store.patch({ lastReply: reply })
+      if (observed.reply && observed.reply !== state.lastReply) {
+        await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
+        await this.options.store.patch({ lastReply: observed.reply })
       }
       // An unavailable list is not an empty authoritative snapshot.
-      if (pending) await this.pollPermissions(sessionID, state.turnID, pending).catch(() => this.reportPermissionFailure())
+      if (observed.pending) {
+        await this.pollPermissions(sessionID, state.turnID, observed.pending).catch(() => this.reportPermissionFailure())
+      }
       // Connector delivery and its bookkeeping must never prevent accounting.
-      await this.pollQuestions(sessionID, questions).catch((error) => this.reportQuestionFailure(error))
-      if (settled || failure) {
-        await this.finishTurn(state, reply, failure, messages)
-        return true
+      await this.pollQuestions(sessionID, observed.questions).catch((error) => this.reportQuestionFailure(error))
+      if (observed.settled || observed.failure) {
+        return this.completeOrRetry(state, observed.reply, observed.failure, observed.messages)
       }
       return false
     } finally {
       this.endPump(token)
     }
+  }
+
+  /** Read the session, its permissions and questions in one bounded poll. */
+  private async observe(
+    state: ConversationState,
+    sessionID: string,
+    baseline: string | undefined,
+  ): Promise<{
+    messages: MessageInfo[]
+    pending: PermissionSummary[] | undefined
+    questions: Form[]
+    reply: string
+    settled: boolean
+    failure: TurnFailure | undefined
+  }> {
+    const [messages, pending, questions] = await Promise.all([
+      this.options.runtime.withClient((client) =>
+        client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
+      ) as Promise<MessageInfo[]>,
+      this.options.runtime.withClient((client) =>
+        client.permission.list({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
+      ).catch(
+        () => undefined,
+      ),
+      state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
+    ])
+    return {
+      messages,
+      pending,
+      questions,
+      reply: latestAssistantReply(messages, state.turnBaseline),
+      settled: isSettled(messages, baseline),
+      failure: turnFailure(messages, baseline, state.runStartedAt),
+    }
+  }
+
+  private async completeOrRetry(
+    state: ConversationState,
+    reply: string,
+    failure: TurnFailure | undefined,
+    messages: MessageInfo[],
+  ): Promise<boolean> {
+    if (!failure) {
+      await this.finishTurn(state, reply, undefined, messages)
+      return true
+    }
+    const outcome = await this.retry.retry(state, failure, messages)
+    if (outcome === "scheduled") return false
+    await this.finishTurn(state, reply, outcome, messages)
+    return true
   }
 
   private async observeRequestedStop(turnID: string | undefined, sessionID: string): Promise<void> {
@@ -386,6 +436,7 @@ export class ConversationTurnExecution {
       phase: "idle",
       runStartedAt: undefined,
       settlementError: message,
+      turnRetry: undefined,
       // No observation follows a closed turn, so the record must say so rather
       // than let a caller keep waiting for a retry that cannot happen.
       settlementProgress: {
@@ -560,6 +611,7 @@ export class ConversationTurnExecution {
     await this.options.store.patch({
       settlementError: undefined,
       settlementProgress: undefined,
+      turnRetry: undefined,
       ...(stopped ? { lastTurnError: undefined } : {}),
     })
     if (state.turnID) await this.options.store.settleTurnRecord(state.turnID, Boolean(failure))

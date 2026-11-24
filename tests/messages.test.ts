@@ -174,6 +174,7 @@ describe("turnFailure", () => {
     expect(turnFailure([user("go"), failed])).toEqual({
       message: "Model unavailable: opencode/deepseek-v4.1-flash",
       at: 20,
+      id: "a-failed",
     })
   })
 
