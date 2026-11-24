@@ -185,7 +185,11 @@ dispatch for that conversation. [Review run plan](docs/roadmap.md#agent-automati
 Opted-in OpenCode agents can call `report_harness_feedback` to file a GitHub
 issue. Applying `feedback-ready` queues the feedback agent in a dedicated Work
 conversation and branch. Read the outcome or inspect the proposed change in
-Review. [Enable harness feedback](docs/runbooks/harness-feedback.md).
+Review. The passive workspace preflight reports whether this exact bound
+workspace can file feedback, plus the supervisor filing path and receipt fields
+or the exact `HARNESS_FEEDBACK_REPORTERS` opt-in location when it cannot.
+[Enable harness feedback](docs/runbooks/harness-feedback.md) ·
+[Workspace preflight](docs/runbooks/workspace-preflight.md#feedback-capability).
 
 ### MCP connector (optional)
 

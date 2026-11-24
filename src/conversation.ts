@@ -34,7 +34,7 @@ import { ConversationDeliveryControls, scheduleDeliveryJobs } from "./conversati
 import { ConversationMessagePipeline } from "./conversation/message-pipeline"
 import { handleHarnessFeedbackWork, isHarnessFeedbackWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
-import { feedbackContainerEnvironment, feedbackVerificationConfig } from "./harness-feedback-config"
+import { feedbackContainerEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
@@ -936,7 +936,7 @@ export class Conversation extends DurableObject<Env> {
       running: () => Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
       controlToken: () => this.controlPlane.cachedToken,
       control: token => this.runtime.warmControlPort(token),
-      useWarm: task => this.runtimeAccess.useWarm(task),
+      useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
     })
   }
 

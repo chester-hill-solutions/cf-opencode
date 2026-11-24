@@ -2,10 +2,21 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
+import type { WorkspacePreflight } from "../src/workspace-preflight"
 import { runtimeCache } from "./helpers/runtime-cache"
 
 const API = { authorization: "Bearer test-token" }
 const PATH = "/workspace/preflight"
+const REPORT: WorkspacePreflight = {
+  schemaVersion: 1, mode: "read_only", status: "needs_verification",
+  repository: { kind: "git", head: "a".repeat(40), branch: "main", dirty: null },
+  tools: [{ name: "bun", available: true }],
+  project: { packageManager: "bun", manifests: ["package.json"], scripts: ["test"], guidance: [], dependencies: "present" },
+  suggestions: [],
+  findings: [{ code: "worktree_changes_unverified", severity: "warning", message: "Local changes were not inspected." }],
+  verification: { setup: "not_run", checks: "not_run" },
+  feedback: null,
+}
 
 function deferred() {
   let resolve!: () => void
@@ -18,8 +29,23 @@ function internals(instance: Conversation) {
     ctx: object
     runtimeAccess: ConversationRuntimeAccess
     controlPlane: { token(): Promise<string>; clearCache(): void }
-    env: { CONTAINER_URL?: string }
+    env: {
+      CONTAINER_URL?: string
+      HARNESS_FEEDBACK_REPORTERS?: string
+      HARNESS_FEEDBACK_ORIGIN?: string
+      HARNESS_FEEDBACK_REPOSITORY?: string
+      HARNESS_FEEDBACK_GITHUB_TOKEN?: string
+      HARNESS_FEEDBACK_REPORT_TOKEN?: string
+    }
   }
+}
+
+function withEnvironment(instance: Conversation, values: Record<string, string | undefined>): () => void {
+  const internal = internals(instance), previous = internal.env
+  const isolated = Object.create(previous) as typeof previous
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(isolated, key, { value, enumerable: true })
+  internal.env = isolated
+  return () => { internal.env = previous }
 }
 
 async function installWarm(instance: Conversation, inspect: (request: Request) => Response | Promise<Response>) {
@@ -255,6 +281,49 @@ describe("passive workspace preflight", () => {
       expect((await instance.fetch(new Request(`https://conversation${PATH}`))).status).toBe(409)
       expect(await state.storage.list()).toEqual(before)
       expect(installed.calls).toEqual([])
+    })
+  })
+
+  it("reports available feedback capability and the exact resolved revision for an opted-in workspace", async () => {
+    const key = "C1:preflight-feedback-available"
+    const stub = env.CONVERSATION.getByName(key)
+    await runInDurableObject(stub, async (instance) => {
+      await installWarm(instance, () => Response.json(REPORT))
+      const restore = withEnvironment(instance, {
+        HARNESS_FEEDBACK_REPORTERS: key,
+        HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
+      })
+      try {
+        const response = await instance.fetch(new Request(`https://conversation${PATH}`))
+        expect(response.status).toBe(200)
+        const report = await response.json() as WorkspacePreflight
+        expect(report.repository).toEqual(REPORT.repository)
+        expect(report.feedback).toEqual({ reporting: "available", reason: "enabled", supervisor: null, optIn: null })
+      } finally { restore() }
+    })
+  })
+
+  it("names the supervisor receipt path and exact opt-in location when reporting is unavailable", async () => {
+    const key = "C1:preflight-feedback-unavailable"
+    const stub = env.CONVERSATION.getByName(key)
+    await runInDurableObject(stub, async (instance) => {
+      await installWarm(instance, () => Response.json(REPORT))
+      const restore = withEnvironment(instance, {
+        HARNESS_FEEDBACK_REPORTERS: undefined,
+        HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
+      })
+      try {
+        const response = await instance.fetch(new Request(`https://conversation${PATH}`))
+        expect(response.status).toBe(200)
+        const report = await response.json() as WorkspacePreflight
+        expect(report.repository).toEqual(REPORT.repository)
+        expect(report.feedback).toEqual({
+          reporting: "unavailable",
+          reason: "not_opted_in",
+          supervisor: { path: "/api/harness-feedback/report", receipts: { created: "issue.url", unconfirmed: "reference" } },
+          optIn: { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: key, missing: [] },
+        })
+      } finally { restore() }
     })
   })
 

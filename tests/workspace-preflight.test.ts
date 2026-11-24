@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { inspectWorkspace } from "../workspace-preflight"
-import { parseWorkspacePreflight } from "../src/workspace-preflight"
+import { parseWorkspacePreflight, type WorkspacePreflightFeedback } from "../src/workspace-preflight"
 
 const roots: string[] = []
 const gitEnv = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }
@@ -189,7 +189,20 @@ test("concurrent filter injection cannot turn metadata inspection into code exec
 
 test("shared parser strips extra fields and rejects ready claims, execution and unsafe argv", async () => {
   const report = await inspectWorkspace(await directory())
+  expect(report.feedback).toBeNull()
   expect(parseWorkspacePreflight({ ...report, secret: "not retained" })).toEqual(report)
   for (const change of [{ schemaVersion: 2 }, { status: "ready" }, { mode: "execute" }, { verification: { setup: "done", checks: "not_run" } }, { tools: [{ name: "git", available: "yes" }] }, { findings: [{ code: "bad", severity: "info", message: "x".repeat(1000) }] }]) expect(() => parseWorkspacePreflight({ ...report, ...change })).toThrow()
   expect(() => parseWorkspacePreflight({ ...report, project: { ...report.project, packageManager: "bun", scripts: ["test"] }, suggestions: [{ purpose: "check", argv: ["bun", "-e", "execute"], requiresApproval: true }] })).toThrow()
+  const feedback: WorkspacePreflightFeedback = { reporting: "unavailable", reason: "not_opted_in",
+    supervisor: { path: "/api/harness-feedback/report", receipts: { created: "issue.url", unconfirmed: "reference" } },
+    optIn: { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: "channel:thread", missing: [] } }
+  expect(parseWorkspacePreflight({ ...report, feedback: { ...feedback, secret: "not retained" } })).toEqual({ ...report, feedback })
+  for (const invalid of [
+    { ...feedback, reporting: "available" },
+    { ...feedback, reason: "enabled" },
+    { ...feedback, supervisor: null, optIn: null },
+    { ...feedback, supervisor: { ...feedback.supervisor, path: "/api/other" } },
+    { ...feedback, optIn: { ...feedback.optIn, variable: "OTHER" } },
+    { ...feedback, optIn: { ...feedback.optIn, missing: ["not a variable"] } },
+  ]) expect(() => parseWorkspacePreflight({ ...report, feedback: invalid })).toThrow()
 })

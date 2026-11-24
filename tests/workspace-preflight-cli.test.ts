@@ -15,6 +15,12 @@ const report: WorkspacePreflight = {
   suggestions: [{ purpose: "check", argv: ["bun", "run", "test"], requiresApproval: true }],
   findings: [],
   verification: { setup: "not_run", checks: "not_run" },
+  feedback: {
+    reporting: "unavailable",
+    reason: "not_opted_in",
+    supervisor: { path: "/api/harness-feedback/report", receipts: { created: "issue.url", unconfirmed: "reference" } },
+    optIn: { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: "channel:thread", missing: [] },
+  },
 }
 
 describe("workspace preflight CLI", () => {
@@ -52,6 +58,8 @@ describe("workspace preflight CLI", () => {
     expect(result.stdout).toContain("needs verification")
     expect(result.stdout).toContain("Setup: not run. Checks: not run.")
     expect(result.stdout).toContain("requires approval; not run")
+    expect(result.stdout).toContain("Feedback reporting: unavailable (not_opted_in)")
+    expect(result.stdout).toContain("/api/harness-feedback/report")
     expect(JSON.stringify(result)).not.toContain("fixture-token")
   })
 

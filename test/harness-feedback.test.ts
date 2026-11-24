@@ -4,7 +4,7 @@ import {
   HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_LABEL, HARNESS_FEEDBACK_READY,
   HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH,
 } from "../src/harness-feedback-contract"
-import { feedbackRuntimeEnvironment } from "../src/harness-feedback-config"
+import { feedbackPreflightCapability, feedbackRuntimeEnvironment } from "../src/harness-feedback-config"
 import { harnessFeedbackRoute } from "../src/harness-feedback-routes"
 import type { ConversationState } from "../src/state"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
@@ -191,5 +191,30 @@ describe("Harness feedback Worker flow", () => {
     expect(feedbackRuntimeEnvironment(config, "three")).toEqual({})
     expect(feedbackRuntimeEnvironment(config, "harness-feedback:1:2")).toEqual({ HARNESS_FEEDBACK_AGENT: "1" })
     expect(feedbackRuntimeEnvironment({ ...config, API_TOKEN: REPORT_TOKEN }, "one")).toEqual({})
+  })
+
+  it("reports feedback availability and names the supervisor or missing opt-in without exposing secrets", () => {
+    const config = { HARNESS_FEEDBACK_ORIGIN: ORIGIN, HARNESS_FEEDBACK_REPOSITORY: REPO,
+      HARNESS_FEEDBACK_GITHUB_TOKEN: GITHUB_TOKEN, HARNESS_FEEDBACK_REPORT_TOKEN: REPORT_TOKEN,
+      HARNESS_FEEDBACK_REPORTERS: "one" }
+    expect(feedbackPreflightCapability(config, "one")).toEqual({ reporting: "available", reason: "enabled", supervisor: null, optIn: null })
+    expect(feedbackPreflightCapability(config, "two")).toEqual({
+      reporting: "unavailable", reason: "not_opted_in",
+      supervisor: { path: "/api/harness-feedback/report", receipts: { created: "issue.url", unconfirmed: "reference" } },
+      optIn: { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: "two", missing: [] },
+    })
+    const incomplete = { HARNESS_FEEDBACK_REPORTERS: "two" }
+    expect(feedbackPreflightCapability(incomplete, "two")).toEqual({
+      reporting: "unavailable", reason: "configuration_incomplete", supervisor: null,
+      optIn: { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: "two",
+        missing: ["HARNESS_FEEDBACK_REPOSITORY", "HARNESS_FEEDBACK_GITHUB_TOKEN", "HARNESS_FEEDBACK_REPORT_TOKEN", "HARNESS_FEEDBACK_ORIGIN"] },
+    })
+    const reported = JSON.stringify([
+      feedbackPreflightCapability(config, "one"),
+      feedbackPreflightCapability(config, "two"),
+      feedbackPreflightCapability(incomplete, "two"),
+    ])
+    expect(reported).not.toContain(REPORT_TOKEN)
+    expect(reported).not.toContain(GITHUB_TOKEN)
   })
 })

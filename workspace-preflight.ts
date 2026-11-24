@@ -65,7 +65,7 @@ async function gitProbe(git: string, root: string, gitdir: string, args: string[
 }
 
 export async function inspectWorkspace(workspace: string): Promise<WorkspacePreflight> {
-  const report: WorkspacePreflight = { schemaVersion: 1, mode: "read_only", status: "needs_verification", repository: { kind: "unavailable", head: null, branch: null, dirty: null }, tools: [], project: { packageManager: null, manifests: [], scripts: [], guidance: [], dependencies: "unknown" }, suggestions: [], findings: [], verification: { setup: "not_run", checks: "not_run" } }
+  const report: WorkspacePreflight = { schemaVersion: 1, mode: "read_only", status: "needs_verification", repository: { kind: "unavailable", head: null, branch: null, dirty: null }, tools: [], project: { packageManager: null, manifests: [], scripts: [], guidance: [], dependencies: "unknown" }, suggestions: [], findings: [], verification: { setup: "not_run", checks: "not_run" }, feedback: null }
   const finding = (code: string, severity: "blocker" | "warning" | "info", message: string) => {
     if (report.findings.length < 64) report.findings.push({ code, severity, message })
     if (severity === "blocker") report.status = "blocked"

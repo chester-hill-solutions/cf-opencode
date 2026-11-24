@@ -1,7 +1,8 @@
 import { KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
-import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
+import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
 import { parseWorkspaceRepositorySelection } from "./workspace-repository"
+import type { WorkspacePreflightFeedback } from "./workspace-preflight"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
@@ -62,4 +63,35 @@ function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Rec
   const token = feedbackReportToken(env), origin = feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)
   if (!token || !origin) return {}
   return { HARNESS_FEEDBACK_ORIGIN: origin, HARNESS_FEEDBACK_REPORT_TOKEN: token }
+}
+
+/** Configuration names the opt-in would still need; never values. */
+function missingFeedbackConfig(env: FeedbackEnv): string[] {
+  const missing: string[] = []
+  if (!feedbackRepository(env)) missing.push("HARNESS_FEEDBACK_REPOSITORY")
+  if (!env.HARNESS_FEEDBACK_GITHUB_TOKEN) missing.push("HARNESS_FEEDBACK_GITHUB_TOKEN")
+  if (!feedbackReportToken(env)) missing.push("HARNESS_FEEDBACK_REPORT_TOKEN")
+  if (!feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)) missing.push("HARNESS_FEEDBACK_ORIGIN")
+  return missing
+}
+
+/** The supervisor path a reporter can use without the agent-side tool. */
+function supervisorFallback(env: FeedbackEnv): WorkspacePreflightFeedback["supervisor"] {
+  if (!feedbackRepository(env) || !env.HARNESS_FEEDBACK_GITHUB_TOKEN || !feedbackReportToken(env)) return null
+  return { path: HARNESS_FEEDBACK_REPORT_PATH, receipts: { created: "issue.url", unconfirmed: "reference" } }
+}
+
+/** Read-only view of the same configuration gate that provisions the reporting tool. */
+export function feedbackPreflightCapability(env: FeedbackEnv, key: string | undefined): WorkspacePreflightFeedback {
+  if (Object.keys(feedbackToolEnvironment(env, key)).length > 0) {
+    return { reporting: "available", reason: "enabled", supervisor: null, optIn: null }
+  }
+  const missing = missingFeedbackConfig(env)
+  const optedIn = reporterAllowed(key, env.HARNESS_FEEDBACK_REPORTERS)
+  return {
+    reporting: "unavailable",
+    reason: !optedIn && missing.length === 0 ? "not_opted_in" : "configuration_incomplete",
+    supervisor: supervisorFallback(env),
+    optIn: key ? { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: key, missing } : null,
+  }
 }

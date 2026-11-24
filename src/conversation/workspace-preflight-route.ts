@@ -1,4 +1,5 @@
 import type { ContainerPort } from "../opencode"
+import { parseWorkspacePreflight, type WorkspacePreflightFeedback } from "../workspace-preflight"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 
 type PreflightPorts = {
@@ -7,6 +8,7 @@ type PreflightPorts = {
   controlToken(): string | undefined
   control(token: string): ContainerPort
   useWarm<T>(task: () => Promise<T>): Promise<T>
+  feedback(): WorkspacePreflightFeedback
 }
 
 const notRunning = () => Response.json({
@@ -28,6 +30,17 @@ export async function workspacePreflightRoute(request: Request, ports: Preflight
       const body = response.body ? new Uint8Array(await readWorkspaceCheckBytes(response.body, 256 * 1024, 10_000)) : null
       const headers = new Headers(response.headers)
       headers.set("cache-control", "no-store")
+      if (response.status === 200 && body) {
+        const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body))
+        const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+        // The container knows the checkout; only the Worker knows this conversation's feedback gate.
+        if (record?.schemaVersion === 1) {
+          const report = parseWorkspacePreflight({ ...record, feedback: ports.feedback() })
+          headers.delete("content-length")
+          headers.set("content-type", "application/json")
+          return new Response(JSON.stringify(report), { status: response.status, statusText: response.statusText, headers })
+        }
+      }
       return new Response(body, { status: response.status, statusText: response.statusText, headers })
     })
   } catch {
