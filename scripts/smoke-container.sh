@@ -25,10 +25,8 @@ BASE="http://127.0.0.1:${CONTROL_PORT}"
 SECOND_NAME="${SECOND_NAME:-${NAME}-account-seed}"
 SECOND_CONTROL_PORT="${SECOND_CONTROL_PORT:-$((CONTROL_PORT + 10))}"
 SECOND_BASE="http://127.0.0.1:${SECOND_CONTROL_PORT}"
-# Source-pinned f74d071e (journal + metadata fixes, no local patches), Go 1.25.6,
-# CGO disabled, linux/amd64, trimpath and no build VCS metadata. The build is
-# reproducible: a darwin/arm64 cross-build gives this same digest.
-EXPECTED_STOW_SHA256="90e5f1762944b19fc88616e9c50ed4e7be702733b8f80de07adacf98610e39ed"
+# Binary digest from the verified public v0.4.3 linux/amd64 archive.
+EXPECTED_STOW_SHA256="a5b5c610953ef38511f4138db0db30ce603bb39ade85eee09fa58160b041f07a"
 EXPECTED_KERNEL_EXECUTABLE="/usr/local/bin/stow-s3"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cf-opencode-smoke.XXXXXX")"
 WS_ARCHIVE="${WORK}/workspace.tar.gz"
@@ -206,6 +204,84 @@ run_host_lifecycle_race() {
   cat "$output"
 }
 
+wait_for_control() {
+  for _ in $(seq 1 300); do
+    if curl -fsS "${BASE}/health" >/dev/null 2>&1; then return; fi
+    sleep 0.2
+  done
+  fail "control server did not become healthy"
+}
+
+verify_pinned_native() {
+  local digest
+  digest="$(exec_in sha256sum /usr/local/bin/stow-s3 | awk '{print $1}')"
+  [[ "$digest" == "$EXPECTED_STOW_SHA256" ]] || fail "unexpected native Stow binary digest: ${digest}"
+}
+
+verify_cold_restore() {
+  copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
+  wait_for_control
+  curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false' >/dev/null \
+    || fail "fresh local cold-restore container was unexpectedly initialized"
+  curl -fsS "${AUTH[@]}" -X POST --data-binary "@${WS_ARCHIVE}" \
+    "${BASE}/restore?part=workspace" >/dev/null || fail "cold workspace archive restore failed"
+  curl -fsS "${AUTH[@]}" -X POST --data-binary "@${STATE_ARCHIVE}" \
+    "${BASE}/restore?part=state" >/dev/null || fail "cold state archive restore failed"
+  curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" -o "$WORK/cold-start.json" \
+    || fail "fresh container did not start from restored identity"
+  jq -e '.ok == true and .accountingPolicy == "foreground-usage-v1" and .eventPersistence == true and (.opencodeGeneration | type == "string" and length > 0)' \
+    "$WORK/cold-start.json" >/dev/null || fail "cold restore start omitted runtime proof"
+  curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized and .running and .s3' >/dev/null \
+    || fail "fresh container did not serve the restored workspace"
+  local cold_workspace_id
+  verify_pinned_native
+  [[ "$(exec_in cat /workspace/smoke.txt)" == smoke ]] || fail "cold restore lost saved file bytes"
+  cold_workspace_id="$(exec_in sh -c 'jq -r .workspace_id /var/lib/aboiteau/state/stow/identity.json')"
+  [[ "$cold_workspace_id" == "$source_workspace_id" ]] || fail "fresh container prepared a replacement workspace identity"
+  run_agent_probe native-process-check | jq -e '.ok' >/dev/null \
+    || fail "cold restore process ownership/readiness proof failed"
+  run_agent_probe workspace-root-native-restarted | jq -e \
+    '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
+    >/dev/null || fail "fresh container did not recover saved file/object/content-type data"
+  ok "fresh local container restores workspace identity and S3 data from both archives"
+}
+
+native_host_marker() {
+  sha256sum /proc/sys/kernel/random/boot_id | awk '{print $1}'
+}
+
+receive_handoff() {
+  local bundle="$STOW_HANDOFF_IMPORT"
+  (cd "$bundle" && sha256sum --check --strict SHA256SUMS)
+  [[ "$(cat "$bundle/source-host.txt")" != "$(native_host_marker)" ]] || fail "recipient reused source host"
+  WS_ARCHIVE="$bundle/workspace.tar.gz"
+  STATE_ARCHIVE="$bundle/state.tar.gz"
+  source_workspace_id="$(cat "$bundle/workspace-id.txt")"
+  [[ -n "$source_workspace_id" ]] || fail "handoff has no workspace identity"
+  verify_cold_restore
+  ok "separate native runner restored the synthetic checkpoint"
+}
+
+export_handoff() {
+  local bundle="$STOW_HANDOFF_EXPORT"
+  python3 "$ROOT/scripts/stage-native-handoff.py" "$WS_ARCHIVE" "$STATE_ARCHIVE" "$bundle" "$source_workspace_id"
+  printf '%s\n' "$source_workspace_id" >"$bundle/workspace-id.txt"
+  native_host_marker >"$bundle/source-host.txt"
+  (cd "$bundle" && sha256sum workspace.tar.gz state.tar.gz workspace-id.txt source-host.txt > SHA256SUMS)
+}
+
+restart_native_sender() {
+  docker kill --signal KILL "$NAME" >/dev/null
+  docker start "$NAME" >/dev/null
+  wait_for_control
+  curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" | jq -e '.ok' >/dev/null
+  [[ "$(exec_in cat /workspace/smoke.txt)" == smoke ]] || fail "saved file was lost on interruption"
+  run_agent_probe workspace-root-native-restarted | jq -e \
+    '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
+    >/dev/null || fail "native workspace bytes were lost on interruption"
+  ok "sender resumed its saved files and S3 objects after SIGKILL"
+}
+
 finish() {
   local status=$?
   if [[ "$status" != 0 && "$RUNTIME" == "docker" ]]; then
@@ -224,6 +300,10 @@ finish() {
 
 trap finish EXIT
 
+if [[ -n "${STOW_HANDOFF_EXPORT:-}${STOW_HANDOFF_IMPORT:-}" ]]; then
+  [[ "$RUNTIME" == docker && "$EXPECTED_KERNEL_EXECUTABLE" == /usr/local/bin/stow-s3 &&
+    "$(uname -sm)" == "Linux x86_64" ]] || fail "native handoff requires Linux x64 Docker"
+fi
 echo "building ${IMAGE}…"
 build_image
 if [ "$RUNTIME" = docker ]; then
@@ -237,16 +317,15 @@ fi
 echo "starting ${NAME}…"
 run_container
 CREATED_MAIN=1
+AUTH=(-H "authorization: Bearer ${CONTROL_TOKEN}")
+if [[ -n "${STOW_HANDOFF_IMPORT:-}" ]]; then
+  receive_handoff
+  exit 0
+fi
 copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
 
-for _ in $(seq 1 300); do
-  if curl -fsS "${BASE}/health" >/dev/null 2>&1; then break; fi
-  sleep 0.2
-done
-curl -fsS "${BASE}/health" >/dev/null || fail "control server did not become healthy"
+wait_for_control
 ok "control server healthy"
-
-AUTH=(-H "authorization: Bearer ${CONTROL_TOKEN}")
 
 # Every operation except /health must require the per-container token.
 code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/status")"
@@ -296,8 +375,7 @@ status="$(curl -fsS "${AUTH[@]}" "${BASE}/status")"
 echo "$status" | jq -e '.initialized and .running and .s3' >/dev/null || fail "status not ready: ${status}"
 ok "OpenCode and native Stow running"
 
-stow_sha="$(exec_in sha256sum /usr/local/bin/stow-s3 | awk '{print $1}')"
-[[ "$stow_sha" == "$EXPECTED_STOW_SHA256" ]] || fail "unexpected native Stow binary digest: ${stow_sha}"
+verify_pinned_native
 ok "pinned native Stow binary verified"
 
 if ! run_agent_probe native-process-check | tee "$WORK/native-process-check.json" | jq -e \
@@ -321,6 +399,7 @@ ok "OpenCode proxy reachable"
 
 # Workspace marker + checkpoint.
 exec_in sh -c 'printf "smoke\n" > /workspace/smoke.txt && chmod 0644 /workspace/smoke.txt'
+if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then restart_native_sender; fi
 curl -fsS "${AUTH[@]}" -D "$HEADERS" "${BASE}/checkpoint?part=workspace" -o "$WS_ARCHIVE"
 [[ -s "$WS_ARCHIVE" ]] || fail "workspace checkpoint empty"
 tar tzf "$WS_ARCHIVE" | grep -q 'smoke.txt' || fail "workspace archive does not contain smoke.txt"
@@ -547,31 +626,8 @@ CONTROL_PORT="$((CONTROL_PORT + 20))"
 BASE="http://127.0.0.1:${CONTROL_PORT}"
 run_container
 CREATED_MAIN=1
-copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
-for _ in $(seq 1 300); do
-  if curl -fsS "${BASE}/health" >/dev/null 2>&1; then break; fi
-  sleep 0.2
-done
-curl -fsS "${BASE}/health" >/dev/null || fail "local cold-restore container did not become healthy"
-curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false' >/dev/null \
-  || fail "fresh local cold-restore container was unexpectedly initialized"
-curl -fsS "${AUTH[@]}" -X POST --data-binary "@${WS_ARCHIVE}" \
-  "${BASE}/restore?part=workspace" >/dev/null || fail "cold workspace archive restore failed"
-curl -fsS "${AUTH[@]}" -X POST --data-binary "@${STATE_ARCHIVE}" \
-  "${BASE}/restore?part=state" >/dev/null || fail "cold state archive restore failed"
-curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" -o "$WORK/cold-start.json" \
-  || fail "fresh container did not start from restored identity"
-jq -e '.ok == true and .accountingPolicy == "foreground-usage-v1" and .eventPersistence == true and (.opencodeGeneration | type == "string" and length > 0)' \
-  "$WORK/cold-start.json" >/dev/null || fail "cold restore start omitted runtime proof"
-curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized and .running and .s3' >/dev/null \
-  || fail "fresh container did not serve the restored workspace"
-cold_workspace_id="$(exec_in sh -c 'jq -r .workspace_id /var/lib/aboiteau/state/stow/identity.json')"
-[[ "$cold_workspace_id" == "$source_workspace_id" ]] || fail "fresh container prepared a replacement workspace identity"
-run_agent_probe native-process-check | jq -e '.ok' >/dev/null \
-  || fail "cold restore process ownership/readiness proof failed"
-run_agent_probe workspace-root-native-restarted | jq -e \
-  '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
-  >/dev/null || fail "fresh container did not recover saved file/object/content-type data"
-ok "fresh local container restores workspace identity and S3 data from both archives"
+verify_cold_restore
+
+if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then export_handoff; fi
 
 echo "container smoke test passed"

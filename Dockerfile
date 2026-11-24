@@ -11,23 +11,10 @@
 # Pins:
 #   base image       — oven/bun:1.3-slim pinned by manifest-list digest
 #   @opencode/server — locked to the client contract the Worker is built against
-#   STOW_VERSION     — native stow-s3 release used for the local S3 workspace
+#   Stow archives    — GitHub v0.4.3 release with fixed SHA-256 for each Linux target
 #
 # OpenCode's event-persistent server is installed as an isolated, locked runtime
 # package. The control plane remains in the root Bun application.
-
-FROM --platform=$BUILDPLATFORM golang:1.25.6-bookworm@sha256:f4490d7b261d73af4543c46ac6597d7d101b6e1755bcdd8c5159fda7046b6b3e AS stow-builder
-WORKDIR /src
-ADD --checksum=sha256:501b5e7a07d01cae291f37fea61bc0853b95bc1d2c431492416009be5a91deba https://codeload.github.com/chester-hill-solutions/stow-s3/tar.gz/f74d071ec70ad18bedcbacbc12119f81e5b2f095 /tmp/stow-source.tar.gz
-RUN tar -xzf /tmp/stow-source.tar.gz --strip-components=1 \
-      --wildcards '*/go.mod' '*/go.sum' '*/cmd/*' '*/internal/*' '*/pkg/*' \
-    && rm /tmp/stow-source.tar.gz
-# Upstream refuses object properties the record cannot carry as of 06f601de
-# (#163), so the local metadata-refusal patch and its regression proof are gone.
-RUN GOMAXPROCS=2 go test -p 2 ./internal/s3api
-ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GOMAXPROCS=2 \
-    go build -p 2 -buildvcs=false -trimpath -ldflags '-s -w' -o /out/stow-s3 ./cmd/stow-s3
 
 FROM oven/bun:1.3-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04
 
@@ -38,8 +25,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 1001 --gid agent --create-home --shell /bin/bash agent \
     && rm -rf /var/lib/apt/lists/*
 
-ARG STOW_VERSION=0.4.0
-COPY --from=stow-builder /out/stow-s3 /usr/local/bin/stow-s3
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) digest=723da977e44aeaab18f3d8a4fb8749ccf88b591cd5734947693033190c7a772a ;; \
+      arm64) digest=0ce31d492b2df9a04cba937f54b22dbbe920d48b379fcea2e82a879b6d021a32 ;; \
+      *) echo "unsupported Stow architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="/tmp/stow-linux-${TARGETARCH}.tar.gz"; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.4.3/stow-linux-${TARGETARCH}.tar.gz" \
+      --output "$archive"; \
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict; \
+    tar -xOf "$archive" stow-s3 > /usr/local/bin/stow-s3; \
+    chmod 0755 /usr/local/bin/stow-s3; \
+    rm "$archive"
 
 WORKDIR /app
 COPY control-server.ts entrypoint.sh ./
