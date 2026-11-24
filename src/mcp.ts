@@ -44,6 +44,15 @@ const QUESTION_LIST = z.object({
   questions: z.array(z.object({ id: z.string(), kind: z.enum(["permission", "question"]) }).passthrough()),
 })
 const ACK = z.object({ ok: z.boolean() }).passthrough()
+const ANSWER = z.object({
+  conversation,
+  questionID: z.string().min(1),
+  turn: turn.optional(),
+  decision: z.enum(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools"]).optional(),
+  /** Optional denial note; without one the harness supplies a default. */
+  message: z.string().max(500).optional(),
+  answer: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
+})
 
 class ContractError extends Error {
   constructor(readonly status: number, readonly code: string) {
@@ -156,16 +165,12 @@ function server(): McpServer {
   mcp.registerTool("answer", {
     title: "Answer a question",
     description: "Answer one pending permission or form question. The first answer wins.",
-    inputSchema: z.object({
-      conversation,
-      questionID: z.string().min(1),
-      turn: turn.optional(),
-      decision: z.enum(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools"]).optional(),
-      answer: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
-    }),
+    inputSchema: ANSWER,
     outputSchema: ACK,
   }, async (input) => {
-    const answer = input.decision ? { decision: input.decision } : { answer: input.answer }
+    const answer = input.decision
+      ? { decision: input.decision, ...(input.decision === "reject" && input.message ? { message: input.message } : {}) }
+      : { answer: input.answer }
     return structured(await call(env, input.conversation, `/questions/${encodeURIComponent(input.questionID)}`, { ...answer, turnID: input.turn }))
   })
 

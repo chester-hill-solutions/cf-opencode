@@ -94,7 +94,7 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
   const label = action.text?.text ?? String(parsed.value ?? "")
   const confirmation = decision === "once" ? "✓ Approved once."
     : decision === "always" ? "✓ Always allow recorded."
-    : decision === "reject" ? "✓ Denied."
+    : decision === "reject" ? "✓ Denied; the turn continues without it."
     : action.action_id === "form_cancel" ? "✓ Question skipped."
     : `✓ Answered: ${mrkdwnEscape(label.slice(0, 100))}`
   const ts = payload?.message?.ts ?? payload?.container?.message_ts

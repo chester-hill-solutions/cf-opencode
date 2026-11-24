@@ -227,6 +227,59 @@ describe("POST /questions/:id", () => {
     expect(result.replies).toBe(1)
   })
 
+  it("denies a permission with feedback so the runtime continues the turn", async () => {
+    const stub = env.CONVERSATION.getByName("questions:deny-feedback")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const replies: Array<Record<string, unknown>> = []
+      const client = {
+        permission: {
+          reply: async (input: Record<string, unknown>) => { replies.push(input) },
+          list: async () => [],
+        },
+        session: {
+          form: {
+            list: async () => [], get: async () => { throw new Error("not a form") },
+            reply: async () => {}, cancel: async () => {},
+          },
+        },
+      } as unknown as Client
+      await runtime.storage.put("state", {
+        phase: "running", sessionID: "ses_q", turnID: "turn_1",
+        pending: { "perm-1": "ses_q", "perm-2": "ses_q", "perm-3": "ses_q" },
+      })
+      const control = controlPlane(runtime, client)
+      const plain = await control.answerQuestion("perm-1", { decision: "reject", turnID: "turn_1" })
+      const custom = await control.answerQuestion("perm-2", { decision: "reject", message: "Use rg instead of find." })
+      const long = await control.answerQuestion("perm-3", { decision: "reject", message: "x".repeat(600) })
+      return {
+        statuses: [plain.status, custom.status, long.status],
+        replies,
+        pending: (await new ConversationStore(runtime.storage).get()).pending,
+      }
+    })
+
+    expect(result.statuses).toEqual([204, 204, 204])
+    // A bare reject still carries feedback: the runtime turns it into a denied
+    // tool result the agent reads, instead of ending the step.
+    expect(result.replies[0]).toMatchObject({
+      sessionID: "ses_q", requestID: "perm-1", decision: "reject",
+      message: expect.stringContaining("declined this tool call"),
+    })
+    expect(result.replies[1]).toMatchObject({ requestID: "perm-2", message: "Use rg instead of find." })
+    expect(String(result.replies[2]?.message)).toHaveLength(500)
+    expect(result.pending).toEqual({})
+  })
+
+  it("rejects an oversized denial note at the public route", async () => {
+    const response = await SELF.fetch("https://harness.test/api/conversations/questions:oversized/permissions/perm-1", {
+      method: "POST",
+      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      body: JSON.stringify({ decision: "reject", message: "x".repeat(501) }),
+    })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: "message must be at most 500 characters" })
+  })
+
   it("answers a form question and reports a resolved form as not pending", async () => {
     const stub = env.CONVERSATION.getByName("questions:answer-form")
     const result = await runInDurableObject(stub, async (_instance, runtime) => {

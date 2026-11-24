@@ -46,7 +46,7 @@ curl -X POST https://<worker>/api/conversations/demo/messages \
 curl -N https://<worker>/api/conversations/demo/events \
   -H "authorization: Bearer $API_TOKEN"
 
-# answer a permission request
+# answer a permission request (a rejection may carry a note)
 curl -X POST https://<worker>/api/conversations/demo/permissions/<requestID> \
   -H "authorization: Bearer $API_TOKEN" \
   -H "content-type: application/json" \
@@ -306,6 +306,13 @@ and rollout evidence, and the [runbook](docs/runbook.md) for the live connection
 - allow a safe command list (`ls`, `cat`, `rg`, `git status|diff|log`, `bun test`, …)
 - ask for everything else (Slack buttons or the SSE permission event)
 - deny `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `.ssh`, `.env`, cloud metadata
+
+A rejection denies one tool call, not the turn. It is delivered to the agent as
+a failed tool result, so the same turn continues and can choose another
+approach. An optional `message` (up to 500 characters) carries the operator's
+narrower instruction; without one the harness supplies a default denial note.
+Use `!stop` or the cancel endpoint to end a turn deliberately. One-time and
+always approvals are unchanged.
 
 ## Settings UI
 

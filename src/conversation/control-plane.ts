@@ -18,7 +18,22 @@ export interface PermissionRequest {
   requestID: string
   decision: "once" | "always" | "reject"
   sessionID?: string
+  /**
+   * Operator feedback delivered with a rejection. The runtime turns it into a
+   * tool error the agent can read, so the step continues instead of ending.
+   */
+  message?: string
 }
+
+/** Longest denial note carried into the runtime; the prompt is not a chat message. */
+export const PERMISSION_FEEDBACK_MAX = 500
+
+/**
+ * A rejection without a note is a *plain* rejection, which the runtime treats as
+ * "end this step". Every denial therefore carries a note: denying one tool call
+ * must not end the turn, and ending a turn belongs to stop/cancel.
+ */
+const DENIED_FEEDBACK = "The operator declined this tool call. Continue the original task without it or take a different approach. Do not repeat the same call."
 
 export interface SlackFormRequest {
   sessionID: string
@@ -51,7 +66,7 @@ export interface ControlPlaneOptions {
 
 type Decision = PermissionRequest["decision"]
 type QuestionAnswer = { turnID?: string } & (
-  { kind: "permission"; decision: Decision } | { kind: "question"; answer: FormAnswer } |
+  { kind: "permission"; decision: Decision; message?: string } | { kind: "question"; answer: FormAnswer } |
   { kind: "repository_inspection"; decision: RepositoryInspectionDecision }
 )
 
@@ -71,9 +86,11 @@ function answerObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-function permissionAnswer(decision: unknown, turnID: string | undefined): QuestionAnswer | undefined {
-  if (decision === "once" || decision === "always" || decision === "reject") {
-    return { kind: "permission", decision, turnID }
+function permissionAnswer(decision: unknown, turnID: string | undefined, message: unknown): QuestionAnswer | undefined {
+  if (decision === "once" || decision === "always") return { kind: "permission", decision, turnID }
+  if (decision === "reject") {
+    const feedback = denialFeedback(message)
+    return { kind: "permission", decision, turnID, ...(feedback ? { message: feedback } : {}) }
   }
   if (decision === ALLOW_REPOSITORY_INSPECTION || decision === USE_REPOSITORY_TOOLS) {
     return { kind: "repository_inspection", decision, turnID }
@@ -81,11 +98,19 @@ function permissionAnswer(decision: unknown, turnID: string | undefined): Questi
   return undefined
 }
 
+/** An empty or malformed note falls back to the default denial text. */
+function denialFeedback(message: unknown): string | undefined {
+  if (typeof message !== "string") return undefined
+  const trimmed = message.trim()
+  return trimmed ? trimmed.slice(0, PERMISSION_FEEDBACK_MAX) : undefined
+}
+
 function answerInput(body: unknown): QuestionAnswer | undefined {
   if (!answerObject(body)) return undefined
-  const { turnID, decision, answer } = body
+  const { turnID, decision, answer, message } = body
   if (turnID !== undefined && (typeof turnID !== "string" || !turnID)) return undefined
-  return permissionAnswer(decision, turnID) ?? (answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined)
+  return permissionAnswer(decision, turnID, message) ??
+    (answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined)
 }
 
 function questionConflict(error: Conflict): Response {
@@ -228,7 +253,7 @@ export class ConversationControlPlane {
         return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID }, requestID, input.decision)
       }
       if (input.kind === "permission") {
-        const response = await this.onPermission({ requestID, decision: input.decision }, owner)
+        const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner)
         if (!response.ok) return response
       } else {
         await this.replyToForm(owner.sessionID, requestID, input.answer, owner.turnID)
@@ -334,8 +359,18 @@ export class ConversationControlPlane {
         return Response.json({ ok: false, error: "unknown request" }, { status: 404 })
       }
       try {
+        // Every denial carries feedback so the runtime reports a denied tool
+        // result and continues the step. A bare reject ends the turn.
+        const feedback = input.decision === "reject"
+          ? denialFeedback(input.message) ?? DENIED_FEEDBACK
+          : undefined
         await this.options.withClient((client) =>
-          client.permission.reply({ sessionID, requestID: input.requestID, decision: input.decision }),
+          client.permission.reply({
+            sessionID,
+            requestID: input.requestID,
+            decision: input.decision,
+            ...(feedback ? { message: feedback } : {}),
+          }),
           owner === undefined,
         )
       } catch (error) {

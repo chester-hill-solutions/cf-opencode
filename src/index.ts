@@ -1,5 +1,6 @@
 import type { Env } from "./env"
 import type { MessageRequest, PermissionRequest } from "./conversation"
+import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import { ACCOUNT_STATE_KEY } from "./conversation"
 import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
 import { encryptBytes } from "./archive-crypto"
@@ -89,6 +90,46 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
 }
 
 /** HTTP/SSE adapter: any client can drive a conversation. */
+/** An absent note is allowed; a malformed or oversized one is not. */
+function denialNote(value: unknown): { ok: true; message?: string } | { ok: false } {
+  if (value === undefined) return { ok: true }
+  if (typeof value !== "string" || value.length > PERMISSION_FEEDBACK_MAX) return { ok: false }
+  return { ok: true, ...(value ? { message: value } : {}) }
+}
+
+/** Accept one supported decision and its optional denial note. */
+function permissionBody(value: unknown): ({ decision: PermissionRequest["decision"] } & { message?: string }) | { error: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "decision is required" }
+  const { decision, message } = value as { decision?: unknown; message?: unknown }
+  if (decision !== "once" && decision !== "always" && decision !== "reject") {
+    return { error: "decision is required" }
+  }
+  const note = denialNote(message)
+  if (!note.ok) return { error: `message must be at most ${PERMISSION_FEEDBACK_MAX} characters` }
+  return { decision, ...(note.message ? { message: note.message } : {}) }
+}
+
+/** `POST .../permissions/:id`: validate one decision and forward it with any denial note. */
+async function permissionRoute(
+  conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
+  request: Request,
+  rawID: string | undefined,
+  record: () => void,
+): Promise<Response> {
+  const requestID = safeDecode(rawID ?? "")
+  if (!requestID) return Response.json({ error: "invalid request id" }, { status: 400 })
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  const body = permissionBody(parsed.value)
+  if ("error" in body) return Response.json({ error: body.error }, { status: 400 })
+  record()
+  const res = await conversation.fetch("https://conversation/permission", {
+    method: "POST",
+    body: JSON.stringify({ requestID, ...body } satisfies PermissionRequest),
+  })
+  return new Response(res.body, { status: res.status, headers: res.headers })
+}
+
 async function handleApi(
   request: Request,
   env: Env,
@@ -401,20 +442,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 2 && suffix[0] === "permissions") {
-    const requestID = safeDecode(suffix[1]!)
-    if (!requestID) return Response.json({ error: "invalid request id" }, { status: 400 })
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    const body = parsed.value as { decision?: "once" | "always" | "reject" }
-    if (body.decision !== "once" && body.decision !== "always" && body.decision !== "reject") {
-      return Response.json({ error: "decision is required" }, { status: 400 })
-    }
-    recordConversation()
-    const res = await conversation.fetch("https://conversation/permission", {
-      method: "POST",
-      body: JSON.stringify({ requestID, decision: body.decision } satisfies PermissionRequest),
-    })
-    return new Response(res.body, { status: res.status, headers: res.headers })
+    return permissionRoute(conversation, request, suffix[1], recordConversation)
   }
 
   return Response.json({ error: "not found" }, { status: 404 })
