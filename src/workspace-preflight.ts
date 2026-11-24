@@ -99,6 +99,27 @@ function feedback(value: unknown): WorkspacePreflightFeedback | null {
   return { reporting, reason, supervisor, optIn }
 }
 
+function checkSuggestion(argv: string[], scripts: string[]): void {
+  const script = argv[2]
+  if (argv.length !== 3 || argv[1] !== "run" || !script || !scriptName.test(script) || !scripts.includes(script)) {
+    throw new Error("unsafe workspace suggestion")
+  }
+}
+
+function suggestion(
+  item: unknown,
+  packageManager: WorkspacePreflight["project"]["packageManager"],
+  scripts: string[],
+): WorkspacePreflight["suggestions"][number] {
+  const entry = record(item), purpose = choice(entry.purpose, ["setup", "check"] as const)
+  const argv = list(entry.argv, 6).map(arg => text(arg, 80))
+  if (entry.requiresApproval !== true || !packageManager || argv[0] !== packageManager) throw new Error("unsafe workspace suggestion")
+  const setup = new Set(["bun install --frozen-lockfile", "npm ci", "pnpm install --frozen-lockfile", "yarn install --immutable", "yarn install --frozen-lockfile"])
+  if (purpose === "setup" && !setup.has(argv.join(" "))) throw new Error("unsafe workspace suggestion")
+  if (purpose === "check") checkSuggestion(argv, scripts)
+  return { purpose, argv, requiresApproval: true }
+}
+
 export function parseWorkspacePreflight(value: unknown): WorkspacePreflight {
   const body = record(value), repo = record(body.repository), project = record(body.project), verification = record(body.verification)
   if (body.schemaVersion !== 1 || body.mode !== "read_only" || verification.setup !== "not_run" || verification.checks !== "not_run") throw new Error("workspace preflight must remain unverified and read only")
@@ -123,13 +144,7 @@ export function parseWorkspacePreflight(value: unknown): WorkspacePreflight {
       return { name, available: tool.available }
     }),
     project: { packageManager, scripts, manifests: names(project.manifests, /^[A-Za-z][A-Za-z0-9._-]*$/), guidance: names(project.guidance, /^[A-Za-z][A-Za-z0-9._-]*$/), dependencies: choice(project.dependencies, ["present", "missing", "unknown"] as const) },
-    suggestions: list(body.suggestions, 16).map(item => {
-      const entry = record(item), purpose = choice(entry.purpose, ["setup", "check"] as const), argv = list(entry.argv, 6).map(arg => text(arg, 80))
-      if (entry.requiresApproval !== true || !packageManager || argv[0] !== packageManager) throw new Error("unsafe workspace suggestion")
-      const setup = new Set(["bun install --frozen-lockfile", "npm ci", "pnpm install --frozen-lockfile", "yarn install --immutable", "yarn install --frozen-lockfile"])
-      if (purpose === "setup" ? !setup.has(argv.join(" ")) : argv.length !== 3 || argv[1] !== "run" || !scriptName.test(argv[2]) || !scripts.includes(argv[2])) throw new Error("unsafe workspace suggestion")
-      return { purpose, argv, requiresApproval: true }
-    }),
+    suggestions: list(body.suggestions, 16).map(item => suggestion(item, packageManager, scripts)),
     findings, verification: { setup: "not_run", checks: "not_run" },
     feedback: feedback(body.feedback),
   }

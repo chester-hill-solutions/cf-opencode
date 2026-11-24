@@ -936,8 +936,7 @@ export class Conversation extends DurableObject<Env> {
       running: () => Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
       controlToken: () => this.controlPlane.cachedToken,
       control: token => this.runtime.warmControlPort(token),
-      useWarm: task => this.runtimeAccess.useWarm(task),
-      feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
+      useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
     })
   }
 
