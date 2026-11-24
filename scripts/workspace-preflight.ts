@@ -20,9 +20,21 @@ function failure(message: string): CliResult {
   return { exitCode: 1, stdout: "", stderr: message }
 }
 
+function feedbackLines(feedback: WorkspacePreflight["feedback"]): string[] {
+  if (!feedback) return ["Feedback reporting: not evaluated; local or direct container inspection has no Worker configuration."]
+  return [
+    `Feedback reporting: ${feedback.reporting} (${feedback.reason})`,
+    ...(feedback.supervisor
+      ? [`Supervisor filing fallback: ${feedback.supervisor.path}; receipt: ${feedback.supervisor.receipts.created} or ${feedback.supervisor.receipts.unconfirmed}`]
+      : []),
+    ...(feedback.optIn
+      ? [`Feedback opt-in: add this conversation to ${feedback.optIn.variable}; missing configuration: ${feedback.optIn.missing.join(", ") || "none"}`]
+      : []),
+  ]
+}
+
 function render(report: WorkspacePreflight): string {
   const repository = report.repository
-  const feedback = report.feedback
   return [
     report.status === "blocked" ? "Workspace inspection: blocked" : "Workspace inspection: needs verification",
     `Repository: ${repository.kind}; branch: ${repository.branch ?? "unknown/detached"}; HEAD: ${repository.head ?? "unknown"}`,
@@ -31,11 +43,7 @@ function render(report: WorkspacePreflight): string {
     `Manifests: ${report.project.manifests.join(", ") || "none detected"}`,
     `Package manager: ${report.project.packageManager ?? "unknown"}; dependencies: ${report.project.dependencies}`,
     `Project guidance: ${report.project.guidance.join(", ") || "none detected"}`,
-    ...(feedback ? [
-      `Feedback reporting: ${feedback.reporting} (${feedback.reason})`,
-      ...(feedback.supervisor ? [`Supervisor filing fallback: ${feedback.supervisor.path}; receipt: ${feedback.supervisor.receipts.created} or ${feedback.supervisor.receipts.unconfirmed}`] : []),
-      ...(feedback.optIn ? [`Feedback opt-in: add this conversation to ${feedback.optIn.variable}; missing configuration: ${feedback.optIn.missing.join(", ") || "none"}`] : []),
-    ] : ["Feedback reporting: not evaluated; local or direct container inspection has no Worker configuration."]),
+    ...feedbackLines(report.feedback),
     "Setup: not run. Checks: not run.",
     ...report.findings.map((finding) => `[${finding.severity}] ${finding.message}`),
     ...report.suggestions.map((suggestion) =>

@@ -65,25 +65,33 @@ function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Rec
   return { HARNESS_FEEDBACK_ORIGIN: origin, HARNESS_FEEDBACK_REPORT_TOKEN: token }
 }
 
+/** Configuration names the opt-in would still need; never values. */
+function missingFeedbackConfig(env: FeedbackEnv): string[] {
+  const missing: string[] = []
+  if (!feedbackRepository(env)) missing.push("HARNESS_FEEDBACK_REPOSITORY")
+  if (!env.HARNESS_FEEDBACK_GITHUB_TOKEN) missing.push("HARNESS_FEEDBACK_GITHUB_TOKEN")
+  if (!feedbackReportToken(env)) missing.push("HARNESS_FEEDBACK_REPORT_TOKEN")
+  if (!feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)) missing.push("HARNESS_FEEDBACK_ORIGIN")
+  return missing
+}
+
+/** The supervisor path a reporter can use without the agent-side tool. */
+function supervisorFallback(env: FeedbackEnv): WorkspacePreflightFeedback["supervisor"] {
+  if (!feedbackRepository(env) || !env.HARNESS_FEEDBACK_GITHUB_TOKEN || !feedbackReportToken(env)) return null
+  return { path: HARNESS_FEEDBACK_REPORT_PATH, receipts: { created: "issue.url", unconfirmed: "reference" } }
+}
+
 /** Read-only view of the same configuration gate that provisions the reporting tool. */
 export function feedbackPreflightCapability(env: FeedbackEnv, key: string | undefined): WorkspacePreflightFeedback {
   if (Object.keys(feedbackToolEnvironment(env, key)).length > 0) {
     return { reporting: "available", reason: "enabled", supervisor: null, optIn: null }
   }
-  const repository = feedbackRepository(env), githubToken = env.HARNESS_FEEDBACK_GITHUB_TOKEN
-  const reportToken = feedbackReportToken(env), origin = feedbackOrigin(env.HARNESS_FEEDBACK_ORIGIN)
-  const missing: string[] = []
-  if (!repository) missing.push("HARNESS_FEEDBACK_REPOSITORY")
-  if (!githubToken) missing.push("HARNESS_FEEDBACK_GITHUB_TOKEN")
-  if (!reportToken) missing.push("HARNESS_FEEDBACK_REPORT_TOKEN")
-  if (!origin) missing.push("HARNESS_FEEDBACK_ORIGIN")
+  const missing = missingFeedbackConfig(env)
   const optedIn = reporterAllowed(key, env.HARNESS_FEEDBACK_REPORTERS)
   return {
     reporting: "unavailable",
     reason: !optedIn && missing.length === 0 ? "not_opted_in" : "configuration_incomplete",
-    supervisor: repository && githubToken && reportToken
-      ? { path: HARNESS_FEEDBACK_REPORT_PATH, receipts: { created: "issue.url", unconfirmed: "reference" } }
-      : null,
+    supervisor: supervisorFallback(env),
     optIn: key ? { variable: "HARNESS_FEEDBACK_REPORTERS", conversationKey: key, missing } : null,
   }
 }
