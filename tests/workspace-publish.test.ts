@@ -93,10 +93,12 @@ describe("workspace publish route", () => {
     expect(await empty.json()).toMatchObject({ code: "WORKSPACE_NOTHING_TO_PUBLISH" })
   })
 
-  test("names a missing GitHub credential instead of publishing anonymously", async () => {
-    const response = await workspacePublishRoute(publish(), deps({ token: async () => undefined }).value)
+  test("refuses to push when the GitHub credential is missing", async () => {
+    const { value, calls } = deps({ token: async () => undefined })
+    const response = await workspacePublishRoute(publish(), value)
     expect(response.status).toBe(409)
     expect(await response.json()).toMatchObject({ code: "GITHUB_CREDENTIAL_UNAVAILABLE" })
+    expect(calls.control).toBe(0)
   })
 
   test("reports a container that cannot push and a GitHub that refuses", async () => {

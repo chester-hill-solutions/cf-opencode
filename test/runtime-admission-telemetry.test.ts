@@ -4,6 +4,7 @@ import { ConversationAdmissions } from "../src/conversation/admissions"
 import { ConversationRuntime } from "../src/conversation/runtime"
 import { ConversationStore } from "../src/state"
 import type { ConversationTelemetryEnvelope } from "../src/conversation/telemetry"
+import type { SlackNoticeBlocks } from "../src/slack-notices"
 
 describe("runtime and admission lifecycle telemetry", () => {
   /** Shared admission wiring; only the observable seams differ per test. */
@@ -13,7 +14,7 @@ describe("runtime and admission lifecycle telemetry", () => {
       store: ConversationStore
       telemetry?(event: ConversationTelemetryEnvelope): void
       scheduled?(kind: string): void
-      posted?(text: string): void
+      posted?(text: string, blocks?: SlackNoticeBlocks): void
     },
   ): ConversationAdmissions {
     return new ConversationAdmissions({
@@ -22,14 +23,15 @@ describe("runtime and admission lifecycle telemetry", () => {
       storage: runtime.storage,
       store: hooks.store,
       budgetReservations: {} as never,
-      session: { ensure: async () => "ses-telemetry", baseline: async () => undefined },
+      session: { ensure: async () => "ses-telemetry", resumeRevision: async (id) => id, baseline: async () => undefined },
+      verifyRevision: async () => {},
       recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false },
       jobs: { schedule: async (kind) => { hooks.scheduled?.(kind) } },
       prompt: async () => {},
       settings: async () => ({ streaming: false }),
       delivery: {
         event: async () => {},
-        postChunked: async (_channel, text) => { hooks.posted?.(text) },
+        postChunked: async (_channel, text, _threadTs, blocks) => { hooks.posted?.(text, blocks) },
         count: async () => {},
       },
       startStream: async () => {},
@@ -129,9 +131,9 @@ describe("runtime and admission lifecycle telemetry", () => {
   it("does not promise a retry while the previous turn is unsettled", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-notice-paused-settlement")
     const posted = await runInDurableObject(stub, async (_instance, runtime) => {
-      const replies: string[] = []
+      const replies: { text: string; blocks?: SlackNoticeBlocks }[] = []
       const store = new ConversationStore(runtime.storage)
-      const admissions = makeAdmissions(runtime, { store, posted: (text) => { replies.push(text) } })
+      const admissions = makeAdmissions(runtime, { store, posted: (text, blocks) => { replies.push({ text, blocks }) } })
       const slack = { channel: "C1", replyTs: "1.1" }
       await admissions.enqueue("first", slack)
       await store.patch({
@@ -141,9 +143,15 @@ describe("runtime and admission lifecycle telemetry", () => {
       await admissions.enqueue("second", slack)
       return replies
     })
-    expect(posted[0]).toContain("I'll retry shortly")
-    expect(posted[1]).toContain("waiting on an unsettled previous turn")
-    expect(posted[1]).not.toContain("I'll retry shortly")
+    expect(posted[0]?.text).toContain("Position 1 when queued")
+    expect(posted[1]).toMatchObject({
+      text: expect.stringContaining("Waiting for the previous turn’s usage to settle"),
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: expect.stringContaining("*Queued*") } },
+        { type: "context", elements: [{ type: "plain_text", text: "Position 2 when queued" }] },
+      ],
+    })
+    expect(posted[1]?.text).toContain("Position 2 when queued")
   })
 
   it("names a capacity wait instead of a generic busy notice", async () => {
@@ -160,8 +168,8 @@ describe("runtime and admission lifecycle telemetry", () => {
       await admissions.enqueue("second", slack)
       return replies
     })
-    expect(posted[1]).toContain("No container slot is free")
-    expect(posted[1]).toContain("retries every 30 seconds")
+    expect(posted[1]).toContain("Waiting for a free runtime slot")
+    expect(posted[1]).toContain("check again in about 30 seconds")
     expect(posted[1]).not.toContain("Container busy")
   })
 

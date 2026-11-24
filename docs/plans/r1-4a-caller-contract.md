@@ -191,6 +191,13 @@ second answer, from HTTP or Slack, is `409 not_pending` and must not be retried
 by the client. Unreadable pending state returns `503`, never `[]`; a question
 whose turn was pruned is simply absent, not an error.
 
+**Implementation notes.** The live read reuses the running runtime. Form
+questions include visible field definitions in `fields`. Submit a field-keyed
+`answer` object or a permission `decision`. Include the listed `turnID` when
+available. The server checks that turn under the admission lock before sending
+the answer. A successful answer returns 204. A value rejected by the form
+returns `400 invalid_answer`.
+
 ### 5.4 Cancellation
 
 ```jsonc
@@ -204,6 +211,14 @@ POST /api/conversations/:key/turns/:turnID/cancel
 Cancel targets one turn. Clearing the queue compare-clears that entry only; a
 delayed cancel cannot clear a newer follow-up. Accounting is never released by a
 cancel acknowledgement.
+
+**Implementation notes.** An active stop writes the request before calling
+the warm runtime. The cancellation read marks `observedStop` only when the
+current execution's durable log confirms interruption. A normal completion
+retains its own outcome even when it races a stop request. The accounting path
+sets `settled` after normal settlement. Cancelled queue entries have
+`observedStop: false` and `settled: true` since they never ran. Browser resume
+opens the existing composer for a new queued follow-up in the same conversation.
 
 ### 5.5 Events
 

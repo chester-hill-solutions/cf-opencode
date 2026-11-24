@@ -61,7 +61,10 @@ import { bearerAuthorized } from "./src/control-auth"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
 import { WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
-import { invokeWorkspaceCheckSnapshot } from "./workspace-check-snapshot"
+import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
+import { invokeWorkspacePatch, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
+import { parseWorkspacePatchRevision } from "./src/workspace-patch"
+import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
 import { createLifecycleGate, stopChild } from "./control-lifecycle"
 import { assertSafeArchiveMembers, linkStaysInside, safeRelativeLink } from "./src/tar"
 import {
@@ -147,21 +150,67 @@ function workspaceCheckSnapshotRoute(request: Request, mode: "snapshot" | "head"
   return enqueueLifecycle(async () => {
     try {
       const body = await workspaceCheckRequest(request)
-      const keys = Object.keys(body).sort().join(",")
-      if (keys !== (mode === "snapshot" ? "commit,workspaceRepository" : "workspaceRepository") || (mode === "snapshot" && (typeof body.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(body.commit)))) throw new Error("invalid check request")
       const receipt = host.boundReceipt(body.workspaceRepository)
-      const result = await invokeWorkspaceCheckSnapshot({ mode, workspace: WORKSPACE, workspaceRepository: receipt, ...(typeof body.commit === "string" ? { commit: body.commit } : {}) }, asAgentCommand)
+      const input = workspaceCheckSnapshotInput(mode, body, WORKSPACE, receipt)
+      const result = await invokeWorkspaceCheckSnapshot(input, asAgentCommand)
       host.boundReceipt(receipt)
       if (mode === "snapshot") {
         if (!("canonicalJSON" in result)) throw new Error("invalid snapshot result")
         const after = await invokeWorkspaceCheckSnapshot({ mode: "head", workspace: WORKSPACE, workspaceRepository: receipt }, asAgentCommand)
         if (after.commit !== result.commit || after.tree !== result.tree) throw new Error("workspace moved during capture")
-        return new Response(result.canonicalJSON, { headers: { "content-type": "application/json", "cache-control": "no-store" } })
+        if (request.headers.get(WORKSPACE_CHECK_FORMAT_HEADER) !== WORKSPACE_CHECK_STREAM_FORMAT) {
+          return new Response(result.canonicalJSON, { headers: { "content-type": "application/json", "cache-control": "no-store" } })
+        }
+        const { bytes, body: source } = streamWorkspaceCheckSnapshot(result)
+        return new Response(source, { headers: { "content-type": "application/json", "cache-control": "no-store", [WORKSPACE_CHECK_BYTES_HEADER]: String(bytes),
+          [WORKSPACE_CHECK_FORMAT_HEADER]: WORKSPACE_CHECK_STREAM_FORMAT, [WORKSPACE_CHECK_DIGEST_HEADER]: result.snapshotSHA256 } })
       }
       return Response.json(result, { headers: { "cache-control": "no-store" } })
     } catch {
       return Response.json({ error: "Committed workspace inspection is unavailable or no longer matches the bound repository.", code: "WORKSPACE_CHECK_SNAPSHOT_UNAVAILABLE" }, { status: 409, headers: { "cache-control": "no-store" } })
     }
+  })
+}
+
+function workspacePatchRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {
+  if (request.method !== "POST") return Promise.resolve(new Response("method not allowed", { status: 405, headers: { allow: "POST" } }))
+  return enqueueLifecycle(async () => {
+    const headers = { "cache-control": "no-store" }
+    try {
+      request.signal.throwIfAborted()
+      const body = await workspaceCheckRequest(request)
+      const workspaceRepository = host.boundReceipt(body.workspaceRepository)
+      const revision = parseWorkspacePatchRevision(body.base, body.commit, body.tree)
+      const diff = await invokeWorkspacePatch({ workspace: WORKSPACE, workspaceRepository, revision }, asAgentCommand)
+      host.boundReceipt(workspaceRepository)
+      return new Response(diff, { headers: { ...headers, "content-type": "application/octet-stream" } })
+    } catch (error) {
+      if (error instanceof WorkspacePatchSizeLimit) return new Response(null, { status: 413, headers })
+      if (error instanceof WorkspacePatchStale || error instanceof WorkspaceRepositoryConflictError) return new Response(null, { status: 409, headers })
+      return new Response(null, { status: 503, headers })
+    }
+  })
+}
+
+const workspaceDeliveryRoutes = new Map([
+  ["/workspace/publish", workspacePublishRoute],
+  ["/workspace/review/patch", workspacePatchRoute],
+  ["/workspace/sync", workspaceSyncRoute],
+])
+
+function workspaceSyncRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {
+  if (request.method !== "POST") return Promise.resolve(new Response(null, { status: 405, headers: { allow: "POST" } }))
+  return enqueueLifecycle(async () => {
+    try {
+      request.signal.throwIfAborted()
+      const body = await workspaceCheckRequest(request)
+      const receipt = host.boundReceipt(body.workspaceRepository)
+      const { expected, target, token } = body
+      if (typeof expected !== "string" || typeof target !== "string" || (token !== undefined && typeof token !== "string")) {
+        return new Response(null, { status: 400 })
+      }
+      return Response.json(await host.syncBranch(receipt, { expected, target }, token, request.signal))
+    } catch { return new Response(null, { status: 409 }) }
   })
 }
 
@@ -637,10 +686,18 @@ export function buildOpencodeEnv(
     S3_BUCKET: readiness.bucket,
     S3_ACCESS_KEY_ID: readiness.access_key_id,
     S3_SECRET_ACCESS_KEY: readiness.secret_access_key,
+    ...opencodeFeedbackEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG
   if (source.TERM) env.TERM = source.TERM
   return env
+}
+
+function opencodeFeedbackEnvironment(source: Record<string, string | undefined>): Record<string, string> {
+  if (source.HARNESS_FEEDBACK_AGENT === "1") return { HARNESS_FEEDBACK_AGENT: "1" }
+  const { HARNESS_FEEDBACK_ORIGIN, HARNESS_FEEDBACK_REPORT_TOKEN } = source
+  if (!HARNESS_FEEDBACK_ORIGIN || !HARNESS_FEEDBACK_REPORT_TOKEN) return {}
+  return { HARNESS_FEEDBACK_ORIGIN, HARNESS_FEEDBACK_REPORT_TOKEN }
 }
 
 function writeOpencodeConfig(model?: string, permissions?: PermissionLists) {
@@ -1291,7 +1348,8 @@ if (import.meta.main) Bun.serve({
 
     if (url.pathname === "/workspace/preflight") return workspacePreflightRoute(request)
 
-    if (url.pathname === "/workspace/publish") return workspacePublishRoute(request, repositoryHost)
+    const deliveryRoute = workspaceDeliveryRoutes.get(url.pathname)
+    if (deliveryRoute) return deliveryRoute(request, repositoryHost)
     if (url.pathname === "/workspace/checks/snapshot" || url.pathname === "/workspace/checks/head") {
       return workspaceCheckSnapshotRoute(request, url.pathname.endsWith("/snapshot") ? "snapshot" : "head", repositoryHost)
     }

@@ -60,12 +60,19 @@ async function publish(deps: WorkspacePublishDeps, publication: PublicationReque
   if (replay) return reply({ publication: replay })
   const refusal = await readiness(deps)
   if (refusal) return refusal
+  const token = await deps.token()
+  if (!token) {
+    return reply({
+      error: "The GitHub credential is unavailable or cannot be read. Reconnect GitHub in onboarding, then retry.",
+      code: "GITHUB_CREDENTIAL_UNAVAILABLE",
+    }, 409)
+  }
   const pushed = await pushBranch(deps)
   if (pushed instanceof Response) return pushed
   if (!pushed.pushed && pushed.commit === binding.baseCommit) {
     return reply({ error: "There is nothing to publish: the working branch has no commits beyond the base.", code: "WORKSPACE_NOTHING_TO_PUBLISH" }, 409)
   }
-  const receipt = await createReceipt(deps, binding, publication, pushed)
+  const receipt = await createReceipt(binding, publication, { commit: pushed.commit, token }, deps.now)
   if (receipt instanceof Response) return receipt
   await deps.storage.put(PUBLICATION_KEY, receipt)
   return reply({ publication: receipt })
@@ -118,18 +125,11 @@ async function pushBranch(deps: WorkspacePublishDeps): Promise<{ commit: string;
 }
 
 async function createReceipt(
-  deps: WorkspacePublishDeps,
   binding: WorkspaceRepositoryReceipt,
   publication: PublicationRequest,
-  pushed: { commit: string; pushed: boolean },
+  { commit, token }: { commit: string; token: string },
+  now: () => number,
 ): Promise<PublicationReceipt | Response> {
-  const token = await deps.token()
-  if (!token) {
-    return reply({
-      error: "The GitHub credential is unavailable or cannot be read. Reconnect GitHub in onboarding, then retry.",
-      code: "GITHUB_CREDENTIAL_UNAVAILABLE",
-    }, 409)
-  }
   let pull: PullRequest
   try {
     pull = await ensureDraftPullRequest({
@@ -137,7 +137,7 @@ async function createReceipt(
       branch: binding.workingBranch,
       baseBranch: binding.baseBranch,
       title: publication.title ?? `Aboiteau: ${binding.workingBranch}`,
-      body: publication.body ?? `Opened by Aboiteau from a bound workspace.\n\nBase: ${binding.baseCommit}\nHead: ${pushed.commit}`,
+      body: publication.body ?? `Opened by Aboiteau from a bound workspace.\n\nBase: ${binding.baseCommit}\nHead: ${commit}`,
       token,
     })
   } catch (error) {
@@ -153,9 +153,9 @@ async function createReceipt(
     repository: binding.repository,
     branch: binding.workingBranch,
     baseBranch: binding.baseBranch,
-    commit: pushed.commit,
+    commit,
     pullRequest: pull,
-    publishedAt: deps.now(),
+    publishedAt: now(),
   }
 }
 

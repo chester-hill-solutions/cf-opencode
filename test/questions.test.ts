@@ -8,17 +8,19 @@ import type { makeClient } from "../src/opencode"
 
 type Client = ReturnType<typeof makeClient>
 
+const branchField = {
+  key: "branch",
+  type: "string",
+  options: [{ value: "main", label: "main" }, { value: "next", label: "next" }],
+}
+
 const form = {
   id: "form-1",
   sessionID: "ses_q",
   title: "Which branch?",
   // The runtime adds the pending state the control plane filters on.
   state: { status: "pending" },
-  fields: [{
-    key: "branch",
-    type: "string",
-    options: [{ value: "main", label: "main" }, { value: "next", label: "next" }],
-  }],
+  fields: [branchField],
 } as unknown as Form
 
 const freeTextForm: Form = {
@@ -62,13 +64,22 @@ function fakeClient(input: {
   } as unknown as Client
 }
 
-function controlPlane(runtime: DurableObjectState, client: Client) {
+function controlPlane(runtime: DurableObjectState, client: Client, hooks: {
+  beforeLock?: () => Promise<void>
+  forbidPreparation?: boolean
+} = {}) {
   return new ConversationControlPlane({
     storage: runtime.storage,
     store: new ConversationStore(runtime.storage),
-    withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
+    withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => {
+      if (hooks.forbidPreparation) throw new Error("A passive read must not prepare the runtime.")
+      return fn(client)
+    },
     withWarmClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
-    withAdmissionLock: async <T>(task: () => Promise<T>) => task(),
+    withAdmissionLock: async <T>(task: () => Promise<T>) => {
+      await hooks.beforeLock?.()
+      return task()
+    },
     hasPendingRuntimeUpgrade: async () => false,
     scheduleObservation: async () => {},
   })
@@ -81,7 +92,7 @@ describe("question projection", () => {
       permissions: [permission],
       turnID: "turn_1",
     })).toEqual([
-      { id: "form-1", kind: "question", prompt: "Which branch?", options: ["main", "next"], turnID: "turn_1" },
+      { id: "form-1", kind: "question", prompt: "Which branch?", options: ["main", "next"], fields: [branchField], turnID: "turn_1" },
       { id: "perm-1", kind: "permission", prompt: "bash: rm -rf build", options: ["once", "always", "reject"], turnID: "turn_1" },
     ])
   })
@@ -89,8 +100,19 @@ describe("question projection", () => {
   it("names fields for a free-text question and keeps the first duplicate", () => {
     const questions = projectQuestions({ forms: [freeTextForm, freeTextForm] })
     expect(questions).toEqual([
-      { id: "form-2", kind: "question", prompt: "Anything else?", options: ["notes"] },
+      { id: "form-2", kind: "question", prompt: "Anything else?", options: ["notes"], fields: freeTextForm.fields },
     ])
+  })
+
+  it("projects typed public fields without hidden fields, URLs or form metadata", () => {
+    const review = { key: "review", type: "boolean", required: true, default: false }
+    const notes = { key: "notes", type: "string", when: [{ key: "review", op: "eq" as const, value: true }] }
+    const external = { key: "login", type: "external", url: "https://example.test/private" }
+    const secret = { key: "secret", type: "string", hidden: true, default: "private-value" }
+    const withMetadata = { ...form, fields: [review, notes, external, secret], metadata: { private: "private-meta" } }
+    const [question] = projectQuestions({ forms: [withMetadata] })
+    expect(question).toMatchObject({ fields: [review, notes, { key: "login", type: "external" }] })
+    expect(JSON.stringify(question)).not.toMatch(/private|secret|example\.test/)
   })
 })
 
@@ -104,7 +126,7 @@ describe("GET /questions", () => {
         turnID: "turn_1",
         pending: { "perm-1": "ses_q", "perm-other": "ses_other" },
       })
-      const control = controlPlane(runtime, fakeClient({ forms: [form], permissions: [permission] }))
+      const control = controlPlane(runtime, fakeClient({ forms: [form], permissions: [permission] }), { forbidPreparation: true })
       const response = await control.onQuestions()
       return { status: response.status, body: await response.json() }
     })
@@ -112,7 +134,7 @@ describe("GET /questions", () => {
     expect(result.status).toBe(200)
     expect(result.body).toEqual({
       questions: [
-        { id: "form-1", kind: "question", prompt: "Which branch?", options: ["main", "next"], turnID: "turn_1" },
+        { id: "form-1", kind: "question", prompt: "Which branch?", options: ["main", "next"], fields: [branchField], turnID: "turn_1" },
         { id: "perm-1", kind: "permission", prompt: "bash: rm -rf build", options: ["once", "always", "reject"], turnID: "turn_1" },
       ],
     })
@@ -155,19 +177,7 @@ describe("GET /questions", () => {
 })
 
 describe("POST /questions/:id", () => {
-  function answeringPlane(runtime: DurableObjectState, client: Client) {
-    return new ConversationControlPlane({
-      storage: runtime.storage,
-      store: new ConversationStore(runtime.storage),
-      withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
-      withWarmClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
-      withAdmissionLock: async <T>(task: () => Promise<T>) => task(),
-      hasPendingRuntimeUpgrade: async () => false,
-      scheduleObservation: async () => {},
-    })
-  }
-
-  function clientWith(calls: { replies: number; forms: number }, formResult: () => Promise<Form | never>): Client {
+  function clientWith(calls: { replies: number; forms: number }, formResult: () => Promise<Form | never>, replyError?: Error): Client {
     return {
       permission: {
         reply: async () => { calls.replies++ },
@@ -177,7 +187,10 @@ describe("POST /questions/:id", () => {
         form: {
           list: async () => [],
           get: formResult,
-          reply: async () => { calls.forms++ },
+          reply: async () => {
+            calls.forms++
+            if (replyError) throw replyError
+          },
           cancel: async () => {},
         },
       },
@@ -192,8 +205,8 @@ describe("POST /questions/:id", () => {
         phase: "running", sessionID: "ses_q", turnID: "turn_1",
         pending: { "perm-1": "ses_q", "perm-other": "ses_other" },
       })
-      const control = answeringPlane(runtime, clientWith(calls, async () => { throw new Error("not a form") }))
-      const first = await control.answerQuestion("perm-1", { decision: "once" })
+      const control = controlPlane(runtime, clientWith(calls, async () => { throw new Error("not a form") }))
+      const first = await control.answerQuestion("perm-1", { decision: "once", turnID: "turn_1" })
       const second = await control.answerQuestion("perm-1", { decision: "once" })
       const foreign = await control.answerQuestion("perm-other", { decision: "once" })
       const invalid = await control.answerQuestion("perm-1", {})
@@ -221,10 +234,12 @@ describe("POST /questions/:id", () => {
       await runtime.storage.put("state", { phase: "running", sessionID: "ses_q", turnID: "turn_1", pending: {} })
       let pending = true
       const client = clientWith(calls, async () => {
-        if (!pending) throw new Error("This question is no longer waiting for an answer.")
+        if (!pending) throw Object.assign(new Error("This question is closed."), {
+          _tag: "FormAlreadySettledError", id: form.id,
+        })
         return form
       })
-      const control = answeringPlane(runtime, client)
+      const control = controlPlane(runtime, client)
       const first = await control.answerQuestion("form-1", { answer: { branch: "main" } })
       pending = false
       const second = await control.answerQuestion("form-1", { answer: { branch: "main" } })
@@ -238,6 +253,38 @@ describe("POST /questions/:id", () => {
     expect(result.first).toBe(204)
     expect(result.second).toEqual({ status: 409, body: { error: "not_pending" } })
     expect(result.forms).toBe(1)
+  })
+
+  it("reports a rejected form value as a correctable answer error", async () => {
+    const stub = env.CONVERSATION.getByName("questions:invalid-form")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await runtime.storage.put("state", { phase: "running", sessionID: "ses_q", turnID: "turn_1" })
+      const error = Object.assign(new Error("Unknown option"), { _tag: "FormInvalidAnswerError", id: form.id })
+      const control = controlPlane(runtime, clientWith({ replies: 0, forms: 0 }, async () => form, error))
+      const response = await control.answerQuestion(form.id, { answer: { branch: "invalid" }, turnID: "turn_1" })
+      return { status: response.status, body: await response.json() }
+    })
+    expect(result).toEqual({ status: 400, body: { error: "invalid_answer" } })
+  })
+
+  it.each([
+    ["permission", "perm-1", { decision: "once", turnID: "turn_1" }],
+    ["form", "form-1", { answer: { branch: "main" }, turnID: "turn_1" }],
+  ])("fences a stale %s answer against a new turn in the same session", async (kind, requestID, answer) => {
+    const stub = env.CONVERSATION.getByName(`questions:fence-${kind}`)
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ phase: "running", sessionID: "ses_q", turnID: "turn_1", pending: { "perm-1": "ses_q" } })
+      const calls = { replies: 0, forms: 0 }
+      const control = controlPlane(runtime, clientWith(calls, async () => form), {
+        beforeLock: async () => { await store.patch({ turnID: "turn_2" }) },
+      })
+      const response = await control.answerQuestion(requestID, answer)
+      return { status: response.status, body: await response.json(), calls }
+    })
+    expect(result).toEqual({
+      status: 409, body: { error: "foreign_turn" }, calls: { replies: 0, forms: 0 },
+    })
   })
 
   it("requires a token on the public answer route", async () => {

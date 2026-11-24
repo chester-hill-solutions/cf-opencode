@@ -1,4 +1,4 @@
-import { visibleFields, type Form } from "./slack-forms"
+import { visibleFields, type Form, type FormField } from "./slack-forms"
 
 /**
  * Caller-facing pending interactions (R1-4a D4).
@@ -8,14 +8,22 @@ import { visibleFields, type Form } from "./slack-forms"
  * the MCP `questions` tool, describe them the same way.
  */
 
-export interface PendingQuestion {
+interface PendingInteraction {
   id: string
-  kind: "permission" | "question"
   prompt: string
   options: string[]
   /** Turn that is blocked on this answer, when one is active. */
   turnID?: string
 }
+
+export type QuestionField = Pick<FormField,
+  "key" | "type" | "title" | "description" | "required" | "options" | "custom" | "when" | "default" |
+  "minimum" | "maximum" | "minItems" | "maxItems" | "minLength" | "maxLength" | "placeholder"
+>
+
+export type PendingQuestion = PendingInteraction & (
+  { kind: "permission" } | { kind: "question"; fields: QuestionField[] }
+)
 
 /** The three decisions the existing permission route already accepts. */
 export const PERMISSION_OPTIONS = ["once", "always", "reject"] as const
@@ -33,11 +41,24 @@ function permissionPrompt(permission: PendingInteractionSummary): string {
     : permission.action
 }
 
-function formOptions(form: Form): string[] {
-  const options = visibleFields(form).flatMap((field) => field.options?.map((option) => option.value) ?? [])
+function formOptions(fields: QuestionField[]): string[] {
+  const options = fields.flatMap((field) => field.options?.map((option) => option.value) ?? [])
   // A free-text question has no enumerated answer; naming its fields is more
   // useful to a caller than reporting an empty option list.
-  return options.length ? options : visibleFields(form).map((field) => field.key)
+  return options.length ? options : fields.map((field) => field.key)
+}
+
+/** The browser gets field definitions, without form metadata, hidden fields or external URLs. */
+function questionField(field: FormField): QuestionField {
+  const { key, type, title, description, required, options, custom, when,
+    minimum, maximum, minItems, maxItems, minLength, maxLength, placeholder } = field
+  return {
+    key, type, title, description, required, custom, minimum, maximum,
+    minItems, maxItems, minLength, maxLength, placeholder,
+    default: field.default,
+    options: options?.map(({ value, label, description }) => ({ value, label, description })),
+    when: when?.map(({ key, op, value }) => ({ key, op, value })),
+  }
 }
 
 export function projectQuestions(input: {
@@ -46,13 +67,10 @@ export function projectQuestions(input: {
   turnID?: string
 }): PendingQuestion[] {
   const turn = input.turnID ? { turnID: input.turnID } : {}
-  const forms = (input.forms ?? []).map((form) => ({
-    id: form.id,
-    kind: "question" as const,
-    prompt: form.title,
-    options: formOptions(form),
-    ...turn,
-  }))
+  const forms = (input.forms ?? []).map((form) => {
+    const fields = visibleFields(form).map(questionField)
+    return { id: form.id, kind: "question" as const, prompt: form.title, options: formOptions(fields), fields, ...turn }
+  })
   const permissions = (input.permissions ?? []).map((permission) => ({
     id: permission.id,
     kind: "permission" as const,

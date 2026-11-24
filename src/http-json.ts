@@ -13,3 +13,43 @@ export async function parseObjectJson(
   }
   return { ok: true, value: value as Record<string, unknown> }
 }
+
+/** Read a complete JSON response under one size limit and one body deadline. */
+export async function readBoundedJsonResponse(response: Response, maxBytes: number, timeoutMs: number): Promise<unknown> {
+  const bytes = await readBoundedResponseBytes(response, maxBytes, timeoutMs)
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)
+  return JSON.parse(text) as unknown
+}
+
+/** Read exact body bytes under one size limit and one body deadline. */
+export async function readBoundedResponseBytes(response: Response, maxBytes: number, timeoutMs: number): Promise<Uint8Array> {
+  const body = response.body
+  const declaredBytes = Number(response.headers.get("content-length"))
+  if (!body) throw new Error("Response has no body")
+  if (declaredBytes > maxBytes) {
+    void body.cancel().catch(() => {})
+    throw new Error("Response exceeds its size limit")
+  }
+
+  const bytes = new Uint8Array(maxBytes)
+  let offset = 0
+  const abort = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Response exceeded its read deadline"))
+      abort.abort()
+    }, timeoutMs)
+  })
+  const sink = new WritableStream<Uint8Array>({ write(chunk) {
+    if (chunk.byteLength > bytes.byteLength - offset) throw new Error("Response exceeds its size limit")
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  } })
+  try {
+    await Promise.race([body.pipeTo(sink, { signal: abort.signal }), deadline])
+    return bytes.subarray(0, offset)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}

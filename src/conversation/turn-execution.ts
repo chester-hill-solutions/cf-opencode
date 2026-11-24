@@ -25,6 +25,7 @@ import { answerHint, describeForm, formButtons, type Form } from "../slack-forms
 import { logEvent } from "../log"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
+import { hasVerifiedStop } from "../turns"
 
 export interface PermissionSummary {
   id: string
@@ -267,6 +268,7 @@ export class ConversationTurnExecution {
         ),
         state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
       ])
+      await this.observeRequestedStop(state.turnID, sessionID)
       const reply = latestAssistantReply(messages, state.turnBaseline)
       const settled = isSettled(messages, state.turnBaseline)
       const failure = turnFailure(messages, state.turnBaseline, state.runStartedAt)
@@ -285,6 +287,18 @@ export class ConversationTurnExecution {
       return false
     } finally {
       this.endPump(token)
+    }
+  }
+
+  private async observeRequestedStop(turnID: string | undefined, sessionID: string): Promise<void> {
+    if (!turnID) return
+    try {
+      const turn = await this.options.store.getTurn(turnID)
+      if (!turn?.cancellation?.requested || turn.cancellation.verified) return
+      await this.options.usage.refresh(sessionID)
+      await this.options.store.observeTurnStop(turnID)
+    } catch {
+      // Usage observation will retry. Until then there is no stop confirmation.
     }
   }
 
@@ -403,13 +417,7 @@ export class ConversationTurnExecution {
         terminalAssistant && typeof terminalAssistant.cost === "number" &&
         Number.isFinite(terminalAssistant.cost) && terminalAssistant.cost >= 0)
       if (!hasTerminalUsage) {
-        if (failure) {
-          const key = failureKey(failure)
-          if (key !== state.reportedError) {
-            await this.options.delivery.event({ type: "error", message: failure.message })
-            await this.options.store.patch({ reportedError: key, lastTurnError: failure.message })
-          }
-        }
+        if (failure) await this.reportTurnFailure(state, failure, await this.verifiedStop(state.turnID))
         await this.pauseSettlement("terminal current-turn assistant usage is unavailable; reservation retained")
         return
       }
@@ -417,6 +425,9 @@ export class ConversationTurnExecution {
     if (messages) {
       try {
         await this.options.usage.recordContext(messages)
+        // The stop may have been requested after this pump first read the turn.
+        // A successful terminal usage replay also proves the runtime fence.
+        if (state.turnID) await this.options.store.observeTurnStop(state.turnID).catch(() => {})
       } catch (error) {
         await this.pauseSettlement(`usage report failed: ${errorMessage(error)}`)
         return
@@ -425,7 +436,8 @@ export class ConversationTurnExecution {
       await this.pauseSettlement("terminal usage context is unavailable; reservation retained")
       return
     }
-    const publicReply = reply || (!failure ? "The run finished without a public answer. Send a follow-up to continue." : "")
+    const stopped = await this.verifiedStop(state.turnID)
+    const publicReply = stopped ? "" : reply || (!failure ? "The run finished without a public answer. Send a follow-up to continue." : "")
     if (publicReply && this.options.finalReply) {
       const terminalID = messages ? turnMessages(messages, state.turnBaseline).filter(message => message.type === "assistant").at(-1)?.id : undefined
       await this.options.finalReply(state, publicReply, terminalID)
@@ -440,26 +452,19 @@ export class ConversationTurnExecution {
         return
       }
     }
-    await this.recordTurnOutcome(state, failure)
-    if (failure) {
-      const key = failureKey(failure)
-      if (key !== state.reportedError) {
-        await this.options.delivery.event({ type: "error", message: failure.message })
-        await this.options.store.patch({ reportedError: key, lastTurnError: failure.message })
-      }
-    }
+    await this.recordTurnOutcome(state, failure, stopped)
+    if (failure) await this.reportTurnFailure(state, failure, stopped)
     if (!this.options.finalReply && publicReply && publicReply !== state.lastSlackReply) {
       await this.options.delivery.toSlack({ type: "assistant", text: publicReply })
       await this.options.store.patch({ lastSlackReply: publicReply })
     }
-    await this.options.delivery.event({ type: "settled" })
+    await this.options.delivery.event({ type: "settled", turnID: state.turnID })
     const saved = await this.options.checkpoints.capture()
     if (!saved && !failure) {
       await this.options.delivery.event({ type: "error", message: "workspace checkpoint failed; retrying in the background" })
     }
-    const afterSettle = await this.options.store.get()
-    const queued = afterSettle.queue?.[0]
     await this.options.storage.transaction(async () => {
+      const queued = (await this.options.store.get()).queue?.[0]
       await this.options.store.advance("idle")
       if (queued) await this.options.jobs.schedule(
         "admission:retry",
@@ -470,6 +475,17 @@ export class ConversationTurnExecution {
     const reviewed = failure || !messages ? undefined : lastTurnPair(messages)
     if (reviewed) this.options.memoryReview?.(reviewed)
     this.recordTurnTelemetry(state, failure)
+  }
+
+  private async verifiedStop(turnID: string | undefined): Promise<boolean> {
+    return turnID !== undefined && hasVerifiedStop(await this.options.store.getTurn(turnID))
+  }
+
+  private async reportTurnFailure(state: ConversationState, failure: TurnFailure, stopped: boolean): Promise<void> {
+    const key = failureKey(failure)
+    if (key === state.reportedError) return
+    await this.options.delivery.event({ type: "error", message: failure.message, turnID: state.turnID }, { slack: !stopped })
+    await this.options.store.patch({ reportedError: key, lastTurnError: stopped ? undefined : failure.message })
   }
 
   /** Count and emit the terminal turn event; nothing here can change settlement. */
@@ -493,15 +509,9 @@ export class ConversationTurnExecution {
    * state. Terminal only after settlement succeeded, so a paused settlement
    * keeps the turn running and the hold held.
    */
-  private async recordTurnOutcome(state: ConversationState, failure?: TurnFailure): Promise<void> {
-    await this.options.store.patch({ settlementError: undefined })
-    if (!state.turnID) return
-    // A turn stopped by cancel settles as cancelled, not as a failure.
-    const turn = await this.options.store.getTurn(state.turnID)
-    await this.options.store.transitionTurn(state.turnID, {
-      state: turn?.cancellation?.requested ? "cancelled" : failure ? "failed" : "completed",
-      finishedAt: Date.now(),
-    })
+  private async recordTurnOutcome(state: ConversationState, failure: TurnFailure | undefined, stopped: boolean): Promise<void> {
+    await this.options.store.patch({ settlementError: undefined, ...(stopped ? { lastTurnError: undefined } : {}) })
+    if (state.turnID) await this.options.store.settleTurnRecord(state.turnID, Boolean(failure))
   }
 
   private async pollPermissions(sessionID: string, pending: PermissionSummary[]): Promise<void> {    await this.options.store.syncPermissions(sessionID, pending.map((request) => request.id))

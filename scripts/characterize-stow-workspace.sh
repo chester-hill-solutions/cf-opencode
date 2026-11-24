@@ -111,12 +111,16 @@ stop_workspace_serve() {
 }
 
 overlay_control_server() {
-  local expected_hash actual_hash
+  local expected_hash actual_hash dependency
   if [[ ! -f "$LOG_DIR/control-server-overlay.ts" ]]; then
     cp "$ROOT/control-server.ts" "$LOG_DIR/control-server-overlay.ts"
     chmod 600 "$LOG_DIR/control-server-overlay.ts"
   fi
   expected_hash="$(shasum -a 256 "$LOG_DIR/control-server-overlay.ts" | awk '{print $1}')"
+  for dependency in workspace-patch.ts src/workspace-patch.ts; do
+    bounded docker cp "$ROOT/$dependency" "$CONTAINER_ID:/app/$dependency" \
+      || fail "could not copy controller dependency $dependency to the stopped test container"
+  done
   bounded docker cp "$LOG_DIR/control-server-overlay.ts" "$CONTAINER_ID:/app/control-server.ts" \
     || fail "could not apply the candidate control-server overlay to the stopped test container"
   bounded docker cp "$CONTAINER_ID:/app/control-server.ts" "$LOG_DIR/control-server-overlay-copied.ts" \

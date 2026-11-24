@@ -9,6 +9,7 @@ import { ConversationStore, type BudgetReservation } from "../state"
 import { newTurn, publicTurn, turnDigest, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError } from "../workspace-repository"
+import { submitWorkspaceRevision } from "./workspace-revision"
 import {
   queueAcceptedReceipt,
   queueRefusalReceipt,
@@ -78,6 +79,7 @@ export class ConversationMessagePipeline {
     if (blocked) return blocked
     const key = messageKey(input.idempotencyKey)
     if (!key.ok) return key.response
+    if (input.revision !== undefined) return submitWorkspaceRevision(this.options, input, body.value.text, key.value)
     return this.accept({ input, body: body.value, idempotencyKey: key.value })
   }
 

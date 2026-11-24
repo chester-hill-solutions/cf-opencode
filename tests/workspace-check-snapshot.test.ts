@@ -7,8 +7,9 @@ import {
   verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
   type WorkspaceCheckSnapshot, type WorkspaceCheckGitObject,
 } from "../src/workspace-check-snapshot"
-import { invokeWorkspaceCheckSnapshot, readWorkspaceCheckHead, readWorkspaceCheckSnapshot } from "../workspace-check-snapshot"
+import { invokeWorkspaceCheckSnapshot, readWorkspaceCheckHead, readWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "../workspace-check-snapshot"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
+import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream } from "../src/workspace-check-stream"
 
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
@@ -56,6 +57,31 @@ function repository() {
 }
 
 describe("cryptographic committed snapshot graph", () => {
+  test("streams a blob above the old limit and preserves the canonical digest across split frames", async () => {
+    const input = await graph([{ name: "large.bin", content: new Uint8Array(3 * 1024 * 1024).fill(173) }])
+    const snapshot = await verifyWorkspaceCheckSnapshot(input)
+    const { body, bytes: length } = streamWorkspaceCheckSnapshot(snapshot)
+    const split = new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, out) {
+      for (let offset = 0; offset < chunk.length; offset += 8191) out.enqueue(chunk.subarray(offset, offset + 8191))
+    } })
+    const accept = spyOn({ identity: () => {} }, "identity")
+    await body.pipeThrough(split).pipeThrough(verifyWorkspaceCheckStream(length, accept)).pipeTo(new WritableStream())
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ commit: snapshot.commit, tree: snapshot.tree, snapshotSHA256: snapshot.snapshotSHA256 }))
+  })
+
+  test("rejects truncated framing, altered bytes and a claimed length mismatch", async () => {
+    const snapshot = await verifyWorkspaceCheckSnapshot(await graph([{ name: "a", content: "fixture" }]))
+    const { body } = streamWorkspaceCheckSnapshot(snapshot)
+    const wire = await new Response(body).text()
+    const accept = spyOn({ identity: () => {} }, "identity")
+    for (const invalid of [wire.slice(0, -3), wire.replace("Zml4dHVyZQ==", "Zml4dHVyZg==")]) {
+      await expect(new Blob([invalid]).stream().pipeThrough(verifyWorkspaceCheckStream(Buffer.byteLength(invalid), accept))
+        .pipeTo(new WritableStream())).rejects.toThrow()
+    }
+    await expect(new Blob([wire]).stream().pipeThrough(verifyWorkspaceCheckStream(Buffer.byteLength(wire) + 1, accept))
+      .pipeTo(new WritableStream())).rejects.toThrow()
+    expect(accept).not.toHaveBeenCalled()
+  })
   test.each(["SHA-1", "SHA-256"] as const)("verifies %s identity, bytes, executable mode and deterministic canonical JSON", async algorithm => {
     const input = await graph([{ name: "test.sh", mode: "100755", content: "exit 0\n" }, { name: "data.bin", content: new Uint8Array([0, 255, 10]) }], algorithm)
     const result = await verifyWorkspaceCheckSnapshot(input)
@@ -86,7 +112,7 @@ describe("cryptographic committed snapshot graph", () => {
   test("rejects duplicate paths and expanded bytes beyond the cap even when blobs deduplicate", async () => {
     await expect(verifyWorkspaceCheckSnapshot(await graph([{ name: "same", content: "x" }, { name: "same", content: "x" }]))).rejects.toThrow()
     const shared = new Uint8Array(limits.objectBytes).fill(42)
-    const input = await graph(["a", "b", "c"].map(name => ({ name, content: shared })))
+    const input = await graph(Array.from({ length: limits.totalBytes / limits.objectBytes + 1 }, (_, index) => ({ name: `file-${index}`, content: shared })))
     expect(input.objects.filter(item => item.type === "blob").length).toBe(1)
     await expect(verifyWorkspaceCheckSnapshot(input)).rejects.toThrow()
   })
@@ -152,5 +178,28 @@ describe("bounded agent Git reader", () => {
     if (!("files" in result)) throw new Error("missing verified files")
     expect(result.files.some(file => file.path === ".git" || file.path.startsWith(".git/"))).toBe(false)
     expect(result.files.some(file => file.path === "nested/binary.bin" && file.contentBase64 === "AP8KACo=")).toBe(true)
+  })
+
+  test("head verifies an exact ancestor through the helper and refuses an unrelated commit or tag", async () => {
+    const f = repository()
+    f.run(["commit", "--allow-empty", "-m", "next"])
+    const head = f.run(["rev-parse", "HEAD"])
+    const unrelated = f.run(["commit-tree", "HEAD^{tree}", "-m", "unrelated"])
+    f.run(["tag", "-a", "fixture", f.commit, "-m", "tag"])
+    const tagged = f.run(["rev-parse", "refs/tags/fixture"])
+    const input = { mode: "head" as const, workspace: f.root, workspaceRepository: f.receipt }
+    const result = await invokeWorkspaceCheckSnapshot({ ...input, ancestor: f.commit }, args => args)
+    expect(result.commit).toBe(head)
+    await expect(invokeWorkspaceCheckSnapshot({ ...input, ancestor: unrelated }, args => args)).rejects.toThrow()
+    await expect(readWorkspaceCheckHead(f.root, f.receipt, tagged)).rejects.toThrow()
+    await expect(readWorkspaceCheckHead(f.root, f.receipt, "HEAD")).rejects.toThrow()
+  })
+
+  test("allows an ancestry precondition only on head requests", () => {
+    const f = repository()
+    const bound = { workspaceRepository: f.receipt }
+    expect(workspaceCheckSnapshotInput("head", { ...bound, ancestor: f.commit }, f.root, f.receipt)).toMatchObject({ ancestor: f.commit })
+    expect(() => workspaceCheckSnapshotInput("head", { ...bound, ancestor: null }, f.root, f.receipt)).toThrow()
+    expect(() => workspaceCheckSnapshotInput("snapshot", { ...bound, commit: f.commit, ancestor: f.commit }, f.root, f.receipt)).toThrow()
   })
 })

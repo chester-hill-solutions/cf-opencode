@@ -5,7 +5,7 @@ import {
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
 
-export type ConversationJobKind = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "check:notify" | "reply:deliver"
+export type ConversationJobKind = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "check:notify" | "reply:deliver" | "workspace:sync" | "automation:run" | "github-review:run"
 
 export interface ConversationJobPayload {
   idleID?: string
@@ -17,6 +17,8 @@ export interface ConversationJobPayload {
   reservationDate?: string
   sessionID?: string
   runtimeGeneration?: string
+  automationRuleID?: string
+  automationRevision?: number
   /** Due-time fence; stale jobs must not run work before the domain deadline. */
   dueAt?: number
   /** Optional reason for telemetry and narrowly scoped recovery. */
@@ -34,11 +36,14 @@ export interface ConversationJobHandlers {
   idleClose?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   checkNotify?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   replyDeliver?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
+  workspaceSync?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
+  automationRun?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
+  githubReviewRun?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   onJobError(kind: ConversationJobKind, payload: ConversationJobPayload, error: unknown): Promise<LifecycleJobOutcome>
   onMemoryLimit(context: MemoryLimitContext): Promise<void>
 }
 
-const JOBS: Record<ConversationJobKind, { id: string; fn: string }> = {
+const JOBS = {
   "turn:observe": { id: "turn:observe", fn: "turnObserve" },
   "admission:retry": { id: "admission:retry", fn: "admissionRetry" },
   "checkpoint:retry": { id: "checkpoint:retry", fn: "checkpointRetry" },
@@ -48,9 +53,12 @@ const JOBS: Record<ConversationJobKind, { id: string; fn: string }> = {
   "container:idle": { id: "container:idle", fn: "idleClose" },
   "check:notify": { id: "check:notify", fn: "checkNotify" },
   "reply:deliver": { id: "reply:deliver", fn: "replyDeliver" },
-}
+  "workspace:sync": { id: "workspace:sync", fn: "workspaceSync" },
+  "automation:run": { id: "automation:run", fn: "automationRun" },
+  "github-review:run": { id: "github-review:run", fn: "githubReviewRun" },
+} as const satisfies Record<ConversationJobKind, { id: string; fn: keyof ConversationJobHandlers }>
 
-const KIND_BY_FUNCTION = new Map(Object.entries(JOBS).map(([kind, value]) => [value.fn, kind as ConversationJobKind]))
+const KIND_BY_FUNCTION = new Map<string, ConversationJobKind>(Object.entries(JOBS).map(([kind, value]) => [value.fn, kind as ConversationJobKind]))
 
 /** Lifecycle's durable SQLite queue carries wake/deadline intents, never prompts. */
 export class ConversationJobs extends LifecycleCapability {
@@ -113,19 +121,7 @@ export class ConversationJobs extends LifecycleCapability {
     const kind = KIND_BY_FUNCTION.get(context.job.fn)
     if (!kind) return undefined
     const payload = parsePayload(context.job.payload)
-    return await this.lifecycle.runInHostContext(() => {
-      switch (kind) {
-        case "turn:observe": return this.handlers.turnObserve(payload)
-        case "admission:retry": return this.handlers.admissionRetry(payload)
-        case "checkpoint:retry": return this.handlers.checkpointRetry(payload)
-        case "recovery:wake": return this.handlers.recoveryWake(payload)
-        case "legacy:bootstrap": return this.handlers.legacyBootstrap(payload)
-        case "lease:renew": return this.handlers.leaseRenew(payload)
-        case "container:idle": return this.handlers.idleClose?.(payload)
-        case "check:notify": return this.handlers.checkNotify?.(payload)
-        case "reply:deliver": return this.handlers.replyDeliver?.(payload)
-      }
-    }) as LifecycleJobOutcome
+    return await this.lifecycle.runInHostContext(() => this.handlers[JOBS[kind].fn]?.(payload)) as LifecycleJobOutcome
   }
 
   async onJobError(context: LifecycleJobContext, error: unknown): Promise<LifecycleJobOutcome> {
@@ -153,14 +149,23 @@ function parsePayload(value: unknown): ConversationJobPayload {
     ...(typeof raw.reservationDate === "string" ? { reservationDate: raw.reservationDate } : {}),
     ...(typeof raw.sessionID === "string" ? { sessionID: raw.sessionID } : {}),
     ...(typeof raw.runtimeGeneration === "string" ? { runtimeGeneration: raw.runtimeGeneration } : {}),
+    ...automationPayload(raw),
     ...(typeof raw.dueAt === "number" && Number.isSafeInteger(raw.dueAt) && raw.dueAt >= 0 ? { dueAt: raw.dueAt } : {}),
     ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
   }
 }
 
+function automationPayload(raw: Record<string, unknown>): Pick<ConversationJobPayload, "automationRuleID" | "automationRevision"> {
+  return {
+    ...(typeof raw.automationRuleID === "string" ? { automationRuleID: raw.automationRuleID } : {}),
+    ...(typeof raw.automationRevision === "number" && Number.isSafeInteger(raw.automationRevision) && raw.automationRevision >= 0 ? { automationRevision: raw.automationRevision } : {}),
+  }
+}
+
 function sameJobOwner(left: ConversationJobPayload, right: ConversationJobPayload): boolean {
-  return left.idleID === right.idleID && left.epoch === right.epoch && left.claimID === right.claimID && left.admissionID === right.admissionID &&
-    left.queueID === right.queueID && left.reservationID === right.reservationID &&
-    left.reservationDate === right.reservationDate && left.sessionID === right.sessionID &&
-    left.runtimeGeneration === right.runtimeGeneration
+  const fields = [
+    "idleID", "epoch", "claimID", "admissionID", "queueID", "reservationID", "reservationDate",
+    "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
+  ] as const
+  return fields.every((field) => left[field] === right[field])
 }

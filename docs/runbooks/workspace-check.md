@@ -59,11 +59,10 @@ workspace before another new export.
 The service requires `VAULT_MASTER_KEY` for encrypted check-source storage;
 `ALLOW_PLAINTEXT_ARCHIVES` does not bypass that requirement. Each conversation
 can retain ten immutable check intents. New intents beyond that limit are
-refused without pruning old evidence. The service accepts at most 4 MiB of
-snapshot JSON; the shared snapshot validator's 8 MiB wire ceiling is an upper
-bound for other consumers, not the service's supported limit. Source files are
-also limited by object, file, depth and expanded-byte quotas. Oversized exports
-are refused as a whole.
+refused without pruning old evidence. The service verifies and encrypts streamed
+exports before publishing them. It allows up to 48 MiB on the wire, 4 MiB per Git
+object and 32 MiB of decoded objects or expanded files. File count and path depth
+are also bounded. Oversized or incomplete exports are refused as a whole.
 
 The command is an argv array after `--`, with no implicit shell interpretation.
 An explicitly requested `/bin/sh -c ...` remains a shell command selected by the

@@ -1,7 +1,9 @@
 import type { ConversationStore, QueuedMessage } from "../state"
-import { isTerminalTurn, publicTurn, type TurnRecord } from "../turns"
+import { publicTurn, turnByID, type TurnRecord } from "../turns"
+import { turnProgress } from "../work-progress"
 import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
+import { turnList } from "./turn-list"
 
 /**
  * HTTP answers for turn identity (R1-4a). Every receipt is built here so the
@@ -100,40 +102,18 @@ export function queueAcceptedReceipt(
   }, { status: 202 })
 }
 
-/** `GET /turns/:id`: identity, lifecycle and accounting state only. */
-/** Cancel exactly one turn: clear its own queue entry, or stop its run. */
+/** Cancel exactly one waiting entry or request interruption of a running turn. */
 export async function cancelTurn(
-  store: ConversationStore,
   delivery: ConversationDeliveryControls,
   turnID: string,
 ): Promise<Response> {
-  const turn = await store.getTurn(turnID)
-  if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  if (isTerminalTurn(turn.state)) return Response.json({ ok: false, error: "already_terminal" }, { status: 409 })
-  if (turn.state === "queued" && turn.queueID) {
-    const cleared = await store.removeQueueEntry(turn.queueID)
-    await store.transitionTurn(turnID, {
-      state: "cancelled",
-      finishedAt: Date.now(),
-      cancellation: { requested: true, observedStop: cleared, settled: true },
-    })
-    return cancellationReceipt(cleared, cleared, true)
-  }
-  const state = await store.get()
-  if (state.turnID !== turnID) return Response.json({ ok: false, error: "cannot_target" }, { status: 409 })
-  const result = await delivery.stop(undefined, { requireActive: true, preserveQueue: true })
+  const result = await delivery.cancel(turnID)
+  if (!result.ok && result.status === 404) return Response.json({ error: result.error }, { status: 404 })
   if (!result.ok) return Response.json({ ok: false, error: result.error ?? "cannot_target" }, { status: result.status })
-  const stopped = result.stopRequested === true
-  await store.transitionTurn(turnID, {
-    cancellation: { requested: true, observedStop: stopped, settled: false },
-  })
-  return cancellationReceipt(false, stopped, false)
-}
-
-function cancellationReceipt(queuedCleared: boolean, observedStop: boolean, settled: boolean): Response {
+  const { queuedCleared } = result
   return Response.json({
     ok: true,
-    cancellation: { requested: true, queuedCleared, observedStop, settled },
+    cancellation: { requested: true, queuedCleared, observedStop: false, settled: queuedCleared },
   }, { status: 202 })
 }
 
@@ -141,10 +121,9 @@ function cancellationReceipt(queuedCleared: boolean, observedStop: boolean, sett
 export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
   const turn = await store.getTurn(turnID)
   if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const reply = (await store.eventsAfter(0))
-    .filter((entry) => entry.event.turnID === turnID && entry.event.type === "assistant")
-    .map((entry) => (entry.event as { text: string }).text)
-    .join("")
+  const latest = (await store.eventsAfter(0)).reverse().find(({ event }) =>
+    event.turnID === turnID && event.type === "assistant")?.event
+  const reply = latest?.type === "assistant" ? latest.text : ""
   const available = reply.length > 0
   return Response.json({
     available,
@@ -192,6 +171,11 @@ export async function passiveReadRoute(
     return control.answer(requestID, await request.json().catch(() => undefined))
   }
   if (request.method !== "GET") return undefined
+  return passiveGetRoute(pathname, store, control)
+}
+
+async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
+  if (pathname === "/turns") return Response.json(turnList(await store.get()))
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length))
@@ -214,12 +198,13 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string)
     return Response.json({ error: "invalid turn id" }, { status: 400 })
   }
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
-  const turn = await store.getTurn(id)
-  if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
   const state = await store.get()
+  const turn = turnByID(state, id)
+  if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
   return Response.json({
     turn: {
       ...publicTurn(turn, { activeReservationID: state.budgetReservation?.reservationID }),
+      progress: turnProgress(state, turn),
       output: await turnOutput(store, turn),
     },
   })

@@ -205,25 +205,46 @@ describe("ConversationDeliveryControls", () => {
     expect(h.calls).toEqual([])
     expect(h.storage.map.has("interruptIntent")).toBe(false)
   })
-  it("stops an active phase with no runtime by handling the queue only", async () => {
-    const h = harness({ runtimeAvailable: false, queue: [queueItem("q1")] })
+  it("retains the queue, records a cold stop, and sends it once after reconnect", async () => {
+    const options = { runtimeAvailable: false, queue: [queueItem("q1"), queueItem("q2")] }
+    const h = harness(options)
     await h.setup()
-    const cleared = await h.control.stop()
-    const afterClear = await h.store.get()
-
-    expect(cleared).toMatchObject({
-      ok: true, status: 200, delivery: "interrupt", stopRequested: false, runtimeAbsent: true,
+    const running = await h.store.get()
+    expect(await h.control.stop()).toMatchObject({
+      ok: true, status: 202, delivery: "interrupt", stopRequested: true, outcome: "waiting_for_runtime", settled: false,
     })
-    expect(afterClear.queue).toEqual([])
-    expect(afterClear.phase).toBe("running")
+    expect(h.storage.map.get("interruptIntent")).toMatchObject({ status: "waiting_for_runtime" })
+    expect(h.calls).toEqual([["schedule"]])
+    expect(await h.control.stop()).toMatchObject({ ok: false, status: 409, error: "interrupt_pending" })
+    expect(await h.control.stop("replacement message", { replaceQueue: true })).toMatchObject({ ok: false, status: 409, error: "runtime_unavailable" })
+
+    await h.control.resumeDeferredStop()
+    options.runtimeAvailable = true
+    await h.control.resumeDeferredStop()
+    await h.control.resumeDeferredStop()
+    expect(h.calls).toEqual([["schedule"], ["interrupt", "session-a"]])
+    expect(h.storage.map.get("interruptIntent")).toMatchObject({ status: "acknowledged" })
+    expect(await h.store.get()).toMatchObject({ queue: running.queue, budgetReservation: running.budgetReservation, phase: "running" })
+  })
+
+  it("leaves a successor in the same session untouched by a deferred stop", async () => {
+    const options = { runtimeAvailable: false, queue: [queueItem("waiting")] }
+    const h = harness(options)
+    await h.setup()
+    await h.control.stop()
+    await h.store.patch({ runStartedAt: 101, budgetReservation: { reservationID: "successor", dispatched: true } })
+    options.runtimeAvailable = true
+    await h.control.resumeDeferredStop()
+    expect(h.calls).toEqual([["schedule"]])
+    expect((await h.store.get()).queue).toEqual(options.queue)
+  })
+
+  it("rolls back the cold stop if its observation cannot be scheduled", async () => {
+    const h = harness({ runtimeAvailable: false, scheduleError: true, queue: [queueItem("waiting")] })
+    await h.setup()
+    const before = await h.store.get()
+    expect(await h.control.stop()).toMatchObject({ ok: false, status: 503, error: "conversation_unavailable" })
     expect(h.storage.map.has("interruptIntent")).toBe(false)
-
-    const replaced = await h.control.stop("replacement message", { replaceQueue: true })
-    expect(replaced).toMatchObject({
-      ok: true, status: 202, delivery: "interrupt", stopRequested: false, runtimeAbsent: true,
-    })
-    expect((await h.store.get()).queue).toMatchObject([{ text: "replacement message" }])
-    // Nothing was interrupted, because there is nothing running to interrupt.
-    expect(h.calls.filter(([name]) => name === "interrupt")).toHaveLength(0)
+    expect(await h.store.get()).toEqual(before)
   })
 })

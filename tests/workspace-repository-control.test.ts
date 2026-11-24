@@ -40,8 +40,9 @@ function fixture() {
     return command(args, cwd)
   }
   const perform = (input: Parameters<typeof executeRepositoryAction>[0]) => executeRepositoryAction(input, run)
-  const host = () => new WorkspaceRepositoryHost({ workspace, stateRoot, runDir, perform })
-  return { root, source, workspace, stateRoot, runDir, pending, baseCommit, command, run, perform, host, clones: () => cloneCount, close: () => {
+  const syncGit: RepositoryGitRunner = async (args, cwd) => command(args.map(arg => arg === pending.repository ? bare : arg), cwd)
+  const host = () => new WorkspaceRepositoryHost({ workspace, stateRoot, runDir, perform, syncGit })
+  return { root, source, workspace, stateRoot, runDir, pending, baseCommit, command, run, perform, host, bare, clones: () => cloneCount, close: () => {
     const path = join(runDir, "workspace-repository.json")
     if (existsSync(path)) {
       const intent = JSON.parse(readFileSync(path, "utf8"))
@@ -52,6 +53,57 @@ function fixture() {
 }
 
 describe("trusted workspace repository materialization", () => {
+  test("sync fast-forwards the pinned remote while retaining metadata and ignored local files", async () => {
+    const f = fixture()
+    try {
+      const host = f.host(); host.configure(f.pending); const binding = await host.prepare()
+      const ignored = join(f.workspace, "generated.txt")
+      mkdirSync(join(f.workspace, ".git", "info"), { recursive: true })
+      writeFileSync(join(f.workspace, ".git", "info", "exclude"), "generated.txt\n")
+      writeFileSync(ignored, "generated locally\n")
+      writeFileSync(join(f.workspace, ".stow", "keep"), "platform metadata\n")
+      writeFileSync(join(f.source, "README.md"), "independent edit\n")
+      f.command(["add", "README.md"]); f.command(["commit", "-m", "remote edit"])
+      const target = f.command(["rev-parse", "HEAD"])
+      f.command(["push", f.bare, "HEAD:refs/heads/aboiteau/task"])
+      expect(await host.syncBranch(binding, { expected: f.baseCommit, target })).toBe("synced")
+      expect(f.command(["rev-parse", "HEAD"], f.workspace)).toBe(target)
+      expect(readFileSync(ignored, "utf8")).toBe("generated locally\n")
+      expect(readFileSync(join(f.workspace, ".stow", "keep"), "utf8")).toBe("platform metadata\n")
+      expect(host.boundReceipt(binding).baseCommit).toBe(f.baseCommit)
+      writeFileSync(join(f.source, "generated.txt"), "added remotely\n")
+      f.command(["add", "generated.txt"]); f.command(["commit", "-m", "remote filename collision"])
+      const collision = f.command(["rev-parse", "HEAD"])
+      f.command(["push", f.bare, "HEAD:refs/heads/aboiteau/task"])
+      await expect(host.syncBranch(binding, { expected: target, target: collision })).rejects.toThrow()
+      expect(f.command(["rev-parse", "HEAD"], f.workspace)).toBe(target)
+      expect(readFileSync(ignored, "utf8")).toBe("generated locally\n")
+    } finally { f.close() }
+  })
+
+  test("sync preserves work across dirty, stale, divergent and local-ahead checkouts", async () => {
+    const f = fixture()
+    try {
+      const host = f.host(); host.configure(f.pending); const binding = await host.prepare()
+      writeFileSync(join(f.source, "README.md"), "remote edit\n")
+      f.command(["add", "README.md"]); f.command(["commit", "-m", "remote edit"])
+      const target = f.command(["rev-parse", "HEAD"])
+      f.command(["push", f.bare, "HEAD:refs/heads/aboiteau/task"])
+      const untracked = join(f.workspace, "scratch")
+      writeFileSync(untracked, "uncommitted\n")
+      expect(await host.syncBranch(binding, { expected: f.baseCommit, target })).toBe("dirty")
+      expect(readFileSync(untracked, "utf8")).toBe("uncommitted\n")
+      f.command(["add", "scratch"], f.workspace)
+      f.command(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "local edit"], f.workspace)
+      const local = f.command(["rev-parse", "HEAD"], f.workspace)
+      expect(await host.syncBranch(binding, { expected: f.baseCommit, target })).toBe("changed")
+      expect(await host.syncBranch(binding, { expected: local, target })).toBe("diverged")
+      expect(await host.syncBranch(binding, { expected: local, target: f.baseCommit })).toBe("changed")
+      f.command(["push", "--force", f.bare, `${f.baseCommit}:refs/heads/aboiteau/task`])
+      expect(await host.syncBranch(binding, { expected: local, target: f.baseCommit })).toBe("local-ahead")
+      expect(f.command(["rev-parse", "HEAD"], f.workspace)).toBe(local)
+    } finally { f.close() }
+  })
   test("protected bound receipt reads perform no Git/writes and reject missing, mismatched or unsafe authority", async () => {
     const f = fixture()
     try {

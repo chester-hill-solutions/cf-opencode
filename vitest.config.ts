@@ -9,6 +9,12 @@ export default defineConfig({
         bindings: {
           API_TOKEN: "test-token",
           PROVIDER_PROXY_API_KEY: "R1_7A_UPSTREAM_TEST_ONLY",
+          GITHUB_REVIEW_WEBHOOK_KEY: "synthetic-github-review-webhook-key-32-bytes-minimum",
+          GITHUB_REVIEW_PROVIDER: JSON.stringify({ model: "fixture-model", inputUSDPerMillion: 0.02, outputUSDPerMillion: 0.04 }),
+          HARNESS_FEEDBACK_REPOSITORY: "example/feedback-fixture",
+          HARNESS_FEEDBACK_GITHUB_TOKEN: "synthetic-issues-token",
+          HARNESS_FEEDBACK_REPORT_TOKEN: "synthetic-report-token-at-least-32-characters",
+          HARNESS_FEEDBACK_WEBHOOK_SECRET: "synthetic-feedback-webhook-secret-at-least-32-characters",
           SLACK_SIGNING_SECRET: "test-secret",
           SLACK_BOT_TOKEN: "xoxb-test",
           SLACK_BOT_USER_ID: "UBOT",

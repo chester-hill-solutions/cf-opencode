@@ -27,8 +27,13 @@ export interface ConversationSchedulerOptions {
     idleClose?: DomainWork
     checkNotify?: DomainWork
     replyDeliver?: DomainWork
+    workspaceSync?: DomainWork
+    automationRun?: DomainWork
+    githubReviewRun?: DomainWork
   }
   replyWake?(): Promise<number | undefined>
+  automationWake?(): Promise<{ at: number; automationRuleID: string; automationRevision: number } | undefined>
+  githubReviewWake?(): Promise<number | undefined>
 }
 
 /** Owns the Lifecycle job capability and conversation-side durable job fences. */
@@ -49,6 +54,9 @@ export class ConversationScheduler {
       idleClose: (payload) => this.handoff("container:idle", payload, () => options.work.idleClose?.(payload) ?? Promise.resolve(undefined)),
       checkNotify: (payload) => this.handoff("check:notify", payload, () => options.work.checkNotify?.(payload) ?? Promise.resolve(undefined)),
       replyDeliver: (payload) => this.handoff("reply:deliver", payload, () => options.work.replyDeliver?.(payload) ?? Promise.resolve(undefined)),
+      workspaceSync: (payload) => this.handoff("workspace:sync", payload, () => options.work.workspaceSync?.(payload) ?? Promise.resolve(undefined)),
+      automationRun: (payload) => this.handoff("automation:run", payload, () => options.work.automationRun?.(payload) ?? Promise.resolve(undefined)),
+      githubReviewRun: (payload) => this.handoff("github-review:run", payload, () => options.work.githubReviewRun?.(payload) ?? Promise.resolve(undefined)),
       onJobError: (kind, payload, error) => this.handleJobError(kind, payload, error),
       onMemoryLimit: (context) => this.onMemoryLimit(context),
     })
@@ -58,8 +66,8 @@ export class ConversationScheduler {
     return this.active.size
   }
 
-  hasActiveOtherThan(kind: ConversationJobKind): boolean {
-    return [...this.active].some((active) => active !== kind)
+  hasActiveOtherThan(...ignored: ConversationJobKind[]): boolean {
+    return [...this.active].some((active) => !ignored.includes(active))
   }
 
   async epoch(): Promise<number> {
@@ -114,6 +122,8 @@ export class ConversationScheduler {
 
   private async installLegacyAlarmBootstrap(): Promise<void> {
     await this.epoch()
+    if (!await this.options.storage.get<boolean>("lifecycleJobsSealed")) await this.restoreAutomationWake(await this.epoch(), "automation-startup-recovery")
+    if (!await this.options.storage.get<boolean>("lifecycleJobsSealed")) await this.restoreGithubReviewWake(await this.epoch(), "github-review-startup-recovery")
     const replyAt = await this.options.replyWake?.()
     if (replyAt !== undefined && !await this.options.storage.get<boolean>("lifecycleJobsSealed") && !this.capability.has("reply:deliver")) await this.schedule("reply:deliver", Math.max(Date.now(), replyAt))
     await this.options.storage.transaction(async (txn) => {
@@ -269,7 +279,7 @@ export class ConversationScheduler {
         JSON.stringify(state) !== JSON.stringify(expectedState)) {
         throw new Error("sealed recovery evidence changed")
       }
-      for (const kind of ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake", "legacy:bootstrap", "lease:renew", "container:idle", "reply:deliver"] as const) {
+      for (const kind of ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake", "legacy:bootstrap", "lease:renew", "container:idle", "reply:deliver", "workspace:sync", "automation:run", "github-review:run"] as const) {
         await this.capability.cancel(kind)
       }
       await txn.put("conversationJobEpoch", nextEpoch)
@@ -299,6 +309,8 @@ export class ConversationScheduler {
         const at = Date.now()
         await this.capability.schedule("lease:renew", at, { epoch: nextEpoch, dueAt: at, reason: "sealed-idle-recovery" })
       }
+      await this.restoreAutomationWake(nextEpoch, "sealed-idle-recovery")
+      await this.restoreGithubReviewWake(nextEpoch, "sealed-idle-recovery")
     })
     this.jobEpoch = nextEpoch
   }
@@ -317,6 +329,8 @@ export class ConversationScheduler {
       await this.capability.cancel("container:idle")
       await this.capability.cancel("check:notify")
       await this.capability.cancel("reply:deliver")
+      await this.capability.cancel("automation:run")
+      await this.capability.cancel("github-review:run")
       await this.options.storage.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, {
         version: 1,
         dueAt: null,
@@ -335,6 +349,44 @@ export class ConversationScheduler {
       }
     })
     this.jobEpoch = nextEpoch
+  }
+
+  /** Reconcile the single durable automation wake with its current rule revision. */
+  private async restoreAutomationWake(epoch: number, reason: string): Promise<void> {
+    const readWake = this.options.automationWake
+    if (!readWake) return
+    const wake = await readWake()
+    const current = this.capability.getPayload("automation:run")
+    if (!wake) {
+      if (current) await this.capability.cancel("automation:run")
+      return
+    }
+    const at = Math.max(Date.now(), wake.at)
+    if (current?.automationRuleID === wake.automationRuleID && current.automationRevision === wake.automationRevision && current.dueAt === at) return
+    if (current) await this.capability.cancel("automation:run")
+    await this.capability.schedule("automation:run", at, {
+      epoch,
+      dueAt: at,
+      automationRuleID: wake.automationRuleID,
+      automationRevision: wake.automationRevision,
+      reason,
+    })
+  }
+
+  /** Recreate the single durable GitHub review wake from its persisted domain state. */
+  private async restoreGithubReviewWake(epoch: number, reason: string): Promise<void> {
+    const readWake = this.options.githubReviewWake
+    if (!readWake) return
+    const wakeAt = await readWake()
+    const current = this.capability.getPayload("github-review:run")
+    if (wakeAt === undefined) {
+      if (current) await this.capability.cancel("github-review:run")
+      return
+    }
+    const at = Math.max(Date.now(), wakeAt)
+    if (current?.epoch === epoch && current.dueAt !== undefined) return
+    if (current) await this.capability.cancel("github-review:run")
+    await this.capability.schedule("github-review:run", at, { epoch, dueAt: at, reason })
   }
 
   private async handoff(

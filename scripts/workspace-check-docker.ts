@@ -214,7 +214,8 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
     attempted = true; cleanupConfirmed = false
     if (!successful(await docker(checkerCreateArgs(request, collectorID), { timeoutMs: 10000 }))) throw new Error("Create acknowledgement unavailable")
     journal.phase = "start_requested"; await atomicJSON(directory, "journal.json", journal)
-    execution = await docker(["start", "--attach", "--interactive", name], { timeoutMs: request.timeoutMs, input: JSON.stringify({ argv: request.argv, snapshot: JSON.parse(snapshot.canonicalJSON) }) })
+    execution = await docker(["start", "--attach", "--interactive", name], { timeoutMs: request.timeoutMs,
+      input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}}` })
     const inspection = json(await docker(["inspect", name], { timeoutMs: 10000 }))
     if (!Array.isArray(inspection) || inspection.length !== 1) throw new Error("Container state unavailable")
     const state = object(object(inspection[0]).State)

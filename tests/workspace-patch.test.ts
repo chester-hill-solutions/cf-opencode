@@ -1,0 +1,115 @@
+import { afterEach, expect, it } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { invokeWorkspacePatch, WorkspacePatchStale } from "../workspace-patch"
+import { workspacePatchHeader } from "../src/workspace-patch"
+import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
+
+const scratch: string[] = []
+const repository = "https://github.com/example/patch-fixture"
+const applyScript = join(import.meta.dir, "../scripts/workspace-patch.ts")
+afterEach(() => { for (const path of scratch.splice(0)) rmSync(path, { recursive: true, force: true }) })
+
+function directory() {
+  const path = mkdtempSync(join(tmpdir(), "aboiteau patch fixture-"))
+  scratch.push(path)
+  return path
+}
+
+function git(root: string, ...args: string[]): string {
+  const result = Bun.spawnSync(["git", "-C", root, "-c", "user.name=Patch Test", "-c", "user.email=patch@example.invalid", ...args])
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+  return result.stdout.toString().trim()
+}
+
+function fixture() {
+  const workspace = directory(), checkout = directory()
+  git(workspace, "init", "-b", "main")
+  git(workspace, "remote", "add", "origin", repository)
+  writeFileSync(join(workspace, "note.txt"), "old\n")
+  writeFileSync(join(workspace, "removed.txt"), "removed\n")
+  writeFileSync(join(workspace, "data.bin"), Uint8Array.of(0, 128, 255))
+  git(workspace, "add", ".")
+  git(workspace, "commit", "-m", "base")
+  const base = git(workspace, "rev-parse", "HEAD")
+  git(checkout, "clone", "--no-local", "--branch", "main", workspace, ".")
+  git(workspace, "switch", "-c", "task/patch")
+  const workspaceRepository: WorkspaceRepositoryReceipt = {
+    schemaVersion: 1, bindingID: crypto.randomUUID(), repository, status: "bound", baseCommit: base,
+    baseBranch: "main", workingBranch: "task/patch",
+  }
+  return { workspace, checkout, workspaceRepository, base }
+}
+
+function commitChanges(workspace: string) {
+  writeFileSync(join(workspace, "note.txt"), Uint8Array.of(110, 101, 119, 255, 10))
+  chmodSync(join(workspace, "note.txt"), 0o755)
+  writeFileSync(join(workspace, "data.bin"), Uint8Array.of(0, 255, 2, 227))
+  renameSync(join(workspace, "removed.txt"), join(workspace, "renamed with spaces.txt"))
+  symlinkSync("note.txt", join(workspace, "shortcut"))
+  git(workspace, "add", "-A")
+  git(workspace, "commit", "-m", "reviewed changes")
+  return { commit: git(workspace, "rev-parse", "HEAD"), tree: git(workspace, "rev-parse", "HEAD^{tree}") }
+}
+
+function savePatch(diff: Uint8Array, revision: { base: string; commit: string; tree: string }) {
+  const patch = join(directory(), "reviewed.patch")
+  writeFileSync(patch, Buffer.concat([Buffer.from(workspacePatchHeader(repository, revision)), diff]))
+  return patch
+}
+
+it("exports committed bytes and reproduces the exact reviewed tree in an independent clean clone", async () => {
+  const { workspace, checkout, workspaceRepository, base } = fixture()
+  const revision = { base, ...commitChanges(workspace) }
+  writeFileSync(join(workspace, "note.txt"), "uncommitted edit\n")
+  writeFileSync(join(workspace, "untracked"), "private draft\n")
+  const indexBefore = readFileSync(join(workspace, ".git", "index"))
+
+  const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
+  expect(Buffer.from(diff).includes(255)).toBe(true)
+  expect(Buffer.from(diff).toString()).not.toMatch(/uncommitted edit|private draft/)
+  expect(readFileSync(join(workspace, ".git", "index"))).toEqual(indexBefore)
+  const patch = savePatch(diff, revision)
+  git(checkout, "apply", "--check", "--index", patch)
+
+  const result = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  expect(result.stderr.toString()).toBe("")
+  expect(result.exitCode).toBe(0)
+  expect(result.stdout.toString()).toContain(revision.tree)
+  expect(git(checkout, "write-tree")).toBe(revision.tree)
+  expect(git(checkout, "rev-parse", "HEAD")).toBe(base)
+  expect(git(checkout, "diff", "--name-only")).toBe("")
+})
+
+it("refuses a dirty checkout or a different base before applying the patch", async () => {
+  const { workspace, checkout, workspaceRepository, base } = fixture()
+  const revision = { base, ...commitChanges(workspace) }
+  const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
+  const patch = savePatch(diff, revision)
+  writeFileSync(join(checkout, "untracked"), "keep this\n")
+  const dirty = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  expect(dirty.exitCode).toBe(1)
+  expect(dirty.stderr.toString()).toContain("local changes")
+  expect(git(checkout, "status", "--porcelain")).toBe("?? untracked")
+
+  git(checkout, "add", "untracked")
+  git(checkout, "commit", "-m", "different base")
+  const mismatched = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  expect(mismatched.exitCode).toBe(1)
+  expect(mismatched.stderr.toString()).toContain(`The patch requires base ${base}`)
+  expect(git(checkout, "status", "--porcelain")).toBe("")
+})
+
+it("exports an empty change and rejects a request after the reviewed head moves", async () => {
+  const { workspace, checkout, workspaceRepository, base } = fixture()
+  const revision = { base, commit: base, tree: git(workspace, "rev-parse", "HEAD^{tree}") }
+  const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
+  expect(diff.byteLength).toBe(0)
+  const applied = Bun.spawnSync([process.execPath, applyScript, savePatch(diff, revision), checkout])
+  expect(applied.exitCode).toBe(0)
+  expect(git(checkout, "write-tree")).toBe(revision.tree)
+
+  commitChanges(workspace)
+  await expect(invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)).rejects.toBeInstanceOf(WorkspacePatchStale)
+})

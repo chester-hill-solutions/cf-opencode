@@ -4,6 +4,7 @@ import { resolve, join } from "node:path"
 import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
+import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream"
 import { workspaceAPITarget, workspaceAPIRequest, type WorkspaceFetcher } from "./lib/workspace-api"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, type DockerRunner, type Freshness } from "./workspace-check-docker"
 
@@ -87,12 +88,12 @@ export async function runWorkspaceCheck(args: string[], options: CLIOptions = {}
     const request = parseWorkspaceCheckRequest({ ...initial, expectedBindingID: binding.bindingID })
     // Retain request identity before the first possibly lost server acknowledgement.
     await writeFile(join(directory, "request.json"), JSON.stringify({ request, binding }, null, 2) + "\n", { flag: "wx", mode: 0o600 })
-    const intentResponse = await api("checks", { method: "POST", body: request, timeoutMs: 30000 })
+    const intentResponse = await api("checks", { method: "POST", body: request, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
     if (intentResponse.status !== 200 && intentResponse.status !== 201) throw new Error("Intent unavailable")
     const intent = parseWorkspaceCheckIntent(record(intentResponse.value).workspaceCheck)
     if (!sameWorkspaceCheckRequest(request, intent) || intent.status !== "exported" || !intent.source || JSON.stringify(intent.binding) !== JSON.stringify(binding)) throw new Error("Intent identity mismatch")
     const prefix = "checks/" + request.requestID
-    const source = await api(prefix + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: 30000 })
+    const source = await api(prefix + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
     if (source.status !== 200) throw new Error("Source unavailable")
     const snapshot = await verifyWorkspaceCheckSnapshot(source.value)
     if (snapshot.commit !== request.commitOID || snapshot.tree !== intent.source.treeOID || snapshot.snapshotSHA256 !== intent.source.sourceSHA256 || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(binding)) throw new Error("Source identity mismatch")

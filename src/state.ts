@@ -14,7 +14,8 @@ import {
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
-import { abandonedTurn, admitTurn, dispatchedTurn, transitionedTurn, turnByID, withoutQueueEntry, type TurnBeginResult, type TurnRecord } from "./turns"
+import type { WorkspaceRevisionBlock } from "./workspace-revision"
+import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, isTerminalTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
 
 import {
   benignSlackControlCommand,
@@ -325,7 +326,7 @@ export class ConversationStore {
     reservationID: string,
     date: string,
     turnBaseline: string | undefined,
-    queueID?: string,
+    options: DispatchTurnOptions = {},
   ): Promise<boolean> {
     return this.transact((state) => {
       const reservation = state.budgetReservation
@@ -333,22 +334,8 @@ export class ConversationStore {
         return { result: false }
       }
       if (reservation.dispatched) return { result: false }
-      if (queueID !== undefined && state.queue?.[0]?.id !== queueID) return { result: false }
-      const dispatchedAt = Date.now()
-      return {
-        next: {
-          ...state,
-          phase: "admitting",
-          admissionID: undefined,
-          admissionStartedAt: undefined,
-          budgetReservation: { ...reservation, dispatched: true },
-          runStartedAt: dispatchedAt,
-          turnBaseline,
-          ...dispatchedTurn(state, { reservationID: reservation.reservationID, dispatchedAt, queueID }),
-          ...(queueID !== undefined ? { queue: (state.queue ?? []).slice(1) } : {}),
-        },
-        result: true,
-      }
+      if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
+      return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true }
     })
   }
 
@@ -438,7 +425,7 @@ export class ConversationStore {
       if (replace) {
         const from = state.phase ?? "idle"
         const phase = from === "idle" ? "queued" : state.phase
-        return { next: { ...state, queue: [entry], phase }, result: { kind: "enqueued", id: entry.id, position: 1, depth: 1, limit } }
+        return { next: { ...state, ...cancelWaitingTurns(state), queue: [entry], phase }, result: { kind: "enqueued", id: entry.id, position: 1, depth: 1, limit } }
       }
       if (depth >= limit) return { result: { kind: "queue_full", depth, limit } }
       const from = state.phase ?? "idle"
@@ -475,11 +462,67 @@ export class ConversationStore {
 
   async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.read(), id) }
 
-  /** Compare-clear one queued entry; a newer follow-up is never removed. */
-  async removeQueueEntry(id: string): Promise<boolean> {
+  /** Remove a waiting item and record cancellation in one serialized write. */
+  async cancelQueuedTurn(id: string): Promise<"removed" | "removed_head" | "not_queued"> {
     return this.transact((state) => {
-      const next = withoutQueueEntry(state, id)
+      const turn = turnByID(state, id)
+      if (turn?.state !== "queued" || !turn.queueID) return { result: "not_queued" }
+      const index = (state.queue ?? []).findIndex((entry) => entry.id === turn.queueID && entry.turnID === id)
+      if (index < 0 || (index === 0 && state.phase === "admitting")) return { result: "not_queued" }
+      // The exact queue entry and its turn were just found in this snapshot.
+      const without = withoutQueueEntry(state, index)
+      const moved = transitionedTurn(without, id, {
+        state: "cancelled",
+        finishedAt: Date.now(),
+        cancellation: { requested: true, observedStop: false, settled: true },
+      })
+      if (!moved) return { result: "not_queued" }
+      return { next: moved.next, result: index === 0 ? "removed_head" : "removed" }
+    })
+  }
+
+  /** A rejected revision owns exactly the queue head it claimed for admission. */
+  async blockQueuedRevision(queueID: string, code: WorkspaceRevisionBlock): Promise<boolean> {
+    return this.transact((state) => {
+      const next = blockedQueuedRevision(state, queueID, code)
       return next ? { next, result: true } : { result: false }
+    })
+  }
+
+  async markTurnStopRequested(id: string | undefined): Promise<boolean> {
+    if (!id) return false
+    return this.transact((state) => {
+      const turn = turnByID(state, id)
+      if (state.turnID !== id || !turn || isTerminalTurn(turn.state) || turn.cancellation?.requested) return { result: false }
+      const moved = transitionedTurn(state, id, { cancellation: { requested: true, observedStop: false, settled: false, requestedAt: Date.now() } })
+      return moved ? { next: moved.next, result: true } : { result: false }
+    })
+  }
+
+  async observeTurnStop(id: string): Promise<void> {
+    await this.transact((state) => {
+      const turn = turnByID(state, id)
+      if (state.turnID !== id || !turn?.cancellation?.requested || turn.cancellation.verified) return { result: undefined }
+      if (!hasInterruptionEvidence(state, turn)) return { result: undefined }
+      const moved = transitionedTurn(state, id, {
+        cancellation: { ...turn.cancellation, observedStop: true, verified: true, observedAt: Date.now() },
+      })
+      return { next: moved?.next, result: undefined }
+    })
+  }
+
+  async settleTurnRecord(id: string, failed: boolean): Promise<void> {
+    await this.transact((state) => {
+      const turn = turnByID(state, id)
+      if (state.turnID !== id || !turn) return { result: undefined }
+      const cancellation = turn.cancellation
+      const stopped = cancellation?.verified === true && cancellation.observedStop
+      const moved = transitionedTurn(state, id, {
+        state: stopped ? "cancelled" : failed ? "failed" : "completed",
+        finishedAt: Date.now(),
+        ...(cancellation?.requested ? { cancellation: { ...cancellation, settled: true } } : {}),
+      })
+      return { next: moved?.next, result: undefined }
     })
   }
   async updateQueueHead(id: string, updates: Partial<QueuedMessage>): Promise<boolean> {
@@ -498,7 +541,7 @@ export class ConversationStore {
   }
 
   async clearQueue(): Promise<void> {
-    await this.transact((state) => ({ next: { ...state, queue: [] }, result: undefined }))
+    await this.transact((state) => ({ next: { ...state, ...cancelWaitingTurns(state), queue: [] }, result: undefined }))
   }
 
   async setSession(sessionID: string, transport: Transport, slack?: SlackTarget): Promise<void> {

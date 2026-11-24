@@ -73,6 +73,14 @@ A transport error can mean an unknown outcome: inspect status and reuse the same
 idempotency key; never resend automatically with a new key. One stop intent per
 active turn prevents repeated interrupt calls after restart.
 
+`POST /api/conversations/:key/turns/:id/cancel` targets a single turn. For a
+waiting turn it removes that entry and keeps the rest of the queue. For an
+active turn, a 202 response acknowledges the stop request. Turn status
+reports the runtime's confirmed interruption and usage settlement
+independently. If the acknowledgement is lost, inspect the turn before
+acting again. A cold runtime returns 409 and leaves the queue and usage hold
+in place.
+
 State includes `turnObservation`: the 15-minute threshold observes and alerts;
 it does not enforce an execution deadline. The daily budget gates admission and
 can be exceeded by an already admitted turn.
@@ -100,6 +108,85 @@ for current persisted state after a reset; that inspection is separate from repl
 and is not an atomic snapshot with a cursor. Heartbeat comments also have no ID.
 Idle connections get a `: heartbeat` comment every 15s.
 
+`GET /api/conversations/:key/turns` lists the latest 20 turn records plus any
+active or queued turns outside that window. It includes live queue positions,
+the count of recorded approvals for the current session, and the workspace
+checkpoint time. `GET /api/conversations/:key/turns/:id/reply` returns the
+latest available assistant snapshot for that turn from the retained event log.
+Both reads work from durable state while the runtime is cold.
+
+`GET /api/conversations/:key/workspace/review` returns the repository binding
+and retained check evidence. It samples the committed head when the checkout
+is warm. A check is matched only when both its commit and tree match the
+observed head. Retained receipts remain visible when the checkout is cold.
+
+`GET /api/conversations/:key/workspace/review/patch` downloads a `.patch` file.
+Pass `bindingID`, `base`, `commit` and `tree` from the review as query
+parameters. The export requires the warm checkout to match that revision and
+verifies the committed changes against the expected tree. Patch data is limited
+to 4 MiB. Refresh the review if the revision has moved.
+
+To request a revision, send feedback to the existing conversation with
+`POST /api/conversations/:key/messages`. Include `text`, a stable
+`idempotencyKey`, and `revision` containing `bindingID`, `base`, `commit`,
+`tree`, and `remoteHead`. Read the first four fields from the workspace review.
+Set `remoteHead` to the expected GitHub branch tip, or `null` for a branch that
+has yet to be published. The reference CLI uses `absent` for `null`.
+
+```sh
+bun run cli review --conversation "$conversation"
+bun run cli revise --conversation "$conversation" --key "$request_key" --text 'Address the review feedback' \
+  --binding "$binding_id" --base "$base" --commit "$commit" --tree "$tree" --remote-head "$remote_head"
+```
+
+The request queues one turn. Before dispatch, it resumes the original session,
+checks the bound checkout's exact commit and tree, and compares the current
+GitHub branch tip to the expected value. It rechecks after budget and lease
+admission, before sending the prompt. An existing remote tip must be in the
+reviewed commit's history. Inspect the turn status for `revision.blocked` if
+these checks cannot verify the requested revision. After resolving a conflict,
+refresh the review and use a new request key. Run a fresh [workspace check](docs/runbooks/workspace-check.md)
+once the agent commits the revised change. The review classifies prior checks
+by their original commit and tree. Publication remains a separate action.
+
+`GET /api/conversations/:key/questions` lists pending permission requests and
+questions on a running session. Form questions include visible `fields` for
+typed answers. The read returns 503 when the running session cannot be
+inspected. Answer with `POST /api/conversations/:key/questions/:id` and either
+`{ "turnID": "turn_…", "answer": { "field": "value" } }` or
+`{ "turnID": "turn_…", "decision": "once" }`. Supply the turn ID from the list
+when available. An accepted answer returns 204. Resolved or stale requests
+return 409.
+
+### Conditional GitHub reviews
+
+Enable the backend with `GITHUB_REVIEW_WEBHOOK_KEY` (a dedicated random secret
+of at least 32 bytes), the existing `PROVIDER_PROXY_API_KEY`, and
+`GITHUB_REVIEW_PROVIDER`. The provider value is JSON with a bare OpenAI `model`
+ID, `inputUSDPerMillion`, `outputUSDPerMillion`, and an optional
+`cachedInputUSDPerMillion`.
+
+Select a GitHub repository in a persistent Work conversation. With the owner
+token, `PUT /api/conversations/:key/workspace/automation/github/review` accepts
+`expectedBindingID`, `expectedRevision` (`null` for the first rule), `enabled`,
+`task`, `reviewer` (`kind` of `user` or `team` and a numeric `id`), `baseBranch`,
+and `requiredLabels`. Read the same endpoint for the current rule, pending
+runs, and receipts. Its `/connection` endpoint supplies the relative webhook
+path and a per-rule secret. Configure that path on the selected GitHub
+repository as a JSON webhook for Pull request events.
+
+One matching rule and PR head create one turn. A completed receipt includes
+the verified source and the turn ID for `GET /api/conversations/:key/turns/:id/reply`.
+When provider usage is uncertain, the receipt preserves the hold and pauses
+dispatch for that conversation. [Review run plan](docs/roadmap.md#agent-automations).
+
+### Harness feedback (optional)
+
+Opted-in OpenCode agents can call `report_harness_feedback` to file a GitHub
+issue. Applying `feedback-ready` queues the feedback agent in a dedicated Work
+conversation and branch. Read the outcome or inspect the proposed change in
+Review. [Enable harness feedback](docs/runbooks/harness-feedback.md).
+
 ### MCP connector (optional)
 
 Set `MCP_ENABLED=1` to expose the caller contract as a stateless MCP server at
@@ -126,6 +213,7 @@ only the public HTTP surface; set `CF_OPENCODE_URL` and `API_TOKEN`.
 
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
+bun run cli -- turns  --conversation demo
 bun run cli -- wait   --conversation demo --turn turn_…
 bun run cli -- read   --conversation demo --turn turn_…
 bun run cli -- cancel --conversation demo --turn turn_…
@@ -134,6 +222,35 @@ bun run cli -- answer --conversation demo --question <id> --decision once
 ```
 
 Output is JSON on stdout; a contract error exits non-zero with its status and code.
+
+### Browser workspace
+
+Open `/workspace/` and connect with the deployment API token. Choose **New
+conversation** to start general work, or open an existing conversation to view
+its queue, turn history, and replies. Send follow-ups for API conversations
+from the browser. When an API conversation needs input, its **Questions and
+approvals** section lets you answer a form or send a permission decision.
+Continue Slack threads and their approvals in Slack. The browser refreshes
+the selected conversation while work is active or queued.
+
+Use **Stop turn** on the active API turn or **Remove from queue** on one
+waiting turn. Once a stop has been confirmed and its usage is settled,
+**Resume work** opens the follow-up composer. Send a new request to continue
+in the same conversation through the normal queue.
+
+Open **Review workspace** to compare the base and observed head, see retained
+check outcomes, and see which parts of the change remain unverified.
+Choose **Download patch** to take the reviewed committed changes to a clean
+local checkout. The patch records the repository, base commit, reviewed commit
+and tree. Run the apply command from the Aboiteau checkout, passing the path
+to your target checkout.
+
+```sh
+bun scripts/workspace-patch.ts /path/to/reviewed.patch /path/to/checkout
+```
+
+The command requires a clean checkout at the recorded base and verifies that
+the staged tree matches the review. The changes are ready for you to inspect and commit.
 
 ## Slack adapter
 

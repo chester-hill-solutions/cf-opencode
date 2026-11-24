@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { client, CliError } from "../tools/cli/client"
 import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
 
 /**
  * R1-4c conformance: the reference client's own code, unchanged, against the
@@ -57,6 +58,56 @@ describe("CLI against the public API", () => {
     const unavailable = await api().questions("cli:blocked").catch((error: unknown) => error)
     expect(unavailable).toBeInstanceOf(CliError)
     expect((unavailable as InstanceType<typeof CliError>).status).toBe(503)
+  })
+
+  test("lists durable work and reads the latest reply through the public routes", async () => {
+    const key = "cli:work"
+    const older = newTurn({ delivery: "queue", digest: "private-digest", state: "queued" })
+    const active = newTurn({ delivery: "queue", digest: "private-digest", state: "running" })
+    const completed = newTurn({ delivery: "queue", digest: "private-digest", state: "completed" })
+    const history = Array.from({ length: 20 }, () =>
+      newTurn({ delivery: "queue", digest: "private-digest", state: "completed" }))
+    const stub = env.CONVERSATION.getByName(key)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({
+        phase: "running",
+        sessionID: "ses_current",
+        pending: { current: "ses_current", stale: "ses_old" },
+        turnID: active.id,
+        turns: [older, active, ...history, completed],
+        queue: [{ id: "private-entry", turnID: older.id, source: "http", text: "private-prompt", attempts: 0, enqueuedAt: 1 }],
+        budgetReservation: { reservationID: "private-hold", dispatched: true },
+      })
+      await store.appendEvent({ type: "assistant", turnID: completed.id, text: "First" })
+      await store.appendEvent({ type: "assistant", turnID: completed.id, text: "First and final." })
+      await store.appendEvent({ type: "assistant", turnID: active.id, text: "Other turn" })
+    })
+
+    const work = await api().turns(key)
+    expect(work).toMatchObject({
+      activeTurnID: active.id, phase: "running", queueDepth: 1, pendingApprovals: 1,
+      lastProgress: { turnID: active.id, kind: "running", observedAt: null },
+      attention: "approval",
+      turns: expect.arrayContaining([
+        expect.objectContaining({ id: older.id, state: "queued", queuePosition: 1 }),
+        expect.objectContaining({ id: active.id, state: "running", queuePosition: null }),
+      ]),
+    })
+    const { turns } = work as { turns: { id: string }[] }
+    expect(turns).toHaveLength(22)
+    expect(turns[0]?.id).toBe(completed.id)
+    expect(JSON.stringify(work)).not.toMatch(/private-|Other turn/)
+    expect(await api().reply(key, completed.id)).toEqual({
+      reply: "First and final.", available: true, replay: "retained",
+    })
+    expect(await runInDurableObject(stub, async (_instance, runtime) => runtime.storage.getAlarm())).toBeNull()
+  })
+
+  test("turn inspection requires the API token", async () => {
+    const denied = await client({ baseUrl: "https://harness.test", token: "invalid" })
+      .turns("cli:work").catch((error: unknown) => error)
+    expect(denied).toMatchObject({ status: 401 })
   })
 
   test("a repeated key replays and different content is a contract error", async () => {

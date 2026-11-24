@@ -1,3 +1,6 @@
+import { WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../../src/workspace-check-snapshot"
+import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../../src/workspace-check-stream"
+
 export interface WorkspaceAPITarget { url: URL; token: string }
 export type WorkspaceFetcher = (request: Request) => Promise<Response>
 
@@ -22,8 +25,8 @@ export async function workspaceAPIRequest(target: WorkspaceAPITarget, path: stri
 } = {}): Promise<{ status: number; value: unknown }> {
   const controller = new AbortController(), url = new URL(target.url)
   url.pathname += path
-  const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(1, Math.min(30000, options.timeoutMs!)) : 10000
-  const maxBytes = Math.max(1, Math.min(8 * 1024 * 1024, options.maxBytes ?? 16384))
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(1, Math.min(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, options.timeoutMs!)) : 10000
+  const maxBytes = Math.max(1, Math.min(WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, options.maxBytes ?? 16384))
   let timer: ReturnType<typeof setTimeout> | undefined, closeBody: (() => void) | undefined, stopped = false
   const operation = (async () => {
     const request = new Request(url.toString(), { method: options.method ?? "GET", redirect: "error", signal: controller.signal,

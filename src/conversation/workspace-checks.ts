@@ -2,22 +2,34 @@ import type { ContainerPort } from "../opencode"
 import type { ConversationStore } from "../state"
 import type { ConversationCheckpoints } from "./checkpoints"
 import { archiveMetadata } from "./archive-keys"
-import { encryptBytes } from "../archive-crypto"
+import { encryptBytes, encryptedLength, encryptTransform } from "../archive-crypto"
 import {
   parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256,
   WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest,
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { verifyWorkspaceCheckSnapshot, type VerifiedWorkspaceCheckSnapshot } from "../workspace-check-snapshot"
+import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+import { verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
+import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 
 const ROW_PREFIX = "workspaceCheck:"
 const MAX_INTENTS = 10
-const MAX_SOURCE_BYTES = 4 * 1024 * 1024
+const LEGACY_SOURCE_BYTES = 8 * 1024 * 1024
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const SHA256 = /^[0-9a-f]{64}$/
+type StoredCheckSource = WorkspaceCheckSnapshotIdentity & ({ canonicalJSON: string } | { etag: string })
+
+function isOID(value: unknown): value is string {
+  return typeof value === "string" && OID.test(value)
+}
 
 class CheckError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code) }
+}
+
+export class WorkspacePatchExportError extends Error {
+  constructor(readonly status: 409 | 413) { super("Workspace patch export refused.") }
 }
 
 interface WorkspaceChecksOptions {
@@ -99,6 +111,16 @@ export class ConversationWorkspaceChecks {
     return intent
   }
 
+  async list(): Promise<WorkspaceCheckIntent[]> {
+    const rows = await this.options.storage.list<unknown>({ prefix: ROW_PREFIX, limit: MAX_INTENTS + 1 })
+    if (rows.size > MAX_INTENTS) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+    return Array.from(rows, ([key, value]) => {
+      const intent = parseWorkspaceCheckIntent(value)
+      if (key !== this.key(intent.requestID)) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+      return intent
+    })
+  }
+
   private async eligible(bindingID: string): Promise<WorkspaceCheckIntent["binding"]> {
     const state = await this.options.store.get()
     let binding: WorkspaceCheckIntent["binding"]
@@ -112,32 +134,55 @@ export class ConversationWorkspaceChecks {
     return binding
   }
 
-  private matchSource(intent: WorkspaceCheckIntent, source: VerifiedWorkspaceCheckSnapshot): void {
+  private matchSource(intent: WorkspaceCheckIntent, source: WorkspaceCheckSnapshotIdentity): void {
     if (JSON.stringify(source.workspaceRepository) !== JSON.stringify(intent.binding) || source.commit !== intent.commitOID ||
       (intent.source && (intent.source.treeOID !== source.tree || intent.source.sourceSHA256 !== source.snapshotSHA256))) {
       throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
     }
   }
 
-  private async storedSource(intent: WorkspaceCheckIntent): Promise<VerifiedWorkspaceCheckSnapshot | undefined> {
+  private async storedSource(intent: WorkspaceCheckIntent): Promise<StoredCheckSource | undefined> {
     const object = await within(this.options.bucket.get(this.sourceKey(intent.requestID)))
     if (!object) return undefined
     const metadata = object.customMetadata
-    if (object.size > MAX_SOURCE_BYTES + 128 * 1024 || metadata?.encrypted !== "1" || metadata.kind !== "workspace-check-source" ||
+    if (object.size > encryptedLength(WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes) || metadata?.encrypted !== "1" || metadata.kind !== "workspace-check-source" ||
       metadata.requestID !== intent.requestID || metadata.requestSHA256 !== await workspaceCheckRequestSHA256(intent)) {
       cancel(object.body)
       throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
     }
     try {
       const clear = await this.options.checkpoints.decryptBody(object.body, true, metadata)
-      const source = await verifyWorkspaceCheckSnapshot(await readJSON(clear, MAX_SOURCE_BYTES))
-      this.matchSource(intent, source)
-      if (metadata.sourceSHA256 !== source.snapshotSHA256) throw new Error("source digest mismatch")
-      return source
+      return metadata.sourceFormat === WORKSPACE_CHECK_STREAM_FORMAT
+        ? await this.readStoredStream(intent, object, clear, metadata)
+        : await this.readLegacySource(intent, clear, metadata.sourceSHA256)
     } catch { throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE") }
   }
 
-  private async exported(intent: WorkspaceCheckIntent, source: VerifiedWorkspaceCheckSnapshot): Promise<WorkspaceCheckIntent> {
+  private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string) {
+    const source = await verifyWorkspaceCheckSnapshot(await readJSON(body, LEGACY_SOURCE_BYTES))
+    this.matchSource(intent, source)
+    if (digest !== source.snapshotSHA256) throw new Error("source digest mismatch")
+    return source
+  }
+
+  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, metadata: Record<string, string>) {
+    const bytes = Number(metadata.sourceBytes)
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes || encryptedLength(bytes) !== object.size) {
+      cancel(body)
+      throw new Error("source length mismatch")
+    }
+    let source: WorkspaceCheckSnapshotIdentity | undefined
+    const verified = verifyWorkspaceCheckStream(bytes, value => {
+      this.matchSource(intent, value)
+      if (metadata.sourceSHA256 !== value.snapshotSHA256) throw new Error("source digest mismatch")
+      source = value
+    })
+    await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS) })
+    if (!source) throw new Error("source verification incomplete")
+    return { ...(source as WorkspaceCheckSnapshotIdentity), etag: object.etag }
+  }
+
+  private async exported(intent: WorkspaceCheckIntent, source: WorkspaceCheckSnapshotIdentity): Promise<WorkspaceCheckIntent> {
     this.matchSource(intent, source)
     return this.options.storage.transaction(async txn => {
       const current = parseWorkspaceCheckIntent(await txn.get(this.key(intent.requestID)))
@@ -184,33 +229,76 @@ export class ConversationWorkspaceChecks {
         if (JSON.stringify(current) !== JSON.stringify(selected.binding)) throw new CheckError(409, "WORKSPACE_CHECK_BINDING_CONFLICT")
         const response = await within(this.options.control().fetch("http://container/workspace/checks/snapshot", {
           method: "POST", body: JSON.stringify({ workspaceRepository: selected.binding, commit: selected.commitOID }),
-          headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000), redirect: "manual",
-        }))
+          headers: { "content-type": "application/json", [WORKSPACE_CHECK_FORMAT_HEADER]: WORKSPACE_CHECK_STREAM_FORMAT },
+          signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS), redirect: "manual",
+        }), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
         if (!response.ok) {
           cancel(response.body)
           throw new CheckError(response.status === 409 ? 409 : 503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
         }
-        let source: VerifiedWorkspaceCheckSnapshot
-        try { source = await verifyWorkspaceCheckSnapshot(await readJSON(response.body, MAX_SOURCE_BYTES)) }
-        catch (error) {
-          if (error instanceof CheckError) throw error
-          throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
-        }
-        this.matchSource(selected, source)
-        const ciphertext = await encryptBytes(new TextEncoder().encode(source.canonicalJSON), key)
-        try {
-          await this.options.bucket.put(this.sourceKey(selected.requestID), ciphertext, { customMetadata: archiveMetadata({
-            encrypted: "1", kind: "workspace-check-source", requestID: selected.requestID,
-            requestSHA256: await workspaceCheckRequestSHA256(selected), sourceSHA256: source.snapshotSHA256,
-          }, await this.options.checkpoints.keyId()) })
-        } catch {
-          const acknowledged = await this.storedSource(selected)
-          if (!acknowledged || acknowledged.snapshotSHA256 !== source.snapshotSHA256) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
-        }
+        const source = response.headers.get(WORKSPACE_CHECK_FORMAT_HEADER) === WORKSPACE_CHECK_STREAM_FORMAT
+          ? await this.storeStream(selected, response, key)
+          : await this.storeLegacy(selected, response, key)
         return this.exported(selected, source)
       }))
       return reply({ workspaceCheck: result }, created ? 201 : 200)
     })
+  }
+
+  private async sourceMetadata(intent: WorkspaceCheckIntent, digest: string, extra: Record<string, string> = {}) {
+    return archiveMetadata({ ...extra, encrypted: "1", kind: "workspace-check-source", requestID: intent.requestID,
+      requestSHA256: await workspaceCheckRequestSHA256(intent), sourceSHA256: digest }, await this.options.checkpoints.keyId())
+  }
+
+  private async storeLegacy(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey) {
+    let source: VerifiedWorkspaceCheckSnapshot
+    try { source = await verifyWorkspaceCheckSnapshot(await readJSON(response.body, LEGACY_SOURCE_BYTES)) }
+    catch (error) {
+      if (error instanceof CheckError) throw error
+      throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    }
+    this.matchSource(intent, source)
+    const [ciphertext, customMetadata] = await Promise.all([
+      encryptBytes(new TextEncoder().encode(source.canonicalJSON), key), this.sourceMetadata(intent, source.snapshotSHA256),
+    ])
+    try { await this.options.bucket.put(this.sourceKey(intent.requestID), ciphertext, { customMetadata }) }
+    catch { return this.recoverUpload(intent, source.snapshotSHA256) }
+    return source
+  }
+
+  private async storeStream(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey) {
+    const bytes = Number(response.headers.get(WORKSPACE_CHECK_BYTES_HEADER)), digest = response.headers.get(WORKSPACE_CHECK_DIGEST_HEADER)
+    if (!response.body || !digest || !SHA256.test(digest) || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes) {
+      cancel(response.body)
+      throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    }
+    let source: WorkspaceCheckSnapshotIdentity | undefined
+    const verified = verifyWorkspaceCheckStream(bytes, value => {
+      this.matchSource(intent, value)
+      if (value.snapshotSHA256 !== digest) throw new Error("source digest mismatch")
+      source = value
+    })
+    const customMetadata = await this.sourceMetadata(intent, digest, { sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT, sourceBytes: String(bytes) })
+    const fixed = new FixedLengthStream(encryptedLength(bytes))
+    const abort = new AbortController()
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
+    try {
+      const piping = response.body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal })
+      const storing = this.options.bucket.put(this.sourceKey(intent.requestID), fixed.readable, { customMetadata, onlyIf: { etagDoesNotMatch: "*" } })
+        .then(result => { if (!result) throw new Error("source already exists") })
+      await Promise.all([piping, storing])
+      if (!source) throw new Error("source verification incomplete")
+      return source as WorkspaceCheckSnapshotIdentity
+    } catch {
+      abort.abort()
+      return this.recoverUpload(intent, digest)
+    }
+  }
+
+  private async recoverUpload(intent: WorkspaceCheckIntent, digest: string) {
+    const acknowledged = await this.storedSource(intent)
+    if (!acknowledged || acknowledged.snapshotSHA256 !== digest) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    return acknowledged
   }
 
   async freshness(intent: WorkspaceCheckIntent): Promise<Response> {
@@ -219,22 +307,59 @@ export class ConversationWorkspaceChecks {
     try {
       const binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository)
       if (JSON.stringify(binding) !== JSON.stringify(intent.binding)) status = "stale"
-      else await this.options.useWarmRuntime(async () => {
-        const response = await within(this.options.control().fetch("http://container/workspace/checks/head", {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceRepository: intent.binding }),
-          signal: AbortSignal.timeout(10_000), redirect: "manual",
-        }), 10_000)
-        if (!response.ok) { cancel(response.body); return }
-        const body = await readJSON(response.body, 16 * 1024, 10_000) as Record<string, unknown>
-        const receipt = parseWorkspaceRepositoryReceipt(body?.workspaceRepository)
-        if (JSON.stringify(receipt) !== JSON.stringify(intent.binding) || body.mode !== "committed_only" || body.worktreeChanges !== "unverified" ||
-          typeof body.commit !== "string" || !OID.test(body.commit) || typeof body.tree !== "string" || !OID.test(body.tree) || body.commit.length !== body.tree.length) return
-        observedCommitOID = body.commit; observedTreeOID = body.tree
-        status = body.commit === intent.commitOID && (!intent.source || body.tree === intent.source.treeOID) ? "current" : "stale"
-      })
+      else {
+        const { commit, tree } = await this.options.useWarmRuntime(() => this.readHead(intent.binding))
+        observedCommitOID = commit
+        observedTreeOID = tree
+        status = commit === intent.commitOID && (!intent.source || tree === intent.source.treeOID) ? "current" : "stale"
+      }
     } catch { /* Missing/cold/unverifiable runtime is unknown, never fresh. */ }
     return reply({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
       observedCommitOID, observedTreeOID, status, mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified" })
+  }
+
+  private async readHead(binding: WorkspaceCheckIntent["binding"], signal = AbortSignal.timeout(10_000), ancestor?: string): Promise<{ commit: string; tree: string }> {
+    const response = await within(this.options.control().fetch("http://container/workspace/checks/head", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceRepository: binding, ancestor }),
+      signal, redirect: "manual",
+    }), 10_000)
+    if (!response.ok) { cancel(response.body); throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE") }
+    const body = await readJSON(response.body, 16 * 1024, 10_000) as Record<string, unknown>
+    if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
+      body.worktreeChanges !== "unverified" || !isOID(body.commit) || !isOID(body.tree) ||
+      body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+    return { commit: body.commit, tree: body.tree }
+  }
+
+  /** Sample committed metadata from a warm checkout for review without creating a check. */
+  async reviewHead(binding: WorkspaceCheckIntent["binding"], ancestor?: string): Promise<{ commit: string; tree: string; observedAt: number } | null> {
+    if (!this.options.isWarm()) return null
+    const signal = AbortSignal.timeout(10_000)
+    try {
+      const head = await within(this.options.useWarmRuntime(() => {
+        signal.throwIfAborted()
+        return this.readHead(binding, signal, ancestor)
+      }), 10_000)
+      return { ...head, observedAt: Date.now() }
+    } catch { return null }
+  }
+
+  async reviewPatch(binding: WorkspaceCheckIntent["binding"], revision: WorkspacePatchRevision): Promise<Uint8Array> {
+    if (!this.options.isWarm()) throw new Error("Warm workspace unavailable.")
+    const signal = AbortSignal.timeout(30_000)
+    return within(this.options.useWarmRuntime(async () => {
+      signal.throwIfAborted()
+      const response = await this.options.control().fetch("http://container/workspace/review/patch", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceRepository: binding, ...revision }), signal, redirect: "manual",
+      })
+      if (response.status === 200 && response.headers.get("content-type") === "application/octet-stream") {
+        return response.body ? readWorkspaceCheckBytes(response.body, WORKSPACE_PATCH_MAX_BYTES) : new Uint8Array(0)
+      }
+      cancel(response.body)
+      if (response.status === 409 || response.status === 413) throw new WorkspacePatchExportError(response.status)
+      throw new Error("Workspace patch unavailable.")
+    }))
   }
 
   /** Selects only an already warm, idle, bound checkout. No readiness/preparation. */
@@ -245,16 +370,8 @@ export class ConversationWorkspaceChecks {
       await this.eligible(binding.bindingID)
       if (!this.options.isWarm()) throw new CheckError(409, "WORKSPACE_CHECK_RUNTIME_NOT_WARM")
       return this.options.usage(() => this.options.useWarmRuntime(async () => {
-        const response = await within(this.options.control().fetch("http://container/workspace/checks/head", {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceRepository: binding }),
-          signal: AbortSignal.timeout(10_000), redirect: "manual",
-        }), 10_000)
-        if (!response.ok) { cancel(response.body); throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE") }
-        const body = await readJSON(response.body, 16 * 1024, 10_000) as Record<string, unknown>
-        if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
-          body.worktreeChanges !== "unverified" || typeof body.commit !== "string" || !OID.test(body.commit) || typeof body.tree !== "string" ||
-          !OID.test(body.tree) || body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-        return { binding, commit: body.commit }
+        const head = await this.readHead(binding)
+        return { binding, commit: head.commit }
       }))
     })
   }
@@ -281,7 +398,12 @@ export class ConversationWorkspaceChecks {
         if (!retained || retained.status !== "exported") throw new CheckError(404, "WORKSPACE_CHECK_NOT_FOUND")
         const source = await this.storedSource(retained)
         if (!source) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
-        return new Response(source.canonicalJSON, { headers: { "content-type": "application/json", "cache-control": "no-store" } })
+        const headers = { "content-type": "application/json", "cache-control": "no-store" }
+        if ("canonicalJSON" in source) return new Response(source.canonicalJSON, { headers })
+        const object = await this.options.bucket.get(this.sourceKey(id), { onlyIf: { etagMatches: source.etag } })
+        if (!object || !("body" in object)) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+        const clear = await this.options.checkpoints.decryptBody(object.body, true, object.customMetadata)
+        return new Response(clear, { headers })
       })
     } catch (error) {
       if (error instanceof CheckError) return reply({ error: "Workspace check operation could not be completed.", code: error.code }, error.status)

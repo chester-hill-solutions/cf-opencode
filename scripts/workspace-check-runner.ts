@@ -5,6 +5,7 @@ import { lstat, mkdir, open, realpath, rename, rm, unlink } from "node:fs/promis
 import { join, resolve } from "node:path"
 import { parseWorkspaceCheckRequest, parseWorkspaceCheckLocalReceipt, sameWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
+import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import { workspaceAPITarget, workspaceAPIRequest, type WorkspaceFetcher } from "./lib/workspace-api"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, runDocker, type DockerRunner, type Freshness } from "./workspace-check-docker"
@@ -161,7 +162,7 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
     }
     if (journal.phase === "completed" && receipt && !receipt.cleanupConfirmed) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
     if (!receipt) {
-      const source = await api(route + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: 30000 })
+      const source = await api(route + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
       if (source.status !== 200) throw new Error("Source unavailable")
       const snapshot = await verifyWorkspaceCheckSnapshot(source.value), intent = claim.workspaceCheck
       if (snapshot.commit !== intent.commitOID || snapshot.tree !== intent.source!.treeOID || snapshot.snapshotSHA256 !== intent.source!.sourceSHA256 || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(intent.binding)) throw new Error("Source identity mismatch")

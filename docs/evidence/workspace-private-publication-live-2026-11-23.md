@@ -1,0 +1,16 @@
+# Live private workspace revision and publication
+
+On November 23, 2026, the isolated Aboiteau Worker cloned a private synthetic repository, opened a draft PR through the managed HTTP publication route, and later updated that same draft with a checked revision. The fixture used a one-day GitHub token limited to that repository with Contents and Pull requests read/write permissions. `cf` confirmed that Worker version `cd59644c-1d5a-4068-9815-0ae59e7d6f46` served all traffic to the isolated service.
+
+| Step | Observed result |
+| --- | --- |
+| Managed draft creation | The Worker cloned the private base `5ed6982f906d475d774b36bc7df2b46858de931f`. Baseline check `df55ccfc-7cfe-49b4-b14a-1f2bf91b9489` passed on `5f287e80845a1b267dd3719d5eae63dcb26cf263`. The publish route pushed that commit to `codex/private-revision` and created draft PR #1 against `main`. |
+| Controller restart and retry | The restart request returned HTTP 500 when the controller restarted itself. Subsequent reads showed a cold runtime, the retained session and binding, and the baseline check with unknown freshness. While cold, retrying the original publication request returned its original receipt. Rewarming restored the same session, binding, commit and tree under a new runtime generation. The baseline check again matched the restored head. |
+| Independent edit and stale refusal | A separate operator checkout fast-forwarded the draft branch to `24db268256a245638e9c7b36652712a8d8b3165d`. GitHub's branch and draft agreed after a short readback delay. A revision pinned to the old head failed with `WORKSPACE_REVISION_REMOTE_CHANGED` before model dispatch, with unchanged reported spend and no outstanding reservation. |
+| Reconcile and revise | The operator supplied a Git bundle containing the independently verified synthetic commit. The same session fast-forwarded offline, and Review marked the baseline check `different`. The subsequent pinned revision retained the operator edit. The operator commit is the direct parent of the revised commit, and the revision changed only `fixture.json`. |
+| Fresh check and managed update | Offline check `a45d0b21-667a-4d32-a3e1-47094737b2e4` passed both fixture tests on commit `fc03b49678b0ffb3052c36f80640a62e3f4ffa45`, tree `3d1be34362928657002ab79c2b73dc2a451d00dc`. The receipt recorded matching head before and after execution and confirmed cleanup. Managed publication updated draft PR #1. A repeat request returned the same receipt. A separate GitHub and Git readback confirmed the exact checked commit and tree and found one open draft for the branch. |
+
+Four model turns ran within the approved scope. The isolated usage ledger recorded $0.00282850 for the run. After publication, the Worker disconnected the fixture token, stopped the test runtime, and lowered the daily budget to $0.01, below the $0.10 turn reservation. The ledger showed no outstanding reservation.
+
+This run used operator-assisted reconciliation. A subsequent run qualified managed fetch of independent edits in both sync modes on the same hosted private draft. Production deployment, Slack invocation, and merge remain open. [Hosted private sync evidence](workspace-private-sync-live-2026-11-23.md)
+Whatz

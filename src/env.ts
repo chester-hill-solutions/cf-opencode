@@ -58,6 +58,20 @@ export interface Env {
   /** GitHub OAuth App, used by the onboarding wizard to clone private repos. */
   GITHUB_CLIENT_ID?: string
   GITHUB_CLIENT_SECRET?: string
+  /** Secret root for per-rule GitHub webhook credentials. */
+  GITHUB_REVIEW_WEBHOOK_KEY?: string
+  /** Trusted JSON model and usage rates for text-only GitHub reviews. */
+  GITHUB_REVIEW_PROVIDER?: string
+  /** Optional issue destination and code workspace for the feedback agent. */
+  HARNESS_FEEDBACK_REPOSITORY?: string
+  HARNESS_FEEDBACK_BASE_BRANCH?: string
+  /** Repository-scoped Issues credential, available only in the Worker. */
+  HARNESS_FEEDBACK_GITHUB_TOKEN?: string
+  HARNESS_FEEDBACK_WEBHOOK_SECRET?: string
+  /** Distinct capability for filing reports only. */
+  HARNESS_FEEDBACK_REPORT_TOKEN?: string
+  HARNESS_FEEDBACK_ORIGIN?: string
+  HARNESS_FEEDBACK_REPORTERS?: string
   /** Slack channel for threshold alerts; posting also needs SLACK_BOT_TOKEN. */
   ALERT_CHANNEL?: string
   /** Human-needed alerts go here only; the routine channel is ALERT_CHANNEL. */

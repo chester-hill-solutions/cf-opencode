@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest"
+import { Buffer } from "node:buffer"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import { ConversationStore } from "../src/state"
@@ -10,11 +11,12 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { runtimeCache } from "./helpers/runtime-cache"
 import type { ContainerPort } from "../src/opencode"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
+import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../src/workspace-check-stream"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 const PATH = "/workspace/checks"
 const encoder = new TextEncoder()
-function base64(bytes: Uint8Array): string { return btoa(String.fromCharCode(...bytes)) }
+function base64(bytes: Uint8Array): string { return Buffer.from(bytes).toString("base64") }
 function deferred() {
   let resolve!: () => void
   const promise = new Promise<void>(done => { resolve = done })
@@ -32,8 +34,7 @@ function internal(instance: Conversation) {
   }
 }
 
-async function graph(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceCheckSnapshot> {
-  const blob = encoder.encode("synthetic committed source\n")
+async function graph(binding: WorkspaceRepositoryReceipt, blob = encoder.encode("synthetic committed source\n")): Promise<WorkspaceCheckSnapshot> {
   const blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
   const prefix = encoder.encode("100644 check.txt\0")
   const tree = new Uint8Array(prefix.length + 20)
@@ -45,17 +46,29 @@ async function graph(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceChec
     objects: [{ oid: commitOID, type: "commit", contentBase64: base64(commit) }, { oid: treeOID, type: "tree", contentBase64: base64(tree) }, { oid: blobOID, type: "blob", contentBase64: base64(blob) }] }
 }
 
-async function fixture(instance: Conversation, state: DurableObjectState) {
+async function fixture(instance: Conversation, state: DurableObjectState, blob?: Uint8Array<ArrayBuffer>) {
   const store = new ConversationStore(state.storage)
   const selection = { repository: "https://github.com/example/check-fixture", baseBranch: "main", workingBranch: "task/check" }
   const selected = await store.selectWorkspaceRepository(selection, crypto.randomUUID())
   const binding: WorkspaceRepositoryReceipt = { ...selected.binding!, status: "bound", baseCommit: "a".repeat(40) }
   expect(await store.acknowledgeWorkspaceRepository(binding)).toBe(true)
-  const snapshot = await graph(binding)
+  const snapshot = await graph(binding, blob)
   const request: WorkspaceCheckRequest = { requestID: crypto.randomUUID(), expectedBindingID: binding.bindingID, commitOID: snapshot.commit,
     argv: ["bun", "test"], imageID: `sha256:${"1".repeat(64)}`, timeoutMs: 1000 }
   const calls: string[] = []
   let snapshots = 0, starts = 0, head = snapshot.commit, headAvailable = true, snapshotStatus = 200
+  let streamed: (() => Response) | undefined
+  async function exportSnapshot(input: Request) {
+    snapshots++
+    // Intent must be durable before the first readonly native export.
+    expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBeGreaterThan(0)
+    expect(await input.json()).toEqual({ workspaceRepository: binding, commit: snapshot.commit })
+    if (streamed) {
+      expect(input.headers.get(WORKSPACE_CHECK_FORMAT_HEADER)).toBe(WORKSPACE_CHECK_STREAM_FORMAT)
+      return streamed()
+    }
+    return Response.json(snapshotStatus === 200 ? snapshot : { error: "synthetic refusal" }, { status: snapshotStatus })
+  }
   instance.transport = port => ({ async fetch(input: Request | string | URL, init?: RequestInit) {
     const inputRequest = input instanceof Request ? input : new Request(input, init)
     const path = new URL(inputRequest.url).pathname
@@ -64,13 +77,7 @@ async function fixture(instance: Conversation, state: DurableObjectState) {
     if (path === "/configure") return Response.json({ ok: true })
     if (path === "/start") { starts++; return Response.json({ ...accountingPolicyStart, workspaceRepository: binding }) }
     if (path === "/api/config") return Response.json(accountingPolicyConfig)
-    if (path === "/workspace/checks/snapshot") {
-      snapshots++
-      // Intent must be durable before the first readonly native export.
-      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBeGreaterThan(0)
-      expect(await inputRequest.json()).toEqual({ workspaceRepository: binding, commit: snapshot.commit })
-      return Response.json(snapshotStatus === 200 ? snapshot : { error: "synthetic refusal" }, { status: snapshotStatus })
-    }
+    if (path === "/workspace/checks/snapshot") return exportSnapshot(inputRequest)
     if (path === "/workspace/checks/head") {
       expect(await inputRequest.json()).toEqual({ workspaceRepository: binding })
       return Response.json({ workspaceRepository: binding, commit: head, tree: snapshot.tree, mode: "committed_only", worktreeChanges: "unverified" }, { status: headAvailable ? 200 : 503 })
@@ -80,6 +87,7 @@ async function fixture(instance: Conversation, state: DurableObjectState) {
   await internal(instance).controlPlane.token()
   runtimeCache(instance).markVerified(instance.transport(4000), "test-opencode-generation", true)
   return { store, binding, snapshot, request, calls, snapshots: () => snapshots, starts: () => starts,
+    setStream(value: () => Response) { streamed = value },
     setHead(value: string) { head = value }, setHeadAvailable(value: boolean) { headAvailable = value }, setSnapshotStatus(value: number) { snapshotStatus = value } }
 }
 
@@ -96,6 +104,30 @@ beforeEach(async () => {
 })
 
 describe("immutable workspace check exports", () => {
+  it("stores a large framed source exactly once and rejects a mismatched digest without publishing a result", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("checks-framed-large"), async (instance, state) => {
+      const f = await fixture(instance, state, new Uint8Array(3 * 1024 * 1024).fill(42))
+      const verified = await verifyWorkspaceCheckSnapshot(f.snapshot)
+      const stream = (digest: string) => {
+        const { body, bytes } = streamWorkspaceCheckSnapshot(verified)
+        return new Response(body, { headers: { "content-type": "application/json", [WORKSPACE_CHECK_BYTES_HEADER]: String(bytes),
+          [WORKSPACE_CHECK_FORMAT_HEADER]: WORKSPACE_CHECK_STREAM_FORMAT, [WORKSPACE_CHECK_DIGEST_HEADER]: digest } })
+      }
+      const key = `workspaces/${state.id.toString()}/checks/${f.request.requestID}.json`
+      f.setStream(() => stream("0".repeat(64)))
+      expect((await create(instance, f.request)).status).toBe(503)
+      expect(await env.CHECKPOINTS.head(key)).toBeNull()
+      expect((await get(instance, f.request.requestID, "/source")).status).toBe(409)
+      f.setStream(() => stream(verified.snapshotSHA256))
+      expect((await create(instance, f.request)).status).toBe(200)
+      expect((await env.CHECKPOINTS.head(key))?.customMetadata).toMatchObject({ encrypted: "1", sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT })
+      const returned = await get(instance, f.request.requestID, "/source")
+      expect(returned.status).toBe(200)
+      expect((await verifyWorkspaceCheckSnapshot(await returned.json())).snapshotSHA256).toBe(verified.snapshotSHA256)
+      expect((await create(instance, f.request)).status).toBe(200)
+      expect(f.snapshots()).toBe(2)
+    })
+  })
   it("authenticates and keeps status/source/freshness and unsupported methods passive", async () => {
     const id = crypto.randomUUID(), key = "checks-public-cold"
     const url = `https://harness.test/api/conversations/${key}${PATH}`
@@ -128,6 +160,10 @@ describe("immutable workspace check exports", () => {
     const source = await verifyWorkspaceCheckSnapshot(await sourceResponse.json())
     expect(source.commit).toBe(request.commitOID)
     expect(source.snapshotSHA256).toBe(intent.source?.sourceSHA256)
+    const review = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: API })
+    expect(await review.json()).toMatchObject({
+      checks: [{ requestID: request.requestID, comparison: "matches", status: "exported", result: null }],
+    })
     await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
       const object = await env.CHECKPOINTS.get(`workspaces/${state.id.toString()}/checks/${request.requestID}.json`)
       expect(object?.customMetadata?.encrypted).toBe("1")

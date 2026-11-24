@@ -8,6 +8,8 @@ import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
+import { conversationProgress } from "../work-progress"
+import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import type { ConversationAdmissions } from "./admissions"
 import type { ConversationBudgetReservations } from "./budget-reservations"
 import type { ConversationControlPlane, SlackFormRequest } from "./control-plane"
@@ -26,6 +28,8 @@ import { parseSlackCommand } from "../slack-command-format"
 import { handleSlackCommand } from "../slack-commands"
 import { isBusyPhase } from "./admissions"
 import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
+import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
+import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
 
 /** The two halves of the general-workspace brief, kept beside its rendering. */
 const GENERAL_WORKSPACE = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
@@ -44,11 +48,13 @@ export interface ConversationSlackAdapterOptions {
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   admissions: Pick<ConversationAdmissions,
     "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active">
-  budget: Pick<ConversationBudgetReservations, "acquire" | "markDispatched">
+  budget: Pick<ConversationBudgetReservations, "acquire"> & {
+    markDispatched(reservation: BudgetReservation, baseline: string | undefined, turn: TurnRecord): Promise<boolean>
+  }
   controlPlane: Pick<ConversationControlPlane, "pendingForms" | "replyToForm">
   upgrades: Pick<ConversationRuntimeUpgrades, "hasPending">
   turnExecution: Pick<ConversationTurnExecution, "isPumping" | "startStream">
-  controls: { steer(text: string): Promise<string>; stop(followUp?: string, target?: SlackTarget): Promise<string> }
+  controls: { steer(text: string): Promise<string>; stop(followUp?: string, target?: SlackTarget): Promise<DeliveryControlResult> }
   workspaceCommands?: {
     enabled?(target: SlackTarget): boolean
     workspace?: SlackWorkspaceCommandServices["workspace"]
@@ -85,7 +91,10 @@ export class ConversationSlackAdapter {
     const workspaceEnabled = workspace && (!workspace.enabled || workspace.enabled(target))
     const memory = this.options.memory
     await handleSlackCommand(text, {
-      getState: async () => ({ ...await this.options.store.get(), turnObservation: await this.options.observation() }),
+      getState: async () => {
+        const state = await this.options.store.get()
+        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation() }
+      },
       runtime: () => ({ warm: this.options.runtimeWarm() }),
       getDefaultModel: async () => (await this.options.settings()).model,
       getModels: async () => (await this.options.withWarmClient((client) => client.model.list({ location: { directory: "/workspace" } }))).data,
@@ -95,7 +104,7 @@ export class ConversationSlackAdapter {
       selectSession: (sessionID) => this.changeSession(sessionID, target),
       newSession: () => this.changeSession(undefined, target),
       steer: (guidance) => this.options.controls.steer(guidance),
-      stop: (followUp) => this.options.controls.stop(followUp, target),
+      stop: (followUp) => this.requestStop(followUp, target),
       leave: async () => {
         if (input.event.channel_type === "im") return "This is a DM; use `!new` for a fresh session or `!stop` to interrupt work."
         await this.options.store.patch({ slackEngaged: false })
@@ -204,7 +213,7 @@ export class ConversationSlackAdapter {
         if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
         return Response.json({ ok: true })
       }
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -217,7 +226,7 @@ export class ConversationSlackAdapter {
         if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
         return Response.json({ ok: true, queued: false })
       }
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -277,7 +286,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.options.admissions.enqueue(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target)
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -311,7 +320,7 @@ export class ConversationSlackAdapter {
       if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
       return Response.json({ ok: true })
     }
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline))) {
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted")))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
@@ -342,7 +351,45 @@ export class ConversationSlackAdapter {
     return Response.json({ ok: true, sessionID })
   }
 
+  private async enqueueSlackTurn(prompt: string, target: SlackTarget) {
+    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued") })
+  }
+
+  private async requestStop(followUp: string | undefined, target: SlackTarget): Promise<string | undefined> {
+    const result = await this.options.controls.stop(followUp, target)
+    if (!result.stopRequested || !result.turnID) return stopMessage(result, followUp)
+    await this.postStopNotice(result, result.turnID, target).catch(() => logEvent("slack.stop_notice_failed"))
+    return undefined
+  }
+
+  private async postStopNotice(result: DeliveryControlResult, turnID: string, target: SlackTarget): Promise<void> {
+    const { ts } = await this.slack("chat.postMessage", {
+      ...slackStopRequested(result), channel: target.channel, thread_ts: target.replyTs,
+      unfurl_links: false, unfurl_media: false,
+    })
+    if (typeof ts !== "string" || !ts) return
+    await this.options.store.transitionTurn(turnID, { slackStopNotice: { ...target, messageTs: ts } })
+    // A quick stop may have settled while Slack acknowledged the first post.
+    this.refreshStopNotice(turnID)
+  }
+
+  private refreshStopNotice(turnID: string): void {
+    this.options.waitUntil(this.updateStopNotice(turnID).catch(() => logEvent("slack.stop_notice_update_failed")))
+  }
+
+  private async updateStopNotice(turnID: string): Promise<void> {
+    const turn = await this.options.store.getTurn(turnID)
+    if (!turn?.slackStopNotice || !isTerminalTurn(turn.state)) return
+    const { channel, messageTs } = turn.slackStopNotice
+    await this.slack("chat.update", { channel, ts: messageTs, ...slackStopOutcome(turn) })
+    await this.options.store.transitionTurn(turnID, { slackStopNotice: undefined })
+  }
+
   async deliverToSlack(event: ConversationEvent): Promise<void> {
+    if (event.type === "settled" && event.turnID && this.options.env().SLACK_BOT_TOKEN) {
+      this.refreshStopNotice(event.turnID)
+      return
+    }
     const state = await this.options.store.get()
     if (!state.slack || !this.options.env().SLACK_BOT_TOKEN) return
     if (event.type === "assistant") await this.postChunked(state.slack.channel, event.text, state.slack.replyTs)
@@ -350,7 +397,11 @@ export class ConversationSlackAdapter {
     if (event.type === "error") await this.postChunked(state.slack.channel, `⚠️ ${event.message}`, state.slack.replyTs)
   }
 
-  async postChunked(channel: string, text: string, threadTs?: string): Promise<void> {
+  async postChunked(channel: string, text: string, threadTs?: string, blocks?: SlackNoticeBlocks): Promise<void> {
+    if (blocks) {
+      await this.slack("chat.postMessage", { channel, thread_ts: threadTs, text, blocks, unfurl_links: false, unfurl_media: false })
+      return
+    }
     for (const chunk of chunkText(text)) await this.slack("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) })
   }
 
@@ -559,3 +610,7 @@ function button(label: string, style: "primary" | "danger" | undefined, actionID
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)) }
+
+async function slackTurn(text: string, state: "accepted" | "queued") {
+  return newTurn({ delivery: "queue", digest: await turnDigest({ text, delivery: "queue" }), state })
+}

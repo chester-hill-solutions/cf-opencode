@@ -15,7 +15,11 @@ async function controlFixture(inspector?: string) {
   mkdirSync(join(app, "src"), { recursive: true })
   mkdirSync(workspace)
   mkdirSync(state)
-  for (const file of ["control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "src/workspace-repository.ts", "src/workspace-check-snapshot.ts", "src/permissions.ts", "src/accounting-policy.ts", "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts"]) {
+  for (const file of [
+    "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
+    "src/workspace-repository.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
+    "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts",
+  ]) {
     copyFileSync(join(sourceRoot, file), join(app, file))
   }
   if (inspector === undefined) copyFileSync(join(sourceRoot, "workspace-preflight.ts"), join(app, "workspace-preflight.ts"))
@@ -130,6 +134,11 @@ describe("control workspace preflight", () => {
         expect(response.status).toBe(409)
         expect(await response.json()).toMatchObject({ code: "WORKSPACE_CHECK_SNAPSHOT_UNAVAILABLE" })
       }
+      const patchRoute = "/workspace/review/patch"
+      const base = workspaceRepository.baseCommit
+      expect((await fixture.request(patchRoute, "POST", false)).status).toBe(401)
+      expect((await fixture.request(patchRoute)).status).toBe(405)
+      expect((await fixture.request(patchRoute, "POST", true, { workspaceRepository, base, commit: base, tree: base })).status).toBe(409)
       expect(readdirSync(fixture.workspace)).toEqual([])
       expect(readdirSync(fixture.state)).toEqual([])
       expect(existsSync(join(fixture.root, "run"))).toBe(false)

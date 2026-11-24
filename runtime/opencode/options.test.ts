@@ -63,4 +63,13 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_SERVER_PASSWORD: "different" }, runtimePaths(base), "2.2.5")).toThrow()
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
   })
+
+  test("selects the named feedback agent and preserves the accounting policy", () => {
+    const env = { ...base, HARNESS_FEEDBACK_AGENT: "1", OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}' }
+    const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}")
+    expect(content).toMatchObject({ default_agent: "harness-feedback", agents: {
+      title: { disabled: true }, "harness-feedback": { mode: "primary" },
+    } })
+    expect(content.plugins).toBeUndefined()
+  })
 })

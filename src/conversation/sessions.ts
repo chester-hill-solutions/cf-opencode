@@ -1,14 +1,14 @@
 import { makeClient } from "../opencode"
-import type { SlackTarget, Transport } from "../state"
+import type { ConversationState, ConversationStore, SlackTarget, Transport } from "../state"
 import type { MessageInfo } from "../messages"
 import { parseModelRef } from "../env"
 import { AccountingPolicyError } from "../accounting-policy"
 import type { HarnessSettings } from "../settings"
-import type { ConversationStore } from "../state"
 import type { ConversationRuntime } from "./runtime"
 import type { ConversationLease } from "./lease"
 import type { ConversationUsage } from "./usage"
 import { logEvent } from "../log"
+import { WorkspaceRevisionBlocked } from "../workspace-revision"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 
@@ -27,7 +27,7 @@ export interface ConversationSessionsOptions {
 export class ConversationSessions {
   constructor(private readonly options: ConversationSessionsOptions) {}
 
-  async ensure(text: string, transport: Transport, slack?: SlackTarget): Promise<string> {
+  private async prepareRuntime(): Promise<void> {
     if (await this.options.upgrades.hasPending()) {
       throw new Error("runtime upgrade is pending; an operator must resume it before a session can change")
     }
@@ -37,19 +37,36 @@ export class ConversationSessions {
       this.options.runtime.eventPersistenceGeneration !== this.options.runtime.generation) {
       throw new AccountingPolicyError("runtime cannot retain usage events; upgrade pending")
     }
+  }
+
+  private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget): Promise<string> {
+    // Drain durable events before admission. Foreground policy disables
+    // title generation and background compaction after the terminal fence.
+    await this.options.usage.refresh(sessionID)
+    const override = parseModelRef(state.modelOverride ?? (await this.options.settings()).model)
+    if (override) {
+      await this.options.withClient((client) => client.session.switchModel({ sessionID, model: override }))
+    }
+    if (slack && (state.slack?.channel !== slack.channel || state.slack?.replyTs !== slack.replyTs)) {
+      await this.options.store.patch({ slack })
+    }
+    return sessionID
+  }
+
+  /** Continue only the retained session selected when the revision was queued. */
+  async resumeRevision(sessionID: string): Promise<string> {
+    await this.prepareRuntime()
+    const state = await this.options.store.get()
+    if (state.sessionID !== sessionID) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_CHANGED")
+    if (!await this.usable(sessionID)) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_UNAVAILABLE")
+    return this.reuse(sessionID, state)
+  }
+
+  async ensure(text: string, transport: Transport, slack?: SlackTarget): Promise<string> {
+    await this.prepareRuntime()
     const state = await this.options.store.get()
     if (state.sessionID && await this.usable(state.sessionID)) {
-      // Drain durable events before admission. Foreground policy disables
-      // title generation and background compaction after the terminal fence.
-      await this.options.usage.refresh(state.sessionID)
-      const override = parseModelRef(state.modelOverride ?? (await this.options.settings()).model)
-      if (override) {
-        await this.options.withClient((client) => client.session.switchModel({ sessionID: state.sessionID!, model: override }))
-      }
-      if (slack && (state.slack?.channel !== slack.channel || state.slack?.replyTs !== slack.replyTs)) {
-        await this.options.store.patch({ slack })
-      }
-      return state.sessionID
+      return this.reuse(state.sessionID, state, slack)
     }
     if (state.sessionID) {
       // Keep the old mapping until its replacement exists, so a transient

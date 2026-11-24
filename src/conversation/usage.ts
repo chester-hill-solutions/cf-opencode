@@ -1,7 +1,7 @@
 import type { makeClient } from "../opencode"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
-import { turnMessages, type MessageInfo } from "../messages"
+import { toMillis, turnMessages, type MessageInfo } from "../messages"
 import type { RecoveryHold, RecoveryRetirement } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
@@ -41,6 +41,18 @@ export interface ConversationUsageOptions {
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function executionTerminal(
+  type: unknown,
+  reason: unknown,
+): Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome"> | undefined {
+  switch (type) {
+    case "session.execution.succeeded": return { terminalOutcome: "succeeded" }
+    case "session.execution.failed": return { terminalOutcome: "failed" }
+    case "session.execution.interrupted": return { terminalOutcome: reason === "user" ? "interrupted" : undefined }
+    default: return undefined
+  }
 }
 
 /** Serializes all durable log reads/reports/cursor updates for one conversation. */
@@ -188,7 +200,7 @@ export class ConversationUsage {
       ? Math.max(previousCursor, sessionReceipt?.throughSeq ?? 0)
       : receiptBaseline
     const requiredWatermark = Math.max(previousCursor, sessionReceipt?.throughSeq ?? 0)
-    const execution = receiptBaseline > 0
+    const execution: NonNullable<ConversationState["usageExecution"]> = receiptBaseline > 0
       ? { sessionID, startedSeq: 0, terminalSeq: receiptBaseline, latestStepSeq: 0 }
       : storedExecution
         ? { ...storedExecution }
@@ -237,8 +249,8 @@ export class ConversationUsage {
 
         const usage = durableUsageEvent(raw, sessionID)
         if (raw.type === "session.execution.started") execution.startedSeq = seq
-        if (raw.type === "session.execution.succeeded" || raw.type === "session.execution.failed" ||
-          raw.type === "session.execution.interrupted") execution.terminalSeq = seq
+        const terminal = executionTerminal(raw.type, data?.reason)
+        if (terminal) Object.assign(execution, terminal, { terminalSeq: seq })
         if (usage) {
           const today = new Date().toISOString().slice(0, 10)
           const usageDate = Date.parse(`${usage.date}T00:00:00.000Z`)
@@ -251,7 +263,7 @@ export class ConversationUsage {
           if (!expired) await this.report(usage, receipt?.cutoverID)
           if (raw.type === "session.step.ended" || raw.type === "session.step.failed") {
             if (!usage.assistantMessageID) throw new Error("durable step has no assistant message id")
-            execution.latestStepSeq = seq
+            Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
             if (reconstructing) reconstructedTerminal = { sessionID, assistantMessageID: usage.assistantMessageID, seq }
           }
         }

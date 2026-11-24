@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
 import { ConversationSlackAdapter, type ConversationSlackAdapterOptions } from "../src/conversation/slack-adapter"
 import type { SlackEventRequest } from "../src/conversation/requests"
 import { slackWorkspaceDiscardRequestID } from "../src/slack-workspace-commands"
@@ -37,13 +37,15 @@ function fixture(overrides: Record<string, unknown> = {}) {
     },
     budget: {
       acquire: async () => ({ kind: "granted", reservation: { reservationID: "r1", date: "2026-11-14" } }),
-      markDispatched: async () => true,
+      markDispatched: async (_reservation: unknown, _baseline: unknown, turn: unknown) => { calls.push(["dispatch", turn]); return true },
     },
     controlPlane: { pendingForms: async () => [], pendingFormsWarm: async () => [], replyToForm: async () => {} },
     upgrades: { hasPending: async () => false }, turnExecution: { isPumping: false, startStream: async () => {} },
     controls: {
       steer: async (text: string) => { calls.push(["steer", text]); return "Guidance added." },
-      stop: async (text?: string, target?: { channel: string; replyTs?: string }) => { calls.push(["stop", text, target]); return "Stop handled." },
+      stop: async (text?: string, target?: { channel: string; replyTs?: string }) => {
+        calls.push(["stop", text, target]); return { ok: true, status: 200, delivery: "interrupt" }
+      },
     },
     observation: async () => observation,
     scheduler: { schedule: async () => {} }, recovery: { active: false },
@@ -180,18 +182,21 @@ describe("ConversationSlackAdapter delivery controls", () => {
     const f = fixture()
     await f.adapter.onEvent(event("hello"))
     expect(f.calls.find(([name]) => name === "prompt")?.[1]).toMatchObject({ delivery: "queue", sessionID: "session-1", text: "hello" })
+    expect(f.calls.find(([name]) => name === "dispatch")?.[1]).toMatchObject({ id: expect.stringMatching(/^turn_/), state: "accepted", delivery: "queue" })
   })
 
   test("returns typed queue failure and releases the claimed event when full", async () => {
+    const enqueue = vi.fn(async () => ({ kind: "queue_full", depth: 5, limit: 5 }))
     const f = fixture({ admissions: {
       withLock: async (fn: () => Promise<unknown>) => fn(), claim: async () => false,
-      enqueue: async () => ({ kind: "queue_full", depth: 5, limit: 5 }), finishLocal: () => {},
+      enqueue, finishLocal: () => {},
       resumeDispatched: async () => {}, recordAccepted: async () => {}, active: false,
     } })
     const response = await f.adapter.onEvent(event("hello"))
     expect(await response.json()).toMatchObject({ queued: false, queueResult: { kind: "queue_full", depth: 5, limit: 5 } })
     expect(f.calls).toContainEqual(["releaseEvent", "event-1"])
     expect(f.replies[0]).toContain("queue is full (5/5)")
+    expect(enqueue).toHaveBeenCalledWith("hello", { channel: "C1" }, { turn: expect.objectContaining({ state: "queued" }) })
   })
 
   test("clears a failed startup admission before retrying through the FIFO queue", async () => {

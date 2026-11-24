@@ -6,9 +6,9 @@
 
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
+import { KEY_PATTERN, safeDecode } from "./conversation-key"
 
-/** Tenant-namespaced conversation keys, including Slack channel:thread pairs. */
-export const KEY_PATTERN = /^[A-Za-z0-9:.\\_-]{1,256}$/
+export { KEY_PATTERN, safeDecode } from "./conversation-key"
 
 export type SettingsFetch = (path: string, body?: unknown, method?: string) => Promise<Response>
 
@@ -25,25 +25,22 @@ export interface ConversationHandle {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>
 }
 
-/** Decode a path segment without letting a malformed escape reach the router. */
-export function safeDecode(value: string): string | undefined {
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    return undefined
-  }
-}
-
-/** `GET /turns/:id` reads the DO's own turn records; it never starts container work. */
-export function turnStatusRoute(
+/** Turn inspection reads the DO's own records without starting container work. */
+export function turnReadRoute(
   conversation: ConversationHandle,
-  rawID: string | undefined,
+  suffix: string[],
   recordConversation: () => void,
-): Promise<Response> | Response {
-  const turnID = safeDecode(rawID ?? "")
+): Promise<Response> | Response | undefined {
+  if (suffix[0] !== "turns") return undefined
+  if (suffix.length === 1) return conversation.fetch("https://conversation/turns")
+  const reply = suffix.length === 3 && suffix[2] === "reply"
+  if (suffix.length !== 2 && !reply) return undefined
+  const turnID = safeDecode(suffix[1] ?? "")
   if (!turnID) return Response.json({ error: "invalid turn id" }, { status: 400 })
+  const path = `https://conversation/turns/${encodeURIComponent(turnID)}`
+  if (reply) return conversation.fetch(`${path}/reply`)
   recordConversation()
-  return conversation.fetch(`https://conversation/turns/${encodeURIComponent(turnID)}`)
+  return conversation.fetch(path)
 }
 
 /** Alert history: the reads and the explicit clear both belong to Settings. */

@@ -62,6 +62,17 @@ describe("buildOpencodeEnv", () => {
     expect(env.S3_ENDPOINT).toBe(readiness.endpoint)
   })
 
+  test("only forwards the scoped report capability to OpenCode", () => {
+    const env = buildOpencodeEnv({
+      HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test", HARNESS_FEEDBACK_REPORT_TOKEN: "report-only",
+      HARNESS_FEEDBACK_GITHUB_TOKEN: "issues-secret", HARNESS_FEEDBACK_WEBHOOK_SECRET: "signing-secret",
+    }, "opencode-password", readiness)
+    expect(env.HARNESS_FEEDBACK_ORIGIN).toBe("https://feedback.example.test")
+    expect(env.HARNESS_FEEDBACK_REPORT_TOKEN).toBe("report-only")
+    expect(env.HARNESS_FEEDBACK_GITHUB_TOKEN).toBeUndefined()
+    expect(env.HARNESS_FEEDBACK_WEBHOOK_SECRET).toBeUndefined()
+  })
+
   test("refuses to start OpenCode without validated native workspace readiness", () => {
     expect(() => buildOpencodeEnv({}, "pw", undefined)).toThrow("validated native workspace readiness is required")
   })
@@ -73,6 +84,8 @@ describe("buildOpencodeEnv", () => {
       CONTROL_TOKEN: "control-secret",
       OPENCODE_PASSWORD: "opencode-secret",
       API_TOKEN: "provider-secret",
+      HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
+      HARNESS_FEEDBACK_REPORT_TOKEN: "report-only",
       AWS_SECRET_ACCESS_KEY: "aws-secret",
       LANG: "en_CA.UTF-8",
     })

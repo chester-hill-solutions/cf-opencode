@@ -1,9 +1,11 @@
 import { chunkText } from "../adapters/slack"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"
+import { hasVerifiedStop, isTerminalTurn, turnByID, type TurnRecord } from "../turns"
 
 const PREFIX = "finalReply:"
 interface FinalReply {
   schemaVersion: 1; id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
+  turnID?: string
   reservationID: string | null; reservationDate: string | null; target: SlackTarget; text: string
   status: "pending" | "delivered"; nextChunk: number; attempts: number; nextAttemptAt: number; createdAt: number
 }
@@ -21,10 +23,25 @@ function parse(value: unknown): FinalReply {
     !Number.isSafeInteger(row.nextAttemptAt) || !Number.isSafeInteger(row.createdAt) ||
     (row.runStartedAt !== null && !Number.isFinite(row.runStartedAt)) || (row.turnBaseline !== null && typeof row.turnBaseline !== "string") ||
     (row.reservationID !== null && typeof row.reservationID !== "string") || (row.reservationDate !== null && typeof row.reservationDate !== "string")) throw new Error("Final reply state is unavailable")
+  validateTurnID(row.turnID)
   return row
+}
+function validateTurnID(value: unknown): void {
+  if (value !== undefined && typeof value !== "string") throw new Error("Final reply turn identity is unavailable")
 }
 function sameOwner(state: ConversationState, row: Pick<FinalReply, "sessionID" | "runStartedAt" | "turnBaseline">): boolean {
   return state.sessionID === row.sessionID && (state.runStartedAt ?? null) === row.runStartedAt && (state.turnBaseline ?? null) === row.turnBaseline
+}
+
+function replyTurn(state: ConversationState, row: FinalReply): TurnRecord | undefined {
+  if (row.turnID) return turnByID(state, row.turnID)
+  // Older outbox rows used the original reservation and session as their fence.
+  if (!row.reservationID) return undefined
+  return state.turns?.find(turn => turn.reservationID === row.reservationID && turn.sessionID === row.sessionID)
+}
+
+function stopStillPending(turn: TurnRecord | undefined): boolean {
+  return turn?.cancellation?.requested === true && !isTerminalTurn(turn.state)
 }
 
 /** Final public text only. Delivery owns no provider execution or accounting work. */
@@ -55,7 +72,7 @@ export class ConversationFinalReplies {
       if (rows.filter(row => row.status === "pending").length >= 20) throw new Error("Final reply delivery backlog requires operator attention")
       // Keep bounded recent acknowledgements; never prune unacknowledged replies.
       for (const old of rows.filter(row => row.status === "delivered").sort((a, b) => b.createdAt - a.createdAt).slice(19)) await txn.delete(PREFIX + old.id)
-      const row: FinalReply = { schemaVersion: 1, id, ...owner,
+      const row: FinalReply = { schemaVersion: 1, id, ...owner, turnID: state.turnID,
         reservationID: state.budgetReservation?.reservationID ?? null, reservationDate: state.budgetReservation?.date ?? null,
         target, text, status: "pending", nextChunk: 0, attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
       await txn.put(PREFIX + id, row)
@@ -68,8 +85,15 @@ export class ConversationFinalReplies {
     let earliest = Infinity, sent = 0
     for (let row of (await this.rows()).sort((a, b) => a.createdAt - b.createdAt)) {
       if (row.status !== "pending") continue
-      const hold = (await this.options.store.get()).budgetReservation
-      if ((row.reservationID && hold?.reservationID === row.reservationID && hold.date === row.reservationDate) || row.nextAttemptAt > Date.now() || sent >= 4) {
+      const state = await this.options.store.get()
+      const turn = replyTurn(state, row)
+      if (hasVerifiedStop(turn)) {
+        await this.options.storage.delete(PREFIX + row.id)
+        continue
+      }
+      const hold = state.budgetReservation
+      if ((row.reservationID && hold?.reservationID === row.reservationID && hold.date === row.reservationDate) ||
+        stopStillPending(turn) || row.nextAttemptAt > Date.now() || sent >= 4) {
         earliest = Math.min(earliest, Math.max(Date.now() + 1000, row.nextAttemptAt)); continue
       }
       const chunks = chunkText(row.text)
@@ -92,20 +116,22 @@ export class ConversationFinalReplies {
           row = updated
         }
       } catch {
-        // A lost Slack/storage acknowledgement can repeat the unacknowledged
-        // chunk. Confirmed chunks are retained; no model/accounting work repeats.
-        const raw = await this.options.storage.get(PREFIX + row.id)
-        if (raw) {
-          row = parse(raw)
-          if (row.status === "pending") {
-            row = { ...row, attempts: Math.min(32, row.attempts + 1), nextAttemptAt: Date.now() + Math.min(300000, 5000 * 2 ** Math.min(row.attempts, 6)) }
-            await this.options.storage.put(PREFIX + row.id, row)
-          }
-        }
+        row = await this.retry(row)
       }
       if (row.status === "pending") earliest = Math.min(earliest, Math.max(Date.now() + 1000, row.nextAttemptAt))
     }
     return Number.isFinite(earliest) ? { rescheduleAt: earliest } : undefined
+  }
+
+  /** Retry only an unacknowledged chunk; its durable position survives. */
+  private async retry(previous: FinalReply): Promise<FinalReply> {
+    const raw = await this.options.storage.get(PREFIX + previous.id)
+    if (!raw) return previous
+    const row = parse(raw)
+    if (row.status !== "pending") return row
+    const next = { ...row, attempts: Math.min(32, row.attempts + 1), nextAttemptAt: Date.now() + Math.min(300000, 5000 * 2 ** Math.min(row.attempts, 6)) }
+    await this.options.storage.put(PREFIX + row.id, next)
+    return next
   }
   async clear(): Promise<void> { for (const key of (await this.options.storage.list({ prefix: PREFIX })).keys()) await this.options.storage.delete(key) }
 }

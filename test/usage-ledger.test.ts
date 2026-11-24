@@ -272,7 +272,7 @@ describe("durable usage ledger", () => {
     expect(result.cleanupCalls).toBe(0)
     expect(result.afterRetry?.usageCursor?.seq).toBe(4)
     expect(result.afterRetry?.usageExecution).toEqual({
-      sessionID: "ses_1", startedSeq: 3, terminalSeq: 0, latestStepSeq: 4,
+      sessionID: "ses_1", startedSeq: 3, terminalSeq: 0, latestStepSeq: 4, latestStepAt: expect.any(Number),
     })
     expect(result.afterRetry?.usageTerminal).toEqual({
       sessionID: "ses_1", assistantMessageID: "assistant-2", seq: 4,

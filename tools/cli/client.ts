@@ -3,6 +3,7 @@
  * credentials, no Durable Object bindings, no internal routes — so it is the
  * evidence that the caller contract works for a non-Slack integration.
  */
+import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
 
 export interface CliConfig {
   baseUrl: string
@@ -51,6 +52,10 @@ export function client(config: CliConfig) {
 
   return {
     submit: (key: string, body: SubmitBody) => call("POST", conversation(key, "/messages"), body),
+    review: (key: string) => call("GET", conversation(key, "/workspace/review")),
+    revise: (key: string, body: { text: string; idempotencyKey: string; revision: WorkspaceRevisionSelection }) =>
+      call("POST", conversation(key, "/messages"), body),
+    turns: (key: string) => call("GET", conversation(key, "/turns")),
     status: (key: string, turnID: string) => call("GET", conversation(key, turn(turnID))),
     reply: (key: string, turnID: string) => call("GET", conversation(key, `${turn(turnID)}/reply`)),
     cancel: (key: string, turnID: string) => call("POST", conversation(key, `${turn(turnID)}/cancel`), {}),

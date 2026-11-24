@@ -10,6 +10,8 @@ export interface MessageRequest {
   slack?: SlackTarget
   /** Optional client key; a retry with the same key is not a second turn. */
   idempotencyKey?: string
+  /** Parsed only on the revision admission path. */
+  revision?: unknown
 }
 
 export interface SlackEventRequest {
