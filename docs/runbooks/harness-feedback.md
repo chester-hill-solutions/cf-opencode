@@ -2,6 +2,36 @@
 
 `report_harness_feedback` lets an opted-in OpenCode agent file a short report about an Aboiteau harness bug, workflow problem, or improvement. The tool takes a category, title, and description and returns a GitHub issue link. Use synthetic examples and include the expected and observed behaviour.
 
+## Check capability before dispatch
+
+Ask the passive preflight route before delegating a job that requires harness
+feedback:
+
+```sh
+bun scripts/workspace-preflight.ts \
+  --url https://your-aboiteau-service.example \
+  --conversation channel:thread \
+  --json
+```
+
+`feedback.reporting` is `available` only when the reporter gate is fully
+configured for that conversation key. `repository.head` and
+`repository.branch` identify the inspected checkout so the operator can tie a
+later report to the same revision. If `feedback.reporting` is `unavailable`:
+
+- Use `feedback.supervisor` as the fallback. POST the sanitized report to
+  `/api/harness-feedback/report` with the report token. A confirmed write
+  returns the `issue.url` receipt; an unconfirmed write returns the durable
+  `reference` for reconciliation.
+- Or follow `feedback.optIn`: add the exact conversation key to
+  `HARNESS_FEEDBACK_REPORTERS` and supply any listed missing configuration
+  variables before the next runtime start.
+
+This is a presence-only check. It proves what the current Worker configuration
+would inject for the key. It does not prove that a running session loaded the
+tool, that GitHub accepted a report, or that the checkout did not change after
+inspection. Verify the actual tool call or receipt before relying on it.
+
 The issue starts with `harness-feedback`. A repository collaborator can apply `feedback-ready` to ask the feedback agent to investigate. Aboiteau verifies the signed event and checks that the issue is still open with both labels and that its title and body match what the collaborator approved.
 
 OpenCode selects the `harness-feedback` agent in a dedicated Work conversation for each issue. It uses built-in read, grep and glob to inspect the checkout and built-in editing tools for justified changes. It records checks that need shell execution for Review. For duplicates, incomplete reports, and product decisions, it explains what it found in the Work reply. The operator owns publication and issue closure.
