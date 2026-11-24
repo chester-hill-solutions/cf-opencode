@@ -129,3 +129,38 @@ recorded commit and tree, so review the new head before requesting a revision.
 The authenticated HTTP interface uses `GET /api/conversations/:key/workspace/sync`
 for the saved mode and last result, `PUT` with `{"mode":"manual"}` or
 `{"mode":"keep-synced"}` to save a mode, and `POST` to sync once.
+## Recover source after a checkpoint failure
+
+Work shows the latest verified source checkpoint and the last full checkpoint
+separately. You can download the source checkpoint even when the runtime is
+cold and Review has no head. Activity recorded after the capture time means
+the checkpoint may predate later edits.
+
+With `CF_OPENCODE_URL` and `API_TOKEN` set, inspect or download the saved source.
+Pin `--sha256` to the digest from status if you need that exact snapshot.
+
+```sh
+bun run cli source-checkpoint --conversation WORK_KEY
+bun run cli recover-source --conversation WORK_KEY --sha256 PATCH_SHA256 --output recovered.patch
+bun scripts/workspace-patch.ts recovered.patch /path/to/clean/checkout
+```
+
+Start with a clean checkout at the reported `base`. The apply command verifies
+the resulting Git tree before staging the files. The patch contains full Git
+blob IDs for content changes and the download has a SHA-256 digest. The source
+commit ID can identify a snapshot created for recovery. The live branch stays
+at its existing commit.
+
+To preserve current edits from a responsive, idle bound workspace, run
+`bun run cli capture-source --conversation WORK_KEY`. It uses the running
+container without stopping it. The source capture includes tracked working-tree
+changes and untracked files eligible for `git add`, with a 4 MiB patch cap.
+Ignored files, generated databases covered by Git ignore rules, and harness
+runtime state remain outside the source patch. Full workspace archives retain
+their own capture and restore process. Older full archives still require the
+operator restore procedure.
+
+If a queued request reports `session_start_retry_limit` or `queue_entry_lost`,
+resolve the startup failure before submitting with a new key. The original key
+returns the original disposition. A `wait` response with `attention` set to
+`approval` or `settlement` tells you what needs action before the turn can proceed.

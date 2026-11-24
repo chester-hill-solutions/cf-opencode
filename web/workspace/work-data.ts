@@ -3,6 +3,7 @@ import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
+import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
 import type { DailyOccurrence } from "../../src/automation-schedule"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
@@ -10,12 +11,6 @@ import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../
 import { api, apiAck, apiBlob } from "../shared/api"
 
 export type ListedTurn = ConversationTurnList["turns"][number]
-
-export interface TurnReply {
-  available: boolean
-  reply: string
-  replay: "retained" | "expired" | "none"
-}
 
 export function conversationPath(key: string) {
   return `/api/conversations/${encodeURIComponent(key)}`
@@ -80,15 +75,19 @@ export function readPatch(token: string, key: string, revision: WorkspacePatchRe
   return apiBlob(token, `${conversationPath(key)}/workspace/review/patch?${query}`, signal)
 }
 
+export async function readCheckpointPatch(token: string, key: string, source: SourceCheckpointReceipt): Promise<Blob> {
+  const query = new URLSearchParams({ sha256: source.sha256 })
+  const patch = await apiBlob(token, `${conversationPath(key)}${WORKSPACE_SOURCE_CHECKPOINT}/patch?${query}`, AbortSignal.timeout(15_000))
+  if (patch.size !== source.bytes || patch.size > SOURCE_PATCH_LIMIT || await sourceCheckpointSHA256(new Uint8Array(await patch.arrayBuffer())) !== source.sha256) {
+    throw new Error("Source checkpoint digest mismatch.")
+  }
+  return patch
+}
+
 export function submitWork(token: string, key: string, text: string, idempotencyKey: string) {
   return api<{ turn?: { id: string } }>(token, `${conversationPath(key)}/messages`, {
     body: { text, idempotencyKey, delivery: "queue" },
   })
-}
-
-export function readReply(token: string, key: string, turnID: string, signal: AbortSignal) {
-  const path = `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}/reply`
-  return read<TurnReply>(token, path, signal)
 }
 
 export function cancelWork(token: string, key: string, turnID: string) {

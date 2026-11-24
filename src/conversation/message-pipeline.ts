@@ -6,8 +6,9 @@ import type { MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
 import { ConversationStore, type BudgetReservation } from "../state"
-import { newTurn, publicTurn, turnDigest, type TurnRecord } from "../turns"
+import { existingTurnKey, newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
+import { isTurnModel } from "../turn-model"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError } from "../workspace-repository"
 import { submitWorkspaceRevision } from "./workspace-revision"
 import {
@@ -16,9 +17,6 @@ import {
   queuedEntry,
   queuedEntryReceipt,
   refusedTurnReceipt,
-  turnConflictReceipt,
-  turnExpiredReceipt,
-  turnReplayReceipt,
 } from "./turn-replies"
 
 type MessageDelivery = NonNullable<MessageRequest["delivery"]>
@@ -31,6 +29,7 @@ interface TurnMessage {
   delivery: MessageDelivery
   idempotencyKey?: string
   digest: string
+  model?: string
 }
 
 interface Session {
@@ -39,6 +38,7 @@ interface Session {
 }
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
+type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string }
 
 export interface ConversationMessagePipelineOptions {
   store: ConversationStore
@@ -70,21 +70,19 @@ export class ConversationMessagePipeline {
   constructor(private readonly options: ConversationMessagePipelineOptions) {}
 
   async handle(input: MessageRequest): Promise<Response> {
-    if (await this.options.recovery.providerRepairPending()) {
-      return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-    }
     const body = messageBody(input)
     if (!body.ok) return body.response
-    const blocked = await this.maintenance(body.value.delivery)
-    if (blocked) return blocked
     const key = messageKey(input.idempotencyKey)
     if (!key.ok) return key.response
-    if (input.revision !== undefined) return submitWorkspaceRevision(this.options, input, body.value.text, key.value)
+    if (input.revision !== undefined) return (await this.maintenance(body.value.delivery)) ?? submitWorkspaceRevision(this.options, input, body.value.text, key.value)
     return this.accept({ input, body: body.value, idempotencyKey: key.value })
   }
 
-  /** Maintenance and upgrade fences outrank every message, but only steer waits on cleanup. */
+  /** Gate new work and runtime controls. An accepted queue receipt remains readable. */
   private async maintenance(delivery: MessageDelivery): Promise<Response | undefined> {
+    if (await this.options.recovery.providerRepairPending()) {
+      return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
+    }
     if (delivery !== "queue" && await this.options.recovery.workspacePending()) {
       return Response.json({ error: "workspace maintenance pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
     }
@@ -96,7 +94,7 @@ export class ConversationMessagePipeline {
 
   private async accept(request: {
     input: MessageRequest
-    body: { text: string; delivery: MessageDelivery }
+    body: ParsedMessage
     idempotencyKey?: string
   }): Promise<Response> {
     const { input, body } = request
@@ -104,9 +102,10 @@ export class ConversationMessagePipeline {
     const message: TurnMessage = {
       input, text: body.text, prompt, delivery: body.delivery,
       ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
-      digest: await turnDigest({ text: prompt, delivery: body.delivery }),
+      model: body.model,
+      digest: await turnDigest({ text: prompt, delivery: body.delivery, model: body.model }),
     }
-    if (body.delivery !== "queue") return this.deliveryMessage(message)
+    if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
     return this.queueMessage(message)
   }
 
@@ -158,17 +157,28 @@ export class ConversationMessagePipeline {
   }
 
   private async queueMessage(message: TurnMessage): Promise<Response> {
-    if (message.input.replaceQueue || !(await this.options.admissions.claim())) return this.queuedReceipt(message)
+    const key = message.idempotencyKey
+    const prior = key ? existingTurnKey(await this.options.store.get(), key, message.digest) : undefined
+    if (prior) return refusedTurnReceipt(this.options.store, prior)
+    const blocked = await this.maintenance("queue")
+    if (blocked) return blocked
+    // Explicit model preparation borrows the runtime and checks its catalogue.
+    // Persist the receipt first so admission never waits on that network work.
+    if (message.input.replaceQueue || message.model) return this.queuedReceipt(message)
     const turn = newTurn({ delivery: "queue", digest: message.digest, state: "accepted" })
-    const begun = await this.options.store.beginTurn(turn, { key: message.idempotencyKey, active: true })
-    if (begun.kind === "replayed") return turnReplayReceipt(this.options.store, begun.turn)
-    if (begun.kind === "conflict") return turnConflictReceipt(begun.turnID)
-    if (begun.kind === "expired") return turnExpiredReceipt()
-    return this.dispatch(message, turn)
+    const decision: { refused?: Exclude<TurnBeginResult, { kind: "created" }> } = {}
+    const claimed = await this.options.admissions.claim(async () => {
+      const begun = await this.options.store.beginTurn(turn, { key, active: true })
+      if (begun.kind === "created") return true
+      decision.refused = begun
+      return false
+    })
+    if (decision.refused) return refusedTurnReceipt(this.options.store, decision.refused)
+    return claimed ? this.dispatch(message, turn) : this.queuedReceipt(message)
   }
 
   private async queuedReceipt(message: TurnMessage): Promise<Response> {
-    const queuedTurn = newTurn({ delivery: "queue", digest: message.digest, state: "queued" })
+    const queuedTurn = newTurn({ delivery: "queue", digest: message.digest, state: "queued", model: message.model })
     const result = await this.options.admissions.enqueue(message.prompt, undefined, {
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
@@ -313,7 +323,7 @@ export class ConversationMessagePipeline {
 }
 
 /** Body shape is not guaranteed by the route; reject anything non-string early. */
-function messageBody(input: MessageRequest): Parsed<{ text: string; delivery: MessageDelivery }> {
+function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
   const text = typeof input.text === "string" ? input.text.trim() : ""
   if (!text) return { ok: false, response: Response.json({ ok: false, error: "empty message" }, { status: 400 }) }
   const delivery = input.delivery ?? "queue"
@@ -322,7 +332,15 @@ function messageBody(input: MessageRequest): Parsed<{ text: string; delivery: Me
     (delivery === "steer" && input.replaceQueue !== undefined)) {
     return { ok: false, response: Response.json({ ok: false, error: "invalid delivery options" }, { status: 400 }) }
   }
-  return { ok: true, value: { text, delivery } }
+  return messageModel(input, { text, delivery })
+}
+
+function messageModel(input: MessageRequest, body: ParsedMessage): Parsed<ParsedMessage> {
+  if (input.model === undefined) return { ok: true, value: body }
+  if (!isTurnModel(input.model) || body.delivery !== "queue" || input.revision !== undefined) {
+    return { ok: false, response: Response.json({ ok: false, error: "invalid_turn_model" }, { status: 400 }) }
+  }
+  return { ok: true, value: { ...body, model: input.model } }
 }
 
 function messageKey(value: string | undefined): Parsed<string | undefined> {

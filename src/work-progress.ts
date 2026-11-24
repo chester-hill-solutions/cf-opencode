@@ -1,8 +1,13 @@
 import type { ConversationState } from "./conversation-state"
 import type { TurnRecord, TurnState } from "./turns"
-import { isTerminalTurn } from "./turns"
+import { isTerminalTurn, reconcileLostQueueTurn } from "./turns"
+import { settlementStatus } from "./settlement"
 
-type ProgressKind = TurnState | "step_observed" | "stop_requested" | "stop_confirmed" | "stop_settled" | "removed_from_queue"
+export { settlementStatus }
+export type { SettlementState, SettlementStatus } from "./settlement"
+
+type ProgressKind = TurnState | "step_observed" | "completed_unsettled" | "failed_unsettled" |
+  "stop_requested" | "stop_confirmed" | "stop_settled" | "removed_from_queue"
 export interface WorkProgress {
   turnID: string
   kind: ProgressKind
@@ -21,6 +26,8 @@ export const workProgressLabel: Record<ProgressKind, string> = {
   stop_confirmed: "Interruption confirmed",
   stop_settled: "Turn stopped and usage settled",
   removed_from_queue: "Request removed from queue",
+  completed_unsettled: "Turn completed; usage settlement pending",
+  failed_unsettled: "Turn ended with an error; usage settlement pending",
   completed: "Turn completed",
   failed: "Turn failed",
   cancelled: "Turn cancelled",
@@ -67,10 +74,23 @@ function stepMilestone(execution: NonNullable<ConversationState["usageExecution"
   return { kind: "step_observed" as const, observedAt: execution.latestStepAt ?? null }
 }
 
+/**
+ * A durable completion receipt outlives the accounting that has not caught up.
+ * It never outranks an explicit stop or a recorded terminal state.
+ */
+function completionMilestone(state: ConversationState, turn: TurnRecord): Milestone | undefined {
+  const completion = state.turnCompletion
+  if (!completion || completion.turnID !== turn.id || isTerminalTurn(turn.state)) return undefined
+  return {
+    kind: completion.outcome === "failed" ? "failed_unsettled" : "completed_unsettled",
+    observedAt: completion.at,
+  }
+}
+
 export function turnProgress(state: ConversationState, turn: TurnRecord): WorkProgress {
   return {
     turnID: turn.id,
-    ...(turnMilestone(turn) ?? observedStep(state, turn) ?? {
+    ...(turnMilestone(turn) ?? completionMilestone(state, turn) ?? observedStep(state, turn) ?? {
       kind: turn.state,
       observedAt: acceptanceTime(turn),
     }),
@@ -89,6 +109,27 @@ function workAttention(state: ConversationState, pendingApprovals: number, turn?
 
 export function conversationProgress(state: ConversationState) {
   const pendingApprovals = Object.values(state.pending ?? {}).filter(session => session === state.sessionID).length
-  const turn = state.turns?.find(candidate => candidate.id === state.turnID) ?? state.turns?.at(-1)
-  return { lastProgress: turn ? turnProgress(state, turn) : null, attention: workAttention(state, pendingApprovals, turn), pendingApprovals }
+  const stored = state.turns?.find(candidate => candidate.id === state.turnID) ?? state.turns?.at(-1)
+  const turn = stored ? reconcileLostQueueTurn(state, stored) : undefined
+  return {
+    lastProgress: turn ? turnProgress(state, turn) : null,
+    attention: workAttention(state, pendingApprovals, turn),
+    pendingApprovals,
+    settlement: settlementStatus(state),
+  }
+}
+
+export function turnAttention(state: ConversationState, turn: TurnRecord): WorkAttention | null {
+  // A turn can be terminal and still own the active reservation: its output
+  // finished while settlement is paused. Keep that attention visible on the
+  // exact turn instead of only on the conversation.
+  const holdsSettlement = Boolean(state.settlementError && state.budgetReservation &&
+    turn.reservationID === state.budgetReservation.reservationID)
+  if (isTerminalTurn(turn.state)) return holdsSettlement ? "settlement" : null
+  if (state.turnID === turn.id) return conversationProgress(state).attention
+  return turn.state === "queued" && state.settlementError && state.budgetReservation ? "settlement" : null
+}
+
+export function waitCanReturn(turn: { state?: string; attention?: WorkAttention | null } | undefined): boolean {
+  return Boolean(turn && (turn.attention || ["completed", "failed", "cancelled", "unknown"].includes(turn.state ?? "")))
 }

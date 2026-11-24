@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationCheckpoints } from "../src/conversation/checkpoints"
 import { ConversationStore } from "../src/state"
 import type { ContainerPort } from "../src/opencode"
+import { sourceCheckpointSHA256, WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
+import { workspacePatchHeader } from "../src/workspace-patch"
+import { workspaceID } from "../src/vault"
+import { runtimeCache } from "./helpers/runtime-cache"
+import { newTurn } from "../src/turns"
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -47,6 +52,79 @@ function managerOptions(
 }
 
 describe("ConversationCheckpoints publication fence", () => {
+  it("publishes encrypted source before the full archive settles and recovers it with a cold runtime", async () => {
+    const key = "C1:checkpoint-source-recovery"
+    const stub = env.CONVERSATION.getByName(key)
+    const path = `https://harness.test/api/conversations/${encodeURIComponent(key)}${WORKSPACE_SOURCE_CHECKPOINT}`
+    const headers = { authorization: "Bearer test-token" }
+    const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
+    const repository = "https://github.com/example/checkpoint-fixture"
+    const bytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(repository, revision)))
+    const sha256 = await sourceCheckpointSHA256(bytes)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const fullArchiveEntered = deferred()
+      const releaseArchive = deferred()
+      const selection = { repository, baseBranch: "main", workingBranch: "task/recovery" }
+      const binding = { ...selection, schemaVersion: 1 as const, bindingID: crypto.randomUUID(), status: "bound" as const, baseCommit: revision.base }
+      await store.selectWorkspaceRepository(selection, binding.bindingID)
+      expect(await store.acknowledgeWorkspaceRepository(binding)).toBe(true)
+      let captureStatus = 200
+      const control = { async fetch(input: Request | URL | string, init?: RequestInit) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        if (new URL(request.url).pathname === WORKSPACE_SOURCE_CHECKPOINT) {
+          expect(await request.json()).toEqual({ workspaceRepository: binding })
+          return new Response(captureStatus === 200 ? bytes : null, { status: captureStatus })
+        }
+        fullArchiveEntered.resolve()
+        await releaseArchive.promise
+        throw new DOMException("Synthetic timeout", "TimeoutError")
+      } }
+      const checkpoints = new ConversationCheckpoints({ ...managerOptions(runtime, runtime.id.toString(), {
+        archiveEnv: env, getControl: async () => control,
+      }), workspaceID: workspaceID(env) })
+      const pending = checkpoints.captureOwned()
+      await fullArchiveEntered.promise
+      try {
+        const status = await instance.fetch(new Request(`https://conversation${WORKSPACE_SOURCE_CHECKPOINT}`))
+        expect(await status.json()).toMatchObject({ source: { ...revision, sha256 }, workspaceCheckpointAt: null })
+        const stored = (await store.get()).sourceCheckpoint
+        if (!stored) throw new Error("Missing source checkpoint")
+        const sealed = await env.CHECKPOINTS.get(stored.key)
+        expect(sealed?.customMetadata?.encrypted).toBe("1")
+        expect(await sealed?.text()).not.toContain(repository)
+
+        instance.transport = () => control
+        await (instance as unknown as { controlPlane: { token(): Promise<string> } }).controlPlane.token()
+        runtimeCache(instance).markVerified(control, "source-test-generation", true)
+        const manual = await instance.fetch(new Request(`https://conversation${WORKSPACE_SOURCE_CHECKPOINT}`, { method: "POST" }))
+        expect(manual.status).toBe(200)
+        const latest = (await store.get()).sourceCheckpoint
+        if (!latest) throw new Error("Missing manual capture")
+        const later = newTurn({ delivery: "queue", digest: "later-edit", state: "completed" })
+        await store.beginTurn({ ...later, finishedAt: latest.capturedAt + 1 })
+        captureStatus = 413
+        const refused = await instance.fetch(new Request(`https://conversation${WORKSPACE_SOURCE_CHECKPOINT}`, { method: "POST" }))
+        expect(refused.status).toBe(409)
+        runtimeCache(instance).invalidate()
+        instance.transport = () => { throw new Error("Cold inspection must not call the runtime") }
+      } finally { releaseArchive.resolve() }
+      expect(await pending).toBe(false)
+    })
+
+    const status = await SELF.fetch(path, { headers })
+    const metadata = await status.text()
+    expect(JSON.parse(metadata)).toMatchObject({ source: { ...revision, sha256 }, checkpointPending: true, activityAfterCapture: true,
+      workspaceFailure: { phase: "workspace", reason: "timeout" }, sourceFailure: { phase: "source", reason: "size_limit" } })
+    expect(metadata).not.toMatch(/workspaces\/|encrypted|keyId/)
+    expect((await SELF.fetch(`${path}/patch`)).status).toBe(401)
+    expect((await SELF.fetch(`${path}/patch?sha256=${"0".repeat(64)}`, { headers })).status).toBe(409)
+    const recovered = await SELF.fetch(`${path}/patch?sha256=${sha256}`, { headers })
+    expect(recovered.headers.get("x-aboiteau-source-sha256")).toBe(sha256)
+    expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(bytes)
+    expect((await SELF.fetch(path, { method: "POST", headers })).status).toBe(409)
+  })
+
   it("authenticates both split archives and rejects corrupted bytes or plaintext idle close", async () => {
     const stub = env.CONVERSATION.getByName("C1:checkpoint-split-verification")
     await runInDurableObject(stub, async (_instance, runtime) => {

@@ -2,6 +2,7 @@ import { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore, SlackTarget, Transport } from "../state"
 import type { MessageInfo } from "../messages"
 import { parseModelRef } from "../env"
+import { TurnModelUnavailable } from "../turn-model"
 import { AccountingPolicyError } from "../accounting-policy"
 import type { HarnessSettings } from "../settings"
 import type { ConversationRuntime } from "./runtime"
@@ -11,6 +12,12 @@ import { logEvent } from "../log"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
+type ModelRef = NonNullable<ReturnType<typeof parseModelRef>>
+
+function matchesRequestedModel(actual: ModelRef | undefined, requested: ModelRef): boolean {
+  return actual?.providerID === requested.providerID && actual.id === requested.id &&
+    (!requested.variant || actual.variant === requested.variant)
+}
 
 export interface ConversationSessionsOptions {
   store: ConversationStore
@@ -39,14 +46,11 @@ export class ConversationSessions {
     }
   }
 
-  private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget): Promise<string> {
+  private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget, requestedModel?: string): Promise<string> {
     // Drain durable events before admission. Foreground policy disables
     // title generation and background compaction after the terminal fence.
     await this.options.usage.refresh(sessionID)
-    const override = parseModelRef(state.modelOverride ?? (await this.options.settings()).model)
-    if (override) {
-      await this.options.withClient((client) => client.session.switchModel({ sessionID, model: override }))
-    }
+    await this.applyModel(sessionID, state, requestedModel)
     if (slack && (state.slack?.channel !== slack.channel || state.slack?.replyTs !== slack.replyTs)) {
       await this.options.store.patch({ slack })
     }
@@ -62,11 +66,11 @@ export class ConversationSessions {
     return this.reuse(sessionID, state)
   }
 
-  async ensure(text: string, transport: Transport, slack?: SlackTarget): Promise<string> {
+  async ensure(text: string, transport: Transport, slack?: SlackTarget, requestedModel?: string): Promise<string> {
     await this.prepareRuntime()
     const state = await this.options.store.get()
     if (state.sessionID && await this.usable(state.sessionID)) {
-      return this.reuse(state.sessionID, state, slack)
+      return this.reuse(state.sessionID, state, slack, requestedModel)
     }
     if (state.sessionID) {
       // Keep the old mapping until its replacement exists, so a transient
@@ -81,9 +85,7 @@ export class ConversationSessions {
     const sessionID = (session as { id?: string }).id
     if (!sessionID) throw new Error("session.create returned no id")
 
-    const settings = await this.options.settings()
-    const model = parseModelRef(state.modelOverride ?? settings.model)
-    if (model) await this.options.withClient((client) => client.session.switchModel({ sessionID, model }))
+    await this.applyModel(sessionID, state, requestedModel)
     await this.options.store.patch({
       sessionID,
       transport,
@@ -104,6 +106,26 @@ export class ConversationSessions {
       } : {}),
     })
     return sessionID
+  }
+
+  private async applyModel(sessionID: string, state: ConversationState, requested?: string): Promise<void> {
+    if (requested) return this.applyRequestedModel(sessionID, requested)
+    const configured = parseModelRef(state.modelOverride ?? (await this.options.settings()).model)
+    if (configured) await this.options.withClient((client) => client.session.switchModel({ sessionID, model: configured }))
+  }
+
+  private async applyRequestedModel(sessionID: string, requested: string): Promise<void> {
+    const model = parseModelRef(requested)
+    if (!model) throw new TurnModelUnavailable()
+    await this.options.withClient(async (client) => {
+      const { data } = await client.model.list({ location: { directory: "/workspace" } })
+      const listed = data.find(item => item.providerID === model.providerID && item.id === model.id)
+      if (!listed?.enabled || (listed.type && listed.type !== "chat")) throw new TurnModelUnavailable()
+      if (model.variant && !listed.variants.some(variant => variant.id === model.variant)) throw new TurnModelUnavailable()
+      await client.session.switchModel({ sessionID, model })
+      const { model: applied } = await client.session.get({ sessionID })
+      if (!matchesRequestedModel(applied, model)) throw new TurnModelUnavailable()
+    }, false)
   }
 
   async usable(sessionID: string): Promise<boolean> {

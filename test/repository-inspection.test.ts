@@ -1,0 +1,110 @@
+import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { expect, it } from "vitest"
+import type { Conversation } from "../src/conversation"
+import type { makeClient } from "../src/opencode"
+import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
+import { REPOSITORY_INSPECTION, type RepositoryPermissionSummary } from "../src/repository-inspection"
+
+const sessionID = "ses_repository_inspection"
+const key = "repo:inspection-fixture"
+const stub = () => env.CONVERSATION.getByName(key)
+const api = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
+const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+const inspect = (id: string, path: string, operation = "read"): RepositoryPermissionSummary => ({ id, sessionID, action: REPOSITORY_INSPECTION, resources: [path], metadata: { operation } })
+const shell = { id: "per_shell", sessionID, action: "shell", resources: ["grep -rn marker docs"], metadata: { operation: "read" } }
+
+function inject(instance: Conversation, requests: RepositoryPermissionSummary[], replies: Record<string, unknown>[]) {
+  const control = Reflect.get(instance, "controlPlane") as {
+    applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean>
+  }
+  const options = Reflect.get(control, "options") as { withClient: (task: (client: ReturnType<typeof makeClient>) => Promise<unknown>) => Promise<unknown> }
+  const native = { permission: {
+    get: async ({ requestID }: { requestID: string }) => requests.find(request => request.id === requestID),
+    reply: async (input: Record<string, unknown>) => { replies.push(input) },
+  } } as unknown as ReturnType<typeof makeClient>
+  options.withClient = async task => task(native)
+  return control
+}
+
+function answer(question: string, turnID: string, decision: string) {
+  return SELF.fetch(`${api}/questions/${question}`, { method: "POST", headers, body: JSON.stringify({ turnID, decision }) })
+}
+
+async function bind(store: ConversationStore) {
+  const selected = { repository: "https://github.com/example/inspection", baseBranch: "main", workingBranch: "task/inspection" }
+  const bindingID = crypto.randomUUID()
+  await store.selectWorkspaceRepository(selected, bindingID)
+  expect(await store.acknowledgeWorkspaceRepository({ ...selected, bindingID, schemaVersion: 1, status: "bound", baseCommit: "a".repeat(40) })).toBe(true)
+}
+
+it("uses one turn grant for structured requests across restart and never approves a shell request", async () => {
+  const turn = newTurn({ state: "running", digest: "fixture", delivery: "queue" })
+  const first = inspect("per_first", "README.md")
+  const second = inspect("per_second", "docs", "search")
+  const protectedRequest = inspect("per_protected", ".env")
+  const requests = [first, shell, second, protectedRequest]
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(stub(), async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: Object.fromEntries(requests.map(r => [r.id, sessionID])) })
+    inject(instance, requests, replies)
+  })
+  expect((await answer(shell.id, turn.id, "allow_repository_inspection")).status).toBe(409)
+  expect((await answer(first.id, turn.id, "allow_repository_inspection")).status).toBe(204)
+  expect(replies).toEqual([{ sessionID, requestID: first.id, decision: "once" }])
+  await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+
+  await runInDurableObject(stub(), async (instance, runtime) => {
+    const control = inject(instance, requests, replies)
+    const apply = (request: RepositoryPermissionSummary) => control.applyRepositoryInspectionGrant(sessionID, turn.id, request)
+    expect(await apply(shell)).toBe(false)
+    expect(await apply(protectedRequest)).toBe(false)
+    expect(await apply(second)).toBe(true)
+    expect(await apply(second)).toBe(false)
+    const store = new ConversationStore(runtime.storage)
+    const receipt = (await store.getTurn(turn.id))?.repositoryInspection
+    expect(receipt?.uses.map(use => [use.operation, use.path])).toEqual([["read", "README.md"], ["search", "docs"]])
+    expect(receipt?.uses.every(use => use.acknowledgedAt)).toBe(true)
+    if (!receipt) throw new Error("Missing grant receipt")
+    await store.transitionTurn(turn.id, { repositoryInspection: { ...receipt, expiresAt: Date.now() - 1 } })
+    const third = inspect("per_third", "src/index.ts")
+    await store.patch({ pending: { [third.id]: sessionID, [shell.id]: sessionID } })
+    expect(await apply(third)).toBe(false)
+  })
+  expect(replies).toHaveLength(2)
+  expect((await answer(shell.id, turn.id, "use_repository_tools")).status).toBe(204)
+  expect(replies.at(-1)).toMatchObject({ requestID: shell.id, decision: "reject", message: expect.stringContaining("read, grep, or glob") })
+})
+
+it("does not carry a current approval into another turn in the same session", async () => {
+  const otherKey = `${key}-next-turn`
+  const otherStub = env.CONVERSATION.getByName(otherKey)
+  const firstTurn = newTurn({ state: "running", digest: "first", delivery: "queue" })
+  const nextTurn = newTurn({ state: "running", digest: "next", delivery: "queue" })
+  const first = inspect("per_first", "README.md")
+  const next = inspect("per_next", ".", "list")
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(otherStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: firstTurn.id, turns: [firstTurn], pending: { [first.id]: sessionID } })
+    inject(instance, [first, next], replies)
+  })
+  const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(otherKey)}/questions/${first.id}`, {
+    method: "POST", headers, body: JSON.stringify({ turnID: firstTurn.id, decision: "allow_repository_inspection" }),
+  })
+  expect(response.status).toBe(204)
+  await runInDurableObject(otherStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await store.transitionTurn(firstTurn.id, { state: "completed", finishedAt: Date.now() })
+    const prior = await store.getTurn(firstTurn.id)
+    if (!prior) throw new Error("Missing approved turn")
+    await store.patch({ turnID: nextTurn.id, turns: [prior, nextTurn], pending: { [next.id]: sessionID } })
+    const control = inject(instance, [first, next], replies)
+    expect(await control.applyRepositoryInspectionGrant(sessionID, firstTurn.id, next)).toBe(false)
+    expect(await control.applyRepositoryInspectionGrant(sessionID, nextTurn.id, next)).toBe(false)
+  })
+  expect(replies).toHaveLength(1)
+})

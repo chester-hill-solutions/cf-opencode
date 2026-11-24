@@ -6,7 +6,7 @@ reference; none of them schedules work. If another document disagrees with this
 one, this one wins. The reconciliation record in §8 says what each former plan
 became.
 
-Updated: 2026-11-23. Previous planning authorities folded in:
+Last updated 2026-11-24. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -14,7 +14,9 @@ Updated: 2026-11-23. Previous planning authorities folded in:
 Start with the [current product sequence](#current-product-sequence). The
 [gate ledger](#current-gate-ledger) records release prerequisites, and
 [Agent automations](#agent-automations) defines the schedule and event slices.
-[CLI work submission](#cli-work-submission) defines the next core build slice.
+[CLI work submission](#cli-work-submission) records the verified file and model
+workflow and the remaining GitHub issue input. [Live updates in Work](#live-work-updates)
+starts with streamed replies, then adds in-progress change evidence.
 
 ---
 
@@ -36,13 +38,15 @@ Start with the [current product sequence](#current-product-sequence). The
 
 **Product.** **Aboiteau** — an operator-owned, durable coding-agent execution
 service currently hosted on Cloudflare. The user-directed replacement track in
-§5.6 targets a standalone Linux host using our Stow/Vault primitives. A team
-installs it in its own account or host, connects a provider, and starts general
+§5.6 targets a standalone Linux host. A team installs it in its own account or
+host, connects a provider, and starts general
 work in a disposable or persistent workspace through a public API or connector.
 Work can start from nothing and remain repository-free; repository integration
-is optional. **OpenCode** remains the execution runtime; the service owns
-admission, persistence, accounting, recovery and upgrades. **Slack** is the first
-connector. Aboiteau keeps work and pending input available when a delegation
+is optional. **OpenCode**, **Stow**, and **Vault** are core pieces. OpenCode
+provides the coding harness, Stow owns the workspace, and Vault stores
+credentials. Aboiteau owns admission, scheduling, accounting, recovery and
+upgrades. **Slack** is the first connector. Aboiteau keeps work and pending
+input available when a delegation
 client closes. ChatGPT and other AI surfaces delegate through explicitly selected
 context and an authenticated handle (§5.9). R2-9.7 adds owner-configured agent
 runs on a schedule or when an authorized event matches a saved rule (§5.7.1).
@@ -193,19 +197,32 @@ These constrain every slice. Breaking one is a regression even if its own tests 
 ## 4. Evidence and gate status
 
 The November 14–15 platform receipts below describe their tested revisions.
-For November 23 workspace and Review qualification, see §5.7.
+For November 23 workspace and Review qualification, see §5.7 and the
+[code assessment at `14a4229`](evidence/code-assessment-2026-11-23.md).
 
 ### 4.1 What is verified
 
-- Comparative primary-source research is complete, **runtime comparison is
-  unmeasured**. OpenCodeHarness and Pi/Think already supply substantial durable
+- **Current checkout reconciliation** (working tree based on `14a4229`): CLI
+  file input and per-turn model selection passed the isolated Worker check.
+  The queued turn kept its selected model through a controller restart and a
+  default-model change. The local Codex plugin is in private use, and the
+  hosted daily-run fixture verified reading a retained turn from a fresh Codex
+  session. The CivicSignal queue repair and source-checkpoint recovery have
+  local regression coverage. [CLI receipt](evidence/cli-work-submission-live-2026-11-23.md) ·
+  [Codex receipt](evidence/workspace-daily-run-codex-live-2026-11-23.md) ·
+  [Recovery tests](../test/checkpoint-manager.test.ts).
+
+- Comparative primary-source research is complete. A four-cell live smoke
+  passed, and the full matched task/fault matrix and operating-cost comparison
+  remain open. OpenCodeHarness and Pi/Think already supply substantial durable
   harness machinery; a Linux sandbox can supply native tools. The small Linux
   OpenCode runner has a narrower continuing-work/recovery workflow, but its
   credential-injection placement and Exo's are implemented outside the sandbox.
   Aboiteau has not established a task-quality, security, speed or cost lead.
   Source spot-checks at `d428cf5` include the completed permission retry and
   FIFO/steer/interrupt work; the earlier assessment is a historical snapshot.
-  [Comparison evidence](evidence/cloudflare-harness-comparison-2026-11-14.md).
+  [Comparison evidence](evidence/cloudflare-harness-comparison-2026-11-14.md) ·
+  [Four-cell smoke](evidence/r0-23-smoke-2026-11-15.md).
 
 - R0-21 permission-notification recovery is implemented locally: durable
   acknowledgement/backoff, batch isolation, restart retry and resolved/stale
@@ -275,7 +292,7 @@ For November 23 workspace and Review qualification, see §5.7.
   preexisting-workspace refusal. It exited 1 only when the host lifecycle-race
   observer hit `spawnSync docker ETIMEDOUT` under arm64 emulation (environment,
   not an assertion).
-- Latest verified base native CI pass: [run `43627788591`](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/43627788591)
+- Historical base native CI pass: [run `43627788591`](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/43627788591)
   at `39a42d5` passed `check` and `container-smoke`, including lifecycle
   serialization and fresh-container split restore. [Run `43626528341`](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/43626528341)
   also passed at `3d71de1`; both receipts were previously missing from this plan.
@@ -290,7 +307,7 @@ For November 23 workspace and Review qualification, see §5.7.
 
 ### 4.2 Assessment findings and dispositions
 
-Code-first evaluations on 2026-11-14 found these. Product documentation was
+Code-first evaluations on 2026-11-14 and 2026-11-23 found these. Product documentation was
 excluded from the assessments; the follow-up encountered a manifest description
 but did not use it for judgment. The findings and their dispositions live here;
 supporting receipts do not schedule separate work.
@@ -309,16 +326,20 @@ supporting receipts do not schedule separate work.
 | E10 | **Generic durable harness features substantially overlap with upstream.** OpenCodeHarness supplies durable operations, queue/steer, abort, permissions and replay; Pi/Think provide alternative loops, and Linux tools can live in a separate sandbox. | [Inspected APIs/source and limits](evidence/cloudflare-harness-comparison-2026-11-14.md#opencodeharness-close-overlap-in-the-control-plane) | **R0-23 / C0 OPEN** — compare against OpenCodeHarness + equivalent Linux tools; identify which custom plumbing earns its maintenance burden and which can be reused upstream. R0-20/R0-21 completion remains recorded; overlap does not reopen those repairs. |
 | E11 | **Comparable credential-placement implementations already exist.** Cloudflare's Linux runner and Exo inject selected credentials outside repository-controlled execution; Aboiteau's E1 boundary remains open. | [Runner/source scope](evidence/cloudflare-harness-comparison-2026-11-14.md#the-current-linux-opencode-runner-is-the-most-direct-small-example); [Exo](evidence/cloudflare-harness-comparison-2026-11-14.md#exo-an-architectural-peer) | **R1-7a/R1-7 acceptance sharpened** — evaluate these patterns first, then prove scoped provider/Git access and fail-closed egress in the actual runtime. Example code is not universal secret safety or per-repository authorization. |
 | E12 | **Comparative outcomes are unknown; persistence guarantees differ.** Aboiteau restores files/history, while some E2B/Daytona modes preserve memory. Exo is a close orchestration peer; substrate features and narrower examples are not equivalent finished products. | [Peer/substrate boundaries and proposed measurements](evidence/cloudflare-harness-comparison-2026-11-14.md#other-close-and-adjacent-comparables) | **R0-23 extends R0-2/R0-3**, using one task/fault inventory and results record. Report non-equivalences and all failed/unsupported attempts; no superiority claim from feature count, docs or test counts. |
+| E13 | **Slack cannot invoke `!publish` end to end.** The workspace command handler recognizes it and the Conversation defines the callback. The Slack adapter leaves the callback out of the command services. | [Slack command probe](evidence/code-assessment-2026-11-23.md#reproductions) · [Adapter](../src/conversation/slack-adapter.ts) | **R2-9 publication repair OPEN.** Wire the callback and cover authorized invocation, refusal and replay through signed Slack ingress. |
+| E14 | **Publication follows the current branch head.** A new request requires a warm workspace, has no reviewed-commit precondition and can fail after a successful push without recording it. | [Publication probes](evidence/code-assessment-2026-11-23.md#reproductions) | **R2-9 publication acceptance expanded.** Require the approved revision, resume from cold without a model turn, and reconcile interrupted pushes and draft creation. |
+| E15 | **Slack can acknowledge before accepting work.** A signed event received 200 while dispatch returned 503, with no retry recorded. | [Slack ingress probe](evidence/code-assessment-2026-11-23.md#reproductions) | **Slack ingress repair OPEN under G0.** Durably accept and deduplicate the event before returning success. Retry transient dispatch failures and expose permanent failures. |
+| E16 | **The image exceeded the default smoke cap locally.** The Linux amd64 image measured 605,075,643 bytes under Docker emulation. Smoke passed with the diagnostic cap. | [Build and smoke receipt](evidence/code-assessment-2026-11-23.md#local-checks) | **SL-B regression OPEN.** Confirm on native amd64 and pass the default 600,000,000-byte gate on the release candidate. |
 
 <a id="current-gate-ledger"></a>
 ### 4.3 Current gate ledger
 
 | Gate | Question | Status | Remaining evidence | Owner |
 |---|---|---|---|---|
-| **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staging rehearsal; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout | platform + operator |
+| **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staging rehearsal; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout; E15 durable Slack ingress and dispatch recovery (§5.7) | platform + operator |
 | **G1** | Do credential, egress and strict tenant boundaries hold, including resolver outages and repository-controlled probes? | **OPEN** | R1-3 deployed lifecycle proof; R1-5/6/8 strict identity, scoped keys, quotas; R1-7a/7/9 real-container egress and cross-tenant enforcement; [R0-19 confirms current exposure](evidence/r0-19-2026-11-14.json) | security + platform |
 | **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | R1-4a sign-off and broader deployed verification of neutral interactions, timeout, cancellation and reconnect. The isolated run verified Work and CLI progress recovery and the first Slack stop after restart. See §5.3 and §5.7 | API + connector |
-| **G2** | Can five external teams install in their own accounts, integrate, repeat work, and upgrade/restore without builder intervention? | **NOT STARTED** | C0 investment decision before W5/pilot expansion; R2-2/3/4/6/7/8; R2-9; five pilots including one independent public-API repo-to-draft-PR integration | pilot owner |
+| **G2** | Can five external teams install in their own accounts, integrate, repeat work, and upgrade/restore without builder intervention? | **NOT STARTED** | C0 investment decision before W5/pilot expansion; R2-2/3/4/6/7/8; R2-9, including Slack-to-reviewed-draft qualification across cold recovery (§5.7); five pilots including one independent public-API repo-to-draft-PR integration | pilot owner |
 | **G3** | Before broad R3 investment, do pilot workloads demonstrate a need for specific image, size, workspace or network changes? | **NO DEMAND EVIDENCE** | Recorded blocked workloads from pilots or controlled observations | product owner |
 
 **Gate discipline.** A failed gate blocks expansion, not independent design,
@@ -334,7 +355,7 @@ colliding with G0–G3.
 | Gate | Status | Evidence |
 |---|---|---|
 | **SL-A** Cold path and shape | **OPEN** | Cold/warm no-inference A/B recorded; turn latency, memory and cost evidence still owed. Targets: cold first-token p50 ≤3.5 s / p95 ≤5 s, warm ≤300 ms, no cold start within 5 min, no cost increase per active hour. |
-| **SL-B** Image diet | **CLOSED** | 739 → 514 MB arm64 / 469 MB amd64; 600 MB CI guard; native CI `43614603372` at `7f33cd6`. |
+| **SL-B** Image diet | **REGRESSION OPEN** | Historical native CI `43614603372` at `7f33cd6` passed after the image diet. At `14a4229`, a local Docker build of linux/amd64 measured 605,075,643 bytes and failed the default 600,000,000-byte cap. The full diagnostic smoke passed with a higher cap. Native release-candidate confirmation remains open. |
 | **SL-C** Computer workerd spike | **NOT STARTED** | Requires C0 comparison decision, SL-A evidence and the SL-6.1 authority ADR first. |
 | **SL-D** ContainerBackend | **NOT STARTED** | Only if SL-C passes; keep the current container path as fallback. |
 | **SL-E** Production canary | **NOT STARTED** | Canary shape/image, rollback drill, unchanged accounting/permissions/Slack/SSE/recovery, measured cost per accepted task. |
@@ -366,7 +387,7 @@ approved scope.
 
 | Wave | ID | Work | Size | Depends | Done when |
 |---|---|---|---|---|---|
-| **PORT** | **PORT-0…PORT-12, 5c, 7a** | **PLANNED; implementation not started** — replace Cloudflare while owning supervision/workspace, and keep the harness useful without an execution | L, sliced below | §5.6 dependencies; correctness repairs continue; cutover requires PORT-G | Standalone install, restart/recovery, runtime portability and retained-data cutover qualified; no Cloudflare service required for supported operation |
+| **PORT** | **PORT-0…PORT-12, 5c, 7a** | **Standalone replacement planned.** Cold harness commands (PORT-5c) are implemented in the current stack. | L, sliced below | §5.6 dependencies; correctness repairs continue; cutover requires PORT-G | Standalone install, restart/recovery, runtime portability and retained-data cutover qualified; no Cloudflare service required for supported operation |
 | **W0** | **R0-17** | **DONE locally** — Slack question delivery must not block settlement | S | — | Failed question posts are caught, counted, retried with durable 5 s–5 min backoff; acknowledged cards are not repeated; terminal usage still settles. [Receipt](evidence/w0-correctness-2026-11-14.md) |
 | **W0** | **R0-18** | **DONE locally** — Timeout and settlement observability | S | — | Both timeout paths count/log once; first paused episode alerts; successful settlement clears the error with or without a reservation. [Receipt](evidence/w0-correctness-2026-11-14.md) |
 | **W0** | **R0-19** | **RECORDED** — Isolation probe harness (evidence, not a fix) | S | — | Both allowed commands recovered a synthetic state credential as UID 1001 in the current image; exit 2 / **KNOWN_OPEN_G1**. [Raw result](evidence/r0-19-2026-11-14.json); enforcement remains R1-7a/R1-7 |
@@ -396,7 +417,7 @@ approved scope.
 | **W3** | **R1-4d** | Re-scope protected extraction | S | R1-4c | Audit-24 extraction is either closed as consumed by the lifecycle refactor or limited to a demonstrated seam; no speculative backend interfaces |
 | **W3** | **R1-4e** | Opt-in MCP connector for agent offload | M | R1-4b | `MCP_ENABLED` (default off) with `MCP_TOKEN ?? API_TOKEN`; Streamable HTTP at `/mcp`; a stateless `createMcpHandler` server with tools `submit`/`status`/`wait`/`read`/`cancel`/`questions`/`answer` reusing the public contract through the client shared with R1-4c; `submit` returns a turn immediately and `wait` is bounded; no credential, digest, queue id, R2 key or reservation id in any tool result; shared conformance fixtures; the route is added outside `handleApi` so the lint ratchet does not grow |
 | **W3** | **R1-4f** | Structured work submission and portable return handle | M slices | R1-4a/b/c/e and R2-9 repository binding | Start with a Markdown file, durable per-turn model selection, then GitHub issue input (§5.7.2). Carry selected context, scoped authority and acceptance criteria through the shared CLI and MCP contract, and return an authenticated conversation and turn handle that another authorized client can resume (§5.9). |
-| **W3** | **R1-4g** | ChatGPT personal plugin + delegation skill | M | R1-4f; current R1-4e pilot for operator-only proof; per-account OAuth/scopes before external use (R1-5/6, G1) | Install/connect on supported ChatGPT/Codex plugin surface, invoke a natural-language offload, inspect its run, answer a question and retrieve a result. Model must present the delegated context and authorization boundary truthfully. Package standard MCP connection + skill; no extra task engine. See §5.9 |
+| **W3** | **R1-4g** | **Private Codex pilot in use.** Local marketplace plugin and delegation skill are packaged. | M | R1-4f structured handoff; per-account OAuth/scopes before external use (R1-5/6, G1) | Qualify a complete natural-language handoff from a connected chat, including reconnect, approval and verified result retrieval. Prove scoped authorization before external distribution. See §5.9 |
 | **W3** | **R1-4h** | Optional event-triggered callback for pending input/completion | M | R1-4g; durable event state and scoped authorization | MCP Events opt-in subscriptions filter by owned run, persist/recover, verify signed HTTPS callback and replay/retry safely; notify supported Work/cloud or dot conversations only, without claiming arbitrary ChatGPT-chat injection. Existing questions/answer is always available when no subscription exists. See §5.9 |
 | **W4** | **SL-1.2/1.5** | Turn, memory and cost evidence; 2 vs 3 GiB decision | M | — | Turn latency and RSS on a representative repo; cost per active hour; OOM alert; chosen default recorded |
 | **W4** | **SL-1.4/SL-3.x/SL-4.x** | Prewarm, measured boot wins, restore path | M | SL-A | No-provider-spend prewarm with capacity respect; each boot/restore change kept only with before/after numbers; security tests unchanged |
@@ -796,18 +817,18 @@ prerequisite. [Live receipts, source identities and limits](evidence/workspace-r
 [workspace usage](runbooks/workspace-first.md). Broad product/security/runtime
 gates remain open.
 
-**Branch publication — LIVE-QUALIFIED ON AN ISOLATED PRIVATE DRAFT (2026-11-23).**
-A bound workspace pushes its working branch and opens a draft pull request as one
-operation: `POST /api/conversations/:key/workspace/publish` and `!publish
-[title]`. The container verifies the bound checkout, refuses a branch with no
-commits beyond the base, and pushes without force using the stored GitHub token
-as a one-shot HTTP header (never in `.git/config`); the Durable Object opens the
-draft through the GitHub API and stores the latest receipt with the caller's
-request ID. A matching retry replays that receipt, and further publications reuse
-the branch's open PR. Slack and HTTP share the operation. The isolated HTTP run created a
-private draft, replayed its receipt across a controller restart, and updated the
-same draft to the exact checked revision. Production and Slack qualification,
-merging and review acceptance remain open. [Live evidence](evidence/workspace-private-publication-live-2026-11-23.md)
+**Branch publication — HTTP PRIVATE DRAFT VERIFIED; SLACK REPAIR OPEN (2026-11-23).**
+`POST /api/conversations/:key/workspace/publish` verifies the bound checkout and
+refuses a branch with no commits beyond the base. The container pushes without
+force using a one-shot GitHub authorization header. The Durable Object creates
+or reuses the draft and stores the latest completed receipt. The isolated HTTP
+run created a private draft, replayed its receipt across a controller restart,
+and updated the same draft to the exact checked revision observed in that run.
+At `14a4229`, Slack rejects the advertised `!publish`, and HTTP publication
+still needs a warm workspace and lacks a reviewed-revision precondition. See
+the acceptance slice in §5.7 for recovery after a partial publish.
+[Live HTTP evidence](evidence/workspace-private-publication-live-2026-11-23.md) ·
+[Local findings](evidence/code-assessment-2026-11-23.md#reproductions).
 
 **Workspace first — IMPLEMENTED FOR THE INTERNAL CANARY (2026-11-15).**
 The thread owns a general workspace independently of repository membership. A
@@ -1085,7 +1106,7 @@ experiment behind C0, SL-A and SL-6.1, with the current container path retained 
 fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recovery.
 
 <a id="current-product-sequence"></a>
-### 5.3 Current product sequence — 2026-11-23
+### 5.3 Current product sequence — 2026-11-24
 
 1. **Actionable Status restart qualification verified.** The isolated `cf`
    deployment retained Work and CLI progress through restart. The first Slack
@@ -1101,21 +1122,34 @@ fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recover
 2. **Daily agent runs are verified on the isolated Worker (R2-9.7a).** The
    Conversation alarm admitted one due report after a restart. Work and Codex
    MCP both read the resulting turn. [Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
-3. **Conditional PR review runs (R2-9.7b) have local restart evidence.** Signed
-   event replay through a controller restart produced one report and one settled
-   reservation in Workerd. Hosted qualification on public and private fixtures
-   remains in R2-9.7b.5. The signed GitHub issue trigger for harness feedback is
-   implemented as an opt-in workflow under R2-9.7c, with hosted qualification
-   pending. See §5.7.1 for remaining gates.
-4. **Make live dispatches actionable (R1-4b/c/e).** CivicSignal exposed missed
-   permission requests and repeated routine approvals. Start with turn-scoped
-   `status` and `wait` that surface pending input, then qualify scoped approvals
-   and the hosted submit and reconnect paths. [Dispatch friction](#dispatch-friction).
-5. **CLI work submission (R1-4f) is the next submission build.** Submit a Markdown work
-   order to a repository-bound conversation and select the model for that turn.
-   Qualify queued execution through a controller restart and a deployment
-   default change. Add GitHub issue input after the core submission path passes.
-   [CLI work submission](#cli-work-submission).
+3. **Conditional PR review ingress and approved feedback dispatch passed isolated
+   checks.** Signed PR webhook pings and redelivery passed on both fixtures.
+   Full review qualification in R2-9.7b.5 is blocked on GitHub and OpenAI
+   credentials and approval for a live review request. The R2-9.7c feedback
+   fixture completed on the first label delivery and replay returned the same
+   turn. See [Agent automations](#agent-automations).
+4. **Repair and qualify the Slack-to-draft handoff (E13–E16).** Start with
+   the missing Slack publish callback, durable event intake and revision-bound
+   publication that can resume from cold.
+   Run the native image gate and the cold-recovery staging workflow in §5.7
+   before expanding repo-to-PR pilots.
+5. **Fix and qualify actionable dispatch and recovery (R1-4b/c/e).** Start the
+   next local core slice with #148 while hosted PR review setup is blocked.
+   Verify durable activity and completion evidence and preserve the usage
+   reservation until accounting is confirmed. Follow with the optional-tool
+   denial regression in #149 and dispatch preflight for feedback-required jobs
+   in #150. Continue the hosted reconnect and scoped approval checks.
+   [Dispatch friction](#dispatch-friction).
+6. **CLI work submission (R1-4f) passed isolated model-selection qualification.**
+   A queued Markdown work order retained its selected model through a controller
+   restart and a deployment default change. GitHub issue input is the next
+   submission build. [CLI work submission](#cli-work-submission).
+7. **Live updates in Work.** Stream replies for the selected turn first. Then
+   show changes as they happen. Qualify both across a client disconnect and a
+   controller restart. [Live updates in Work](#live-work-updates).
+8. **Build on the private Codex pilot (R1-4g).** Use the packaged local plugin
+   and the existing Work connector to qualify structured submit, approval
+   after reconnect, and verified result retrieval in one flow. [Codex delegation](#codex-delegation).
 
 The foundation work in §5.1 and owned-host work in §5.6 continue alongside these
 slices. Use §4.3 for release gates and §5.7 for remaining product acceptance.
@@ -1304,12 +1338,13 @@ Internet-enabled proxy and call the boundary enforced.
 
 ### 5.6 Cloudflare replacement — owned core, replaceable execution (PORT)
 
-**Authority and status.** User-directed plan, 2026-11-15; no replacement code or
-deployment has been performed. The clarified decision is: **OpenCode remains the
-coding harness; we own supervision and workspace; execution runtimes stay
-replaceable.** This is not an agent-loop, VM-kernel or general operating-system
-rewrite. Fast lightweight startup is an explicit target, and so is not starting an
-execution at all: a command the durable state can answer must never warm one.
+**Authority and status.** User-directed plan from 2026-11-15. Implementation
+and deployment are pending. **OpenCode, Stow, and Vault are core pieces of
+Aboiteau.** PORT retains them as the coding harness, workspace authority, and
+credential store. Aboiteau owns supervision. Portability applies to the host,
+execution infrastructure, model providers, and external integrations. Qualify
+fast lightweight startup and answer state-only commands without warming an
+execution.
 
 **Harness-first execution split (2026-11-16).** The Durable Object owns the
 conversation — state, queue, holds, accounting, commands. Linux owns code
@@ -1710,8 +1745,22 @@ Do not start with a broad file move or a Cloudflare-shaped API emulation.
 that a person can review and continue. Isolated hosted runs qualified revision,
 private publication and branch sync. Patch handoff has local coverage. Hosted
 Actionable Status verified progress recovery, stop during runtime reconnection,
-and live Slack delivery. The isolated daily run is qualified. See §5.3 for the
-next CLI build and the remaining hosted automation work.
+and live Slack delivery. The isolated daily run and CLI model selection are
+qualified. See §5.3 for live replies, GitHub issue input and hosted automation
+work still due.
+
+**Slack-to-draft acceptance (E13–E16).** Use one disposable staging repository
+and an authorized Slack thread. Submit a benign change, observe one accepted
+turn after retrying a transient dispatch failure and replaying the same signed
+event, then record the reviewed binding, base, commit, tree and remote branch
+head. Wait for idle shutdown. Use the normal Slack command to publish that
+revision through the same operation as HTTP. Restore the workspace without
+starting a model turn, then independently verify the exact head and one draft
+PR. Exercise an intervening local or remote commit and require a stale refusal
+before pushing. Inject response loss after push and after draft creation;
+replay the same publication request and confirm one draft and a truthful
+receipt. Run the default native image-size gate on the candidate and record
+the deployed run separately from local tests.
 
 **Target experience.** Connect a repo, prove the environment ready, describe the
 outcome and checks, work on an isolated branch, inspect the result/evidence, then
@@ -1722,13 +1771,14 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 | Priority / parent work | Existing coverage | Missing acceptance to add |
 |---|---|---|
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General workspaces can start without a repository and carry requested work into child checkouts through agent tools; file/Git/session cold recovery and unbound Slack admission are verified in the internal canary. Read-only preflight and opt-in public root binding remain implemented; local sequential proofs and internal canary warm/cold binding/restore passed. Provider onboarding/legacy clone exist; private credential boundaries, setup and broader deployed qualification remain open | Extend readiness with approved setup/check commands and required services/network. Run authorized setup without service credentials, distinguish broken baseline from task regression, and invalidate caches by repo/lockfile/image identity. Measure ready-to-work time including clone/setup, not only VM boot; initial bound clone currently retrieves the selected branch's history. |
-| **2 — Completion criteria (R1-4, R2-9)** | Public task repository binding, turn reads and typed interactions exist. CLI `submit --text` accepts a full work order. Stable caller-contract sign-off and deployed conformance remain open under G1-C. | Add direct file input and a persisted per-turn model in R1-4f. Carry requested outcomes, checks and constraints in the work order and keep publication authority explicit. Use the existing conversation and turn records to track completed, partial, blocked and unverified work. |
+| **2 — Completion criteria (R1-4, R2-9)** | Public task repository binding, turn reads and typed interactions exist. CLI Markdown file input and a persisted per-turn model passed isolated qualification. | Add GitHub issue input and the structured handoff fields. Carry outcomes, checks, constraints and explicit publication authority. Qualify the shared caller contract under G1-C. |
 | **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable check intent, offline collector and authenticated completion are implemented. The private fixture has a passing hosted Review receipt. This repository's full-tree collector run passed locally against its live draft head, with hosted export verified independently. Stale and unknown input remain visible in Review. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
 | **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, recorded acceptance criteria, cost and trace ID. Qualify the handoff on a deployed runtime. Publication stays explicit. |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
-| **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | **Hosted restart and first stop during reconnection verified on this repository.** Work and CLI kept the exact progress timestamp. The first `!stop` preserved the waiting turn and hold through reconnect and settlement. The pre-queued turn completed and Slack delivered one follow-up reply. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted queue and stop receipt](evidence/workspace-stop-reconnect-live-2026-11-23.md) | Surface pending input on the exact turn in CLI and MCP. Qualify live Slack button-answer routing and steering consumption separately. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
+| **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | **Hosted restart and first stop during reconnection verified on this repository.** Work and CLI retained progress. Slack preserved the waiting turn and hold, then delivered one follow-up reply. Current code also exposes turn-scoped approval and settlement attention in CLI and MCP. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted queue and stop receipt](evidence/workspace-stop-reconnect-live-2026-11-23.md) | Qualify approval after reconnect from a second authorized client, live Slack button-answer routing, and steering consumption. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
-| **8 — Agent automations (R2-9.7)** | The service has operational cron, durable conversation jobs, and signed Slack ingress. | Let an owner schedule an agent or start it when a GitHub pull request event matches a rule. Surface the trigger, progress, result, and cost in the existing Work view. See §5.7.1. |
+| **8 — Agent automations (R2-9.7)** | Daily rules passed isolated restart qualification. Both PR fixtures passed signed webhook ingress and replay checks. A signed feedback label delivery completed one Work turn, and GitHub redelivery returned its original receipt. | Qualify review execution on both fixtures, including exact-head accounting and restart. Complete the hosted feedback restart and authenticated manual issue intake cases. Add later trigger types through the same rule and admission path. See §5.7.1. |
+| **9 — Live updates in Work (R1-4b/c, R2-9)** | Server-sent events already replay retained replies by sequence. Work polls status and reads retained replies. | Stream the reply first. Then add observed file changes and check results. Qualify reconnect and controller restart for both. [Live updates](#live-work-updates). |
 
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Add **R2-9.5 review package/local patch handoff** and
@@ -1801,8 +1851,13 @@ through `report_harness_feedback`. A GitHub collaborator applies `feedback-ready
 to authorize one Work turn on the issue's own branch. The agent investigates,
 makes a focused fix when warranted, and reports the result for Review. Local
 Workerd tests cover report deduplication, lost write responses, current approval,
-and redelivery across a restart. Hosted acceptance requires a synthetic report,+signed label event, the same turn on redelivery after a restart, and a visible
-result in Work. [Harness feedback runbook](runbooks/harness-feedback.md).
+and redelivery across a restart. On the isolated Worker, the first signed label
+delivery for #147 returned 202 and the turn completed in Work. GitHub redelivery
+returned 202 with the same turn and `replayed: true`. Hosted replay across a
+controller restart remains a separate check. Manually filed issues also need an
+authenticated intake path before the current fingerprint-based webhook can
+dispatch them. [Hosted feedback fixture](https://github.com/chester-hill-solutions/cf-opencode/issues/147) ·
+[Harness feedback runbook](runbooks/harness-feedback.md).
 
 **Execution and recovery.** Store the trigger rule and its version, owner, agent,
 task, scope, and limits. Persist a unique run intent before admission. Use the
@@ -1900,9 +1955,25 @@ one provider call, one retained report and one settled reservation. A changed
 head was skipped before reservation, and a head change during admission released
 the granted hold before inference. Pause, lost repository access, and budget
 denial also produced no provider call. An unknown dispatch kept its hold through
-controller restart and replay. Hosted public and private delivery and operator
-recovery for an unknown charge remain release gates.
+controller restart and replay. The five review unit suites and two Workerd
+suites passed again on November 24, for 53 tests.
+
+**Hosted preflight (November 24).** On the isolated Worker, each fixture's
+signed GitHub ping and redelivery returned 204. Invalid signatures returned
+401, both journals stayed empty, and no usage hold was created. MCP and HTTP
+returned the same exact-turn reply for the earlier feedback turn. Both hosted
+PR lookups returned 503, and the Worker lacked a connected GitHub credential and
+the OpenAI review provider credential. The temporary hooks were removed and
+the prior deployment restored with `cf`.
+
+R2-9.7b.5 still requires a fixture-scoped GitHub credential, a project-scoped
+OpenAI key, and a non-draft fixture with an approved review request. Use the
+public fixture first. Verify one report and one settled reservation for the
+exact head, no work for a nonmatching request, replay across a controller
+restart, supersession of stale queued work, and an exact-turn Codex read of the
+review report. Operator recovery for an unknown charge remains a release gate.
 [Public fixture PR](https://github.com/chester-hill-solutions/aboiteau-revision-fixture-c1c028/pull/1) ·
+[Private fixture PR](https://github.com/chester-hill-solutions/aboiteau-private-qualification-20261123/pull/1) ·
 [GitHub commit comparisons](https://docs.github.com/en/rest/commits/commits#compare-two-commits) ·
 [GitHub webhook signature verification](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) ·
 [Review request event](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request).
@@ -1910,40 +1981,33 @@ recovery for an unknown charge remain release gates.
 <a id="cli-work-submission"></a>
 #### 5.7.2 CLI work submission (R1-4f)
 
-**Status.** Planned. The reference CLI already accepts Markdown with
-`submit --text`. Repository selection saves the base and working branch on a fresh
-conversation. The CLI currently leaves model selection to the conversation's
-existing configuration. [CLI reference](../README.md#reference-cli) ·
-[Repository binding](runbooks/workspace-repository.md).
+**Status.** File and model submission are implemented in this checkout and
+passed local CI and isolated hosted qualification. The fixture restored the prior
+Worker version after testing. GitHub issue input remains planned.
+[CLI reference](../README.md#reference-cli) · [Repository binding](runbooks/workspace-repository.md) ·
+[Hosted qualification](evidence/cli-work-submission-live-2026-11-23.md).
 
-1. **Submit from a file.** Add `submit --file <path>` for a Markdown work
-   order. Accept exactly one of `--text` and `--file`, and send its contents
-   through the existing authenticated message route. Keep the explicit
-   conversation key, queue behavior, idempotency key, and returned turn ID.
-2. **Select a model for the turn.** Add `--model provider/model` to `submit`
-   and carry the optional reference through the public submission contract.
-   Validate the reference at admission. Persist an explicit choice on the
-   queued turn, include it in the idempotency comparison, and use it for
-   execution and applicable accounting. Before inference, fail clearly if the
-   selected model is unavailable. Record the requested and applied model in
-   turn status using credential-free references. Submissions that omit the
-   option continue to use existing conversation and deployment configuration.
-3. **Qualify on the isolated Worker.** Use `cf` to exercise a repo-bound work
-   order with an explicitly selected model. Queue it behind an active turn,
-   restart the controller, change the isolated deployment's default and verify
-   that the same queued turn uses its selected model. Confirm through turn
-   status and runtime evidence. Verify that retrying the same text and model
-   returns the same turn, changing the model under the same key conflicts, and
-   a following turn without `--model` uses the existing model resolution. Run
-   the CLI and Worker conformance cases for invalid input and restart replay.
-4. **Add GitHub issue input.** Resolve `--issue <url>` on the client with the
+1. **File submission implemented.** `submit` accepts exactly one of `--text`
+   and `--file <path>`. It sends the contents through the authenticated message
+   route with the existing conversation key, idempotency key and turn receipt.
+2. **Per-turn model selection implemented.** CLI, HTTP and MCP submit accept
+   an optional model for queued turns. The selected reference is persisted
+   with the turn and included in the idempotency comparison. Status shows
+   requested and applied models. Local coverage verifies that an unavailable
+   model fails before prompt dispatch or a budget hold. [Worker regression](../test/turn-model.test.ts).
+3. **Isolated qualification passed.** A queued Markdown request kept its
+   selected model through controller restart and a default-model change.
+   Same-key replay returned the original turn, and changing its model under
+   that key produced `409 idempotency_conflict`. OpenCode confirmed the model
+   in use and applied the new default to the next unpinned turn.
+4. **Next: GitHub issue input.** Resolve `--issue <url>` on the client with the
    caller's GitHub access. Submit the issue title, body and source URL through
    the same work-order path. Repository routing uses the explicit conversation
    binding. This is manual submission under R1-4f. Signed PR events and
    scheduled runs are covered in §5.7.1.
 
-Keep implementation in the public API, CLI and existing conversation execution
-path. Use the same job contract when the Codex connector exposes this option.
+The CLI reads local files and will resolve issue URLs. HTTP and MCP use the
+shared submission contract for work-order contents and model selection.
 
 <a id="dispatch-friction"></a>
 #### 5.7.3 Friction observed in dispatched work
@@ -1959,11 +2023,33 @@ result by turn ID. [Daily run qualification](evidence/workspace-daily-run-codex-
 
 | Observed friction | Roadmap acceptance |
 |---|---|
-| **Starting and finding work.** Aboiteau Work was installed in CivicSignal, but the chat lacked a callable `submit` tool. The operator had to supply the conversation key, the CLI needed the deployment credential loader, and the turn status check relied on the exact ID retained in chat. | **R1-4c/e/f.** Check connector capability and authenticated deployment before dispatch. Offer the CLI path when MCP is missing. Resolve an authorized repository binding or create a new one with explicit operator intent, then return one reusable conversation and turn handle. Qualify repository selection, turn listing and exact-turn recovery on the same hosted candidate. |
-| **Blocked work looked like running work.** The CivicSignal chat reported `running` while approval was pending. `wait` polls turn status and the chat had to poll `questions` separately and relay requests by hand. | **R1-4b/c/e.** Return a turn-scoped `needs_input` indication and pending request kinds through `status` and bounded `wait`, and wake `wait` on input or a terminal result. Preserve execution and accounting state and use the existing questions and answer contract. Prove an authorized second client can answer once after reconnect and that callers refresh stale or resolved requests. Qualify polling first, then opt-in notification in the originating surface for input, review-ready work and failure. |
+| **Starting and finding work.** Aboiteau Work was installed in CivicSignal, but the chat lacked a callable `submit` tool. The operator had to supply the conversation key, the CLI needed the deployment credential loader, and the turn status check relied on the exact ID retained in chat. | **R1-4c/e/f.** The checkout exposes turn listing over HTTP and CLI. Verify connector capability and the target deployment before dispatch. Use the CLI when MCP is unavailable. Resolve an authorized repository binding or create one with explicit operator intent, then return a reusable conversation and turn handle. Qualify discovery and exact-turn recovery on the same hosted candidate. |
+| **Blocked work looked like running work.** The CivicSignal chat reported `running` while approval was pending. The chat polled `questions` separately and relayed requests by hand. | **R1-4b/c/e.** Turn `status` now returns approval or settlement attention when applicable, and bounded CLI/MCP `wait` returns on those blockers. Keep the existing question and answer contract. Prove that an authorized second client can identify the pending request and answer once after reconnect. Qualify opt-in notifications after the reconnect flow. |
+| **Completed work looked active while usage was unresolved.** A supervisor verified the delivered Git tree while the exact turn still showed `running` and the successor remained queued. Retrying settlement did not resolve the missing usage acknowledgment. [Issue #148](https://github.com/chester-hill-solutions/cf-opencode/issues/148). | **R1-4b/c/e.** Retain the latest meaningful activity and completion evidence independently of accounting. Show whether settlement is progressing, retrying, or requires an operator. Keep the reservation held until usage is confirmed, and report the successor's queue status separately. [Settlement slice plan](../plans/settlement-visibility.md). |
+| **Denying one tool request interrupted the turn.** The hosted API accepted narrower instructions and a one-time denial, then ended the turn with `Step interrupted`. [Issue #149](https://github.com/chester-hill-solutions/cf-opencode/issues/149). | **R1-4b/c/e.** Verify that an optional tool denial reaches the agent as a denied tool result and that the same turn continues with the new instructions. Expose an explicit continuation with the original task and feedback requirement when the runtime ends the turn. |
+| **Feedback capability was unknown at dispatch.** Two bound workspaces lacked the reporting tool, and a supervisor filed their feedback. [Issue #150](https://github.com/chester-hill-solutions/cf-opencode/issues/150). | **R1-4f and harness feedback.** Preflight reports the resolved repository revision, required inputs, and feedback capability before submission. For a feedback-required job, show the workspace opt-in or a supported supervisor filing path that returns a receipt for the turn. |
 | **Routine steps kept interrupting CivicSignal.** Checking archive headers, downloading official sources, extracting into task scratch, and profiling local data each required separate decisions. The operator asked to reuse approval for routine work. A request to save a persistent search provider remained a separate decision. | **R1-4b with R1-4f authority.** Let an operator grant repeatable actions for a single task by action, destination or path, and expiry. Verify approved checkout reads, bounded fetches from declared sources and inspection in task scratch continue without another prompt. Surface out-of-scope and persistent changes for a separate decision. Retain an audit of the grant and its uses. Keep sandbox and credential enforcement under G1. |
 | **The monitor had to reconcile a timed-out submit.** Its HTTP caller already uses a stable idempotency key and keeps the primary Slack alert independent of agent triage. | **R1-4a/c, R2-9.7.** Return a durable admission receipt on cold start within the monitor's 12-second client deadline. After a lost response or restart, replay the same key and verify one accepted turn, one prompt dispatch and one settled usage record. Keep budget denial and unknown outcomes distinguishable. [Monitor integration](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/apps/cloudflare-monitor). |
 | **Slack controls could look active after a click.** Isolated readback verified the stop card update, queue survival and a single final reply. The earlier answer-card test required a separate edit after the question stayed pending. | **R1-4b, Actionable Status.** Use the real Slack click callback to prove that an accepted answer clears the pending request and removes the action buttons in place. Recheck across controller restart and on repeated clicks. [Slack answer-card evidence](evidence/workspace-actionable-status-live-2026-11-23.md#slack-delivery-and-answer-card). |
+
+The next hosted Work dispatch exposed repeated approval prompts for routine
+reads and searches within a checkout. [Issue #142](https://github.com/chester-hill-solutions/cf-opencode/issues/142) adds a regression case for a turn-scoped inspection grant.
+
+The isolated Vitest runner reported a Zod import failure while the pinned
+native runner passed the suite. Track the resolver reproduction as
+qualification infrastructure. [Issue #151](https://github.com/chester-hill-solutions/cf-opencode/issues/151).
+
+**CivicSignal queue and source recovery.** The current checkout terminalizes
+queued turns that exhaust startup retries, preserves the remaining queue, and
+replays the original receipt for the same key. An independent verified source
+checkpoint lets Work and the CLI recover a patch while the runtime is cold and
+the full archive has failed. Local regressions verify these cases and reproduce
+an exact dirty Git tree at its recorded base. Qualify the matching Worker and
+runtime image on a disposable fixture before relying on the changes in hosted
+work. The later CivicSignal tree remains unverified.
+[Queue incident](https://github.com/chester-hill-solutions/cf-opencode/issues/140) ·
+[Source incident](https://github.com/chester-hill-solutions/cf-opencode/issues/141) ·
+[Recovery runbook](runbooks/workspace-repository.md#recover-source-after-a-checkpoint-failure).
 
 Use the CivicSignal sequence and monitor retry as hosted acceptance cases for the
 shared HTTP, CLI and MCP contract. The existing CLI slice in §5.7.2 is the first
@@ -1973,11 +2059,49 @@ submission entry point for the broader structured handoff tracked in
 the private integration and notification plan. Keep client presentation after
 the core dispatch and follow-up flow.
 
-Once the harness feedback workflow is enabled on the isolated Worker, use a
-sanitized reproduction of one of these cases to verify the loop from agent
-report to GitHub issue, approved investigation and Review result. Record the
-related roadmap item with the issue and compare the same dispatch before and
-after the fix. [Harness feedback runbook](runbooks/harness-feedback.md).
+Use one sanitized dispatch regression to qualify approved feedback intake
+through investigation and Review. Issues #148–#151 were filed manually with
+`harness-feedback`. The current webhook also requires the reporter fingerprint
+and `feedback-ready`. Track manual intake as part of the supervisor filing path,
+and compare the same dispatch before and after the fix.
+[Harness feedback runbook](runbooks/harness-feedback.md).
+
+<a id="live-work-updates"></a>
+#### 5.7.4 Live updates in Work (R1-4b/c, R2-9)
+
+**Status.** Planned. The authenticated conversation event stream already
+replays retained events by sequence ID and signals when a cursor has expired.
+It carries assistant reply snapshots. Work currently polls turn status.
+[Event stream](../src/conversation/event-stream.ts) · [Work panel](../web/workspace/work-panel.tsx).
+
+1. **Stream replies in Work first.** Subscribe to the existing event stream for
+   the selected conversation and render updates for the selected turn. Replace
+   the in-progress reply when a newer snapshot arrives. Resume from the last
+   applied sequence on reconnect, ignore duplicate events, and reload the
+   latest durable turn and reply when the replay window has expired. Refresh
+   pending approvals from the existing question and permission routes.
+   **Acceptance.** Observe evolving text before the turn settles. Disconnect
+   the client, restart the controller while the turn is still open, and reopen
+   the same turn from its cursor. Verify that the reply resumes without repeated
+   text, reaches the same retained final reply, and keeps any pending approval
+   actionable. Exercise an expired cursor separately.
+2. **Show changes as they happen.** After reply streaming passes, record bounded,
+   turn-scoped updates for observed file changes and actual check results.
+   Show changed paths and, where available, an on-demand diff marked **In
+   progress** against a recorded base. Keep the latest change summary recoverable
+   from durable state, including when the replay window has expired. Attach each
+   check result to its input and show when later edits make it stale. Review owns
+   exact-tree verification and the final patch.
+   **Acceptance.** In a disposable workspace, edit files and run a check. Confirm
+   that the changed paths and check result appear before the turn finishes.
+   Disconnect Work, restart the controller, and reconnect after another edit.
+   Verify that earlier updates still appear, the new edit appears once, and
+   the earlier check is marked stale when its input changes. Compare the final
+   Review tree with the workspace and confirm that replay ran neither tools nor
+   checks again.
+
+Run both acceptance cases against the isolated Worker and record the observed
+event sequences, turn IDs, and evidence of a controller restart.
 
 ### 5.8 Memory — soul, team, user, and a decision filter
 
@@ -2026,6 +2150,7 @@ which is documentary only because research made no authenticated call. The first
 adapter call settles the key question; the rest bind only the writes that rely on
 them.
 
+<a id="codex-delegation"></a>
 ### 5.9 Delegation from AI surfaces — ChatGPT first-class client (2026-11-23)
 
 **User outcome.** From an existing AI conversation, say "spin this up in an
@@ -2038,10 +2163,11 @@ execution and conversation state, not the originating AI surface. Remote
 continuation remains subject to explicit quotas, leases, permissions and host
 availability; a handoff is not a guarantee of uninterrupted execution.
 
-**Reconciliation, not a second product or task engine.**
-- **R1-4e already exists and is deployed for a one-operator pilot.** Its seven
-  MCP tools expose existing turn/question/cancel routes, and the shared bearer
-  token is not fit for external tenants. Keep it as the transport baseline.
+**Existing integration and ownership.**
+- **R1-4e is in use for the one-operator pilot.** Its seven core MCP tools use
+  the existing turn, question and cancellation routes. The connector also
+  exposes PR review preview and accepts per-turn model selection on submit.
+  Each host configures its connection and instance credential.
 - **R1-4a/b/c own turn identity, event replay, questions, permissions, stop and
   read semantics.** Do not add another FIFO, chat database, retry runner or
   independent message settlement flow. A durable project/workspace reference
@@ -2057,8 +2183,9 @@ availability; a handoff is not a guarantee of uninterrupted execution.
   scoped environment, but external plugin installation requires verified
   per-principal authorization, tenant separation and least-privilege operations.
 
-**R1-4f — structured handoff contract.** Start with the reference CLI slice in
-§5.7.2 and use the same fields in the MCP adapter. Add one
+**R1-4f — structured handoff contract.** The reference CLI and MCP submit
+already share the text, idempotency key and optional model fields. Extend that
+contract with one
 idempotent, immediately returning delegate operation or envelope over the
 shared public API/MCP adapter. Input has a user-approved target workspace
 (create disposable / keep / existing), goal, concise selected context with
@@ -2086,16 +2213,20 @@ publication) require their own policy/explicit approval. Do not copy provider
 secrets into the execution filesystem. A client that disconnects is not a lost
 approval; the pending question remains discoverable through status/polling.
 
-**R1-4g — ChatGPT plugin and delegation skill (first launch surface).** Package
-an authenticated remote MCP server with a small skill explaining when to
-delegate, how to select *only* relevant context, how to explain ongoing costs,
-and how to read, answer and review. Use the existing HTTP/MCP contract; optional
-MCP Apps UI is not a substitute for accessible tool results. First prove a
-private one-operator ChatGPT Work/Codex flow with no privileged admin tools,
-then replace the shared bearer with OAuth and account/workspace-bound scopes
-(e.g. run:create/read/answer/cancel) before external distribution. Validate all
-authorization server-side on every call. Skill instructions cannot authorize
-extra access or manufacture context not supplied by the host.
+**R1-4g — ChatGPT/Codex plugin and delegation skill. Private pilot in use.**
+The repository includes the local marketplace, plugin, `aboiteau-work` skill and
+instructions to connect the remote MCP server separately. The operator has been
+delegating real work from Codex, with CLI submission available when the chat
+lacks the tool. The hosted daily-run receipt verified `status` and `read` from a
+fresh Codex session. [Plugin setup](../integrations/codex/README.md) ·
+[Hosted Codex readback](evidence/workspace-daily-run-codex-live-2026-11-23.md).
+
+Remaining acceptance is one end-to-end handoff on a supported, connected host:
+submit from the chat, follow progress, reconnect and answer a pending request
+once, then retrieve the verified result. Use only task-scoped tools. External
+distribution requires OAuth and per-account/workspace scopes for submission,
+reading, answering and cancellation, enforced on each server request. The skill
+uses only context and authority supplied by the host and caller.
 
 **R1-4h — optional MCP Events for the conversation loop.** The MCP Events
 integration supports subscribed ChatGPT Work/cloud chats and dots, not arbitrary
@@ -2135,11 +2266,10 @@ capabilities to qualify on supported hosts, not requirements of delegation.
    external auth are separate recorded acceptance checks. No G1/G1-C/G2 gate
    closes on a local mock or plugin installation alone.
 
-**Priority.** Follow §5.3 for pending input and CLI work submission. Qualify
-R1-4f on the shared public API and MCP before the personal ChatGPT plugin and
-skill (R1-4g). Events (R1-4h) follow when pull-based conversation
-recovery is working; R2-10 is polish rather than a prerequisite. Do not block
-security repairs or the PORT controller tracer for UI work. Measure
+**Priority.** Follow §5.3 for actionable dispatch and live replies. Use the
+existing private pilot to qualify the structured R1-4f handoff over the public
+API and MCP. Events (R1-4h) follow reliable reconnect and recovery through the
+existing tools. R2-10 remains optional. Measure
 handoff-to-accepted time, return-to-reviewable time, local disk avoided,
 questions answered after reconnect and user intervention minutes alongside
 the existing R0-3/G2 measures.
@@ -2156,6 +2286,9 @@ These APIs and host availability must be checked again during implementation.
 ### G0 — dependable task completion
 
 - A Slack mention produces a real reply; the same turn works over HTTP/SSE.
+- Slack acknowledges accepted events only after durable intake. A transient
+  dispatch failure followed by restart or a duplicate delivery yields one
+  admitted turn and a visible outcome.
 - A frozen set of ≥10 representative coding tasks meets observable outcomes (files
   changed as requested, relevant checks pass, changes survive restart). Report
   successes/total, runtime/model versions, cold/warm conditions, latency, provider
@@ -2340,9 +2473,9 @@ status field.
    status (I7), not an exactly-once or permanent-receipt promise.
 8. **Permission rules as a security boundary.** They are UX guardrails (I8).
    R0-19/R1-7a/R1-7 own the real proof and fix.
-9. **"HTTP and Slack parity" vs no token streaming.** Parity covers turns,
-   questions, permissions, cancellation, replay and accounting. Snapshot output is
-   the documented contract; deltas need demand evidence.
+9. **Live reply snapshots.** HTTP and Slack parity covers turns, questions,
+   permissions, cancellation, replay and accounting. The planned Work stream
+   uses the existing reply-snapshot contract. See §5.7.4 for restart acceptance.
 10. **R0-16 "implemented" vs deployed.** Implemented and locally verified; the
     production rollout is still open in W1.
 11. **Sandbox gate names A–E.** Renamed SL-A…SL-E to avoid colliding with G0–G3.
@@ -2401,10 +2534,10 @@ status field.
    the current production path until a separately reviewed cutover is justified.
    User-directed PORT is the explicit exception to the C0 prerequisite, not a
    comparative win or a product-gate closure.
-9. **Owned core**: OpenCode remains the coding harness. Aboiteau owns supervision,
-   scheduling, accounting and recovery; Stow owns workspace contracts and Vault
-   supplies credential storage. Execution runtimes are adapters. Fast light
-   startup is qualified end to end; no Rivet/agentOS supervisory core dependency.
+9. **Core dependencies.** Retain OpenCode for coding, Stow for workspace
+   authority, and Vault for credential storage. Aboiteau owns supervision,
+   scheduling, accounting and recovery. Keep execution infrastructure
+   replaceable and qualify lightweight startup end to end.
 10. **Owned traces**: local capture, correlation, inspection, retention and portable
     export are required. Optional OTLP/collector integrations never own the only
     copy; trace coverage/loss is explicit and accounting stays authoritative.
@@ -2419,6 +2552,23 @@ status field.
     portable hosting and training data do not substitute for task completion.
 
 ## 11. Change log
+
+- **2026-11-24 (hosted automation and dispatch reconciliation)** — recorded
+  signed PR webhook preflight, the remaining review credentials and live
+  acceptance, first-delivery feedback completion and replay, and the order of
+  the Work dispatch fixes from issues #148–#151.
+
+- **2026-11-23 (checkout reconciliation)** — recorded isolated CLI file/model
+  qualification and private Codex use, linked local CivicSignal queue and source
+  recovery, and clarified the remaining Slack handoff and live Work checks.
+
+- **2026-11-23 (live updates in Work)** — sequenced streamed replies before
+  live change summaries and added disconnect and controller-restart acceptance
+  for both in §5.7.4.
+
+- **2026-11-23 (code assessment)** — recorded E13–E16, scoped the prior private
+  draft evidence to HTTP, and added Slack-to-draft acceptance after idle
+  shutdown. Reopened the current image-size regression under SL-B.
 
 - **2026-11-23 (AI-surface delegation / ChatGPT plugin)** — reconciled the
   already-deployed R1-4e MCP route with structured AI handoffs (R1-4f), a

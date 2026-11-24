@@ -30,6 +30,7 @@ export interface ConversationSchedulerOptions {
     workspaceSync?: DomainWork
     automationRun?: DomainWork
     githubReviewRun?: DomainWork
+    harnessFeedbackVerify?: DomainWork
   }
   replyWake?(): Promise<number | undefined>
   automationWake?(): Promise<{ at: number; automationRuleID: string; automationRevision: number } | undefined>
@@ -57,6 +58,7 @@ export class ConversationScheduler {
       workspaceSync: (payload) => this.handoff("workspace:sync", payload, () => options.work.workspaceSync?.(payload) ?? Promise.resolve(undefined)),
       automationRun: (payload) => this.handoff("automation:run", payload, () => options.work.automationRun?.(payload) ?? Promise.resolve(undefined)),
       githubReviewRun: (payload) => this.handoff("github-review:run", payload, () => options.work.githubReviewRun?.(payload) ?? Promise.resolve(undefined)),
+      harnessFeedbackVerify: (payload) => this.handoff("harness-feedback:verify", payload, () => options.work.harnessFeedbackVerify?.(payload) ?? Promise.resolve(undefined)),
       onJobError: (kind, payload, error) => this.handleJobError(kind, payload, error),
       onMemoryLimit: (context) => this.onMemoryLimit(context),
     })
@@ -279,7 +281,7 @@ export class ConversationScheduler {
         JSON.stringify(state) !== JSON.stringify(expectedState)) {
         throw new Error("sealed recovery evidence changed")
       }
-      for (const kind of ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake", "legacy:bootstrap", "lease:renew", "container:idle", "reply:deliver", "workspace:sync", "automation:run", "github-review:run"] as const) {
+      for (const kind of ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake", "legacy:bootstrap", "lease:renew", "container:idle", "reply:deliver", "workspace:sync", "automation:run", "github-review:run", "harness-feedback:verify"] as const) {
         await this.capability.cancel(kind)
       }
       await txn.put("conversationJobEpoch", nextEpoch)

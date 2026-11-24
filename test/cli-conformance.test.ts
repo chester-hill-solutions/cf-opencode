@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { client, CliError } from "../tools/cli/client"
 import { ConversationStore } from "../src/state"
-import { newTurn } from "../src/turns"
+import { newTurn, turnDigest } from "../src/turns"
+import { waitCanReturn } from "../src/work-progress"
 
 /**
  * R1-4c conformance: the reference client's own code, unchanged, against the
@@ -98,6 +99,9 @@ describe("CLI against the public API", () => {
     expect(turns).toHaveLength(22)
     expect(turns[0]?.id).toBe(completed.id)
     expect(JSON.stringify(work)).not.toMatch(/private-|Other turn/)
+    const activeStatus = await api().status(key, active.id) as { turn: { attention: "approval" } }
+    expect(activeStatus.turn.attention).toBe("approval")
+    expect(waitCanReturn(activeStatus.turn)).toBe(true)
     expect(await api().reply(key, completed.id)).toEqual({
       reply: "First and final.", available: true, replay: "retained",
     })
@@ -124,6 +128,22 @@ describe("CLI against the public API", () => {
     expect(conflict).toBeInstanceOf(CliError)
     expect((conflict as InstanceType<typeof CliError>).status).toBe(409)
     expect((conflict as InstanceType<typeof CliError>).code).toBe("idempotency_conflict")
+  })
+
+  test("a legacy orphaned queue receipt reports a failed turn and replays without starting a runtime", async () => {
+    const key = "cli:orphaned-receipt"
+    const digest = await turnDigest({ text: "follow up", delivery: "queue" })
+    const turn = newTurn({ delivery: "queue", digest, state: "queued", queueID: "dropped-queue-entry" })
+    const stub = env.CONVERSATION.getByName(key)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      await runtime.storage.put("state", { phase: "idle", queue: [], turns: [turn], turnKeys: {
+        "request-key": { digest, turnID: turn.id, at: turn.acceptedAt },
+      } })
+    })
+    const failure = { id: turn.id, state: "failed", admissionFailure: "queue_entry_lost" }
+    expect(await api().status(key, turn.id)).toMatchObject({ turn: failure })
+    expect(await api().submit(key, { text: "follow up", idempotencyKey: "request-key" })).toMatchObject({ replayed: true, turn: failure })
+    expect(await api().turns(key)).toMatchObject({ phase: "idle", queueDepth: 0, activeTurnID: null })
   })
 
   test("cancel targets the queued turn the client named", async () => {

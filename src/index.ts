@@ -335,6 +335,7 @@ async function handleApi(
       text: body.text,
       transport: "http",
       revision: body.revision,
+      model: body.model,
       ...(body.user ? { user: body.user as string } : {}),
       ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
     }

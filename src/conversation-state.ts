@@ -8,6 +8,7 @@
 
 import type { WorkspaceRepositoryBinding } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
+import type { CheckpointFailure, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
 
 export type Transport = "slack" | "http"
 
@@ -204,6 +205,9 @@ export interface ConversationState {
   checkpointAttempts?: number
   /** Earliest safe retry time for a failed checkpoint. */
   checkpointRetryAt?: number
+  sourceCheckpoint?: StoredSourceCheckpoint
+  sourceCheckpointFailure?: CheckpointFailure
+  workspaceCheckpointFailure?: CheckpointFailure
   /** Last bounded lifecycle callback failure, retained for operator visibility. */
   lifecycleJobError?: { kind: string; message: string; at: number }
   /** Alarm memory-limit seal: resume requires guarded recovery retry or reset. */
@@ -232,6 +236,27 @@ export interface ConversationState {
   usageError?: string
   /** Why terminal settlement is paused, or why a closed turn keeps its reservation. */
   settlementError?: string
+  /**
+   * Durable proof that this turn's output finished, recorded before accounting.
+   * It lets a caller separate "the work is done" from "the usage is acknowledged".
+   */
+  turnCompletion?: {
+    turnID: string
+    sessionID?: string
+    at: number
+    outcome: "completed" | "failed"
+    /** Terminal assistant message id; omitted for an idle provider error. */
+    assistantMessageID?: string
+  }
+  /** Retry evidence for a dispatched turn whose usage is not yet acknowledged. */
+  settlementProgress?: {
+    pausedAt: number
+    lastAttemptAt: number
+    attempts: number
+    /** The scheduled observation; absent with `exhausted` means nothing will retry. */
+    nextRetryAt?: number
+    exhausted?: true
+  }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */
   seen: string[]

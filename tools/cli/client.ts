@@ -4,6 +4,9 @@
  * evidence that the caller contract works for a non-Slack integration.
  */
 import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
+import { readBoundedResponseBytes } from "../../src/http-json"
+import { parseWorkspacePatch } from "../../src/workspace-patch"
+import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256 } from "../../src/workspace-source-checkpoint"
 
 export interface CliConfig {
   baseUrl: string
@@ -24,10 +27,12 @@ export interface SubmitBody {
   idempotencyKey?: string
   delivery?: Delivery
   replaceQueue?: boolean
+  model?: string
 }
 
 export interface AnswerBody {
-  decision?: "once" | "always" | "reject"
+  decision?: "once" | "always" | "reject" | "allow_repository_inspection" | "use_repository_tools"
+  turnID?: string
   answer?: Record<string, string | number | boolean | string[]>
 }
 
@@ -50,9 +55,27 @@ export function client(config: CliConfig) {
     `/api/conversations/${encodeURIComponent(key)}${suffix}`
   const turn = (id: string) => `/turns/${encodeURIComponent(id)}`
 
+  async function recoverSource(key: string, digest?: string) {
+    const query = digest ? `?sha256=${encodeURIComponent(digest)}` : ""
+    const response = await fetch(`${base}${conversation(key, `${WORKSPACE_SOURCE_CHECKPOINT}/patch`)}${query}`, {
+      headers: { authorization: `Bearer ${config.token}` }, signal: AbortSignal.timeout(15_000), redirect: "error",
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => undefined) as { error?: string } | undefined
+      throw new CliError(response.status, payload?.error ?? "request_failed")
+    }
+    const bytes = new Uint8Array(await readBoundedResponseBytes(response, SOURCE_PATCH_LIMIT, 10_000))
+    const sha256 = await sourceCheckpointSHA256(bytes)
+    if (sha256 !== response.headers.get("x-aboiteau-source-sha256") || (digest && sha256 !== digest)) throw new Error("Source checkpoint digest mismatch.")
+    return { bytes, sha256, revision: parseWorkspacePatch(bytes).revision }
+  }
+
   return {
     submit: (key: string, body: SubmitBody) => call("POST", conversation(key, "/messages"), body),
     review: (key: string) => call("GET", conversation(key, "/workspace/review")),
+    sourceCheckpoint: (key: string) => call("GET", conversation(key, WORKSPACE_SOURCE_CHECKPOINT)),
+    captureSource: (key: string) => call("POST", conversation(key, WORKSPACE_SOURCE_CHECKPOINT)),
+    recoverSource,
     revise: (key: string, body: { text: string; idempotencyKey: string; revision: WorkspaceRevisionSelection }) =>
       call("POST", conversation(key, "/messages"), body),
     turns: (key: string) => call("GET", conversation(key, "/turns")),

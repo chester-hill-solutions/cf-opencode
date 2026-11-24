@@ -19,6 +19,10 @@ exact turn ID.
   approvals to the user and use `answer` only with their decision.
 - Once the target turn finishes, use `read` with that turn ID. Report whether
   the reply is available and keep the turn ID with the result.
+- Keep a feedback outcome with each delegated turn. Record what worked or what
+  got in the way. When authorized to file feedback, file observed friction using
+  a sanitized reproduction, attach repeat cases to the existing issue, and keep
+  the report link with the private turn receipt.
 - Use `cancel` for an explicit stop request. Report confirmed interruption
   and settlement from the response.
 

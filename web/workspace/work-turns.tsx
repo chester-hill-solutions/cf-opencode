@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react"
-import { Button, Status } from "@aboiteau/ui"
+import { Status } from "@aboiteau/ui"
 import { ApiError } from "../shared/api"
-import { dateTime, errorMessage, readReply, readTurn, type ListedTurn, type TurnReply } from "./work-data"
+import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
 import { WorkTurnControls, type TurnControlContext } from "./work-turn-controls"
+import { WorkTurnReply } from "./work-turn-reply"
 
 const turnLabels: Record<ListedTurn["state"], string> = {
   queued: "Queued",
@@ -13,50 +14,6 @@ const turnLabels: Record<ListedTurn["state"], string> = {
   failed: "Failed",
   cancelled: "Cancelled",
   unknown: "Outcome unknown",
-}
-
-type ReplySource = { token: string; conversation: string }
-
-function ReplyText({ token, conversation, turnID }: ReplySource & { turnID: string }) {
-  const [{ reply, error }, setReply] = useState<{ reply: TurnReply | null; error: string }>({
-    reply: null,
-    error: "",
-  })
-  const [revision, setRevision] = useState(0)
-
-  /**
-   * @effect Read the retained snapshot when the user opens or refreshes a reply.
-   * @effect-deps token, conversation, turnID, revision
-   * @effect-side-effects One abortable GET bound to the open reply.
-   * @effect-why-not-loader The reply is requested by an inline disclosure.
-   */
-  useEffect(() => {
-    const controller = new AbortController()
-    void readReply(token, conversation, turnID, controller.signal).then(
-      (result) => {
-        if (!controller.signal.aborted) setReply({ reply: result, error: "" })
-      },
-      (cause: unknown) => {
-        if (!controller.signal.aborted) setReply((current) => ({ ...current, error: errorMessage(cause) }))
-      },
-    )
-    return () => controller.abort()
-  }, [token, conversation, turnID, revision])
-
-  return (
-    <div className="work-reply">
-      <p role="alert" className="field-error">{error}</p>
-      {reply?.available && <pre>{reply.reply}</pre>}
-      {reply && !reply.available && (
-        <p>{reply.replay === "expired" ? "No reply is currently retained." : "No reply recorded yet."}</p>
-      )}
-      {!reply && !error && <p>Reading reply…</p>}
-      <Button size="sm" variant="outline" onPress={() => {
-        setReply((current) => ({ ...current, error: "" }))
-        setRevision((current) => current + 1)
-      }}>Refresh reply</Button>
-    </div>
-  )
 }
 
 function WorkTurn({ turn, context, focusRequest }: { turn: ListedTurn; context: TurnControlContext; focusRequest?: number }) {
@@ -84,7 +41,8 @@ function WorkTurn({ turn, context, focusRequest }: { turn: ListedTurn; context: 
       {turn.state !== "queued" && (
         <details onToggle={(event) => setOpen(event.currentTarget.open)}>
           <summary>Read reply</summary>
-          {open && <ReplyText token={context.token} conversation={context.conversation} turnID={turn.id} />}
+          {open && <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
+            live={["accepted", "dispatched", "running"].includes(turn.state)} />}
         </details>
       )}
     </li>

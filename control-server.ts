@@ -63,6 +63,8 @@ import { WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-rep
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
 import { invokeWorkspacePatch, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
+import { invokeWorkspaceSourceCapture, WorkspaceSourceCaptureTimeout } from "./workspace-source-checkpoint"
+import { WORKSPACE_SOURCE_CHECKPOINT } from "./src/workspace-source-checkpoint"
 import { parseWorkspacePatchRevision } from "./src/workspace-patch"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
 import { createLifecycleGate, stopChild } from "./control-lifecycle"
@@ -196,7 +198,27 @@ const workspaceDeliveryRoutes = new Map([
   ["/workspace/publish", workspacePublishRoute],
   ["/workspace/review/patch", workspacePatchRoute],
   ["/workspace/sync", workspaceSyncRoute],
+  [WORKSPACE_SOURCE_CHECKPOINT, workspaceSourceCheckpointRoute],
 ])
+
+async function workspaceSourceCheckpointRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {
+  const headers = { "cache-control": "no-store" }
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { ...headers, allow: "POST" } })
+  // The source read has its own scratch index. A slow full archive cannot hold its lock.
+  try {
+    request.signal.throwIfAborted()
+    const body = await workspaceCheckRequest(request)
+    const workspaceRepository = host.boundReceipt(body.workspaceRepository)
+    const patch = await invokeWorkspaceSourceCapture({ workspace: WORKSPACE, workspaceRepository }, asAgentCommand)
+    host.boundReceipt(workspaceRepository)
+    return new Response(patch, { headers: { ...headers, "content-type": "application/octet-stream" } })
+  } catch (error) {
+    if (error instanceof WorkspaceSourceCaptureTimeout) return new Response(null, { status: 504, headers })
+    if (error instanceof WorkspacePatchSizeLimit) return new Response(null, { status: 413, headers })
+    if (error instanceof WorkspacePatchStale || error instanceof WorkspaceRepositoryConflictError) return new Response(null, { status: 409, headers })
+    return new Response(null, { status: 503, headers })
+  }
+}
 
 function workspaceSyncRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {
   if (request.method !== "POST") return Promise.resolve(new Response(null, { status: 405, headers: { allow: "POST" } }))

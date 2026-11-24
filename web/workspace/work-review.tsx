@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import type { WorkspaceReview, WorkspaceReviewCheck } from "../../src/workspace-review"
-import { workspacePatchFilename } from "../../src/workspace-patch"
 import { dateTime, errorMessage, readPatch, readReview } from "./work-data"
+import { savePatch } from "./save-patch"
 import { WorkSync } from "./work-sync"
 
 type ReviewSource = { token: string; conversation: string }
@@ -171,15 +171,6 @@ function ReviewBody({ token, conversation }: ReviewSource) {
       <ReviewDetails review={review} token={token} conversation={conversation} onSync={reviewSyncedHead} />
     </div>
   )
-}
-
-function savePatch(patch: Blob, commit: string) {
-  const url = URL.createObjectURL(patch)
-  const link = document.createElement("a")
-  link.href = url
-  link.download = workspacePatchFilename(commit)
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
 export function WorkReview({ token, conversation }: ReviewSource) {

@@ -28,11 +28,12 @@ export function workspacePatchHeader(repository: string, revision: WorkspacePatc
 }
 
 /** Read only the metadata as text. The Git patch itself may have non-UTF-8 bytes. */
-export function parseWorkspacePatch(bytes: Uint8Array<ArrayBuffer>): { revision: WorkspacePatchRevision; diff: Uint8Array<ArrayBuffer> } {
+export function parseWorkspacePatch(bytes: Uint8Array<ArrayBuffer>, expectedRepository?: string): { revision: WorkspacePatchRevision; diff: Uint8Array<ArrayBuffer> } {
   const end = bytes.subarray(0, WORKSPACE_PATCH_HEADER_MAX_BYTES).indexOf(10, patchTitle.length)
   const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(0, Math.max(0, end)))
   if (!header.startsWith(patchTitle) || bytes[end + 1] !== 10) throw new Error("The file has no Aboiteau patch metadata.")
-  const { base, commit, tree } = JSON.parse(header.slice(patchTitle.length)) as Record<string, unknown>
+  const { repository, base, commit, tree } = JSON.parse(header.slice(patchTitle.length)) as Record<string, unknown>
+  if (expectedRepository !== undefined && repository !== expectedRepository) throw new Error("The patch belongs to a different repository.")
   const diff = bytes.subarray(end + 2)
   if (diff.byteLength > WORKSPACE_PATCH_MAX_BYTES) throw new Error("The patch exceeds the 4 MiB size limit.")
   return { revision: parseWorkspacePatchRevision(base, commit, tree), diff }

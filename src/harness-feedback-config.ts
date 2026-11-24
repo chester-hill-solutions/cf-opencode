@@ -5,7 +5,7 @@ import { parseWorkspaceRepositorySelection } from "./workspace-repository"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
-  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "API_TOKEN" | "MCP_TOKEN" | "CHECK_COLLECTOR_TOKEN">
+  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "API_TOKEN" | "MCP_TOKEN" | "CHECK_COLLECTOR_TOKEN">
 
 export function feedbackRepository(env: FeedbackEnv) {
   const slug = env.HARNESS_FEEDBACK_REPOSITORY
@@ -26,6 +26,13 @@ export function feedbackReportToken(env: FeedbackEnv): string | undefined {
   return token
 }
 
+export function feedbackVerificationConfig(env: FeedbackEnv) {
+  const token = env.HARNESS_FEEDBACK_GITHUB_TOKEN
+  const config = feedbackRepository(env)
+  if (config && (token || env.HARNESS_FEEDBACK_PUBLIC_ISSUE_READ === "1")) return { ...config, token }
+  return undefined
+}
+
 function feedbackOrigin(value: string | undefined): string | undefined {
   try {
     const url = new URL(value ?? "")
@@ -44,6 +51,10 @@ export function feedbackRuntimeEnvironment(env: FeedbackEnv, key: string | undef
     return { HARNESS_FEEDBACK_AGENT: "1" }
   }
   return feedbackToolEnvironment(env, key)
+}
+
+export function feedbackContainerEnvironment(env: FeedbackEnv, key: string | undefined, controlToken: string | undefined) {
+  return { ...feedbackRuntimeEnvironment(env, key), ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}) }
 }
 
 function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Record<string, string> {

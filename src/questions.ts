@@ -1,4 +1,5 @@
 import { visibleFields, type Form, type FormField } from "./slack-forms"
+import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS } from "./repository-inspection"
 
 /**
  * Caller-facing pending interactions (R1-4a D4).
@@ -41,6 +42,12 @@ function permissionPrompt(permission: PendingInteractionSummary): string {
     : permission.action
 }
 
+function permissionOptions(action: string, turnID: string | undefined): string[] {
+  if (turnID && action === REPOSITORY_INSPECTION) return ["once", ALLOW_REPOSITORY_INSPECTION, "reject"]
+  if (turnID && action === "shell") return [...PERMISSION_OPTIONS, USE_REPOSITORY_TOOLS]
+  return [...PERMISSION_OPTIONS]
+}
+
 function formOptions(fields: QuestionField[]): string[] {
   const options = fields.flatMap((field) => field.options?.map((option) => option.value) ?? [])
   // A free-text question has no enumerated answer; naming its fields is more
@@ -75,7 +82,7 @@ export function projectQuestions(input: {
     id: permission.id,
     kind: "permission" as const,
     prompt: permissionPrompt(permission),
-    options: [...PERMISSION_OPTIONS],
+    options: permissionOptions(permission.action, input.turnID),
     ...turn,
   }))
   // A form id and a permission id are both runtime-owned UUIDs; a duplicate

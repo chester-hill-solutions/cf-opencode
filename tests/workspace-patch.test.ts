@@ -1,9 +1,10 @@
 import { afterEach, expect, it } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync, truncateSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { invokeWorkspacePatch, WorkspacePatchStale } from "../workspace-patch"
-import { workspacePatchHeader } from "../src/workspace-patch"
+import { parseWorkspacePatch, workspacePatchHeader } from "../src/workspace-patch"
+import { invokeWorkspaceSourceCapture } from "../workspace-source-checkpoint"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 
 const scratch: string[] = []
@@ -112,4 +113,39 @@ it("exports an empty change and rejects a request after the reviewed head moves"
 
   commitChanges(workspace)
   await expect(invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)).rejects.toBeInstanceOf(WorkspacePatchStale)
+})
+
+it("recovers the exact dirty source tree without archiving generated data or changing the live index", async () => {
+  const { workspace, checkout, workspaceRepository, base } = fixture()
+  const { commit } = commitChanges(workspace)
+  writeFileSync(join(workspace, "note.txt"), "staged edit\n")
+  git(workspace, "add", "note.txt")
+  const indexBefore = readFileSync(join(workspace, ".git", "index"))
+  writeFileSync(join(workspace, "note.txt"), "latest unstaged edit\n")
+  writeFileSync(join(workspace, ".gitignore"), "*.sqlite\n")
+  writeFileSync(join(workspace, "generated.sqlite"), "")
+  truncateSync(join(workspace, "generated.sqlite"), 20 * 1024 * 1024)
+  mkdirSync(join(workspace, ".stow"))
+  writeFileSync(join(workspace, ".stow", "runtime"), "private runtime state")
+  writeFileSync(join(workspace, ".git/info/exclude"), "local-only\n")
+  writeFileSync(join(workspace, "local-only"), "excluded by this checkout\n")
+  writeFileSync(join(workspace, "migration.sql"), "CREATE TABLE directory (id integer);\n")
+
+  const bytes = await invokeWorkspaceSourceCapture({ workspace, workspaceRepository }, command => command)
+  const { revision } = parseWorkspacePatch(bytes)
+  expect(revision).toMatchObject({ base })
+  expect(revision.commit).not.toBe(commit)
+  expect(readFileSync(join(workspace, ".git", "index"))).toEqual(indexBefore)
+  expect(git(workspace, "rev-parse", "HEAD")).toBe(commit)
+
+  const file = join(directory(), "source.patch")
+  writeFileSync(file, bytes)
+  const applied = Bun.spawnSync([process.execPath, applyScript, file, checkout])
+  expect(applied.stderr.toString()).toBe("")
+  expect(applied.exitCode).toBe(0)
+  expect(git(checkout, "write-tree")).toBe(revision.tree)
+  expect(readFileSync(join(checkout, "note.txt"), "utf8")).toBe("latest unstaged edit\n")
+  expect(readFileSync(join(checkout, "migration.sql"), "utf8")).toContain("CREATE TABLE directory")
+  expect(readFileSync(join(checkout, "data.bin"))).toEqual(Buffer.from([0, 255, 2, 227]))
+  for (const excluded of ["generated.sqlite", ".stow", "local-only"]) expect(existsSync(join(checkout, excluded))).toBe(false)
 })

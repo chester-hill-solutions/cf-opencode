@@ -394,7 +394,7 @@ export class ConversationRecoveryActions {
     await txn.delete("lifecycleJobsSealed")
     if (!state) return
     if (!state.lifecycleJobsSealed && !state.closedTurn) return
-    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined })
+    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined, settlementProgress: undefined })
   }
 
   async runAction<T>(operation: () => Promise<T>): Promise<T> {

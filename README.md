@@ -213,6 +213,7 @@ only the public HTTP surface; set `CF_OPENCODE_URL` and `API_TOKEN`.
 
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
+bun run cli -- submit --conversation demo --file ./work-order.md --model opencode/deepseek-v4.1-flash --key review-1
 bun run cli -- turns  --conversation demo
 bun run cli -- wait   --conversation demo --turn turn_…
 bun run cli -- read   --conversation demo --turn turn_…
@@ -222,6 +223,11 @@ bun run cli -- answer --conversation demo --question <id> --decision once
 ```
 
 Output is JSON on stdout; a contract error exits non-zero with its status and code.
+Submit exactly one of `--text` and `--file`. `--model` applies to a new queued
+turn. That turn's receipt records the requested model and the model applied
+before dispatch. An unavailable model fails the queued turn before inference.
+An existing key replays the same work order and model. To choose a different
+model after a failure, submit with a new key.
 
 ### Browser workspace
 

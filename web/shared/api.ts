@@ -17,7 +17,7 @@ export function rememberToken(token: string): boolean {
   }
 }
 
-type ApiOptions = { method?: string; body?: unknown; signal?: AbortSignal }
+type ApiOptions = { method?: string; body?: unknown; signal?: AbortSignal; headers?: Headers }
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
@@ -25,9 +25,12 @@ export class ApiError extends Error {
 
 function requestOptions(token: string, init?: ApiOptions): RequestInit {
   const { method, body, signal } = init ?? {}
+  const headers = new Headers(init?.headers)
+  headers.set("authorization", "Bearer " + token)
+  if (body !== undefined) headers.set("content-type", "application/json")
   return {
     method: method ?? (body === undefined ? "GET" : "POST"),
-    headers: { authorization: "Bearer " + token, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ?? AbortSignal.timeout(60000),
     cache: "no-store",
@@ -43,7 +46,7 @@ async function responseError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, typeof detail === "string" ? detail : `Request failed (${response.status}). Try again.`)
 }
 
-async function apiResponse(token: string, path: string, init?: ApiOptions): Promise<Response> {
+export async function apiResponse(token: string, path: string, init?: ApiOptions): Promise<Response> {
   let response: Response
   try {
     response = await fetch(path, requestOptions(token, init))

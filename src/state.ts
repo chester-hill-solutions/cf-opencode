@@ -540,6 +540,20 @@ export class ConversationStore {
       : { next: { ...state, queue: (state.queue ?? []).slice(1), ...((state.queue?.length ?? 0) === 1 && state.phase === "queued" ? { phase: "idle" as const } : {}) }, result: true })
   }
 
+  /** Keep the idempotency receipt when a claimed head exhausts its startup retries. */
+  async failQueueHead(id: string, error: string, reason: import("./turns").AdmissionFailure): Promise<boolean> {
+    return this.transact((state) => {
+      const head = state.queue?.[0]
+      if (head?.id !== id || state.phase !== "admitting") return { result: false }
+      const next: ConversationState = { ...withoutQueueEntry(state, 0),
+        phase: state.queue && state.queue.length > 1 ? "queued" : "idle", lastTurnError: error }
+      const moved = head.turnID ? transitionedTurn(next, head.turnID, {
+        state: "failed", finishedAt: Date.now(), admissionFailure: reason,
+      }) : undefined
+      return { next: moved?.next ?? next, result: true }
+    })
+  }
+
   async clearQueue(): Promise<void> {
     await this.transact((state) => ({ next: { ...state, ...cancelWaitingTurns(state), queue: [] }, result: undefined }))
   }

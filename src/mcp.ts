@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/server"
 import type { Env } from "./env"
 import { conversationStub, KEY_PATTERN } from "./worker-routes"
 import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
+import { waitCanReturn, type WorkAttention } from "./work-progress"
 
 /**
  * R1-4e: an opt-in MCP connector so another agent can offload a turn here.
@@ -71,13 +72,10 @@ function structured(payload: unknown) {
   }
 }
 
-const TERMINAL = ["completed", "failed", "cancelled", "unknown"]
-
 /** Bounded polling; recursion keeps the wait out of a loop the auditor rejects. */
 async function waitForTurn(env: Env, key: string, turnID: string, deadline: number): Promise<unknown> {
-  const status = await call(env, key, `/turns/${encodeURIComponent(turnID)}`) as { turn?: { state?: string } }
-  const state = status.turn?.state
-  if (state && TERMINAL.includes(state)) return { ...status, timedOut: false }
+  const status = await call(env, key, `/turns/${encodeURIComponent(turnID)}`) as { turn?: { state?: string; attention?: WorkAttention | null } }
+  if (waitCanReturn(status.turn)) return { ...status, timedOut: false }
   if (Date.now() >= deadline) return { ...status, timedOut: true }
   await new Promise((resolve) => setTimeout(resolve, 1000))
   return waitForTurn(env, key, turnID, deadline)
@@ -109,6 +107,7 @@ function server(): McpServer {
       idempotencyKey: z.string().min(1).max(128).optional(),
       delivery: z.enum(["queue", "steer", "interrupt"]).optional(),
       replaceQueue: z.boolean().optional(),
+      model: z.string().max(192).optional().describe("Optional provider/model for this queued turn"),
     }),
     outputSchema: TURN_ENVELOPE,
   }, async (input) => structured(await call(env, input.conversation, "/message", input)))
@@ -122,7 +121,7 @@ function server(): McpServer {
 
   mcp.registerTool("wait", {
     title: "Wait for a turn",
-    description: "Poll status for up to 45 seconds. Returns the last status and whether the wait timed out.",
+    description: "Poll for up to 45 seconds. Returns when the turn ends or needs approval or settlement help.",
     inputSchema: z.object({
       conversation,
       turn,
@@ -160,13 +159,14 @@ function server(): McpServer {
     inputSchema: z.object({
       conversation,
       questionID: z.string().min(1),
-      decision: z.enum(["once", "always", "reject"]).optional(),
+      turn: turn.optional(),
+      decision: z.enum(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools"]).optional(),
       answer: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
     }),
     outputSchema: ACK,
   }, async (input) => {
-    const body = input.decision ? { decision: input.decision } : { answer: input.answer }
-    return structured(await call(env, input.conversation, `/questions/${encodeURIComponent(input.questionID)}`, body))
+    const answer = input.decision ? { decision: input.decision } : { answer: input.answer }
+    return structured(await call(env, input.conversation, `/questions/${encodeURIComponent(input.questionID)}`, { ...answer, turnID: input.turn }))
   })
 
   return mcp

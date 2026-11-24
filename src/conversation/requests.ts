@@ -12,6 +12,8 @@ export interface MessageRequest {
   idempotencyKey?: string
   /** Parsed only on the revision admission path. */
   revision?: unknown
+  /** Optional model for a new queued turn. Validated at HTTP or MCP admission. */
+  model?: unknown
 }
 
 export interface SlackEventRequest {

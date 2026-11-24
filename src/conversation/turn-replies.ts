@@ -1,6 +1,7 @@
-import type { ConversationStore, QueuedMessage } from "../state"
-import { publicTurn, turnByID, type TurnRecord } from "../turns"
-import { turnProgress } from "../work-progress"
+import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
+import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
+import { settlementStatus, turnAttention, turnProgress } from "../work-progress"
+import { WORK_REPLY_CURSOR_HEADER } from "../events"
 import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
 import { turnList } from "./turn-list"
@@ -45,15 +46,20 @@ export function queuedEntryReceipt(entry: QueuedEntry | undefined): Record<strin
 /** A repeated key answers with the turn it already started. */
 export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord): Promise<Response> {
   const state = await store.get()
+  const current = turnByID(state, turn.id)
+  if (turn.state === "accepted" && (!current || current.state === "accepted")) {
+    return Response.json({ ok: false, error: "admission_in_progress" }, { status: 409 })
+  }
   const queue = state.queue ?? []
-  const entry = queuedEntry(queue, (candidate) => candidate.id === turn.queueID)
+  const observed = reconcileLostQueueTurn(state, current ?? turn)
+  const entry = queuedEntry(queue, (candidate) => candidate.id === observed.queueID)
   return Response.json({
     ok: true,
     replayed: true,
     duplicate: true,
-    sessionID: turn.sessionID ?? state.sessionID,
+    sessionID: observed.sessionID ?? state.sessionID,
     ...queuedEntryReceipt(entry),
-    turn: publicTurn(turn, { activeReservationID: state.budgetReservation?.reservationID }),
+    turn: publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID }),
   })
 }
 
@@ -121,7 +127,9 @@ export async function cancelTurn(
 export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
   const turn = await store.getTurn(turnID)
   if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const latest = (await store.eventsAfter(0)).reverse().find(({ event }) =>
+  const events = await store.eventsAfter(0)
+  const cursor = events.at(-1)?.seq ?? 0
+  const latest = events.reverse().find(({ event }) =>
     event.turnID === turnID && event.type === "assistant")?.event
   const reply = latest?.type === "assistant" ? latest.text : ""
   const available = reply.length > 0
@@ -129,7 +137,7 @@ export async function turnReplyReceipt(store: ConversationStore, turnID: string)
     available,
     reply,
     replay: available ? "retained" : turn.startedAt ? "expired" : "none",
-  })
+  }, { headers: { [WORK_REPLY_CURSOR_HEADER]: String(cursor), "cache-control": "no-store" } })
 }
 
 function replyTarget(pathname: string): string | undefined {
@@ -199,13 +207,34 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string)
   }
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
   const state = await store.get()
-  const turn = turnByID(state, id)
-  if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const stored = turnByID(state, id)
+  if (!stored) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const turn = reconcileLostQueueTurn(state, stored)
   return Response.json({
     turn: {
-      ...publicTurn(turn, { activeReservationID: state.budgetReservation?.reservationID }),
+      ...publicTurn(turn, {
+        activeReservationID: state.budgetReservation?.reservationID,
+        ...completionOption(state, turn),
+      }),
       progress: turnProgress(state, turn),
+      attention: turnAttention(state, turn),
+      settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
       output: await turnOutput(store, turn),
     },
   })
+}
+
+/** Completion evidence belongs only to the turn it names. */
+function completionOption(
+  state: ConversationState,
+  turn: TurnRecord,
+): { completion?: { at: number; outcome: "completed" | "failed" } } {
+  const completion = state.turnCompletion
+  if (!completion || completion.turnID !== turn.id) return {}
+  return { completion: { at: completion.at, outcome: completion.outcome } }
+}
+
+/** Settlement belongs to the reservation owner, not to every retained turn. */
+function ownsSettlement(state: ConversationState, turn: TurnRecord): boolean {
+  return Boolean(turn.reservationID && turn.reservationID === state.budgetReservation?.reservationID)
 }

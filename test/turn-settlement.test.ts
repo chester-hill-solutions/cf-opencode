@@ -24,10 +24,15 @@ interface Message {
   error?: { message: string }
 }
 
+function countPrompt(counters?: { prompts: number }): void {
+  if (counters) counters.prompts++
+}
+
 function fakeContainer(options: {
   beforePrompt: Message[]
   afterPrompt: () => Message[]
   checkpoints?: { count: number }
+  counters?: { prompts: number }
   logOptions?: (messages: readonly Message[]) => UsageLogOptions
 }) {
   let prompted = false
@@ -55,6 +60,7 @@ function fakeContainer(options: {
       if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
       if (url.pathname === "/api/session/ses_1/prompt") {
         prompted = true
+        countPrompt(options.counters)
         return json({ data: {} })
       }
       if (url.pathname === "/api/session/ses_1/context") {
@@ -80,6 +86,28 @@ async function state(instance: { fetch(request: Request): Promise<Response> }) {
     budgetReservation?: unknown
     settlementError?: string
   }
+}
+
+interface TurnsView {
+  phase: string
+  queueDepth: number
+  settlementBlocked: boolean
+  settlement: { state: string; attempts: number; nextRetryAt: number | null; hold: boolean } | null
+  lastProgress: { kind: string; observedAt: number | null } | null
+  attention: string | null
+  turns: Array<{
+    id: string
+    state: string
+    accounting: { state: string }
+    finishedAt?: string
+    queuePosition: number | null
+  }>
+}
+
+async function turns(instance: { fetch(request: Request): Promise<Response> }): Promise<TurnsView> {
+  const response = await instance.fetch(new Request("https://conversation/turns"))
+  expect(response.status).toBe(200)
+  return (await response.json()) as TurnsView
 }
 
 const user = (id: string, text: string): Message => ({
@@ -618,5 +646,139 @@ describe("turn settlement", () => {
     expect(result.budgetReservation).toBeDefined()
     expect(result.settlementError).toContain("current-turn assistant usage")
     expect(usage).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
+  })
+
+  it("reports a completed turn while its usage acknowledgment is missing", async () => {
+    const settings = env.SETTINGS.getByName("global")
+    await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
+    await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
+
+    const stub = env.CONVERSATION.getByName("C1:completed-unsettled")
+    const result = await runInDurableObject(stub, async (instance, runtime) => {
+      const counters = { prompts: 0 }
+      let execution: UsageLogOptions["execution"] = "running"
+      let messages: Message[] = [user("u0", "start")]
+      instance.transport = fakeContainer({
+        beforePrompt: [user("u0", "start")],
+        afterPrompt: () => messages,
+        counters,
+        logOptions: () => ({ execution }),
+      })
+      const send = async (text: string) => {
+        const response = await instance.fetch(new Request("https://conversation/message", {
+          method: "POST", body: JSON.stringify({ text }),
+        }))
+        await response.text()
+        return response.status
+      }
+
+      expect(await send("first")).toBe(200)
+      const now = Date.now()
+      messages = [
+        ...messages,
+        user("u1", "first"),
+        { ...assistant("a1", "first answer"), time: { created: now - 1, completed: now }, cost: 0.25 },
+      ]
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const paused = await state(instance)
+      const pausedTurns = await turns(instance)
+
+      expect(await send("second")).toBe(202)
+      const queuedTurns = await turns(instance)
+
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const promptsAfterRetry = counters.prompts
+      const retriedTurns = await turns(instance)
+
+      // The runtime eventually wrote the execution terminal for the same step.
+      execution = "succeeded"
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const settledTurns = await turns(instance)
+
+      messages = [...messages, user("u2", "second")]
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      const dispatchedTurns = await turns(instance)
+      return { counters, promptsAfterRetry, paused, pausedTurns, queuedTurns, retriedTurns, settledTurns, dispatchedTurns }
+    })
+
+    expect(result.paused.phase).toBe("settling")
+    expect(result.paused.settlementError).toContain("terminal assistant usage")
+    expect(result.paused.budgetReservation).toBeDefined()
+
+    expect(result.pausedTurns.lastProgress).toMatchObject({ kind: "completed_unsettled" })
+    expect(result.pausedTurns.attention).toBe("settlement")
+    expect(result.pausedTurns.settlement).toMatchObject({ state: "progressing", hold: true })
+    expect(result.pausedTurns.settlement?.nextRetryAt).toBeGreaterThan(Date.now() - 60_000)
+    expect(result.pausedTurns.turns[0]).toMatchObject({
+      state: "completed",
+      accounting: { state: "held" },
+      finishedAt: expect.any(String),
+      queuePosition: null,
+    })
+
+    expect(result.queuedTurns.queueDepth).toBe(1)
+    expect(result.queuedTurns.turns[0]).toMatchObject({ state: "queued", queuePosition: 1 })
+
+    // A retry collects the same evidence; it must not resend the prompt.
+    expect(result.promptsAfterRetry).toBe(1)
+    expect(result.retriedTurns.settlement?.attempts).toBeGreaterThan(
+      result.pausedTurns.settlement?.attempts ?? 0,
+    )
+
+    expect(result.settledTurns.phase).toBe("idle")
+    expect(result.settledTurns.settlement).toBeNull()
+    expect(result.settledTurns.settlementBlocked).toBe(false)
+    expect(result.settledTurns.queueDepth).toBe(1)
+    const firstTurn = result.settledTurns.turns.find((turn) => turn.id !== result.settledTurns.turns[0]?.id)
+    expect(firstTurn).toMatchObject({ state: "completed", accounting: { state: "settled" } })
+
+    expect(result.counters.prompts).toBe(2)
+    expect(result.dispatchedTurns.phase).toBe("running")
+    expect(result.dispatchedTurns.queueDepth).toBe(0)
+  })
+
+  it("marks an exhausted settlement as needing an operator after the stall ceiling", async () => {
+    const settings = env.SETTINGS.getByName("global")
+    await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
+    await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
+
+    const stub = env.CONVERSATION.getByName("C1:settlement-exhausted")
+    const result = await runInDurableObject(stub, async (instance, runtime) => {
+      const messages: Message[] = [user("u0", "start")]
+      instance.transport = fakeContainer({
+        beforePrompt: [user("u0", "start")],
+        afterPrompt: () => messages,
+        logOptions: () => ({ execution: "running" }),
+      })
+      const response = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "first" }),
+      }))
+      await response.text()
+      const now = Date.now()
+      messages.push(
+        user("u1", "first"),
+        { ...assistant("a1", "first answer"), time: { created: now - 1, completed: now }, cost: 0.25 },
+      )
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const saved = await runtime.storage.get<Record<string, unknown>>("state")
+      await runtime.storage.put("state", { ...saved, runStartedAt: Date.now() - 61 * 60_000 })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      return { current: await state(instance), turns: await turns(instance) }
+    })
+    const usage = await (await settings.fetch("https://settings/usage/today")).json() as {
+      reservedUSD?: number
+    }
+
+    expect(result.current.phase).toBe("idle")
+    expect(result.current.budgetReservation).toBeDefined()
+    expect(result.current.settlementError).toContain("terminal assistant usage")
+    expect(result.turns.settlement).toMatchObject({
+      state: "needs_operator",
+      hold: true,
+      nextRetryAt: null,
+    })
+    expect(result.turns.lastProgress).toMatchObject({ kind: "completed_unsettled" })
+    expect(result.turns.turns[0]).toMatchObject({ state: "completed", accounting: { state: "held" } })
+    expect(usage.reservedUSD).toBe(0.1)
   })
 })

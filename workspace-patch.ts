@@ -15,7 +15,7 @@ type PatchExport = { workspace: string; workspaceRepository: WorkspaceRepository
 export class WorkspacePatchStale extends Error {}
 export class WorkspacePatchSizeLimit extends Error {}
 
-async function readBytes(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+export async function readPatchBytes(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array<ArrayBuffer>> {
   const parts: Uint8Array[] = []
   let size = 0
   for await (const chunk of stream) {
@@ -37,7 +37,7 @@ export async function patchGit(root: string, args: string[], options: {
     stdout: "pipe", stderr: "ignore", signal: AbortSignal.timeout(8_000),
   })
   try {
-    const output = await readBytes(child.stdout, options.limit ?? 16_384)
+    const output = await readPatchBytes(child.stdout, options.limit ?? 16_384)
     if (await child.exited !== 0) throw new Error(`Git ${args[0]} failed.`)
     return output
   } finally {
@@ -88,7 +88,7 @@ export async function invokeWorkspacePatch(input: PatchExport, agentCommand: (ar
     detached: true, signal: AbortSignal.timeout(28_000),
   })
   try {
-    const diff = await readBytes(child.stdout, WORKSPACE_PATCH_MAX_BYTES)
+    const diff = await readPatchBytes(child.stdout, WORKSPACE_PATCH_MAX_BYTES)
     const exit = await child.exited
     if (exit === 2) throw new WorkspacePatchStale()
     if (exit === 3) throw new WorkspacePatchSizeLimit()
@@ -102,7 +102,7 @@ export async function invokeWorkspacePatch(input: PatchExport, agentCommand: (ar
 
 if (import.meta.main && process.argv[2] === "--agent-read") {
   try {
-    const input = JSON.parse(new TextDecoder().decode(await readBytes(Bun.stdin.stream(), 4096))) as PatchExport
+    const input = JSON.parse(new TextDecoder().decode(await readPatchBytes(Bun.stdin.stream(), 4096))) as PatchExport
     const { base, commit, tree } = input.revision
     const diff = await readWorkspacePatch({
       workspace: input.workspace, workspaceRepository: parseWorkspaceRepositoryReceipt(input.workspaceRepository),

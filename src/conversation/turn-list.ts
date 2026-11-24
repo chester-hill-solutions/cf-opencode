@@ -1,6 +1,7 @@
 import type { ConversationState } from "../conversation-state"
-import { publicTurn } from "../turns"
+import { publicTurn, reconcileLostQueueTurn } from "../turns"
 import { conversationProgress } from "../work-progress"
+import { sourceCheckpointStatus } from "./source-checkpoint"
 
 const RECENT_TURNS = 20
 
@@ -9,28 +10,38 @@ function listedTurns(state: ConversationState, queue: NonNullable<ConversationSt
   const positions = new Map(queue.map((entry, index) => [entry.turnID, index + 1]))
   const records = state.turns ?? []
   const recent = new Set(records.slice(-RECENT_TURNS).map((turn) => turn.id))
+  const completion = state.turnCompletion
   return records.filter(({ id }) => recent.has(id) || id === state.turnID || positions.has(id))
     .reverse()
     .map((turn) => ({
-      ...publicTurn(turn, { activeReservationID: state.budgetReservation?.reservationID }),
+      ...publicTurn(reconcileLostQueueTurn(state, turn), {
+        activeReservationID: state.budgetReservation?.reservationID,
+        ...(completion?.turnID === turn.id
+          ? { completion: { at: completion.at, outcome: completion.outcome } }
+          : {}),
+      }),
       queuePosition: positions.get(turn.id) ?? null,
     }))
 }
 
 /** A bounded view of work from one stored state record. */
 export function turnList(state: ConversationState) {
-  const queue = state.queue ?? []
   return {
     phase: state.phase ?? "idle",
     activeTurnID: state.turnID ?? null,
-    queueDepth: queue.length,
+    queueDepth: (state.queue ?? []).length,
     settlementBlocked: Boolean(state.settlementError && state.budgetReservation),
     checkpointAt: state.checkpointManifest?.createdAt ?? null,
+    sourceRecovery: sourceCheckpointStatus(state),
     sessionID: state.sessionID ?? null,
-    slackConnected: Boolean(state.slack || state.slackEngaged || state.transport === "slack"),
+    slackConnected: slackConnected(state),
     ...conversationProgress(state),
-    turns: listedTurns(state, queue),
+    turns: listedTurns(state, state.queue ?? []),
   }
+}
+
+function slackConnected(state: ConversationState): boolean {
+  return Boolean(state.slack || state.slackEngaged || state.transport === "slack")
 }
 
 export type ConversationTurnList = ReturnType<typeof turnList>

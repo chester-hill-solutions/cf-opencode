@@ -48,6 +48,7 @@ COPY workspace-repository.ts ./workspace-repository.ts
 COPY workspace-sync.ts ./workspace-sync.ts
 COPY workspace-check-snapshot.ts ./workspace-check-snapshot.ts
 COPY workspace-patch.ts ./workspace-patch.ts
+COPY workspace-source-checkpoint.ts ./workspace-source-checkpoint.ts
 COPY runtime/opencode/package.json runtime/opencode/bun.lock ./runtime/opencode/
 # Install and prune in one layer: a later RUN cannot shrink an earlier layer, and
 # Bun hardlinks node_modules to its install cache. Removing the cache here leaves
@@ -64,6 +65,7 @@ RUN cd /app/runtime/opencode \
     && rm -rf /root/.bun/install/cache /root/.bun/install/global
 COPY runtime/opencode/server.ts runtime/opencode/options.ts ./runtime/opencode/
 COPY runtime/opencode/harness-feedback ./runtime/opencode/harness-feedback
+COPY runtime/opencode/repository-inspection/server.ts runtime/opencode/repository-inspection/files.ts ./runtime/opencode/repository-inspection/
 # The whole tree: the control server's imports are transitive, and a fixed file
 # list ships an image that cannot resolve a newly imported module.
 COPY src ./src

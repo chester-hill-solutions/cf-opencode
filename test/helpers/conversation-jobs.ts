@@ -1,7 +1,8 @@
 import type { ConversationState } from "../../src/state"
 import { isContainerIdleRecord } from "../../src/conversation/idle-state"
+import type { ConversationJobKind } from "../../src/conversation/jobs"
 
-export type ConversationJobID = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "reply:deliver" | "automation:run"
+export type ConversationJobID = ConversationJobKind
 
 /** Test-only clock seam: advance named conversation jobs, never every future job. */
 export async function makeConversationJobsDue(

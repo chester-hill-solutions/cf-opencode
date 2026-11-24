@@ -5,7 +5,7 @@ import {
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
 
-export type ConversationJobKind = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "check:notify" | "reply:deliver" | "workspace:sync" | "automation:run" | "github-review:run"
+export type ConversationJobKind = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "check:notify" | "reply:deliver" | "workspace:sync" | "automation:run" | "github-review:run" | "harness-feedback:verify"
 
 export interface ConversationJobPayload {
   idleID?: string
@@ -39,6 +39,7 @@ export interface ConversationJobHandlers {
   workspaceSync?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   automationRun?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   githubReviewRun?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
+  harnessFeedbackVerify?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   onJobError(kind: ConversationJobKind, payload: ConversationJobPayload, error: unknown): Promise<LifecycleJobOutcome>
   onMemoryLimit(context: MemoryLimitContext): Promise<void>
 }
@@ -56,6 +57,7 @@ const JOBS = {
   "workspace:sync": { id: "workspace:sync", fn: "workspaceSync" },
   "automation:run": { id: "automation:run", fn: "automationRun" },
   "github-review:run": { id: "github-review:run", fn: "githubReviewRun" },
+  "harness-feedback:verify": { id: "harness-feedback:verify", fn: "harnessFeedbackVerify" },
 } as const satisfies Record<ConversationJobKind, { id: string; fn: keyof ConversationJobHandlers }>
 
 const KIND_BY_FUNCTION = new Map<string, ConversationJobKind>(Object.entries(JOBS).map(([kind, value]) => [value.fn, kind as ConversationJobKind]))

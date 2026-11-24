@@ -7,6 +7,8 @@
  * through the Slack approval buttons. Destructive commands are denied outright.
  */
 
+import { REPOSITORY_INSPECTION } from "./repository-inspection"
+
 export type PermissionEffect = "allow" | "ask" | "deny"
 
 export interface PermissionRule {
@@ -125,6 +127,7 @@ export function buildPermissionRules(
     // `read /** ask` makes the outside-workspace default explicit instead of
     // relying on the upstream pass-through, matching the edit baseline.
     { action: "shell", resource: "*", effect: "ask" },
+    { action: REPOSITORY_INSPECTION, resource: "*", effect: "ask" },
     { action: "edit", resource: "/**", effect: "ask" },
     { action: "read", resource: "/**", effect: "ask" },
     { action: "read", resource: `${workspace}/**`, effect: "allow" },

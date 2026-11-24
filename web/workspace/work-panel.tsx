@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
-import { dateTime, errorMessage, readWork } from "./work-data"
+import type { SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
+import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
+import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"
 import { WorkQuestions } from "./work-questions"
 import { WorkReview } from "./work-review"
@@ -93,7 +95,7 @@ function WorkSummary({ work }: { work: ConversationTurnList }) {
         <div><dt>Queued requests</dt><dd>{work.queueDepth}</dd></div>
         <div><dt>Pending approvals</dt><dd>{work.pendingApprovals}</dd></div>
         <div>
-          <dt>Last checkpoint</dt>
+          <dt>Last full checkpoint</dt>
           <dd>{work.checkpointAt === null ? "Not recorded" : dateTime(work.checkpointAt)}</dd>
         </div>
       </dl>
@@ -103,6 +105,51 @@ function WorkSummary({ work }: { work: ConversationTurnList }) {
     </>
   )
 }
+
+type RecoverySource = { token: string; conversation: string }
+
+function DownloadSource({ source, token, conversation }: RecoverySource & { source: SourceCheckpointReceipt }) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState("")
+
+  async function download() {
+    setPending(true)
+    setError("")
+    try {
+      savePatch(await readCheckpointPatch(token, conversation, source), source.commit)
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally { setPending(false) }
+  }
+  return (
+    <div className="work-actions">
+      <Button size="sm" variant="outline" pending={pending} pendingLabel="Downloading source…" onPress={download}>Download checkpoint source</Button>
+      {error && <p role="alert" className="field-error">{error}</p>}
+    </div>
+  )
+}
+
+function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
+  if (!recovery) return null
+  const { source, sourceFailure, workspaceFailure, activityAfterCapture } = recovery
+  if (!source && !sourceFailure && !workspaceFailure) return null
+  return (
+    <>
+      <dl className="inspection-grid">
+        {source ? <>
+          <div><dt>Verified source checkpoint</dt><dd>{dateTime(source.capturedAt)}</dd></div>
+          <div><dt>Required base commit</dt><dd><code>{source.base}</code></dd></div>
+        </> : <div><dt>Verified source checkpoint</dt><dd>Unavailable</dd></div>}
+        {activityAfterCapture && <div><dt>Source coverage</dt><dd>Turn activity was recorded after this checkpoint.</dd></div>}
+        {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureLabel[sourceFailure.reason]}</dd></div>}
+        {workspaceFailure && <div><dt>Full checkpoint failure phase</dt><dd>{workspaceFailure.phase} · {checkpointFailureLabel[workspaceFailure.reason]}</dd></div>}
+      </dl>
+      {source && <DownloadSource key={`${conversation}:${source.sha256}`} token={token} conversation={conversation} source={source} />}
+    </>
+  )
+}
+
+const checkpointFailureLabel = { timeout: "Timed out", unavailable: "Unavailable", size_limit: "Size limit exceeded" }
 
 interface WorkPanelProps {
   token: string
@@ -167,6 +214,7 @@ export function WorkPanel({ token, conversation, fresh, onAccepted, onClose }: W
       {work && (
         <>
           <WorkSummary work={work} />
+          <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />
           <WorkAttention work={work} token={token} conversation={conversation} refresh={refresh} />
         </>
       )}

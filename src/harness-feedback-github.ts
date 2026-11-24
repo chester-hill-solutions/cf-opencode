@@ -1,5 +1,6 @@
 import { HARNESS_FEEDBACK_LABEL, HARNESS_FEEDBACK_READY, type HarnessFeedbackReport } from "./harness-feedback-contract"
 import { readBoundedJsonResponse } from "./http-json"
+import { retryAfterSeconds } from "./backoff"
 import { z } from "zod"
 
 const issueLabels = z.array(z.object({ name: z.string() })).max(100)
@@ -48,12 +49,12 @@ function issueBody(report: HarnessFeedbackReport, fingerprint: string): string {
 
 export type IssueWrite = { status: "created"; receipt: FeedbackIssueReceipt } | { status: "rejected" | "unknown" }
 
-function githubRequest(repository: string, token: string, path: string, body?: unknown): Request {
+function githubRequest(repository: string, token: string | undefined, path: string, body?: unknown): Request {
   return new Request(`https://api.github.com/repos/${new URL(repository).pathname.slice(1)}/issues${path}`, {
-    headers: { accept: "application/vnd.github+json", authorization: `Bearer ${token}`,
+    headers: { accept: "application/vnd.github+json", ...(token ? { authorization: `Bearer ${token}` } : {}),
       "user-agent": "Aboiteau-Harness-Feedback", "x-github-api-version": "2022-11-28",
       ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    redirect: "manual", signal: AbortSignal.timeout(5_000),
+    redirect: "manual", signal: AbortSignal.timeout(body === undefined ? 2_500 : 5_000),
     ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
   })
 }
@@ -81,17 +82,38 @@ export async function createFeedbackIssue(
 
 /** Confirm the approval still describes the current issue before queuing work. */
 export async function currentFeedbackApproval(
-  repository: string, token: string, approval: FeedbackApproval,
-): Promise<"active" | "stale" | "unavailable"> {
+  repository: string, token: string | undefined, approval: FeedbackApproval,
+): Promise<FeedbackLookup> {
   try {
     const response = await fetch(githubRequest(repository, token, `/${approval.issue.number}`))
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
-      return "unavailable"
+      return lookupFailure(response)
     }
-    const parsed = issueDetails.safeParse(await readBoundedJsonResponse(response, 64_000, 5_000))
+    const parsed = issueDetails.safeParse(await readBoundedJsonResponse(response, 64_000, 2_000))
     if (!parsed.success || !isApproved(parsed.data, repository)) return "stale"
     const { title, body, number } = approval.issue
     return parsed.data.title === title && parsed.data.body === body && parsed.data.number === number ? "active" : "stale"
-  } catch { return "unavailable" }
+  } catch { return { retryAfterMs: 2_000 } }
+}
+
+export type FeedbackLookup = "active" | "stale" | "unavailable" | { retryAfterMs: number; status?: number }
+
+function lookupFailure(response: Response): FeedbackLookup {
+  const { status, headers } = response
+  if (status >= 500 || status === 408) return { retryAfterMs: Math.max(2_000, retryAfterSeconds(headers.get("retry-after"), 7_200) * 1_000), status }
+  return rateLimitFailure(status, headers)
+}
+
+function rateLimitFailure(status: number, headers: Headers): FeedbackLookup {
+  const after = headers.get("retry-after")
+  const exhausted = headers.get("x-ratelimit-remaining") === "0"
+  if (status !== 429 && !(status === 403 && (after || exhausted))) return "unavailable"
+  const delay = retryDelay(headers, after, exhausted)
+  return { retryAfterMs: Number.isFinite(delay) && delay > 0 ? delay : 60_000, status }
+}
+
+function retryDelay(headers: Headers, after: string | null, exhausted: boolean): number {
+  const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1_000 - Date.now() : 0
+  return Math.max(reset, after ? retryAfterSeconds(after, 7_200) * 1_000 : 0)
 }

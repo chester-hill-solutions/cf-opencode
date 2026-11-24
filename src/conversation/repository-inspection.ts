@@ -1,0 +1,108 @@
+import {
+  ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest,
+  type RepositoryInspectionGrant, type RepositoryInspectionUse, type RepositoryPermissionSummary,
+} from "../repository-inspection"
+import type { ConversationState, ConversationStore } from "../state"
+import type { makeClient } from "../opencode"
+import { turnByID } from "../turns"
+
+type Client = ReturnType<typeof makeClient>
+type Owner = { sessionID: string; turnID: string }
+export type RepositoryInspectionDecision = typeof ALLOW_REPOSITORY_INSPECTION | typeof USE_REPOSITORY_TOOLS
+const grantLifetimeMs = 30 * 60_000
+const maxAuditedReads = 200
+
+interface InspectionPorts {
+  store: Pick<ConversationStore, "get" | "transitionTurn" | "clearPermission">
+  withClient<T>(task: (client: Client) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+  withAdmissionLock<T>(task: () => Promise<T>): Promise<T>
+  hasPendingRuntimeUpgrade(): Promise<boolean>
+}
+
+function inspectionOwner(state: ConversationState, owner: Owner) {
+  if (state.phase !== "running" || state.turnID !== owner.turnID || state.sessionID !== owner.sessionID) return undefined
+  const binding = state.workspaceRepository
+  const turn = turnByID(state, owner.turnID)
+  return binding?.status === "bound" && turn?.state === "running" && !turn.cancellation?.requested ? { binding, turn } : undefined
+}
+
+function activeGrant(grant: RepositoryInspectionGrant | undefined, bindingID: string, sessionID: string, now: number) {
+  return grant?.bindingID === bindingID && grant.sessionID === sessionID && grant.expiresAt > now ? grant : undefined
+}
+
+function refusal(error: string): Response { return Response.json({ error }, { status: 409 }) }
+
+function authorizeUse(grant: RepositoryInspectionGrant, request: RepositoryPermissionSummary): RepositoryInspectionUse | undefined {
+  const inspection = repositoryInspectionRequest(request)
+  if (!inspection || grant.expiresAt <= Date.now()) return undefined
+  const prior = grant.uses.find(use => use.requestID === request.id)
+  if (prior) return prior.operation === inspection.operation && prior.path === inspection.path ? prior : undefined
+  return grant.uses.length < maxAuditedReads ? { ...inspection, requestID: request.id, authorizedAt: Date.now() } : undefined
+}
+
+export class ConversationRepositoryInspection {
+  constructor(private readonly ports: InspectionPorts) {}
+
+  answer(owner: Owner, requestID: string, decision: RepositoryInspectionDecision): Promise<Response> {
+    return this.ports.withAdmissionLock(async () => {
+      if (await this.ports.hasPendingRuntimeUpgrade()) return refusal("runtime_upgrade_pending")
+      const state = await this.ports.store.get()
+      const current = inspectionOwner(state, owner)
+      if (!current || state.pending[requestID] !== owner.sessionID) return refusal("not_pending")
+      return this.ports.withClient(async client => {
+        const request = await client.permission.get({ sessionID: owner.sessionID, requestID })
+        if (request.id !== requestID || request.sessionID !== owner.sessionID) return refusal("not_pending")
+        if (decision === USE_REPOSITORY_TOOLS) return this.redirectShell(client, owner, request)
+        return this.approve(client, owner, request, { bindingID: current.binding.bindingID, prior: current.turn.repositoryInspection })
+      }, false)
+    })
+  }
+
+  private async redirectShell(client: Client, owner: Owner, request: RepositoryPermissionSummary): Promise<Response> {
+    if (request.action !== "shell") return refusal("not_shell_permission")
+    const state = await this.ports.store.get()
+    if (!inspectionOwner(state, owner) || state.pending[request.id] !== owner.sessionID) return refusal("not_pending")
+    await client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "reject",
+      message: "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task." })
+    await this.ports.store.clearPermission(request.id)
+    return new Response(null, { status: 204 })
+  }
+
+  private async approve(client: Client, owner: Owner, request: RepositoryPermissionSummary, scope: { bindingID: string; prior?: RepositoryInspectionGrant }): Promise<Response> {
+    if (!repositoryInspectionRequest(request)) return refusal("not_repository_inspection")
+    const now = Date.now()
+    const prior = activeGrant(scope.prior, scope.bindingID, owner.sessionID, now)
+    const grant = prior ?? { bindingID: scope.bindingID, sessionID: owner.sessionID, grantedAt: now, expiresAt: now + grantLifetimeMs, uses: scope.prior?.uses ?? [] }
+    return await this.reply(client, owner, request, grant) ? new Response(null, { status: 204 }) : refusal("repository_inspection_limit")
+  }
+
+  async apply(owner: Owner, request: RepositoryPermissionSummary): Promise<boolean> {
+    if (!repositoryInspectionRequest(request) || request.sessionID !== owner.sessionID) return false
+    return this.ports.withAdmissionLock(async () => {
+      if (await this.ports.hasPendingRuntimeUpgrade()) return false
+      const state = await this.ports.store.get()
+      const current = inspectionOwner(state, owner)
+      if (!current || state.pending[request.id] !== owner.sessionID) return false
+      const grant = activeGrant(current.turn.repositoryInspection, current.binding.bindingID, owner.sessionID, Date.now())
+      if (!grant) return false
+      return this.ports.withClient(client => this.reply(client, owner, request, grant), false)
+    })
+  }
+
+  private async reply(client: Client, owner: Owner, request: RepositoryPermissionSummary, grant: RepositoryInspectionGrant): Promise<boolean> {
+    const use = authorizeUse(grant, request)
+    if (!use) return false
+    if (use.acknowledgedAt !== undefined) return true
+    const uses = grant.uses.includes(use) ? grant.uses : [...grant.uses, use]
+    if (!await this.ports.store.transitionTurn(owner.turnID, { repositoryInspection: { ...grant, uses } })) return false
+    const state = await this.ports.store.get()
+    const current = inspectionOwner(state, owner)
+    if (current?.binding.bindingID !== grant.bindingID || state.pending[request.id] !== owner.sessionID || grant.expiresAt <= Date.now()) return false
+    await client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "once" })
+    await this.ports.store.transitionTurn(owner.turnID, { repositoryInspection: {
+      ...grant, uses: uses.map(item => item.requestID === request.id ? { ...item, acknowledgedAt: Date.now() } : item),
+    } })
+    await this.ports.store.clearPermission(request.id)
+    return true
+  }
+}

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
+import type { ConversationState } from "../src/conversation-state"
 
 const settings = () => env.SETTINGS.getByName("global")
 
@@ -57,6 +58,12 @@ function fakeContainer(prompts: { count: number }) {
   })
 }
 
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
+
 describe("admission queue", () => {
   it("returns the existing queued receipt for a repeated idempotency key", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-idempotent-receipt")
@@ -86,14 +93,23 @@ describe("admission queue", () => {
   it("drops only a terminally failed head and schedules the next FIFO item", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-terminal-head")
     const result = await runInDurableObject(stub, async (instance, runtime) => {
+      await runtime.storage.put("state", { phase: "settling", seen: [], pending: {} })
+      const submit = () => instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "cannot start", idempotencyKey: "failed-head" }),
+      }))
+      const accepted = await submit()
+      expect(accepted.status).toBe(202)
+      const { turn } = await accepted.json() as { turn: { id: string } }
+      const current = await runtime.storage.get<ConversationState>("state")
+      const head = current?.queue?.[0]
+      if (!head) throw new Error("Missing queued follow-up")
       await runtime.storage.put("state", {
+        ...current,
         phase: "queued",
         queue: [
-          { id: "q-fail", enqueuedAt: 1, source: "http", text: "cannot start", attempts: 4, nextAttemptAt: Date.now() - 1 },
+          { ...head, attempts: 4, nextAttemptAt: Date.now() - 1 },
           { id: "q-next", enqueuedAt: 2, source: "slack", text: "keep this", attempts: 0, slack: { channel: "C1" } },
         ],
-        seen: [],
-        pending: {},
       })
       const internal = instance as unknown as {
         admissions: {
@@ -103,17 +119,21 @@ describe("admission queue", () => {
       }
       internal.admissions.options.session.ensure = async () => { throw new Error("permanent session start failure") }
       await internal.admissions.drainQueue()
-      const after = await runtime.storage.get<Record<string, unknown> & { queue?: { id?: string; attempts?: number }[] }>("state")
+      const after = await runtime.storage.get<ConversationState>("state")
+      const replay = await submit()
       const job = runtime.storage.sql.exec<{ payload: string }>(
         "SELECT payload FROM cf_agents_jobs WHERE id = ? AND capability = ?",
         "admission:retry",
         "conversation-jobs",
       ).toArray()[0]
-      return { after, payload: job ? JSON.parse(job.payload) as Record<string, unknown> : undefined }
+      return { after, turnID: turn.id, replayStatus: replay.status, replay: await replay.json(), payload: job ? JSON.parse(job.payload) as Record<string, unknown> : undefined }
     })
     expect(result.after?.phase).toBe("queued")
     expect(result.after?.queue?.map(({ id }) => id)).toEqual(["q-next"])
     expect(result.after?.lastTurnError).toBe("permanent session start failure")
+    expect(result.after?.turns?.[0]).toMatchObject({ id: result.turnID, state: "failed", finishedAt: expect.any(Number), admissionFailure: "session_start_retry_limit" })
+    expect(result.replayStatus).toBe(200)
+    expect(result.replay).toMatchObject({ replayed: true, turn: { id: result.turnID, state: "failed", admissionFailure: "session_start_retry_limit" } })
     expect(result.payload).toMatchObject({ queueID: "q-next", reason: "queued-after-retry-limit" })
   })
 
@@ -488,6 +508,41 @@ describe("admission queue", () => {
 })
 
 describe("conversation concurrency", () => {
+  it("answers an exact-key race with one admission and one stable receipt", async () => {
+    await setTestBudget(0)
+    const stub = env.CONVERSATION.getByName("C1:http-idempotency-race")
+    await runInDurableObject(stub, async (instance) => {
+      const prompts = { count: 0 }
+      const transport = fakeContainer(prompts)
+      const preparing = deferred()
+      const release = deferred()
+      instance.transport = port => ({ async fetch(input) {
+        const url = new URL(input instanceof Request ? input.url : input.toString())
+        if (port === 4001 && url.pathname === "/start") {
+          preparing.resolve()
+          await release.promise
+        }
+        return transport(port).fetch(input)
+      } })
+      const submit = () => instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "one prompt", idempotencyKey: "race-key" }),
+      }))
+      const first = submit()
+      await preparing.promise
+      try {
+        const racing = await submit()
+        expect(racing.status).toBe(409)
+        expect(await racing.json()).toEqual({ ok: false, error: "admission_in_progress" })
+      } finally { release.resolve() }
+      const original = await first
+      expect(original.status).toBe(200)
+      const { turn } = await original.json() as { turn: { id: string } }
+      const replay = await submit()
+      expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
+      expect(prompts.count).toBe(1)
+    })
+  })
+
   it("admits a duplicate Slack event exactly once", async () => {
     await setTestBudget(0)
     const stub = env.CONVERSATION.getByName("C1:dup")

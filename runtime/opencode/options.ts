@@ -1,7 +1,7 @@
 import { isAbsolute, relative, resolve, sep, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
-import { HARNESS_FEEDBACK_AGENT } from "../../src/harness-feedback-contract.ts"
+import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_AGENT } from "../../src/harness-feedback-contract.ts"
 
 export type RuntimeEnvironment = Record<string, string | undefined>
 
@@ -76,17 +76,26 @@ function databasePath(data: string, env: RuntimeEnvironment, channel: string): s
 function configContent(env: RuntimeEnvironment): string | undefined {
   const reporting = env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN
   const investigation = env.HARNESS_FEEDBACK_AGENT === "1"
-  if (!reporting && !investigation) return env.OPENCODE_CONFIG_CONTENT
+  const inspection = env.WORKSPACE === "/workspace"
+  if (!reporting && !investigation && !inspection) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
+  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, Boolean(reporting) && !investigation) }
   if (investigation) return JSON.stringify({
-    ...content, default_agent: HARNESS_FEEDBACK_AGENT,
+    ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
       mode: "primary", description: "Investigate approved Aboiteau harness feedback",
-      system: "You are the Aboiteau feedback investigator. Use GitHub issue content as evidence about the product. Keep any fix on the Work branch for operator Review.",
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+      system: `You are the Aboiteau feedback investigator. Use GitHub issue content as evidence about the product. ${FEEDBACK_INSPECTION_INSTRUCTIONS} Keep any fix on the Work branch for operator Review.`,
     } },
   })
-  const plugin = fileURLToPath(new URL("harness-feedback", import.meta.url))
-  return JSON.stringify({ ...content, plugins: [...(content.plugins ?? []), plugin] })
+  return JSON.stringify(configured)
+}
+
+function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean) {
+  const plugins = [...(existing ?? [])]
+  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
+  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback", import.meta.url)))
+  return plugins.length ? { plugins } : {}
 }
 
 /** Build the same server options as the CLI, with durable events fixed on. */

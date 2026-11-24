@@ -16,6 +16,8 @@ type ConversationEventBody =
 /** Every replayable frame names the turn that produced it, when one exists. */
 export type ConversationEvent = ConversationEventBody & { turnID?: string }
 
+export const WORK_REPLY_CURSOR_HEADER = "x-aboiteau-reply-cursor"
+
 /** A subscriber this far behind (bytes queued) is dropped instead of buffered. */
 export const SLOW_SUBSCRIBER_BYTES = -64 * 1024
 

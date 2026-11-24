@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { client, CliError } from "../tools/cli/client"
 import { run } from "../tools/cli/main"
+import { workspacePatchHeader } from "../src/workspace-patch"
+import { sourceCheckpointSHA256, WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
 
 /**
  * R1-4c: the reference client talks only to the public HTTP surface. These
@@ -17,6 +22,8 @@ interface Seen {
 let server: ReturnType<typeof Bun.serve>
 let baseUrl = ""
 const seen: Seen[] = []
+const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
+const patch = new TextEncoder().encode(workspacePatchHeader("https://github.com/example/recovery", revision))
 
 beforeAll(() => {
   server = Bun.serve({
@@ -32,6 +39,13 @@ beforeAll(() => {
       })
       if (url.pathname.includes("/conflict/")) {
         return Response.json({ error: "idempotency_conflict", turnID: "turn_1" }, { status: 409 })
+      }
+      if (url.pathname.endsWith(`${WORKSPACE_SOURCE_CHECKPOINT}/patch`)) {
+        const sha256 = await sourceCheckpointSHA256(patch)
+        return new Response(patch, { headers: { "x-aboiteau-source-sha256": sha256 } })
+      }
+      if (url.pathname.includes("/waiting/turns/")) {
+        return Response.json({ turn: { state: "queued", attention: url.pathname.split("/").at(-1) } })
       }
       return Response.json({ ok: true, path: url.pathname })
     },
@@ -86,5 +100,48 @@ describe("reference client", () => {
       env: { url: baseUrl, token: "t" },
     })
     expect(payload).toMatchObject({ ok: true, path: "/api/conversations/c/messages" })
+  })
+
+  test("submits a Markdown file verbatim with the explicit model and idempotency key", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "aboiteau-work-order-"))
+    try {
+      const text = "# Work order\n\n- Match the reviewed tree.\n"
+      const file = join(directory, "work order.md")
+      await writeFile(file, text)
+      const argv = ["submit", "--conversation", "repo:work", "--file", file, "--key", "work-1", "--model", "provider/explicit"]
+      const options = { env: { url: baseUrl, token: "t" } }
+      await run(argv, options)
+      expect(seen.at(-1)).toMatchObject({ path: "/api/conversations/repo%3Awork/messages", body: { text, idempotencyKey: "work-1", model: "provider/explicit" } })
+      await expect(run([...argv, "--text", "other"], options)).rejects.toThrow("exactly one of --text or --file")
+      await expect(run(["submit", "--conversation", "repo:work"], options)).rejects.toThrow("exactly one of --text or --file")
+      await expect(run(argv.slice(0, -1), options)).rejects.toThrow("--model is required")
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("recover-source verifies the selected digest and writes a new file", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "aboiteau-recover-cli-"))
+    try {
+      const output = join(directory, "source.patch")
+      const sha256 = await sourceCheckpointSHA256(patch)
+      const argv = ["recover-source", "--conversation", "c", "--output", output, "--sha256", sha256]
+      const options = { env: { url: baseUrl, token: "t" } }
+      await expect(run([...argv.slice(0, -1), "0".repeat(64)], options)).rejects.toThrow("digest mismatch")
+      expect(await run(argv, options)).toMatchObject({ ...revision, sha256, output })
+      expect(await readFile(output)).toEqual(Buffer.from(patch))
+      await expect(run(argv, options)).rejects.toThrow("EEXIST")
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("wait returns immediately for permission and settlement blockers", async () => {
+    for (const attention of ["approval", "settlement"]) {
+      const response = await run(["wait", "--conversation", "waiting", "--turn", attention, "--timeout", "1"], {
+        env: { url: baseUrl, token: "t" },
+      })
+      expect(response).toMatchObject({ turn: { attention }, timedOut: false })
+    }
   })
 })

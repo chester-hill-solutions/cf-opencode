@@ -67,6 +67,8 @@ export interface Env {
   HARNESS_FEEDBACK_BASE_BRANCH?: string
   /** Repository-scoped Issues credential, available only in the Worker. */
   HARNESS_FEEDBACK_GITHUB_TOKEN?: string
+  /** Allow the webhook to verify public issues without a GitHub credential. */
+  HARNESS_FEEDBACK_PUBLIC_ISSUE_READ?: string
   HARNESS_FEEDBACK_WEBHOOK_SECRET?: string
   /** Distinct capability for filing reports only. */
   HARNESS_FEEDBACK_REPORT_TOKEN?: string

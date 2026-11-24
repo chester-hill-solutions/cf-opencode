@@ -4,6 +4,8 @@ import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
 import { parseFormAnswer, visibleFields, type Form, type FormAnswer } from "../slack-forms"
 import { projectQuestions, type PendingQuestion } from "../questions"
+import { ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
+import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
 import {
   emitConversationTelemetry,
   type ConversationTelemetryEventName,
@@ -49,7 +51,8 @@ export interface ControlPlaneOptions {
 
 type Decision = PermissionRequest["decision"]
 type QuestionAnswer = { turnID?: string } & (
-  { kind: "permission"; decision: Decision } | { kind: "question"; answer: FormAnswer }
+  { kind: "permission"; decision: Decision } | { kind: "question"; answer: FormAnswer } |
+  { kind: "repository_inspection"; decision: RepositoryInspectionDecision }
 )
 
 interface QuestionOwner {
@@ -68,14 +71,21 @@ function answerObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
+function permissionAnswer(decision: unknown, turnID: string | undefined): QuestionAnswer | undefined {
+  if (decision === "once" || decision === "always" || decision === "reject") {
+    return { kind: "permission", decision, turnID }
+  }
+  if (decision === ALLOW_REPOSITORY_INSPECTION || decision === USE_REPOSITORY_TOOLS) {
+    return { kind: "repository_inspection", decision, turnID }
+  }
+  return undefined
+}
+
 function answerInput(body: unknown): QuestionAnswer | undefined {
   if (!answerObject(body)) return undefined
   const { turnID, decision, answer } = body
   if (turnID !== undefined && (typeof turnID !== "string" || !turnID)) return undefined
-  if (decision === "once" || decision === "always" || decision === "reject") {
-    return { kind: "permission", decision, turnID }
-  }
-  return answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined
+  return permissionAnswer(decision, turnID) ?? (answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined)
 }
 
 function questionConflict(error: Conflict): Response {
@@ -112,7 +122,15 @@ export class ConversationControlPlane {
   private cached?: string
   private tokenFlight?: Promise<string>
 
-  constructor(private readonly options: ControlPlaneOptions) {}
+  private readonly repositoryInspection: ConversationRepositoryInspection
+
+  constructor(private readonly options: ControlPlaneOptions) {
+    this.repositoryInspection = new ConversationRepositoryInspection(options)
+  }
+
+  applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean> {
+    return this.repositoryInspection.apply({ sessionID, turnID }, request)
+  }
 
   private emitPermissionTelemetry(
     event: Extract<ConversationTelemetryEventName, `permission.${string}`>,
@@ -205,6 +223,10 @@ export class ConversationControlPlane {
     if (!input) return Response.json({ error: "answer or decision is required" }, { status: 400 })
     const owner = { sessionID: state.sessionID, turnID: input.turnID }
     try {
+      if (input.kind === "repository_inspection") {
+        if (!input.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
+        return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID }, requestID, input.decision)
+      }
       if (input.kind === "permission") {
         const response = await this.onPermission({ requestID, decision: input.decision }, owner)
         if (!response.ok) return response

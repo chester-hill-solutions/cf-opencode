@@ -1,11 +1,12 @@
-import { ConversationStore, type BudgetReservation, type ConversationPhase, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
+import { ConversationStore, type BudgetReservation, type ConversationPhase, type ConversationState, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
 import type { ConversationBudgetReservations } from "./budget-reservations"
 import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
 import type { HarnessSettings } from "../settings"
 import type { ConversationEvent } from "../events"
 import { nextBudgetReset } from "../budget"
 import { CAPACITY_ERROR, CAPACITY_RETRY_MS, isCapacityRejection, queueCapacity } from "../queue"
-import { claimedQueuedRevision, waitingKey, type TurnRecord } from "../turns"
+import { claimedQueuedRevision, waitingKey, type AdmissionFailure, type TurnRecord } from "../turns"
+import { TurnModelUnavailable } from "../turn-model"
 import { emitConversationTelemetry, type ConversationTelemetrySink } from "./telemetry"
 import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRevisionTurn } from "../workspace-revision"
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
@@ -35,7 +36,7 @@ interface EnqueueOptions {
   automation?: AutomationQueueOwner
 }
 
-type QueuedSession = { sessionID: string; baseline: string | undefined; revision?: WorkspaceRevisionTurn }
+type QueuedSession = { sessionID: string; baseline: string | undefined; revision?: WorkspaceRevisionTurn; model?: string }
 
 export function isBusyPhase(phase: ConversationPhase | undefined): boolean {
   return phase === "admitting" || phase === "running" || phase === "settling" || phase === "queued"
@@ -54,7 +55,7 @@ export interface ConversationAdmissionsOptions {
   store: ConversationStore
   budgetReservations: ConversationBudgetReservations
   session: {
-    ensure(text: string, transport: "http" | "slack", slack?: SlackTarget): Promise<string>
+    ensure(text: string, transport: "http" | "slack", slack?: SlackTarget, requestedModel?: string): Promise<string>
     baseline(sessionID: string): Promise<string | undefined>
     resumeRevision(sessionID: string): Promise<string>
   }
@@ -109,14 +110,19 @@ export class ConversationAdmissions {
     return run
   }
 
-  claim(): Promise<boolean> {
+  private async claimBlocked(state: ConversationState): Promise<boolean> {
+    return this.options.recovery.active() || await this.options.recovery.pendingUpgrade() || Boolean(await this.options.recovery.pendingMaintenance?.()) ||
+      (state.queue?.length ?? 0) > 0 || isBusyPhase(state.phase)
+  }
+
+  claim(accept?: () => Promise<boolean>): Promise<boolean> {
     return this.withLock(async () => {
       let claimed = false
       try {
-        await this.options.storage.transaction(async () => {
+        claimed = await this.options.storage.transaction(async () => {
           const state = await this.options.store.get()
-          if (this.options.recovery.active() || await this.options.recovery.pendingUpgrade() || await this.options.recovery.pendingMaintenance?.() ||
-            (state.queue?.length ?? 0) > 0 || isBusyPhase(state.phase)) return
+          if (await this.claimBlocked(state)) return false
+          if (accept && !await accept()) return false
           const admissionID = crypto.randomUUID()
           const admissionStartedAt = Date.now()
           await this.options.store.patch({ phase: "admitting", admissionID, admissionStartedAt })
@@ -124,13 +130,15 @@ export class ConversationAdmissions {
             admissionID,
             reason: "inflight-admission-recovery",
           })
-          claimed = true
+          return true
         })
       } catch (error) {
         console.warn("admission claim was not persisted", { error: errorMessage(error) })
       }
-      this.admitting = claimed
-      if (claimed) this.emitLifecycle({ event: "admission.started", result: "started" })
+      if (claimed) {
+        this.admitting = true
+        this.emitLifecycle({ event: "admission.started", result: "started" })
+      }
       return claimed
     })
   }
@@ -378,10 +386,10 @@ export class ConversationAdmissions {
     const revision = turn?.revision
     const sessionID = revision
       ? await this.options.session.resumeRevision(revision.sessionID)
-      : await this.options.session.ensure(queued.text, queued.slack ? "slack" : "http", queued.slack)
+      : await this.options.session.ensure(queued.text, queued.slack ? "slack" : "http", queued.slack, turn?.requestedModel)
     const baseline = await this.options.session.baseline(sessionID)
     if (revision) await this.options.verifyRevision(revision)
-    return { sessionID, baseline, revision }
+    return { sessionID, baseline, revision, model: turn?.requestedModel }
   }
 
   private async releaseRevisionHold(queued: QueuedMessage): Promise<void> {
@@ -411,6 +419,7 @@ export class ConversationAdmissions {
   }
 
   private async handleQueuedSessionFailure(queued: QueuedMessage, error: unknown): Promise<false> {
+    if (error instanceof TurnModelUnavailable) return this.finishFailedQueueHead(queued, error, queued.attempts, "model_unavailable")
     if (error instanceof WorkspaceRevisionBlocked) {
       await this.blockQueuedRevision(queued, error.code)
       return false
@@ -431,24 +440,21 @@ export class ConversationAdmissions {
   private async failQueuedSession(queued: QueuedMessage, error: unknown, attempts: number): Promise<false> {
     if (queued.automation) return this.blockQueuedAutomation(queued, "session_unavailable")
     if (await this.blockQueuedRevision(queued, "WORKSPACE_REVISION_SESSION_UNAVAILABLE")) return false
-    const removed = await this.withLock(() => this.options.storage.transaction(async () => {
-      const didRemove = await this.options.store.removeQueueHead(queued.id)
-      if (didRemove) {
-        const current = await this.options.store.get()
-        await this.options.store.patch({
-          phase: current.queue?.length ? "queued" : ((current.phase ?? "idle") === "admitting" ? "idle" : current.phase),
-          lastTurnError: errorMessage(error),
-        })
+    return this.finishFailedQueueHead(queued, error, attempts, "session_start_retry_limit")
+  }
+
+  private async finishFailedQueueHead(queued: QueuedMessage, error: unknown, attempts: number, reason: AdmissionFailure): Promise<false> {
+    await this.withLock(() => this.options.storage.transaction(async () => {
+      if (await this.options.store.failQueueHead(queued.id, errorMessage(error), reason)) {
+        await this.wakeQueueHead(reason === "model_unavailable" ? "queued-after-model-unavailable" : "queued-after-retry-limit")
       }
-      return didRemove
     }))
     void this.options.delivery.count("queue.failed")
-    this.emitLifecycle({ event: "queue.failed", attempt: attempts, result: "failed", reasonCode: "retry_limit" })
+    this.emitLifecycle({ event: "queue.failed", attempt: attempts, result: "failed", reasonCode: reason === "model_unavailable" ? reason : "retry_limit" })
     await this.options.delivery.event({ type: "error", message: "queued message could not start: " + errorMessage(error) }, { slack: false })
     if (queued.slack) {
       await this.options.delivery.postChunked(queued.slack.channel, "⚠️ Couldn't start the session: " + errorMessage(error), queued.slack.replyTs).catch(() => {})
     }
-    if (removed) await this.scheduleCurrentQueueHead("queued-after-retry-limit")
     return false
   }
 
@@ -503,11 +509,11 @@ export class ConversationAdmissions {
     await this.scheduleQueuedRetry(queued, retryAt, { lastError: notice }, "queue-budget-reset")
   }
 
-  private async dispatchQueued(queued: QueuedMessage, { sessionID, baseline, revision }: QueuedSession, reservation: BudgetReservation): Promise<boolean> {
+  private async dispatchQueued(queued: QueuedMessage, { sessionID, baseline, revision, model }: QueuedSession, reservation: BudgetReservation): Promise<boolean> {
     let marked: boolean | "scope_changed"
     try {
       const verify = revision ? () => this.options.verifyRevision(revision) : undefined
-      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify })
+      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model })
       const owner = queued.automation
       marked = owner ? await this.markAutomationDispatch(owner, mark) : await mark()
     } catch (error) { return this.queuedSessionFailed(queued, error) }
@@ -623,6 +629,7 @@ export class ConversationAdmissions {
         turnBaseline,
         // A new dispatch owns its own observation, whatever closed the last one.
         closedTurn: undefined,
+        turnCompletion: undefined,
       })
       if (!(await this.options.store.advance("running"))) {
         await this.options.store.patch({ phase: "running" })

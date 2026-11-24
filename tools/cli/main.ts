@@ -2,8 +2,11 @@
  * Reference CLI for the public caller contract (R1-4c).
  *
  * Usage:
- *   cf-opencode submit --conversation <key> --text <text> [--key <idempotency>] [--delivery queue|steer|interrupt]
+ *   cf-opencode submit --conversation <key> (--text <text> | --file <path>) [--model <provider/model>] [--key <idempotency>] [--delivery queue|steer|interrupt]
  *   cf-opencode review --conversation <key>
+ *   cf-opencode source-checkpoint --conversation <key>
+ *   cf-opencode capture-source --conversation <key>
+ *   cf-opencode recover-source --conversation <key> --output <new-file> [--sha256 <digest>]
  *   cf-opencode revise --conversation <key> --key <idempotency> --text <feedback> --binding <id> --base <sha> --commit <sha> --tree <sha> --remote-head <sha|absent>
  *   cf-opencode turns --conversation <key>
  *   cf-opencode status  --conversation <key> --turn <id>
@@ -11,15 +14,15 @@
  *   cf-opencode read    --conversation <key> --turn <id>
  *   cf-opencode cancel  --conversation <key> --turn <id>
  *   cf-opencode questions --conversation <key>
- *   cf-opencode answer  --conversation <key> --question <id> [--decision once|always|reject] [--answer JSON]
+ *   cf-opencode answer  --conversation <key> --question <id> [--turn <id>] [--decision <decision>] [--answer JSON]
  *
  * Environment: CF_OPENCODE_URL and API_TOKEN. Output is JSON on stdout.
  */
+import { readFile, writeFile } from "node:fs/promises"
 import { client, CliError, type AnswerBody, type CliClient, type Delivery } from "./client"
+import { waitCanReturn, type WorkAttention } from "../../src/work-progress"
 
 type Options = Record<string, string | true>
-
-const TERMINAL = ["completed", "failed", "cancelled", "unknown"]
 
 function parse(argv: string[]): { command: string; options: Options } {
   const [command, ...rest] = argv
@@ -63,18 +66,31 @@ export async function run(argv: string[], options: RunOptions = { env: {} }): Pr
   return dispatch(client({ baseUrl: url, token }), command, required(flags, "conversation"), flags)
 }
 
-function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
+async function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
   const key = optional(flags, "key")
   const delivery = optional(flags, "delivery") as Delivery | undefined
+  const model = flags.model === undefined ? undefined : required(flags, "model")
   return api.submit(conversation, {
-    text: required(flags, "text"),
+    text: await submitText(flags),
     ...(key ? { idempotencyKey: key } : {}),
     ...(delivery ? { delivery } : {}),
+    ...(model ? { model } : {}),
   })
+}
+
+async function submitText(flags: Options): Promise<string> {
+  if ((flags.text === undefined) === (flags.file === undefined)) throw new Error("Use exactly one of --text or --file.")
+  if (flags.file === undefined) return required(flags, "text")
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(required(flags, "file")))
+  if (!text.trim()) throw new Error("The work order file is empty.")
+  return text
 }
 
 function workspaceCommand(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
   if (command === "review") return api.review(conversation)
+  if (command === "source-checkpoint") return api.sourceCheckpoint(conversation)
+  if (command === "capture-source") return api.captureSource(conversation)
+  if (command === "recover-source") return recoverSourceCommand(api, conversation, flags)
   if (command !== "revise") throw new Error(`unknown command: ${command}`)
   const remoteHead = required(flags, "remote-head")
   return api.revise(conversation, {
@@ -86,6 +102,13 @@ function workspaceCommand(api: CliClient, command: string, conversation: string,
   })
 }
 
+async function recoverSourceCommand(api: CliClient, conversation: string, flags: Options) {
+  const output = required(flags, "output")
+  const { bytes, sha256, revision } = await api.recoverSource(conversation, optional(flags, "sha256"))
+  await writeFile(output, bytes, { flag: "wx", mode: 0o600 })
+  return { output, sha256, bytes: bytes.byteLength, ...revision }
+}
+
 function answerCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
   const decision = optional(flags, "decision")
   const answer = optional(flags, "answer")
@@ -93,7 +116,7 @@ function answerCommand(api: CliClient, conversation: string, flags: Options): Pr
   const body: AnswerBody = decision
     ? { decision: decision as AnswerBody["decision"] }
     : { answer: JSON.parse(answer ?? "{}") as AnswerBody["answer"] }
-  return api.answer(conversation, required(flags, "question"), body)
+  return api.answer(conversation, required(flags, "question"), { ...body, turnID: optional(flags, "turn") })
 }
 
 async function waitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
@@ -101,9 +124,8 @@ async function waitCommand(api: CliClient, conversation: string, flags: Options)
   const timeout = Number(optional(flags, "timeout") ?? "45")
   const deadline = Date.now() + Math.min(Math.max(timeout, 1), 45) * 1000
   for (;;) {
-    const status = await api.status(conversation, turnID) as { turn?: { state?: string } }
-    const state = status.turn?.state
-    if (state && TERMINAL.includes(state)) return { ...status, timedOut: false }
+    const status = await api.status(conversation, turnID) as { turn?: { state?: string; attention?: WorkAttention | null } }
+    if (waitCanReturn(status.turn)) return { ...status, timedOut: false }
     if (Date.now() >= deadline) return { ...status, timedOut: true }
     await new Promise((resolve) => setTimeout(resolve, 1000))
   }

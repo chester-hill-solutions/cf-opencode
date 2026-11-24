@@ -14,7 +14,7 @@ import {
 } from "./messages"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
-import { ConversationCheckpoints } from "./conversation/checkpoints"
+import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
 import { ConversationRuntime } from "./conversation/runtime"
 import { ConversationIdleClose, IdleClosePendingError, parseIdleCloseMs } from "./conversation/idle-close"
 import { ConversationRuntimeAccess } from "./conversation/runtime-access"
@@ -32,10 +32,10 @@ import { ConversationReconciliation } from "./conversation/reconciliation"
 import { ConversationAccountingCutover } from "./conversation/accounting-cutover"
 import { ConversationDeliveryControls, scheduleDeliveryJobs } from "./conversation/delivery-controls"
 import { ConversationMessagePipeline } from "./conversation/message-pipeline"
-import { admitHarnessFeedback } from "./conversation/harness-feedback-work"
+import { handleHarnessFeedbackWork, isHarnessFeedbackWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
-import { feedbackRuntimeEnvironment } from "./harness-feedback-config"
-import { HARNESS_FEEDBACK_ADMISSION_PATH, HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
+import { feedbackContainerEnvironment, feedbackVerificationConfig } from "./harness-feedback-config"
+import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
@@ -227,7 +227,7 @@ export class Conversation extends DurableObject<Env> {
         EVENTED_FRESH_CONVERSATIONS: this.env.EVENTED_FRESH_CONVERSATIONS,
         CONTAINER_INSTANCE_PROFILE: this.env.CONTAINER_INSTANCE_PROFILE,
       }),
-      startupEnvironment: () => this.containerStartupEnvironment(),
+      startupEnvironment: () => feedbackContainerEnvironment(this.env, this.key, this.controlPlane.cachedToken),
       count: (name) => this.count(name),
     })
     this.leases = new ConversationLease({
@@ -666,6 +666,7 @@ export class Conversation extends DurableObject<Env> {
     if (identityError) return identityError
     const path = new URL(request.url).pathname
     if (path === HARNESS_FEEDBACK_INTAKE_PATH && this.key === HARNESS_FEEDBACK_INTAKE_KEY) return receiveHarnessFeedback(request, this.ctx.storage, this.env)
+    if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
     const passive = await passiveReadRoute(request, this.store, { questions: () => this.controlPlane.onQuestions(), answer: (id, body) => this.controlPlane.answerQuestion(id, body), cancel: (id) => cancelTurn(this.deliveryControls, id) })
@@ -706,9 +707,7 @@ export class Conversation extends DurableObject<Env> {
 
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === HARNESS_FEEDBACK_ADMISSION_PATH) return admitHarnessFeedback(request, {
-      storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key,
-    })
+    if (isHarnessFeedbackWorkPath(url.pathname)) return handleHarnessFeedbackWork(request, this.feedbackPorts())
     if (isGitHubReviewPath(url.pathname)) return this.githubReviews.fetch(request, url.pathname)
     if (url.pathname === "/workspace/preflight") return this.workspacePreflight(request)
     if (url.pathname === "/workspace/profile" || url.pathname === "/workspace/discard") return this.workspaceLifecycle.fetch(request)
@@ -855,13 +854,6 @@ export class Conversation extends DurableObject<Env> {
     return undefined
   }
 
-  private containerStartupEnvironment(): Record<string, string> {
-    const env = feedbackRuntimeEnvironment(this.env, this.key)
-    const token = this.controlPlane.cachedToken
-    if (token) env.CONTROL_TOKEN = token
-    return env
-  }
-
   private workspaceRepository(request: Request): Promise<Response> {
     return workspaceRepositoryRoute(request, {
       store: this.store, storage: this.ctx.storage, settings: () => this.settings(),
@@ -910,11 +902,20 @@ export class Conversation extends DurableObject<Env> {
         workspaceSync: () => this.workspaceSync.automatic(),
         automationRun: (payload) => this.automations.automatic(payload),
         githubReviewRun: () => this.githubReviews.wake(),
+        harnessFeedbackVerify: () => verifyDeferredHarnessFeedback(this.feedbackPorts()),
       },
       replyWake: () => this.finalReplies.nextAt(),
       automationWake: () => this.automations.nextWake(),
       githubReviewWake: () => this.githubReviews.nextWake(),
     })
+  }
+
+  private feedbackPorts() {
+    return {
+      storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
+      configuration: () => feedbackVerificationConfig(this.env),
+      schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
+    }
   }
 
   private automationScope(): Promise<AutomationScope | null> {
@@ -1257,7 +1258,6 @@ export class Conversation extends DurableObject<Env> {
           admissionID: undefined,
           admissionStartedAt: undefined,
           phase: current.queue?.[0] ? "queued" : "idle",
-
         })
         if (current.queue?.[0] && queueID && retryAt !== undefined) await this.scheduler.schedule("admission:retry", retryAt, {
           queueID,

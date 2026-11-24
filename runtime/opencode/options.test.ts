@@ -68,8 +68,12 @@ describe("evented runtime options", () => {
     const env = { ...base, HARNESS_FEEDBACK_AGENT: "1", OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}' }
     const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}")
     expect(content).toMatchObject({ default_agent: "harness-feedback", agents: {
-      title: { disabled: true }, "harness-feedback": { mode: "primary" },
+      title: { disabled: true }, "harness-feedback": {
+        mode: "primary", permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+        system: expect.stringContaining("read, grep, and glob"),
+      },
     } })
+    expect(content.permissions).toBeUndefined()
     expect(content.plugins).toBeUndefined()
   })
 })

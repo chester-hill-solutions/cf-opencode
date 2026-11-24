@@ -26,12 +26,10 @@ import { logEvent } from "../log"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
 import { hasVerifiedStop } from "../turns"
+import { SETTLEMENT_BACKOFF_AFTER_MS } from "../settlement"
+import type { RepositoryPermissionSummary } from "../repository-inspection"
 
-export interface PermissionSummary {
-  id: string
-  action: string
-  resources: string[]
-}
+export type PermissionSummary = RepositoryPermissionSummary
 
 interface StreamOwner {
   token: number
@@ -48,7 +46,7 @@ export interface ConversationTurnExecutionOptions {
   store: ConversationStore
   usage: Pick<ConversationUsage, "refresh" | "recordContext">
   checkpoints: Pick<ConversationCheckpoints, "capture">
-  controlPlane: Pick<ConversationControlPlane, "pendingForms">
+  controlPlane: Pick<ConversationControlPlane, "pendingForms"> & Partial<Pick<ConversationControlPlane, "applyRepositoryInspectionGrant">>
   runtime: {
     openStream(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
     withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
@@ -92,7 +90,6 @@ const STREAM_STOP_WAIT_MS = 10_000
 const DELIVERY_RETRY_BASE_MS = 5_000
 const DELIVERY_RETRY_MAX_MS = 5 * 60_000
 /** A settlement that outlived its turn may need an operator, so poll it slowly. */
-const PAUSED_SETTLEMENT_BACKOFF_AFTER_MS = 20 * 60_000
 const PAUSED_SETTLEMENT_POLL_MS = 60_000
 /**
  * Past this age a dispatched turn will never settle: the provider outcome it
@@ -277,7 +274,7 @@ export class ConversationTurnExecution {
         await this.options.store.patch({ lastReply: reply })
       }
       // An unavailable list is not an empty authoritative snapshot.
-      if (pending) await this.pollPermissions(sessionID, pending).catch(() => this.reportPermissionFailure())
+      if (pending) await this.pollPermissions(sessionID, state.turnID, pending).catch(() => this.reportPermissionFailure())
       // Connector delivery and its bookkeeping must never prevent accounting.
       await this.pollQuestions(sessionID, questions).catch((error) => this.reportQuestionFailure(error))
       if (settled || failure) {
@@ -339,12 +336,25 @@ export class ConversationTurnExecution {
     // A fresh turn is retried at the poll cadence; one that has outlived its own
     // timeout may need an operator, and a 2-second alarm loop only burns
     // invocations without changing the outcome.
+    const now = Date.now()
     const started = current.runStartedAt
     const stale = typeof started === "number" && Number.isFinite(started) && started > 0 &&
-      Date.now() - started > PAUSED_SETTLEMENT_BACKOFF_AFTER_MS
+      now - started > SETTLEMENT_BACKOFF_AFTER_MS
+    const delay = stale ? PAUSED_SETTLEMENT_POLL_MS : POLL_MS
+    const previous = current.settlementProgress
     await this.options.storage.transaction(async () => {
-      if (newlyPaused) await this.options.store.patch({ settlementError: message })
-      await this.options.jobs.schedule("turn:observe", Date.now() + (stale ? PAUSED_SETTLEMENT_POLL_MS : POLL_MS), {
+      // Persist the retry beside its error so a caller can say whether anything
+      // will still happen, instead of inferring it from elapsed time.
+      await this.options.store.patch({
+        ...(newlyPaused ? { settlementError: message } : {}),
+        settlementProgress: {
+          pausedAt: previous?.pausedAt ?? now,
+          lastAttemptAt: now,
+          attempts: Math.min((previous?.attempts ?? 0) + 1, 9_000),
+          nextRetryAt: now + delay,
+        },
+      })
+      await this.options.jobs.schedule("turn:observe", now + delay, {
         reservationID: current.budgetReservation?.reservationID,
         reservationDate: current.budgetReservation?.date,
         sessionID: current.sessionID,
@@ -370,12 +380,22 @@ export class ConversationTurnExecution {
    * container, which is what a permanently un-settleable turn must not hold.
    */
   private async closeStalledSettlement(state: ConversationState, message: string): Promise<void> {
+    const now = Date.now()
+    const progress = state.settlementProgress
     await this.options.store.patch({
       phase: "idle",
       runStartedAt: undefined,
       settlementError: message,
+      // No observation follows a closed turn, so the record must say so rather
+      // than let a caller keep waiting for a retry that cannot happen.
+      settlementProgress: {
+        pausedAt: progress?.pausedAt ?? now,
+        lastAttemptAt: progress?.lastAttemptAt ?? now,
+        attempts: progress?.attempts ?? 1,
+        exhausted: true,
+      },
       closedTurn: {
-        at: Date.now(),
+        at: now,
         reason: "settlement_expired",
         ...(state.sessionID ? { sessionID: state.sessionID } : {}),
       },
@@ -410,9 +430,12 @@ export class ConversationTurnExecution {
     messages?: MessageInfo[],
   ): Promise<void> {
     await this.options.store.advance("settling")
+    const currentTurn = messages ? turnMessages(messages, state.turnBaseline) : []
+    const terminalAssistant = currentTurn.filter((message) => message.type === "assistant").at(-1)
+    // The output is done even when accounting cannot prove it yet. Record that
+    // independently so a caller never has to read "running" as "no result".
+    await this.recordTurnCompletion(state, failure ? "failed" : "completed", terminalAssistant?.id)
     if (state.budgetReservation?.dispatched) {
-      const currentTurn = messages ? turnMessages(messages, state.turnBaseline) : []
-      const terminalAssistant = currentTurn.filter((message) => message.type === "assistant").at(-1)
       const hasTerminalUsage = Boolean(messages && isSettled(messages, state.turnBaseline) &&
         terminalAssistant && typeof terminalAssistant.cost === "number" &&
         Number.isFinite(terminalAssistant.cost) && terminalAssistant.cost >= 0)
@@ -505,17 +528,47 @@ export class ConversationTurnExecution {
   }
 
   /**
+   * Record that this turn's output finished, before any accounting proof. It is
+   * idempotent: a retry keeps the first completion time rather than moving it.
+   */
+  private async recordTurnCompletion(
+    state: ConversationState,
+    outcome: "completed" | "failed",
+    assistantMessageID: string | undefined,
+  ): Promise<void> {
+    if (!state.turnID) return
+    const recorded = state.turnCompletion
+    const sameTurn = recorded?.turnID === state.turnID
+    if (sameTurn && recorded.outcome === outcome && recorded.assistantMessageID === assistantMessageID) return
+    await this.options.store.patch({
+      turnCompletion: {
+        turnID: state.turnID,
+        at: sameTurn ? recorded.at : Date.now(),
+        outcome,
+        ...(state.sessionID ? { sessionID: state.sessionID } : {}),
+        ...(assistantMessageID ? { assistantMessageID } : {}),
+      },
+    })
+  }
+
+  /**
    * Close the settled turn: clear the settlement marker and record the terminal
    * state. Terminal only after settlement succeeded, so a paused settlement
    * keeps the turn running and the hold held.
    */
   private async recordTurnOutcome(state: ConversationState, failure: TurnFailure | undefined, stopped: boolean): Promise<void> {
-    await this.options.store.patch({ settlementError: undefined, ...(stopped ? { lastTurnError: undefined } : {}) })
+    await this.options.store.patch({
+      settlementError: undefined,
+      settlementProgress: undefined,
+      ...(stopped ? { lastTurnError: undefined } : {}),
+    })
     if (state.turnID) await this.options.store.settleTurnRecord(state.turnID, Boolean(failure))
   }
 
-  private async pollPermissions(sessionID: string, pending: PermissionSummary[]): Promise<void> {    await this.options.store.syncPermissions(sessionID, pending.map((request) => request.id))
-    for (const request of pending) {
+  private async pollPermissions(sessionID: string, turnID: string | undefined, pending: PermissionSummary[]): Promise<void> {
+    await this.options.store.syncPermissions(sessionID, pending.map((request) => request.id))
+    const needingAnswer = await this.applyInspectionGrants(sessionID, turnID, pending)
+    for (const request of needingAnswer) {
       try {
         const state = await this.options.store.get()
         const notification = state.permissionNotifications?.[request.id]
@@ -536,6 +589,13 @@ export class ConversationTurnExecution {
         await this.reportPermissionFailure()
       }
     }
+  }
+
+  private async applyInspectionGrants(sessionID: string, turnID: string | undefined, pending: PermissionSummary[]): Promise<PermissionSummary[]> {
+    const control = this.options.controlPlane
+    if (!turnID || !control.applyRepositoryInspectionGrant) return pending
+    const applied = await Promise.all(pending.map(request => control.applyRepositoryInspectionGrant?.(sessionID, turnID, request).catch(() => false)))
+    return pending.filter((_request, index) => !applied[index])
   }
 
   private async reportPermissionFailure(): Promise<void> {

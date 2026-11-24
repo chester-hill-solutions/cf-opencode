@@ -325,6 +325,45 @@ describe("harness-first commands with no execution", () => {
     expect(f.replies).toHaveLength(1)
   })
 
+  test("!status reports whether a paused settlement is retrying or needs an operator", async () => {
+    const nextRetryAt = 1_760_000_060_000
+    const retrying = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "settling",
+        lastProgress: { turnID: "turn_active", kind: "completed_unsettled", observedAt: 1_760_000_000_000 },
+        attention: "settlement",
+        settlement: {
+          state: "retrying", reason: "usage report failed", attempts: 2,
+          pausedAt: 1_759_999_000_000, lastAttemptAt: 1_759_999_500_000, nextRetryAt, hold: true,
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", retrying.service)).toBe(true)
+    const retryingText = retrying.replies[0] ?? ""
+    expect(retryingText).toContain("Turn completed; usage settlement pending")
+    expect(retryingText).toContain("Settlement is retrying")
+    // The settlement line already states the hold; the generic label must not repeat it.
+    expect(retryingText.match(/The usage hold remains/g)).toHaveLength(1)
+
+    const exhausted = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "idle",
+        lastProgress: { turnID: "turn_active", kind: "completed_unsettled", observedAt: 1_760_000_000_000 },
+        attention: "settlement",
+        settlement: {
+          state: "needs_operator", reason: "usage report failed", attempts: 9,
+          pausedAt: 1_759_999_000_000, lastAttemptAt: 1_759_999_500_000, nextRetryAt: null, hold: true,
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", exhausted.service)).toBe(true)
+    const exhaustedText = exhausted.replies[0] ?? ""
+    expect(exhaustedText).toContain("Settlement needs an operator; no automatic retry remains.")
+    expect(exhaustedText).toContain("The usage hold remains.")
+  })
+
   test("harness-only commands answer in one reply each", async () => {
     const f = cold({
       usageText: async () => "Usage information",
