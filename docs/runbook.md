@@ -396,7 +396,7 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 | `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
 | `AGENT_TOOLS_ORIGIN` | var | public Worker origin, e.g. `https://<worker>` |
 | `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `publish_workspace`, and `post_code_chat` |
-| `CODE_CHAT_CHANNEL` | var | Slack channel id (`C…`/`G…`) or name (`code-chat`) that receives every automation comment |
+| `CODE_CHAT_CHANNEL` | var | Slack channel id (`C…`/`G…`) or name (`code-chat`) that receives every automation comment. Set to `C0CFT4X2NQG` for #code-chat in `teamnatelib` |
 
 1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
    it to the same repository (`PUT /api/conversations/:key/workspace/repository`).
@@ -430,7 +430,8 @@ Both authenticate with the container's control token through
 is not involved and the token never reaches the agent's shell. Every published
 triage comment is also posted to `CODE_CHAT_CHANNEL` (the marker is stripped and
 Markdown becomes Slack mrkdwn); `post_code_chat` lets a sweep report there
-directly. Invite the bot to the channel first. The comment
+directly. Invite the bot to `#code-chat` (`C0CFT4X2NQG`) first; without
+membership Slack returns `not_in_channel` and delivery is skipped. The comment
 renderer is a port of `scripts/issue-triage-lib.mjs` and stays byte-compatible
 during cutover. Keep `.github/workflows/issue-triage.yml` until a test issue
 produces the same comment from both writers, then delete the Action in the same

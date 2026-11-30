@@ -19,7 +19,9 @@
     "DECISION_MODEL": "jev-1.13",
     "EVENTED_CANARY_KEY": "event-retention-canary-20261111-02",
     "EVENTED_FRESH_CONVERSATIONS": "true",
-    "IDLE_CLOSE_SECONDS": "300"
+    "IDLE_CLOSE_SECONDS": "300",
+    // #code-chat in teamnatelib; automation comments and sweep reports land here.
+    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG"
   },
   "containers": [
     {

@@ -13,7 +13,8 @@
     "DECISION_MODEL": "jev-1.13",
     "EVENTED_CANARY_KEY": "event-retention-canary-test",
     "EVENTED_FRESH_CONVERSATIONS": "false",
-    "IDLE_CLOSE_SECONDS": "300"
+    "IDLE_CLOSE_SECONDS": "300",
+    "CODE_CHAT_CHANNEL": "C0000000000"
   },
   "durable_objects": {
     "bindings": [
