@@ -12,10 +12,11 @@ The turn uses the bound workspace and the repository's own triage rubric.
 - Ingress: `POST /api/webhooks/github/tickets`, HMAC-SHA256 over raw bytes,
   `x-github-event: issues`, `action: opened`, repository allowlist.
 - Admission: one conversation (`TICKET_INTAKE_CONVERSATION`, default
-  `ticket-intake`), one receipt per issue number. A redelivery returns the first
-  turn ID; it never queues a second turn.
-- Refusals: unbound workspace or a different repository → 409, full queue → 503,
-  malformed delivery → 204 (not an error, nothing to do).
+  `ticket-intake`), one receipt per issue number. GitHub receives an empty
+  `202`. Redelivery preserves the turn ID in the controller's admission receipt.
+- The controller returns `409` if the workspace is unbound or bound to a
+  different repository. The webhook returns `503` when admission is refused.
+  A signed event for another repository or action receives `204`.
 - Prompt: the issue moves to `.issue-triage/issue.json`; the agent follows
   `.opencode/agents/issue-triage.md` and writes `.issue-triage/triage.json`.
   The issue text is data and is placed after the instructions.
@@ -89,6 +90,11 @@ publishes from the conversation.
 ## Acceptance
 
 - Delivered twice → one turn. Wrong repository, wrong action, bad signature → no turn.
+- [Local replay fixture](../../test/ticket-intake-replay.test.ts) drops the first
+  acknowledgment, restarts the controller and redelivers before and after
+  settlement. It verifies the original turn ID, the exact Work status and
+  reply, one GitHub comment and one settled usage reservation. The runtime and
+  GitHub calls use synthetic fixtures.
 - Unbound or mismatched workspace → 409 with no queue growth.
 - A sweep run with no eligible issue changes no branch.
 - A sweep run that changes code leaves one branch per issue and a test result
