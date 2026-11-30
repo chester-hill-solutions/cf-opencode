@@ -72,6 +72,8 @@ export interface Env {
   AGENT_TOOLS_ORIGIN?: string
   /** Comma-separated conversation keys that receive the publish tools. */
   AGENT_TOOLS_CONVERSATIONS?: string
+  /** Slack channel id or name that receives automation comments. */
+  CODE_CHAT_CHANNEL?: string
   /** Trusted JSON model and usage rates for text-only GitHub reviews. */
   GITHUB_REVIEW_PROVIDER?: string
   /** Optional issue destination and code workspace for the feedback agent. */

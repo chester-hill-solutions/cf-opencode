@@ -93,6 +93,19 @@ export default Plugin.define({
       })
 
       tools.add({
+        name: "post_code_chat",
+        description: "Post one short report to the team's code channel (#code-chat). Use it at the end of a sweep with the issues you handled and what is left for a human. Plain text; Slack mrkdwn works.",
+        options: { codemode: false },
+        input: Schema.Struct({ text: Schema.String.check(Schema.isMaxLength(3_500)) }),
+        output: Schema.Struct({ message: Schema.String }),
+        execute: async (input, _context) => {
+          const reply = await post(target, "code-chat", { text: input.text }, 15_000).catch(() => ({ status: 0, body: undefined }))
+          const message = reply.status === 200 ? "Posted to code chat." : `Code-chat delivery failed (${reply.status}). ${String((reply.body as { error?: unknown } | undefined)?.error ?? "")}`.trim()
+          return { output: { message }, content: message }
+        },
+      })
+
+      tools.add({
         name: "publish_workspace",
         description: "Push the conversation's working branch and open a draft pull request. Refuses when the branch has no commits beyond the base or the workspace is busy. Include a body with `Closes #<issue>` when the work resolves one issue.",
         options: { codemode: false },

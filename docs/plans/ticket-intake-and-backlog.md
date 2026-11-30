@@ -19,6 +19,9 @@ The turn uses the bound workspace and the repository's own triage rubric.
 - Prompt: the issue moves to `.issue-triage/issue.json`; the agent follows
   `.opencode/agents/issue-triage.md` and writes `.issue-triage/triage.json`.
   The issue text is data and is placed after the instructions.
+- Visibility: every published comment is also posted to `#code-chat`
+  (`CODE_CHAT_CHANNEL`). The HTML marker is stripped and Markdown becomes Slack
+  mrkdwn, so the channel shows the same content a maintainer sees on the issue.
 
 ### Scoped publisher (landed)
 

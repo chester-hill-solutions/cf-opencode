@@ -36,6 +36,7 @@ function ports(overrides: Partial<Parameters<typeof handleAgentTool>[2]> = {}) {
     binding: async () => binding,
     token: async () => "synthetic-github-token",
     publish: async (_request: Request) => Response.json({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } }),
+    notify: async () => true,
     ...overrides,
   }
 }
@@ -114,6 +115,30 @@ describe("triage publishing", () => {
     expect(String(comment)).toContain(`${REPOSITORY}/blob/${SHA}/app/a.ts#L1-L2`)
     expect(String(comment)).not.toContain("app/gone.ts")
     expect(String(comment)).toContain("set on the Priority field")
+  })
+
+  test("posts the comment to the code channel without the HTML marker", async () => {
+    mockGitHub()
+    let posted: string | undefined
+    const response = await handleAgentTool(request({ repository: REPOSITORY, issue: 7, triage }), "/agent/triage", ports({
+      notify: async (text: string) => { posted = text; return true },
+    }))
+    expect(response.status).toBe(200)
+    expect(posted).toContain("*Triage #7 — High*")
+    expect(posted).toContain("<https://github.com/acme/widget/issues/7#issuecomment-1|Comment>")
+    expect(posted).toContain("*Relevant code*")
+    expect(posted).not.toContain("<!-- issue-triage:v1 -->")
+  })
+
+  test("delivers an explicit code-chat message and refuses an empty one", async () => {
+    const sent: string[] = []
+    const deliver = ports({ notify: async (text: string) => { sent.push(text); return true } })
+    const chat = (text: unknown) => new Request("https://conversation/agent/code-chat", {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ text }),
+    })
+    expect((await handleAgentTool(chat("Sweep done: 2 issues."), "/agent/code-chat", deliver)).status).toBe(200)
+    expect(sent).toEqual(["Sweep done: 2 issues."])
+    expect((await handleAgentTool(chat(""), "/agent/code-chat", deliver)).status).toBe(400)
   })
 
   test("does not claim a Priority write that GitHub did not store", async () => {

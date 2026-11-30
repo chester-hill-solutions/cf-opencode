@@ -8,7 +8,7 @@ import { KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
 
-const AGENT_PATHS = new Set(["/api/agent/triage", "/api/agent/publish"])
+const AGENT_PATHS = new Set(["/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat"])
 
 export function isAgentToolRoute(path: string): boolean {
   return AGENT_PATHS.has(path)

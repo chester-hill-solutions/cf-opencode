@@ -7,6 +7,7 @@
  * never reaches the agent's shell, and the master API token is not involved.
  */
 
+import { codeChatText } from "../code-chat"
 import { bearerAuthorized } from "../control-auth"
 import { readBoundedJsonResponse } from "../http-json"
 import {
@@ -18,12 +19,13 @@ import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
 export const AGENT_TRIAGE_PATH = "/agent/triage"
 export const AGENT_PUBLISH_PATH = "/agent/publish"
+export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
 
 const GITHUB_API = "https://api.github.com"
 const JSON_LIMIT = 64 * 1024
 
 export function isAgentToolPath(path: string): boolean {
-  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH
+  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH
 }
 
 export interface AgentToolPorts {
@@ -31,6 +33,8 @@ export interface AgentToolPorts {
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
   token: () => Promise<string | undefined>
   publish: (request: Request) => Promise<Response>
+  /** Best-effort delivery to the team's code channel. */
+  notify: (text: string) => Promise<boolean>
 }
 
 const reply = (body: unknown, status = 200) =>
@@ -44,7 +48,23 @@ export async function handleAgentTool(request: Request, path: string, ports: Age
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } })
   if (!authorized(request, ports)) return reply({ error: "unauthorized" }, 401)
   if (path === AGENT_PUBLISH_PATH) return ports.publish(request)
+  if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
   return publishTriage(request, ports)
+}
+
+function printable(value: string): boolean {
+  for (const character of value) {
+    const code = character.charCodeAt(0)
+    if (code === 127 || (code < 32 && code !== 9 && code !== 10)) return false
+  }
+  return true
+}
+
+async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {
+  const input = await request.json().catch(() => undefined) as { text?: unknown } | undefined
+  const text = typeof input?.text === "string" ? input.text.trim() : ""
+  if (!text || text.length > 3_500 || !printable(text)) return reply({ error: "text must be 1-3500 printable characters" }, 400)
+  return await ports.notify(text) ? reply({ posted: true }) : reply({ error: "code chat delivery failed" }, 502)
 }
 
 type TriageRequest = { repository: string; issue: number; triage: Triage; ref?: string }
@@ -199,6 +219,11 @@ async function verifiedSections(triage: Triage, repository: string, ref: string,
   return { ...second, dropped: [...first.dropped, ...second.dropped], truncated: tree.truncated }
 }
 
+function triageNotice(input: { repository: string; issue: number; priority: string | null; commentURL: string; body: string }): string {
+  const head = `*Triage #${input.issue} — ${input.priority ?? "unset"}*`
+  return codeChatText(`${head}\n<${input.repository}/issues/${input.issue}|Issue #${input.issue}> · <${input.commentURL}|Comment>\n\n${input.body}`)
+}
+
 async function publishTriage(request: Request, ports: AgentToolPorts): Promise<Response> {
   const input = readTriageRequest(await request.json().catch(() => undefined))
   if (typeof input === "string") return reply({ error: input }, 400)
@@ -215,6 +240,7 @@ async function publishTriage(request: Request, ports: AgentToolPorts): Promise<R
   const body = renderTriageComment(verified.triage, { repository: binding.repository, ref, priorityOutcome: priority })
   const url = await upsertComment(binding.repository, input.issue, body, token)
   if (!url) return reply({ error: "GitHub did not accept the comment" }, 502)
+  await ports.notify(triageNotice({ repository: binding.repository, issue: input.issue, priority: verified.triage.priority, commentURL: url, body }))
   logEvent("agent.triage.published", { repository: binding.repository, issue: input.issue, priority, dropped: verified.dropped.length })
   return reply({
     published: true, comment: url, priority, dropped: verified.dropped.map(section => section.path),
