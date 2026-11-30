@@ -51,7 +51,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@chester-hill-solutions/ratchet-strap": "^0.7.2",
+    "@chester-hill-solutions/ratchet-strap": "file:./tools/vendor/chester-hill-solutions-ratchet-strap-0.7.3.tgz",
     "@cloudflare/vitest-plugin": "^1.6.0",
     "@cloudflare/workers-types": "^5.20261128.1",
     "@eslint/js": "9",
