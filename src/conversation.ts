@@ -913,8 +913,8 @@ export class Conversation extends DurableObject<Env> {
   private feedbackPorts() {
     return {
       storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      configuration: () => feedbackVerificationConfig(this.env),
-      schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.env, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request) },
+      configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
 

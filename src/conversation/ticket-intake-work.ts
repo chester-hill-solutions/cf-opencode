@@ -8,8 +8,8 @@
 
 import { TICKET_INTAKE_ADMISSION_PATH, parseTicketIntakeRecord, ticketIntakePrompt, ticketIntakeReceiptKey, type TicketIntake } from "../ticket-intake"
 import type { ConversationState, ConversationStore } from "../state"
-import { newTurn, turnDigest } from "../turns"
-import type { ConversationAdmissions } from "./admissions"
+import { newTurn, turnDigest, type TurnRecord } from "../turns"
+
 
 const TURN_PREFIX = "ticketIntakeTurn:"
 
@@ -24,10 +24,16 @@ export interface TicketIntakeStorage {
   transaction<T>(task: (txn: IntakeTransaction) => Promise<T>): Promise<T>
 }
 
+/** The admission slice this module needs, kept structural to stay testable. */
+export interface TicketAdmissions {
+  withLock<T>(task: () => Promise<T>): Promise<T>
+  enqueueOwned(text: string, slack: undefined, options: { turn: TurnRecord }): Promise<{ kind: string }>
+}
+
 export interface TicketIntakePorts {
   storage: TicketIntakeStorage
   store: Pick<ConversationStore, "get">
-  admissions: Pick<ConversationAdmissions, "withLock" | "enqueueOwned">
+  admissions: TicketAdmissions
   key?: string
 }
 

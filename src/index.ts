@@ -26,6 +26,7 @@ import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
+import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
@@ -63,6 +64,8 @@ export default {
     if (url.pathname === "/api/onboarding/github/callback") {
       return handleGithubCallback(request, env, url)
     }
+
+    if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
 
     if (API_OR_MCP.test(url.pathname)) {
       return apiRoute(request, env, url, ctx)

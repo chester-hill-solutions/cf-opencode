@@ -20,20 +20,20 @@ The turn uses the bound workspace and the repository's own triage rubric.
   `.opencode/agents/issue-triage.md` and writes `.issue-triage/triage.json`.
   The issue text is data and is placed after the instructions.
 
-### Gap: one scoped publisher
+### Scoped publisher (landed)
 
-The agent cannot run `gh`: headless shell calls have no approver. Publishing is
-therefore operator-gated today. The next slice adds a per-conversation capability
-(`ISSUE_TRIAGE_PUBLISH_TOKEN`) and a Worker route that:
+The agent cannot run `gh`: headless shell calls have no approver. Publishing runs
+through two tool routes authenticated by the container's control token:
 
-1. accepts only `.issue-triage/triage.json` shaped data,
-2. renders through the repository's `scripts/issue-triage-apply.mjs` (or a port
-   of its renderer when the run must stay in the Worker),
-3. posts or edits one marker comment and writes the org `Priority` field.
+1. `POST /api/agent/triage` accepts `.issue-triage/triage.json` shaped data,
+   verifies every cited path against the workspace's base commit, renders the
+   marker comment, and writes the org `Priority` field.
+2. `POST /api/agent/publish` forwards to the existing workspace publish route.
 
-Cutover: enable the publisher, open a test issue, compare the comment and field
-with the Action's output, then delete `.github/workflows/issue-triage.yml` in the
-same change that removes the last consumer.
+The master `API_TOKEN` is not accepted on either route. Cutover: enable the
+publisher, open a test issue, compare the comment and field with the Action's
+output, then delete `.github/workflows/issue-triage.yml` in the same change that
+removes the last consumer.
 
 ## 2. Backlog sweep — daily rule → draft PRs
 
@@ -70,13 +70,12 @@ Report each issue number, the branch, the tests run, and anything you had to lea
 If no issue qualifies, reply "no eligible issue" and change nothing.
 ```
 
-### Gap: draft PRs without an operator
+### Draft PRs from the rule (landed)
 
-Today `workspace/publish` is authenticated with the master `API_TOKEN` and is
-triggered by the operator (`!publish`). A daily rule cannot call it. The next
-slice adds a per-conversation `publish_workspace` capability so the sweep can
-open the draft PR itself; until then the sweep leaves a verified branch and
-reports it, and the operator publishes.
+`publish_workspace` calls the same route the operator's `!publish` uses, with the
+container's control token instead of the master token. The sweep can therefore
+open its own draft PR. It still cannot merge, deploy, close an issue, or comment
+outside the triage marker.
 
 ## Acceptance
 

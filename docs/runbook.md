@@ -394,6 +394,8 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 | `TICKET_INTAKE_WEBHOOK_KEY` | secret, 32+ bytes | HMAC master; the per-repository secret is derived from it |
 | `TICKET_INTAKE_REPOSITORY` | var | `https://github.com/owner/name`; the only repository accepted |
 | `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
+| `AGENT_TOOLS_ORIGIN` | var | public Worker origin, e.g. `https://<worker>` |
+| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage` and `publish_workspace` |
 
 1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
    it to the same repository (`PUT /api/conversations/:key/workspace/repository`).
@@ -412,10 +414,21 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 
 The turn follows the repository's own triage instructions
 (`.opencode/agents/issue-triage.md`) and writes `.issue-triage/triage.json`.
-Publishing that file is operator-gated until a scoped publish tool ships: the
-agent replies with the result, and `scripts/issue-triage-apply.mjs` remains the
-only writer. Keep `.github/workflows/issue-triage.yml` until the scoped publisher
-is live, then delete it in the same change as the cutover.
+When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds two
+tools:
+
+- `publish_issue_triage` reads `.issue-triage/triage.json` and `.issue-triage/issue.json`,
+  verifies every cited path against the workspace's base commit, writes the org
+  `Priority` field, and posts or edits one marker comment.
+- `publish_workspace` pushes the working branch and opens a draft pull request.
+
+Both authenticate with the container's control token through
+`POST /api/agent/triage` and `POST /api/agent/publish`; the master `API_TOKEN`
+is not involved and the token never reaches the agent's shell. The comment
+renderer is a port of `scripts/issue-triage-lib.mjs` and stays byte-compatible
+during cutover. Keep `.github/workflows/issue-triage.yml` until a test issue
+produces the same comment from both writers, then delete the Action in the same
+change as the cutover.
 
 ## Usage and budget
 

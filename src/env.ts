@@ -68,8 +68,10 @@ export interface Env {
   TICKET_INTAKE_CONVERSATION?: string
   /** Expose the publish tool in this conversation's runtime. */
   TICKET_INTAKE_AGENT?: string
-  /** Container control port that runs the repository's triage publisher. */
-  TICKET_INTAKE_ORIGIN?: string
+  /** Public Worker origin the agent's publish tools call. */
+  AGENT_TOOLS_ORIGIN?: string
+  /** Comma-separated conversation keys that receive the publish tools. */
+  AGENT_TOOLS_CONVERSATIONS?: string
   /** Trusted JSON model and usage rates for text-only GitHub reviews. */
   GITHUB_REVIEW_PROVIDER?: string
   /** Optional issue destination and code workspace for the feedback agent. */

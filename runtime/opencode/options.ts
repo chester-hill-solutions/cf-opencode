@@ -73,13 +73,20 @@ function databasePath(data: string, env: RuntimeEnvironment, channel: string): s
   return resolved
 }
 
+function pluginModes(env: RuntimeEnvironment) {
+  return {
+    reporting: Boolean(env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN),
+    investigation: env.HARNESS_FEEDBACK_AGENT === "1",
+    inspection: env.WORKSPACE === "/workspace",
+    capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.CONTROL_TOKEN),
+  }
+}
+
 function configContent(env: RuntimeEnvironment): string | undefined {
-  const reporting = env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN
-  const investigation = env.HARNESS_FEEDBACK_AGENT === "1"
-  const inspection = env.WORKSPACE === "/workspace"
-  if (!reporting && !investigation && !inspection) return env.OPENCODE_CONFIG_CONTENT
+  const { reporting, investigation, inspection, capabilities } = pluginModes(env)
+  if (!reporting && !investigation && !inspection && !capabilities) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
-  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, Boolean(reporting) && !investigation) }
+  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, reporting && !investigation, capabilities) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
@@ -91,12 +98,13 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   return JSON.stringify(configured)
 }
 
-function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean) {
+function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean, capabilities = false) {
   const plugins = [...(existing ?? [])]
   // OpenCode imports each entry as a module; a directory is not importable, and
   // a failed reload leaves the runtime with no provider catalogue at all.
   if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
   if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
+  if (capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities/server.ts", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 
