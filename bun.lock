@@ -130,7 +130,7 @@
 
     "@cfworker/json-schema": ["@cfworker/json-schema@4.1.6", "", {}, "sha512-YzVGTHXf4bzlyAL5KAvHYCdNbbt6zM5cYkAgxqxQPDQM6aZ4ShIIN5yJ+6q7YeonnevxT8k/LmD2tJi/jOiKkg=="],
 
-    "@chester-hill-solutions/ratchet-strap": ["@chester-hill-solutions/ratchet-strap@0.7.2", "https://npm.pkg.github.com/download/@chester-hill-solutions/ratchet-strap/0.7.2/48be8c0382c7a6039c5060297f16bd1490ef9077", { "bin": { "ratchet-strap": "dist/cli.js" } }, "sha512-YpGneiiDwesogSQdmJ2lK1jjICQpsbxJlyV8mjs750cG+TlnIA0On57TS0ddefymR30uTfTTWOp3UGvTh8NUdA=="],
+    "@chester-hill-solutions/ratchet-strap": ["@chester-hill-solutions/ratchet-strap@0.7.2", "https://registry.npmjs.org/@chester-hill-solutions/ratchet-strap/-/ratchet-strap-0.7.2.tgz", { "bin": { "ratchet-strap": "dist/cli.js" } }, "sha512-YpGneiiDwesogSQdmJ2lK1jjICQpsbxJlyV8mjs750cG+TlnIA0On57TS0ddefymR30uTfTTWOp3UGvTh8NUdA=="],
 
     "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.5.1.tgz", { "dependencies": { "@opentelemetry/api": "1.9.0" }, "peerDependencies": { "drizzle-orm": "^0.45.0" }, "optionalPeers": ["drizzle-orm"] }, "sha512-LV+zQNmYgam19vIuz1NXN2JXOJmJxTrGflJbdB6/Hpce6BbQEh0uVOn94IeMwE0jz11AdzT9JP4ofJdOt7Y90g=="],
 
