@@ -32,7 +32,7 @@ import { ConversationReconciliation } from "./conversation/reconciliation"
 import { ConversationAccountingCutover } from "./conversation/accounting-cutover"
 import { ConversationDeliveryControls, scheduleDeliveryJobs } from "./conversation/delivery-controls"
 import { ConversationMessagePipeline } from "./conversation/message-pipeline"
-import { handleHarnessFeedbackWork, isHarnessFeedbackWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
+import { handleIssueWork, isIssueWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
 import { feedbackContainerEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
@@ -707,7 +707,7 @@ export class Conversation extends DurableObject<Env> {
 
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (isHarnessFeedbackWorkPath(url.pathname)) return handleHarnessFeedbackWork(request, this.feedbackPorts())
+    if (isIssueWorkPath(url.pathname)) return handleIssueWork(request, this.feedbackPorts())
     if (isGitHubReviewPath(url.pathname)) return this.githubReviews.fetch(request, url.pathname)
     if (url.pathname === "/workspace/preflight") return this.workspacePreflight(request)
     if (url.pathname === "/workspace/profile" || url.pathname === "/workspace/discard") return this.workspaceLifecycle.fetch(request)

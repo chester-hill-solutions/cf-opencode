@@ -379,6 +379,43 @@ the first pull request instead of opening a second one, and an open pull request
 for the same head is reused. Publishing requires a bound repository and an idle,
 warm workspace.
 
+## Ticket intake (new GitHub issues)
+
+A signed `issues.opened` delivery starts one triage turn in a conversation bound
+to the repository. The webhook is bounded and deduplicated; the issue body is
+data, never an instruction.
+
+```sh
+cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$VALUE" --type secret_text
+```
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `TICKET_INTAKE_WEBHOOK_KEY` | secret, 32+ bytes | HMAC master; the per-repository secret is derived from it |
+| `TICKET_INTAKE_REPOSITORY` | var | `https://github.com/owner/name`; the only repository accepted |
+| `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
+
+1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
+   it to the same repository (`PUT /api/conversations/:key/workspace/repository`).
+2. Read the derived secret (never the master) with:
+
+   ```sh
+   bun -e 'import {deriveTicketWebhookSecret} from "./src/ticket-intake-webhook"; console.log(await deriveTicketWebhookSecret(process.argv[1], process.argv[2]))' "$TICKET_INTAKE_WEBHOOK_KEY" "$TICKET_INTAKE_REPOSITORY"
+   ```
+
+3. Register a repository webhook: payload URL
+   `https://<worker>/api/webhooks/github/tickets`, content type `application/json`,
+   secret from step 2, event **Issues** only.
+4. Open a test issue and read the conversation status; a delivery that is already
+   admitted returns the first turn instead of queueing a second.
+
+The turn follows the repository's own triage instructions
+(`.opencode/agents/issue-triage.md`) and writes `.issue-triage/triage.json`.
+Publishing that file is operator-gated until a scoped publish tool ships: the
+agent replies with the result, and `scripts/issue-triage-apply.mjs` remains the
+only writer. Keep `.github/workflows/issue-triage.yml` until the scoped publisher
+is live, then delete it in the same change as the cutover.
+
 ## Usage and budget
 
 `GET /api/usage` returns measured actual spend (`costUSD`), active reservations

@@ -1,5 +1,6 @@
 import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_ADMISSION_PATH, HARNESS_FEEDBACK_DEFER_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "../harness-feedback-contract"
 import { currentFeedbackApproval, type FeedbackApproval, type FeedbackIssue, type FeedbackLookup } from "../harness-feedback-github"
+import { handleTicketIntake, isTicketIntakePath } from "./ticket-intake-work"
 import { logEvent } from "../log"
 import type { ConversationState, ConversationStore } from "../state"
 import { newTurn, turnDigest } from "../turns"
@@ -42,6 +43,17 @@ function admittedReceipt(key: string, turnID: string, replayed = false): Respons
 
 export function isHarnessFeedbackWorkPath(path: string): boolean {
   return path === HARNESS_FEEDBACK_ADMISSION_PATH || path === HARNESS_FEEDBACK_DEFER_PATH
+}
+
+/** Issue work shares one runtime path: feedback approval and ticket intake. */
+export function isIssueWorkPath(path: string): boolean {
+  return isHarnessFeedbackWorkPath(path) || isTicketIntakePath(path)
+}
+
+export function handleIssueWork(request: Request, ports: VerificationPorts): Promise<Response> {
+  return isTicketIntakePath(new URL(request.url).pathname)
+    ? handleTicketIntake(request, ports)
+    : handleHarnessFeedbackWork(request, ports)
 }
 
 export function handleHarnessFeedbackWork(request: Request, ports: VerificationPorts): Promise<Response> {
