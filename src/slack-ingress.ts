@@ -100,10 +100,16 @@ function admitted(env: Env, payload: SlackEventEnvelope, event: Event): boolean 
   return admitSlackActor(env, event, payload.team_id)
 }
 
-/** A DM, a mention, or a thread message that is not already a mention of the bot. */
-function wantsReply(event: Event, env: Env): boolean {
+/**
+ * A DM, a mention, the configured code channel, or a thread message that is not
+ * already a mention of the bot. `CODE_CHAT_CHANNEL` is the one channel where a
+ * plain message is work, because automations and operators talk there directly.
+ */
+export function wantsReply(event: Event, env: Env): boolean {
   if (event.channel_type === "im" || event.type === "app_mention") return true
-  if (event.type !== "message" || !event.thread_ts) return false
+  if (event.type !== "message") return false
+  if (env.CODE_CHAT_CHANNEL && event.channel === env.CODE_CHAT_CHANNEL) return true
+  if (!event.thread_ts) return false
   return !(env.SLACK_BOT_USER_ID && event.text?.includes(`<@${env.SLACK_BOT_USER_ID}>`))
 }
 
