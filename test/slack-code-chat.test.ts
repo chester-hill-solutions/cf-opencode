@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import type { Env } from "../src/env"
 import { wantsReply } from "../src/slack-ingress"
 

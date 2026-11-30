@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import { handleTicketIntake, isTicketIntakePath, type TicketIntakePorts } from "../src/conversation/ticket-intake-work"
 import { TICKET_INTAKE_ADMISSION_PATH, parseTicketIntake } from "../src/ticket-intake"
 

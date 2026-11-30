@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import { handleAgentTool } from "../src/conversation/agent-tools"
 import type { Triage } from "../src/issue-triage-report"
 
