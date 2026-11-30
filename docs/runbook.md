@@ -400,7 +400,8 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 2. Read the derived secret (never the master) with:
 
    ```sh
-   bun -e 'import {deriveTicketWebhookSecret} from "./src/ticket-intake-webhook"; console.log(await deriveTicketWebhookSecret(process.argv[1], process.argv[2]))' "$TICKET_INTAKE_WEBHOOK_KEY" "$TICKET_INTAKE_REPOSITORY"
+   TICKET_INTAKE_WEBHOOK_KEY="$TICKET_INTAKE_WEBHOOK_KEY" TICKET_INTAKE_REPOSITORY="$TICKET_INTAKE_REPOSITORY" \
+     bun -e 'import { deriveTicketWebhookSecret } from "./src/ticket-intake-webhook"; console.log(await deriveTicketWebhookSecret(process.env.TICKET_INTAKE_WEBHOOK_KEY, process.env.TICKET_INTAKE_REPOSITORY))'
    ```
 
 3. Register a repository webhook: payload URL
