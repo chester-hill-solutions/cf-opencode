@@ -70,12 +70,18 @@ Report each issue number, the branch, the tests run, and anything you had to lea
 If no issue qualifies, reply "no eligible issue" and change nothing.
 ```
 
-### Draft PRs from the rule (landed)
+### Draft PRs from the rule (partial)
 
 `publish_workspace` calls the same route the operator's `!publish` uses, with the
-container's control token instead of the master token. The sweep can therefore
-open its own draft PR. It still cannot merge, deploy, close an issue, or comment
-outside the triage marker.
+container's control token instead of the master token. It does not merge,
+deploy, close an issue, or comment outside the triage marker.
+
+Remaining gap: **the agent cannot commit headless**. `publish` refuses a branch
+with no commits beyond its base, and shell git needs an approver. The next slice
+adds one narrow control route and tool: stage the working tree, commit with a
+message the agent supplies, then the existing publish route runs. Until then the
+sweep leaves the edited tree, reports the paths, and the operator commits and
+publishes from the conversation.
 
 ## Acceptance
 

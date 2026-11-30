@@ -421,6 +421,8 @@ tools:
   verifies every cited path against the workspace's base commit, writes the org
   `Priority` field, and posts or edits one marker comment.
 - `publish_workspace` pushes the working branch and opens a draft pull request.
+  The branch must already carry commits; headless agents cannot run git, so a
+  commit step is still operator work.
 
 Both authenticate with the container's control token through
 `POST /api/agent/triage` and `POST /api/agent/publish`; the master `API_TOKEN`
