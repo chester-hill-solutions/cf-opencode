@@ -379,6 +379,64 @@ the first pull request instead of opening a second one, and an open pull request
 for the same head is reused. Publishing requires a bound repository and an idle,
 warm workspace.
 
+## Ticket intake (new GitHub issues)
+
+A signed `issues.opened` delivery starts one triage turn in a conversation bound
+to the repository. The webhook is bounded and deduplicated; the issue body is
+data, never an instruction.
+
+```sh
+cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$VALUE" --type secret_text
+```
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `TICKET_INTAKE_WEBHOOK_KEY` | secret, 32+ bytes | HMAC master; the per-repository secret is derived from it |
+| `TICKET_INTAKE_REPOSITORY` | var | `https://github.com/owner/name`; the only repository accepted |
+| `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
+| `AGENT_TOOLS_ORIGIN` | var | public Worker origin, e.g. `https://<worker>` |
+| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `publish_workspace`, and `post_code_chat` |
+| `CODE_CHAT_CHANNEL` | var | Slack channel id (`C…`/`G…`) or name (`code-chat`) that receives every automation comment. Set to `C0CFT4X2NQG` for #code-chat in `teamnatelib` |
+
+1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
+   it to the same repository (`PUT /api/conversations/:key/workspace/repository`).
+2. Read the derived secret (never the master) with:
+
+   ```sh
+   TICKET_INTAKE_WEBHOOK_KEY="$TICKET_INTAKE_WEBHOOK_KEY" TICKET_INTAKE_REPOSITORY="$TICKET_INTAKE_REPOSITORY" \
+     bun -e 'import { deriveTicketWebhookSecret } from "./src/ticket-intake-webhook"; console.log(await deriveTicketWebhookSecret(process.env.TICKET_INTAKE_WEBHOOK_KEY, process.env.TICKET_INTAKE_REPOSITORY))'
+   ```
+
+3. Register a repository webhook: payload URL
+   `https://<worker>/api/webhooks/github/tickets`, content type `application/json`,
+   secret from step 2, event **Issues** only.
+4. Open a test issue and read the conversation status; a delivery that is already
+   admitted returns the first turn instead of queueing a second.
+
+The turn follows the repository's own triage instructions
+(`.opencode/agents/issue-triage.md`) and writes `.issue-triage/triage.json`.
+When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds two
+tools:
+
+- `publish_issue_triage` reads `.issue-triage/triage.json` and `.issue-triage/issue.json`,
+  verifies every cited path against the workspace's base commit, writes the org
+  `Priority` field, and posts or edits one marker comment.
+- `publish_workspace` pushes the working branch and opens a draft pull request.
+  The branch must already carry commits; headless agents cannot run git, so a
+  commit step is still operator work.
+
+Both authenticate with the container's control token through
+`POST /api/agent/triage` and `POST /api/agent/publish`; the master `API_TOKEN`
+is not involved and the token never reaches the agent's shell. Every published
+triage comment is also posted to `CODE_CHAT_CHANNEL` (the marker is stripped and
+Markdown becomes Slack mrkdwn); `post_code_chat` lets a sweep report there
+directly. Invite the bot to `#code-chat` (`C0CFT4X2NQG`) first; without
+membership Slack returns `not_in_channel` and delivery is skipped. The comment
+renderer is a port of `scripts/issue-triage-lib.mjs` and stays byte-compatible
+during cutover. Keep `.github/workflows/issue-triage.yml` until a test issue
+produces the same comment from both writers, then delete the Action in the same
+change as the cutover.
+
 ## Usage and budget
 
 `GET /api/usage` returns measured actual spend (`costUSD`), active reservations

@@ -25,6 +25,9 @@ import {
 import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
+import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
+import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
+import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 
@@ -42,6 +45,13 @@ export default {
     if (url.pathname === "/health") return new Response("ok")
     if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollector(request, env)
     if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
+    if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
+      master: env.TICKET_INTAKE_WEBHOOK_KEY,
+      repository: env.TICKET_INTAKE_REPOSITORY,
+      forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
+      }),
+    })
     if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
       master: env.GITHUB_REVIEW_WEBHOOK_KEY,
       forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
@@ -55,6 +65,8 @@ export default {
       return handleGithubCallback(request, env, url)
     }
 
+    if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+
     if (API_OR_MCP.test(url.pathname)) {
       return apiRoute(request, env, url, ctx)
     }
@@ -64,6 +76,12 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
+}
+
+/** One configured conversation owns triage; an invalid override falls back rather than 500s. */
+function ticketIntakeConversation(env: Env): string {
+  const configured = env.TICKET_INTAKE_CONVERSATION
+  return configured && KEY_PATTERN.test(configured) ? configured : TICKET_INTAKE_CONVERSATION
 }
 
 /**

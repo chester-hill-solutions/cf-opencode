@@ -65,6 +65,7 @@ RUN cd /app/runtime/opencode \
     && rm -rf /root/.bun/install/cache /root/.bun/install/global
 COPY runtime/opencode/server.ts runtime/opencode/options.ts ./runtime/opencode/
 COPY runtime/opencode/harness-feedback ./runtime/opencode/harness-feedback
+COPY runtime/opencode/agent-capabilities ./runtime/opencode/agent-capabilities
 COPY runtime/opencode/repository-inspection/server.ts runtime/opencode/repository-inspection/files.ts ./runtime/opencode/repository-inspection/
 # The whole tree: the control server's imports are transitive, and a fixed file
 # list ships an image that cannot resolve a newly imported module.

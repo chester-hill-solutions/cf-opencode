@@ -1,5 +1,7 @@
 import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_ADMISSION_PATH, HARNESS_FEEDBACK_DEFER_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "../harness-feedback-contract"
 import { currentFeedbackApproval, type FeedbackApproval, type FeedbackIssue, type FeedbackLookup } from "../harness-feedback-github"
+import { handleTicketIntake, isTicketIntakePath } from "./ticket-intake-work"
+import { handleAgentTool, isAgentToolPath, type AgentToolPorts } from "./agent-tools"
 import { logEvent } from "../log"
 import type { ConversationState, ConversationStore } from "../state"
 import { newTurn, turnDigest } from "../turns"
@@ -30,6 +32,7 @@ type Pending = { id: string; delivery: Delivery; attempt: number; dueAt: number;
 type VerificationPorts = AdmissionPorts & {
   schedule(at: number): Promise<void>
   configuration(): { repository: string; baseBranch: string; token?: string } | undefined
+  agent?: AgentToolPorts
 }
 
 function feedbackKey(delivery: FeedbackApproval): string {
@@ -42,6 +45,18 @@ function admittedReceipt(key: string, turnID: string, replayed = false): Respons
 
 export function isHarnessFeedbackWorkPath(path: string): boolean {
   return path === HARNESS_FEEDBACK_ADMISSION_PATH || path === HARNESS_FEEDBACK_DEFER_PATH
+}
+
+/** Issue work shares one runtime path: feedback approval, ticket intake, and agent tools. */
+export function isIssueWorkPath(path: string): boolean {
+  return isHarnessFeedbackWorkPath(path) || isTicketIntakePath(path) || isAgentToolPath(path)
+}
+
+export function handleIssueWork(request: Request, ports: VerificationPorts): Promise<Response> {
+  const path = new URL(request.url).pathname
+  if (isTicketIntakePath(path)) return handleTicketIntake(request, ports)
+  if (isAgentToolPath(path)) return ports.agent ? handleAgentTool(request, path, ports.agent) : Promise.resolve(new Response(null, { status: 503 }))
+  return handleHarnessFeedbackWork(request, ports)
 }
 
 export function handleHarnessFeedbackWork(request: Request, ports: VerificationPorts): Promise<Response> {

@@ -18,7 +18,7 @@
       "devDependencies": {
         "@chester-hill-solutions/ratchet-strap": "^0.7.2",
         "@cloudflare/vitest-plugin": "^1.6.0",
-        "@cloudflare/workers-types": "^5.20261107.1",
+        "@cloudflare/workers-types": "^5.20261128.1",
         "@eslint/js": "9",
         "@fontsource-variable/dm-sans": "^5.3.0",
         "@opentelemetry/api": "1.9.0",
@@ -130,7 +130,7 @@
 
     "@cfworker/json-schema": ["@cfworker/json-schema@4.1.6", "", {}, "sha512-YzVGTHXf4bzlyAL5KAvHYCdNbbt6zM5cYkAgxqxQPDQM6aZ4ShIIN5yJ+6q7YeonnevxT8k/LmD2tJi/jOiKkg=="],
 
-    "@chester-hill-solutions/ratchet-strap": ["@chester-hill-solutions/ratchet-strap@0.7.2", "https://npm.pkg.github.com/download/@chester-hill-solutions/ratchet-strap/0.7.2/48be8c0382c7a6039c5060297f16bd1490ef9077", { "bin": { "ratchet-strap": "dist/cli.js" } }, "sha512-YpGneiiDwesogSQdmJ2lK1jjICQpsbxJlyV8mjs750cG+TlnIA0On57TS0ddefymR30uTfTTWOp3UGvTh8NUdA=="],
+    "@chester-hill-solutions/ratchet-strap": ["@chester-hill-solutions/ratchet-strap@0.7.2", "https://registry.npmjs.org/@chester-hill-solutions/ratchet-strap/-/ratchet-strap-0.7.2.tgz", { "bin": { "ratchet-strap": "dist/cli.js" } }, "sha512-YpGneiiDwesogSQdmJ2lK1jjICQpsbxJlyV8mjs750cG+TlnIA0On57TS0ddefymR30uTfTTWOp3UGvTh8NUdA=="],
 
     "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.5.1.tgz", { "dependencies": { "@opentelemetry/api": "1.9.0" }, "peerDependencies": { "drizzle-orm": "^0.45.0" }, "optionalPeers": ["drizzle-orm"] }, "sha512-LV+zQNmYgam19vIuz1NXN2JXOJmJxTrGflJbdB6/Hpce6BbQEh0uVOn94IeMwE0jz11AdzT9JP4ofJdOt7Y90g=="],
 
@@ -150,7 +150,7 @@
 
     "@cloudflare/workerd-windows-64": ["@cloudflare/workerd-windows-64@1.20261104.1", "", { "os": "win32", "cpu": "x64" }, "sha512-b/fnEU1leVm8UrI2EHQ4MSrK2vmnWdR1jefRyEUDZe3ucpKY0PWi4bVxWh5niZdlL0MIc4C5tXNXTlAMZpKDdA=="],
 
-    "@cloudflare/workers-types": ["@cloudflare/workers-types@5.20261107.1", "", {}, "sha512-Q23LVprqgqdoxBYaH3YyTrtmeJZMzVarvcTZjZC6FnQIqrr+Vm/ASdWtezOQ+oq3FvhoGr1Xe7BAU3XZfkqUQw=="],
+    "@cloudflare/workers-types": ["@cloudflare/workers-types@5.20261128.1", "", {}, "sha512-1GwY0jj8lJU7QjaAq0JMETVcJL868XetjLpH05a1RcL+ggROf5KTWTlDuVdxljU2mPBcjY5KlA5snCbB6d31jg=="],
 
     "@cspotcode/source-map-support": ["@cspotcode/source-map-support@0.8.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.9" } }, "sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw=="],
 
