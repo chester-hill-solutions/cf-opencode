@@ -56,6 +56,46 @@ function publishMessage(reply: Reply): string {
   return `Publish failed (${reply.status}). ${String(body?.error ?? "No detail.")}`
 }
 
+async function triageAction(target: Target, root: string): Promise<string> {
+  let triage: unknown
+  let issue: unknown
+  try {
+    triage = JSON.parse(await readFile(join(root, TRIAGE_FILE), "utf8"))
+    issue = JSON.parse(await readFile(join(root, ISSUE_FILE), "utf8"))
+  } catch { return `Write ${ISSUE_FILE} and ${TRIAGE_FILE} first.` }
+  const record = issue as { number?: unknown; repository?: unknown } | undefined
+  if (typeof record?.number !== "number" || typeof record.repository !== "string") return `${ISSUE_FILE} must hold a number and a repository URL.`
+  const reply = await post(target, "triage", { repository: record.repository, issue: record.number, triage }, 60_000)
+    .catch(() => ({ status: 0, body: undefined }))
+  return triageMessage(reply)
+}
+
+async function codeChatAction(target: Target, text: string): Promise<string> {
+  const reply = await post(target, "code-chat", { text }, 15_000).catch(() => ({ status: 0, body: undefined }))
+  if (reply.status === 200) return "Posted to code chat."
+  return `Code-chat delivery failed (${reply.status}). ${String((reply.body as { error?: unknown } | undefined)?.error ?? "")}`.trim()
+}
+
+async function commitAction(target: Target, input: { message: string; paths: string[] }): Promise<string> {
+  if (input.paths.length === 0 || input.paths.length > 50) return "List between 1 and 50 changed files."
+  const reply = await post(target, "commit", { message: input.message, paths: input.paths }, 45_000)
+    .catch(() => ({ status: 0, body: undefined }))
+  const body = reply.body as { commit?: unknown; error?: unknown; detail?: unknown } | undefined
+  if (reply.status === 200 && typeof body?.commit === "string") {
+    return `Committed ${input.paths.length} file(s) at ${body.commit.slice(0, 12)}. Call publish_workspace next.`
+  }
+  return `Commit failed (${reply.status}). ${String(body?.detail ?? body?.error ?? "No detail.")}`
+}
+
+async function publishAction(target: Target, input: { title?: string; body?: string }): Promise<string> {
+  const reply = await post(target, "publish", {
+    requestID: crypto.randomUUID(),
+    ...(input.title ? { title: input.title } : {}),
+    ...(input.body ? { body: input.body } : {}),
+  }, 120_000).catch(() => ({ status: 0, body: undefined }))
+  return publishMessage(reply)
+}
+
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
@@ -72,22 +112,7 @@ export default Plugin.define({
         input: Schema.Struct({}),
         output: Schema.Struct({ message: Schema.String }),
         execute: async (_input, _context) => {
-          let triage: unknown
-          let issue: unknown
-          try {
-            triage = JSON.parse(await readFile(join(root, TRIAGE_FILE), "utf8"))
-            issue = JSON.parse(await readFile(join(root, ISSUE_FILE), "utf8"))
-          } catch {
-            return { output: { message: `Write ${ISSUE_FILE} and ${TRIAGE_FILE} first.` }, content: "Missing triage files." }
-          }
-          const record = issue as { number?: unknown; repository?: unknown } | undefined
-          if (typeof record?.number !== "number" || typeof record.repository !== "string") {
-            return { output: { message: `${ISSUE_FILE} must hold a number and a repository URL.` }, content: "Invalid issue file." }
-          }
-          const reply = await post(target, "triage", {
-            repository: record.repository, issue: record.number, triage,
-          }, 60_000).catch(() => ({ status: 0, body: undefined }))
-          const message = triageMessage(reply)
+          const message = await triageAction(target, root)
           return { output: { message }, content: message }
         },
       })
@@ -99,8 +124,22 @@ export default Plugin.define({
         input: Schema.Struct({ text: Schema.String.check(Schema.isMaxLength(3_500)) }),
         output: Schema.Struct({ message: Schema.String }),
         execute: async (input, _context) => {
-          const reply = await post(target, "code-chat", { text: input.text }, 15_000).catch(() => ({ status: 0, body: undefined }))
-          const message = reply.status === 200 ? "Posted to code chat." : `Code-chat delivery failed (${reply.status}). ${String((reply.body as { error?: unknown } | undefined)?.error ?? "")}`.trim()
+          const message = await codeChatAction(target, input.text)
+          return { output: { message }, content: message }
+        },
+      })
+
+      tools.add({
+        name: "commit_workspace",
+        description: "Commit only the files you changed, on this conversation's branch, before publish_workspace. One issue per commit. List every changed path and a short message; untracked files count too.",
+        options: { codemode: false },
+        input: Schema.Struct({
+          message: Schema.String.check(Schema.isMaxLength(200)),
+          paths: Schema.Array(Schema.String),
+        }),
+        output: Schema.Struct({ message: Schema.String }),
+        execute: async (input, _context) => {
+          const message = await commitAction(target, input)
           return { output: { message }, content: message }
         },
       })
@@ -115,12 +154,7 @@ export default Plugin.define({
         }),
         output: Schema.Struct({ message: Schema.String }),
         execute: async (input, _context) => {
-          const reply = await post(target, "publish", {
-            requestID: crypto.randomUUID(),
-            ...(input.title ? { title: input.title } : {}),
-            ...(input.body ? { body: input.body } : {}),
-          }, 120_000).catch(() => ({ status: 0, body: undefined }))
-          const message = publishMessage(reply)
+          const message = await publishAction(target, input)
           return { output: { message }, content: message }
         },
       })

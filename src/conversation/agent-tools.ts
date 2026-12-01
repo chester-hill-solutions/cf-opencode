@@ -15,17 +15,19 @@ import {
   type PriorityOutcome, type Triage,
 } from "../issue-triage-report"
 import { logEvent } from "../log"
+import { printable } from "../printable"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
 export const AGENT_TRIAGE_PATH = "/agent/triage"
 export const AGENT_PUBLISH_PATH = "/agent/publish"
 export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
+export const AGENT_COMMIT_PATH = "/agent/commit"
 
 const GITHUB_API = "https://api.github.com"
 const JSON_LIMIT = 64 * 1024
 
 export function isAgentToolPath(path: string): boolean {
-  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH
+  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH || path === AGENT_COMMIT_PATH
 }
 
 export interface AgentToolPorts {
@@ -35,6 +37,9 @@ export interface AgentToolPorts {
   publish: (request: Request) => Promise<Response>
   /** Best-effort delivery to the team's code channel. */
   notify: (text: string) => Promise<boolean>
+  /** The warm container's control port, reached only through the admission lock. */
+  useWarm: <T>(task: () => Promise<T>) => Promise<T>
+  control: () => { fetch: (input: string, init?: RequestInit) => Promise<Response> }
 }
 
 const reply = (body: unknown, status = 200) =>
@@ -47,17 +52,33 @@ function authorized(request: Request, ports: AgentToolPorts): boolean {
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } })
   if (!authorized(request, ports)) return reply({ error: "unauthorized" }, 401)
-  if (path === AGENT_PUBLISH_PATH) return ports.publish(request)
+  if (path === AGENT_PUBLISH_PATH) return agentPublish(request, ports)
   if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
+  if (path === AGENT_COMMIT_PATH) return commitWorkspace(request, ports)
   return publishTriage(request, ports)
 }
 
-function printable(value: string): boolean {
-  for (const character of value) {
-    const code = character.charCodeAt(0)
-    if (code === 127 || (code < 32 && code !== 9 && code !== 10)) return false
-  }
-  return true
+/**
+ * Publish on behalf of the agent. It is the agent's last act, so the operator's
+ * idle guard would always refuse it; the branch, bound checkout and receipt
+ * checks still apply, and the header is set here, never accepted from the model.
+ */
+function agentPublish(request: Request, ports: AgentToolPorts): Promise<Response> {
+  const forwarded = new Request(request, { headers: new Headers(request.headers) })
+  forwarded.headers.set("x-aboiteau-agent-publish", "1")
+  return ports.publish(forwarded)
+}
+
+async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise<Response> {
+  const body = await request.text()
+  if (new TextEncoder().encode(body).byteLength > 32 * 1024) return reply({ error: "commit request is too large" }, 413)
+  try {
+    const response = await ports.useWarm(() => ports.control().fetch("http://container/workspace/commit", {
+      method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(30_000),
+    }))
+    const value = await readBoundedJsonResponse(response, JSON_LIMIT, 5_000).catch(() => undefined)
+    return reply(value ?? { error: "the commit did not answer" }, response.status)
+  } catch { return reply({ error: "the workspace is not warm" }, 503) }
 }
 
 async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {

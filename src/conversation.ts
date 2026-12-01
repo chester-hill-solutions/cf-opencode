@@ -869,9 +869,9 @@ export class Conversation extends DurableObject<Env> {
     return workspacePublishRoute(request, {
       state: () => this.store.get(), storage: this.ctx.storage,
       withLock: (task) => this.admissions.withLock(task),
-      idle: async () => (await this.store.get()).phase === "idle" && !this.admissions.active && !this.turnExecution.isPumping,
+      idle: async () => request.headers.get("x-aboiteau-agent-publish") === "1" || ((await this.store.get()).phase === "idle" && !this.admissions.active && !this.turnExecution.isPumping),
       warm: () => Boolean(this.runtime.ready && this.runtime.generation && this.controlPlane.cachedToken),
-      useWarm: (task) => this.runtimeAccess.useWarm(task),
+      useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task),
       control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""),
       token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now(),
     })
@@ -913,7 +913,7 @@ export class Conversation extends DurableObject<Env> {
 
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.env, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text) },
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.env, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "") },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }

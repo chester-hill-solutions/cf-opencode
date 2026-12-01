@@ -421,9 +421,12 @@ tools:
 - `publish_issue_triage` reads `.issue-triage/triage.json` and `.issue-triage/issue.json`,
   verifies every cited path against the workspace's base commit, writes the org
   `Priority` field, and posts or edits one marker comment.
+- `commit_workspace` stages and commits **only the paths the agent lists**, with
+  a message it supplies, on the conversation's branch. No amend, no `--all`, no
+  pathspec expansion, and `.git`/`.env` are refused. It runs as the agent user.
 - `publish_workspace` pushes the working branch and opens a draft pull request.
-  The branch must already carry commits; headless agents cannot run git, so a
-  commit step is still operator work.
+  The agent's own publish skips the operator idle guard (it is the last act of
+  the turn); the branch, bound checkout and receipt checks still apply.
 
 Both authenticate with the container's control token through
 `POST /api/agent/triage` and `POST /api/agent/publish`; the master `API_TOKEN`

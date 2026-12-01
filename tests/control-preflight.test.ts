@@ -18,7 +18,7 @@ async function controlFixture(inspector?: string) {
   mkdirSync(state)
   for (const file of [
     "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
-    "src/workspace-repository.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
+    "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
     "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/harness-feedback-contract.ts",
     "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts",
     "src/repository-inspection.ts",
