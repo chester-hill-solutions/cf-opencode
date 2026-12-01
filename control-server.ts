@@ -59,6 +59,7 @@ import {
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
+import { parseCommitRequest } from "./src/workspace-commit"
 import { WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
@@ -194,8 +195,62 @@ function workspacePatchRoute(request: Request, host: WorkspaceRepositoryHost): P
   })
 }
 
+const COMMIT_OUTPUT_LIMIT = 8192
+const COMMIT_DEADLINE_MS = 20_000
+
+/** Run one git command as the agent user, with bounded output and no hooks. */
+async function runCommitGit(args: string[]): Promise<{ code: number; output: string }> {
+  const child = spawn(asAgentCommand(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", WORKSPACE, ...args]), {
+    cwd: WORKSPACE, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true,
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin", HOME: STATE_ROOT, LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "Aboiteau", GIT_AUTHOR_EMAIL: "aboiteau@chesterhill.ca",
+      GIT_COMMITTER_NAME: "Aboiteau", GIT_COMMITTER_EMAIL: "aboiteau@chesterhill.ca",
+    },
+  })
+  const read = async (stream: ReadableStream<Uint8Array> | null): Promise<string> => {
+    if (!stream) return ""
+    let size = 0, output = ""
+    const reader = stream.getReader(), decoder = new TextDecoder()
+    try {
+      for (;;) {
+        const part = await reader.read()
+        if (part.done) return output
+        size += part.value.byteLength
+        if (size > COMMIT_OUTPUT_LIMIT) return output
+        output += decoder.decode(part.value, { stream: true })
+      }
+    } finally { void reader.cancel().catch(() => {}); reader.releaseLock() }
+  }
+  const timer = setTimeout(() => child.kill("SIGKILL"), COMMIT_DEADLINE_MS)
+  try {
+    const [code, out, err] = await Promise.all([child.exited, read(child.stdout), read(child.stderr)])
+    return { code, output: (out + err).slice(0, COMMIT_OUTPUT_LIMIT) }
+  } finally { clearTimeout(timer) }
+}
+
+/** Commit only the files the agent named. No amend, all, force or pathspec expansion. */
+function workspaceCommitRoute(request: Request): Promise<Response> {
+  const headers = { "cache-control": "no-store" }
+  if (request.method !== "POST") return Promise.resolve(new Response(null, { status: 405, headers: { ...headers, allow: "POST" } }))
+  return enqueueLifecycle(async () => {
+    const parsed = parseCommitRequest(await request.json().catch(() => undefined))
+    if (typeof parsed === "string") return Response.json({ error: parsed }, { status: 400, headers })
+    try {
+      const added = await runCommitGit(["add", "--", ...parsed.paths])
+      if (added.code !== 0) return Response.json({ error: "git add refused the paths", detail: added.output }, { status: 409, headers })
+      const committed = await runCommitGit(["commit", "--no-verify", "-m", parsed.message, "--", ...parsed.paths])
+      if (committed.code !== 0) return Response.json({ error: "nothing to commit or the commit was refused", detail: committed.output }, { status: 409, headers })
+      const head = await runCommitGit(["rev-parse", "HEAD"])
+      return Response.json({ committed: true, commit: head.code === 0 ? head.output.trim() : "", paths: parsed.paths }, { headers })
+    } catch { return Response.json({ error: "commit unavailable" }, { status: 503, headers }) }
+  })
+}
+
 const workspaceDeliveryRoutes = new Map([
   ["/workspace/publish", workspacePublishRoute],
+  ["/workspace/commit", workspaceCommitRoute],
   ["/workspace/review/patch", workspacePatchRoute],
   ["/workspace/sync", workspaceSyncRoute],
   [WORKSPACE_SOURCE_CHECKPOINT, workspaceSourceCheckpointRoute],

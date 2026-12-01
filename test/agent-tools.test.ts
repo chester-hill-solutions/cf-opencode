@@ -37,6 +37,8 @@ function ports(overrides: Partial<Parameters<typeof handleAgentTool>[2]> = {}) {
     token: async () => "synthetic-github-token",
     publish: async (_request: Request) => Response.json({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } }),
     notify: async () => true,
+    useWarm: async <T>(task: () => Promise<T>) => task(),
+    control: () => ({ fetch: async () => Response.json({ committed: true, commit: "deadbeef" }) }),
     ...overrides,
   }
 }
@@ -128,6 +130,31 @@ describe("triage publishing", () => {
     expect(posted).toContain("<https://github.com/acme/widget/issues/7#issuecomment-1|Comment>")
     expect(posted).toContain("*Relevant code*")
     expect(posted).not.toContain("<!-- issue-triage:v1 -->")
+  })
+
+  test("forwards a commit to the warm control port and marks agent publish", async () => {
+    const commits: string[] = []
+    let publishHeader: string | null = null
+    const commit = await handleAgentTool(request({ message: "Fix the write", paths: ["app/a.ts"] }), "/agent/commit", ports({
+      control: () => ({
+        fetch: async (_input: string, init?: RequestInit) => {
+          commits.push(String(init?.body))
+          return Response.json({ committed: true, commit: "0123456789abcdef" })
+        },
+      }),
+    }))
+    expect(commit.status).toBe(200)
+    expect(await commit.json()).toMatchObject({ committed: true })
+    expect(commits[0]).toContain("app/a.ts")
+
+    const published = await handleAgentTool(request({ requestID: "4e9e3d2a-1b0a-4a5b-8c9d-2f3e4d5c6b7a" }), "/agent/publish", ports({
+      publish: async (input: Request) => {
+        publishHeader = input.headers.get("x-aboiteau-agent-publish")
+        return Response.json({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } })
+      },
+    }))
+    expect(published.status).toBe(200)
+    expect(publishHeader).toBe("1")
   })
 
   test("delivers an explicit code-chat message and refuses an empty one", async () => {
