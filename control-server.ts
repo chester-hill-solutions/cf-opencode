@@ -764,10 +764,18 @@ export function buildOpencodeEnv(
     S3_ACCESS_KEY_ID: readiness.access_key_id,
     S3_SECRET_ACCESS_KEY: readiness.secret_access_key,
     ...opencodeFeedbackEnvironment(source),
+    ...opencodeAgentToolEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG
   if (source.TERM) env.TERM = source.TERM
   return env
+}
+
+/** Only the scoped tool token crosses into the agent process, never the control token. */
+function opencodeAgentToolEnvironment(source: Record<string, string | undefined>): Record<string, string> {
+  const { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN } = source
+  if (!ABOITEAU_ORIGIN || !ABOITEAU_CONVERSATION || !ABOITEAU_TOOL_TOKEN) return {}
+  return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN }
 }
 
 function opencodeFeedbackEnvironment(source: Record<string, string | undefined>): Record<string, string> {

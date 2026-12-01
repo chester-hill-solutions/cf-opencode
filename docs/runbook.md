@@ -428,9 +428,11 @@ tools:
   The agent's own publish skips the operator idle guard (it is the last act of
   the turn); the branch, bound checkout and receipt checks still apply.
 
-Both authenticate with the container's control token through
-`POST /api/agent/triage` and `POST /api/agent/publish`; the master `API_TOKEN`
-is not involved and the token never reaches the agent's shell. Every published
+All tool routes authenticate with a **scoped token derived from the container's
+control token** (`ABOITEAU_TOOL_TOKEN`), forwarded only to the OpenCode process
+when the conversation is listed in `AGENT_TOOLS_CONVERSATIONS`. It grants
+`/api/agent/*` and nothing else; the control token and the master `API_TOKEN`
+never reach the agent's shell. Every published
 triage comment is also posted to `CODE_CHAT_CHANNEL` (the marker is stripped and
 Markdown becomes Slack mrkdwn); `post_code_chat` lets a sweep report there
 directly. Invite the bot to `#code-chat` (`C0CFT4X2NQG`) first; without

@@ -99,7 +99,7 @@ async function publishAction(target: Target, input: { title?: string; body?: str
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
-    const { ABOITEAU_ORIGIN: origin, ABOITEAU_CONVERSATION: conversation, CONTROL_TOKEN: token } = process.env
+    const { ABOITEAU_ORIGIN: origin, ABOITEAU_CONVERSATION: conversation, ABOITEAU_TOOL_TOKEN: token } = process.env
     if (!origin || !conversation || !token) return
     const root = ctx.location.directory
     const target: Target = { origin, token, conversation }
