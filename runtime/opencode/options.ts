@@ -78,7 +78,7 @@ function pluginModes(env: RuntimeEnvironment) {
     reporting: Boolean(env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN),
     investigation: env.HARNESS_FEEDBACK_AGENT === "1",
     inspection: env.WORKSPACE === "/workspace",
-    capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.CONTROL_TOKEN),
+    capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN),
   }
 }
 

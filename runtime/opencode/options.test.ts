@@ -13,6 +13,17 @@ const base: RuntimeEnvironment = {
   OPENCODE_PORT: "4000",
 }
 
+describe("agent capability plugin", () => {
+  test("loads only when the scoped tool token is present", () => {
+    const enabled = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped" }
+    const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
+    expect(content).toContain("agent-capabilities/server.ts")
+    expect(content).not.toContain("CONTROL_TOKEN")
+    const missing = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake" }
+    expect(serverOptions(missing, runtimePaths(missing), "2.2.5").config?.content).toBeUndefined()
+  })
+})
+
 describe("evented runtime options", () => {
   test("requires explicit absolute HOME and XDG paths confined to the trusted home", () => {
     expect(() => runtimePaths({ ...base, HOME: undefined })).toThrow()
