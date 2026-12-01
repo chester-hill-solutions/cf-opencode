@@ -98,6 +98,13 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   return JSON.stringify(configured)
 }
 
+/** The server also reads OPENCODE_CONFIG_CONTENT; keep both sources equal. */
+function syncedContent(env: RuntimeEnvironment): string | undefined {
+  const content = configContent(env)
+  if (content !== undefined) env.OPENCODE_CONFIG_CONTENT = content
+  return content
+}
+
 function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean, capabilities = false) {
   const plugins = [...(existing ?? [])]
   // OpenCode imports each entry as a module; a directory is not importable, and
@@ -123,6 +130,7 @@ export function serverOptions(
   const port = Number(env.OPENCODE_PORT)
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("OpenCode loopback port is invalid")
   const channel = env.OPENCODE_CHANNEL ?? "latest"
+  const content = syncedContent(env)
 
   return {
     app: { name: env.OPENCODE_CLIENT ?? "opencode", version, channel },
@@ -142,7 +150,7 @@ export function serverOptions(
       project: !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG),
       claude: !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS)),
       file: env.OPENCODE_CONFIG,
-      content: configContent(env),
+      content,
     },
     windows: { gitbash: env.OPENCODE_GIT_BASH_PATH },
     fs: {
