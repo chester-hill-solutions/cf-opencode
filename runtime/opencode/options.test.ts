@@ -15,9 +15,10 @@ const base: RuntimeEnvironment = {
 
 describe("agent capability plugin", () => {
   test("loads only when the scoped tool token is present", () => {
-    const enabled = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped" }
+    const enabled: RuntimeEnvironment = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped" }
     const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
     expect(content).toContain("agent-capabilities/server.ts")
+    expect(enabled.OPENCODE_CONFIG_CONTENT).toContain("agent-capabilities/server.ts")
     expect(content).not.toContain("CONTROL_TOKEN")
     const missing = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake" }
     expect(serverOptions(missing, runtimePaths(missing), "2.2.5").config?.content).toBeUndefined()
