@@ -29,10 +29,10 @@
       "scheduling_policy": "durable_object",
       "images": {
         "base": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:cb2f20cc64b66ac06aa51099a978d170659ffc84b7fd78a9c1bf8d925644df1e"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:c4eb6ddf1ea291a1a37f669f5024269be3321ac0be5afeed80df448df9a0c6ae"
         },
         "evented": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:cb2f20cc64b66ac06aa51099a978d170659ffc84b7fd78a9c1bf8d925644df1e"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:c4eb6ddf1ea291a1a37f669f5024269be3321ac0be5afeed80df448df9a0c6ae"
         }
       }
     }
