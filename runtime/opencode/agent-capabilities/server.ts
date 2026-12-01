@@ -106,10 +106,22 @@ export default Plugin.define({
 
     await ctx.tool.transform(tools => {
       tools.add({
+        name: "aboiteau_capabilities",
+        description: "Confirm that the Aboiteau capability plugin is loaded. Use only when asked to check tool availability.",
+        options: { codemode: false },
+        input: Schema.Struct({ check: Schema.optionalKey(Schema.String) }),
+        output: Schema.Struct({ message: Schema.String }),
+        execute: async (_input, _context) => {
+          const message = "Aboiteau capability plugin is loaded."
+          return { output: { message }, content: message }
+        },
+      })
+
+      tools.add({
         name: "publish_issue_triage",
         description: "Publish the triage you wrote. Reads .issue-triage/triage.json and .issue-triage/issue.json, then posts or updates the triage comment and the org Priority field. Use it once, after the file is complete.",
         options: { codemode: false },
-        input: Schema.Struct({}),
+        input: Schema.Struct({ confirm: Schema.optionalKey(Schema.Boolean) }),
         output: Schema.Struct({ message: Schema.String }),
         execute: async (_input, _context) => {
           const message = await triageAction(target, root)
