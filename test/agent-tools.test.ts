@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "vitest"
+import { agentToolToken } from "../src/agent-tool-token"
 import { handleAgentTool } from "../src/conversation/agent-tools"
 import type { Triage } from "../src/issue-triage-report"
 
 const REPOSITORY = "https://github.com/acme/widget"
 const SHA = "0123456789abcdef0123456789abcdef01234567"
 const TOKEN = "synthetic-container-control-token-at-least-32-characters"
+const BEARER = agentToolToken(TOKEN)
 
 const triage: Triage = {
   summary: "Status stays pending.",
@@ -22,7 +24,7 @@ const triage: Triage = {
 
 const binding = { schemaVersion: 1 as const, bindingID: "11111111-1111-4111-8111-111111111111", status: "bound" as const, baseCommit: SHA, repository: REPOSITORY, baseBranch: "main", workingBranch: "aboiteau/work" }
 
-function request(body: unknown, token = TOKEN) {
+function request(body: unknown, token = BEARER) {
   return new Request("https://conversation/agent/triage", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
@@ -87,7 +89,7 @@ describe("agent tool authentication", () => {
   test("refuses a missing or wrong control token and a non-POST request", async () => {
     expect((await handleAgentTool(request({}, ""), "/agent/triage", ports())).status).toBe(401)
     expect((await handleAgentTool(request({}, "wrong-token"), "/agent/triage", ports())).status).toBe(401)
-    const get = new Request("https://conversation/agent/triage", { headers: { authorization: `Bearer ${TOKEN}` } })
+    const get = new Request("https://conversation/agent/triage", { headers: { authorization: `Bearer ${BEARER}` } })
     expect((await handleAgentTool(get, "/agent/triage", ports())).status).toBe(405)
   })
 
@@ -161,7 +163,7 @@ describe("triage publishing", () => {
     const sent: string[] = []
     const deliver = ports({ notify: async (text: string) => { sent.push(text); return true } })
     const chat = (text: unknown) => new Request("https://conversation/agent/code-chat", {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ text }),
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${BEARER}` }, body: JSON.stringify({ text }),
     })
     expect((await handleAgentTool(chat("Sweep done: 2 issues."), "/agent/code-chat", deliver)).status).toBe(200)
     expect(sent).toEqual(["Sweep done: 2 issues."])

@@ -7,6 +7,7 @@
  * never reaches the agent's shell, and the master API token is not involved.
  */
 
+import { agentToolToken } from "../agent-tool-token"
 import { codeChatText } from "../code-chat"
 import { bearerAuthorized } from "../control-auth"
 import { readBoundedJsonResponse } from "../http-json"
@@ -46,7 +47,7 @@ const reply = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } })
 
 function authorized(request: Request, ports: AgentToolPorts): boolean {
-  return Boolean(ports.controlToken) && bearerAuthorized(request.headers.get("authorization"), ports.controlToken ?? "")
+  return Boolean(ports.controlToken) && bearerAuthorized(request.headers.get("authorization"), agentToolToken(ports.controlToken ?? ""))
 }
 
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {

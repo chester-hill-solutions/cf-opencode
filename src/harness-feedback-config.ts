@@ -57,7 +57,7 @@ export function feedbackRuntimeEnvironment(env: FeedbackEnv, key: string | undef
 }
 
 export function feedbackContainerEnvironment(env: FeedbackEnv, key: string | undefined, controlToken: string | undefined) {
-  return { ...feedbackRuntimeEnvironment(env, key), ...agentToolEnvironment(env, key), ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}) }
+  return { ...feedbackRuntimeEnvironment(env, key), ...agentToolEnvironment(env, key, controlToken), ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}) }
 }
 
 function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Record<string, string> {

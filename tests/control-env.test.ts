@@ -53,6 +53,25 @@ describe("buildOpencodeEnv", () => {
     expect(env.S3_SECRET_ACCESS_KEY).toBe(readiness.secret_access_key)
   })
 
+  test("forwards only the scoped agent tool identity", async () => {
+    const { agentToolToken } = await import("../src/agent-tool-token")
+    const env = buildOpencodeEnv({
+      PATH: "/usr/bin", HOME: "/home/agent", CONTROL_TOKEN: "control-secret",
+      ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake",
+      ABOITEAU_TOOL_TOKEN: agentToolToken("control-secret"),
+    }, "pw", readiness)
+    expect(env.ABOITEAU_ORIGIN).toBe("https://aboiteau.example")
+    expect(env.ABOITEAU_CONVERSATION).toBe("ticket-intake")
+    expect(env.ABOITEAU_TOOL_TOKEN).toBe(agentToolToken("control-secret"))
+    expect(env.CONTROL_TOKEN).toBeUndefined()
+  })
+
+  test("omits the tool identity when any part is missing", () => {
+    const env = buildOpencodeEnv({ ABOITEAU_ORIGIN: "https://aboiteau.example" }, "pw", readiness)
+    expect(env.ABOITEAU_ORIGIN).toBeUndefined()
+    expect(env.ABOITEAU_TOOL_TOKEN).toBeUndefined()
+  })
+
   test("always supplies the runtime paths even when the source omits them", () => {
     const env = buildOpencodeEnv({}, "pw", readiness)
     expect(env.HOME).toBeTruthy()
