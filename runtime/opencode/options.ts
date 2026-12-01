@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs"
 import { isAbsolute, relative, resolve, sep, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
@@ -99,10 +100,22 @@ function configContent(env: RuntimeEnvironment): string | undefined {
 }
 
 /** The server also reads OPENCODE_CONFIG_CONTENT; keep both sources equal. */
-function syncedContent(env: RuntimeEnvironment): string | undefined {
+function syncedContent(env: RuntimeEnvironment, paths: RuntimePaths): string | undefined {
   const content = configContent(env)
-  if (content !== undefined) env.OPENCODE_CONFIG_CONTENT = content
+  if (content === undefined) return
+  env.OPENCODE_CONFIG_CONTENT = content
+  mergeProjectConfig(paths, content)
   return content
+}
+
+/** The project config file is authoritative; keep model/permissions and add the plugins. */
+function mergeProjectConfig(paths: RuntimePaths, content: string): void {
+  try {
+    const file = join(paths.config, "opencode.json")
+    let existing: Record<string, unknown> = {}
+    try { existing = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> } catch { existing = {} }
+    writeFileSync(file, JSON.stringify({ ...existing, ...JSON.parse(content) as Record<string, unknown> }, null, 2))
+  } catch { return }
 }
 
 function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean, capabilities = false) {
@@ -130,7 +143,7 @@ export function serverOptions(
   const port = Number(env.OPENCODE_PORT)
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("OpenCode loopback port is invalid")
   const channel = env.OPENCODE_CHANNEL ?? "latest"
-  const content = syncedContent(env)
+  const content = syncedContent(env, paths)
 
   return {
     app: { name: env.OPENCODE_CLIENT ?? "opencode", version, channel },

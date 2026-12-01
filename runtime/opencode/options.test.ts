@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { statSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { runtimePaths, serverOptions, type RuntimeEnvironment } from "./options.ts"
 
 const base: RuntimeEnvironment = {
@@ -22,6 +24,27 @@ describe("agent capability plugin", () => {
     expect(content).not.toContain("CONTROL_TOKEN")
     const missing = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake" }
     expect(serverOptions(missing, runtimePaths(missing), "2.2.5").config?.content).toBeUndefined()
+  })
+})
+
+describe("project config merge", () => {
+  test("keeps the model and permissions while adding the bundled plugins", () => {
+    const configHome = mkdtempSync(join(tmpdir(), "opencode-config-"))
+    try {
+      const dir = join(configHome, "opencode")
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, "opencode.json")
+      writeFileSync(file, JSON.stringify({ model: "opencode/test", permissions: [] }))
+      const env: RuntimeEnvironment = {
+        ...base, HOME: configHome, XDG_CONFIG_HOME: configHome,
+        XDG_DATA_HOME: join(configHome, "data"), XDG_CACHE_HOME: join(configHome, "cache"), XDG_STATE_HOME: join(configHome, "state"),
+        ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped",
+      }
+      serverOptions(env, runtimePaths(env), "2.2.5")
+      const written = JSON.parse(readFileSync(file, "utf8")) as { model?: string; plugins?: unknown[] }
+      expect(written.model).toBe("opencode/test")
+      expect(JSON.stringify(written.plugins)).toContain("agent-capabilities")
+    } finally { rmSync(configHome, { recursive: true, force: true }) }
   })
 })
 
