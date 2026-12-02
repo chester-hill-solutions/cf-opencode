@@ -131,6 +131,10 @@ provider's fixed host, and returns the response with the value redacted.
   at 64 KiB, requests at 256 KiB, and the outbound call at 15 seconds.
 - The response body is redacted before the agent sees it. The credential is
   never logged, returned or placed in the container.
+- Each attempt is audited with the provider, method, pathname, status and
+  duration — never the value, query string, headers or body. The Settings
+  object keeps the newest 200 records; a standalone host appends to
+  `credential-audit.jsonl` (0600, rotated at 256 KiB) beside the local vault.
 
 The broker core is host-neutral: it takes the provider catalog, an operation
 policy, a `provider:<id>:<field>` read port and `fetch`. The Cloudflare adapter
@@ -172,6 +176,8 @@ exposure/egress matrix remain open.
   submit a value or cancel the request, but cannot read the stored secret.
 - Output redaction is exact-value replacement. A command that transforms the
   secret (hashing, encoding, truncating) can still print a derived value.
+- The audit records the request shape, not the provider's answer. It shows that
+  a credential was used and where, not what the caller did with the result.
 - The command is its own process-group leader. The group is killed when the
   shell exits, so a background child cannot outlive the tool with the secret in
   its environment. Background processes are not supported.

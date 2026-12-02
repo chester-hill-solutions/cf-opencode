@@ -10,6 +10,7 @@
 import { Plugin } from "@opencode/plugin";
 import { Schema } from "effect";
 import { createSecretRequestHost, type SecretRequestHost } from "./host.ts";
+import { credentialAuditLog } from "./audit.ts";
 import { openLocalVault, type LocalVault } from "./local-vault.ts";
 import { runWithSecrets } from "./run.ts";
 import { openSecretTunnel } from "./tunnel.ts";
@@ -186,7 +187,7 @@ export default Plugin.define({
       tools.add(requestTool(host));
       tools.add(statusTool(host));
       tools.add(runTool(local, ctx.location.directory));
-      if (credentialTool) tools.add(credentialTool(local));
+      if (credentialTool) tools.add(credentialTool(local, fetch, credentialAuditLog(local.directory)));
     });
     return () => host.close();
   },

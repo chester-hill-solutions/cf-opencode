@@ -1251,7 +1251,8 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
   credentials through a host-neutral broker core, with Settings DO and local
   vault adapters, and returns only the provider's redacted response. The core
   enforces a method/path operation policy per provider before it reads the
-  credential. OAuth2, renewal, per-credential grants and the native
+  credential, and records each attempt without the value or query string.
+  OAuth2, renewal, per-credential grants, the operator panel and the native
   exposure/egress matrix remain open. Extend it with
   renewal/expiry, restore, Git/package access and current-runtime synthetic
   exposure/egress probes. Local guardrails must not defer this work. Retain

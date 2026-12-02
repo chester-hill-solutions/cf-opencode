@@ -84,7 +84,7 @@ export class Settings extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
     if (new URL(request.url).pathname === "/credentials/use" && request.method === "POST") {
-      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), workspaceID(this.env)))
+      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), workspaceID(this.env), this.ctx))
       this.tail = run.then(() => undefined, () => undefined)
       return run
     }

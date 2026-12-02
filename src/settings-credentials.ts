@@ -1,10 +1,21 @@
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import type { Vault } from "@chester-hill-solutions/vault/core"
-import { credentialUseResponse } from "./credential-broker"
+import { credentialUseResponse, type CredentialAudit, type CredentialAuditEvent } from "./credential-broker"
+import { recordCredentialAudit, type CredentialAuditStorage } from "./settings-credential-audit"
 import { credentialOperations } from "./credential-operations"
 
+interface AuditSink {
+  storage: CredentialAuditStorage
+  waitUntil(task: Promise<unknown>): void
+}
+
 /** The Settings-side credential-use route. The value never leaves this object. */
-export async function credentialUse(request: Request, vault: Vault | Response, workspaceId: string): Promise<Response> {
+export async function credentialUse(
+  request: Request,
+  vault: Vault | Response,
+  workspaceId: string,
+  state?: AuditSink,
+): Promise<Response> {
   if (vault instanceof Response) return vault
   const text = await request.text()
   if (new TextEncoder().encode(text).byteLength > 300 * 1024) {
@@ -16,10 +27,14 @@ export async function credentialUse(request: Request, vault: Vault | Response, w
   } catch {
     return Response.json({ error: "invalid json" }, { status: 400 })
   }
+  const audit: CredentialAudit | undefined = state
+    ? (event: CredentialAuditEvent) => { state.waitUntil(recordCredentialAudit(state.storage, event)) }
+    : undefined
   return credentialUseResponse(value, {
     catalog: Object.values(providerCredentialCatalog),
     operations: credentialOperations,
     read: (key) => vault.getSecret(workspaceId, key),
     fetch: (input, init) => fetch(input, init),
+    ...(audit ? { audit } : {}),
   })
 }
