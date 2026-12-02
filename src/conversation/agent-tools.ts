@@ -23,12 +23,14 @@ export const AGENT_TRIAGE_PATH = "/agent/triage"
 export const AGENT_PUBLISH_PATH = "/agent/publish"
 export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
 export const AGENT_COMMIT_PATH = "/agent/commit"
+export const AGENT_CREDENTIAL_USE_PATH = "/agent/credential-use"
 
 const GITHUB_API = "https://api.github.com"
 const JSON_LIMIT = 64 * 1024
 
 export function isAgentToolPath(path: string): boolean {
-  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH || path === AGENT_COMMIT_PATH
+  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH ||
+    path === AGENT_COMMIT_PATH || path === AGENT_CREDENTIAL_USE_PATH
 }
 
 export interface AgentToolPorts {
@@ -41,6 +43,8 @@ export interface AgentToolPorts {
   /** The warm container's control port, reached only through the admission lock. */
   useWarm: <T>(task: () => Promise<T>) => Promise<T>
   control: () => { fetch: (input: string, init?: RequestInit) => Promise<Response> }
+  /** Forward one credential-use request to the Settings broker. */
+  credential?: (body: string) => Promise<Response>
 }
 
 const reply = (body: unknown, status = 200) =>
@@ -56,6 +60,7 @@ export async function handleAgentTool(request: Request, path: string, ports: Age
   if (path === AGENT_PUBLISH_PATH) return agentPublish(request, ports)
   if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
   if (path === AGENT_COMMIT_PATH) return commitWorkspace(request, ports)
+  if (path === AGENT_CREDENTIAL_USE_PATH) return credentialUse(request, ports)
   return publishTriage(request, ports)
 }
 
@@ -80,6 +85,15 @@ async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise
     const value = await readBoundedJsonResponse(response, JSON_LIMIT, 5_000).catch(() => undefined)
     return reply(value ?? { error: "the commit did not answer" }, response.status)
   } catch { return reply({ error: "the workspace is not warm" }, 503) }
+}
+
+async function credentialUse(request: Request, ports: AgentToolPorts): Promise<Response> {
+  if (!ports.credential) return reply({ error: "credential use is unavailable" }, 503)
+  const body = await request.text()
+  if (new TextEncoder().encode(body).byteLength > 300 * 1024) {
+    return reply({ error: "request is too large" }, 413)
+  }
+  return ports.credential(body)
 }
 
 async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {

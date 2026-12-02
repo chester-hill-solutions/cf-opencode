@@ -9,6 +9,7 @@ import {
 import { workspaceID } from "./vault"
 import { vaultKeysResponse, vaultOrErrorResponse, vaultSecretResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
+import { credentialUse } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
   legacyUsageReservationOwner as legacyReservationOwner,
@@ -16,8 +17,9 @@ import {
   reservationRetirementKey as retiredReservationKey,
   usageHasPositiveAmounts as hasPositiveUsage,
   SETTINGS_USAGE_RETENTION_DAYS as RETENTION_DAYS,
+  settingsReservationStorage,
+  settingsReservationTransaction,
   type ReservationRetirement,
-  type SettingsReservationTransaction,
 } from "./settings-reservations"
 import {
   sha256Hex as sha256,
@@ -81,6 +83,11 @@ export class Settings extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
+    if (new URL(request.url).pathname === "/credentials/use" && request.method === "POST") {
+      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), workspaceID(this.env)))
+      this.tail = run.then(() => undefined, () => undefined)
+      return run
+    }
     const run = this.tail.then(() => this.handle(request))
     this.tail = run.then(() => undefined, () => undefined)
     return run
@@ -994,22 +1001,6 @@ type CurrentBudgetBasis = {
   blockers: string[]
 }
 
-function settingsReservationTransaction(storage: DurableObjectStorage): SettingsReservationTransaction {
-  return {
-    get: <T>(key: string) => storage.get<T>(key),
-    list: async <T>({ prefix, limit }: { prefix?: string; limit?: number }) =>
-      storage.list<T>({ ...(prefix === undefined ? {} : { prefix }), ...(limit === undefined ? {} : { limit }) }),
-    put: (key, value) => storage.put(key, value),
-    delete: async (key) => { await storage.delete(key) },
-  }
-}
-
-function settingsReservationStorage(storage: DurableObjectStorage) {
-  return {
-    transaction: <T>(callback: (transaction: SettingsReservationTransaction) => Promise<T>) =>
-      storage.transaction(() => callback(settingsReservationTransaction(storage))),
-  }
-}
 function validAmount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
 }

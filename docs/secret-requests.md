@@ -101,6 +101,42 @@ username and password, an account ID and token, or another shape.
   scoped broker once that lands. The form flow itself only stores the
   credential; it does not grant a use.
 
+## Using a stored credential
+
+`use_credential` calls a provider API with a credential stored by the hosted
+request. The agent supplies only the provider id and a path; the Settings
+Durable Object reads the value, attaches the provider's auth header, calls the
+provider's fixed host, and returns the response with the value redacted.
+
+```json
+{
+  "provider": "resend",
+  "method": "GET",
+  "path": "/domains"
+}
+```
+
+- Supported today: `resend` (`apiKey`), `cloudflare` (`apiToken`) and `github`
+  (`token`). Google's OAuth2 exchange is not implemented yet.
+- The provider catalog fixes the host and the auth style. A caller cannot
+  choose another host, an absolute URL, a redirect, `Authorization` or
+  `Cookie`; only `Accept` and `Content-Type` pass through.
+- Methods are `GET`, `POST`, `PUT`, `PATCH` and `DELETE`. Responses are capped
+  at 64 KiB, requests at 256 KiB, and the outbound call at 15 seconds.
+- The response body is redacted before the agent sees it. The credential is
+  never logged, returned or placed in the container.
+
+The broker core is host-neutral: it takes the provider catalog, a
+`provider:<id>:<field>` read port and `fetch`. The Cloudflare adapter is
+`src/settings-credentials.ts`; the standalone adapter is
+`runtime/opencode/secret-request/broker.ts`, which reads the local vault. The
+standalone tool is registered when the credential catalog is installed; the
+local secret page still works without it.
+
+This is provider-level use, not a per-request scope: a caller with the
+capability can hit any path on the provider's host with the credential's own
+permissions. Method/path scopes and OAuth2 are the next policy layer.
+
 ## Security properties
 
 - The request id and form token are independent 256-bit values. The link is

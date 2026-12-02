@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
 import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
+import { credentialUseRequest, credentialUseSpec, type CredentialUseInput } from "./credential-use-spec.ts"
 
 const TRIAGE_FILE = ".issue-triage/triage.json"
 const ISSUE_FILE = ".issue-triage/issue.json"
@@ -18,7 +19,12 @@ function credentialNamespace(value: string | undefined): CredentialNamespace | u
   throw new Error("Credential namespace must be provider, connection or credential.")
 }
 
-async function post(target: Target, path: string, body: unknown, timeout: number): Promise<Reply> {
+interface PostOptions {
+  timeout: number
+  limit?: number
+}
+
+async function post(target: Target, path: string, body: unknown, options: PostOptions): Promise<Reply> {
   const response = await fetch(`${target.origin}/api/agent/${path}`, {
     method: "POST",
     redirect: "error",
@@ -28,9 +34,9 @@ async function post(target: Target, path: string, body: unknown, timeout: number
       "x-aboiteau-conversation": target.conversation,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
+    signal: AbortSignal.timeout(options.timeout),
   })
-  const value = await readBoundedJsonResponse(response, SHORT, 5_000).catch(() => undefined)
+  const value = await readBoundedJsonResponse(response, options.limit ?? SHORT, 5_000).catch(() => undefined)
   return { status: response.status, body: value }
 }
 
@@ -72,20 +78,20 @@ async function triageAction(target: Target, root: string): Promise<string> {
   } catch { return `Write ${ISSUE_FILE} and ${TRIAGE_FILE} first.` }
   const record = issue as { number?: unknown; repository?: unknown } | undefined
   if (typeof record?.number !== "number" || typeof record.repository !== "string") return `${ISSUE_FILE} must hold a number and a repository URL.`
-  const reply = await post(target, "triage", { repository: record.repository, issue: record.number, triage }, 60_000)
+  const reply = await post(target, "triage", { repository: record.repository, issue: record.number, triage }, { timeout: 60_000 })
     .catch(() => ({ status: 0, body: undefined }))
   return triageMessage(reply)
 }
 
 async function codeChatAction(target: Target, text: string): Promise<string> {
-  const reply = await post(target, "code-chat", { text }, 15_000).catch(() => ({ status: 0, body: undefined }))
+  const reply = await post(target, "code-chat", { text }, { timeout: 15_000 }).catch(() => ({ status: 0, body: undefined }))
   if (reply.status === 200) return "Posted to code chat."
   return `Code-chat delivery failed (${reply.status}). ${String((reply.body as { error?: unknown } | undefined)?.error ?? "")}`.trim()
 }
 
 async function commitAction(target: Target, input: { message: string; paths: string[] }): Promise<string> {
   if (input.paths.length === 0 || input.paths.length > 50) return "List between 1 and 50 changed files."
-  const reply = await post(target, "commit", { message: input.message, paths: input.paths }, 45_000)
+  const reply = await post(target, "commit", { message: input.message, paths: input.paths }, { timeout: 45_000 })
     .catch(() => ({ status: 0, body: undefined }))
   const body = reply.body as { commit?: unknown; error?: unknown; detail?: unknown } | undefined
   if (reply.status === 200 && typeof body?.commit === "string") {
@@ -94,12 +100,31 @@ async function commitAction(target: Target, input: { message: string; paths: str
   return `Commit failed (${reply.status}). ${String(body?.detail ?? body?.error ?? "No detail.")}`
 }
 
+const CREDENTIAL_LIMIT = 300 * 1024
+
+function credentialReply(reply: Reply): string {
+  const body = reply.body as { status?: unknown; contentType?: unknown; body?: unknown; error?: unknown } | undefined
+  if (reply.status === 200 && typeof body?.status === "number" && typeof body.body === "string") {
+    const type = typeof body.contentType === "string" ? ` (${body.contentType})` : ""
+    return `HTTP ${body.status}${type}\n${body.body}`
+  }
+  return `Credential use failed (${reply.status}). ${String(body?.error ?? "No detail.")}`
+}
+
+async function useCredentialAction(target: Target, input: CredentialUseInput): Promise<string> {
+  const reply = await post(target, "credential-use", credentialUseRequest(input), {
+    timeout: 45_000,
+    limit: CREDENTIAL_LIMIT,
+  }).catch(() => ({ status: 0, body: undefined }))
+  return credentialReply(reply)
+}
+
 async function publishAction(target: Target, input: { title?: string; body?: string }): Promise<string> {
   const reply = await post(target, "publish", {
     requestID: crypto.randomUUID(),
     ...(input.title ? { title: input.title } : {}),
     ...(input.body ? { body: input.body } : {}),
-  }, 120_000).catch(() => ({ status: 0, body: undefined }))
+  }, { timeout: 120_000 }).catch(() => ({ status: 0, body: undefined }))
   return publishMessage(reply)
 }
 
@@ -121,7 +146,7 @@ interface CredentialToolInput {
 function credentialRequestTool() {
   return {
         name: "request_credential",
-        description: "Describe a credential the user should enter in Work. Returns the title, description and fields for the form tool. Secret fields are stored in the vault and returned as vault:<key>; never ask for the value in chat.",
+        description: "Describe a credential the user should enter in Work. Returns the title, description and fields for the form tool. Secret fields are stored in the vault and returned as vault:<key>; never ask for the value in chat. Known provider fields for use_credential: resend apiKey; cloudflare apiToken + accountId; github token. Use namespace provider and the provider id.",
         options: { codemode: false },
         input: Schema.Struct({
           target: Schema.String.check(Schema.isMaxLength(64)),
@@ -163,6 +188,10 @@ function credentialRequestTool() {
           return { output: spec, content: `${spec.message}\n\n${JSON.stringify(spec.fields, null, 2)}` }
         },
       }
+}
+
+function credentialUseTool(target: Target) {
+  return credentialUseSpec((input) => useCredentialAction(target, input))
 }
 
 export default Plugin.define({
@@ -227,6 +256,9 @@ export default Plugin.define({
 
 
       tools.add(credentialRequestTool())
+
+
+      tools.add(credentialUseTool(target))
 
       tools.add({
         name: "publish_workspace",
