@@ -57,7 +57,7 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      CRAB_BROWSER_COMMIT: 480efa315412f480294b9366c180aa5a02594382
+      CRAB_BROWSER_COMMIT: ec3c33f4d6274acb014079536fa81226a8314ae7
       REGISTRY: registry.cloudflare.com/${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4

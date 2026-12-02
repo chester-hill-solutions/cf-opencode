@@ -13,6 +13,16 @@ harness](#cloudflare-or-a-remote-harness).
 ## Prerequisites
 
 - Docker on the host.
+- A host root the browser uid can write. The container runs as uid `1001`, so
+  the support directory it mounts must be owned by that uid. Run `up` as root
+  (it creates each conversation directory as `1001:1001`) or as uid `1001`
+  itself:
+
+  ```sh
+  sudo install -d -o 1001 -g 1001 -m 0700 /var/lib/aboiteau/browser
+  ```
+
+  Docker Desktop on macOS maps ownership, so a local run works as any user.
 - A digest-pinned `ghcr.io/chester-hill-solutions/crab-headless` image. The
   package is private today; the repository secret `CRAB_HEADLESS_PULL_TOKEN`
   holds a `read:packages` token. Authenticate before pulling:
@@ -23,8 +33,14 @@ harness](#cloudflare-or-a-remote-harness).
 
   This token is for the image registry only. It cannot check out the private
   `crab-browser` source; that needs a separate contents-read token.
+
+  Pinned build (`sha-ec3c33f`, 2026-12-02):
+
+  ```sh
+  ghcr.io/chester-hill-solutions/crab-headless@sha256:519b825d48a61b4a1c4b097e703bd75a97269048b928d8c94dfc6aad462b70ad
+  ```
 - `crab-mcp` built for the image platform. The image workflow builds it from
-  `480efa31`; locally:
+  `ec3c33f4`; locally:
 
   ```sh
   bash scripts/build-crab-mcp.sh /path/to/crab-browser
@@ -49,11 +65,12 @@ harness](#cloudflare-or-a-remote-harness).
 ```sh
 export CRAB_BROWSER_HOST_ROOT=/var/lib/aboiteau/browser
 bun scripts/browser-host.ts up task-123 \
-  --image ghcr.io/chester-hill-solutions/crab-headless@sha256:... \
+  --image ghcr.io/chester-hill-solutions/crab-headless@sha256:519b825d48a61b4a1c4b097e703bd75a97269048b928d8c94dfc6aad462b70ad \
   --print-env
 ```
 
-The command creates `/var/lib/aboiteau/browser/task-123` (`0700`, uid `1001`),
+The command creates `/var/lib/aboiteau/browser/task-123` (`0700`, uid `1001`
+when `up` runs as root),
 starts one read-only container with only `/data` writable, waits for
 `rust-agent-headless.json`, and prints:
 
@@ -74,6 +91,23 @@ endpoint, waits for discovery, and reports `browser` in `/status`:
 
 Use `--headed` to run a real Chromium window on the image's Xvfb display. Use
 `--wait-ms 0` to skip the CLI's discovery wait; the control server still waits.
+
+The support-directory transport needs a real Unix socket in `/data`. Docker
+Desktop for macOS maps bind mounts through a VM and the container cannot create
+that socket (`Invalid argument`). For a local check, keep `/data` on a Docker
+volume and use the TCP transport instead:
+
+```sh
+docker volume create aboiteau-browser-check
+docker run --rm -v aboiteau-browser-check:/data -p 127.0.0.1:18765:18765 \
+  <image> --agent --support-dir /data --chrome /usr/bin/chromium \
+  --tcp 0.0.0.0:18765 --tcp-allow-remote --tcp-token-file /data/tcp.token
+```
+
+The token file is `0600`, at least 16 bytes, and readable inside the container;
+the volume root must be owned by the container uid. Attach with
+`crab-mcp --tcp 127.0.0.1:18765 --token-file <file>`. Linux hosts with native
+bind mounts are not affected.
 
 Identity and sensitive origins are launch-time flags:
 
@@ -170,4 +204,4 @@ curl -s -H "Authorization: Bearer $CONTROL_TOKEN" \
 ```
 
 The upstream contract and local receipt are in
-[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
+[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/ec3c33f4/rust/crab-headless/INTEGRATION.md).
