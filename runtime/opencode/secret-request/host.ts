@@ -117,7 +117,7 @@ function stateOf(requestID: string, result: SecretIntakeResult): SecretRequestSt
       receivedAt: result.receipt.receivedAt,
     };
   }
-  return { requestID, status: result.state };
+  return { requestID, status: result.stage };
 }
 
 class SecretRequestSession implements SecretRequestHost {
@@ -183,7 +183,7 @@ class SecretRequestSession implements SecretRequestHost {
     const record = this.active.get(input.requestID);
     if (!record) return this.orphan(input.requestID);
     const current = this.intake.result(input.requestID);
-    if (current && current.state !== "pending") {
+    if (current && current.stage !== "pending") {
       this.settle(record, current);
       return this.settled.get(input.requestID) ?? { requestID: input.requestID, status: "pending" };
     }
@@ -263,7 +263,7 @@ class SecretRequestSession implements SecretRequestHost {
   private watch(record: ActiveRequest): ReturnType<typeof setInterval> {
     const handle = setInterval(() => {
       const result = this.intake.result(record.ticket.id);
-      if (!result || result.state === "pending") {
+      if (!result || result.stage === "pending") {
         this.forgetOld();
         return;
       }
