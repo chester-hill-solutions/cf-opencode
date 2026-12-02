@@ -1235,7 +1235,11 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
 **Parallel tracks with their own dependencies.**
 
 - **Credential enforcement — R1-7a/R1-7, G1.** The first scoped provider
-  feasibility proof already passed on its recorded artifact. Extend it with
+  feasibility proof already passed on its recorded artifact. A local one-time
+  intake now lets an agent request a credential through a tunnel page, store it
+  in the vault and run a command with a redacted result, without the value
+  entering model context. This is a local-host slice; hosted intake, renewal and
+  the native exposure/egress matrix remain open. Extend it with
   renewal/expiry, restore, Git/package access and current-runtime synthetic
   exposure/egress probes. Local guardrails must not defer this work. Retain
   default-deny networking, credential-free repository execution and archives,
@@ -3646,6 +3650,7 @@ status field.
 | `bench/comparison/README.md`, frozen protocol manifests, `docs/evidence/r0-23-smoke-2026-11-15.md`, raw live receipts and source archives | **Shared diagnostic inventory, code and live evidence** | R0-2/R0-3/R0-23 protocol, native tool/lifecycle qualification, retained failures/repairs and v11 4/4 model smoke; matched equivalence, full matrix, billing/infra/operator measurement and G0/C0 closure remain open |
 | `docs/testing.md` | **Verification reference** | Layer separation and required regressions |
 | `docs/runbook.md` | **Operational reference** | Deploy, recovery, rollback, onboarding procedure |
+| `docs/secret-requests.md` | **Local credential intake** | One-time tunnel page, vault write and redacted command use; local-host scope only |
 
 ### 8.2 Conflicts resolved
 

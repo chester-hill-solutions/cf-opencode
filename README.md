@@ -448,8 +448,9 @@ The [Aboiteau master plan](docs/roadmap.md) owns product direction, release gate
 and acceptance criteria. Start with the [ordered work queue](docs/roadmap.md#current-product-sequence).
 The [document index](docs/roadmap.md#document-index) links supporting designs
 and evidence. Operating notes (deploy, health, first turn, failures, rollback) are in
-[docs/runbook.md](docs/runbook.md); the test layers are in
-[docs/testing.md](docs/testing.md).
+[docs/runbook.md](docs/runbook.md); [secret requests](docs/secret-requests.md)
+cover the one-time page an agent uses to collect a credential without seeing it;
+the test layers are in [docs/testing.md](docs/testing.md).
 
 ## Limits and open work
 

@@ -27,6 +27,19 @@ describe("agent capability plugin", () => {
   })
 })
 
+describe("secret request plugin", () => {
+  test("loads only with an explicit opt-in and a vault master key", () => {
+    const key = "a".repeat(64)
+    const enabled: RuntimeEnvironment = { ...base, SECRET_INTAKE: "1", VAULT_MASTER_KEY: key }
+    const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
+    expect(content).toContain("secret-request/server.ts")
+    const noKey: RuntimeEnvironment = { ...base, SECRET_INTAKE: "1" }
+    expect(serverOptions(noKey, runtimePaths(noKey), "2.2.5").config?.content).toBeUndefined()
+    const notOptedIn: RuntimeEnvironment = { ...base, VAULT_MASTER_KEY: key }
+    expect(serverOptions(notOptedIn, runtimePaths(notOptedIn), "2.2.5").config?.content).toBeUndefined()
+  })
+})
+
 describe("project config merge", () => {
   test("keeps the model and permissions while adding the bundled plugins", () => {
     const configHome = mkdtempSync(join(tmpdir(), "opencode-config-"))
