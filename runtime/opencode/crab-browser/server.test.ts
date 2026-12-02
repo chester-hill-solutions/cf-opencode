@@ -140,7 +140,7 @@ describe("crab browser plugin", () => {
         CRAB_BROWSER_TCP: "127.0.0.1:7777",
         CRAB_BROWSER_TOKEN_FILE: token,
       }, async () => {
-        await expect(plugin.setup(fakeMcp().context)).rejects.toThrow("not both")
+        await expect(plugin.setup(fakeMcp().context)).rejects.toThrow("exactly one")
       })
       await withEnvironment({ CRAB_BROWSER_MCP: process.execPath, CRAB_BROWSER_TCP: "127.0.0.1", CRAB_BROWSER_TOKEN_FILE: token }, async () => {
         await expect(plugin.setup(fakeMcp().context)).rejects.toThrow("host:port")

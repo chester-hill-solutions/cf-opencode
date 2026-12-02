@@ -5,6 +5,10 @@ node_modules/
 .env
 *.log
 .DS_Store
+.crab-browser/
+vendor/crab-mcp/crab-mcp
+vendor/crab-mcp/crab-mcp.sha256
+vendor/crab-mcp/crab-mcp.version
 
 hillclimb/runs/
 public/assets/

@@ -59,6 +59,15 @@ import {
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
 import { browserMcpEnvironment } from "./src/browser-mcp"
+import {
+  browserAttachmentConfig,
+  browserAttachmentEnv,
+  clearBrowserAttachmentEnv,
+  waitForBrowserDiscovery,
+  type BrowserAttachmentConfig,
+  type BrowserAttachmentState,
+} from "./src/browser-attachment"
+import { logEvent } from "./src/log"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
 import { WorkspacePublishStale, WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRevision } from "./src/workspace-revision"
@@ -108,6 +117,7 @@ let opencodeGeneration: string | undefined
 let opencodeEventPersistence = false
 let stow: ReturnType<typeof spawn> | undefined
 let stowReadiness: WorkspaceReadiness | undefined
+let browserAttachment: BrowserAttachmentState = { enabled: false, ready: false, reason: "disabled" }
 let workspaceIdentity: WorkspaceIdentity | undefined
 let opencodePassword = ""
 const runLifecycle = createLifecycleGate()
@@ -712,6 +722,67 @@ async function ensureStow(): Promise<void> {
   }
 }
 
+/**
+ * Validate the externally provisioned CrabScape endpoint before OpenCode starts.
+ * A missing or stale browser is a degraded capability, not an admission failure,
+ * unless the operator explicitly marks it required.
+ */
+async function ensureBrowserAttachment(): Promise<void> {
+  if (process.env.CRAB_BROWSER_ENABLED !== "1") {
+    browserAttachment = {
+      enabled: false,
+      ready: false,
+      reason: process.env.CRAB_BROWSER_MCP ? "unmanaged (CRAB_BROWSER_ENABLED is not 1)" : "disabled",
+    }
+    return
+  }
+  const config = parseBrowserAttachment()
+  if (config) await attachBrowser(config)
+}
+
+function parseBrowserAttachment(): BrowserAttachmentConfig | undefined {
+  try {
+    const config = browserAttachmentConfig(process.env)
+    if (config.enabled) return config
+    setBrowserUnavailable(config.reason)
+    return
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    setBrowserUnavailable(reason)
+    if (process.env.CRAB_BROWSER_REQUIRED === "1") throw error
+    logEvent("browser.unavailable", { reason })
+    return
+  }
+}
+
+async function attachBrowser(config: BrowserAttachmentConfig): Promise<void> {
+  try {
+    if (config.transport === "support-dir") await waitForBrowserDiscovery(config.supportDir)
+    for (const [name, value] of Object.entries(browserAttachmentEnv(config))) process.env[name] = value
+    browserAttachment = {
+      enabled: true,
+      ready: true,
+      mode: config.mode,
+      transport: config.transport,
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    setBrowserUnavailable(reason, config)
+    if (config.required) throw error
+    logEvent("browser.unavailable", { reason })
+  }
+}
+
+function setBrowserUnavailable(reason: string, config?: BrowserAttachmentConfig): void {
+  clearBrowserAttachmentEnv(process.env)
+  browserAttachment = {
+    enabled: Boolean(config),
+    ready: false,
+    ...(config ? { mode: config.mode, transport: config.transport } : {}),
+    reason,
+  }
+}
+
 async function startOpencode(): Promise<void> {
   if (!nativeWorkspaceAvailable()) throw new Error("native workspace readiness is required before OpenCode")
   if (!opencode || opencode.exitCode !== null) {
@@ -1175,10 +1246,7 @@ function fixStatePermissions(): void {
 async function startRuntime(): Promise<Response> {
   const timer = phaseTimer()
   const fail = (error: string, status: number, detail?: string) =>
-    Response.json(
-      { error, ...(detail ? { detail } : {}), timings: timer.snapshot() },
-      { status },
-    )
+    Response.json({ error, ...(detail ? { detail } : {}), timings: timer.snapshot() }, { status })
 
   try {
     // Establish the durable native root before any repository files are copied
@@ -1191,7 +1259,6 @@ async function startRuntime(): Promise<Response> {
     )
   }
   timer.mark("workspaceIdentity")
-
   let repositoryReceipt: WorkspaceRepositoryReceipt | undefined
   let boundWorkspace = false
   try { boundWorkspace = repositoryHost.hasBinding() } catch {
@@ -1232,16 +1299,17 @@ async function startRuntime(): Promise<Response> {
     }
     timer.mark("workspaceLinks")
   }
-
   try {
     await ensureStow()
+    timer.mark("stow")
+    await ensureBrowserAttachment()
+    timer.mark("browser")
   } catch (error) {
     return fail(
-      error instanceof Error ? error.message : "native workspace failed readiness",
+      error instanceof Error ? error.message : "native workspace or browser failed readiness",
       503,
     )
   }
-  timer.mark("stow")
   try {
     await startOpencode()
   } catch {
@@ -1521,7 +1589,7 @@ if (import.meta.main) Bun.serve({
       return Response.json({
         initialized: initialized(),
         running: opencode?.exitCode === null,
-        s3: nativeWorkspaceAvailable(),
+        s3: nativeWorkspaceAvailable(), browser: browserAttachment,
         stateCheckpoint: true,
       })
     }

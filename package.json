@@ -10,6 +10,8 @@
   ],
   "scripts": {
     "dev": "wrangler dev",
+    "build:crab-mcp": "bash scripts/build-crab-mcp.sh",
+    "browser:host": "bun scripts/browser-host.ts",
     "build:ui": "bun scripts/build-ui.ts",
     "dev:ui": "bun scripts/dev-ui.ts",
     "deploy": "wrangler deploy",

@@ -45,6 +45,15 @@ RUN set -eu; \
     rm "$archive"
 
 WORKDIR /app
+# The pinned crab-mcp bridge is built before the image by
+# scripts/build-crab-mcp.sh. A missing binary keeps the browser disabled.
+COPY vendor/crab-mcp/ /opt/crab-mcp/
+RUN if [ -f /opt/crab-mcp/crab-mcp ]; then \
+      file /opt/crab-mcp/crab-mcp | grep -q ELF \
+      || { echo "vendor/crab-mcp/crab-mcp must be a Linux ELF binary" >&2; exit 1; }; \
+      cp /opt/crab-mcp/crab-mcp /usr/local/bin/crab-mcp \
+      && chmod 0755 /usr/local/bin/crab-mcp; \
+    fi
 COPY control-server.ts entrypoint.sh ./
 COPY workspace-preflight.ts ./workspace-preflight.ts
 COPY workspace-repository.ts ./workspace-repository.ts

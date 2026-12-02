@@ -6,7 +6,7 @@ reference; none of them schedules work. If another document disagrees with this
 one, this one wins. The reconciliation record in §8 says what each former plan
 became.
 
-Last reconciled 2026-12-01. Previous planning authorities folded in here include
+Last reconciled 2026-12-02. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -18,7 +18,11 @@ Start with the [current product sequence](#current-product-sequence). The
 workflow and locally verified GitHub issue input. [Live updates in Work](#live-work-updates)
 tracks hosted reply-stream qualification and in-progress change evidence.
 [Actions in existing team tools](#actions-in-team-tools) defines the Slack and
-GitHub handoff and the follow-on caller and automation work.
+GitHub handoff and the follow-on caller and automation work. The
+[agent browser](#agent-browser) records the optional headless and headed browser
+attachment for tasks that need one. The
+[browser handover](#browser-handover) records the demand-gated human takeover
+path over RFB; it is planning only.
 The [December 1 reconciliation](evidence/code-assessment-2026-12-01.md) maps the
 latest local findings to existing work; it does not create a second backlog.
 The [hybrid execution target](#hybrid-execution) makes the OpenCode/CodeMode
@@ -507,6 +511,8 @@ approved scope.
 | **W5** | **R2-9.7** | Owner-configured agent automations | M slices | Hosted Actionable Status for daily runs. Scoped event source and exact-head verification for GitHub. W5 release gates apply | Daily schedules first, then conditional PR review requests. Add cron and other webhook sources through the same rule and admission path. See §5.7.1 |
 | **W5** | **R2-9.8** | Actions and results in Slack, GitHub and connected clients | M slices | E14 publication and R1-4 caller contracts. R1-5/6 and G1 govern multi-user authority. W5 release gates apply | Complete publish and recovery in the originating Slack thread, attach exact-revision evidence in GitHub, and reuse status and permission records across callers. See §5.7.5 |
 | **W5** | **R2-10** | ChatGPT extension panel and workspace list (optional UI) | M | R1-4g; G1 before multi-user rollout; R2-9 review output for full diff/PR | An authorized user can open an Aboiteau run beside their conversation or from a sidebar, see active/blocked/review states, answer a pending question and open the scoped artifact; no new backend lifecycle or mandatory UI for MCP-only clients. See §5.9 |
+| **W5** | **R2-11** | Agent browser — headless by default, headed on Xvfb (CrabScape) | M | Upstream integration contract (`480efa31`); `crab-mcp` `0.1.0` source build; same-uid shared directory or authenticated TCP tunnel; R1-7a only for proxied or credentialed egress; W5 release gates. Internal qualification may start earlier. | A conversation attaches one browser, completes a verified web task in both modes with the artifact scope its transport supports, and detaches cleanly; a missing browser leaves the ordinary toolset untouched. Chromium stays out of the harness image. See [§5.7.6](#agent-browser) |
+| **W5** | **R2-12** | Browser handover — human takeover over RFB (CrabScape), demand-gated | M slices | R2-11 standalone host attachment; upstream `--vnc` in `crab-browser`; headed/Xvfb budget; G1 interactive-input review; demand evidence. Planning only | An operator takes control for one blocked step and releases; the agent resumes with a recorded handover and no change to approval state; view-only inspection shares the same feed; no VNC port is reachable outside the authenticated, single-use relay. See [§5.7.7](#browser-handover) |
 | **W5** | **R2-6/7/8** | Operating measurements, security review, install/upgrade guide | M | R1-8, R1-7 | Cost/intervention baseline; no critical security findings; versioned install/upgrade/rollback/export/restore runbook with pilot attempts |
 | **W5** | **R2-1/R2-5** | Optional Slack OAuth install; tenant export/removal | M | R1-5, R1-6; demand-sequenced | Per-workspace install/uninstall if demanded; invite/remove/export/delete tenant with checkpoints; not a core onboarding prerequisite |
 | **W5** | **G2 pilots** | Five external own-account teams | L | C0 + G1 + G1-C + R2 | Predeclared tasks, later-day repeat use, prescribed upgrade/restore, one independent non-Slack integration; every failure kept |
@@ -1256,6 +1262,14 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
   local, native and hosted slices keep their recorded status; only the
   remaining scenarios are work. Owned traces and memory retain §5.6/§5.8
   scope and do not replace task-outcome measurement.
+- **Agent browser — R2-11.** Keep the existing `crab-browser` attachment
+  contract. Qualify headless first on a same-uid shared directory, then headed
+  on Xvfb; use the authenticated TCP tunnel where no shared filesystem exists.
+  TCP carries MCP, not downloads or uploads. It is not on the current critical
+  path, does not widen the harness image and does not change a gate. The
+  human-handover path (R2-12) is planning only and demand-gated: it adds
+  headed/RFB on the standalone host and does not enter this track yet.
+  [Agent browser](#agent-browser) · [Browser handover](#browser-handover).
 
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
@@ -3280,6 +3294,269 @@ under [R2-9.7](#agent-automations).
 [Slack follow-up pattern](https://learn.chatgpt.com/docs/third-party/slack) ·
 [GitHub review pattern](https://claude.com/resources/articles/introducing-claude-ship).
 
+<a id="agent-browser"></a>
+#### 5.7.6 Agent browser — headless and headed (R2-11)
+
+**User outcome.** When a task needs a real browser — reading a rendered page the
+agent's HTTP tools cannot see, exercising a UI, capturing a screenshot, checking
+a download where the browser shares storage, or working in a site whose session
+the person already holds — the conversation can attach one CrabScape browser and
+drive it through the existing agent surface. The browser is optional: a
+conversation without one behaves exactly as today.
+
+**Two modes, one contract.**
+
+- **Headless (default).** `crab-headless` runs headless Chromium in its own
+  container or VM and publishes the own-tab MCP surface over a support directory
+  (Unix socket) or an authenticated loopback TCP bridge. This is the normal mode
+  for server-side work and keeps the harness image free of Chromium.
+- **Headed (opt-in).** `--headed` (or `CRAB_HEADLESS_HEADED=1`) runs a real
+  Chromium window on the image's Xvfb display. The viewport and screenshots stay
+  at the emulated 1280×800 layout; the user agent changes from
+  `HeadlessChrome/...` to `Chrome/...`. Use it only when a site treats headless
+  browsing differently. It is a virtual display, not a person-facing remote
+  desktop, and it exposes no VNC.
+
+**Attachment.** Reuse the existing contract rather than adding a second browser
+path. The operator provisions one instance per conversation and exports
+`CRAB_BROWSER_MCP`, exactly one of `CRAB_BROWSER_SUPPORT_DIR` or
+`CRAB_BROWSER_TCP`, and `CRAB_BROWSER_TOKEN_FILE` for TCP. The `crab-browser`
+plugin turns that into the `crab-browser` MCP server and `crab-mcp` proxies to
+the instance. The bearer token stays in a `0600` file; only its path enters the
+OpenCode environment. Chromium is not added to the harness image.
+[Toolchain](harness-toolchain.md#browser-attachment) ·
+[plugin](../runtime/opencode/crab-browser/server.ts) ·
+[environment contract](../src/browser-mcp.ts).
+
+**Status (2026-12-02).** The attachment contract and plugin exist with focused
+tests for support-directory attachment, token-protected TCP attachment, mode
+validation, unload removal and the environment allowlist. CrabScape's upstream
+integration contract now answers the harness questions; it was written against
+`61826cd0` and landed at `480efa31`.
+[Upstream contract](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
+A local slice now validates the endpoint in the control server, waits for
+discovery, reports it in `/status`, provisions a standalone host container, and
+builds `crab-mcp` from the pinned commit. It is disabled by default and is not
+yet wired into the standalone installer, the Cloudflare tunnel/sidecar, or an
+end-to-end qualification. A native macOS headless receipt matched discovery,
+tool count, screenshot and download; its teardown left one Chrome helper, so the
+supported host path uses container removal as the cleanup boundary.
+[Local receipt](evidence/crab-headless-local-2026-12-02.md).
+
+**Local implementation (2026-12-02).** `src/browser-attachment.ts` owns the
+shared validation and discovery wait; the plugin and control server use it.
+`/start` refuses a stale or half-configured endpoint only when
+`CRAB_BROWSER_REQUIRED=1`; otherwise the browser is a degraded capability and
+`/status` reports the reason. `src/browser-host.ts` and
+`scripts/browser-host.ts` build the standalone `crab-headless` container spec
+and `up|down|status` CLI. `scripts/build-crab-mcp.sh` builds the pinned bridge;
+`Dockerfile` installs it when present, and the image workflow checks out the
+pinned crab-browser source and builds it before the image. Default off:
+`CRAB_BROWSER_ENABLED=1`.
+
+**Recorded upstream contract.**
+
+- **Artifacts and pin.** The `crab-headless` image is private and must be pinned
+  by digest. `crab-mcp` has no release asset; build `0.1.0` from the same commit
+  as the image. The discovery record is `protocol_version: 1`; `crab-mcp` relays
+  it without enforcing it.
+- **Modes.** Headless is the default. `--headed` (or
+  `CRAB_HEADLESS_HEADED=1`) runs Chromium on the image's Xvfb display with the
+  same 1280×800 layout and screenshots and a non-headless user agent. Budget
+  about 1 GiB per idle conversation; headed needs the image's 512 MiB `/tmp`
+  tmpfs, and `/dev/shm` is not required.
+- **Shared directory.** The browser and `crab-mcp` must run as the same numeric
+  uid; `run-<pid>/` is `0700` and the socket and discovery file are `0600`, so a
+  group does not grant access. The harness runs as UID 1001. The support
+  directory may be mounted at a different path.
+- **Transport.** Use the support directory on one host with a shared filesystem.
+  Use the authenticated TCP bridge when there is none. Cloudflare Containers
+  have neither a shared host filesystem nor an inbound port, so they need an
+  outbound tunnel or a sidecar. TCP carries MCP but not file bytes.
+- **Readiness.** Wait for `rust-agent-headless.json`, then use
+  `crab-headless --probe` or `crab-mcp` plus `tools/list`. `crab-mcp --check`
+  only proves the socket accepts. Discovery is typically 0.8–1.6 s; allow 15 s,
+  or 30 s for a cold page. Exit `70` means Chromium died; restart and reconnect.
+- **Artifacts.** `screenshot` is inline base64 PNG. Downloads land in
+  `<support>/downloads/<name>` and `list_downloads` returns metadata only.
+  `upload_file` reads `<support>/agent-uploads/<name>` (≤ 1 MiB, no symlink or
+  traversal). Downloads and uploads need the shared directory.
+- **Capabilities.** `tools/list` advertises 70 descriptors and `capabilities`
+  reports the 28 executable tools. Gate on the required verb names, not the
+  list length.
+- **Isolation and teardown.** One support directory is one browser, profile and
+  audit log. SIGTERM/SIGINT closes the browser and removes the discovery file
+  and socket with exit `0`; `SIGKILL` exits `137` and may leave a stale socket
+  that the next start replaces only when it refuses. There is no in-band
+  close/restart tool; process lifecycle is the contract. The supported host
+  path also removes the browser container, which kills any surviving Chromium
+  or Xvfb child; a direct binary teardown on macOS is not the supported path.
+- **Sensitive origins.** `--allow-sensitive` is an operator launch list of exact
+  origins. A URL outside it returns `confirmation_required`; there is no
+  per-action approval in headless mode.
+- **Agent boundary.** The support directory and token file are readable by the
+  agent uid by design; they keep other users out, not the agent. Use a
+  disposable agent profile and a bridge-scoped token, never a personal profile
+  or personal credential.
+
+**Storage boundary.** Stow is the durable workspace authority, not the browser's
+filesystem. Here Stow is `stow-s3 workspace serve` over the local `/workspace`:
+an S3 API, not a POSIX mount. The browser needs a real local support directory
+for `run-<pid>/read.sock`, Chromium's profile and its download/upload paths; S3
+cannot hold the socket, file locks or atomic renames, and a Stow-backed browser
+would require the FUSE/POSIX shim §9 rejects. It would also mix ephemeral
+runtime state into the workspace and add a second writer (I9). Use a local
+ephemeral support volume owned by the same uid. Keep Stow for artifacts the
+harness deliberately copies into `/workspace`: downloads land in
+`<support>/downloads`, uploads are staged in `<support>/agent-uploads`, and the
+harness/agent is the single writer that promotes chosen bytes. Over TCP there
+is no file channel, so only inline screenshots are available. A future
+file-artifact tool or a browser-side staging uploader is a new decision, not
+part of R2-11.
+
+**Remaining Aboiteau work.**
+
+1. Obtain a `contents:read` token for the private `crab-browser` source and set
+   `CRAB_BROWSER_TOKEN`; the existing `CRAB_HEADLESS_PULL_TOKEN` is
+   `read:packages` only and pulls the browser image. Then verify the image
+   workflow's checkout and record the built `crab-mcp` version and 28-tool list
+   in the image receipt.
+2. Wire `scripts/browser-host.ts` into the standalone installer, including the
+   shared support-directory mount into the harness container and host restart
+   on exit `70`. The container-removal cleanup boundary is recorded in the
+   [standalone browser runbook](runbooks/agent-browser.md).
+3. Add the Cloudflare transport: an outbound tunnel with an Access service token
+   or a same-namespace sidecar. TCP remains screenshots-only.
+4. Return screenshots inline; read downloads and stage uploads only when the
+   shared directory is present.
+5. Qualify both modes end to end and record the mode, user agent, viewport,
+   startup and cleanup receipts.
+
+**Acceptance.**
+
+1. A conversation can attach and detach one browser at start and end without
+   affecting a conversation that has none.
+2. One end-to-end task passes in headless mode: navigate, read, act, and return
+   the inline screenshot. Downloads and uploads are required only on the
+   shared-directory transport; over TCP, inline screenshots are the expected
+   artifact.
+3. The same task passes with `--headed`, and the run records the observed mode,
+   user agent and viewport so any difference is attributable.
+4. Two concurrent conversations get separate support directories, profiles and
+   sockets; neither can read the other's browser state, audit log, cookies or
+   files. Within a conversation the browser and client share one numeric uid;
+   across a uid or host boundary the authenticated TCP bridge is used.
+5. The token is never present in the agent environment or process arguments,
+   and the bridge refuses a non-loopback bind without the explicit remote flag
+   and token.
+6. An absent, crashed or refused browser degrades to the ordinary toolset with a
+   visible reason; exit `70` triggers a bounded restart, and none of these
+   failures block admission, settlement or the turn.
+7. Conversation end, cancellation or eviction stops the instance cleanly with
+   exit `0` and no orphan Chromium or Xvfb. `SIGKILL` may leave a stale socket,
+   which the next start replaces only when the socket refuses. The profile
+   survives only when the workspace is retained.
+8. Sensitive origins are approved by the operator at launch. There is no
+   per-action approval prompt inside the browser, so the launch allowlist is the
+   recorded authority.
+9. The capability gate checks the 28 executable tool names, not the 70
+   descriptors in `tools/list`, and a missing required verb disables the browser
+   for that conversation without failing the turn.
+
+**Deliberately out of scope.** Bundling Chromium in the harness image; a
+person-facing remote desktop, VNC or shared browser; arbitrary network exposure
+of the bridge; treating page content as trusted instructions; and any claim of
+feature parity between the desktop CEF product and the headless backend. R2-12 is
+the separate, demand-gated human-handover path; it does not widen this section.
+
+<a id="browser-handover"></a>
+#### 5.7.7 Browser handover — human takeover (R2-12)
+
+**Status: proposed, planning only; not implemented.** R2-11 deliberately excludes
+a person-facing remote desktop. R2-12 is the separate, demand-gated path that
+adds one. The existing `crab-browser` attachment contract and the harness image
+boundary are unchanged: Chromium, Xvfb and the VNC server stay in the browser
+image.
+
+**User outcome.** The agent reaches a step it must not decide alone — a sensitive
+origin that returns `confirmation_required`, a captcha, a 2FA prompt, a payment
+sheet, or a download whose destination matters. The operator is offered the live
+tab, takes control for exactly that step, releases, and the agent continues with
+a recorded note of what changed. Inspection (watching a run) is supported as a
+read-only side effect of the same feed; approval is the priority path.
+
+**Locked decisions (2026-12-02).**
+
+- **RFB, not CDP screencast.** The human sees the Xvfb desktop, including browser
+  chrome and native dialogs, not only the page surface. CDP is not a fallback.
+- **Standalone host first.** The browser already runs on the host path. The
+  hosted Container/DO transport is deferred and conditional on demand.
+- **Handover implies headed.** RFB needs an X display, so a handover-capable
+  conversation launches `--headed`. This is the existing ~1 GiB and 512 MiB
+  `/tmp` headed budget and the `Chrome/...` user agent, not a new size.
+- **View-only is free.** One display feed; `browser:view` and `browser:control`
+  are separate ticket scopes, not separate transports.
+
+**Transport.** `x11vnc` runs beside Xvfb in the `crab-headless` image, bound to
+loopback on two ports: a view-only listener and a control listener. The control
+listener starts only while a lease is armed. The host publishes each port on a
+per-conversation loopback port; a local relay terminates TLS and `noVNC` renders
+it in Work. The RFB stream never enters the Conversation DO, SSE or the
+workspace. The upstream change (`--vnc` or `CRAB_HEADLESS_VNC=1`, port, loopback
+bind, teardown) is a prerequisite owned by `crab-browser`; Aboiteau does not put
+a VNC server in the harness image.
+
+**Control lease.** At most one control viewer. While held, mutating MCP verbs
+(`navigate`, `click`, `type`) return `busy: human`; read verbs still work.
+Release is an explicit action and emits
+`browser.handover { operator, duration, finalUrl, screenshot }`; the agent
+re-snapshots before its next action. The default is auto-resume on release. An
+operator may instead **hold**, which keeps the agent paused. A viewer that
+disconnects without releasing is auto-released after five minutes
+(`handover.timeout`); a hold is capped at thirty minutes and then force-released
+with an alert. No viewer can strand a turn.
+
+**Handover is not approval.** A human acting in the browser resolves the site's
+block; it does not answer a harness permission. A pending
+`confirmation_required` still needs its normal answer, and the agent re-plans
+after a handover rather than treating the human's action as a grant.
+
+**Security boundary.** No public VNC port. Loopback only; the listener is off
+unless armed, and the control port exists only for the lease. Authentication is
+a single-use, short-TTL, conversation-bound ticket with `view` or `control`
+scope — not the shared bearer and not the RFB password. Audit records operator,
+start, end, duration and final URL, not keystrokes. The security review extends
+G1 with interactive remote input; it does not close it.
+
+**Slices.**
+
+| # | Slice | Exit evidence |
+|---|---|---|
+| P0 | Upstream `--vnc` contract and a local x11vnc/`noVNC` receipt | Flag, ports, loopback bind and teardown recorded; measured fps and latency on the host |
+| P1 | View-only on standalone | Operator watches a live task through a `browser:view` ticket; no input path |
+| P2 | Control lease | `browser:control` ticket, `busy: human`, `browser.handover`, timeout/hold behaviour, audit row |
+| P3 | Inspection polish (demand-led) | Persistent view ticket, takeover link in Slack/Work, last-frame replay |
+
+**Acceptance.**
+
+1. A conversation without handover behaves exactly as today.
+2. The approval story completes: the agent blocks, the operator takes control,
+   completes the step, releases, and the agent continues with a recorded
+   handover and no change to approval state.
+3. Only one viewer can control; a second is view-only or refused.
+4. A disconnected viewer cannot strand a turn past the timeout.
+5. No VNC port is reachable except through the authenticated relay.
+6. Teardown removes the VNC processes with the browser container.
+
+**Open items, deliberately unsolved.** Keystroke redaction, session recording
+(as opposed to audit metadata), and whether a view-only ticket persists across
+turns or ends with the active turn.
+
+**Out of scope.** VNC into the harness container; a public VNC port; an
+always-on desktop; shared displays across conversations; CDP screencast as a
+substitute transport; hosted Container/DO transport before standalone
+qualification and demand.
+
 ### 5.8 Memory — soul, team, user, and a decision filter
 
 **Authority and status.** User-directed, 2026-11-16. Design settled. MEM-1 deployed
@@ -3726,6 +4003,13 @@ status field.
   public contract and reference client demonstrate the need.
 - Billing, marketplace, managed hosting, previews or a Git review UI before their
   demand gates.
+- A bundled Chromium, or a person-facing remote desktop outside the demand-gated
+  R2-12 handover path. The browser stays outside the harness image and attaches
+  per conversation (R2-11); headed mode alone remains a virtual display, not a
+  shared screen. R2-12 adds human takeover over RFB on the standalone host only,
+  behind loopback, an authenticated single-use ticket and an explicit lease
+  (§5.7.7). The TCP bridge is not a file transfer: downloads and uploads require
+  shared storage.
 - A multi-tenant or credential-isolation claim before R1-5/6/7/9 pass.
 
 ## 10. Decisions locked by this revision
@@ -3779,8 +4063,60 @@ status field.
     recovery with durable receipts comes first; arbitrary interpreter resume
     follows under R0-24. Storage selection follows the embedded/native comparison.
     One working tree has one writer; parallel worktrees are a later extension.
+15. **Agent-browser storage boundary (2026-12-02).** Stow remains the durable
+    workspace authority and is not mounted into the browser. The browser uses a
+    local ephemeral support directory for its socket, profile and file paths;
+    only artifacts the harness deliberately copies into `/workspace` reach Stow.
+    Downloads and uploads require that shared local directory; TCP carries
+    inline screenshots only. A Stow POSIX/FUSE shim stays out of scope (§9), and
+    any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-02 (browser handover plan)** — added R2-12 and §5.7.7 as planning
+  only: RFB (not CDP), standalone host first, headed/Xvfb implied, separate
+  `browser:view`/`browser:control` tickets, auto-resume with hold and timeout,
+  and an upstream `--vnc` prerequisite in `crab-browser`. No implementation,
+  image, gate or deployment change; G1 gains an interactive-input review item.
+
+- **2026-12-02 (browser host readiness and teardown)** — `browser-host up` now
+  waits for discovery and cleans up a failed start; `down` is idempotent; the
+  host CLI passes locale, timezone, user agent, proxy and exact sensitive
+  origins. Added the standalone browser runbook. Recorded that direct SIGTERM of
+  a macOS development binary can leave a Chrome network helper; the supported
+  host path removes the browser container, which is the hard cleanup boundary.
+  Local headless receipt otherwise matched the upstream contract (discovery,
+  28/70 tools, inline screenshot, download). No deployment.
+
+- **2026-12-02 (agent-browser local slice)** — added a shared attachment
+  validator and discovery wait, a default-off `/start` supervisor and `/status`
+  report, a standalone host provisioning spec/CLI, a pinned `crab-mcp` build
+  script with optional image install, and image-workflow wiring. The plugin now
+  reuses the same validation. No end-to-end browser qualification, installer
+  integration or Cloudflare transport yet.
+
+- **2026-12-02 (agent-browser storage boundary)** — recorded that Stow is the
+  workspace authority, not the browser filesystem: the support directory,
+  socket and Chromium profile stay on a local ephemeral volume, and only
+  deliberate artifacts enter `/workspace` and Stow. Downloads and uploads
+  require shared local storage; TCP remains screenshots-only. No implementation
+  or runtime change.
+
+- **2026-12-02 (CrabScape attachment contract)** — reconciled R2-11 with the
+  upstream `rust/crab-headless/INTEGRATION.md` (`480efa31`): image digest pin,
+  source-built `crab-mcp` `0.1.0`, same-numeric-uid shared directory, authenticated
+  TCP for hosts without one (Cloudflare needs an outbound tunnel or sidecar),
+  probe/exit-`70` readiness, inline screenshots with shared-directory
+  downloads/uploads, the 28-tool name gate and clean SIGTERM. Narrowed the
+  remaining Aboiteau work to baking the bridge, per-conversation provisioning
+  and end-to-end qualification. No runtime or deployment change.
+
+- **2026-12-02 (agent browser)** — added R2-11: one optional CrabScape browser
+  per conversation, headless by default and headed on Xvfb when a site needs it.
+  Reused the existing `crab-browser` plugin, environment contract and
+  `crab-headless` agent surface; recorded that provisioning, conversation
+  lifetime, artifact return and end-to-end headed/headless qualification remain
+  open. No image, runtime, plugin, deployment or gate changed.
 
 - **2026-12-01 (hybrid decisions and local storage comparison)** — recorded the
   user's bounded-recovery-first choice, deferred interpreter resume from the
