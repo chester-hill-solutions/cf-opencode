@@ -43,6 +43,17 @@ describe("run with secrets", () => {
     })).rejects.toThrow("must be upper-case");
   });
 
+  test("kills background grandchildren at the timeout", async () => {
+    const started = Date.now();
+    const result = await runWithSecrets(reader({ "api.token": "value" }), "local", process.cwd(), {
+      command: "sleep 30 & echo $!",
+      environment: [{ name: "API_TOKEN", key: "api.token" }],
+      timeoutSeconds: 1,
+    });
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(8_000);
+  });
+
   test("stops a command at its timeout", async () => {
     const result = await runWithSecrets(reader({ "api.token": "value" }), "local", process.cwd(), {
       command: "sleep 5",

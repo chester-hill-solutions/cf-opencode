@@ -83,17 +83,23 @@ export async function runWithSecrets(
   validate(input);
   const entries = await resolveSecrets(vault, workspaceId, input.environment);
   const timeoutSeconds = clampTimeout(input.timeoutSeconds);
-  const child = Bun.spawn(["/bin/sh", "-c", input.command], {
+  const base = {
     cwd,
     env: { ...baseEnvironment(cwd), ...Object.fromEntries(entries) },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+    stdin: "ignore" as const,
+    stdout: "pipe" as const,
+    stderr: "pipe" as const,
+  };
+  // A detached child is its own process-group leader, so a timeout can kill
+  // background grandchildren that would otherwise keep the secret in their
+  // environment and hold the output pipes open.
+  const child = Bun.spawn(["/bin/sh", "-c", input.command], Object.assign(base, {
+    detached: process.platform !== "win32",
+  }));
   let timedOut = false;
   const deadline = setTimeout(() => {
     timedOut = true;
-    child.kill("SIGKILL");
+    killGroup(child.pid);
   }, timeoutSeconds * 1_000);
   (deadline as { unref?: () => void }).unref?.();
   const [exitCode, stdout, stderr] = await Promise.all([
@@ -103,7 +109,7 @@ export async function runWithSecrets(
   ]).finally(() => clearTimeout(deadline));
   const seen = new Set<string>();
   return {
-    exitCode,
+    exitCode: exitCode ?? -1,
     stdout: redact(stdout.text, entries, seen),
     stderr: redact(stderr.text, entries, seen),
     redacted: Array.from(seen),
@@ -121,6 +127,22 @@ function baseEnvironment(cwd: string): Record<string, string> {
   };
   if (process.env.LANG) env.LANG = process.env.LANG;
   return env;
+}
+
+function killGroup(pid: number): void {
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Fall through to the single process if the group is already gone.
+    }
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // The command exited between the timeout and the signal.
+  }
 }
 
 function clampTimeout(value: number | undefined): number {

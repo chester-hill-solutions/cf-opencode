@@ -13,7 +13,7 @@ import {
   type SecretIntake,
   type SecretIntakeResult,
   type SecretIntakeTicket,
-} from "@chester-hill-solutions/vault/core";
+} from "@chester-hill-solutions/vault/request";
 import type { SecretReader, SecretWriter } from "@chester-hill-solutions/vault/core";
 import type { SecretTunnel, TunnelRoute } from "./tunnel.ts";
 
