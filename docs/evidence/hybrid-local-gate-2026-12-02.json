@@ -6,8 +6,8 @@
   "scope": "Combined full local CI gate on the reconciled candidate after merging origin/main and adding automatic standalone wake processing. Dedicated VM runs, their pinned inputs, public conversation runs, and Stow persistence qualification have separate receipts.",
   "hostedServices": false,
   "log": {
-    "path": "/tmp/ci-final.log",
-    "sha256": "365e7673964a776578d371497feb0dda67f304d574d1fb2dc3bff071bba8fbb4"
+    "path": "/tmp/ci-final2.log",
+    "sha256": "e90eeead339cfdde567b08d69273c30c1717e65cd979cc5d1ec995a7c1d67492"
   },
   "checks": {
     "config": "passed",
@@ -42,7 +42,7 @@
   },
   "candidateSpecificFailure": null,
   "source": {
-    "baseCommit": "0e90374ac950d7aeee43ad7d034eb2c890d02aaf",
+    "baseCommit": "ec47550ff8883c163d577af5ed71a8ee12df678a",
     "workingTree": false,
     "pathspecs": [
       "src",
@@ -81,7 +81,7 @@
       "scripts/serve-workspace-import.ts"
     ],
     "files": 857,
-    "sha256": "efe9e53e4e5e73d2396f5f75bb24fa6ea2a34d9c8b73eb022d413a2c58a1e665",
+    "sha256": "0b218ca4b3b4d7f5f9ad1afd2c2f6031e8759db87d1dff7e059b51048af86f58",
     "algorithm": "Sort distinct present paths from git ls-files -co --exclude-standard by path bytes. For each path append path, NUL, lowercase hex SHA-256 of file bytes, and LF. For symlinks hash the link target string. Hash the concatenation with SHA-256.",
     "identicalBeforeAndAfterGate": true
   }

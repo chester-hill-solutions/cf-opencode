@@ -218,7 +218,7 @@ For November 23 workspace and Review qualification, see §5.7 and the
 
 ### 4.1 What is verified
 
-- **Current local baseline, December 2 (reconciled candidate `0e90374`).** The
+- **Current local baseline, December 2 (reconciled candidate `ec47550`).** The
   combined `bun run ci:local` passed 952 core and tooling tests, 18 OpenCode
   runtime tests and 767 Worker tests. The lint and strict-type checks found no
   new debt, and the file-size check found no growth. This closes E21 for the
@@ -1210,7 +1210,7 @@ returned the original turn on replay. [Actionable Status](evidence/workspace-act
 [CLI submission](#cli-work-submission) · [Automation evidence](#agent-automations).
 
 **Current local candidate.** On December 2 the reconciled candidate
-(`0e90374`, merge of current main) passed the combined gate with all 1,737
+(`ec47550`, merge of current main) passed the combined gate with all 1,737
 tests, including per-turn VM usage accounting, revoked writer recovery,
 importer setup, native write grants, private Git import, scoped file access
 and automatic standalone wake processing. The four public native-writer
