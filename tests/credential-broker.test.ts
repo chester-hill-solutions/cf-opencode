@@ -1,26 +1,36 @@
 import { describe, expect, test } from "bun:test"
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
-import { CredentialUseError, useCredential } from "../src/credential-broker"
+import { CredentialUseError, useCredential, type CredentialAuditEvent, type CredentialBrokerDeps } from "../src/credential-broker"
+import { credentialOperations } from "../src/credential-operations"
 
 const RESEND_KEY = "provider:resend:apiKey"
 const CLOUDFLARE_KEY = "provider:cloudflare:apiToken"
+const GITHUB_KEY = "provider:github:token"
 const RESEND_SECRET = "re_secret_value_123"
 const CLOUDFLARE_SECRET = "cf_secret_value_456"
+const GITHUB_SECRET = "github_pat_secret_789"
 
-function deps(values: Record<string, string>, respond: (url: URL, init?: RequestInit) => Response = () => Response.json({ ok: true })) {
+function deps(
+  values: Record<string, string>,
+  respond: (url: URL, init?: RequestInit) => Response = () => Response.json({ ok: true }),
+  operations: (provider: string) => readonly { method: string; path: string }[] = credentialOperations,
+) {
   const calls: Array<{ url: URL; init?: RequestInit }> = []
-  return {
-    calls,
-    broker: {
-      catalog: Object.values(providerCredentialCatalog),
-      read: async (key: string) => values[key] ?? null,
-      fetch: async (input: Request | string | URL, init?: RequestInit) => {
-        const url = new URL(String(input))
-        calls.push({ url, init })
-        return respond(url, init)
-      },
+  const reads: string[] = []
+  const broker: CredentialBrokerDeps = {
+    catalog: Object.values(providerCredentialCatalog),
+    operations,
+    read: async (key: string) => {
+      reads.push(key)
+      return values[key] ?? null
+    },
+    fetch: async (input: Request | string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      calls.push({ url, init })
+      return respond(url, init)
     },
   }
+  return { calls, reads, broker }
 }
 
 describe("credential broker", () => {
@@ -101,11 +111,98 @@ describe("credential broker", () => {
 
     const failed = {
       catalog: Object.values(providerCredentialCatalog),
+      operations: credentialOperations,
       read: async () => RESEND_SECRET,
       fetch: async () => { throw new Error("network down") },
     }
     const down = await useCredential({ provider: "resend", path: "/domains" }, failed).catch((cause) => cause)
     expect(down).toBeInstanceOf(CredentialUseError)
     expect(down.status).toBe(502)
+  })
+
+  test("refuses a mutation outside the provider policy before reading the credential", async () => {
+    const { broker, reads, calls } = deps({ [RESEND_KEY]: RESEND_SECRET })
+    const denied = await useCredential({ provider: "resend", method: "POST", path: "/domains" }, broker)
+      .catch((cause) => cause)
+    expect(denied).toBeInstanceOf(CredentialUseError)
+    expect(denied.status).toBe(403)
+    expect(reads).toEqual([])
+    expect(calls).toEqual([])
+  })
+
+  test("allows the named writes and matches a wildcard segment", async () => {
+    const send = deps({ [RESEND_KEY]: RESEND_SECRET })
+    await useCredential({ provider: "resend", method: "POST", path: "/emails", body: "{}" }, send.broker)
+    expect(send.calls[0]?.url.toString()).toBe("https://api.resend.com/emails")
+
+    const cancel = deps({ [RESEND_KEY]: RESEND_SECRET })
+    await useCredential({ provider: "resend", method: "POST", path: "/emails/re_1/cancel" }, cancel.broker)
+    expect(cancel.calls[0]?.url.toString()).toBe("https://api.resend.com/emails/re_1/cancel")
+
+    const github = deps({ [GITHUB_KEY]: GITHUB_SECRET })
+    await useCredential({ provider: "github", method: "PATCH", path: "/repos/o/r/issues/1", body: "{}" }, github.broker)
+    expect(github.calls[0]?.url.toString()).toBe("https://api.github.com/repos/o/r/issues/1")
+  })
+
+  test("refuses delete on a repository and any operation without a policy", async () => {
+    const github = deps({ [GITHUB_KEY]: GITHUB_SECRET })
+    const deleted = await useCredential({ provider: "github", method: "DELETE", path: "/repos/o/r" }, github.broker)
+      .catch((cause) => cause)
+    expect(deleted).toBeInstanceOf(CredentialUseError)
+    expect(deleted.status).toBe(403)
+
+    const closed = deps({ [RESEND_KEY]: RESEND_SECRET }, undefined, () => [])
+    const blocked = await useCredential({ provider: "resend", path: "/domains" }, closed.broker).catch((cause) => cause)
+    expect(blocked).toBeInstanceOf(CredentialUseError)
+    expect(blocked.status).toBe(403)
+    expect(closed.reads).toEqual([])
+  })
+
+  test("records the attempt without the value, query string or body", async () => {
+    const events: CredentialAuditEvent[] = []
+    const { broker } = deps({ [RESEND_KEY]: RESEND_SECRET })
+    broker.audit = (event) => { events.push(event) }
+    await useCredential({
+      provider: "resend",
+      method: "POST",
+      path: "/emails?trace=keep-out",
+      body: JSON.stringify({ text: RESEND_SECRET }),
+    }, broker)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      provider: "resend",
+      method: "POST",
+      path: "/emails",
+      status: 200,
+      outcome: "ok",
+    })
+    expect(events[0]?.durationMs).toBeGreaterThanOrEqual(0)
+    const recorded = JSON.stringify(events[0])
+    expect(recorded).not.toContain(RESEND_SECRET)
+    expect(recorded).not.toContain("keep-out")
+  })
+
+  test("records a refusal and ignores a failing sink", async () => {
+    const events: CredentialAuditEvent[] = []
+    const { broker, reads, calls } = deps({ [RESEND_KEY]: RESEND_SECRET })
+    broker.audit = (event) => {
+      events.push(event)
+      throw new Error("audit sink down")
+    }
+    const denied = await useCredential({ provider: "resend", method: "POST", path: "/domains" }, broker)
+      .catch((cause) => cause)
+    expect(denied).toBeInstanceOf(CredentialUseError)
+    expect(denied.status).toBe(403)
+    expect(events[0]).toMatchObject({ provider: "resend", method: "POST", path: "/domains", status: 403, outcome: "error" })
+    expect(reads).toEqual([])
+    expect(calls).toEqual([])
+  })
+
+  test("matches the pathname, not the query string", async () => {
+    const { broker } = deps({ [RESEND_KEY]: RESEND_SECRET })
+    const denied = await useCredential({ provider: "resend", method: "POST", path: "/domains?x=/emails" }, broker)
+      .catch((cause) => cause)
+    expect(denied).toBeInstanceOf(CredentialUseError)
+    expect(denied.status).toBe(403)
   })
 })

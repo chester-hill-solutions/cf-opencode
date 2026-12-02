@@ -1249,9 +1249,11 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
   to the Settings vault and returns `vault:<key>` receipts; Slack refuses the
   answer and points to Work. `use_credential` now attaches catalog provider
   credentials through a host-neutral broker core, with Settings DO and local
-  vault adapters, and returns only the provider's redacted response. This is
-  provider-level use, not a per-request method/path scope; OAuth2, renewal and
-  the native exposure/egress matrix remain open. Extend it with
+  vault adapters, and returns only the provider's redacted response. The core
+  enforces a method/path operation policy per provider before it reads the
+  credential, and records each attempt without the value or query string.
+  OAuth2, renewal, per-credential grants, the operator panel and the native
+  exposure/egress matrix remain open. Extend it with
   renewal/expiry, restore, Git/package access and current-runtime synthetic
   exposure/egress probes. Local guardrails must not defer this work. Retain
   default-deny networking, credential-free repository execution and archives,

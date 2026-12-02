@@ -7,10 +7,11 @@
  * returns the provider's response with the credential redacted. The plaintext
  * never leaves the Settings object except on the outbound provider request.
  *
- * The catalog is the policy: the host comes from the provider descriptor, not
- * from the caller. An unknown provider, an absolute URL, a different host, a
- * redirect or an unsupported auth style is refused before any credential is
- * read.
+ * Two ports carry the policy. The catalog fixes the host and the auth style,
+ * and the `operations` port says which methods and paths the host permits on
+ * that host. An unknown provider, a disallowed operation, an absolute URL, a
+ * different host, a redirect or an unsupported auth style is refused before
+ * any credential is read.
  */
 
 import type { ProviderCredentialDescriptor } from "@chester-hill-solutions/credential-catalog"
@@ -37,11 +38,46 @@ export interface CredentialUseResult {
   body: string
 }
 
+/**
+ * One permitted request shape on the provider host.
+ *
+ * `path` is a pathname pattern; `*` matches any run of characters, so
+ * `/emails/X/cancel` matches `/emails/abc/cancel`. A query string is never
+ * part of the match.
+ */
+export interface CredentialOperation {
+  method: string
+  path: string
+}
+
+/**
+ * What the host records after a credential-use attempt.
+ *
+ * The pathname is the only request detail kept: never a query string, header
+ * or body, and never the credential value.
+ */
+export interface CredentialAuditEvent {
+  at: string
+  provider: string
+  method: string
+  path: string
+  /** The provider response status, or the broker's refusal status. */
+  status: number
+  durationMs: number
+  outcome: "ok" | "error"
+}
+
+export type CredentialAudit = (event: CredentialAuditEvent) => void | Promise<void>
+
 export interface CredentialBrokerDeps {
   /** The provider descriptors the host trusts. The Cloudflare and standalone adapters pass the CHS catalog. */
   catalog: readonly ProviderCredentialDescriptor[]
+  /** The operations the host permits for a provider id. A provider with no entry permits nothing. */
+  operations(provider: string): readonly CredentialOperation[]
   read(key: string): Promise<string | null>
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>
+  /** Optional: record the attempt. A sink failure never changes the result. */
+  audit?: CredentialAudit
 }
 
 export class CredentialUseError extends Error {
@@ -125,15 +161,57 @@ function target(descriptor: ProviderCredentialDescriptor, path: string): URL {
   return url
 }
 
-async function authFor(
-  descriptor: ProviderCredentialDescriptor,
+/** Glob match for a pathname, with `*` matching any run of characters. */
+function pathMatches(pattern: string, pathname: string): boolean {
+  const parts = pattern.split("*")
+  if (parts.length === 1) return pathname === pattern
+  const head = parts[0] ?? ""
+  if (!pathname.startsWith(head)) return false
+  let index = head.length
+  for (const part of parts.slice(1, -1)) {
+    const found = pathname.indexOf(part, index)
+    if (found < 0) return false
+    index = found + part.length
+  }
+  const tail = parts[parts.length - 1] ?? ""
+  return pathname.length >= index + tail.length && pathname.endsWith(tail)
+}
+
+function operationAllows(
+  operations: readonly CredentialOperation[],
+  method: string,
+  pathname: string,
+): boolean {
+  return operations.some((operation) =>
+    (operation.method === "*" || operation.method.toUpperCase() === method) &&
+    pathMatches(operation.path, pathname))
+}
+
+function assertOperation(
   deps: CredentialBrokerDeps,
-): Promise<{ name: string; value: string; secret: string }> {
+  descriptor: ProviderCredentialDescriptor,
+  method: string,
+  pathname: string,
+): void {
+  if (!operationAllows(deps.operations(descriptor.id), method, pathname)) {
+    throw new CredentialUseError(403, `operation ${method} ${pathname} is not allowed for this provider`)
+  }
+}
+
+function supportedAuth(descriptor: ProviderCredentialDescriptor) {
   const auth = descriptor.auth
   if (auth.type === "oauth2") throw new CredentialUseError(501, "OAuth2 credential use is not supported yet")
   if (auth.type !== "bearer" && auth.type !== "header") {
     throw new CredentialUseError(501, "credential type is not supported yet")
   }
+  return auth
+}
+
+async function authFor(
+  descriptor: ProviderCredentialDescriptor,
+  auth: ReturnType<typeof supportedAuth>,
+  deps: CredentialBrokerDeps,
+): Promise<{ name: string; value: string; secret: string }> {
   const secret = await deps.read(`provider:${descriptor.id}:${auth.field}`)
   if (secret === null || secret.length === 0) {
     throw new CredentialUseError(409, "credential is not stored")
@@ -193,12 +271,62 @@ async function responseOf(response: Response, secret: string): Promise<Credentia
   }
 }
 
+/** The safe audit fields, extracted even when the request itself is invalid. */
+function auditFields(value: unknown): { provider: string; method: string; path: string } {
+  if (!record(value)) return { provider: "unknown", method: "GET", path: "[invalid]" }
+  const provider = typeof value.provider === "string" && value.provider.length > 0
+    ? value.provider.slice(0, 64)
+    : "unknown"
+  const method = typeof value.method === "string" ? value.method.toUpperCase().slice(0, 16) : "GET"
+  const raw = typeof value.path === "string" ? value.path : ""
+  const pathname = raw.split("?")[0]?.split("#")[0] ?? ""
+  const path = pathname.startsWith("/") ? pathname.slice(0, PATH_LIMIT) : "[invalid]"
+  return { provider, method, path }
+}
+
+async function emitAudit(
+  deps: CredentialBrokerDeps,
+  value: unknown,
+  attempt: { started: number; status: number; outcome: "ok" | "error" },
+): Promise<void> {
+  if (!deps.audit) return
+  try {
+    await deps.audit({
+      at: new Date().toISOString(),
+      ...auditFields(value),
+      status: attempt.status,
+      durationMs: Date.now() - attempt.started,
+      outcome: attempt.outcome,
+    })
+  } catch {
+    // An audit sink is never allowed to change the credential result.
+  }
+}
+
 export async function useCredential(value: unknown, deps: CredentialBrokerDeps): Promise<CredentialUseResult> {
+  const started = Date.now()
+  try {
+    const result = await performCredentialUse(value, deps)
+    await emitAudit(deps, value, { started, status: result.status, outcome: "ok" })
+    return result
+  } catch (error) {
+    await emitAudit(deps, value, {
+      started,
+      status: error instanceof CredentialUseError ? error.status : 502,
+      outcome: "error",
+    })
+    throw error
+  }
+}
+
+async function performCredentialUse(value: unknown, deps: CredentialBrokerDeps): Promise<CredentialUseResult> {
   const input = inputOf(value)
   const descriptor = descriptorFor(deps.catalog, input.provider)
   if (!descriptor) throw new CredentialUseError(404, "provider is not supported")
   const url = target(descriptor, input.path)
-  const auth = await authFor(descriptor, deps)
+  const style = supportedAuth(descriptor)
+  assertOperation(deps, descriptor, input.method ?? "GET", url.pathname)
+  const auth = await authFor(descriptor, style, deps)
   let response: Response
   try {
     response = await deps.fetch(url, {
