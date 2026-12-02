@@ -91,6 +91,23 @@ endpoint, waits for discovery, and reports `browser` in `/status`:
 Use `--headed` to run a real Chromium window on the image's Xvfb display. Use
 `--wait-ms 0` to skip the CLI's discovery wait; the control server still waits.
 
+The support-directory transport needs a real Unix socket in `/data`. Docker
+Desktop for macOS maps bind mounts through a VM and the container cannot create
+that socket (`Invalid argument`). For a local check, keep `/data` on a Docker
+volume and use the TCP transport instead:
+
+```sh
+docker volume create aboiteau-browser-check
+docker run --rm -v aboiteau-browser-check:/data -p 127.0.0.1:18765:18765 \
+  <image> --agent --support-dir /data --chrome /usr/bin/chromium \
+  --tcp 0.0.0.0:18765 --tcp-allow-remote --tcp-token-file /data/tcp.token
+```
+
+The token file is `0600`, at least 16 bytes, and readable inside the container;
+the volume root must be owned by the container uid. Attach with
+`crab-mcp --tcp 127.0.0.1:18765 --token-file <file>`. Linux hosts with native
+bind mounts are not affected.
+
 Identity and sensitive origins are launch-time flags:
 
 ```sh

@@ -46,11 +46,34 @@ The direct error probe returned `tool`, `provenance` and a string `data`.
 Upstream `rust` and `headless-linux` CI passed on the same commit, including
 the real page/PNG smoke and the headed Xvfb smoke.
 
+## The Dockerfile, built and driven as a container
+
+The same `rust/crab-headless/Dockerfile` at `6e2050cb` was built locally
+(`linux/arm64`, image `sha256:6de18977335e91d7aa016f0d301e74cfac18124db51d182bc0d44ad3dd07c506`)
+and driven through `crab-mcp` at the default settings.
+
+| Check | Result |
+| --- | --- |
+| Advertised tools | 70 |
+| Page text | `container hello` |
+| Screenshot | 20,397 B PNG at 1200×750 from a 1280×800 viewport |
+| Error envelope | `code`, `data`, `hint`, `provenance`, `retryable`, `tool` |
+| Transport | authenticated TCP, port published to `127.0.0.1` |
+
+The error envelope is the schema fix, observed in the container rather than in
+the native build. The browser ran as uid `1001` inside a read-only container
+with only `/data` and a `noexec` `/tmp` writable.
+
 ## Limits
 
-- The agent run used the native macOS build, not the published Linux image.
-- No standalone browser container was provisioned for this receipt; the
-  qualification host has no Docker. The runbook carries the digest pin, but the
-  end-to-end standalone run is still open.
+- The agent run and the container both ran on arm64 from source; the published
+  amd64 digest was not pulled (the private package needs `read:packages`, which
+  the available token does not have).
+- The container check used TCP over a Docker volume. The support-directory
+  transport could not be exercised on Docker Desktop: the container cannot
+  create the Unix socket on a bind mount (`Invalid argument`). That transport is
+  still unverified outside Linux.
+- No Linux host was used, so the host CLI's `up`, discovery wait and teardown
+  path ran only against the failing transport.
 - Cloudflare transport, download/upload flow and headed Aboiteau qualification
   are unchanged and still open.
