@@ -1,5 +1,5 @@
 import type { QuestionField } from "../../src/questions"
-import type { FormAnswer, FormValue } from "../../src/slack-forms"
+import { isSecretField, type FormAnswer, type FormValue } from "../../src/slack-forms"
 
 export function getValue(values: FormAnswer, key: string): FormValue | undefined {
   return Object.hasOwn(values, key) ? values[key] : undefined
@@ -7,7 +7,7 @@ export function getValue(values: FormAnswer, key: string): FormValue | undefined
 
 export function defaults(fields: QuestionField[]): FormAnswer {
   return Object.fromEntries(fields.flatMap(({ key, default: value }) =>
-    value === undefined ? [] : [[key, value]],
+    value === undefined || isSecretField({ key }) ? [] : [[key, value]],
   ))
 }
 

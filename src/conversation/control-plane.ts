@@ -2,7 +2,8 @@ import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundErro
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
-import { parseFormAnswer, visibleFields, type Form, type FormAnswer } from "../slack-forms"
+import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
+import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
 import { projectQuestions, type PendingQuestion } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
@@ -62,6 +63,8 @@ export interface ControlPlaneOptions {
     sessionID: string
     reason: string
   }): Promise<void>
+  /** Write one secret answer through the Settings vault. Never called with a non-secret field. */
+  writeSecret(key: string, value: string): Promise<void>
 }
 
 type Decision = PermissionRequest["decision"]
@@ -113,6 +116,15 @@ function answerInput(body: unknown): QuestionAnswer | undefined {
     (answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined)
 }
 
+function secretForm(form: Form): boolean {
+  return form.fields.some(isSecretField)
+}
+
+function validSlackAnswer(fields: FormField[], input: SlackFormRequest): boolean {
+  return fields.length === 1 && fields[0]?.key === input.field &&
+    ["string", "boolean", "number"].includes(typeof input.value)
+}
+
 function questionConflict(error: Conflict): Response {
   return Response.json({ error }, { status: 409 })
 }
@@ -135,6 +147,7 @@ function assertQuestionOwner(state: ConversationState, owner: QuestionOwner): vo
 
 function answerError(error: unknown): Response {
   if (error instanceof QuestionConflict) return questionConflict(error.code)
+  if (error instanceof SecretFieldError) return Response.json({ error: "invalid_answer" }, { status: 400 })
   if (isFormNotFoundError(error) || isFormAlreadySettledError(error) || isPermissionNotFoundError(error)) {
     return questionConflict("not_pending")
   }
@@ -289,10 +302,13 @@ export class ConversationControlPlane {
       if (form.sessionID !== sessionID || form.state.status !== "pending") {
         throw new QuestionConflict("not_pending", "This question is no longer waiting for an answer.")
       }
-      if (answer) await this.options.withClient(
-        (client) => client.session.form.reply({ sessionID, formID, answer }),
-        false,
-      )
+      if (answer) {
+        const sealed = await sealSecretAnswers(form, answer, this.options.writeSecret)
+        await this.options.withClient(
+          (client) => client.session.form.reply({ sessionID, formID, answer: sealed.answer }),
+          false,
+        )
+      }
       else await this.options.withClient(
         (client) => client.session.form.cancel({ sessionID, formID, message: "Cancelled from Slack" }),
         false,
@@ -309,32 +325,44 @@ export class ConversationControlPlane {
 
   async onSlackForm(input: SlackFormRequest): Promise<Response> {
     try {
-      if (await this.options.hasPendingRuntimeUpgrade()) {
-        return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
-      }
-      if (!input || typeof input.sessionID !== "string" || typeof input.formID !== "string") {
-        return Response.json({ error: "invalid question" }, { status: 400 })
-      }
-      const state = await this.options.store.get()
-      if (state.sessionID !== input.sessionID || !state.slack || state.slack.channel !== input.channel) {
-        return Response.json({ error: "stale question or wrong channel" }, { status: 409 })
-      }
-      if (input.cancel === true) await this.replyToForm(input.sessionID, input.formID)
-      else {
-        const form = (await this.pendingForms(input.sessionID)).find((candidate) => candidate.id === input.formID)
-        const fields = form && visibleFields(form)
-        if (!form || fields?.length !== 1 || fields[0]?.key !== input.field ||
-          !["string", "boolean", "number"].includes(typeof input.value)) {
-          return Response.json({ error: "invalid question answer" }, { status: 400 })
-        }
-        const parsed = parseFormAnswer(form, String(input.value))
-        if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-        await this.replyToForm(input.sessionID, input.formID, parsed.answer)
-      }
-      return Response.json({ ok: true })
+      const blocked = await this.slackFormBlocked(input)
+      if (blocked) return blocked
+      return await this.answerSlackForm(input)
     } catch (error) {
       return Response.json({ error: errorMessage(error) }, { status: 409 })
     }
+  }
+
+  private async slackFormBlocked(input: SlackFormRequest): Promise<Response | undefined> {
+    if (await this.options.hasPendingRuntimeUpgrade()) {
+      return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
+    }
+    if (!input || typeof input.sessionID !== "string" || typeof input.formID !== "string") {
+      return Response.json({ error: "invalid question" }, { status: 400 })
+    }
+    const state = await this.options.store.get()
+    if (state.sessionID !== input.sessionID || !state.slack || state.slack.channel !== input.channel) {
+      return Response.json({ error: "stale question or wrong channel" }, { status: 409 })
+    }
+    return undefined
+  }
+
+  private async answerSlackForm(input: SlackFormRequest): Promise<Response> {
+    if (input.cancel === true) return this.cancelSlackForm(input)
+    const form = (await this.pendingForms(input.sessionID)).find((candidate) => candidate.id === input.formID)
+    if (!form) return Response.json({ error: "invalid question answer" }, { status: 400 })
+    if (secretForm(form)) return Response.json({ error: "credential_request_requires_work" }, { status: 409 })
+    const fields = visibleFields(form)
+    if (!validSlackAnswer(fields, input)) return Response.json({ error: "invalid question answer" }, { status: 400 })
+    const parsed = parseFormAnswer(form, String(input.value))
+    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+    await this.replyToForm(input.sessionID, input.formID, parsed.answer)
+    return Response.json({ ok: true })
+  }
+
+  private async cancelSlackForm(input: SlackFormRequest): Promise<Response> {
+    await this.replyToForm(input.sessionID, input.formID)
+    return Response.json({ ok: true })
   }
 
   private async permissionSession(input: PermissionRequest, owner?: QuestionOwner): Promise<string | undefined> {

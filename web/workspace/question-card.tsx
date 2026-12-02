@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type FormEvent } from "react"
 import { Button } from "@aboiteau/ui"
 import type { PendingQuestion } from "../../src/questions"
-import type { FormValue } from "../../src/slack-forms"
+import { isSecretField, type FormValue } from "../../src/slack-forms"
 import { ApiError } from "../shared/api"
 import { QuestionFieldInput } from "./question-field"
 import { defaults, getValue, isAnswerable, questionValues, visibleQuestionFields } from "./question-values"
@@ -47,6 +47,9 @@ function FormQuestion({ request, disabled, send }: AnswerFormProps<Question>) {
     <form onSubmit={submit}>
       <fieldset disabled={disabled} className="question-form">
         <legend>{request.prompt}</legend>
+        {fields.some(isSecretField) && (
+          <p className="connection-note">Secret values are encrypted and sent to the agent only as a vault reference.</p>
+        )}
         {visible.map((field) => isAnswerable(field)
           ? <QuestionFieldInput key={field.key} field={field} value={getValue(values, field.key)}
               change={(value) => change(field.key, value)} />

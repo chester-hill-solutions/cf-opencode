@@ -46,12 +46,21 @@ export interface Form {
 export type FormValue = string | number | boolean | string[]
 export type FormAnswer = Record<string, FormValue>
 
+/** A field whose answer is written to the vault and never shown to the agent. */
+export const SECRET_FIELD_PREFIX = "secret:"
+
+export function isSecretField(field: { key: string }): boolean {
+  return field.key.startsWith(SECRET_FIELD_PREFIX)
+}
+
 export function visibleFields(form: Form): FormField[] {
   return form.fields.filter((field) => !field.hidden)
 }
 
 function fieldLabel(field: FormField): string {
-  return field.title ?? field.key
+  if (field.title) return field.title
+  if (isSecretField(field)) return field.key.split(":").pop() ?? "Credential"
+  return field.key
 }
 
 function describeOptions(field: FormField): string {
@@ -69,6 +78,11 @@ export function describeForm(form: Form): string {
   const lines = [`❓ *${mrkdwnEscape(form.title)}*`]
   for (const field of fields) {
     const flags = [field.type, field.required ? "required" : "optional"].join(", ")
+    if (isSecretField(field)) {
+      lines.push(`• *${mrkdwnEscape(fieldLabel(field))}* _(secret — enter in Work)_`)
+      if (field.description) lines.push(`   ${mrkdwnEscape(field.description)}`)
+      continue
+    }
     lines.push(`• \`${field.key}\` — *${mrkdwnEscape(fieldLabel(field))}* _(${flags})_`)
     if (field.description) lines.push(`   ${mrkdwnEscape(field.description)}`)
     const options = describeOptions(field)
@@ -77,19 +91,25 @@ export function describeForm(form: Form): string {
   return lines.join("\n")
 }
 
+function singleFieldHint(field: FormField): string {
+  if ((field.options?.length ?? 0) > 0) return "Reply `!answer <option>`, or `!cancel` to skip the question."
+  if (field.type === "boolean") return "Reply `!answer yes` or `!answer no`, or `!cancel` to skip the question."
+  return `Reply \`!answer <${field.key} value>\`, or \`!cancel\` to skip the question.`
+}
+
+function ordinaryAnswerHint(fields: FormField[]): string {
+  const field = fields[0]
+  return fields.length === 1 && field
+    ? singleFieldHint(field)
+    : "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+}
+
 /** How to answer this particular form, appended to the card. */
 export function answerHint(form: Form): string {
   const fields = visibleFields(form)
-  if (fields.length === 1 && (fields[0]?.options?.length ?? 0) > 0) {
-    return "Reply `!answer <option>`, or `!cancel` to skip the question."
-  }
-  if (fields.length === 1 && fields[0]?.type === "boolean") {
-    return "Reply `!answer yes` or `!answer no`, or `!cancel` to skip the question."
-  }
-  if (fields.length === 1) {
-    return `Reply \`!answer <${fields[0]?.key} value>\`, or \`!cancel\` to skip the question.`
-  }
-  return "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+  return form.fields.some(isSecretField)
+    ? "This is a credential request. Open Work to enter it securely; do not paste the value here."
+    : ordinaryAnswerHint(fields)
 }
 
 export interface FormButton {
@@ -104,6 +124,7 @@ export interface FormButton {
  */
 export function formButtons(form: Form, limit = 10): FormButton[] {
   const fields = visibleFields(form)
+  if (form.fields.some(isSecretField)) return []
   if (fields.length !== 1) return []
   const field = fields[0]
   if (!field) return []
