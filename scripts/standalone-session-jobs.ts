@@ -9,7 +9,7 @@ const kinds = ["recovery:wake", "admission:retry", "turn:observe"] as const
 type SessionJobKind = typeof kinds[number]
 type JobStorage = KeyValueStorage & Partial<Pick<ConversationTransactionStorage, "transaction">>
 
-interface SessionWake {
+export interface StandaloneSessionWake {
   version: 1
   kind: SessionJobKind
   token: string
@@ -27,13 +27,13 @@ function validTime(time: unknown): time is number {
   return typeof time === "number" && Number.isSafeInteger(time) && time >= 0
 }
 
-function validWake(wake: SessionWake, kind: ConversationJobKind): boolean {
+function validWake(wake: StandaloneSessionWake, kind: ConversationJobKind): boolean {
   return wake.version === 1 && wake.kind === kind && wake.fn === conversationJobDescriptor(kind).fn &&
     typeof wake.token === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(wake.token) && validTime(wake.time)
 }
 
-async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Promise<SessionWake | undefined> {
-  const row = await storage.get<SessionWake>(jobKey(kind))
+async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Promise<StandaloneSessionWake | undefined> {
+  const row = await storage.get<StandaloneSessionWake>(jobKey(kind))
   if (row === undefined) return undefined
   if (!row || !validWake(row, kind)) throw new Error("Invalid standalone session job")
   const payload = parseConversationJobPayload(row.payload)
@@ -62,7 +62,7 @@ export function standaloneSessionJobs(storage: JobStorage) {
     observe: (at: number, payload: ConversationJobPayload) => schedule("turn:observe", at, payload),
     async cancelQueuedAdmission() { await storage.delete(jobKey("admission:retry")) },
     /** Reading a wake never consumes it. A replacement or restart can discover the same owner. */
-    next(): Promise<SessionWake | undefined> {
+    next(): Promise<StandaloneSessionWake | undefined> {
       return write(async tx => {
         const rows = await Promise.all(kinds.map(kind => getWake(tx, kind)))
         return rows.filter(row => row !== undefined).sort((a, b) => a.time - b.time)[0]

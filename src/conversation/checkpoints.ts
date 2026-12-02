@@ -1,4 +1,5 @@
-import { archiveKeyRing, archiveMetadata, configuredMasters, selectArchiveKey } from "./archive-keys"
+import { archiveKeyRing, configuredMasters, selectArchiveKey } from "./archive-keys"
+import { archiveMetadata } from "../archive-metadata"
 import { archiveKeyId } from "../vault"
 import { plaintextArchivesAllowed, type ArchivePolicyEnv } from "../archive-policy"
 import {

@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs"
 import { isAbsolute, relative, resolve, sep, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
@@ -74,15 +75,22 @@ function databasePath(data: string, env: RuntimeEnvironment, channel: string): s
   return resolved
 }
 
+function pluginModes(env: RuntimeEnvironment) {
+  return {
+    reporting: Boolean(env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN),
+    investigation: env.HARNESS_FEEDBACK_AGENT === "1",
+    inspection: env.WORKSPACE === "/workspace",
+    capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN),
+  }
+}
+
 function configContent(env: RuntimeEnvironment): string | undefined {
-  const reporting = env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN
-  const investigation = env.HARNESS_FEEDBACK_AGENT === "1"
-  const inspection = env.WORKSPACE === "/workspace"
+  const { reporting, investigation, inspection, capabilities } = pluginModes(env)
   // The feedback investigator stays narrow: no browser, no shell.
   const browser = !investigation && browserMcpConfigured(env)
-  if (!reporting && !investigation && !inspection && !browser) return env.OPENCODE_CONFIG_CONTENT
+  if (!reporting && !investigation && !inspection && !capabilities && !browser) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
-  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, Boolean(reporting) && !investigation, browser) }
+  const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, browser }) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
@@ -94,13 +102,33 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   return JSON.stringify(configured)
 }
 
-function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean, browser: boolean) {
+/** The server also reads OPENCODE_CONFIG_CONTENT; keep both sources equal. */
+function syncedContent(env: RuntimeEnvironment, paths: RuntimePaths): string | undefined {
+  const content = configContent(env)
+  if (content === undefined) return
+  env.OPENCODE_CONFIG_CONTENT = content
+  mergeProjectConfig(paths, content)
+  return content
+}
+
+/** The project config file is authoritative; keep model/permissions and add the plugins. */
+function mergeProjectConfig(paths: RuntimePaths, content: string): void {
+  try {
+    const file = join(paths.config, "opencode.json")
+    let existing: Record<string, unknown> = {}
+    try { existing = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> } catch { existing = {} }
+    writeFileSync(file, JSON.stringify({ ...existing, ...JSON.parse(content) as Record<string, unknown> }, null, 2))
+  } catch { return }
+}
+
+function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; browser: boolean }) {
   const plugins = [...(existing ?? [])]
-  // OpenCode resolves a configured plugin as a package or a directory and drops
-  // a bare file path without loading it; every entry below is a directory.
-  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
-  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback", import.meta.url)))
-  if (browser) plugins.push(fileURLToPath(new URL("crab-browser", import.meta.url)))
+  // OpenCode imports each entry as a module; a directory is not importable, and
+  // a failed reload leaves the runtime with no provider catalogue at all.
+  if (modes.inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
+  if (modes.reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
+  if (modes.capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities/server.ts", import.meta.url)))
+  if (modes.browser) plugins.push(fileURLToPath(new URL("crab-browser/server.ts", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 
@@ -119,6 +147,7 @@ export function serverOptions(
   const port = Number(env.OPENCODE_PORT)
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("OpenCode loopback port is invalid")
   const channel = env.OPENCODE_CHANNEL ?? "latest"
+  const content = syncedContent(env, paths)
 
   return {
     app: { name: env.OPENCODE_CLIENT ?? "opencode", version, channel },
@@ -138,7 +167,7 @@ export function serverOptions(
       project: !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG),
       claude: !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS)),
       file: env.OPENCODE_CONFIG,
-      content: configContent(env),
+      content,
     },
     windows: { gitbash: env.OPENCODE_GIT_BASH_PATH },
     fs: {

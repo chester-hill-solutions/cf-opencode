@@ -32,7 +32,8 @@ import { ConversationMessagePipeline } from "./conversation/message-pipeline"
 import { conversationTracing } from "./telemetry"
 import { createOperatorNativeCheckGrants, connectOperatorNativeChecks, nativeCheckMaintenance,
   nativeCheckPassiveRoute, operatorNativeCheckGrants, revokeOperatorNativeCheckGrant } from "./conversation/native-check-registration"
-import { handleHarnessFeedbackWork, isHarnessFeedbackWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
+import { postCodeChat } from "./code-chat"
+import { handleIssueWork, isIssueWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
 import { feedbackContainerEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
@@ -701,7 +702,7 @@ export class Conversation extends DurableObject<Env> {
 
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (isHarnessFeedbackWorkPath(url.pathname)) return handleHarnessFeedbackWork(request, this.feedbackPorts())
+    if (isIssueWorkPath(url.pathname)) return handleIssueWork(request, this.feedbackPorts())
     if (isGitHubReviewPath(url.pathname)) return this.githubReviews.fetch(request, url.pathname)
     if (url.pathname === "/workspace/preflight") return this.workspacePreflight(request)
     if (url.pathname === "/workspace/profile" || url.pathname === "/workspace/discard") return this.workspaceLifecycle.fetch(request)
@@ -862,7 +863,7 @@ export class Conversation extends DurableObject<Env> {
     return workspacePublishRoute(request, {
       state: () => this.store.get(), storage: this.ctx.storage,
       withLock: (task) => this.admissions.withLock(task),
-      idle: async () => !await this.workspaceSyncBlocked(),
+      idle: async () => request.headers.get("x-aboiteau-agent-publish") === "1" || !await this.workspaceSyncBlocked(),
       useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init),
       reviewHead: (binding) => this.workspaceChecks.reviewHead(binding),
       token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now(),
@@ -904,10 +905,9 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private feedbackPorts() {
-    return {
-      storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      configuration: () => feedbackVerificationConfig(this.env),
-      schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
+    return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.env, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "") },
+      configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
 

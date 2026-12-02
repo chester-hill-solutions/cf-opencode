@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { statSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { runtimePaths, serverOptions, type RuntimeEnvironment } from "./options.ts"
 
 const base: RuntimeEnvironment = {
@@ -12,6 +14,39 @@ const base: RuntimeEnvironment = {
   OPENCODE_PASSWORD: "synthetic-test-password",
   OPENCODE_PORT: "4000",
 }
+
+describe("agent capability plugin", () => {
+  test("loads only when the scoped tool token is present", () => {
+    const enabled: RuntimeEnvironment = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped" }
+    const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
+    expect(content).toContain("agent-capabilities/server.ts")
+    expect(enabled.OPENCODE_CONFIG_CONTENT).toContain("agent-capabilities/server.ts")
+    expect(content).not.toContain("CONTROL_TOKEN")
+    const missing = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake" }
+    expect(serverOptions(missing, runtimePaths(missing), "2.2.5").config?.content).toBeUndefined()
+  })
+})
+
+describe("project config merge", () => {
+  test("keeps the model and permissions while adding the bundled plugins", () => {
+    const configHome = mkdtempSync(join(tmpdir(), "opencode-config-"))
+    try {
+      const dir = join(configHome, "opencode")
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, "opencode.json")
+      writeFileSync(file, JSON.stringify({ model: "opencode/test", permissions: [] }))
+      const env: RuntimeEnvironment = {
+        ...base, HOME: configHome, XDG_CONFIG_HOME: configHome,
+        XDG_DATA_HOME: join(configHome, "data"), XDG_CACHE_HOME: join(configHome, "cache"), XDG_STATE_HOME: join(configHome, "state"),
+        ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped",
+      }
+      serverOptions(env, runtimePaths(env), "2.2.5")
+      const written = JSON.parse(readFileSync(file, "utf8")) as { model?: string; plugins?: unknown[] }
+      expect(written.model).toBe("opencode/test")
+      expect(JSON.stringify(written.plugins)).toContain("agent-capabilities")
+    } finally { rmSync(configHome, { recursive: true, force: true }) }
+  })
+})
 
 describe("evented runtime options", () => {
   test("requires explicit absolute HOME and XDG paths confined to the trusted home", () => {
@@ -65,7 +100,7 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
   })
 
-  test("points configured plugins at loadable directories", () => {
+  test("points configured plugins at importable server files", () => {
     const env: RuntimeEnvironment = {
       ...base,
       WORKSPACE: "/workspace",
@@ -78,11 +113,10 @@ describe("evented runtime options", () => {
     }
     const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
     expect(content.plugins).toHaveLength(2)
-    expect(content.plugins?.[0]?.endsWith("repository-inspection")).toBe(true)
-    expect(content.plugins?.[1]?.endsWith("harness-feedback")).toBe(true)
-    // OpenCode 2.4 resolves configured plugins as packages or directories and
-    // drops a bare file path without loading it.
-    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isDirectory()).toBe(true)
+    expect(content.plugins?.[0]?.endsWith("repository-inspection/server.ts")).toBe(true)
+    expect(content.plugins?.[1]?.endsWith("harness-feedback/server.ts")).toBe(true)
+    // A directory fails to import and silently empties the provider catalogue.
+    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isFile()).toBe(true)
   })
 
   test("bundles the crab browser plugin only when a browser binary is configured", () => {
@@ -94,10 +128,13 @@ describe("evented runtime options", () => {
     const plugins = (value: RuntimeEnvironment) =>
       (JSON.parse(serverOptions(value, runtimePaths(value), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }).plugins ?? []
     expect(plugins(env)).toHaveLength(1)
-    const browser = plugins({ ...env, CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp" })
+    const browser = plugins({
+      ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}',
+      CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
+    })
     expect(browser).toHaveLength(2)
-    expect(browser[1]?.endsWith("crab-browser")).toBe(true)
-    expect(statSync(browser[1] ?? "").isDirectory()).toBe(true)
+    expect(browser[1]?.endsWith("crab-browser/server.ts")).toBe(true)
+    expect(statSync(browser[1] ?? "").isFile()).toBe(true)
   })
 
   test("keeps the feedback investigator free of the browser plugin", () => {

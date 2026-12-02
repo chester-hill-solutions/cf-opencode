@@ -1,25 +1,24 @@
 import type { Env } from "./env"
-import type { MessageRequest, PermissionRequest } from "./conversation"
-import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
-import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
+import type { PermissionRequest } from "./conversation"
+import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { ACCOUNT_STATE_KEY } from "./conversation"
-import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
-import { encryptBytes } from "./archive-crypto"
-import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
+import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import type { Alert } from "./alerts"
 import { annotate, traceId } from "./telemetry"
 import { postAlert } from "./alert-delivery"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
-import { isOnboardingProxyPath } from "./onboarding"
 import { handleSlackIngress } from "./slack-ingress"
-import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
-import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
+import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
+import { encryptBytes } from "./archive-crypto"
+import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
+import { isOnboardingProxyPath } from "./onboarding"
+import { validateOpencodeKey } from "./opencode-key-validation"
+import { logEvent } from "./log"
 import { bearerAuthorized } from "./control-auth"
 import { enforceRateLimit } from "./rate-limit"
-import { logEvent } from "./log"
+import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
-import { validateOpencodeKey } from "./opencode-key-validation"
 import { handleCheckCollector } from "./workspace-check-collector"
 import {
   alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnReadRoute,
@@ -27,6 +26,9 @@ import {
 import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
+import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
+import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
+import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 
@@ -44,6 +46,13 @@ export default {
     if (url.pathname === "/health") return new Response("ok")
     if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollector(request, env)
     if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
+    if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
+      master: env.TICKET_INTAKE_WEBHOOK_KEY,
+      repository: env.TICKET_INTAKE_REPOSITORY,
+      forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
+      }),
+    })
     if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
       master: env.GITHUB_REVIEW_WEBHOOK_KEY,
       forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
@@ -57,6 +66,8 @@ export default {
       return handleGithubCallback(request, env, url)
     }
 
+    if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+
     if (API_OR_MCP.test(url.pathname)) {
       return apiRoute(request, env, url, ctx)
     }
@@ -68,6 +79,12 @@ export default {
   },
 }
 
+/** One configured conversation owns triage; an invalid override falls back rather than 500s. */
+function ticketIntakeConversation(env: Env): string {
+  const configured = env.TICKET_INTAKE_CONVERSATION
+  return configured && KEY_PATTERN.test(configured) ? configured : TICKET_INTAKE_CONVERSATION
+}
+
 /**
  * Conversation DO handle that carries the key with every call. The DO checks
  * this forwarded value against its canonical id name before routing or seeding.
@@ -76,12 +93,6 @@ const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
-}
-
-function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
-  if (value === undefined) return { valid: true }
-  const grant = parseNativeCheckGrant(value)
-  return grant ? { valid: true, grant } : { valid: false }
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
@@ -239,10 +250,7 @@ async function handleApi(
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
   const suffix = parts.slice(3)
-  if (suffix.length === 1 && suffix[0] === "slack-intake") {
-    if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
-    return slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}?key=${encodeURIComponent(key)}`)
-  }
+  if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
   const grantRevoke = await nativeCheckGrantRevokeRoute(request, suffix, conversation)
   if (grantRevoke) return grantRevoke
@@ -375,48 +383,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    const body = parsed.value
-    if (body.user !== undefined && typeof body.user !== "string") {
-      return Response.json({ error: "invalid user" }, { status: 400 })
-    }
-    if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") {
-      return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
-    }
-    const nativeCheckGrant = publicNativeCheckGrant(body.nativeCheckGrant)
-    if (!nativeCheckGrant.valid) {
-      return Response.json({ error: "invalid nativeCheckGrant" }, { status: 400 })
-    }
-    if (typeof body.idempotencyKey === "string" && body.idempotencyKey && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
-      return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
-    }
-    if (body.text === undefined) return Response.json({ error: "text is required" }, { status: 400 })
-    if (typeof body.text !== "string" || !body.text.trim()) {
-      return Response.json({ error: "empty message" }, { status: 400 })
-    }
-    if ((body.delivery !== undefined && !["queue", "steer", "interrupt"].includes(body.delivery as string)) ||
-      (body.replaceQueue !== undefined && typeof body.replaceQueue !== "boolean") ||
-      (body.delivery === "steer" && body.replaceQueue !== undefined)) {
-      return Response.json({ error: "invalid delivery options" }, { status: 400 })
-    }
-    recordConversation()
-    const message: MessageRequest = {
-      ...(body.delivery !== undefined ? { delivery: body.delivery as MessageRequest["delivery"] } : {}),
-      ...(body.replaceQueue !== undefined ? { replaceQueue: body.replaceQueue as boolean } : {}),
-      text: body.text,
-      transport: "http",
-      revision: body.revision,
-      model: body.model,
-      ...(body.user ? { user: body.user as string } : {}),
-      ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
-      ...(nativeCheckGrant.grant ? { nativeCheckGrant: nativeCheckGrant.grant } : {}),
-    }
-    const res = await conversation.fetch("https://conversation/message", {
-      method: "POST",
-      body: JSON.stringify(message),
-    })
-    return new Response(res.body, { status: res.status, headers: res.headers })
+    return messageRoute(request, conversation, recordConversation)
   }
 
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
@@ -488,7 +455,7 @@ const GITHUB_USER_URL = "https://api.github.com/user"
 /** The conversation DO whose container performs provider onboarding. */
 const ONBOARDING_KEY = "onboarding"
 
-async function handleOnboarding(
+export async function handleOnboarding(
   request: Request,
   env: Env,
   url: URL,
@@ -649,7 +616,7 @@ async function handleOnboarding(
   return Response.json({ error: "not found" }, { status: 404 })
 }
 
-async function handleGithubCallback(request: Request, env: Env, url: URL): Promise<Response> {
+export async function handleGithubCallback(request: Request, env: Env, url: URL): Promise<Response> {
   const back = (status: string) =>
     Response.redirect(`${url.origin}/onboarding/?step=github&status=${status}`, 302)
 

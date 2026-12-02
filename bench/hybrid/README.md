@@ -105,9 +105,11 @@ scope of its one-turn admission fixture.
 Append `--product` to that command to submit an authenticated message with
 a real budget reservation. The recorded macOS run recovered one turn and one
 prompt after restart. Replaying a lost usage acknowledgement retired the
-reservation once. An offline Linux container passed the fixture episode.
-The ordinary Linux product episode and automatic wake processing are pending.
-[macOS product receipt](../../docs/evidence/hybrid-standalone-product-macos-2026-12-02.json) · [Linux fixture receipt](../../docs/evidence/hybrid-portable-opencode-linux-2026-12-02.json).
+reservation once. Reopening the host consumed the durable wake and completed
+settlement without an explicit observe call. The same product episode passes
+on Linux arm64 in the offline container with zero task VM starts, and both
+receipts were taken from the reconciled source manifest.
+[macOS product receipt](../../docs/evidence/hybrid-standalone-product-macos-2026-12-02.json) · [Linux product receipt](../../docs/evidence/hybrid-portable-opencode-product-linux-2026-12-02.json) · [Linux fixture receipt](../../docs/evidence/hybrid-portable-opencode-linux-2026-12-02.json).
 
 The Linux arm64 verifier runs the same program in an unprivileged, offline
 service VM. On the Apple Silicon QEMU host, copy `runtime/opencode/package.json`

@@ -8,6 +8,7 @@ test("only the developer admits a message, only the scoped peer resolves a dispa
     async message(body) { messages.push(body); return Response.json({ ok: true }) },
     async activeToolOwner(call) {
       if (call.messageID === "msg-active") return { operationID: "durable-reservation" }
+      return undefined
     },
   })
   const post = (path: string, token: string, body: unknown) => route(new Request("http://localhost" + path, {

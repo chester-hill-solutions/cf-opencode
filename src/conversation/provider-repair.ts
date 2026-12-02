@@ -4,7 +4,7 @@ import type { ContainerPort } from "../opencode"
 import { portFetch } from "../opencode"
 import type { ConversationStore } from "../state"
 import type { ConversationCheckpoints } from "./checkpoints"
-import { archiveMetadata } from "./archive-keys"
+import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 

@@ -6,7 +6,7 @@ import type { ConversationDeliveryControls, DeliveryControlResult } from "../src
 import { ConversationMessagePipeline } from "../src/conversation/message-pipeline"
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
-import { standaloneSessionJobs } from "./standalone-session-jobs"
+import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import {
   openStandaloneConversationStorage,
 } from "./standalone-conversation-storage"
@@ -18,6 +18,11 @@ import { queueCapacity } from "../src/queue"
 import type { TurnRecord } from "../src/turns"
 import type { makeClient } from "../src/opencode"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
+
+/** Look at the durable wake table at the product poll cadence. */
+const WAKE_INTERVAL_MS = 1_000
+/** A turn that still owes provider work keeps its wake at the observation cadence. */
+const OBSERVE_RETRY_MS = 2_000
 
 export interface StandaloneOpenCodeAdmissionPort {
   createSession(input: { directory: string; title: string }): Promise<{ id: string }>
@@ -69,6 +74,10 @@ export interface StandaloneSessionAdmission {
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
   /** Reconcile and settle the currently persisted dispatched turn. */
   observe(): Promise<boolean>
+  /** Run the earliest due durable wake, if any. The host calls this on a timer. */
+  wakeOnce(): Promise<boolean>
+  /** Stop the wake timer and wait for an in-flight wake; reopening starts it again. */
+  suspendWakes(): Promise<void>
   status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number }>
   close(): Promise<void>
 }
@@ -237,6 +246,7 @@ export async function openStandaloneSessionAdmission(
   }
   const store = new ConversationStore(storage)
   const jobs = standaloneSessionJobs
+  const sessionJobs = standaloneSessionJobs(storage)
   const queueLimit = queueCapacity(options.queueLimit)
   let admissions: ConversationAdmissions
 
@@ -352,6 +362,61 @@ export async function openStandaloneSessionAdmission(
     settings: async () => ({ streaming: false } as Pick<HarnessSettings, "streaming">),
     startStream: () => {},
   })
+  const observe = async (): Promise<boolean> => {
+    if (!observer) throw new StandaloneCapabilityUnsupportedError("turn-observation")
+    if (admissions.active || options.recovery.pumping()) return false
+    if (!await hasPersistedObservationOwner(storage, store)) return false
+    return observer.pumpOnce()
+  }
+  // A due wake is durable; the timer only decides when to look. A pump that
+  // makes no progress leaves the wake in place at the poll cadence instead of
+  // spinning, and a pump that settles consumes it.
+  const observationWake = async (due: StandaloneSessionWake): Promise<boolean> => {
+    if (!observer) return false
+    // A settled turn leaves a superseded observation wake behind; consume it
+    // instead of scheduling work no dispatched owner can satisfy.
+    if (due.kind === "turn:observe" && !await hasPersistedObservationOwner(storage, store)) {
+      await sessionJobs.acknowledge(due.kind, due.token)
+      return false
+    }
+    const progressed = await observe()
+    if (progressed) await sessionJobs.acknowledge(due.kind, due.token)
+    else if (due.kind === "turn:observe") await sessionJobs.observe(Date.now() + OBSERVE_RETRY_MS, due.payload)
+    else await sessionJobs.schedule(due.kind, Date.now() + OBSERVE_RETRY_MS, due.payload)
+    return progressed
+  }
+  const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
+    if (due.kind === "admission:retry") {
+      // A retry that still owes work schedules its own replacement wake, so
+      // this token is consumed either way.
+      await admissions.drainQueue()
+      await sessionJobs.acknowledge(due.kind, due.token)
+      return true
+    }
+    // A dispatched turn's recovery wake asks for the same reconciliation as
+    // observation; standalone has no separate stale-admission recovery yet.
+    if (due.kind !== "turn:observe" && due.kind !== "recovery:wake") return false
+    return observationWake(due)
+  }
+  let waking = false
+  let wakesEnabled = Boolean(observer)
+  const wakeOnce = async (): Promise<boolean> => {
+    if (!wakesEnabled || waking) return false
+    const due = await sessionJobs.next()
+    if (!due || due.time > Date.now()) return false
+    waking = true
+    try { return await dispatchWake(due) } finally { waking = false }
+  }
+  const wakeTimer = wakesEnabled
+    ? setInterval(() => { void wakeOnce().catch(() => {}) }, WAKE_INTERVAL_MS)
+    : undefined
+  wakeTimer?.unref?.()
+  async function suspendWakes(): Promise<void> {
+    wakesEnabled = false
+    if (wakeTimer) clearInterval(wakeTimer)
+    const deadline = Date.now() + 10_000
+    while (waking && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+  }
   return {
     async message(input) {
       const parsed = ordinaryHttpMessage(input)
@@ -365,12 +430,9 @@ export async function openStandaloneSessionAdmission(
       catch { return badRequest("conversation admission is unavailable", 503) }
     },
     activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
-    async observe() {
-      if (!observer) throw new StandaloneCapabilityUnsupportedError("turn-observation")
-      if (admissions.active || options.recovery.pumping()) return false
-      if (!await hasPersistedObservationOwner(storage, store)) return false
-      return observer.pumpOnce()
-    },
+    observe,
+    wakeOnce,
+    suspendWakes,
     async status() {
       const state = await store.get()
       return {
@@ -380,6 +442,9 @@ export async function openStandaloneSessionAdmission(
         queuedCount: state.queue?.length ?? 0,
       }
     },
-    close: () => handle.close(),
+    async close() {
+      await suspendWakes()
+      await handle.close()
+    },
   }
 }

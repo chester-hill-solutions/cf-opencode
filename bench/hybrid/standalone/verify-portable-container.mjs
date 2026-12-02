@@ -388,7 +388,7 @@ async function main() {
       backend: { kind: "container-on-existing-linux-service-vm", imageID: IMAGE, taskVMStarts: 0, guestVMStarted: false,
         containerStarted: started },
       ...(containerID ? { containerID } : {}), ...(started ? { containerStarted: true } : {}),
-      diagnostic: { code, phase },
+      diagnostic: { code, phase, errorSummary: error instanceof Error ? error.message : String(error) },
       ...(sourceDigestSummary && stagedDigestSummary ? { sourceTreeCheck: { expected: sourceDigestSummary, staged: stagedDigestSummary } } : {}),
       ...(sourceDriftPaths.length ? { sourceDriftPaths } : {}),
       ...(guestReceipt ? { guestResult: guestReceipt.result } : {}) }

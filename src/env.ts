@@ -66,6 +66,20 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string
   /** Secret root for per-rule GitHub webhook credentials. */
   GITHUB_REVIEW_WEBHOOK_KEY?: string
+  /** Signed `issues.opened` ingress that starts one triage turn per issue. */
+  TICKET_INTAKE_WEBHOOK_KEY?: string
+  /** The one repository whose opened issues are triaged. */
+  TICKET_INTAKE_REPOSITORY?: string
+  /** Conversation key that owns the triage workspace. Defaults to `ticket-intake`. */
+  TICKET_INTAKE_CONVERSATION?: string
+  /** Expose the publish tool in this conversation's runtime. */
+  TICKET_INTAKE_AGENT?: string
+  /** Public Worker origin the agent's publish tools call. */
+  AGENT_TOOLS_ORIGIN?: string
+  /** Comma-separated conversation keys that receive the publish tools. */
+  AGENT_TOOLS_CONVERSATIONS?: string
+  /** Slack channel id or name that receives automation comments. */
+  CODE_CHAT_CHANNEL?: string
   /** Trusted JSON model and usage rates for text-only GitHub reviews. */
   GITHUB_REVIEW_PROVIDER?: string
   /** Optional issue destination and code workspace for the feedback agent. */

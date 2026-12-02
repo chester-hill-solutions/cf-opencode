@@ -17,8 +17,9 @@ interface SessionRoutes {
 
 function conversationPath(pathname: string, id: string): boolean {
   const match = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname)
-  if (!match) return false
-  try { return decodeURIComponent(match[1]) === id } catch { return false }
+  const encoded = match?.[1]
+  if (encoded === undefined) return false
+  try { return decodeURIComponent(encoded) === id } catch { return false }
 }
 
 async function readBody(request: Request, maxBytes: number): Promise<unknown> {

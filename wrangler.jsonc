@@ -19,7 +19,9 @@
     "DECISION_MODEL": "jev-1.13",
     "EVENTED_CANARY_KEY": "event-retention-canary-20261111-02",
     "EVENTED_FRESH_CONVERSATIONS": "true",
-    "IDLE_CLOSE_SECONDS": "300"
+    "IDLE_CLOSE_SECONDS": "300",
+    // #code-chat in teamnatelib; automation comments and sweep reports land here.
+    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG"
   },
   "containers": [
     {
@@ -27,10 +29,10 @@
       "scheduling_policy": "durable_object",
       "images": {
         "base": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:2d9b2a2d750dd7b3036f85459cb9ea8b40b3ff4ee803b8dc0a89ef4824ff6639"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:447f4b150cf9cd3b09ee80c3aabded0bc2a88371db04be554345fed0c05ed9ea"
         },
         "evented": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:2d9b2a2d750dd7b3036f85459cb9ea8b40b3ff4ee803b8dc0a89ef4824ff6639"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:447f4b150cf9cd3b09ee80c3aabded0bc2a88371db04be554345fed0c05ed9ea"
         }
       }
     }

@@ -8,6 +8,7 @@ import { handleSettingsAccountingRequest } from "../../../src/settings-usage-led
 import { openStandaloneSessionAdmission } from "../../../scripts/standalone-session-admission.ts"
 import { standaloneSessionRoutes } from "../../../scripts/standalone-session-routes.ts"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../scripts/standalone-conversation-storage.ts"
+import { standaloneSessionJobs } from "../../../scripts/standalone-session-jobs.ts"
 
 const conversationID = "portable-opencode-conversation"
 const text = "Use CodeMode to read README.md at the current revision, append the verification line, then read it back."
@@ -57,6 +58,9 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
     delivery: { event: event => store.appendEvent(event), count: async () => {}, waitUntil: promise => { void promise } },
   })
   let host = await openHost()
+  // The verifier choreographs the interruption, so only the reopening host
+  // after the pause runs automatic wakes.
+  await host.suspendWakes()
   const route = standaloneSessionRoutes({
     conversationID, apiToken, toolPeer, message: input => host.message(input),
     async activeToolOwner(call) {
@@ -69,12 +73,26 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
   const messageURL = new URL("/api/conversations/" + conversationID + "/messages", server.url)
   const post = () => fetch(messageURL, { method: "POST", headers: { authorization: "Bearer " + apiToken,
     "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error" })
-  const reopen = async () => {
+  const reopen = async (startWakes = false) => {
     await Promise.all([host.close(), readState.close(), settings.close()])
     readState = await openStandaloneConversationStorage(stateDirectory, conversationID)
     store = new ConversationStore(readState.storage)
     settings = await openStandaloneConversationStorage(settingsDirectory, "global")
     host = await openHost()
+    if (!startWakes) await host.suspendWakes()
+  }
+  async function waitForAutomaticSettlement(timeoutMs = 15_000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const state = await store.get()
+      if (state.phase === "idle" && !state.budgetReservation) {
+        // The host also consumes the superseded observation wake left by the
+        // paused settlement before the turn reads as settled.
+        if (!await standaloneSessionJobs(readState.storage).next()) return state
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    throw new Error("automatic wake processing did not settle the turn")
   }
   let first
   return {
@@ -106,6 +124,9 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
         promptIDs, durableTurns: state.turns.length, replayed: replay.replayed }
     },
     async settle(check) {
+      // Quiesce the timer so the interrupted settlement is the only pump;
+      // the next host must recover it automatically.
+      await host.suspendWakes()
       verifyWorkspace = check
       const id = first.turn.id
       await host.observe()
@@ -113,9 +134,10 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
       assert.ok(lostAck && paused.budgetReservation?.dispatched && paused.settlementError, "ambiguous usage acknowledgement retained its owner")
       const original = await settings.transaction(tx => tx.list({ prefix: "usage-source:" }))
       assert.equal(original.size, 1)
-      await reopen()
-      await host.observe()
-      const settled = await store.get()
+      await reopen(true)
+      // No explicit observe: reopening the host must process the durable wake
+      // left by the interrupted settlement on its own.
+      const settled = await waitForAutomaticSettlement()
       assert.equal(settled.budgetReservation, undefined, "budget hold released after terminal usage was confirmed")
       assert.equal(settled.phase, "idle")
       assert.equal(settled.turns.find(turn => turn.id === id)?.state, "completed")
@@ -132,7 +154,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
       const replay = await (await post()).json()
       assert.equal(replay.turn?.state, "completed")
       assert.equal(promptIDs.length, 1)
-      return { turnID: id, lostUsageAcknowledgement: lostAck, sourceRows: sources.size, retirements: retirements.size,
+      return { turnID: id, lostUsageAcknowledgement: lostAck, automaticWakeProcessing: true,
+        sourceRows: sources.size, retirements: retirements.size,
         input: total.input, output: total.output, phase: settled.phase, replayState: replay.turn.state }
     },
     async close() {

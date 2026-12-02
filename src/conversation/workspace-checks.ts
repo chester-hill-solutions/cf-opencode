@@ -2,7 +2,7 @@ import type { ContainerPort } from "../opencode"
 import type { ConversationStore } from "../state"
 import type { TurnRecord } from "../turns"
 import type { ConversationCheckpoints } from "./checkpoints"
-import { archiveMetadata } from "./archive-keys"
+import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes, encryptedLength, encryptTransform } from "../archive-crypto"
 import {
   parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256,
