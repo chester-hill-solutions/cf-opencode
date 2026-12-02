@@ -12,6 +12,16 @@ implemented yet.
 ## Prerequisites
 
 - Docker on the host.
+- A host root the browser uid can write. The container runs as uid `1001`, so
+  the support directory it mounts must be owned by that uid. Run `up` as root
+  (it creates each conversation directory as `1001:1001`) or as uid `1001`
+  itself:
+
+  ```sh
+  sudo install -d -o 1001 -g 1001 -m 0700 /var/lib/aboiteau/browser
+  ```
+
+  Docker Desktop on macOS maps ownership, so a local run works as any user.
 - A digest-pinned `ghcr.io/chester-hill-solutions/crab-headless` image. The
   package is private today; the repository secret `CRAB_HEADLESS_PULL_TOKEN`
   holds a `read:packages` token. Authenticate before pulling:
@@ -58,7 +68,8 @@ bun scripts/browser-host.ts up task-123 \
   --print-env
 ```
 
-The command creates `/var/lib/aboiteau/browser/task-123` (`0700`, uid `1001`),
+The command creates `/var/lib/aboiteau/browser/task-123` (`0700`, uid `1001`
+when `up` runs as root),
 starts one read-only container with only `/data` writable, waits for
 `rust-agent-headless.json`, and prints:
 

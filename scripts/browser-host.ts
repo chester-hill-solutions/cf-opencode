@@ -139,6 +139,7 @@ if (action === "up") {
     } catch (error) {
       await docker(browserStopArgs(spec))
       console.error(error instanceof Error ? error.message : String(error))
+      console.error(`check that ${spec.supportDir} is writable by uid ${spec.uid}, or pass --uid/--gid matching its owner`)
       process.exit(1)
     }
   }
