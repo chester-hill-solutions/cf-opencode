@@ -18,7 +18,6 @@ import { chmodSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import type { Subprocess } from "bun"
 import { BROWSER_TUNNEL_ENV } from "./browser-mcp"
 import { printable } from "./printable"
 
@@ -100,8 +99,10 @@ export type BrowserTunnel = Readonly<{
   stop(): void
 }>
 
+export type TunnelChild = Readonly<{ kill(): void }>
+
 type TunnelDependencies = Readonly<{
-  spawn?: (spec: BrowserTunnelSpec) => Subprocess
+  spawn: (spec: BrowserTunnelSpec) => TunnelChild
   waitMs?: number
   probe?: (port: number) => Promise<boolean>
 }>
@@ -112,10 +113,10 @@ type TunnelDependencies = Readonly<{
  */
 export async function startBrowserTunnel(
   spec: BrowserTunnelSpec,
-  dependencies: TunnelDependencies = {},
+  dependencies: TunnelDependencies,
 ): Promise<BrowserTunnel> {
   writeBrowserTunnelToken(spec)
-  const child = (dependencies.spawn ?? spawnCloudflared)(spec)
+  const child = dependencies.spawn(spec)
   const probe = dependencies.probe ?? probePort
   const ready = await waitForPort(spec.port, dependencies.waitMs ?? DEFAULT_BROWSER_TUNNEL_WAIT_MS, probe)
   if (!ready) {
@@ -125,21 +126,12 @@ export async function startBrowserTunnel(
   return Object.freeze({ spec, stop: () => child.kill() })
 }
 
-function spawnCloudflared(spec: BrowserTunnelSpec): Subprocess {
-  return Bun.spawn([spec.binary, ...spec.args], {
-    env: { ...process.env, ...spec.env },
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
-  })
-}
-
 async function waitForPort(port: number, waitMs: number, probe: (port: number) => Promise<boolean>): Promise<boolean> {
   const deadline = Date.now() + waitMs
   for (;;) {
     if (await probe(port)) return true
     if (Date.now() >= deadline) return false
-    await Bun.sleep(100)
+    await new Promise((resolve) => setTimeout(resolve, 100))
   }
 }
 

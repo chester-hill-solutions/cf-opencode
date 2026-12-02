@@ -759,7 +759,14 @@ async function ensureBrowserTunnel(): Promise<boolean> {
   }
   if (!spec) return true
   try {
-    browserTunnel = await startBrowserTunnel(spec)
+    browserTunnel = await startBrowserTunnel(spec, {
+      spawn: (tunnel) => Bun.spawn([tunnel.binary, ...tunnel.args], {
+        env: { ...process.env, ...tunnel.env },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      }),
+    })
     process.env.CRAB_BROWSER_TCP = `127.0.0.1:${spec.port}`
     process.env.CRAB_BROWSER_TOKEN_FILE = spec.tokenFile
     process.once("exit", () => browserTunnel?.stop())
