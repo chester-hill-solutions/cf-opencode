@@ -1,0 +1,107 @@
+# Secret requests
+
+A way for an agent to ask a human for a credential without the value entering
+chat, a prompt, a log or model context.
+
+The value goes into the [CHS vault](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/vault)
+through a one-time page. The agent receives a receipt with the key name. When it needs to use the
+value, it runs a command with the secret in the environment and reads only the
+redacted output.
+
+## Enabling it
+
+The tool is part of the OpenCode runtime and is off by default. On a machine
+running the standalone host:
+
+```sh
+export SECRET_INTAKE=1
+export VAULT_MASTER_KEY="$(openssl rand -hex 32)"
+# Optional: a tunnel profile or binary other than the default.
+# export OPENTUNNEL_BIN=/usr/local/bin/opentunnel
+```
+
+Install [OpenTunnel](https://opentunnel.xyz) so the page can be published:
+
+```sh
+brew install anomalyco/tap/opentunnel
+opentunnel up
+```
+
+Without the CLI the tool refuses unless `SECRET_INTAKE_LOOPBACK=1` is set, which
+serves a loopback-only URL for same-machine use.
+
+| Variable | Purpose |
+|---|---|
+| `SECRET_INTAKE` | Must be `1`; the plugin is not loaded otherwise. |
+| `VAULT_MASTER_KEY` | 64 hex characters. Required unless `VAULT_MASTER_KEY_FILE` is set. |
+| `VAULT_MASTER_KEY_FILE` | Path to a file holding the master key. |
+| `VAULT_STATE_DIR` | Defaults to `$XDG_STATE_HOME/aboiteau/vault`. |
+| `VAULT_WORKSPACE_ID` | Vault workspace. Defaults to `local`. |
+| `OPENTUNNEL_BIN` | Tunnel binary. Defaults to `opentunnel` on `PATH`. |
+| `SECRET_INTAKE_LOOPBACK` | `1` permits a loopback URL when no tunnel is available. |
+| `SECRET_INTAKE_TTL_SECONDS` | Link lifetime, 60–3600. Defaults to 600. |
+| `SECRET_INTAKE_APP` | Name shown on the page. Defaults to `OpenCode`. |
+
+The master key is the root of trust. Keep it in a secret manager and inject it;
+`VAULT_MASTER_KEY_FILE` is for hosts that cannot inject an environment variable.
+
+## Flow
+
+1. `request_secret` creates a pending request for one key.
+2. The tool starts a loopback page, adds a random OpenTunnel route, and returns
+   `{ requestID, url, expiresAt }`. The URL is a capability, not a secret; the
+   agent shows it to the user.
+3. The user opens the page and submits the value. The page writes it through
+   `Vault.setSecret` and shows only a confirmation.
+4. `secret_request_status` waits for the submission and returns
+   `{ status: "received", key, receivedAt }`. The value is not in the response.
+5. `run_with_secret` reads the stored values and runs one `/bin/sh -c` command
+   with a minimal environment plus the requested variables. Occurrences of each
+   value in stdout and stderr are replaced with `[secret:NAME]` before the agent
+   sees them.
+
+The tunnel route is removed and the local server stops shortly after the
+request settles or expires. `request_secret` waits up to 20 seconds for the
+public route to answer before returning, because a new route can reset while the
+bridge applies it. The first tunnel on a machine can still take up to a minute
+to issue its certificate.
+
+## Security properties
+
+- The request id and form token are independent 256-bit values. The link is
+  single-use, expires, and is burned after eight failed submissions.
+- Pages send `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, a
+  frame-denying CSP, no script, and no third-party resources.
+- Submissions must be `application/x-www-form-urlencoded`; the handler refuses
+  a browser request that reports `Sec-Fetch-Site: cross-site`.
+- The intake has write-only vault access. It cannot read a value, and the
+  receipt contains no value or fingerprint of one.
+- The local vault file is `0600` in a `0700` directory, is written atomically,
+  and refuses to parse as empty if it is corrupt.
+- `run_with_secret` does not pass the host's credential environment; it builds
+  `PATH`, `HOME`, `TMPDIR`, `LANG` and the requested secrets only.
+
+## Limits
+
+- This is a local-host capability. The hosted Worker has no local process to
+  tunnel, and a hosted intake belongs on the authenticated Work route instead.
+- The agent still chooses which secrets a command receives. The tool prevents
+  the value from entering context; it does not decide whether the command is
+  authorized to use it.
+- A tunnel URL is a bearer capability while it is open. Anyone with the link can
+  submit a value or cancel the request, but cannot read the stored secret.
+- Output redaction is exact-value replacement. A command that transforms the
+  secret (hashing, encoding, truncating) can still print a derived value.
+- An abrupt host exit can leave a tunnel route pointing at a dead port until it
+  is removed with `opentunnel route list` / `opentunnel route remove <name>`.
+
+## Verification
+
+- The vault package's `src/intake.test.ts` covers headers, one-time use,
+  expiry, wrong-token burn, cross-site refusal, cancellation, write failure,
+  size and concurrency bounds. Run it in the CHS monorepo with
+  `bun test packages/vault/src`.
+- `runtime/opencode/secret-request/*.test.ts` covers the local vault file,
+  encrypted round trip and file modes, the request/status flow with a fake
+  tunnel, route cleanup, and command injection plus redaction. Run it here with
+  `bun run --cwd runtime/opencode test`.

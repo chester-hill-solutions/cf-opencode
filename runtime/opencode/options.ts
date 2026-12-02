@@ -81,16 +81,18 @@ function pluginModes(env: RuntimeEnvironment) {
     investigation: env.HARNESS_FEEDBACK_AGENT === "1",
     inspection: env.WORKSPACE === "/workspace",
     capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN),
+    secrets: env.SECRET_INTAKE === "1" && Boolean(env.VAULT_MASTER_KEY || env.VAULT_MASTER_KEY_FILE),
   }
 }
 
 function configContent(env: RuntimeEnvironment): string | undefined {
-  const { reporting, investigation, inspection, capabilities } = pluginModes(env)
+  const { reporting, investigation, inspection, capabilities, secrets } = pluginModes(env)
   // The feedback investigator stays narrow: no browser, no shell.
   const browser = !investigation && browserMcpConfigured(env)
-  if (!reporting && !investigation && !inspection && !capabilities && !browser) return env.OPENCODE_CONFIG_CONTENT
+  const enabled = { reporting, investigation, inspection, capabilities, secrets }
+  if (!Object.values(enabled).some(Boolean) && !browser) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
-  const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, browser }) }
+  const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, secrets, browser }) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
@@ -121,13 +123,14 @@ function mergeProjectConfig(paths: RuntimePaths, content: string): void {
   } catch { return }
 }
 
-function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; browser: boolean }) {
+function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; secrets: boolean; browser: boolean }) {
   const plugins = [...(existing ?? [])]
   // OpenCode imports each entry as a module; a directory is not importable, and
   // a failed reload leaves the runtime with no provider catalogue at all.
   if (modes.inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
   if (modes.reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
   if (modes.capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities/server.ts", import.meta.url)))
+  if (modes.secrets) plugins.push(fileURLToPath(new URL("secret-request/server.ts", import.meta.url)))
   if (modes.browser) plugins.push(fileURLToPath(new URL("crab-browser/server.ts", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }

@@ -6,7 +6,7 @@
       "name": "opencode-slack-workers",
       "dependencies": {
         "@aboiteau/ui": "workspace:*",
-        "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.5.1.tgz",
+        "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.7.0.tgz",
         "@modelcontextprotocol/sdk": "1.32.2",
         "@modelcontextprotocol/server": "2.4.0",
         "@opencode/client": "2.4.2",
@@ -132,7 +132,7 @@
 
     "@chester-hill-solutions/ratchet-strap": ["@chester-hill-solutions/ratchet-strap@./tools/vendor/chester-hill-solutions-ratchet-strap-0.7.3.tgz", { "bin": { "ratchet-strap": "./dist/cli.js" } }, "sha512-DljtMfyNmMlT9DB5y8l+h8sQYqzvbc92Ojaiqyycflu8oG3XXCwhz3dDwRZvcwzR7TpHLLqCynN/L5oF/+Zmcw=="],
 
-    "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.5.1.tgz", { "dependencies": { "@opentelemetry/api": "1.9.0" }, "peerDependencies": { "drizzle-orm": "^0.45.0" }, "optionalPeers": ["drizzle-orm"] }, "sha512-LV+zQNmYgam19vIuz1NXN2JXOJmJxTrGflJbdB6/Hpce6BbQEh0uVOn94IeMwE0jz11AdzT9JP4ofJdOt7Y90g=="],
+    "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.7.0.tgz", { "dependencies": { "@opentelemetry/api": "1.9.0" }, "peerDependencies": { "drizzle-orm": "^0.45.0" }, "optionalPeers": ["drizzle-orm"] }, "sha512-QwrhRxiAtkD+3yiJnWuyDxSrp2xRHgrE4FTlVX/I1BWZqItQf1TBPFla6479rXsnCfeGHdHGsrBK0a5qzu3jtA=="],
 
     "@cloudflare/kv-asset-handler": ["@cloudflare/kv-asset-handler@0.5.1", "", {}, "sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww=="],
 

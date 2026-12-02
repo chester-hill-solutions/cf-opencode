@@ -9,5 +9,5 @@
     "types": ["bun", "node"],
     "allowImportingTsExtensions": true
   },
-  "include": ["server.ts", "options.ts", "options.test.ts", "archive-probe.ts", "harness-feedback/server.ts", "repository-inspection/**/*.ts", "crab-browser/**/*.ts"]
+  "include": ["server.ts", "options.ts", "options.test.ts", "archive-probe.ts", "harness-feedback/server.ts", "repository-inspection/**/*.ts", "crab-browser/**/*.ts", "secret-request/**/*.ts"]
 }
