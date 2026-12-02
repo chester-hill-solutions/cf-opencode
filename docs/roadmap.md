@@ -218,11 +218,12 @@ For November 23 workspace and Review qualification, see §5.7 and the
 
 ### 4.1 What is verified
 
-- **Current local baseline, December 2.** The combined `bun run ci:local`
-  passed 824 core and tooling tests, 16 OpenCode runtime tests and 697 Worker
-  tests. The lint and strict-type checks found no new debt, and the file-size
-  check found no growth. This closes E21 for the tested source. Native amd64
-  image smoke, staged upgrade and rollback remain on R0-1.
+- **Current local baseline, December 2 (reconciled candidate `0e90374`).** The
+  combined `bun run ci:local` passed 952 core and tooling tests, 18 OpenCode
+  runtime tests and 767 Worker tests. The lint and strict-type checks found no
+  new debt, and the file-size check found no growth. This closes E21 for the
+  tested source. Native amd64 image smoke, staged upgrade and rollback remain
+  on R0-1.
   [Combined local gate](evidence/hybrid-local-gate-2026-12-02.json).
 
 - **December 1 local baseline** (2026-12-01, working tree based on `28edaf3`,
@@ -1208,11 +1209,13 @@ returned the original turn on replay. [Actionable Status](evidence/workspace-act
 [Daily run](evidence/workspace-daily-run-codex-live-2026-11-23.md) ·
 [CLI submission](#cli-work-submission) · [Automation evidence](#agent-automations).
 
-**Current local candidate.** On December 2 the combined gate passed all
-1,634 tests, including per-turn VM usage accounting, revoked writer recovery,
-importer setup, native write grants, private Git import and scoped file access. The four
-public native-writer workflows have a separate machine-start record below. Rerun
-the combined gate when the candidate changes.
+**Current local candidate.** On December 2 the reconciled candidate
+(`0e90374`, merge of current main) passed the combined gate with all 1,737
+tests, including per-turn VM usage accounting, revoked writer recovery,
+importer setup, native write grants, private Git import, scoped file access
+and automatic standalone wake processing. The four public native-writer
+workflows have a separate machine-start record below. Rerun the combined gate
+when the candidate changes.
 The native image and staged upgrade and rollback require their own
 receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
 
@@ -1963,7 +1966,7 @@ changes and records which release criteria the checks cover.
 
 Ship Aboiteau as a provider-agnostic hybrid coding system. Let a developer inspect and edit a repo, run a native check and read its verified result in one OpenCode session. Run the harness, bounded CodeMode and supported file, API and WebAssembly operations with zero task VMs. Start a VM only for native work, release it and continue the session.
 
-Resume from docs/roadmap.md. The macOS product route recovered one turn and prompt after restart and settled a lost usage acknowledgement once. Linux passed the fixture edit/restart. Reconcile with main, prove automatic recovery on restart and run the product route on both hosts at the same revision.
+Resume from docs/roadmap.md. Both product routes and automatic wake processing now pass on macOS and Linux at the same revision. Linux also passed the fixture edit/restart. Continue to the native collector, interrupted machine ownership, pricing, and whole-system installation, upgrade and rollback.
 
 1. Run one OpenCode loop under Aboiteau’s authority. Reuse the message and budget paths, pinned dependencies and a deterministic test provider. Bind calls and jobs to the persisted turn and reservation. Preserve grants, credential isolation, network rules and usage ownership across the VM handoff. Replay an ordinary message key after restart. Verify one turn, prompt and settlement from durable events.
 

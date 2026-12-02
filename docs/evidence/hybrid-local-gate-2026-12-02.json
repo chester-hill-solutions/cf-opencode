@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "date": "2026-12-02",
   "result": "passed",
-  "command": "env -i PATH=/Users/ladmin/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin TMPDIR=/private/tmp HOME=/private/tmp/aboiteau-native-meter-confirm-a4nruhwb/empty-home VITEST_MAX_WORKERS=2 WRANGLER_SEND_METRICS=false BUN_CONFIG_MAX_CONCURRENCY=2 BUN_INSTALL_CACHE_DIR=/private/tmp/aboiteau-light-harness.6eqQW4/cache bun run ci:local",
-  "scope": "Combined full local CI gate on the frozen working tree with explicit loopback access for local fixtures. Dedicated VM runs, their pinned inputs, public conversation runs, and Stow persistence qualification have separate receipts.",
+  "command": "bun run ci:local",
+  "scope": "Combined full local CI gate on the reconciled candidate after merging origin/main and adding automatic standalone wake processing. Dedicated VM runs, their pinned inputs, public conversation runs, and Stow persistence qualification have separate receipts.",
   "hostedServices": false,
   "log": {
-    "path": "/private/tmp/aboiteau-native-meter-confirm-a4nruhwb/ci.log",
-    "sha256": "e8fe3a5af12adbb183374232a3a12ab302c3e599c300f296dfa4de74f4083e2f"
+    "path": "/tmp/ci-final.log",
+    "sha256": "365e7673964a776578d371497feb0dda67f304d574d1fb2dc3bff071bba8fbb4"
   },
   "checks": {
     "config": "passed",
@@ -23,27 +23,27 @@
   },
   "tests": {
     "bun": {
-      "passed": 871,
+      "passed": 952,
       "failed": 0,
-      "files": 113
+      "files": 130
     },
     "runtime": {
-      "passed": 16,
+      "passed": 18,
       "failed": 0,
       "files": 3
     },
     "vitest": {
-      "passed": 747,
+      "passed": 767,
       "failed": 0,
-      "files": 111
+      "files": 114
     },
-    "totalPassed": 1634,
+    "totalPassed": 1737,
     "totalFailed": 0
   },
   "candidateSpecificFailure": null,
   "source": {
-    "baseCommit": "28edaf389062e6765b169bdf6a766003b5d91e80",
-    "workingTree": true,
+    "baseCommit": "0e90374ac950d7aeee43ad7d034eb2c890d02aaf",
+    "workingTree": false,
     "pathspecs": [
       "src",
       "test",
@@ -80,187 +80,9 @@
       "workspace-sync.ts",
       "scripts/serve-workspace-import.ts"
     ],
-    "files": 794,
-    "sha256": "8ea27d1d5532c8e8daae5943dd33783b6ed09090f6a3225cc7c1092baa3a1695",
+    "files": 857,
+    "sha256": "efe9e53e4e5e73d2396f5f75bb24fa6ea2a34d9c8b73eb022d413a2c58a1e665",
     "algorithm": "Sort distinct present paths from git ls-files -co --exclude-standard by path bytes. For each path append path, NUL, lowercase hex SHA-256 of file bytes, and LF. For symlinks hash the link target string. Hash the concatenation with SHA-256.",
     "identicalBeforeAndAfterGate": true
-  },
-  "previousPassingCandidate": {
-    "log": {
-      "path": "/private/tmp/aboiteau-hybrid-final-gate-th4aapp8/ci.log",
-      "sha256": "7972a99a419696744e261146ec740574ccd7f456e888e3d7dfa20087f52d935d"
-    },
-    "tests": {
-      "bun": {
-        "passed": 871,
-        "failed": 0,
-        "files": 113
-      },
-      "runtime": {
-        "passed": 16,
-        "failed": 0,
-        "files": 3
-      },
-      "vitest": {
-        "passed": 736,
-        "failed": 0,
-        "files": 110
-      },
-      "totalPassed": 1623,
-      "totalFailed": 0
-    },
-    "sourceSHA256": "5ae333850d2d0e822268f522d2e888890134a65d0fb3e65f3979c0b3991f6704",
-    "sourceFiles": 791
-  },
-  "history": [
-    {
-      "label": "Earlier passing local candidate",
-      "log": {
-        "path": "/private/tmp/aboiteau-ci-local-final-20261202.RRxz7C",
-        "sha256": "156e684fd06b4a3853a53d8a3bd03f84be94c462903bd5ad2729eca40c292c85"
-      },
-      "tests": {
-        "bun": {
-          "passed": 870,
-          "failed": 0,
-          "files": 113
-        },
-        "runtime": {
-          "passed": 16,
-          "failed": 0,
-          "files": 3
-        },
-        "vitest": {
-          "passed": 733,
-          "failed": 0,
-          "files": 110
-        },
-        "totalPassed": 1619,
-        "totalFailed": 0
-      },
-      "sourceSHA256": "4535a7717e1d72c15e8f364298469705884889ecde964a5dcc0cea4a7da88111",
-      "sourceFiles": 788
-    },
-    {
-      "label": "Earlier passing local candidate",
-      "log": {
-        "path": "/private/tmp/aboiteau-hybrid-local-final8-2026-12-02.log",
-        "sha256": "8d707bace2c29665d93b5cf00b9dec78b6fd3bffa096ab09412a5e43d17f90bc"
-      },
-      "tests": {
-        "bun": {
-          "passed": 866,
-          "failed": 0,
-          "files": 112
-        },
-        "runtime": {
-          "passed": 16,
-          "failed": 0,
-          "files": 3
-        },
-        "vitest": {
-          "passed": 717,
-          "failed": 0,
-          "files": 107
-        },
-        "totalPassed": 1599,
-        "totalFailed": 0
-      },
-      "sourceSHA256": "d2785d99e94b164db85c88b656e19e22d391dd592294f282bead0bf2889f05e3",
-      "sourceFiles": 772
-    },
-    {
-      "label": "Previous passing candidate retained from prior final receipt",
-      "log": {
-        "path": "/private/tmp/aboiteau-integrated-ci-release-final-2-2026-12-02.log",
-        "sha256": "3833254af1a542b90ccec1fe893bddb27d09f238a30c397a5de9a8dbeaef3114"
-      },
-      "tests": {
-        "bun": {
-          "passed": 852,
-          "failed": 0,
-          "files": 109
-        },
-        "runtime": {
-          "passed": 16,
-          "failed": 0,
-          "files": 3
-        },
-        "vitest": {
-          "passed": 713,
-          "failed": 0,
-          "files": 106
-        },
-        "totalPassed": 1581,
-        "totalFailed": 0
-      },
-      "sourceSHA256": "7e9354856387c67cf441f0731582aef849c9e711b8565e7eab649bc6ad356f7c",
-      "sourceFiles": 748
-    },
-    {
-      "label": "Previous passing candidate retained from earlier receipt",
-      "log": {
-        "path": "/private/tmp/aboiteau-integrated-ci-final-loopback-2026-12-02.log",
-        "sha256": "0d885b1dc9091d7d75082ae0467af44fb1da95449bf60b7a48ad85e6f09f7a76"
-      },
-      "tests": {
-        "bun": {
-          "passed": 849,
-          "failed": 0,
-          "files": 108
-        },
-        "runtime": {
-          "passed": 16,
-          "failed": 0,
-          "files": 3
-        },
-        "vitest": {
-          "passed": 712,
-          "failed": 0,
-          "files": 106
-        },
-        "totalPassed": 1577,
-        "totalFailed": 0
-      },
-      "sourceSHA256": "7728911237ccbbb19aaa17d429618ae8e1c2514d17aa1053e9cbf44b5bf86dc5",
-      "sourceFiles": 703
-    },
-    {
-      "label": "Earlier passing candidate retained from previous receipt",
-      "log": {
-        "path": "/private/tmp/aboiteau-integrated-ci-2026-12-02.log",
-        "sha256": "ff086a85182964f200bc0155828e0df0274563009914be73cbd33015353d5b7d"
-      },
-      "tests": {
-        "bun": {
-          "passed": 824,
-          "failed": 0,
-          "files": 106
-        },
-        "runtime": {
-          "passed": 16,
-          "failed": 0,
-          "files": 3
-        },
-        "vitest": {
-          "passed": 697,
-          "failed": 0,
-          "files": 104
-        },
-        "totalPassed": 1537,
-        "totalFailed": 0
-      },
-      "sourceSHA256": "d48aee97df6971b09380151bd26acab76f1cf9f81d51e3f283c80d0a8219e737",
-      "sourceFiles": 689
-    }
-  ],
-  "sameCandidateRetry": {
-    "previousLog": {
-      "path": "/private/tmp/aboiteau-native-meter-gate-vh9td8xs/ci.log",
-      "sha256": "ce3c061fe44a2cccf15fca596a90f9282b3a6b8632b0b60e828742b26225aebe"
-    },
-    "sourceSHA256": "8ea27d1d5532c8e8daae5943dd33783b6ed09090f6a3225cc7c1092baa3a1695",
-    "failedTest": "trusted workspace repository materialization > sync preserves work across dirty, stale, divergent and local-ahead checkouts",
-    "observation": "The Git fixture exceeded its five-second test timeout. The next full suite passed on identical source with the same timeout."
   }
 }
