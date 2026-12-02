@@ -8,10 +8,10 @@ through a one-time page. The agent receives a receipt with the key name. When it
 value, it runs a command with the secret in the environment and reads only the
 redacted output.
 
-The page handler lives in the dependency-free
-`@chester-hill-solutions/vault/request` entry point. It imports nothing: it
-defines a write-only `setSecret` port and an optional audit callback, so the
-same page can front another credential store.
+The page handler lives in `@chester-hill-solutions/vault/request`. It has no
+Vault storage imports: it defines a write-only `setSecret` port and an optional
+audit callback, and records one `vault.secret_request` span, so the same page
+can front another credential store.
 
 ## Enabling it
 
