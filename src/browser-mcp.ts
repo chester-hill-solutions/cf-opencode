@@ -4,8 +4,11 @@
  *
  * The browser is not part of the harness image and not a Worker binding: an
  * operator provisions one crab-headless instance per conversation and exports
- * the four values below. The `crab-browser` plugin turns them into a local MCP
- * server entry at runtime, and `crab-mcp` connects to that instance.
+ * the four values below. Headless is the default; `--headed` runs the same
+ * service on Xvfb. Support-directory attachment requires the browser and
+ * `crab-mcp` to share one numeric uid; use the authenticated TCP bridge when
+ * there is no shared filesystem. The `crab-browser` plugin turns them into a
+ * local MCP server entry at runtime, and `crab-mcp` connects to that instance.
  *
  * This module is pure so both the Worker-side control server and the container
  * runtime can import it; the runtime plugin validates paths and permissions.

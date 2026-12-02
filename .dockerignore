@@ -8,6 +8,9 @@ node_modules
 .env.*
 .dev.vars
 .dev.vars.*
+.crab-browser
+vendor/crab-mcp/crab-mcp.sha256
+vendor/crab-mcp/crab-mcp.version
 **/.env
 **/.env.*
 **/.dev.vars
