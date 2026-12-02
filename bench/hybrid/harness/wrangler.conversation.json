@@ -1,0 +1,26 @@
+{
+  "name": "aboiteau-local-conversation-proof",
+  "main": "conversation-entry.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "API_TOKEN": "local-conversation-fixture-token",
+    "OPENCODE_MODEL": "aboiteau-fixture/receipt-reader",
+    "POLL_SECONDS": "2",
+    "IDLE_CLOSE_SECONDS": "300"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CONVERSATION", "class_name": "ConversationFixture" },
+      { "name": "SETTINGS", "class_name": "Settings" },
+      { "name": "WORKSPACE", "class_name": "Workspace", "script_name": "aboiteau-local-stow-proof" }
+    ]
+  },
+  "r2_buckets": [
+    { "binding": "CHECKPOINTS", "bucket_name": "aboiteau-local-conversation-checkpoints" }
+  ],
+  "exports": {
+    "ConversationFixture": { "type": "durable-object", "storage": "sqlite" },
+    "Settings": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

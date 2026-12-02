@@ -1,6 +1,7 @@
 node_modules/
 .wrangler/
 .dev.vars
+.cache/alert-forward.json
 .env
 *.log
 .DS_Store

@@ -1,0 +1,8 @@
+{
+  "name": "aboiteau-local-stow-proof",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-27",
+  "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }] },
+  "exports": { "Workspace": { "type": "durable-object", "storage": "sqlite" } },
+  "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "aboiteau-local-stow-proof" }]
+}

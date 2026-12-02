@@ -1,8 +1,13 @@
 import { chunkText } from "../adapters/slack"
+import type { ConversationEvent } from "../events"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"
 import { hasVerifiedStop, isTerminalTurn, turnByID, type TurnRecord } from "../turns"
 
 const PREFIX = "finalReply:"
+const BACKLOG_REFUSAL = "finalReplyBacklog"
+const MAX_REPLY_BYTES = 96 * 1024
+const MAX_PENDING_REPLIES = 20
+const OVERSIZED_REPLY = "The full reply is too large for Slack. Open this turn in Work to read the retained reply."
 interface FinalReply {
   schemaVersion: 1; id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
   turnID?: string
@@ -13,12 +18,13 @@ interface Options {
   storage: DurableObjectStorage; store: ConversationStore
   schedule(at: number): Promise<void>
   send(target: SlackTarget, text: string): Promise<void>
+  reportBacklog(event: Extract<ConversationEvent, { type: "error" }>): Promise<void>
 }
 function parse(value: unknown): FinalReply {
   const row = value as FinalReply
   if (!row || row.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(row.id) || typeof row.sessionID !== "string" ||
     !row.target || typeof row.target.channel !== "string" || (row.target.replyTs !== undefined && typeof row.target.replyTs !== "string") ||
-    typeof row.text !== "string" || new TextEncoder().encode(row.text).byteLength > 96 * 1024 || !["pending", "delivered"].includes(row.status) ||
+    typeof row.text !== "string" || new TextEncoder().encode(row.text).byteLength > MAX_REPLY_BYTES || !["pending", "delivered"].includes(row.status) ||
     !Number.isSafeInteger(row.nextChunk) || row.nextChunk < 0 || !Number.isSafeInteger(row.attempts) || row.attempts < 0 ||
     !Number.isSafeInteger(row.nextAttemptAt) || !Number.isSafeInteger(row.createdAt) ||
     (row.runStartedAt !== null && !Number.isFinite(row.runStartedAt)) || (row.turnBaseline !== null && typeof row.turnBaseline !== "string") ||
@@ -53,28 +59,40 @@ export class ConversationFinalReplies {
     const times = (await this.rows()).filter(row => row.status === "pending").map(row => row.nextAttemptAt)
     return times.length ? Math.min(...times) : undefined
   }
+
+  private async resumePrepared(row: FinalReply, text: string, target: SlackTarget): Promise<void> {
+    if (row.text !== text || JSON.stringify(row.target) !== JSON.stringify(target)) {
+      throw new Error("Final reply identity changed")
+    }
+    if (row.status === "pending") await this.options.schedule(row.nextAttemptAt)
+  }
+
   async prepare(state: ConversationState, text: string, assistantID?: string): Promise<void> {
     if (!text || !state.slack || !state.sessionID) return
     const target = { ...state.slack }
-    if (new TextEncoder().encode(text).byteLength > 96 * 1024) throw new Error("Final reply exceeds durable delivery limit")
+    const deliveryText = new TextEncoder().encode(text).byteLength > MAX_REPLY_BYTES ? OVERSIZED_REPLY : text
     const owner = { sessionID: state.sessionID, runStartedAt: state.runStartedAt ?? null, turnBaseline: state.turnBaseline ?? null }
     const id = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([owner, assistantID ?? null]))))].map(byte => byte.toString(16).padStart(2, "0")).join("")
     await this.options.storage.transaction(async txn => {
       if (!sameOwner(await this.options.store.get(), owner)) throw new Error("Final reply belongs to a stale turn")
       const prior = await txn.get(PREFIX + id)
-      if (prior) {
-        const row = parse(prior)
-        if (row.text !== text || JSON.stringify(row.target) !== JSON.stringify(state.slack)) throw new Error("Final reply identity changed")
-        if (row.status === "pending") await this.options.schedule(row.nextAttemptAt)
+      if (prior) return this.resumePrepared(parse(prior), deliveryText, target)
+      // Only the active settlement can retry this refusal. Older outcomes remain in the event log.
+      if (await txn.get<string>(BACKLOG_REFUSAL) === id) return
+      const rows = await this.rows()
+      if (rows.filter(row => row.status === "pending").length >= MAX_PENDING_REPLIES) {
+        await this.options.reportBacklog({
+          type: "error", turnID: state.turnID,
+          message: "The Slack delivery backlog is full. Open this turn in Work to read the retained reply.",
+        })
+        await txn.put(BACKLOG_REFUSAL, id)
         return
       }
-      const rows = await this.rows()
-      if (rows.filter(row => row.status === "pending").length >= 20) throw new Error("Final reply delivery backlog requires operator attention")
       // Keep bounded recent acknowledgements; never prune unacknowledged replies.
       for (const old of rows.filter(row => row.status === "delivered").sort((a, b) => b.createdAt - a.createdAt).slice(19)) await txn.delete(PREFIX + old.id)
       const row: FinalReply = { schemaVersion: 1, id, ...owner, turnID: state.turnID,
         reservationID: state.budgetReservation?.reservationID ?? null, reservationDate: state.budgetReservation?.date ?? null,
-        target, text, status: "pending", nextChunk: 0, attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
+        target, text: deliveryText, status: "pending", nextChunk: 0, attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
       await txn.put(PREFIX + id, row)
       // The wake is durable before releasing accounting ownership. It waits for
       // the matching hold to clear, including a crash immediately after release.
@@ -133,5 +151,8 @@ export class ConversationFinalReplies {
     await this.options.storage.put(PREFIX + row.id, next)
     return next
   }
-  async clear(): Promise<void> { for (const key of (await this.options.storage.list({ prefix: PREFIX })).keys()) await this.options.storage.delete(key) }
+  async clear(): Promise<void> {
+    await this.options.storage.delete(BACKLOG_REFUSAL)
+    for (const key of (await this.options.storage.list({ prefix: PREFIX })).keys()) await this.options.storage.delete(key)
+  }
 }

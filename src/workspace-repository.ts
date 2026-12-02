@@ -19,6 +19,15 @@ export interface WorkspaceRepositoryReceipt extends WorkspaceRepositoryBinding {
   baseCommit: string
 }
 
+export interface WorkspaceRepositoryImportIdentity {
+  schemaVersion: 1
+  bindingID: string
+  revisionID: string
+  commit: string
+  tree: string
+  snapshotSHA256: string
+}
+
 export class WorkspaceRepositoryValidationError extends Error {
   readonly code = "INVALID_WORKSPACE_REPOSITORY"
   constructor() {
@@ -33,6 +42,15 @@ export class WorkspaceRepositoryConflictError extends Error {
   constructor(readonly detail?: string) {
     super("Workspace repository binding conflicts with existing workspace state.")
     this.name = "WorkspaceRepositoryConflictError"
+  }
+}
+
+/** A trusted import may have committed despite a lost or unavailable acknowledgement. */
+export class WorkspaceRepositoryImportUnavailableError extends Error {
+  readonly code = "WORKSPACE_REPOSITORY_IMPORT_UNAVAILABLE"
+  constructor() {
+    super("Trusted workspace repository import is unavailable; retry the same selection.")
+    this.name = "WorkspaceRepositoryImportUnavailableError"
   }
 }
 
@@ -53,6 +71,7 @@ export async function repositoryConflictFrom(response: Response): Promise<Worksp
 
 const selectionFields = ["repository", "baseBranch", "workingBranch"]
 const bindingFields = [...selectionFields, "schemaVersion", "bindingID", "status", "baseCommit"]
+const importIdentityFields = ["schemaVersion", "bindingID", "revisionID", "commit", "tree", "snapshotSHA256"]
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
@@ -111,4 +130,30 @@ export function parseWorkspaceRepositoryReceipt(value: unknown): WorkspaceReposi
   const binding = parseWorkspaceRepositoryBinding(value)
   if (binding.status !== "bound" || binding.baseCommit === null) throw new WorkspaceRepositoryValidationError()
   return { ...binding, status: "bound", baseCommit: binding.baseCommit }
+}
+
+export function parseWorkspaceRepositoryImportIdentity(value: unknown): WorkspaceRepositoryImportIdentity {
+  const record = fields(value, importIdentityFields)
+  if (!validImportIdentityFields(record)) {
+    throw new WorkspaceRepositoryValidationError()
+  }
+  return {
+    schemaVersion: 1, bindingID: record.bindingID, revisionID: record.revisionID,
+    commit: record.commit, tree: record.tree, snapshotSHA256: record.snapshotSHA256,
+  }
+}
+
+function validImportIdentityFields(record: Record<string, unknown>): record is Record<string, unknown> & WorkspaceRepositoryImportIdentity {
+  return validImportIDs(record) && validImportDigests(record)
+}
+
+function validImportIDs(record: Record<string, unknown>): boolean {
+  return record.schemaVersion === 1 && typeof record.bindingID === "string" && uuid.test(record.bindingID) &&
+    typeof record.revisionID === "string" && uuid.test(record.revisionID)
+}
+
+function validImportDigests(record: Record<string, unknown>): boolean {
+  return typeof record.commit === "string" && commit.test(record.commit) &&
+    typeof record.tree === "string" && commit.test(record.tree) &&
+    typeof record.snapshotSHA256 === "string" && /^[0-9a-f]{64}$/.test(record.snapshotSHA256)
 }

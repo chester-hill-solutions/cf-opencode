@@ -6,7 +6,7 @@ import { ConversationStore } from "../src/state"
 import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../src/workspace-check"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
-import { readWorkspaceCheckBytes } from "../src/conversation/workspace-checks"
+import { readWorkspaceCheckBytes, type WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 import type { ContainerPort } from "../src/opencode"
@@ -30,7 +30,14 @@ function internal(instance: Conversation) {
     checkpoints: { captureOwned(): Promise<boolean> }
     env: { VAULT_MASTER_KEY?: string; ALLOW_PLAINTEXT_ARCHIVES?: string }
     controlPlane: { token(): Promise<string> }
-    workspaceChecks: { options: { bucket: R2Bucket }; exported(intent: WorkspaceCheckIntent, source: unknown): Promise<WorkspaceCheckIntent> }
+    workspaceChecks: {
+      options: { bucket: R2Bucket; embeddedBlocked?(): Promise<boolean>; embeddedSource?: { snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>; head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }> }; isWarm(): boolean; useWarmRuntime<T>(operation: () => Promise<T>): Promise<T> }
+      exportForTurn(request: WorkspaceCheckRequest, owner: WorkspaceCheckTurnOwner): Promise<WorkspaceCheckIntent>
+      turnOwner(requestID: string): Promise<WorkspaceCheckTurnOwner | undefined>
+      assertTurnOwner(owner: WorkspaceCheckTurnOwner, expectedBinding?: WorkspaceCheckIntent["binding"]): Promise<void>
+      freshness(intent: WorkspaceCheckIntent): Promise<Response>
+      exported(intent: WorkspaceCheckIntent, source: unknown): Promise<WorkspaceCheckIntent>
+    }
   }
 }
 
@@ -104,6 +111,121 @@ beforeEach(async () => {
 })
 
 describe("immutable workspace check exports", () => {
+  it("exports embedded sources for the dispatched turn without VM use and fences revision identity", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("checks-embedded-turn"), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const turnID = `turn_${crypto.randomUUID()}`, sessionID = "ses_embedded_fixture", operationID = crypto.randomUUID()
+      const owner: WorkspaceCheckTurnOwner = { turnID, sessionID, operationID, revisionID: crypto.randomUUID() }
+      await f.store.patch({ phase: "running", turnID, sessionID, budgetReservation: { reservationID: operationID, dispatched: true },
+        turns: [{ id: turnID, state: "running", acceptedAt: Date.now(), startedAt: Date.now(), sessionID, reservationID: operationID,
+          delivery: "queue", digest: "d".repeat(32) }] })
+      let revisionID = owner.revisionID, snapshots = 0
+      let warmRuntimeCalls = 0
+      const checks = internal(instance).workspaceChecks
+      checks.options.isWarm = () => false
+      checks.options.useWarmRuntime = async () => { warmRuntimeCalls++; throw new Error("embedded export entered VM runtime") }
+      checks.options.embeddedBlocked = async () => false
+      checks.options.embeddedSource = {
+        async snapshot(selected, binding) { snapshots++; expect(selected).toBe(owner.revisionID); expect(binding).toEqual(f.binding); return f.snapshot },
+        async head(binding) { expect(binding).toEqual(f.binding); return { revisionID, commit: f.snapshot.commit, tree: f.snapshot.tree } },
+      }
+      const intent = await checks.exportForTurn(f.request, owner)
+      expect(intent.status).toBe("exported")
+      expect(snapshots).toBe(1)
+      expect(f.calls).toEqual([])
+      expect(await checks.turnOwner(f.request.requestID)).toEqual(owner)
+      await checks.assertTurnOwner(owner)
+      expect((await checks.exportForTurn(f.request, owner)).source).toEqual(intent.source)
+      expect(snapshots).toBe(1)
+      const foreign = { ...owner, operationID: crypto.randomUUID() }
+      await expect(checks.exportForTurn(f.request, foreign)).rejects.toThrow()
+      expect((await create(instance, f.request)).status).toBe(409)
+      const current = await checks.freshness(intent)
+      expect(await current.json()).toMatchObject({ status: "current", observedCommitOID: f.snapshot.commit })
+      const embeddedSource = checks.options.embeddedSource
+      checks.options.embeddedSource = undefined
+      const unavailable = await checks.freshness(intent)
+      expect(await unavailable.json()).toMatchObject({ status: "unknown", observedCommitOID: null, observedTreeOID: null })
+      checks.options.embeddedSource = embeddedSource
+      expect(warmRuntimeCalls).toBe(0)
+      revisionID = crypto.randomUUID()
+      const stale = await checks.freshness(intent)
+      expect(await stale.json()).toMatchObject({ status: "stale", observedCommitOID: f.snapshot.commit, observedTreeOID: f.snapshot.tree })
+      await checks.assertTurnOwner(owner)
+      await expect(checks.assertTurnOwner(owner, { ...f.binding, bindingID: crypto.randomUUID() })).rejects.toThrow()
+      await f.store.patch({ turns: [{ id: turnID, state: "running", acceptedAt: Date.now(), startedAt: Date.now(), sessionID, reservationID: operationID,
+        delivery: "queue", digest: "d".repeat(32), cancellation: { requested: true, observedStop: false, settled: false } }] })
+      await expect(checks.assertTurnOwner(owner)).rejects.toThrow()
+      await f.store.patch({ phase: "idle" })
+      await expect(checks.assertTurnOwner(owner)).rejects.toThrow()
+    })
+  })
+
+  it("recovers an intent saved before a missing encrypted source without replacing a corrupt object", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("checks-embedded-source-recovery"), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const turnID = `turn_${crypto.randomUUID()}`, sessionID = "ses_embedded_recovery", operationID = crypto.randomUUID()
+      const owner: WorkspaceCheckTurnOwner = { turnID, sessionID, operationID, revisionID: crypto.randomUUID() }
+      await f.store.patch({ phase: "running", turnID, sessionID, budgetReservation: { reservationID: operationID, dispatched: true },
+        turns: [{ id: turnID, state: "running", acceptedAt: Date.now(), startedAt: Date.now(), sessionID, reservationID: operationID,
+          delivery: "queue", digest: "e".repeat(32) }] })
+      const checks = internal(instance).workspaceChecks
+      checks.options.isWarm = () => false
+      checks.options.useWarmRuntime = async () => { throw new Error("embedded export entered VM runtime") }
+      checks.options.embeddedBlocked = async () => false
+      let snapshots = 0
+      checks.options.embeddedSource = {
+        async snapshot(revisionID, binding) { snapshots++; expect(revisionID).toBe(owner.revisionID); expect(binding).toEqual(f.binding); return f.snapshot },
+        async head(binding) { expect(binding).toEqual(f.binding); return { revisionID: owner.revisionID, commit: f.snapshot.commit, tree: f.snapshot.tree } },
+      }
+      const key = `workspaces/${state.id.toString()}/checks/${f.request.requestID}.json`
+      const bucket = checks.options.bucket, put = bucket.put.bind(bucket)
+      checks.options.bucket = new Proxy(bucket, { get(target, property) {
+        if (property === "put") return async () => { throw new Error("synthetic crash before source write") }
+        const value = Reflect.get(target, property, target)
+        return typeof value === "function" ? value.bind(target) : value
+      } })
+      await expect(checks.exportForTurn(f.request, owner)).rejects.toThrow()
+      expect(await env.CHECKPOINTS.head(key)).toBeNull()
+      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(1)
+      expect((await state.storage.list({ prefix: "workspaceCheckOwner:" })).size).toBe(1)
+
+      checks.options.bucket = bucket
+      const corrupt = Uint8Array.of(9, 8, 7)
+      await put(key, corrupt, { customMetadata: { encrypted: "1" } })
+      await expect(checks.exportForTurn(f.request, owner)).rejects.toThrow()
+      const retained = await env.CHECKPOINTS.get(key)
+      expect(retained && new Uint8Array(await retained.arrayBuffer())).toEqual(corrupt)
+      await env.CHECKPOINTS.delete(key)
+
+      const recovered = await checks.exportForTurn(f.request, owner)
+      expect(recovered.status).toBe("exported")
+      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(1)
+      expect((await state.storage.list({ prefix: "workspaceCheckOwner:" })).size).toBe(1)
+      expect(await env.CHECKPOINTS.head(key)).toMatchObject({ customMetadata: { encrypted: "1", kind: "workspace-check-source" } })
+      const sources = await env.CHECKPOINTS.list({ prefix: `workspaces/${state.id.toString()}/checks/` })
+      expect(sources.objects.map(object => object.key)).toEqual([key])
+      expect(snapshots).toBe(2)
+    })
+  })
+
+  it("keeps legacy intent freshness on the native source even when embedded authority is configured", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("checks-legacy-with-embedded-adapter"), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const options = internal(instance).workspaceChecks.options
+      options.embeddedSource = {
+        async snapshot() { throw new Error("legacy freshness must not read embedded snapshot") },
+        async head() { throw new Error("legacy freshness must use the existing native path") },
+      }
+      const response = await create(instance, f.request)
+      expect(response.status).toBe(201)
+      const intent = (await response.json() as { workspaceCheck: WorkspaceCheckIntent }).workspaceCheck
+      const before = f.calls.length
+      expect(await (await internal(instance).workspaceChecks.freshness(intent)).json()).toMatchObject({ status: "current" })
+      expect(f.calls.slice(before)).toEqual(["4001 POST /workspace/checks/head"])
+    })
+  })
+
   it("stores a large framed source exactly once and rejects a mismatched digest without publishing a result", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("checks-framed-large"), async (instance, state) => {
       const f = await fixture(instance, state, new Uint8Array(3 * 1024 * 1024).fill(42))

@@ -7,13 +7,21 @@ export interface CheckCollectorOwner { conversationKey: string; collectorID: str
 const KEY = /^[A-Za-z0-9:.\\_-]{1,256}$/
 const IMAGE = /^sha256:[a-f0-9]{64}$/
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } })
-export function checkCollectorConfig(env: Env): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64" } {
+function machineIdentityPin(value: string | undefined): string | undefined {
+  if (value !== undefined && !/^[a-f0-9]{64}$/.test(value)) throw new Error("Check collector is not configured")
+  return value
+}
+function withMachineIdentity<T extends { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64" }>(config: T, identity: string | undefined) {
+  return identity === undefined ? config : { ...config, machineIdentitySHA256: identity }
+}
+export function checkCollectorConfig(env: Env): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string } {
   const timeoutMs = Number(env.CHECK_RUNNER_TIMEOUT_MS ?? "120000")
   const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
+  const machineIdentitySHA256 = machineIdentityPin(env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256)
   if (!env.CHECK_COLLECTOR_TOKEN || env.CHECK_COLLECTOR_TOKEN.length < 32 || /[\s\x00-\x1f\x7f]/.test(env.CHECK_COLLECTOR_TOKEN) || env.CHECK_COLLECTOR_TOKEN === env.API_TOKEN ||
     !env.CHECK_COLLECTOR_ID || !CHECK_UUID.test(env.CHECK_COLLECTOR_ID) || !env.CHECK_RUNNER_IMAGE_ID || !IMAGE.test(env.CHECK_RUNNER_IMAGE_ID) ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000 || (platform !== "linux/amd64" && platform !== "linux/arm64")) throw new Error("Check collector is not configured")
-  return { collectorID: env.CHECK_COLLECTOR_ID, imageID: env.CHECK_RUNNER_IMAGE_ID, timeoutMs, platform }
+  return withMachineIdentity({ collectorID: env.CHECK_COLLECTOR_ID, imageID: env.CHECK_RUNNER_IMAGE_ID, timeoutMs, platform }, machineIdentitySHA256)
 }
 export function sameCheckCollectorOwner(left: CheckCollectorOwner, right: CheckCollectorOwner): boolean {
   return left.conversationKey === right.conversationKey && left.collectorID === right.collectorID && left.claimRequestID === right.claimRequestID && left.imageID === right.imageID

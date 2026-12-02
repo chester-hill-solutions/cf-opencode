@@ -1,0 +1,17 @@
+{
+  "name": "@aboiteau/hybrid-harness-probe",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@opencode/plugin": "2.4.2",
+    "@opencode/sdk": "2.4.2",
+    "agents": "0.34.1"
+  },
+  "overrides": {
+    "@effect/platform-node": "4.1.0",
+    "@effect/platform-node-shared": "4.1.0",
+    "effect": "4.1.0"
+  }
+}

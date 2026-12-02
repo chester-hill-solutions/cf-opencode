@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "pass": true,
+  "capabilities": {
+    "backend": "memory",
+    "maxBytes": 1000000,
+    "maxObjects": 10,
+    "persistent": false,
+    "multipart": true,
+    "upstream": false,
+    "conditionalWrites": true,
+    "guardedSaves": true,
+    "durableSaveRequests": false,
+    "recoveryHolds": false
+  },
+  "bytes": [
+    0,
+    128,
+    255
+  ]
+}

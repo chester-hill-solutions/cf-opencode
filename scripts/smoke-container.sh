@@ -25,8 +25,8 @@ BASE="http://127.0.0.1:${CONTROL_PORT}"
 SECOND_NAME="${SECOND_NAME:-${NAME}-account-seed}"
 SECOND_CONTROL_PORT="${SECOND_CONTROL_PORT:-$((CONTROL_PORT + 10))}"
 SECOND_BASE="http://127.0.0.1:${SECOND_CONTROL_PORT}"
-# Binary digest from the verified public v0.4.3 linux/amd64 archive.
-EXPECTED_STOW_SHA256="a5b5c610953ef38511f4138db0db30ce603bb39ade85eee09fa58160b041f07a"
+# Binary digest from the verified public Stow v0.4.4 linux-x64 npm package.
+EXPECTED_STOW_SHA256="ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212"
 EXPECTED_KERNEL_EXECUTABLE="/usr/local/bin/stow-s3"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cf-opencode-smoke.XXXXXX")"
 WS_ARCHIVE="${WORK}/workspace.tar.gz"

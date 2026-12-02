@@ -1,11 +1,17 @@
-import type { makeClient } from "../opencode"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
 import { toMillis, turnMessages, type MessageInfo } from "../messages"
 import type { RecoveryHold, RecoveryRetirement } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
-type OpenCodeClient = ReturnType<typeof makeClient>
+type OpenCodeClient = {
+  experimental: {
+    session: {
+      log(input: { sessionID: string; after: number; follow: false }):
+        AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+    }
+  }
+}
 
 export interface UsageCutoverReceipt {
   cutoverID: string
@@ -205,7 +211,7 @@ export class ConversationUsage {
       : storedExecution
         ? { ...storedExecution }
         : { sessionID, startedSeq: 0, terminalSeq: 0, latestStepSeq: 0 }
-    let reconstructedTerminal: ConversationState["usageTerminal"]
+    let latestStepUsage: ConversationState["usageTerminal"]
     let synced = false
     let logWatermark = replayAfter
     // Retain the runtime borrow through iterator consumption and final proof.
@@ -251,6 +257,13 @@ export class ConversationUsage {
         if (raw.type === "session.execution.started") execution.startedSeq = seq
         const terminal = executionTerminal(raw.type, data?.reason)
         if (terminal) Object.assign(execution, terminal, { terminalSeq: seq })
+        const isStep = raw.type === "session.step.ended" || raw.type === "session.step.failed"
+        if (isStep) {
+          const assistantMessageID = data?.assistantMessageID
+          if (typeof assistantMessageID !== "string" || !assistantMessageID) throw new Error("durable step has no assistant message id")
+          Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
+          latestStepUsage = usage ? { sessionID, assistantMessageID, seq } : undefined
+        }
         if (usage) {
           const today = new Date().toISOString().slice(0, 10)
           const usageDate = Date.parse(`${usage.date}T00:00:00.000Z`)
@@ -261,19 +274,12 @@ export class ConversationUsage {
             throw new Error("terminal assistant usage is outside the accounting window")
           }
           if (!expired) await this.report(usage, receipt?.cutoverID)
-          if (raw.type === "session.step.ended" || raw.type === "session.step.failed") {
-            if (!usage.assistantMessageID) throw new Error("durable step has no assistant message id")
-            Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
-            if (reconstructing) reconstructedTerminal = { sessionID, assistantMessageID: usage.assistantMessageID, seq }
-          }
         }
         if (!reconstructing) {
           await this.options.store.patch({
             usageCursor: { sessionID, seq: Math.max(previousCursor, seq, sessionReceipt?.throughSeq ?? 0) },
             usageExecution: execution,
-            ...(usage?.assistantMessageID && (raw.type === "session.step.ended" || raw.type === "session.step.failed")
-              ? { usageTerminal: { sessionID, assistantMessageID: usage.assistantMessageID, seq } }
-              : {}),
+            ...(isStep ? { usageTerminal: latestStepUsage } : {}),
             usageError: undefined,
           })
         }
@@ -289,7 +295,7 @@ export class ConversationUsage {
         await this.options.store.patch({
           usageCursor: { sessionID, seq: acknowledgedCursor },
           usageExecution: execution,
-          ...(reconstructing ? { usageTerminal: reconstructedTerminal } : {}),
+          ...(reconstructing ? { usageTerminal: latestStepUsage } : {}),
           usageError: undefined,
         })
       }

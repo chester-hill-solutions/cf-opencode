@@ -4,9 +4,11 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runWorkspaceCheckRunner } from "../scripts/workspace-check-runner"
+import { saveWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
 import { checkBinding, checkRequest, checkSnapshot, dockerResult, fakeCheckDocker } from "./fixtures/workspace-check"
 import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckCollectorCompletion } from "../src/workspace-check-dispatch"
 import type { WorkspaceFetcher } from "../scripts/lib/workspace-api"
+import type { WorkspaceCheckMachineBackend } from "../scripts/workspace-check-machine"
 
 const directories: string[] = []
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))) })
@@ -179,6 +181,84 @@ test("unresolved evidence cannot be silently moved to another service origin or 
   expect((await runWorkspaceCheckRunner({ ...f.options, collectorID: attemptID })).status).toBe("error")
   expect(f.calls).toHaveLength(calls)
   expect(f.docker.calls).toHaveLength(0)
+})
+
+test("machine identity is durable before claim and receipt completion does not use Docker", async () => {
+  const f = await fixture(), identityJSON = JSON.stringify({ profile: "test-qemu-v1", kernelSHA256: "a".repeat(64), imageID: f.request.imageID })
+  const identityHash = createHash("sha256").update(identityJSON).digest("hex")
+  let runs = 0
+  const machine = {
+    identityJSON, identityHash,
+    async collect(input: { directory: string; request: typeof f.request; snapshot: typeof f.snapshot; before: "matched" | "stale" | "unknown"; identityHash: string }) {
+      runs++
+      expect(JSON.parse(await readFile(join(f.directory, "active.json"), "utf8")).machineDescriptor).toBe(identityJSON)
+      expect(input.identityHash).toBe(identityHash)
+      return saveWorkspaceCheckOutput(input.directory, {
+        schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request: input.request,
+        binding: checkBinding, treeOID: input.snapshot.tree, sourceSHA256: input.snapshot.snapshotSHA256,
+        platform: "linux/arm64", startedAt: 1, finishedAt: 2, outcome: "passed", exitCode: 0,
+        cleanupConfirmed: true, freshness: { before: input.before, after: "matched" }, worktreeChanges: "unverified",
+        baselineChecks: "not_run", testOrConfigChanges: "not_evaluated",
+      }, { stdout: new TextEncoder().encode("2 pass 0 fail"), stderr: new Uint8Array(), stdoutBytes: 13, stderrBytes: 0 })
+    },
+    async validateReceipt(input: { identityHash: string }) { return input.identityHash === identityHash },
+  }
+  const result = await runWorkspaceCheckRunner({ ...f.options, machine })
+  expect(result).toEqual({ status: "completed", attemptID, outcome: "passed", executionRetried: false })
+  expect(runs).toBe(1)
+  expect(f.docker.calls).toHaveLength(0)
+  expect(f.completions).toHaveLength(1)
+})
+
+test("machine result-only crash recovery completes from durable evidence without a second execution", async () => {
+  const f = await fixture(), identityJSON = JSON.stringify({ profile: "test-qemu-v1", kernelSHA256: "d".repeat(64), imageID: f.request.imageID })
+  const identityHash = createHash("sha256").update(identityJSON).digest("hex")
+  let starts = 0, recoveries = 0
+  const machine: WorkspaceCheckMachineBackend = {
+    identityJSON, identityHash,
+    async collect(input) {
+      starts++
+      await writeFile(join(input.directory, "machine-result.json"), JSON.stringify({ durable: true }), { mode: 0o600 })
+      throw new Error("simulated crash after machine result was saved")
+    },
+    async recover(input) {
+      recoveries++
+      expect(JSON.parse(await readFile(join(f.directory, "active.json"), "utf8")).phase).toBe("machine_start_requested")
+      expect(JSON.parse(await readFile(join(input.directory, "machine-result.json"), "utf8")).durable).toBe(true)
+      return saveWorkspaceCheckOutput(input.directory, {
+        schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request: input.request,
+        binding: checkBinding, treeOID: input.snapshot.tree, sourceSHA256: input.snapshot.snapshotSHA256,
+        platform: "linux/arm64", startedAt: 1, finishedAt: 2, outcome: "passed", exitCode: 0,
+        cleanupConfirmed: true, freshness: { before: "matched", after: await input.after() }, worktreeChanges: "unverified",
+        baselineChecks: "not_run", testOrConfigChanges: "not_evaluated",
+      }, { stdout: new TextEncoder().encode("2 pass 0 fail"), stderr: new Uint8Array(), stdoutBytes: 13, stderrBytes: 0 })
+    },
+    async validateReceipt(input) { return input.identityHash === identityHash },
+  }
+  expect((await runWorkspaceCheckRunner({ ...f.options, machine })).status).toBe("error")
+  expect((await runWorkspaceCheckRunner({ ...f.options, machine })).status).toBe("completed")
+  expect(starts).toBe(1)
+  expect(recoveries).toBe(1)
+  expect(f.docker.calls).toHaveLength(0)
+  expect(f.completions).toHaveLength(1)
+})
+
+test("uncertain machine start blocks recovery without Docker observation or a second VM", async () => {
+  const f = await fixture(), identityJSON = JSON.stringify({ profile: "test-qemu-v1", kernelSHA256: "b".repeat(64) })
+  const identityHash = createHash("sha256").update(identityJSON).digest("hex")
+  let starts = 0
+  const machine = {
+    identityJSON, identityHash,
+    async collect() { starts++; throw new Error("uncertain VM completion") },
+    async validateReceipt() { return false },
+  }
+  expect((await runWorkspaceCheckRunner({ ...f.options, machine })).status).toBe("error")
+  expect(JSON.parse(await readFile(join(f.directory, "active.json"), "utf8")).phase).toBe("machine_start_requested")
+  expect((await runWorkspaceCheckRunner({ ...f.options, machine })).status).toBe("blocked")
+  expect((await runWorkspaceCheckRunner({ ...f.options, machine, reconcile: true })).status).toBe("blocked")
+  expect(starts).toBe(1)
+  expect(f.docker.calls).toHaveLength(0)
+  expect(f.claims).toHaveLength(1)
 })
 
 

@@ -26,7 +26,7 @@ describe("runtime and admission lifecycle telemetry", () => {
       session: { ensure: async () => "ses-telemetry", resumeRevision: async (id) => id, baseline: async () => undefined },
       verifyRevision: async () => {},
       recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false },
-      jobs: { schedule: async (kind) => { hooks.scheduled?.(kind) } },
+      jobs: () => ({ schedule: async (kind) => { hooks.scheduled?.(kind) } }),
       prompt: async () => {},
       settings: async () => ({ streaming: false }),
       delivery: {

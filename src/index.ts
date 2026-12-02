@@ -1,23 +1,24 @@
 import type { Env } from "./env"
-import type { MessageRequest, PermissionRequest } from "./conversation"
-import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
+import type { PermissionRequest } from "./conversation"
+import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { ACCOUNT_STATE_KEY } from "./conversation"
-import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
-import { encryptBytes } from "./archive-crypto"
-import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
+import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import type { Alert } from "./alerts"
 import { annotate, traceId } from "./telemetry"
 import { postAlert } from "./alert-delivery"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
-import { isOnboardingProxyPath } from "./onboarding"
 import { handleSlackIngress } from "./slack-ingress"
-import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
+import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
+import { encryptBytes } from "./archive-crypto"
+import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
+import { isOnboardingProxyPath } from "./onboarding"
+import { validateOpencodeKey } from "./opencode-key-validation"
+import { logEvent } from "./log"
 import { bearerAuthorized } from "./control-auth"
 import { enforceRateLimit } from "./rate-limit"
-import { logEvent } from "./log"
+import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
-import { validateOpencodeKey } from "./opencode-key-validation"
 import { handleCheckCollector } from "./workspace-check-collector"
 import {
   alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnReadRoute,
@@ -105,6 +106,19 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
   if (posted) return posted
   return handleApi(request, env, url, ctx)
+}
+
+async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+  if (suffix.length !== 3 || suffix[0] !== "native-check" || suffix[1] !== "grant" || suffix[2] !== "revoke") return undefined
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  if (Object.keys(parsed.value).length !== 1 || typeof parsed.value.turnID !== "string") {
+    return Response.json({ error: "turnID is required" }, { status: 400 })
+  }
+  return conversation.fetch("https://conversation/native-check/grant/revoke", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
+  })
 }
 
 /** HTTP/SSE adapter: any client can drive a conversation. */
@@ -235,8 +249,11 @@ async function handleApi(
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
-  const conversation = conversationStub(env, key)
   const suffix = parts.slice(3)
+  if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
+  const conversation = conversationStub(env, key)
+  const grantRevoke = await nativeCheckGrantRevokeRoute(request, suffix, conversation)
+  if (grantRevoke) return grantRevoke
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
     if (!allowed.includes(request.method)) return new Response("method not allowed", { status: 405, headers: { allow: allowed.join(", ") } })
@@ -366,43 +383,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    const body = parsed.value
-    if (body.user !== undefined && typeof body.user !== "string") {
-      return Response.json({ error: "invalid user" }, { status: 400 })
-    }
-    if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") {
-      return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
-    }
-    if (typeof body.idempotencyKey === "string" && body.idempotencyKey && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
-      return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
-    }
-    if (body.text === undefined) return Response.json({ error: "text is required" }, { status: 400 })
-    if (typeof body.text !== "string" || !body.text.trim()) {
-      return Response.json({ error: "empty message" }, { status: 400 })
-    }
-    if ((body.delivery !== undefined && !["queue", "steer", "interrupt"].includes(body.delivery as string)) ||
-      (body.replaceQueue !== undefined && typeof body.replaceQueue !== "boolean") ||
-      (body.delivery === "steer" && body.replaceQueue !== undefined)) {
-      return Response.json({ error: "invalid delivery options" }, { status: 400 })
-    }
-    recordConversation()
-    const message: MessageRequest = {
-      ...(body.delivery !== undefined ? { delivery: body.delivery as MessageRequest["delivery"] } : {}),
-      ...(body.replaceQueue !== undefined ? { replaceQueue: body.replaceQueue as boolean } : {}),
-      text: body.text,
-      transport: "http",
-      revision: body.revision,
-      model: body.model,
-      ...(body.user ? { user: body.user as string } : {}),
-      ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
-    }
-    const res = await conversation.fetch("https://conversation/message", {
-      method: "POST",
-      body: JSON.stringify(message),
-    })
-    return new Response(res.body, { status: res.status, headers: res.headers })
+    return messageRoute(request, conversation, recordConversation)
   }
 
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
@@ -474,7 +455,7 @@ const GITHUB_USER_URL = "https://api.github.com/user"
 /** The conversation DO whose container performs provider onboarding. */
 const ONBOARDING_KEY = "onboarding"
 
-async function handleOnboarding(
+export async function handleOnboarding(
   request: Request,
   env: Env,
   url: URL,
@@ -635,7 +616,7 @@ async function handleOnboarding(
   return Response.json({ error: "not found" }, { status: 404 })
 }
 
-async function handleGithubCallback(request: Request, env: Env, url: URL): Promise<Response> {
+export async function handleGithubCallback(request: Request, env: Env, url: URL): Promise<Response> {
   const back = (status: string) =>
     Response.redirect(`${url.origin}/onboarding/?step=github&status=${status}`, 302)
 

@@ -1,15 +1,20 @@
 import { expect, test } from "bun:test"
 import { ConversationStore, hasBenignSlackControlHistory, isBenignSlackControlTombstones, type ConversationState, type KeyValueStorage } from "../src/state"
 import {
+  parseWorkspaceRepositoryImportIdentity,
   parseWorkspaceRepositoryBinding,
   parseWorkspaceRepositoryReceipt,
   parseWorkspaceRepositorySelection,
   sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError,
+  WorkspaceRepositoryImportUnavailableError,
   WorkspaceRepositoryValidationError,
   type WorkspaceRepositoryBinding,
   type WorkspaceRepositoryReceipt,
 } from "../src/workspace-repository"
+import { prepareWorkspaceRepositoryImport } from "../src/conversation/repository-import"
+import { workspaceRepositoryRoute } from "../src/conversation/workspace-repository-route"
+import { SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 
 const selection = { repository: "https://github.com/owner/repo", baseBranch: "main", workingBranch: "aboiteau/task-123" }
 const firstID = "11111111-1111-4111-8111-111111111111"
@@ -27,6 +32,7 @@ class MemoryStorage implements KeyValueStorage {
     this.values.set(key, structuredClone(value))
     if (this.loseAcknowledgement) { this.loseAcknowledgement = false; throw new Error("synthetic lost storage acknowledgement") }
   }
+  async delete(key: string): Promise<boolean> { return this.values.delete(key) }
 }
 
 test("selection canonicalizes credential-free GitHub identity and preserves branch case", () => {
@@ -141,6 +147,22 @@ test("pre-start preferences are preserved and malformed retained bindings fail c
   expect(storage.writes).toBe(writes)
 })
 
+test("fresh embedded owner metadata permits repository selection only with the exact marker", async () => {
+  for (const marker of [{ schemaVersion: 1, owner: "embedded" }, { schemaVersion: 2, owner: "embedded" }]) {
+    const storage = new MemoryStorage(), store = new ConversationStore(storage)
+    storage.values.set(SESSION_OWNER_KEY, marker)
+    const response = await workspaceRepositoryRoute(new Request("https://conversation/workspace/repository", {
+      method: "PUT", body: JSON.stringify(selection), headers: { "content-type": "application/json" },
+    }), {
+      store,
+      storage: { list: async () => new Map(storage.values) },
+      settings: async () => ({ workspaceRepo: selection.repository, workspaceBranch: selection.baseBranch }),
+      withLock: operation => operation(), exclusive: operation => operation(), runtimeBusy: async () => false,
+    })
+    expect(response.status).toBe(marker.schemaVersion === 1 ? 201 : 409)
+  }
+})
+
 test("materialization acknowledgement is idempotent and the first base commit is immutable", async () => {
   const storage = new MemoryStorage(), store = new ConversationStore(storage)
   await store.selectWorkspaceRepository(selection, firstID)
@@ -156,12 +178,118 @@ test("materialization acknowledgement is idempotent and the first base commit is
   expect(storage.writes).toBe(writes)
 })
 
+test("trusted import is scoped, validates the immutable root, and recovers a lost state acknowledgement without repeating", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  await store.selectWorkspaceRepository(selection, firstID)
+  const tree = "b".repeat(40), snapshotSHA256 = "c".repeat(64)
+  // Frozen vector is produced by the host's workspaceRepositoryImportRevisionID.
+  const revisionID = "8a092d66-efb8-8b13-a1ca-b019cbee08fb"
+  const calls: Array<{ url: string; authorization: string | null; body: unknown }> = []
+  const importer = { async fetch(input: Request | string | URL, init?: RequestInit) {
+    const request = input instanceof Request ? input : new Request(String(input), init)
+    calls.push({ url: request.url, authorization: request.headers.get("authorization"), body: await request.json() })
+    return Response.json({ schemaVersion: 1, tenantID: "tenant-fixture", conversationID: "conversation-fixture", bindingID: firstID,
+      revisionID, commit: receipt.baseCommit, tree, snapshotSHA256, reused: false, binding: receipt })
+  } }
+  storage.loseAcknowledgement = true
+  await expect(prepareWorkspaceRepositoryImport({ importer, peerToken: "private-peer-token-fixture", store, tenantID: "tenant-fixture", conversationID: "conversation-fixture" }))
+    .rejects.toThrow("lost storage acknowledgement")
+  const restarted = new ConversationStore(storage)
+  const saved = await restarted.get()
+  expect(saved.workspaceRepository).toEqual(receipt)
+  expect(saved.workspaceRepositoryImport).toEqual({ schemaVersion: 1, bindingID: firstID, revisionID, commit: receipt.baseCommit, tree, snapshotSHA256 })
+  await prepareWorkspaceRepositoryImport({ importer, peerToken: "private-peer-token-fixture", store: restarted, tenantID: "tenant-fixture", conversationID: "conversation-fixture" })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toEqual({
+    url: "https://workspace-importer/workspace/repository/import",
+    authorization: "Bearer private-peer-token-fixture",
+    body: { schemaVersion: 1, tenantID: "tenant-fixture", conversationID: "conversation-fixture", binding: pending },
+  })
+  if (!saved.workspaceRepositoryImport) throw new Error("expected import identity")
+  expect(parseWorkspaceRepositoryImportIdentity(saved.workspaceRepositoryImport)).toEqual(saved.workspaceRepositoryImport)
+})
+
+test("trusted import mismatch leaves the selected repository pending", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  await store.selectWorkspaceRepository(selection, firstID)
+  const importer = { async fetch() {
+    return Response.json({ schemaVersion: 1, tenantID: "tenant-fixture", conversationID: "conversation-fixture", bindingID: firstID,
+      revisionID: secondID, commit: receipt.baseCommit,
+      tree: "b".repeat(40), snapshotSHA256: "c".repeat(64), reused: false, binding: receipt })
+  } }
+  await expect(prepareWorkspaceRepositoryImport({ importer, peerToken: "private-peer-token-fixture", store, tenantID: "tenant-fixture", conversationID: "conversation-fixture" }))
+    .rejects.toMatchObject({ detail: "trusted repository import did not match the selected binding" })
+  expect((await store.get()).workspaceRepository).toEqual(pending)
+  expect((await store.get()).workspaceRepositoryImport).toBeUndefined()
+})
+
+test("configured importer without its dedicated peer credential fails closed before contacting the host", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  await store.selectWorkspaceRepository(selection, firstID)
+  let calls = 0
+  const importer = { async fetch() { calls++; return new Response(null, { status: 401 }) } }
+  await expect(prepareWorkspaceRepositoryImport({ importer, store, tenantID: "tenant-fixture", conversationID: "conversation-fixture" }))
+    .rejects.toMatchObject({ detail: "trusted repository import scope is unavailable" })
+  expect(calls).toBe(0)
+  expect((await store.get()).workspaceRepository).toEqual(pending)
+})
+
+test("pending embedded selection cannot bypass a missing importer; trusted prior binding can", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  await store.selectWorkspaceRepository(selection, firstID)
+  await expect(prepareWorkspaceRepositoryImport({ store, tenantID: "tenant-fixture", conversationID: "conversation-fixture" }))
+    .rejects.toBeInstanceOf(WorkspaceRepositoryImportUnavailableError)
+  expect((await store.get()).workspaceRepository).toEqual(pending)
+  expect(await store.acknowledgeWorkspaceRepository(receipt)).toBe(true)
+  await prepareWorkspaceRepositoryImport({ store, tenantID: "tenant-fixture", conversationID: "conversation-fixture" })
+  expect((await store.get()).workspaceRepository).toEqual(receipt)
+})
+
+test("unknown host acknowledgements and transient gateway statuses stay retryable", async () => {
+  for (const status of [408, 425, 429, 500, 502, 503, 504]) {
+    const storage = new MemoryStorage(), store = new ConversationStore(storage)
+    await store.selectWorkspaceRepository(selection, firstID)
+    let calls = 0
+    const importer = { async fetch() {
+      calls++
+      return Response.json({ code: "WORKSPACE_REPOSITORY_IMPORT_UNKNOWN" }, { status })
+    } }
+    await expect(prepareWorkspaceRepositoryImport({ importer, peerToken: "private-peer-token-fixture", store,
+      tenantID: "tenant-fixture", conversationID: "conversation-fixture" })).rejects.toBeInstanceOf(WorkspaceRepositoryImportUnavailableError)
+    expect(calls).toBe(1)
+    expect((await store.get()).workspaceRepository).toEqual(pending)
+    expect((await store.get()).workspaceRepositoryImport).toBeUndefined()
+  }
+})
+
+test("stored import identity must remain bound to its deterministic root after restart", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  await store.selectWorkspaceRepository(selection, firstID)
+  await store.acknowledgeWorkspaceRepository(receipt)
+  storage.values.set("state", {
+    ...(await store.get()),
+    workspaceRepositoryImport: { schemaVersion: 1, bindingID: firstID, revisionID: secondID, commit: receipt.baseCommit,
+      tree: "b".repeat(40), snapshotSHA256: "c".repeat(64) },
+  })
+  await expect(prepareWorkspaceRepositoryImport({ store: new ConversationStore(storage), tenantID: "tenant-fixture",
+    conversationID: "conversation-fixture" })).rejects.toMatchObject({ detail: "repository import identity does not match its immutable revision" })
+
+  const orphanStorage = new MemoryStorage()
+  orphanStorage.values.set("state", { workspaceRepositoryImport: { schemaVersion: 1, bindingID: firstID, revisionID: secondID,
+    commit: receipt.baseCommit, tree: "b".repeat(40), snapshotSHA256: "c".repeat(64) } })
+  await expect(prepareWorkspaceRepositoryImport({ store: new ConversationStore(orphanStorage), tenantID: "tenant-fixture",
+    conversationID: "conversation-fixture" })).rejects.toMatchObject({ detail: "repository import identity has no selected binding" })
+})
+
 test("generic state patches cannot bypass the binding mutation path", async () => {
   const storage = new MemoryStorage(), store = new ConversationStore(storage)
   await store.selectWorkspaceRepository(selection, firstID)
   const writes = storage.writes
   await expect(store.patch({ workspaceRepository: undefined })).rejects.toThrow(WorkspaceRepositoryConflictError)
   await expect(store.patch({ workspaceRepository: parseWorkspaceRepositoryReceipt(receipt) })).rejects.toThrow(WorkspaceRepositoryConflictError)
+  await expect(store.patch({ workspaceRepositoryImport: undefined })).rejects.toThrow(WorkspaceRepositoryConflictError)
+  await expect(store.patch({ workspaceRepositoryImport: { schemaVersion: 1, bindingID: firstID, revisionID: secondID,
+    commit: receipt.baseCommit, tree: "b".repeat(40), snapshotSHA256: "c".repeat(64) } })).rejects.toThrow(WorkspaceRepositoryConflictError)
   expect((await store.get()).workspaceRepository).toEqual(pending)
   expect(storage.writes).toBe(writes)
 })

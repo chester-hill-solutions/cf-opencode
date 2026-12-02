@@ -1,0 +1,29 @@
+import { readdir } from "node:fs/promises"
+import { join } from "node:path"
+
+const productFiles = [
+  "bench/hybrid/standalone/product-source.mjs",
+  "bench/hybrid/standalone/product-session-episode.mjs",
+  "scripts/standalone-conversation-storage.ts",
+  "scripts/standalone-session-admission.ts",
+  "scripts/standalone-session-jobs.ts",
+  "scripts/standalone-session-observer.ts",
+  "scripts/standalone-session-routes.ts",
+]
+
+async function sourceTree(root, directory) {
+  const entries = await readdir(join(root, directory), { withFileTypes: true })
+  const paths = await Promise.all(entries.map(entry => {
+    const path = directory + "/" + entry.name
+    if (entry.isDirectory()) return sourceTree(root, path)
+    if (!entry.isFile()) throw new Error(`Unexpected product source entry: ${path}`)
+    return [path]
+  }))
+  return paths.flat()
+}
+
+/** Record all portable core sources and Stow workspace code alongside the concrete host entry points. */
+export async function productManifestPaths(root, basePaths) {
+  const [core, stow] = await Promise.all([sourceTree(root, "src"), sourceTree(root, "runtime/stow")])
+  return [...new Set([...basePaths, ...core, ...stow, ...productFiles])].sort()
+}

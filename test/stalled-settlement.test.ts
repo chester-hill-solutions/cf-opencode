@@ -34,7 +34,7 @@ function harness(runtime: DurableObjectState, state: ConversationState, events: 
       slackBotToken: () => undefined,
     },
     conversationKey: () => "C1:stalled-settlement",
-    jobs: { schedule: async () => { jobs.push(Date.now()) } },
+    jobs: () => ({ schedule: async () => { jobs.push(Date.now()) } }),
     settings: async () => defaultSettings({}),
     releaseBudgetReservation: async () => true,
     waitUntil: () => {},

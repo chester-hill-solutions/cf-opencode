@@ -21,13 +21,25 @@ function matchesRequestedModel(actual: ModelRef | undefined, requested: ModelRef
 
 export interface ConversationSessionsOptions {
   store: ConversationStore
-  runtime: Pick<ConversationRuntime, "eventPersistence" | "generation" | "eventPersistenceGeneration">
   upgrades: { hasPending(): Promise<boolean> }
-  prepare(): Promise<unknown>
-  leases: Pick<ConversationLease, "ensureHeld">
+  /** Prepare the selected host and verify its session-storage contract. */
+  prepare(): Promise<void>
   usage: Pick<ConversationUsage, "refresh">
   settings(): Promise<HarnessSettings>
   withClient<T>(fn: (client: OpenCodeClient) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+}
+
+/** Native sessions may dispatch only against a leased generation with a durable event log. */
+export async function prepareNativeSession(
+  prepare: () => Promise<unknown>,
+  leases: Pick<ConversationLease, "ensureHeld">,
+  runtime: Pick<ConversationRuntime, "eventPersistence" | "generation" | "eventPersistenceGeneration">,
+): Promise<void> {
+  await prepare()
+  await leases.ensureHeld()
+  if (runtime.eventPersistence !== true || !runtime.generation || runtime.eventPersistenceGeneration !== runtime.generation) {
+    throw new AccountingPolicyError("runtime cannot retain usage events; upgrade pending")
+  }
 }
 
 /** Session creation, validation, and per-turn context boundaries. */
@@ -39,11 +51,6 @@ export class ConversationSessions {
       throw new Error("runtime upgrade is pending; an operator must resume it before a session can change")
     }
     await this.options.prepare()
-    await this.options.leases.ensureHeld()
-    if (this.options.runtime.eventPersistence !== true || !this.options.runtime.generation ||
-      this.options.runtime.eventPersistenceGeneration !== this.options.runtime.generation) {
-      throw new AccountingPolicyError("runtime cannot retain usage events; upgrade pending")
-    }
   }
 
   private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget, requestedModel?: string): Promise<string> {
@@ -129,19 +136,18 @@ export class ConversationSessions {
   }
 
   async usable(sessionID: string): Promise<boolean> {
-    try {
-      return await this.options.withClient(async (client) => {
-        try {
-          await client.session.get({ sessionID })
-          return true
-        } catch {
-          // A missing session is expected and should not trip the runtime breaker.
-          return false
-        }
-      })
-    } catch {
-      return false
-    }
+    return this.options.withClient(async client => {
+      try {
+        const session = await client.session.get({ sessionID })
+        if (session?.id !== sessionID) throw new Error("runtime returned a different or unreadable session")
+        return true
+      } catch (error) {
+        // Only OpenCode's declared lookup failure proves this session is gone.
+        if (error instanceof Error && error.name === "SessionNotFoundError" &&
+          "sessionID" in error && error.sessionID === sessionID) return false
+        throw error
+      }
+    }, false)
   }
 
   /** Last assistant id before prompt dispatch; everything after it belongs to this turn. */

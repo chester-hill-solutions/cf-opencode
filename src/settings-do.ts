@@ -9,9 +9,35 @@ import {
 import { workspaceID } from "./vault"
 import { vaultKeysResponse, vaultOrErrorResponse, vaultSecretResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
+import {
+  isStoredUsageDate as validStoredDate,
+  legacyUsageReservationOwner as legacyReservationOwner,
+  positiveUsageAmount as finiteAmount,
+  reservationRetirementKey as retiredReservationKey,
+  usageHasPositiveAmounts as hasPositiveUsage,
+  SETTINGS_USAGE_RETENTION_DAYS as RETENTION_DAYS,
+  type ReservationRetirement,
+  type SettingsReservationTransaction,
+} from "./settings-reservations"
+import {
+  sha256Hex as sha256,
+  usageCutoverReceiptKey as usageCutoverKey,
+  validUsageDate,
+  handleSettingsAccountingRequest,
+  readUsageCutoverSnapshot,
+  type OperatorCoverage,
+  type UsageAmounts,
+  type UsageCutoverReceipt,
+  type UsageCutoverRow,
+  type UsageHoldRecord as ReservationHold,
+  type UsageOpeningBalance,
+  type UsageRow,
+  type UsageSource,
+} from "./settings-usage-ledger"
 import { decideSecretRead } from "./secret-read-policy"
 import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
+import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
 import { decideContainerLease } from "./leases"
 import type { Env } from "./env"
@@ -20,7 +46,6 @@ import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
 import {
   operatorCoverageKey,
   hashOperatorQuiescence,
-  operatorOverlapWarningKey,
   operatorOwnerKey,
   operatorReceiptKey,
   operatorReconciliationDigest,
@@ -36,7 +61,6 @@ const OAUTH_STATE_TTL_MS = 10 * 60_000
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
 /** Days of per-day counters, alerts and usage ledger entries to keep. */
-const RETENTION_DAYS = 30
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
@@ -56,19 +80,20 @@ export class Settings extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const run = this.tail.then(
-      () => this.handle(request),
-      () => this.handle(request),
-    )
-    this.tail = run.then(
-      () => undefined,
-      () => undefined,
-    )
+    if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
+    const run = this.tail.then(() => this.handle(request))
+    this.tail = run.then(() => undefined, () => undefined)
     return run
+  }
+
+  override async alarm(): Promise<void> {
+    await drainSlackIntake(this.ctx.storage, this.env)
   }
 
   private async handle(request: Request): Promise<Response> {
     const url = new URL(request.url)
+    const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env)
+    if (accountingResponse) return accountingResponse
     if (url.pathname === "/slack/canary-thread" && request.method === "POST") return canaryThreadRoute(this.ctx.storage, request)
     if (url.pathname === "/check-conversations" && request.method === "GET") {
       const cursor = url.searchParams.get("cursor") ?? ""
@@ -112,20 +137,6 @@ export class Settings extends DurableObject<Env> {
 
     if (url.pathname === "/onboarding" && request.method === "POST") {
       return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
-    }
-
-    // A cutover preview is read-only. The hash binds the exact retained rows,
-    // unresolved holds and any prior receipt seen by the operator.
-    if (url.pathname === "/usage/cutover" && request.method === "GET") {
-      const conversationID = url.searchParams.get("conversationID")
-      const reservationID = url.searchParams.get("reservationID")
-      if (!boundedID(conversationID)) {
-        return Response.json({ error: "bounded conversationID is required" }, { status: 400 })
-      }
-      if (reservationID !== null && !boundedID(reservationID)) {
-        return Response.json({ error: "reservationID must be a bounded nonempty string" }, { status: 400 })
-      }
-      return Response.json(await this.usageCutoverSnapshot(conversationID, reservationID ?? undefined))
     }
 
     // Internal service route only: no public Worker route forwards here.
@@ -199,326 +210,6 @@ export class Settings extends DurableObject<Env> {
         }, { status: 400 })
       }
       return this.cancelUsageReservation({ conversationID, reservationID, expectedSnapshotID })
-    }
-
-    // Daily spend ledger: one absolute entry per conversation per day, so a
-    // retried legacy report advances a high-water mark instead of double counting.
-    if (url.pathname === "/usage" && request.method === "POST") {
-      let parsedBody: unknown
-      try {
-        parsedBody = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
-        return Response.json({ error: "usage report must be a JSON object" }, { status: 400 })
-      }
-      const body = parsedBody as Record<string, unknown>
-      const { conversationID, sessionID, sourceID, date, costUSD, input, output, assistantMessageID } = body
-      if (!boundedID(conversationID) || !validUsageDate(date)) {
-        return Response.json({ error: "conversationID and a retained UTC date are required" }, { status: 400 })
-      }
-      if (sessionID === undefined && sourceID === undefined) {
-        const legacyTotals = {
-          costUSD: body.costUSD === undefined ? 0 : body.costUSD,
-          input: body.input === undefined ? 0 : body.input,
-          output: body.output === undefined ? 0 : body.output,
-        }
-        if (![legacyTotals.costUSD, legacyTotals.input, legacyTotals.output].every(validAmount)) {
-          return Response.json({ error: "costUSD, input, and output must be finite nonnegative numbers" }, { status: 400 })
-        }
-        const totals = legacyTotals as UsageAmounts
-        const key = `usage:${date}:${conversationID}`
-        const result = await this.ctx.storage.transaction(async () => {
-          const receipt = await this.ctx.storage.get<UsageCutoverReceipt>(usageCutoverKey(conversationID))
-          if (receipt) return { conflict: "cutover" as const }
-          const current = await this.ctx.storage.get<UsageRow>(key)
-          if (current?.sourced === true) return { conflict: "sourced" as const }
-          const next = highWater(current, totals)
-          await this.ctx.storage.put(key, { ...next, updatedAt: Date.now() })
-          return { row: next }
-        })
-        if ("conflict" in result) {
-          const error = result.conflict === "cutover"
-            ? "legacy usage writes are blocked after cutover"
-            : "legacy usage cannot update a sourced ledger row"
-          return Response.json({ error }, { status: 409 })
-        }
-        return Response.json({ ok: true, ...result.row })
-      }
-
-      if (!boundedID(sessionID) || !boundedID(sourceID)) {
-        return Response.json({ error: "sessionID and sourceID must be bounded nonempty strings" }, { status: 400 })
-      }
-      if (assistantMessageID !== undefined && !boundedID(assistantMessageID)) {
-        return Response.json({ error: "assistantMessageID must be a bounded nonempty string" }, { status: 400 })
-      }
-      if (![costUSD, input, output].every(validAmount)) {
-        return Response.json({ error: "costUSD, input, and output must be finite nonnegative numbers" }, { status: 400 })
-      }
-      const totals: UsageAmounts = { costUSD, input, output } as UsageAmounts
-
-      const aggregateKey = `usage:${date}:${conversationID}`
-      const sourceKey = `usage-source:${JSON.stringify([conversationID, sessionID, sourceID])}`
-      const result = await this.ctx.storage.transaction(async () => {
-        const previous = await this.ctx.storage.get<UsageSource>(sourceKey)
-        if (previous && previous.date !== date) return { conflict: "date" as const }
-        const receipt = await this.ctx.storage.get<UsageCutoverReceipt>(usageCutoverKey(conversationID))
-        if (receipt) {
-          if (body.cutoverID !== receipt.cutoverID ||
-            typeof body.seq !== "number" || !Number.isSafeInteger(body.seq) || body.seq < 1) {
-            return { conflict: "epoch" as const }
-          }
-          if (sessionID === receipt.sessionID && body.seq <= receipt.throughSeq) {
-            return { covered: true as const }
-          }
-        }
-        const effectiveAssistantMessageID = assistantMessageID ?? previous?.assistantMessageID
-        const coverage = effectiveAssistantMessageID === undefined
-          ? undefined
-          : await this.ctx.storage.get<OperatorCoverage>(
-            operatorCoverageKey(conversationID, sessionID, effectiveAssistantMessageID),
-          )
-        if (coverage) {
-          if (coverage.date !== date) return { conflict: "coverage-date" as const }
-          if (coverage.linkedSourceID && coverage.linkedSourceID !== sourceID) {
-            return { conflict: "coverage-source" as const }
-          }
-          if (previous && previous.assistantMessageID !== effectiveAssistantMessageID) {
-            return { conflict: "coverage-identity" as const }
-          }
-        }
-        let overlapWarning = false
-        if (effectiveAssistantMessageID === undefined) {
-          const coverageEntries = await this.ctx.storage.list<OperatorCoverage>({
-            prefix: "operator-reconciliation:coverage:",
-          })
-          overlapWarning = [...coverageEntries.values()].some((entry) =>
-            entry.conversationID === conversationID && entry.sessionID === sessionID,
-          )
-        }
-        const current = await this.ctx.storage.get<UsageRow>(aggregateKey)
-        if (!previous && current?.sourced !== true && hasPositiveUsage(current)) {
-          return { conflict: "legacy" as const }
-        }
-
-        const sourceTotals: UsageAmounts = coverage
-          ? {
-            costUSD: Math.max(0, totals.costUSD - coverage.costUSD),
-            input: Math.max(0, totals.input - coverage.input),
-            output: Math.max(0, totals.output - coverage.output),
-          }
-          : totals
-        if (coverage && previous && previous.assistantMessageID === undefined) {
-          return { conflict: "coverage-identity" as const }
-        }
-        const nextSource = highWater(previous, sourceTotals)
-        const delta = {
-          costUSD: nextSource.costUSD - (previous?.costUSD ?? 0),
-          input: nextSource.input - (previous?.input ?? 0),
-          output: nextSource.output - (previous?.output ?? 0),
-        }
-        const nextAggregate = {
-          ...current,
-          costUSD: (current?.costUSD ?? 0) + delta.costUSD,
-          input: (current?.input ?? 0) + delta.input,
-          output: (current?.output ?? 0) + delta.output,
-        }
-        if (![nextAggregate.costUSD, nextAggregate.input, nextAggregate.output].every(Number.isFinite)) {
-          return { conflict: "overflow" as const }
-        }
-        await this.ctx.storage.put(sourceKey, {
-          date,
-          ...nextSource,
-          sourceKind: "native",
-          ...(effectiveAssistantMessageID === undefined ? {} : { assistantMessageID: effectiveAssistantMessageID }),
-          ...(coverage ? { operatorReceiptID: coverage.receiptID } : {}),
-          ...(receipt ? { cutoverID: receipt.cutoverID, seq: body.seq as number } : {}),
-          updatedAt: Date.now(),
-        })
-        if (coverage) {
-          await this.ctx.storage.put(operatorCoverageKey(conversationID, sessionID, effectiveAssistantMessageID as string), {
-            ...coverage,
-            linkedSourceID: sourceID,
-          })
-        }
-        if (overlapWarning) await this.ctx.storage.put(operatorOverlapWarningKey(conversationID, sessionID), true)
-        await this.ctx.storage.put(aggregateKey, { ...nextAggregate, sourced: true, updatedAt: Date.now() })
-        return { row: nextAggregate }
-      })
-      if ("conflict" in result) {
-        if (result.conflict === "overflow") {
-          return Response.json({ error: "usage aggregate exceeds finite numeric limits" }, { status: 400 })
-        }
-        if (result.conflict === "epoch") {
-          return Response.json({ error: "usage report does not match the active cutover epoch" }, { status: 409 })
-        }
-        if (result.conflict === "coverage-date") {
-          return Response.json({ error: "native usage date conflicts with operator evidence" }, { status: 409 })
-        }
-        if (result.conflict === "coverage-source") {
-          return Response.json({ error: "assistant usage is already linked to a different native source" }, { status: 409 })
-        }
-        if (result.conflict === "coverage-identity") {
-          return Response.json({ error: "native usage identity conflicts with operator evidence" }, { status: 409 })
-        }
-        const error = result.conflict === "date"
-          ? "sourceID was already recorded for a different date"
-          : "sourced usage cannot be mixed with a nonzero legacy ledger row"
-        return Response.json({ error }, { status: 409 })
-      }
-      if ("covered" in result) return Response.json({ ok: true, covered: true })
-      return Response.json({ ok: true, ...result.row })
-    }
-
-    if (url.pathname === "/usage/reserve" && request.method === "POST") {
-      const body = (await request.json()) as { conversationID?: unknown; reservationID?: unknown; costUSD?: unknown }
-      if (
-        typeof body.conversationID !== "string" ||
-        body.conversationID.length === 0 ||
-        typeof body.reservationID !== "string" ||
-        body.reservationID.length === 0 ||
-        typeof body.costUSD !== "number" ||
-        !Number.isFinite(body.costUSD) ||
-        body.costUSD < 0
-      ) {
-        return Response.json(
-          { error: "conversationID, reservationID, and finite nonnegative costUSD are required" },
-          { status: 400 },
-        )
-      }
-
-      const { conversationID, reservationID, costUSD } = body
-      const holdKey = `reservation:${conversationID}`
-      const retired = await this.ctx.storage.get<ReservationRetirement>(retiredReservationKey(conversationID, reservationID))
-      if (retired) {
-        return Response.json({
-          code: "reservation_retired",
-          error: "reservation ID was already retired",
-          retirement: retired,
-        }, { status: 409 })
-      }
-      const existing = await this.ctx.storage.get<{
-        conversationID: string
-        reservationID: string
-        date: string
-        costUSD: number
-      }>(holdKey)
-      if (existing) {
-        if (existing.conversationID !== conversationID || existing.reservationID !== reservationID) {
-          return Response.json({ error: "conversation already has an outstanding reservation" }, { status: 409 })
-        }
-        if (existing.costUSD !== costUSD) {
-          return Response.json({ error: "reservation amount does not match the existing hold" }, { status: 409 })
-        }
-        return Response.json({ ok: true, reservationID, date: existing.date })
-      }
-
-      const allUsage = await this.ctx.storage.list<{
-        costUSD?: number
-        reserved?: boolean
-        input?: number
-        output?: number
-        sourced?: boolean
-      }>({ prefix: "usage:" })
-      const date = new Date().toISOString().slice(0, 10)
-      const retentionCutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000)
-        .toISOString().slice(0, 10)
-      let actualTodayUSD = 0
-      let heldUSD = 0
-      for (const [key, entry] of allUsage) {
-        if (legacyReservationOwner(key) === conversationID) {
-          return Response.json({ error: "conversation has an unresolved legacy reservation" }, { status: 409 })
-        }
-        if (legacyReservationOwner(key) !== undefined) {
-          if (typeof entry.costUSD === "number" && Number.isFinite(entry.costUSD) && entry.costUSD > 0) {
-            heldUSD += entry.costUSD
-          }
-          continue
-        }
-        const actualKey = /^usage:(\d{4}-\d{2}-\d{2}):(.*)$/.exec(key)
-        if (
-          actualKey?.[2] === conversationID && validStoredDate(actualKey[1]) && actualKey[1] >= retentionCutoff &&
-          entry.reserved !== true && entry.sourced !== true && hasPositiveUsage(entry)
-        ) {
-          return Response.json(
-            {
-              code: "legacy_usage_requires_migration",
-              error: "conversation has retained legacy usage; legacy accounting migration is required before reserving",
-            },
-            { status: 409 },
-          )
-        }
-        if (key.startsWith(`usage:${date}:`) && entry.reserved !== true) {
-          if (typeof entry.costUSD === "number" && Number.isFinite(entry.costUSD)) actualTodayUSD += entry.costUSD
-        }
-      }
-
-      const newHolds = await this.ctx.storage.list<{ costUSD?: number }>({ prefix: "reservation:" })
-      for (const entry of newHolds.values()) {
-        if (typeof entry.costUSD === "number" && Number.isFinite(entry.costUSD) && entry.costUSD > 0) {
-          heldUSD += entry.costUSD
-        }
-      }
-
-      const settings = await this.current()
-      const budgetUSD = settings.dailyBudgetUSD
-      const admittedUSD = actualTodayUSD + heldUSD + costUSD
-      const toleranceUSD = Number.EPSILON * Math.max(Math.abs(admittedUSD), Math.abs(budgetUSD)) * 2
-      if (
-        budgetUSD > 0 &&
-        (!Number.isFinite(admittedUSD) || admittedUSD - budgetUSD > toleranceUSD)
-      ) {
-        return Response.json(
-          { ok: false, spentUSD: actualTodayUSD, reservedUSD: heldUSD, budgetUSD },
-          { status: 429 },
-        )
-      }
-
-      await this.ctx.storage.put(holdKey, { conversationID, reservationID, date, costUSD })
-      return Response.json({ ok: true, reservationID, date })
-    }
-
-    if (url.pathname === "/usage/release" && request.method === "POST") {
-      const body = (await request.json()) as {
-        conversationID?: unknown
-        reservationID?: unknown
-        date?: unknown
-      }
-      if (
-        typeof body.conversationID !== "string" || body.conversationID.length === 0 ||
-        typeof body.reservationID !== "string" || body.reservationID.length === 0 ||
-        typeof body.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.date)
-      ) {
-        return Response.json({ error: "conversationID, reservationID, and date are required" }, { status: 400 })
-      }
-      const key = `reservation:${body.conversationID}`
-      const result = await this.ctx.storage.transaction(async () => {
-        const retiredKey = retiredReservationKey(body.conversationID as string, body.reservationID as string)
-        const priorRetirement = await this.ctx.storage.get<ReservationRetirement>(retiredKey)
-        if (priorRetirement) return { retirement: priorRetirement, released: priorRetirement.released }
-        const hold = await this.ctx.storage.get<ReservationHold>(key)
-        if (hold && (
-          hold.conversationID !== body.conversationID ||
-          hold.reservationID !== body.reservationID ||
-          hold.date !== body.date
-        )) return { conflict: true as const }
-        const retirement: ReservationRetirement = {
-          conversationID: body.conversationID as string,
-          reservationID: body.reservationID as string,
-          ...(hold ? { date: hold.date as string } : {}),
-          reason: "released",
-          retiredAt: Date.now(),
-          released: Boolean(hold),
-        }
-        if (hold) await this.ctx.storage.delete(key)
-        await this.ctx.storage.put(retiredKey, retirement)
-        return { retirement, released: Boolean(hold) }
-      })
-      if ("conflict" in result) {
-        return Response.json({ error: "reservation reference does not match the outstanding hold" }, { status: 409 })
-      }
-      return Response.json({ ok: true, released: result.released, retirement: result.retirement })
     }
 
     if (url.pathname === "/usage/today" && request.method === "GET") {
@@ -830,56 +521,37 @@ export class Settings extends DurableObject<Env> {
   }
 
   /** Read-only central authority snapshot for one held reservation and session. */
+  /** Session-scoped usage sources, with malformed inventory recorded as blockers. */
+  private async operatorSources(conversationID: string, sessionID: string): Promise<{
+    sources: OperatorReconciliationSource[]
+    sourceBlockers: string[]
+  }> {
+    const sources: OperatorReconciliationSource[] = []
+    const sourceBlockers: string[] = []
+    const sourceEntries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
+    for (const [key, source] of sourceEntries) {
+      const parsed = parseOperatorSource(key, source, conversationID, sessionID)
+      if (parsed.kind === "malformed") { sourceBlockers.push("malformed_source_inventory"); continue }
+      if (parsed.kind === "source") sources.push(parsed.source)
+    }
+    sources.sort((a, b) => a.date.localeCompare(b.date) || a.sourceID.localeCompare(b.sourceID))
+    return { sources, sourceBlockers }
+  }
+
   private async operatorReconciliationSnapshot(
     conversationID: string,
     sessionID: string,
     reservationID: string,
   ): Promise<OperatorReconciliationSnapshot> {
-    const ledger = await this.usageCutoverSnapshot(conversationID, reservationID)
+    const ledger = await settingsReservationStorage(this.ctx.storage).transaction(transaction =>
+      readUsageCutoverSnapshot(transaction, conversationID, reservationID))
     const hold = await this.ctx.storage.get<ReservationHold>(`reservation:${conversationID}`)
     const ownerReceiptID = await this.ctx.storage.get<string>(operatorOwnerKey(conversationID, reservationID))
     const receipt = ownerReceiptID
       ? await this.ctx.storage.get<OperatorReconciliationReceipt>(operatorReceiptKey(ownerReceiptID))
       : undefined
 
-    const sources: OperatorReconciliationSource[] = []
-    const sourceBlockers: string[] = []
-    const sourceEntries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
-    for (const [key, source] of sourceEntries) {
-      let identity: unknown
-      try {
-        identity = JSON.parse(key.slice("usage-source:".length))
-      } catch {
-        sourceBlockers.push("malformed_source_inventory")
-        continue
-      }
-      if (!Array.isArray(identity) || identity.length !== 3 ||
-        !identity.every((part) => typeof part === "string")) {
-        sourceBlockers.push("malformed_source_inventory")
-        continue
-      }
-      const [owner, sourceSessionID, sourceID] = identity as [string, string, string]
-      if (owner !== conversationID || sourceSessionID !== sessionID) continue
-      if (!boundedID(sourceID) || !validStoredDate(source?.date) ||
-        ![source?.costUSD, source?.input, source?.output].every(validAmount) ||
-        (source.assistantMessageID !== undefined && !boundedID(source.assistantMessageID)) ||
-        (source.sourceKind !== undefined && source.sourceKind !== "native" && source.sourceKind !== "operator_observed") ||
-        (source.operatorReceiptID !== undefined && !boundedID(source.operatorReceiptID))) {
-        sourceBlockers.push("malformed_source_inventory")
-        continue
-      }
-      sources.push({
-        sourceID,
-        date: source.date,
-        costUSD: source.costUSD,
-        input: source.input,
-        output: source.output,
-        ...(source.assistantMessageID ? { assistantMessageID: source.assistantMessageID } : {}),
-        ...(source.sourceKind ? { sourceKind: source.sourceKind } : {}),
-        ...(source.operatorReceiptID ? { operatorReceiptID: source.operatorReceiptID } : {}),
-      })
-    }
-    sources.sort((a, b) => a.date.localeCompare(b.date) || a.sourceID.localeCompare(b.sourceID))
+    const { sources, sourceBlockers } = await this.operatorSources(conversationID, sessionID)
 
     const originDate = validStoredDate(hold?.date) ? hold.date : null
     let dayActualUSD = 0
@@ -1109,140 +781,6 @@ export class Settings extends DurableObject<Env> {
     })
   }
 
-  /** Preview the exact retained ledger and hold references bound by cutover. */
-  private async usageCutoverSnapshot(
-    conversationID: string,
-    reservationID?: string,
-  ): Promise<UsageCutoverSnapshot> {
-    const cutoffDate = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-    const allUsage = await this.ctx.storage.list<UsageRow>({ prefix: "usage:" })
-    const rows = [...allUsage].flatMap(([key, row]) => {
-      const parsed = usageActualKey(key)
-      if (
-        !parsed || parsed.conversationID !== conversationID || parsed.date < cutoffDate ||
-        legacyReservationOwner(key) !== undefined || row?.reserved === true
-      ) return []
-      return [{
-        date: parsed.date,
-        costUSD: row.costUSD === undefined ? 0 : row.costUSD,
-        input: row.input === undefined ? 0 : row.input,
-        output: row.output === undefined ? 0 : row.output,
-        ...(row.sourced === true ? { sourced: true } : {}),
-        ...(row.legacyOpening ? { legacyOpening: row.legacyOpening } : {}),
-        ...(row.cutoverID ? { cutoverID: row.cutoverID } : {}),
-        ...(typeof row.updatedAt === "number" ? { updatedAt: row.updatedAt } : {}),
-      } satisfies UsageCutoverRow]
-    }).sort((a, b) => a.date.localeCompare(b.date))
-    const blockers = rows.flatMap((row) => {
-      if (row.sourced === true) return []
-      const invalidFields = ["costUSD", "input", "output"].filter((field) =>
-        !validAmount(row[field as keyof UsageAmounts]),
-      )
-      return invalidFields.length > 0 ? [{ date: row.date, invalidFields }] : []
-    })
-    const legacyRows = rows.filter((row) =>
-      row.sourced !== true && [row.costUSD, row.input, row.output].some(
-        (amount) => typeof amount === "number" && Number.isFinite(amount) && amount > 0,
-      ),
-    )
-
-    const holds: UsageCutoverHold[] = []
-    const newHold = await this.ctx.storage.get<ReservationHold>(`reservation:${conversationID}`)
-    if (newHold) {
-      const invalidFields = [
-        ...(newHold.conversationID !== conversationID ? ["conversationID"] : []),
-        ...(!boundedID(newHold.reservationID) ? ["reservationID"] : []),
-        ...(!validStoredDate(newHold.date) ? ["date"] : []),
-        ...(!validAmount(newHold.costUSD) ? ["costUSD"] : []),
-      ]
-      holds.push({
-        key: `reservation:${conversationID}`,
-        kind: "reservation",
-        conversationID: typeof newHold.conversationID === "string" ? newHold.conversationID : null,
-        reservationID: typeof newHold.reservationID === "string" ? newHold.reservationID : null,
-        date: validStoredDate(newHold.date) ? newHold.date : null,
-        costUSD: validAmount(newHold.costUSD) ? newHold.costUSD : null,
-        updatedAt: typeof newHold.updatedAt === "number" && Number.isFinite(newHold.updatedAt)
-          ? newHold.updatedAt
-          : null,
-        ...(invalidFields.length > 0 ? { invalidFields } : {}),
-      })
-    }
-    for (const [key, value] of allUsage) {
-      const legacyOwner = legacyReservationOwner(key)
-      const actual = usageActualKey(key)
-      const actualReserved = legacyOwner === undefined && actual?.conversationID === conversationID &&
-        value?.reserved === true
-      if (legacyOwner !== conversationID && !actualReserved) continue
-      const match = /^usage:(\d{4}-\d{2}-\d{2}):reserve:/.exec(key)
-      const legacyDate = validStoredDate(value?.date)
-        ? value.date
-        : validStoredDate(match?.[1])
-          ? match?.[1] ?? null
-          : actualReserved && actual?.date
-            ? actual.date
-            : null
-      const invalidFields = [
-        ...(!legacyDate ? ["date"] : []),
-        ...(!validAmount(value?.costUSD) ? ["costUSD"] : []),
-      ]
-      holds.push({
-        key,
-        kind: "legacy-reservation",
-        conversationID,
-        reservationID: typeof value?.reservationID === "string" ? value.reservationID : null,
-        date: legacyDate,
-        costUSD: validAmount(value?.costUSD) ? value.costUSD : null,
-        reserved: value?.reserved === true,
-        updatedAt: typeof value?.updatedAt === "number" && Number.isFinite(value.updatedAt)
-          ? value.updatedAt
-          : null,
-        ...(invalidFields.length > 0 ? { invalidFields } : {}),
-      })
-    }
-    holds.sort((a, b) => a.key.localeCompare(b.key))
-
-    const receipt = await this.ctx.storage.get<UsageCutoverReceipt>(usageCutoverKey(conversationID))
-    const canonicalRows = rows.map((row) => [
-      row.date,
-      canonicalSnapshotValue(row.costUSD), canonicalSnapshotValue(row.input), canonicalSnapshotValue(row.output),
-      row.sourced === true,
-      row.legacyOpening ?? null, row.cutoverID ?? null, row.updatedAt ?? null,
-    ])
-    const canonicalHolds = holds.map((hold) => {
-      const fields: unknown[] = [
-        hold.key, hold.kind, hold.conversationID, hold.reservationID, hold.date,
-        hold.costUSD, hold.reserved ?? null, hold.updatedAt,
-      ]
-      return hold.invalidFields ? [...fields, hold.invalidFields] : fields
-    })
-    const canonicalReceipt = receipt ? [
-      receipt.cutoverID, receipt.sessionID, receipt.throughSeq, receipt.expectedSnapshotID,
-      receipt.openingBalances, receipt.createdAt, receipt.historicalUsageUnreconciled,
-    ] : null
-    const retirement = reservationID
-      ? await this.ctx.storage.get<ReservationRetirement>(retiredReservationKey(conversationID, reservationID))
-      : undefined
-    const canonical: unknown[] = [canonicalRows, canonicalHolds, canonicalReceipt]
-    if (reservationID !== undefined) {
-      canonical.push([reservationID, retirement ? [
-        retirement.conversationID, retirement.reservationID, retirement.date ?? null,
-        retirement.reason, retirement.retiredAt, retirement.released,
-      ] : null])
-    }
-    const snapshotID = await sha256(JSON.stringify(canonical))
-    return {
-      conversationID,
-      rows,
-      legacyRows,
-      blockers,
-      holds,
-      ...(receipt ? { receipt } : {}),
-      ...(reservationID !== undefined ? { retirement } : {}),
-      snapshotID,
-    }
-  }
-
   /** Retire an undispatched ID using the exact hold state captured by preview. */
   private async cancelUsageReservation(input: {
     conversationID: string
@@ -1250,19 +788,20 @@ export class Settings extends DurableObject<Env> {
     expectedSnapshotID: string
   }): Promise<Response> {
     const result = await this.ctx.storage.transaction(async () => {
+      const transaction = settingsReservationTransaction(this.ctx.storage)
       const retiredKey = retiredReservationKey(input.conversationID, input.reservationID)
-      const priorRetirement = await this.ctx.storage.get<ReservationRetirement>(retiredKey)
+      const priorRetirement = await transaction.get<ReservationRetirement>(retiredKey)
       // Lost acknowledgements are safe to retry even after the snapshot changed.
       if (priorRetirement) return { retirement: priorRetirement, released: priorRetirement.released }
 
-      const snapshot = await this.usageCutoverSnapshot(input.conversationID, input.reservationID)
+      const snapshot = await readUsageCutoverSnapshot(transaction, input.conversationID, input.reservationID)
       if (snapshot.snapshotID !== input.expectedSnapshotID) return { conflict: "changed" as const }
       if (snapshot.holds.some((hold) => hold.kind !== "reservation")) {
         return { conflict: "unsupported-hold" as const }
       }
 
       const holdKey = `reservation:${input.conversationID}`
-      const hold = await this.ctx.storage.get<ReservationHold>(holdKey)
+      const hold = await transaction.get<ReservationHold>(holdKey)
       if (hold) {
         if (
           hold.conversationID !== input.conversationID || hold.reservationID !== input.reservationID ||
@@ -1279,8 +818,8 @@ export class Settings extends DurableObject<Env> {
         retiredAt: Date.now(),
         released: Boolean(hold),
       }
-      if (hold) await this.ctx.storage.delete(holdKey)
-      await this.ctx.storage.put(retiredKey, retirement)
+      if (hold) await transaction.delete(holdKey)
+      await transaction.put(retiredKey, retirement)
       return { retirement, released: Boolean(hold) }
     })
     if ("conflict" in result) {
@@ -1303,8 +842,9 @@ export class Settings extends DurableObject<Env> {
     throughSeq: number
   }): Promise<Response> {
     const result = await this.ctx.storage.transaction(async () => {
+      const transaction = settingsReservationTransaction(this.ctx.storage)
       const key = usageCutoverKey(input.conversationID)
-      const existing = await this.ctx.storage.get<UsageCutoverReceipt>(key)
+      const existing = await transaction.get<UsageCutoverReceipt>(key)
       if (existing) {
         if (
           existing.cutoverID === input.cutoverID && existing.sessionID === input.sessionID &&
@@ -1314,7 +854,7 @@ export class Settings extends DurableObject<Env> {
         return { conflict: "existing" as const }
       }
 
-      const snapshot = await this.usageCutoverSnapshot(input.conversationID)
+      const snapshot = await readUsageCutoverSnapshot(transaction, input.conversationID)
       if (snapshot.snapshotID !== input.expectedSnapshotID) return { conflict: "changed" as const }
       if (snapshot.blockers.length > 0) return { conflict: "blockers" as const }
       if (snapshot.holds.length > 0) return { conflict: "holds" as const }
@@ -1328,8 +868,8 @@ export class Settings extends DurableObject<Env> {
           output: row.output as number,
         }
         openingBalances.push({ date: row.date, ...opening })
-        const stored = await this.ctx.storage.get<UsageRow>(`usage:${row.date}:${input.conversationID}`)
-        await this.ctx.storage.put(`usage:${row.date}:${input.conversationID}`, {
+        const stored = await transaction.get<UsageRow>(`usage:${row.date}:${input.conversationID}`)
+        await transaction.put(`usage:${row.date}:${input.conversationID}`, {
           ...stored,
           ...opening,
           sourced: true,
@@ -1347,7 +887,7 @@ export class Settings extends DurableObject<Env> {
         createdAt: Date.now(),
         historicalUsageUnreconciled: true,
       }
-      await this.ctx.storage.put(key, receipt)
+      await transaction.put(key, receipt)
       return { receipt }
     })
     if ("conflict" in result) {
@@ -1423,41 +963,6 @@ export class Settings extends DurableObject<Env> {
   }
 }
 
-function finiteAmount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
-}
-
-type UsageAmounts = { costUSD: number; input: number; output: number }
-type UsageRow = UsageAmounts & {
-  sourced?: boolean
-  legacyOpening?: UsageAmounts
-  cutoverID?: string
-  updatedAt?: number
-  reserved?: boolean
-  reservationID?: string
-  date?: string
-  conversationID?: string
-}
-type UsageSource = UsageAmounts & {
-  date: string
-  updatedAt?: number
-  cutoverID?: string
-  seq?: number
-  assistantMessageID?: string
-  sourceKind?: "native" | "operator_observed"
-  operatorReceiptID?: string
-}
-type OperatorCoverage = {
-  receiptID: string
-  conversationID: string
-  sessionID: string
-  assistantMessageID: string
-  date: string
-  costUSD: number
-  input: number
-  output: number
-  linkedSourceID?: string
-}
 type OperatorReconciliationSnapshot = {
   conversationID: string
   sessionID: string
@@ -1488,62 +993,23 @@ type CurrentBudgetBasis = {
   remainingUSD: number | null
   blockers: string[]
 }
-type UsageOpeningBalance = UsageAmounts & { date: string }
-type UsageCutoverReceipt = {
-  cutoverID: string
-  sessionID: string
-  throughSeq: number
-  expectedSnapshotID: string
-  openingBalances: UsageOpeningBalance[]
-  createdAt: number
-  historicalUsageUnreconciled: true
-}
-type UsageCutoverRow = UsageAmounts & {
-  date: string
-  sourced?: boolean
-  legacyOpening?: UsageAmounts
-  cutoverID?: string
-  updatedAt?: number
-}
-type UsageCutoverBlocker = { date: string; invalidFields: string[] }
-type UsageCutoverHold = {
-  key: string
-  kind: "reservation" | "legacy-reservation"
-  conversationID: string | null
-  reservationID: string | null
-  date: string | null
-  costUSD: number | null
-  reserved?: boolean
-  updatedAt: number | null
-  invalidFields?: string[]
-}
-type UsageCutoverSnapshot = {
-  conversationID: string
-  rows: UsageCutoverRow[]
-  legacyRows: UsageCutoverRow[]
-  blockers: UsageCutoverBlocker[]
-  holds: UsageCutoverHold[]
-  receipt?: UsageCutoverReceipt
-  retirement?: ReservationRetirement
-  snapshotID: string
-}
-type ReservationHold = {
-  conversationID?: unknown
-  reservationID?: unknown
-  date?: unknown
-  costUSD?: unknown
-  updatedAt?: unknown
-}
-type ReservationRetirement = {
-  conversationID: string
-  reservationID: string
-  date?: string
-  reason: "released" | "cancelled_before_dispatch"
-  retiredAt: number
-  released: boolean
-  operatorReceiptID?: string
+
+function settingsReservationTransaction(storage: DurableObjectStorage): SettingsReservationTransaction {
+  return {
+    get: <T>(key: string) => storage.get<T>(key),
+    list: async <T>({ prefix, limit }: { prefix?: string; limit?: number }) =>
+      storage.list<T>({ ...(prefix === undefined ? {} : { prefix }), ...(limit === undefined ? {} : { limit }) }),
+    put: (key, value) => storage.put(key, value),
+    delete: async (key) => { await storage.delete(key) },
+  }
 }
 
+function settingsReservationStorage(storage: DurableObjectStorage) {
+  return {
+    transaction: <T>(callback: (transaction: SettingsReservationTransaction) => Promise<T>) =>
+      storage.transaction(() => callback(settingsReservationTransaction(storage))),
+  }
+}
 function validAmount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
@@ -1552,57 +1018,62 @@ function boundedID(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 256
 }
 
-function validStoredDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const parsed = new Date(`${value}T00:00:00.000Z`)
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
-}
-
-function validUsageDate(value: unknown): value is string {
-  if (!validStoredDate(value)) return false
-  const today = new Date().toISOString().slice(0, 10)
-  const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  return value <= today && value >= cutoff
-}
-
-function highWater(current: Partial<UsageAmounts> | undefined, next: UsageAmounts): UsageAmounts {
-  return {
-    costUSD: Math.max(current?.costUSD ?? 0, next.costUSD),
-    input: Math.max(current?.input ?? 0, next.input),
-    output: Math.max(current?.output ?? 0, next.output),
+/** The usage-source key carries `[owner, session, sourceID]`; anything else is malformed. */
+function sourceIdentity(key: string): [string, string, string] | undefined {
+  let identity: unknown
+  try {
+    identity = JSON.parse(key.slice("usage-source:".length))
+  } catch {
+    return undefined
   }
+  if (!Array.isArray(identity) || identity.length !== 3 || !identity.every((part) => typeof part === "string")) {
+    return undefined
+  }
+  return identity as [string, string, string]
 }
 
-function hasPositiveUsage(value: Partial<UsageAmounts> | undefined): boolean {
-  return (value?.costUSD ?? 0) > 0 || (value?.input ?? 0) > 0 || (value?.output ?? 0) > 0
+function validOperatorSource(sourceID: string, source: UsageSource | undefined): boolean {
+  return boundedID(sourceID) && validOperatorAmounts(source) && validOperatorReferences(source)
 }
 
-function usageCutoverKey(conversationID: string): string {
-  return `usage-cutover:${conversationID}`
+function validOperatorAmounts(source: UsageSource | undefined): boolean {
+  return validStoredDate(source?.date) && [source?.costUSD, source?.input, source?.output].every(validAmount)
 }
 
-function retiredReservationKey(conversationID: string, reservationID: string): string {
-  return `reservation-retired:${JSON.stringify([conversationID, reservationID])}`
+function validOperatorReferences(source: UsageSource | undefined): boolean {
+  return (source?.assistantMessageID === undefined || boundedID(source.assistantMessageID)) &&
+    (source?.sourceKind === undefined || source.sourceKind === "native" || source.sourceKind === "operator_observed") &&
+    (source?.operatorReceiptID === undefined || boundedID(source.operatorReceiptID))
 }
 
-function usageActualKey(key: string): { date: string; conversationID: string } | undefined {
-  const match = /^usage:(\d{4}-\d{2}-\d{2}):(.*)$/.exec(key)
-  if (!match || !validStoredDate(match[1])) return undefined
-  return { date: match[1], conversationID: match[2]! }
-}
+type ParsedOperatorSource =
+  | { kind: "foreign" }
+  | { kind: "malformed" }
+  | { kind: "source"; source: OperatorReconciliationSource }
 
-async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value)
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
-  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")
-}
-
-function canonicalSnapshotValue(value: unknown): unknown {
-  if (typeof value === "number" && !Number.isFinite(value)) return { number: String(value) }
-  if (typeof value === "bigint") return { bigint: value.toString() }
-  return value
-}
-
-function legacyReservationOwner(key: string): string | undefined {
-  return /^usage:\d{4}-\d{2}-\d{2}:reserve:(.*)$/.exec(key)?.[1]
+/** Reject malformed inventory but keep other sessions' sources out of this snapshot. */
+function parseOperatorSource(
+  key: string,
+  source: UsageSource | undefined,
+  conversationID: string,
+  sessionID: string,
+): ParsedOperatorSource {
+  const identity = sourceIdentity(key)
+  if (!identity) return { kind: "malformed" }
+  const [owner, sourceSessionID, sourceID] = identity
+  if (owner !== conversationID || sourceSessionID !== sessionID) return { kind: "foreign" }
+  if (!source || !validOperatorSource(sourceID, source)) return { kind: "malformed" }
+  return {
+    kind: "source",
+    source: {
+      sourceID,
+      date: source.date,
+      costUSD: source.costUSD,
+      input: source.input,
+      output: source.output,
+      ...(source.assistantMessageID ? { assistantMessageID: source.assistantMessageID } : {}),
+      ...(source.sourceKind ? { sourceKind: source.sourceKind } : {}),
+      ...(source.operatorReceiptID ? { operatorReceiptID: source.operatorReceiptID } : {}),
+    },
+  }
 }

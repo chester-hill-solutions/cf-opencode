@@ -58,9 +58,11 @@ import {
   ACCOUNTING_POLICY_ID,
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
+import { browserMcpEnvironment } from "./src/browser-mcp"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
+import { WorkspacePublishStale, WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
+import { parseWorkspaceRevision } from "./src/workspace-revision"
 import { parseCommitRequest } from "./src/workspace-commit"
-import { WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
 import { invokeWorkspacePatch, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
@@ -140,9 +142,16 @@ function workspacePublishRoute(request: Request, host: WorkspaceRepositoryHost):
   if (request.method !== "POST") return Promise.resolve(new Response("method not allowed", { status: 405, headers: { allow: "POST" } }))
   return enqueueLifecycle(async () => {
     try {
-      return Response.json(await host.publishBranch(), { headers: { "cache-control": "no-store" } })
-    } catch {
-      return Response.json({ error: "Workspace publication is unavailable or no longer matches the bound repository.", code: "WORKSPACE_PUBLISH_UNAVAILABLE" }, { status: 409, headers: { "cache-control": "no-store" } })
+      const input = await workspaceCheckRequest(request)
+      if (typeof input.token !== "string") throw new WorkspacePublishStale()
+      const revision = parseWorkspaceRevision(input.revision)
+      request.signal.throwIfAborted()
+      return Response.json(await host.publishBranch(revision, input.token), { headers: { "cache-control": "no-store" } })
+    } catch (error) {
+      const stale = error instanceof WorkspacePublishStale
+      return Response.json({ code: stale ? "WORKSPACE_PUBLICATION_STALE" : "WORKSPACE_PUBLISH_UNAVAILABLE" }, {
+        status: stale ? 409 : 503, headers: { "cache-control": "no-store" },
+      })
     }
   })
 }
@@ -249,7 +258,7 @@ function workspaceCommitRoute(request: Request): Promise<Response> {
 }
 
 const workspaceDeliveryRoutes = new Map([
-  ["/workspace/publish", workspacePublishRoute],
+  ["/workspace/publish-reviewed", workspacePublishRoute],
   ["/workspace/commit", workspaceCommitRoute],
   ["/workspace/review/patch", workspacePatchRoute],
   ["/workspace/sync", workspaceSyncRoute],
@@ -764,6 +773,7 @@ export function buildOpencodeEnv(
     S3_ACCESS_KEY_ID: readiness.access_key_id,
     S3_SECRET_ACCESS_KEY: readiness.secret_access_key,
     ...opencodeFeedbackEnvironment(source),
+    ...browserMcpEnvironment(source),
     ...opencodeAgentToolEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG

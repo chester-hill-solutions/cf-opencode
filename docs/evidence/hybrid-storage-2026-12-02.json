@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "stow": "0.4.4",
+  "native": [
+    {
+      "name": "stage",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "publish",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "recover",
+      "observed": {
+        "winner": "job-alpha",
+        "preserved": [
+          "base",
+          "job-alpha",
+          "job-beta"
+        ],
+        "recoveryWrites": 0
+      },
+      "termination": "SIGKILL"
+    }
+  ],
+  "embedded": [
+    {
+      "name": "stage",
+      "instance": "347ce533-a202-41c0-a7b0-ef2b2860371e",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 4,
+        "records": 9,
+        "physicalBytes": 3843
+      }
+    },
+    {
+      "name": "publish",
+      "instance": "56a9fba0-0107-4e06-a8da-3434b14a6675",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 6,
+        "records": 11,
+        "physicalBytes": 5126
+      }
+    },
+    {
+      "name": "recover",
+      "instance": "9f1b51ea-638d-4e07-b700-43961ff6a37d",
+      "observed": {
+        "winner": "job-alpha",
+        "preserved": [
+          "base",
+          "job-alpha",
+          "job-beta"
+        ],
+        "recoveryWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 6,
+        "records": 11,
+        "physicalBytes": 5126
+      }
+    }
+  ]
+}

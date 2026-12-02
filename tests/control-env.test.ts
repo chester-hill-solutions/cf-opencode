@@ -26,7 +26,7 @@ describe("buildOpencodeEnv", () => {
         CONTROL_TOKEN: "control-secret",
         API_TOKEN: "api-secret",
         SLACK_BOT_TOKEN: "xoxb-secret",
-        OPENCODE_CONFIG_CONTENT: JSON.stringify({ experimental: { background_compaction: true } }),
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: true } }),
       },
       "opencode-password",
       readiness,
@@ -39,10 +39,10 @@ describe("buildOpencodeEnv", () => {
     expect(env.OPENCODE_SERVER_PASSWORD).toBe("opencode-password")
     expect(env.OPENCODE_CONFIG_CONTENT).toBe(ACCOUNTING_POLICY_CONTENT)
     expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}")).toEqual({
-      experimental: { background_compaction: false },
+      compaction: { background: false },
       agents: { title: { disabled: true } },
     })
-    expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"background_compaction":true')
+    expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"background":true')
     expect(env.CONTROL_TOKEN).toBeUndefined()
     expect(env.API_TOKEN).toBeUndefined()
     expect(env.SLACK_BOT_TOKEN).toBeUndefined()
@@ -90,6 +90,21 @@ describe("buildOpencodeEnv", () => {
     expect(env.HARNESS_FEEDBACK_REPORT_TOKEN).toBe("report-only")
     expect(env.HARNESS_FEEDBACK_GITHUB_TOKEN).toBeUndefined()
     expect(env.HARNESS_FEEDBACK_WEBHOOK_SECRET).toBeUndefined()
+  })
+
+  test("forwards only the browser attachment paths to OpenCode", () => {
+    const env = buildOpencodeEnv({
+      CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
+      CRAB_BROWSER_SUPPORT_DIR: "/var/lib/aboiteau/browser",
+      CRAB_BROWSER_TCP: "127.0.0.1:7777",
+      CRAB_BROWSER_TOKEN_FILE: "/var/lib/aboiteau/run/crab.token",
+      CRAB_BROWSER_TOKEN: "inline-secret",
+    }, "opencode-password", readiness)
+    expect(env.CRAB_BROWSER_MCP).toBe("/usr/local/bin/crab-mcp")
+    expect(env.CRAB_BROWSER_SUPPORT_DIR).toBe("/var/lib/aboiteau/browser")
+    expect(env.CRAB_BROWSER_TCP).toBe("127.0.0.1:7777")
+    expect(env.CRAB_BROWSER_TOKEN_FILE).toBe("/var/lib/aboiteau/run/crab.token")
+    expect(env.CRAB_BROWSER_TOKEN).toBeUndefined()
   })
 
   test("refuses to start OpenCode without validated native workspace readiness", () => {

@@ -8,11 +8,11 @@ describe("assertAccountingPolicy", () => {
     expect(() =>
       assertAccountingPolicy([
         document({
-          experimental: { background_compaction: true },
+          compaction: { background: true },
           agents: { title: { disabled: false } },
         }),
         document({
-          experimental: { background_compaction: false },
+          compaction: { background: false },
           agents: { title: { disabled: true } },
         }),
       ]),
@@ -23,27 +23,34 @@ describe("assertAccountingPolicy", () => {
     expect(() =>
       assertAccountingPolicy([
         document({
-          experimental: { background_compaction: false },
+          compaction: { background: false },
           agents: { title: { disabled: true } },
         }),
         document({
-          experimental: { background_compaction: true },
+          compaction: { background: true },
           agents: { title: { disabled: false } },
         }),
       ]),
-    ).toThrow("background_compaction is enabled")
+    ).toThrow("compaction.background is enabled")
   })
 
   test("rejects a later title-agent configuration that re-enables generation", () => {
     expect(() =>
       assertAccountingPolicy([
         document({
-          experimental: { background_compaction: false },
+          compaction: { background: false },
           agents: { title: { disabled: true } },
         }),
         document({ agents: { title: { disabled: false } } }),
       ]),
     ).toThrow("title agent is enabled")
+  })
+
+  test("retains a foreground policy when later documents set another compaction field", () => {
+    expect(() => assertAccountingPolicy([
+      document({ compaction: { background: false }, agents: { title: { disabled: true } } }),
+      document({ compaction: { buffer: 4096 } }),
+    ])).not.toThrow()
   })
 
   test("rejects missing policy and malformed config entries", () => {
@@ -52,7 +59,7 @@ describe("assertAccountingPolicy", () => {
     expect(() =>
       assertAccountingPolicy([
         document({
-          experimental: { background_compaction: false },
+          compaction: { background: false },
           agents: { title: { disabled: true } },
         }),
         { type: "directory" },

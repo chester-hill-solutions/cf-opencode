@@ -1,0 +1,151 @@
+import { readFileSync, writeFileSync } from "node:fs"
+import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
+import { createWorkspaceToolsPlugin } from "../../../src/conversation/workspace-file-tools.ts"
+import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
+import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+
+const providerID = Provider.ID.make("portable-opencode-fixture")
+const modelID = Model.ID.make("bounded-workspace")
+const usage = {
+  inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+}
+const program = `
+  const head = JSON.parse(await tools.workspace_head({}));
+  const original = JSON.parse(await tools.workspace_read_file({revisionID:head.revisionID,path:"README.md"}));
+  const text = original.text + "edited by standalone OpenCode\\n";
+  const edit = JSON.parse(await tools.workspace_edit_files({expectedRevision:head.revisionID,edits:[{path:"README.md",text}]}));
+  if (edit.status !== "committed") throw new Error("edit did not commit: " + edit.status);
+  const receipt = JSON.parse(await tools.workspace_edit_result({candidateRevision:edit.revisionID}));
+  if (receipt.status !== "committed" || receipt.revisionID !== edit.revisionID || receipt.parentRevision !== head.revisionID) {
+    throw new Error("edit receipt did not commit: " + receipt.status);
+  }
+  const verified = JSON.parse(await tools.workspace_read_file({revisionID:edit.revisionID,path:"README.md"}));
+  return JSON.stringify({base:head.revisionID,revisionID:edit.revisionID,text:verified.text,receipt});
+`
+
+function textParts(text: string) {
+  return [
+    { type: "text-start", id: "portable-answer" },
+    { type: "text-delta", id: "portable-answer", delta: text },
+    { type: "text-end", id: "portable-answer" },
+  ]
+}
+
+function isCodeMode(prompt: Array<{ role: string; content: Array<{ type: string; text?: string }> }>) {
+  return prompt.some(message => message.role === "user" && message.content.some(part =>
+    part.type === "text" && part.text?.includes("CodeMode")))
+}
+
+function priorResult(prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>) {
+  const last = prompt.at(-1)
+  if (last?.role !== "tool") return undefined
+  return last.content.find(part => part.type === "tool-result" && part.toolName === "execute")
+}
+
+const model = {
+  specificationVersion: "v3",
+  provider: providerID,
+  modelId: modelID,
+  supportedUrls: {},
+  async doGenerate() { throw new Error("portable fixture requires streaming") },
+  async doStream({ prompt, tools, abortSignal }: {
+    prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>
+    tools?: Array<{ type: string; name: string }>
+    abortSignal?: AbortSignal
+  }) {
+    abortSignal?.throwIfAborted()
+    let parts: Array<Record<string, unknown>>
+    const result = priorResult(prompt)
+    if (result) {
+      const output = result.output as { type?: string; value?: unknown } | undefined
+      if (output?.type !== "text" || typeof output.value !== "string") throw new Error("portable fixture expected CodeMode text result")
+      parts = textParts(output.value)
+    } else {
+      if (!isCodeMode(prompt)) throw new Error("portable fixture accepts only the bounded CodeMode prompt")
+      if (!tools?.some(tool => tool.type === "function" && tool.name === "execute")) {
+        throw new Error("OpenCode did not advertise its CodeMode execute tool")
+      }
+      parts = [{ type: "tool-call", toolCallId: "portable-codemode-call", toolName: "execute", input: JSON.stringify({ code: program }) }]
+    }
+    const finished = Boolean(result)
+    const stream = new ReadableStream({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] })
+      for (const part of parts) controller.enqueue(part)
+      controller.enqueue({ type: "finish", finishReason: { unified: finished ? "stop" : "tool-calls", raw: finished ? "stop" : "tool_calls" }, usage })
+      controller.close()
+    } })
+    return { stream }
+  },
+}
+
+function fixtureProvider() {
+  return Plugin.define({ id: "portable-opencode-provider", async setup(ctx) {
+    const packageName = "aisdk:portable-opencode-fixture"
+    await ctx.provider.transform(editor => editor.add({
+      info: { id: providerID, name: "Portable local fixture", activation: "enabled", package: packageName },
+      models: [{ ...Model.Info.default(providerID, modelID), package: packageName, limit: { context: 8192, output: 512 } }],
+    }))
+    await ctx.aisdk.hook("sdk", event => { event.sdk = { languageModel: () => model } }, { providerID })
+    await ctx.tool.transform(tools => { for (const tool of tools.list()) tools.remove(tool.id) })
+  } })
+}
+
+const environmentReport = process.env.PORTABLE_ENV_REPORT
+if (!environmentReport) throw new Error("PORTABLE_ENV_REPORT is required")
+const actualEnvKeys = Object.keys(process.env).sort()
+const expectedEnvValue = process.env.PORTABLE_ALLOWED_ENV_KEYS
+if (!expectedEnvValue) throw new Error("PORTABLE_ALLOWED_ENV_KEYS is required")
+const expectedEnvKeys = JSON.parse(expectedEnvValue) as string[]
+if (JSON.stringify(actualEnvKeys) !== JSON.stringify([...expectedEnvKeys].sort())) {
+  throw new Error(`OpenCode child process received an unexpected environment key: ${actualEnvKeys.filter(key => !expectedEnvKeys.includes(key)).join(",")}`)
+}
+writeFileSync(environmentReport, JSON.stringify({ actualEnvKeys, clean: true }), { mode: 0o600 })
+const workspaceOrigin = process.env.PORTABLE_WORKSPACE_ORIGIN
+const workspacePeer = process.env.PORTABLE_WORKSPACE_PEER
+if (!workspaceOrigin?.startsWith("http://127.0.0.1:") || !workspacePeer) throw new Error("trusted loopback workspace peer is required")
+const ledgerStateDirectory = process.env.PORTABLE_LEDGER_STATE
+const admissionPath = process.env.PORTABLE_ADMISSION
+const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
+const ownerPeer = process.env.PORTABLE_OWNER_PEER
+if (!ledgerStateDirectory || (!admissionPath && !ownerOrigin)) throw new Error("a workspace ledger and admission owner are required")
+const provider = fixtureProvider()
+
+export default Plugin.define({ id: "portable-opencode-workspace-fixture", async setup(ctx) {
+  await provider.setup(ctx)
+  const workspace = { fetch: (request: Request) => forwardPrivateWorkspaceRequest(request, workspaceOrigin, workspacePeer) }
+  const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
+  try {
+    const workspacePlugin = createWorkspaceToolsPlugin({
+      workspace, ledger: store.ledger, readPaths: ["README.md"], writePaths: ["README.md"],
+      async operationID(call) {
+        if (!admissionPath) {
+          if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
+          const response = await fetch(new URL("/private/session/tool-owner", ownerOrigin), {
+            method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+            body: JSON.stringify(call), redirect: "error", signal: AbortSignal.timeout(5000),
+          })
+          if (!response.ok) throw new Error("standalone admission refused the workspace tool call")
+          const owner = await response.json() as { operationID?: string }
+          if (!owner.operationID) throw new Error("standalone admission returned no operation")
+          return owner.operationID
+        }
+        const ticket = JSON.parse(readFileSync(admissionPath, "utf8")) as {
+          sessionID: string
+          operationID: string
+          toolCalls?: Array<{ sessionID: string; messageID: string; callID: string }>
+        }
+        if (call.sessionID !== ticket.sessionID) throw new Error("session is outside the one-turn fixture admission")
+        ticket.toolCalls ??= []
+        ticket.toolCalls.push(call)
+        writeFileSync(admissionPath, JSON.stringify(ticket), { mode: 0o600 })
+        return ticket.operationID
+      },
+    })
+    await workspacePlugin.setup(ctx)
+  } catch (error) {
+    await store.close()
+    throw error
+  }
+  return () => store.close()
+} })

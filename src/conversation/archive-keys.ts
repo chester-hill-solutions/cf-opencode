@@ -24,10 +24,6 @@ export interface ArchiveKeyRing {
 }
 
 /** Archive custom metadata: the base fields plus the key identity when known. */
-export function archiveMetadata(base: Record<string, string>, keyId: string | undefined): Record<string, string> {
-  return keyId ? { ...base, keyId } : base
-}
-
 /** Active secret first, then the retained ones, without duplicates. */
 export function configuredMasters(env: ArchivePolicyEnv): string[] {
   const previous = (env.VAULT_MASTER_KEY_PREVIOUS ?? "").split(",").map((entry) => entry.trim()).filter(Boolean)

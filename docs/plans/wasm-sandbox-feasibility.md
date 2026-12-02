@@ -2,22 +2,20 @@
 
 > **Not a planning authority.** The single canonical plan is [docs/roadmap.md](../roadmap.md). This document is retained as research reference only; no work here is scheduled, and the roadmap wins on any disagreement.
 
-Research date: 2026-11-11. Status: retained research; implementation now follows
-the [sandbox-lighter plan](sandbox-lighter-plan.md). Experiment and runtime
-migration remain gated by that plan's Computer spike.
+Research date: 2026-11-11. Status: retained research; current implementation
+sequencing belongs solely to the master plan.
 
 ## Current planning decision
 
-Keep OpenCode in Cloudflare Containers with stow-s3 and R2. Reliability, recovery,
-tenant/credential isolation and onboarding take priority. No WASM, isolate or
-alternative-runtime prototype is scheduled; the earlier two-day spike suggestion
-is superseded. The [roadmap runtime direction and revisit gate](../roadmap.md#runtime-direction--retain-the-current-stack)
-govern this note and its companion research.
-
-The architecture, storage contracts and experiment below are conditional reference
-material. Revisit them only when measured startup latency, idle cost or concurrency
-limits justify a change. AgentOS-inspired jobs, recovery visibility, scoped
-capabilities and explicit limits belong to the existing stack's roadmap tickets.
+**Reconciled 2026-12-01.** The user-directed
+[hybrid execution target](../roadmap.md#hybrid-execution) now requires useful
+OpenCode/CodeMode work and Stow access outside the task VM, with native jobs for
+required capabilities. It supersedes the blanket alternative-runtime deferral.
+PORT-4a/5b/7a and R0-24 own bounded qualification; this document supplies dated
+storage/runtime questions rather than schedules an additional spike. Broad
+POSIX/WASI emulation and AgentOS adoption remain outside this direction. Any
+"deferred" recommendation or old package status below belongs to the historical
+research; use the current source review and canonical handoffs before acting.
 
 ## Conclusion
 

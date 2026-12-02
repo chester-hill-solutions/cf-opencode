@@ -1,0 +1,64 @@
+import { assertAccountingPolicy } from "../accounting-policy"
+import type { makeClient } from "../opencode"
+import type { ConversationState } from "../state"
+import type { EmbeddedNativeChecks } from "./turn-native-check"
+import { prepareWorkspaceRepositoryImport } from "./repository-import"
+
+/** Selected by the host at construction. HTTP callers cannot switch the owner of a session. */
+export interface EmbeddedSessionHost {
+  harness: {
+    use: UseSession
+    submit(text: string, options: { session: string; operationId: string }): Promise<{ session: string; operationId: string }>
+  }
+  /** Verify the workspace revision persisted by the tools before returning success. */
+  capture(state: ConversationState): Promise<boolean>
+  nativeChecks?: EmbeddedNativeChecks
+}
+
+export type UseSession = <T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean) => Promise<T>
+
+export function repositoryImportPreparation(options: Parameters<typeof prepareWorkspaceRepositoryImport>[0]): () => Promise<void> {
+  return () => prepareWorkspaceRepositoryImport(options)
+}
+
+interface SessionOperations {
+  use: UseSession
+  warm: UseSession
+  prepare(): Promise<void>
+  prepareWorkspaceRepository?(): Promise<void>
+  beforeDispatch(): Promise<void>
+  submit(sessionID: string, text: string, operationID: string): Promise<void>
+  available(): boolean
+}
+
+export function sessionOperations(embedded: EmbeddedSessionHost | undefined, native: Omit<SessionOperations, "submit">): SessionOperations {
+  if (!embedded) return {
+    ...native,
+    async submit(sessionID, text, operationID) {
+      await native.use(client => client.session.prompt({ sessionID, text, delivery: "queue", id: `msg_${operationID}` }))
+    },
+  }
+  const { harness } = embedded
+  const use: UseSession = fn => harness.use(fn)
+  const verify = () => use(async client => assertAccountingPolicy(await client.config.get()))
+  const prepare = async () => {
+    await native.prepareWorkspaceRepository?.()
+    await verify()
+  }
+  const beforeDispatch = async () => {
+    await native.prepareWorkspaceRepository?.()
+    await verify()
+  }
+  return {
+    use, warm: use, prepare, beforeDispatch,
+    async submit(sessionID, text, operationID) {
+      const receipt = await harness.submit(text, { session: sessionID, operationId: operationID })
+      if (receipt.session !== sessionID || receipt.operationId !== operationID) {
+        throw new Error("OpenCode acknowledged a different session or operation")
+      }
+      // accepted:false acknowledges an already submitted ID. The observer reads
+      // the original operation's terminal events before it can release the hold.
+    },
+    available: () => true,
+  }
+}

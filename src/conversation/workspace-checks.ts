@@ -1,24 +1,38 @@
 import type { ContainerPort } from "../opencode"
 import type { ConversationStore } from "../state"
+import type { TurnRecord } from "../turns"
 import type { ConversationCheckpoints } from "./checkpoints"
-import { archiveMetadata } from "./archive-keys"
+import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes, encryptedLength, encryptTransform } from "../archive-crypto"
 import {
   parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256,
   WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest,
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
-import { verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
+import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 
 const ROW_PREFIX = "workspaceCheck:"
+const OWNER_PREFIX = "workspaceCheckOwner:"
 const MAX_INTENTS = 10
 const LEGACY_SOURCE_BYTES = 8 * 1024 * 1024
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const SHA256 = /^[0-9a-f]{64}$/
 type StoredCheckSource = WorkspaceCheckSnapshotIdentity & ({ canonicalJSON: string } | { etag: string })
+
+export interface WorkspaceCheckTurnOwner {
+  turnID: string
+  sessionID: string
+  operationID: string
+  revisionID: string
+}
+
+export interface EmbeddedWorkspaceCheckSource {
+  snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>
+  head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
+}
 
 function isOID(value: unknown): value is string {
   return typeof value === "string" && OID.test(value)
@@ -44,6 +58,13 @@ interface WorkspaceChecksOptions {
   useWarmRuntime<T>(operation: () => Promise<T>): Promise<T>
   control(): ContainerPort
   blocked(): Promise<boolean>
+  embeddedBlocked?(): Promise<boolean>
+  embeddedSource?: EmbeddedWorkspaceCheckSource
+}
+
+function freshnessResponse(intent: WorkspaceCheckIntent, status: "current" | "stale" | "unknown", observedCommitOID: string | null, observedTreeOID: string | null): Response {
+  return reply({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
+    observedCommitOID, observedTreeOID, status, mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified" })
 }
 
 function reply(value: unknown, status = 200): Response {
@@ -99,7 +120,80 @@ export class ConversationWorkspaceChecks {
   constructor(private readonly options: WorkspaceChecksOptions) {}
 
   private key(id: string): string { return `${ROW_PREFIX}${id}` }
+  private ownerKey(id: string): string { return `${OWNER_PREFIX}${id}` }
   private sourceKey(id: string): string { return `workspaces/${this.options.id}/checks/${id}.json` }
+
+  private parseOwner(value: unknown): WorkspaceCheckTurnOwner {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+    const owner = value as Record<string, unknown>
+    const keys = ["turnID", "sessionID", "operationID", "revisionID"]
+    if (Object.keys(owner).length !== keys.length || keys.some(key => !Object.hasOwn(owner, key))) {
+      throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+    }
+    if (!this.validOwnerIdentity(owner) || !this.validOwnerGrant(owner)) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+    return { turnID: owner.turnID as string, sessionID: owner.sessionID as string,
+      operationID: owner.operationID as string, revisionID: owner.revisionID as string }
+  }
+
+  private validOwnerIdentity(owner: Record<string, unknown>): boolean {
+    return typeof owner.turnID === "string" && owner.turnID.startsWith("turn_") && UUID.test(owner.turnID.slice(5)) &&
+      typeof owner.sessionID === "string" && owner.sessionID.length > 0 && owner.sessionID.length <= 256
+  }
+
+  private validOwnerGrant(owner: Record<string, unknown>): boolean {
+    return typeof owner.operationID === "string" && UUID.test(owner.operationID) &&
+      typeof owner.revisionID === "string" && UUID.test(owner.revisionID)
+  }
+
+  private sameOwner(left: WorkspaceCheckTurnOwner, right: WorkspaceCheckTurnOwner): boolean {
+    return left.turnID === right.turnID && left.sessionID === right.sessionID &&
+      left.operationID === right.operationID && left.revisionID === right.revisionID
+  }
+
+  private async ownerFor(id: string): Promise<WorkspaceCheckTurnOwner | undefined> {
+    const value = await this.options.storage.get<unknown>(this.ownerKey(id))
+    return value === undefined ? undefined : this.parseOwner(value)
+  }
+
+  private async assertActiveTurn(owner: WorkspaceCheckTurnOwner, binding: WorkspaceCheckIntent["binding"]): Promise<void> {
+    const state = await this.options.store.get()
+    const turn = state.turns?.find(item => item.id === owner.turnID)
+    if (!this.activeTurnMatches(state, turn, owner, binding) || !this.activeTurnReserved(state, turn, owner) ||
+      !this.activeTurnSafe(state, turn)) throw new CheckError(409, "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
+    if (await this.options.embeddedBlocked?.()) throw new CheckError(409, "WORKSPACE_CHECK_WORKSPACE_BUSY")
+  }
+
+  private activeTurnMatches(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined,
+    owner: WorkspaceCheckTurnOwner, binding: WorkspaceCheckIntent["binding"]): boolean {
+    return state.turnID === owner.turnID && state.sessionID === owner.sessionID && state.phase === "running" &&
+      JSON.stringify(parseWorkspaceRepositoryReceipt(state.workspaceRepository)) === JSON.stringify(binding) &&
+      turn?.sessionID === owner.sessionID && (turn?.state === "dispatched" || turn?.state === "running")
+  }
+
+  private activeTurnReserved(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined,
+    owner: WorkspaceCheckTurnOwner): boolean {
+    return state.budgetReservation?.reservationID === owner.operationID && state.budgetReservation.dispatched === true &&
+      turn?.reservationID === owner.operationID
+  }
+
+  private activeTurnSafe(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined): boolean {
+    return !turn?.cancellation?.requested && !state.lifecycleJobsSealed && !state.checkpointPending && Object.keys(state.pending).length === 0
+  }
+
+  async turnOwner(requestID: string): Promise<WorkspaceCheckTurnOwner | undefined> {
+    const owner = await this.ownerFor(requestID)
+    if (owner && !await this.get(requestID)) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
+    return owner
+  }
+
+  async assertTurnOwner(owner: WorkspaceCheckTurnOwner, expectedBinding?: WorkspaceCheckIntent["binding"]): Promise<void> {
+    const state = await this.options.store.get()
+    let binding: WorkspaceCheckIntent["binding"]
+    try { binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository) }
+    catch { throw new CheckError(409, "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT") }
+    if (expectedBinding && JSON.stringify(binding) !== JSON.stringify(expectedBinding)) throw new CheckError(409, "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
+    await this.assertActiveTurn(owner, binding)
+  }
 
   async get(id: string): Promise<WorkspaceCheckIntent | undefined> {
     const value = await this.options.storage.get<unknown>(this.key(id))
@@ -199,6 +293,7 @@ export class ConversationWorkspaceChecks {
   async create(request: WorkspaceCheckRequest): Promise<Response> {
     return this.options.admission(async () => {
       let intent = await this.get(request.requestID)
+      await this.assertNativeOwner(request.requestID)
       const created = !intent
       if (intent && !sameWorkspaceCheckRequest(intent, request)) throw new CheckError(409, "WORKSPACE_CHECK_REQUEST_CONFLICT")
       if (intent?.status === "exported") return reply({ workspaceCheck: intent })
@@ -243,6 +338,131 @@ export class ConversationWorkspaceChecks {
       }))
       return reply({ workspaceCheck: result }, created ? 201 : 200)
     })
+  }
+
+  private async assertNativeOwner(requestID: string): Promise<void> {
+    if (await this.ownerFor(requestID)) throw new CheckError(409, "WORKSPACE_CHECK_EMBEDDED_OWNER_CONFLICT")
+  }
+
+  /** Export a committed snapshot from the trusted server-selected Stow source. */
+  async exportForTurn(requestInput: WorkspaceCheckRequest, ownerInput: WorkspaceCheckTurnOwner,
+    authorize?: () => Promise<void>): Promise<WorkspaceCheckIntent> {
+    const embeddedSource = this.options.embeddedSource
+    if (!embeddedSource) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    const request = parseWorkspaceCheckRequest(requestInput)
+    const owner = this.parseOwner(ownerInput)
+    return this.options.admission(async () => {
+      await authorize?.()
+      return this.exportEmbedded(request, owner, embeddedSource)
+    })
+  }
+
+  private async exportEmbedded(request: WorkspaceCheckRequest, owner: WorkspaceCheckTurnOwner, embeddedSource: EmbeddedWorkspaceCheckSource): Promise<WorkspaceCheckIntent> {
+    const [existing, retainedOwner] = await Promise.all([this.get(request.requestID), this.ownerFor(request.requestID)])
+    if (existing || retainedOwner) return this.reuseEmbedded(request, owner, existing, retainedOwner)
+    return this.createEmbedded(request, owner, embeddedSource)
+  }
+
+  private async reuseEmbedded(request: WorkspaceCheckRequest, owner: WorkspaceCheckTurnOwner, intent?: WorkspaceCheckIntent,
+    retainedOwner?: WorkspaceCheckTurnOwner): Promise<WorkspaceCheckIntent> {
+    if (!intent || !retainedOwner || !sameWorkspaceCheckRequest(intent, request) || !this.sameOwner(retainedOwner, owner)) {
+      throw new CheckError(409, "WORKSPACE_CHECK_REQUEST_CONFLICT")
+    }
+    await this.assertActiveTurn(owner, intent.binding)
+    if (intent.status === "exported") return intent
+    const recovered = await this.storedSource(intent)
+    if (!recovered) return this.recoverEmbeddedSnapshot(intent, owner)
+    const head = await this.embeddedHead(intent.binding)
+    this.assertOwnerHead(head, owner, intent)
+    return this.exported(intent, recovered)
+  }
+
+  private async recoverEmbeddedSnapshot(intent: WorkspaceCheckIntent, owner: WorkspaceCheckTurnOwner): Promise<WorkspaceCheckIntent> {
+    const source = this.options.embeddedSource
+    if (!source) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    const before = await this.embeddedHead(intent.binding)
+    this.assertOwnerHead(before, owner, intent)
+    const snapshot = await within(source.snapshot(owner.revisionID, intent.binding), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
+    const verified = await verifyWorkspaceCheckSnapshot(snapshot)
+    if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(intent.binding) || verified.commit !== intent.commitOID || verified.tree !== before.tree) {
+      throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    }
+    const afterSnapshot = await this.embeddedHead(intent.binding)
+    if (!this.sameEmbeddedHead(before, afterSnapshot)) throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    const key = await this.options.checkpoints.cryptoKey()
+    if (!key) throw new CheckError(503, "WORKSPACE_CHECK_ENCRYPTION_REQUIRED")
+    const { sourceReceipt, currentHead } = await this.saveEmbeddedSnapshot(intent, verified, key)
+    if (!this.sameEmbeddedHead(afterSnapshot, currentHead)) throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    return this.exported(intent, sourceReceipt)
+  }
+
+  private assertOwnerHead(head: { revisionID: string; commit: string; tree: string }, owner: WorkspaceCheckTurnOwner, intent: WorkspaceCheckIntent): void {
+    if (head.revisionID !== owner.revisionID || head.commit !== intent.commitOID || (intent.source && head.tree !== intent.source.treeOID)) {
+      throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    }
+  }
+
+  private async createEmbedded(request: WorkspaceCheckRequest, owner: WorkspaceCheckTurnOwner, source: EmbeddedWorkspaceCheckSource): Promise<WorkspaceCheckIntent> {
+    let binding: WorkspaceCheckIntent["binding"]
+    try { binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository) }
+    catch { throw new CheckError(409, "WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY") }
+    if (binding.bindingID !== request.expectedBindingID) throw new CheckError(409, "WORKSPACE_CHECK_BINDING_CONFLICT")
+    await this.assertActiveTurn(owner, binding)
+    const [initialHead, snapshot] = await Promise.all([this.embeddedHead(binding), within(source.snapshot(owner.revisionID, binding), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
+    this.checkEmbeddedHead(initialHead, owner, request)
+    const verified = await verifyWorkspaceCheckSnapshot(snapshot)
+    if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(binding) || verified.commit !== request.commitOID || verified.tree !== initialHead.tree) {
+      throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    }
+    const fencedHead = await this.embeddedHead(binding)
+    if (!this.sameEmbeddedHead(initialHead, fencedHead)) throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    const key = await this.options.checkpoints.cryptoKey()
+    if (!key) throw new CheckError(503, "WORKSPACE_CHECK_ENCRYPTION_REQUIRED")
+    const intent = await this.persistEmbeddedIntent(request, owner, binding)
+    const { sourceReceipt, currentHead } = await this.saveEmbeddedSnapshot(intent, verified, key)
+    if (!this.sameEmbeddedHead(fencedHead, currentHead)) throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+    return this.exported(intent, sourceReceipt)
+  }
+
+  private checkEmbeddedHead(head: { revisionID: string; commit: string; tree: string }, owner: WorkspaceCheckTurnOwner, request: WorkspaceCheckRequest): void {
+    if (head.revisionID !== owner.revisionID || head.commit !== request.commitOID) throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
+  }
+
+  private async persistEmbeddedIntent(request: WorkspaceCheckRequest, owner: WorkspaceCheckTurnOwner, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckIntent> {
+    const intent = parseWorkspaceCheckIntent({ ...request, schemaVersion: 1, binding, status: "requested", checksNotRun: true,
+      mode: "committed_only", createdAt: Date.now(), source: null, worktreeChanges: "unverified" })
+    await this.options.storage.transaction(async txn => {
+      if (await txn.get(this.key(request.requestID)) !== undefined || await txn.get(this.ownerKey(request.requestID)) !== undefined) {
+        throw new CheckError(409, "WORKSPACE_CHECK_REQUEST_CONFLICT")
+      }
+      if ((await txn.list({ prefix: ROW_PREFIX, limit: MAX_INTENTS + 1 })).size >= MAX_INTENTS) throw new CheckError(429, "WORKSPACE_CHECK_INTENT_LIMIT")
+      await txn.put(this.key(request.requestID), intent)
+      await txn.put(this.ownerKey(request.requestID), owner)
+    })
+    return intent
+  }
+
+  private async saveEmbeddedSnapshot(intent: WorkspaceCheckIntent, verified: VerifiedWorkspaceCheckSnapshot, key: CryptoKey): Promise<{
+    sourceReceipt: WorkspaceCheckSnapshotIdentity; currentHead: { revisionID: string; commit: string; tree: string }
+  }> {
+    const { body, bytes } = streamWorkspaceCheckSnapshot(verified)
+    const response = new Response(body, { headers: { [WORKSPACE_CHECK_BYTES_HEADER]: String(bytes),
+      [WORKSPACE_CHECK_DIGEST_HEADER]: verified.snapshotSHA256, [WORKSPACE_CHECK_FORMAT_HEADER]: WORKSPACE_CHECK_STREAM_FORMAT } })
+    return this.storeStream(intent, response, key).then(sourceReceipt =>
+      this.embeddedHead(intent.binding).then(currentHead => ({ sourceReceipt, currentHead })))
+  }
+
+  private async embeddedHead(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }> {
+    const embeddedSource = this.options.embeddedSource
+    if (!embeddedSource) throw new CheckError(503, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+    const head = await within(embeddedSource.head(binding), 10_000)
+    if (!head || typeof head.revisionID !== "string" || !UUID.test(head.revisionID) || !isOID(head.commit) || !isOID(head.tree) ||
+      head.commit.length !== head.tree.length) throw new CheckError(503, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+    return head
+  }
+
+  private sameEmbeddedHead(left: { revisionID: string; commit: string; tree: string }, right: { revisionID: string; commit: string; tree: string }): boolean {
+    return left.revisionID === right.revisionID && left.commit === right.commit && left.tree === right.tree
   }
 
   private async sourceMetadata(intent: WorkspaceCheckIntent, digest: string, extra: Record<string, string> = {}) {
@@ -305,6 +525,8 @@ export class ConversationWorkspaceChecks {
     let status: "current" | "stale" | "unknown" = "unknown"
     let observedCommitOID: string | null = null, observedTreeOID: string | null = null
     try {
+      const owner = await this.ownerFor(intent.requestID)
+      if (owner) return await this.embeddedFreshness(intent, owner)
       const binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository)
       if (JSON.stringify(binding) !== JSON.stringify(intent.binding)) status = "stale"
       else {
@@ -314,8 +536,24 @@ export class ConversationWorkspaceChecks {
         status = commit === intent.commitOID && (!intent.source || tree === intent.source.treeOID) ? "current" : "stale"
       }
     } catch { /* Missing/cold/unverifiable runtime is unknown, never fresh. */ }
-    return reply({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
-      observedCommitOID, observedTreeOID, status, mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified" })
+    return freshnessResponse(intent, status, observedCommitOID, observedTreeOID)
+  }
+
+  private async embeddedFreshness(intent: WorkspaceCheckIntent, owner: WorkspaceCheckTurnOwner): Promise<Response> {
+    let status: "current" | "stale" | "unknown" = "unknown"
+    let observedCommitOID: string | null = null, observedTreeOID: string | null = null
+    try {
+      const binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository)
+      if (JSON.stringify(binding) !== JSON.stringify(intent.binding)) status = "stale"
+      else if (this.options.embeddedSource) {
+        const head = await this.embeddedHead(intent.binding)
+        observedCommitOID = head.commit
+        observedTreeOID = head.tree
+        status = head.revisionID === owner.revisionID && head.commit === intent.commitOID &&
+          (!intent.source || head.tree === intent.source.treeOID) ? "current" : "stale"
+      }
+    } catch { /* Missing source authority remains unknown, never fresh. */ }
+    return freshnessResponse(intent, status, observedCommitOID, observedTreeOID)
   }
 
   private async readHead(binding: WorkspaceCheckIntent["binding"], signal = AbortSignal.timeout(10_000), ancestor?: string): Promise<{ commit: string; tree: string }> {
@@ -414,6 +652,7 @@ export class ConversationWorkspaceChecks {
 
   /** Called only by the existing guarded hard reset/delete lifecycle. */
   async clear(): Promise<void> {
-    for (const key of (await this.options.storage.list({ prefix: ROW_PREFIX })).keys()) await this.options.storage.delete(key)
+    const [intents, owners] = await Promise.all([this.options.storage.list({ prefix: ROW_PREFIX }), this.options.storage.list({ prefix: OWNER_PREFIX })])
+    await Promise.all([...intents.keys(), ...owners.keys()].map(key => this.options.storage.delete(key)))
   }
 }

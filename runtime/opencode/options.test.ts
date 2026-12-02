@@ -119,6 +119,35 @@ describe("evented runtime options", () => {
     for (const plugin of content.plugins ?? []) expect(statSync(plugin).isFile()).toBe(true)
   })
 
+  test("bundles the crab browser plugin only when a browser binary is configured", () => {
+    const env: RuntimeEnvironment = {
+      ...base,
+      WORKSPACE: "/workspace",
+      OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}',
+    }
+    const plugins = (value: RuntimeEnvironment) =>
+      (JSON.parse(serverOptions(value, runtimePaths(value), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }).plugins ?? []
+    expect(plugins(env)).toHaveLength(1)
+    const browser = plugins({
+      ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}',
+      CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
+    })
+    expect(browser).toHaveLength(2)
+    expect(browser[1]?.endsWith("crab-browser/server.ts")).toBe(true)
+    expect(statSync(browser[1] ?? "").isFile()).toBe(true)
+  })
+
+  test("keeps the feedback investigator free of the browser plugin", () => {
+    const env = {
+      ...base,
+      HARNESS_FEEDBACK_AGENT: "1",
+      CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
+      OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}',
+    }
+    const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
+    expect(content.plugins).toBeUndefined()
+  })
+
   test("selects the named feedback agent and preserves the accounting policy", () => {
     const env = { ...base, HARNESS_FEEDBACK_AGENT: "1", OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}' }
     const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}")

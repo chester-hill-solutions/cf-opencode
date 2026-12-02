@@ -1,0 +1,342 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "result": "passed",
+  "scope": "Local authenticated public messages and grant revocation through the real Conversation, a bounded deterministic OpenCode program, embedded Stow and a pinned offline QEMU checker on Apple Silicon. The fixture supplies the private collector and local workspace.",
+  "reproduce": "STOW_FIXTURE_CACHE=/private/tmp/aboiteau-stow-044.r7i9gF/cache HYBRID_CHECK_IMAGE=sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2 sh bench/hybrid/run-local.sh public-writer",
+  "rawReport": {
+    "path": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/aboiteau-hybrid-public-writer.7vDnFN/result.json",
+    "sha256": "814c42d81ccc2addd9fc876c8fd16390c004b05ecef80b18a3a3b224062a1025"
+  },
+  "previousPublicRun": {
+    "path": "/private/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/aboiteau-hybrid-public-writer.5NCCHL/result.json",
+    "sha256": "967a51ab6c5bc8ac827ff0c9f6da0c4e9e6204fb4ac9a9a8a5178bfbc2b03c17",
+    "result": "passed",
+    "vmStarts": 2,
+    "scope": "The same three workflows passed before the final duplicate-execute assertions."
+  },
+  "previousFourCaseRun": {
+    "path": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/aboiteau-hybrid-public-writer.0TijLw/result.json",
+    "sha256": "ddcfe736cd65175308a4b2aa39d0fc88ec638cb80b199d4406848c167519b9c7",
+    "result": "passed",
+    "note": "Superseded by this run after the final Stow settled-cancellation witness recovery change."
+  },
+  "baseCommit": "8f85941eaf677eab8670b67acd4ea9c854f7840c",
+  "machine": {
+    "schemaVersion": 1,
+    "profile": "offline-qemu-arm64-v1",
+    "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+    "accelerator": "hvf",
+    "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+    "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+    "runnerSHA256": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70",
+    "guestInitSHA256": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+    "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+    "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+    "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+    "identityHash": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61"
+  },
+  "totalVMStarts": 2,
+  "vmEpisodes": {
+    "started": [
+      {
+        "case": "product-public-writer",
+        "turnID": "turn_e8304c99-f1f5-4e3a-b0f2-9a523ce23063",
+        "requestID": "7e20a29a-257f-45c7-8e71-9d26a6fbb2e5",
+        "qemuPID": 29522,
+        "startedAt": "2026-12-02T12:21:55.564Z",
+        "stoppedAt": "2026-12-02T12:22:11.209Z"
+      },
+      {
+        "case": "product-public-writer-revoke-inflight",
+        "turnID": "turn_e18e001f-074a-4c16-bda0-9689899a71bf",
+        "requestID": "04a37fae-7182-46fa-8d43-19230e599899",
+        "qemuPID": 30072,
+        "startedAt": "2026-12-02T12:22:19.744Z",
+        "stoppedAt": "2026-12-02T12:22:35.653Z",
+        "revocationAt": 1796214139820
+      }
+    ],
+    "zeroStarts": [
+      "product-public-writer-revoke",
+      "product-public-writer-lost-reservation"
+    ]
+  },
+  "claimAcknowledgementRecovered": true,
+  "competingCollectorRefused": true,
+  "turnAccounting": "settled",
+  "cases": [
+    {
+      "actor": "product-public-writer",
+      "turnID": "turn_e8304c99-f1f5-4e3a-b0f2-9a523ce23063",
+      "revisionID": "0c6bd5ad-bdbc-4287-8e48-1dfd7a745126",
+      "published": true,
+      "grantPaths": [
+        "payload.bin",
+        "src/cli.ts",
+        "src/index.ts"
+      ],
+      "vmStarts": 1,
+      "storageBytes": 1340,
+      "binaryBytes": [
+        0,
+        255,
+        128,
+        13,
+        10,
+        0
+      ],
+      "deleted": "src/cli.ts",
+      "executable": "src/index.ts",
+      "execution": {
+        "qemuPID": 29522,
+        "requestID": "7e20a29a-257f-45c7-8e71-9d26a6fbb2e5",
+        "turnID": "turn_e8304c99-f1f5-4e3a-b0f2-9a523ce23063",
+        "sessionID": "ses_dc94bbba3ffeqh59rx01p5SZHN",
+        "inputRevision": "6687a6a1-a845-4931-86b3-29f833488565",
+        "candidateRevisionID": "0c6bd5ad-bdbc-4287-8e48-1dfd7a745126",
+        "inputTree": "cebdb21c6d554b47dfcca94a493ba0db65a95f0e",
+        "snapshotSHA256": "62c2ed583fcb437a2d3ab16906608949bb2da8128cf6a11e5fb7f42133d5afa5",
+        "machineIdentityHash": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61",
+        "reservation": {
+          "jobID": "7e20a29a-257f-45c7-8e71-9d26a6fbb2e5",
+          "expectedRevision": "6687a6a1-a845-4931-86b3-29f833488565",
+          "candidateRevisionID": "0c6bd5ad-bdbc-4287-8e48-1dfd7a745126",
+          "intentSHA256": "e7fdc73271755a5db03c0fbde1ad2683d935f3446654d4ae0a8fe9d14b1e72ad"
+        },
+        "command": [
+          "bun",
+          "test"
+        ],
+        "dispatchMarkerSHA256": "b98cf455f8d169e9d35d5f19992e88c60b2704df672768bfcce1fbad2fad92b1",
+        "duplicateExecutionRejected": true,
+        "startedAt": "2026-12-02T12:21:55.564Z",
+        "stoppedAt": "2026-12-02T12:22:11.209Z",
+        "revocationAt": null,
+        "guestOutputSHA256": "efdef7a3412509925a828f81f15e11a5d666726e8d76664debc3f12042846314",
+        "fence": 2,
+        "verifiedGuestStop": {
+          "verified": true,
+          "jobID": "7e20a29a-257f-45c7-8e71-9d26a6fbb2e5",
+          "expectedRevision": "6687a6a1-a845-4931-86b3-29f833488565",
+          "candidateRevisionID": "0c6bd5ad-bdbc-4287-8e48-1dfd7a745126",
+          "fence": 2,
+          "vmStarted": true,
+          "qemuStopped": true,
+          "cleanupConfirmed": true,
+          "identitySHA256": "6893991bcef94c885ae7b103695840aac7c753868e3114320af6ddeb15a1e5b2"
+        },
+        "verifiedChangedPaths": [
+          "payload.bin",
+          "src/cli.ts",
+          "src/index.ts"
+        ]
+      }
+    },
+    {
+      "actor": "product-public-writer-revoke",
+      "turnID": "turn_12406b13-fb75-4f05-895b-67435c155d33",
+      "revoked": true,
+      "nativeOutcome": "revoked",
+      "vmStarts": 0,
+      "stowUnchanged": true,
+      "grantPaths": [
+        "payload.bin",
+        "src/cli.ts",
+        "src/index.ts"
+      ]
+    },
+    {
+      "actor": "product-public-writer-lost-reservation",
+      "turnID": "turn_c2a9cfdb-9f30-4976-ad20-95b0c36ee509",
+      "revoked": true,
+      "nativeOutcome": "revoked",
+      "vmStarts": 0,
+      "stowReservationObserved": true,
+      "stowReservationSurvivedRestart": true,
+      "competingReservationSawBusy": true,
+      "coordinatorReconciledAfterPublicRevocation": true,
+      "cancellationReceiptReplayed": true,
+      "sameBaseRetainedForFollowOnEdit": true,
+      "followingLightWriterCommitted": true,
+      "finalRevision": "9dcc5b00-68c0-4b0b-afe3-eeb9cab498e4",
+      "grantPaths": [
+        "payload.bin",
+        "src/cli.ts",
+        "src/index.ts"
+      ]
+    },
+    {
+      "actor": "product-public-writer-revoke-inflight",
+      "turnID": "turn_e18e001f-074a-4c16-bda0-9689899a71bf",
+      "revoked": true,
+      "nativeOutcome": "revoked",
+      "vmStarts": 1,
+      "revocationInsideMachineLifetime": true,
+      "followingLightWriterCommitted": true,
+      "finalRevision": "315156d6-b121-42f3-92e9-cbbfad4b8836",
+      "grantPaths": [
+        "payload.bin",
+        "src/cli.ts",
+        "src/index.ts"
+      ],
+      "execution": {
+        "qemuPID": 30072,
+        "requestID": "04a37fae-7182-46fa-8d43-19230e599899",
+        "turnID": "turn_e18e001f-074a-4c16-bda0-9689899a71bf",
+        "sessionID": "ses_dc94b5954ffexgGCP70ix52SaB",
+        "inputRevision": "5e457fed-f4be-4c06-ba9f-250efc1e2439",
+        "candidateRevisionID": "954c5eba-ea02-4f3a-9979-17195aff37f2",
+        "inputTree": "cebdb21c6d554b47dfcca94a493ba0db65a95f0e",
+        "snapshotSHA256": "ac5a5f2d400b25fa6ee8d05bfb3a0bd018c8e5e4a61b90ca357493b2d6bc6153",
+        "machineIdentityHash": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61",
+        "reservation": {
+          "jobID": "04a37fae-7182-46fa-8d43-19230e599899",
+          "expectedRevision": "5e457fed-f4be-4c06-ba9f-250efc1e2439",
+          "candidateRevisionID": "954c5eba-ea02-4f3a-9979-17195aff37f2",
+          "intentSHA256": "e7aaa7cce8a5707787ebc292af620e0ce9d3f8ec8de8c04c0bfefb0356e17ade"
+        },
+        "command": [
+          "bun",
+          "test"
+        ],
+        "dispatchMarkerSHA256": "f9a5038491352a9dc00e8591fba6f0f591b981f5bd7596a622d7a08145afd89b",
+        "duplicateExecutionRejected": true,
+        "startedAt": "2026-12-02T12:22:19.744Z",
+        "stoppedAt": "2026-12-02T12:22:35.653Z",
+        "revocationAt": 1796214139820,
+        "guestOutputSHA256": "8fbf20b01aadaf171bd3d51583514ecb4459d2516568ad8600f11c33683bf13a",
+        "fence": 2,
+        "verifiedGuestStop": {
+          "verified": true,
+          "jobID": "04a37fae-7182-46fa-8d43-19230e599899",
+          "expectedRevision": "5e457fed-f4be-4c06-ba9f-250efc1e2439",
+          "candidateRevisionID": "954c5eba-ea02-4f3a-9979-17195aff37f2",
+          "fence": 2,
+          "vmStarted": true,
+          "qemuStopped": true,
+          "cleanupConfirmed": true,
+          "identitySHA256": "e5390b51037e1e3cc7426795a67f4dfe9c2e83bbba0110bd5545fac587d2670d"
+        },
+        "verifiedChangedPaths": [
+          "payload.bin",
+          "src/cli.ts",
+          "src/index.ts"
+        ]
+      }
+    }
+  ],
+  "source": {
+    "sha256": "b7d0171f3fb2014b39b319979253314009777c77c7fc1f91ba7fa159e9ef942d",
+    "files": [
+      {
+        "path": "bench/hybrid/harness/conversation-worker.ts",
+        "sha256": "20d4e7f7124664733e3bab5010cdedf32401b6cd22fb20dde6e3c70b682213de"
+      },
+      {
+        "path": "bench/hybrid/harness/public-writer-program.ts",
+        "sha256": "fa1f3057fb0a61a0126baf6d59ce69305aef2059eca1ea3b2a9f843895b78721"
+      },
+      {
+        "path": "bench/hybrid/harness/native-writer-runner.ts",
+        "sha256": "2f778d833fc3d79115ed5721cdbd7948991b3f96b5a6997e58c82c0d4c217188"
+      },
+      {
+        "path": "bench/hybrid/harness/native-writer-fixture.ts",
+        "sha256": "31f81340025e43104e47de317abd221cc94ab91ea072ac66ea7f07ffd1dce233"
+      },
+      {
+        "path": "bench/hybrid/harness/public-writer-verify.mjs",
+        "sha256": "8fdabc4dba549675c7c3bfabaa713a2c5b63badbd8602e4a4b3b792d296071fe"
+      },
+      {
+        "path": "bench/hybrid/harness/workspace-tools.ts",
+        "sha256": "aa80bf0f6240f3db2c75f0e2b15752f128add026a60355a0836c0b7f65c75c9c"
+      },
+      {
+        "path": "src/conversation/turn-native-writer.ts",
+        "sha256": "b25ad315bb94dbb9117eb2820bcedbe1f58a5f296f76aa2a6e3f95aff9bc76ca"
+      },
+      {
+        "path": "src/conversation/stow-native-writer.ts",
+        "sha256": "435f60d17b67d23cc89a04b163c63f350bd3f08bae3d8f9e079291953077ca69"
+      },
+      {
+        "path": "src/conversation/native-writer-settlement.ts",
+        "sha256": "e92bf534445142033e94ef384247c3eacb81557f9730360c699712ec1ff825c9"
+      },
+      {
+        "path": "src/native-writer-intent.ts",
+        "sha256": "603adfb8528112882ff92a65e2411d3d57bc0a3bbb320ef42ddc876d48e87318"
+      },
+      {
+        "path": "scripts/native-workspace-writer.ts",
+        "sha256": "a9eb0ce19c53f305a8d4ca069c96cbd42a33c78bb5d5157b1776eee3ea1e5156"
+      },
+      {
+        "path": "scripts/native-writer-collection.ts",
+        "sha256": "085391ba1676d2f9a844aa9864e3cff2af880037ba495398bf910288190ed6f0"
+      },
+      {
+        "path": "bench/hybrid/storage/workspace-api.mjs",
+        "sha256": "85fa619c03c634acc5ccf9de43b72aeb354858686eec2f12978adaa01b9361d2"
+      },
+      {
+        "path": "bench/hybrid/storage/worker.js",
+        "sha256": "8c649703db0e950a8540a2f5eab72721408d657422cd6f15af65dfeb62a0b805"
+      },
+      {
+        "path": "runtime/stow/workspace.mjs",
+        "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+      },
+      {
+        "path": "runtime/stow/workspace-core.mjs",
+        "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+      },
+      {
+        "path": "runtime/stow/workspace-format.mjs",
+        "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+      },
+      {
+        "path": "runtime/stow/workspace-writers.mjs",
+        "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+      },
+      {
+        "path": "bench/hybrid/vm/run.ts",
+        "sha256": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70"
+      }
+    ],
+    "algorithm": "SHA-256 of source rows sorted by path, encoded as path + NUL + lowercase file SHA-256 + LF.",
+    "exactMatchesCurrentCheckout": true,
+    "fileCount": 19
+  },
+  "namedContentRestore": {
+    "evidence": "docs/evidence/hybrid-storage-recovery-2026-12-02.json",
+    "scope": "Named workspace object restore verifies the selected revision object set, bytes, and modes in both directions. It does not restore an active Conversation turn, writer grant, collector handoff, or already-issued machine state.",
+    "nativeToEmbedded": {
+      "restoredObjects": 6,
+      "restoredBytes": 840,
+      "exactObjectSetRestored": true,
+      "interruptedRestoreKeptHeadPrivate": true
+    },
+    "embeddedToNative": {
+      "restoredObjects": 6,
+      "restoredBytes": 840,
+      "exactObjectSetRestored": true,
+      "interruptedRestoreKeptHeadPrivate": true
+    }
+  },
+  "releaseLimits": [
+    "The lost Stow reservation reply before machine handoff is now covered: the owner survives Stow restart, public revocation is reconciled by the normal result poll, cancellation is replayable, no VM starts, and a light edit follows from the original base.",
+    "A separately issued machine is covered for in-flight revocation after observed QEMU start, verified stop, discard, and a following light edit. Collector or Conversation crash recovery after actual machine issuance and result delivery is not fully qualified by this fixture.",
+    "Conversation usage settles in these cases; native machine cost attribution and usage charging are not measured. The private collector and storage are fixture supplied, and the default deployed Worker does not select this writer host automatically.",
+    "Named-content restore is a workspace object-set restore, not restoration of active turn, grant, collector, or machine authority. Full portable installation, upgrade, rollback, and production qualification require separate evidence."
+  ],
+  "related": {
+    "standaloneStow": "hybrid-native-writer-inspection-2026-12-02.json",
+    "lightweight": "hybrid-public-conversation-2026-12-02.json",
+    "operatorConcurrency": "hybrid-native-writer-2026-12-02.json",
+    "localCI": "hybrid-local-gate-2026-12-02.json",
+    "namedContentRestore": "hybrid-storage-recovery-2026-12-02.json"
+  }
+}

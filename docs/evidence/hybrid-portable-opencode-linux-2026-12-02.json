@@ -1,0 +1,224 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "verifier": "portable OpenCode on existing local Linux ARM64 container",
+  "backend": {
+    "kind": "container-on-existing-linux-service-vm",
+    "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+    "imageOS": "linux",
+    "imageArchitecture": "arm64",
+    "serviceVMAlreadyRunning": true,
+    "taskVMStarts": 0,
+    "guestVMStarted": false,
+    "containerNetwork": "none (loopback only)",
+    "rootFilesystemReadOnly": true,
+    "user": "65532:65532",
+    "capabilities": "all dropped; no-new-privileges",
+    "pidsLimit": 64,
+    "memoryBytes": 1073741824,
+    "tmpfs": "/tmp, 512 MiB, exec enabled for the verified private Stow copy",
+    "bindMounts": [
+      {
+        "target": "/workspace/repo",
+        "source": "scoped staged source",
+        "readOnly": true
+      },
+      {
+        "target": "/workspace/repo/runtime/opencode/node_modules",
+        "source": "frozen Linux ARM64 dependencies",
+        "readOnly": true
+      },
+      {
+        "target": "/package",
+        "source": "verified Stow binary and driver input",
+        "readOnly": true
+      }
+    ],
+    "hostHomeOrCredentialsMounted": false
+  },
+  "invocation": {
+    "archiveSHA256": "43dc71817674839e585d05be5a5d6161e75884fc4abcd658d03e9a1fcff9eef8",
+    "dependencyDirectory": "/private/tmp/opencode-linux-deps-7j4mS6",
+    "containerID": "842c8dd7263168106788b3ef915906e60300718eee7a5e24e01f4fabab4acc08",
+    "containerCleanupConfirmed": true,
+    "command": "bun verify-portable-container.mjs PINNED_STOW_ARCHIVE.tgz FROZEN_LINUX_DEPENDENCY_DIR"
+  },
+  "qemuIdentity": {
+    "schemaVersion": 1,
+    "profile": "offline-qemu-arm64-v1",
+    "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+    "accelerator": "hvf",
+    "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+    "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+    "runnerSHA256": "19090aca44af3c4e15162f82b40f5d092581ca6a5b96bc6fdbf22ce02492a183",
+    "guestInitSHA256": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+    "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+    "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+    "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+    "identityHash": "0d25335d5c8d7070b522c74913a40c404707bfa48168be9d35743b086ad38fe3"
+  },
+  "fingerprints": {
+    "runnerSHA256": "c97f30732f05392023f69c9bc3db23de19104311f98b02da49761d844171e605",
+    "guestDriverSHA256": "4c9aed2a4aa7014a5c8b24e8424d1c883b3445b68eb99ce9207d425d3b4cbbec",
+    "sourceTreeSHA256": "f1797d4487d0b1c62e35d39e3b1ed942fde8fd0cc9c5216e9b8fee2801e76017",
+    "sourceManifestSHA256": "9826728d1d165b0e8150aad57ee2a3844c7bef1f56cf89c2e8c7645d0e2ed483",
+    "dependencyTreeSHA256": "885d9a7a3c47e37c8a5b4b822781a7c91a04b6a2fd79e1e7dd191e2da8f4f6c5",
+    "runtimePackageJSONSHA256": "0eba52cb95beae1faccef2197c301ee9b526c05cba677169c7ea7ca47652f22a",
+    "runtimeBunLockSHA256": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
+    "stowBinarySHA256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd"
+  },
+  "packageManifest": {
+    "schemaVersion": 1,
+    "component": "workspace-host",
+    "platform": "linux-arm64",
+    "stow": {
+      "release": "@chester-hill-solutions/stow-s3-linux-arm64@0.4.4",
+      "integrity": "sha512-hu9wJyDFUGMT6P0ArIFzz/t9ZStB0fTsikURgB05lvURnJ4X5jsmrzP+4fcKwdJjj1w/JkwbEy+1X/NGkwQM+A=="
+    },
+    "files": {
+      "import-host.js": {
+        "sha256": "85fef812d8db17551c785c74727befa86704df06be8a804951bb330603de8f34"
+      },
+      "stow-s3": {
+        "sha256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd"
+      }
+    }
+  },
+  "portableReceipt": {
+    "schemaVersion": 1,
+    "status": "passed",
+    "command": "bun bench/hybrid/standalone/portable-opencode-verify.mjs /package/stow-s3 22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd",
+    "platform": {
+      "os": "linux",
+      "arch": "arm64",
+      "bun": "1.4.5"
+    },
+    "packages": {
+      "server": "2.4.2",
+      "client": "2.4.2",
+      "plugin": "2.4.2",
+      "stow": "0.4.4"
+    },
+    "stowBinarySHA256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd",
+    "isolated": {
+      "home": "temporary private HOME/XDG root",
+      "provider": "fixture-only deterministic LanguageModelV3",
+      "providerFetchDisabled": true,
+      "childEnvironment": [
+        "HOME",
+        "LANG",
+        "OPENCODE_CHANNEL",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CONFIG_PROJECT_DISABLE",
+        "OPENCODE_DISABLE_MODELS_FETCH",
+        "OPENCODE_PASSWORD",
+        "OPENCODE_PORT",
+        "PATH",
+        "PORTABLE_ADMISSION",
+        "PORTABLE_ALLOWED_ENV_KEYS",
+        "PORTABLE_ENV_REPORT",
+        "PORTABLE_LEDGER_STATE",
+        "PORTABLE_WORKSPACE_ORIGIN",
+        "PORTABLE_WORKSPACE_PEER",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
+      ],
+      "explicitFixtureCredentials": [
+        "OPENCODE_PASSWORD",
+        "PORTABLE_WORKSPACE_PEER"
+      ],
+      "storageCredentialsPassedToProvider": false,
+      "inheritedSecretsOrTaskHandles": false,
+      "taskVMStarts": 0,
+      "admissionOwner": "local one-turn JSON ticket file written by verifier; not production Conversation admission",
+      "receiptLedger": "scripts/standalone-workspace-ledger.ts SQLite store",
+      "editReceiptAndHandleRecoveredAfterBothServerStops": true
+    },
+    "conversation": {
+      "sessionID": "ses_dc87c2e86ffebvpaIH5jdZrbU4",
+      "completedAssistantMessageID": "msg_23783d690001FALS8w49vdLkkG",
+      "completionEventPersisted": true,
+      "completionMessageSurvivedRestart": true,
+      "codeModeCalls": [
+        "workspace_head",
+        "workspace_read_file",
+        "workspace_edit_files",
+        "workspace_edit_result",
+        "workspace_read_file"
+      ]
+    },
+    "workspace": {
+      "baseRevision": "c7aab866-e693-4097-9ae0-bb9bbde58794",
+      "editedRevision": "11bcd4a3-4235-4151-ada8-3be4cc36d265",
+      "revisionAfterRestart": "11bcd4a3-4235-4151-ada8-3be4cc36d265",
+      "baseReadAfterRestartSHA256": "d5bb59585a8cadbbc44b3bdefca8d6cde0b257ff75cfb80e110cb4b25ce6649c",
+      "editedReadAfterRestartSHA256": "5b9767f0f202358c19675a00ece45f40340da7d256eeb9afa31a780e8d2133a8",
+      "editReceipt": {
+        "operationID": "portable-operation-ses_dc87c2e86ffebvpaIH5jdZrbU4",
+        "sessionID": "ses_dc87c2e86ffebvpaIH5jdZrbU4",
+        "messageID": "msg_23783d4970014LCJWmAEt3Zz7T",
+        "callID": "call_23783d5be001yl7BE30Z556F8M",
+        "candidateRevision": "11bcd4a3-4235-4151-ada8-3be4cc36d265",
+        "expectedRevision": "c7aab866-e693-4097-9ae0-bb9bbde58794",
+        "status": "committed",
+        "handleMatches": true
+      }
+    },
+    "sourceManifest": {
+      "bench/hybrid/standalone/portable-opencode-plugin.ts": "7089291f18f59ba8314802e65198467a4f771229eb82e738b570c8ab41be762d",
+      "bench/hybrid/standalone/portable-opencode-verify.mjs": "e7d6a93037ecc528fde199c3d53ecbf17810f692f87773827e63d6149f874a1a",
+      "runtime/opencode/server.ts": "ea4e282c7cbd9c21552b825abffe0efbb85e356ce0e431887fef05adf22df283",
+      "runtime/opencode/options.ts": "f877a2cc67fc5d0e638522109415c0d09796b5690212db27be28eeeb0b6e3909",
+      "runtime/opencode/package.json": "0eba52cb95beae1faccef2197c301ee9b526c05cba677169c7ea7ca47652f22a",
+      "runtime/opencode/bun.lock": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
+      "src/conversation/workspace-file-tools.ts": "1813a284478403fc1c1c98e522e0e7df216a6da81604ea5453c2ead4191c0b78",
+      "src/conversation/native-check-tools.ts": "24197494925881b503205a186947de070be03b24a14b78c3c8ead1e01d62350e",
+      "src/workspace-file-limits.ts": "cd8f52a31265012d0faeafd599e6587811b097dbcdf0ac5ff17cf4a721157d1c",
+      "src/workspace-revision-snapshot.ts": "3c056d0a024fc70139028869352894c6fc4b8bafe1a76f9ccee513fe0d4008af",
+      "src/http-json.ts": "cee2ad8c5c10dfea7caa68c4132d9bb053a8fec97c9faf6fa3c94878b1c17913",
+      "src/workspace-peer.ts": "933cb592387c3863346a7869b681bb1296aaa3ba40cafc7fa8d0c1d0bfca3002",
+      "scripts/managed-workspace-routes.ts": "5025e474de3bb513f3ab625a0587f0e134b404c8b873598c638bab9f17fa0d17",
+      "scripts/managed-stow.ts": "aab64466768dd2c8e34d515f4dba0521c35e674cf64945a0492f89e8ca30c6ad",
+      "scripts/standalone-workspace-ledger.ts": "fdc183129e6ab09aeb9b8db6424d4cb75757e4496406fab144444d89a3694a09",
+      "scripts/importer-scope.ts": "81b3fa2707901a4894a3d2752e920a05eddf7b73da92dbfa68ee21fc12e2df0a",
+      "stow-workspace.ts": "b3d824995ee1672be49e449bdbd0a24253a734862e5767fe8660e2cf01f69317",
+      "workspace-repository-import-stow.ts": "65cdc1bb284a8068b1dd42940faafd09c13370851e70f6187a5238121a57bedb",
+      "runtime/stow/s3-signing.ts": "9dbd7fc2fe8fbf2aa44d648438e80b591114e64fc1b4d559494d31b05d789486",
+      "runtime/stow/workspace.mjs": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9",
+      "runtime/stow/workspace-core.mjs": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5",
+      "runtime/stow/workspace-format.mjs": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50",
+      "runtime/stow/workspace-writers.mjs": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+    }
+  },
+  "portableQualification": {
+    "verifiedInputs": {
+      "source": {
+        "sha256": "f1797d4487d0b1c62e35d39e3b1ed942fde8fd0cc9c5216e9b8fee2801e76017",
+        "files": 209,
+        "symlinks": 0,
+        "bytes": 1899809
+      },
+      "dependencies": {
+        "sha256": "885d9a7a3c47e37c8a5b4b822781a7c91a04b6a2fd79e1e7dd191e2da8f4f6c5",
+        "files": 35689,
+        "symlinks": 20,
+        "bytes": 355549660
+      },
+      "packageHash": "0eba52cb95beae1faccef2197c301ee9b526c05cba677169c7ea7ca47652f22a",
+      "lockHash": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1"
+    },
+    "runtimeServerVersion": "2.4.2",
+    "nodeModulesTreeSHA256": "885d9a7a3c47e37c8a5b4b822781a7c91a04b6a2fd79e1e7dd191e2da8f4f6c5",
+    "privateStowExecution": {
+      "mount": "tmpfs",
+      "noexec": false,
+      "privateCopyMode": "0500",
+      "executableSHA256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd",
+      "probeExitCode": 0
+    }
+  },
+  "containerOutputSHA256": "5b76e649412d1d2ae7b18299e5324ae460cf3eae523408982bf09052492bb3f6"
+}

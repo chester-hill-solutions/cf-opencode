@@ -3,9 +3,10 @@ import { Button, Status } from "@aboiteau/ui"
 import type { WorkspaceReview, WorkspaceReviewCheck } from "../../src/workspace-review"
 import { dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
+import { WorkPublication } from "./work-publication"
 import { WorkSync } from "./work-sync"
 
-type ReviewSource = { token: string; conversation: string }
+type ReviewSource = { token: string; conversation: string; scope: string | null; slackConnected: boolean }
 type CheckResult = NonNullable<WorkspaceReviewCheck["result"]>
 
 const outcomeLabel: Record<CheckResult["outcome"], string> = {
@@ -97,7 +98,9 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
   )
 }
 
-function ReviewDetails({ review, token, conversation, onSync }: ReviewSource & { review: WorkspaceReview | null; onSync(): void }) {
+function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync }: ReviewSource & {
+  review: WorkspaceReview | null; version: number; onSync(): void
+}) {
   if (!review) return null
   const repository = review.repository
   return <>
@@ -105,10 +108,12 @@ function ReviewDetails({ review, token, conversation, onSync }: ReviewSource & {
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} />
     <ReviewResults review={review} />
+    {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
+      scope={scope} review={review} version={version} slackConnected={slackConnected} />}
   </>
 }
 
-function ReviewBody({ token, conversation }: ReviewSource) {
+function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource) {
   const [review, setReview] = useState<WorkspaceReview | null>(null)
   const [error, setError] = useState("")
   const [revision, setRevision] = useState(0)
@@ -168,17 +173,18 @@ function ReviewBody({ token, conversation }: ReviewSource) {
         {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
       </div>
       <p role="alert" className="field-error">{error}</p>
-      <ReviewDetails review={review} token={token} conversation={conversation} onSync={reviewSyncedHead} />
+      <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision}
+        slackConnected={slackConnected} onSync={reviewSyncedHead} />
     </div>
   )
 }
 
-export function WorkReview({ token, conversation }: ReviewSource) {
+export function WorkReview(source: ReviewSource) {
   const [open, setOpen] = useState(false)
   return (
     <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Review workspace</summary>
-      {open && <ReviewBody token={token} conversation={conversation} />}
+      {open && <ReviewBody {...source} />}
     </details>
   )
 }

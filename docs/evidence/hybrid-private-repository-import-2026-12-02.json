@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "result": "passed",
+  "scope": "local authenticated private Git import into persistent standalone Stow filesystem backend",
+  "localOnly": true,
+  "taskVM": false,
+  "deployment": false,
+  "externalProvider": false,
+  "stow": {
+    "version": "0.4.4",
+    "binarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+    "backend": "standalone native filesystem",
+    "generations": [
+      {
+        "generation": 1,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1"
+      },
+      {
+        "generation": 2,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1"
+      },
+      {
+        "generation": 3,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1"
+      }
+    ]
+  },
+  "git": {
+    "endpointHost": "127.0.0.1",
+    "acceptedRequests": 9,
+    "rejectedRequests": 1,
+    "wrongCredentialNoCopy": true,
+    "correctCredentialCallsPerImport": [
+      1,
+      1
+    ],
+    "noCredentialPersisted": true
+  },
+  "binding": {
+    "repository": "https://github.com/fixture/private",
+    "baseBranch": "main",
+    "workingBranch": "aboiteau/import",
+    "schemaVersion": 1,
+    "bindingID": "db1e1d4a-6bf1-4410-a72f-5cfe98de7d63",
+    "status": "bound",
+    "baseCommit": "ef3294bdaad0f889a9b59f851e71e5ae00ebdea6"
+  },
+  "commit": "ef3294bdaad0f889a9b59f851e71e5ae00ebdea6",
+  "tree": "29e23710ceeac5d82fcb050659d92ce98a63bb7e",
+  "snapshotSHA256": "f0c43f850d7361b99a5b0965b9ece5d86aeb3a5804f451f7ccab55bb1b9da290",
+  "stowRevision": "b8bb7aff-e401-8f32-afbb-c8bc134d1c76",
+  "restart": {
+    "processRestarted": true,
+    "sameDataDir": true,
+    "headMatches": true,
+    "namedReadVerified": true,
+    "fileModesAndSHA256": [
+      {
+        "path": "README.md",
+        "mode": 420,
+        "sha256": "e58f061a0be9c05963d992164dc7386dbf4921266bf3dbec0da5ab368a2612bb"
+      },
+      {
+        "path": "bin/run",
+        "mode": 493,
+        "sha256": "71ca22ebd9b77267446c8c06c961bac7c86eb02a82bed7220eb614727247d68e"
+      }
+    ],
+    "writeCountAfterRestart": 0,
+    "duplicateImportReused": true,
+    "laterHeadPreserved": "d51add6f-d574-412e-967c-754f146741e2",
+    "foreignBindingSameBytesRefused": true,
+    "foreignBindingHeadUnchanged": true
+  },
+  "packagedRecovery": {
+    "provisionedFromPendingSelection": true,
+    "mismatchedBaseHTTP": 404,
+    "reinstallPreservedPeer": true,
+    "bundleSHA256": "654264bf7369975f41c052a1cb427279487e73a56b5af01331787b0cdd46e892",
+    "receiptStatus": 200,
+    "reused": true,
+    "recoveredRevision": "b8bb7aff-e401-8f32-afbb-c8bc134d1c76",
+    "githubTokenFilePresent": false,
+    "liveHeadPreserved": "d51add6f-d574-412e-967c-754f146741e2",
+    "fixtureGitRequests": 0
+  },
+  "emptyRepository": {
+    "commit": "16fd211ad96742a07e06dbada55593277ea80e40",
+    "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "revisionID": "0cc48b74-b1ec-89c7-986e-cd60eb5cf743",
+    "files": 0
+  },
+  "createAckLostAndRecovered": true,
+  "initialStowWrites": 4,
+  "sourceFiles": [
+    {
+      "path": "workspace-repository-import.ts",
+      "sha256": "7349ec792d961e8c6913c5c80fbdbe5364dab49a2ab299fdc778712a6be8a896"
+    },
+    {
+      "path": "workspace-repository.ts",
+      "sha256": "19720e7dc3052ef1d51b85ee5987870617ae73a073ef153583b8186510ebb8d0"
+    },
+    {
+      "path": "workspace-check-snapshot.ts",
+      "sha256": "25cf155c95342ee41c63e74f418b8935545e2eb73501b1ca7600abc19b0eddce"
+    },
+    {
+      "path": "src/stow-workspace-check-source.ts",
+      "sha256": "fc1bd7855626bd60f5316ad8cb1490c1850a36e52240d19ba5bd0e625400d2cb"
+    },
+    {
+      "path": "bench/hybrid/harness/repository-import-verify.mjs",
+      "sha256": "6a68a504595a067f874aa7960149ba255f0a1800e83eb85c461c3698f99f8264"
+    },
+    {
+      "path": "bench/hybrid/harness/repository-import-transport.ts",
+      "sha256": "8384c6f1d193686da96643489f0668c026a300123508e3ef39c4b7a56f028ac5"
+    },
+    {
+      "path": "bench/hybrid/standalone/import-recovery.mjs",
+      "sha256": "bc93534ff691e6efc16e4ad12fd34a09e4dea8536c6fe8b30d688abe7f41f5b0"
+    },
+    {
+      "path": "scripts/serve-workspace-import.ts",
+      "sha256": "73dcabc16aeb05e9d5e58ce9dd4ee6df95ab05d346da1388f7137b7b1dde092f"
+    },
+    {
+      "path": "scripts/importer-scope.ts",
+      "sha256": "1b19ecb52e31f1f090b7fc926842eefe0cb1faddc473b386b9cfaa490b3fbe86"
+    },
+    {
+      "path": "scripts/provision-import-scope.ts",
+      "sha256": "759e5bcd24f600b404336a027bbe4f91ab44ba74fbc74ca89613e0ce3e3c7649"
+    },
+    {
+      "path": "tests/workspace-repository-import.test.ts",
+      "sha256": "7999ea67c6937f45fa59329ae50b47ff6d07d03478b189a8f73df0222faf84a8"
+    },
+    {
+      "path": "bench/hybrid/storage/native-service.mjs",
+      "sha256": "3c5c41cb00db44c797ff2c86c7f4e435f1fa2840a6af028b813d0e8aad537823"
+    },
+    {
+      "path": "bench/hybrid/storage/workspace-api.mjs",
+      "sha256": "85fa619c03c634acc5ccf9de43b72aeb354858686eec2f12978adaa01b9361d2"
+    },
+    {
+      "path": "runtime/stow/workspace.mjs",
+      "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+    },
+    {
+      "path": "runtime/stow/workspace-core.mjs",
+      "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+    },
+    {
+      "path": "runtime/stow/workspace-format.mjs",
+      "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+    },
+    {
+      "path": "runtime/stow/workspace-writers.mjs",
+      "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+    },
+    {
+      "path": "bench/hybrid/storage/workspace.test.mjs",
+      "sha256": "6007cbccd99dd7b4c6c21e01f68194a6bd0444eaae50c84f7141f1df4de8d339"
+    }
+  ],
+  "rawReport": {
+    "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/repository-import.json",
+    "sha256": "b6bd263a5482825d05526d80671bc489e36dce239db29430273f1d383bd08e6c"
+  },
+  "independentPriorRun": {
+    "path": "/private/tmp/aboiteau-repo-import-promoted-engine-2026-12-02.json",
+    "sha256": "bdfdb0386258bcd3230fd107f19125c618d775e44c8e57db3311aee4cb273a0d"
+  },
+  "previousRawReport": {
+    "path": "/private/tmp/aboiteau-private-import-packaged-restoration.json",
+    "sha256": "896271ab10326856881501b0e725e4e952d274a1ffbd103f84aeba8cec6867ae"
+  },
+  "previousPackagedRecovery": {
+    "bundleSHA256": "8b1e342c919b1da6e817ea1982c95f47f8b126db252a6d944db09b92b559f844",
+    "receiptStatus": 200,
+    "reused": true,
+    "recoveredRevision": "c6c63c17-7b05-8e7f-a83b-422c33c04a0e",
+    "githubTokenFilePresent": false,
+    "liveHeadPreserved": "d654f0d5-1b13-45a3-a5e7-277e8af14c59",
+    "fixtureGitRequests": 0
+  },
+  "rawLog": {
+    "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/repository-import.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "offlineLinuxPackage": {
+    "evidence": "hybrid-private-import-host-linux-2026-12-02.json",
+    "log": {
+      "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/import-host.log",
+      "sha256": "7ebf1425fa8a77c89997312522031df4cff3937ffa2263adc5a0b79707a41324"
+    },
+    "passed": 3,
+    "failed": 0,
+    "assertions": 33,
+    "bundleSHA256": "654264bf7369975f41c052a1cb427279487e73a56b5af01331787b0cdd46e892",
+    "installationTestSHA256": "6d717fc3aa12e440732dc30dac3ca305768d7411eb12d450ab12bdb9813eb983",
+    "sameBundleAsNativeRecovery": true
+  },
+  "receiptHistory": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-private-import-packaged-restoration.json",
+      "sha256": "896271ab10326856881501b0e725e4e952d274a1ffbd103f84aeba8cec6867ae"
+    },
+    "packagedRecovery": {
+      "bundleSHA256": "8b1e342c919b1da6e817ea1982c95f47f8b126db252a6d944db09b92b559f844",
+      "receiptStatus": 200,
+      "reused": true,
+      "recoveredRevision": "c6c63c17-7b05-8e7f-a83b-422c33c04a0e",
+      "githubTokenFilePresent": false,
+      "liveHeadPreserved": "d654f0d5-1b13-45a3-a5e7-277e8af14c59",
+      "fixtureGitRequests": 0
+    }
+  }
+}

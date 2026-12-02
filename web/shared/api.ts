@@ -20,7 +20,7 @@ export function rememberToken(token: string): boolean {
 type ApiOptions = { method?: string; body?: unknown; signal?: AbortSignal; headers?: Headers }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
+  constructor(readonly status: number, message: string, readonly details?: unknown) { super(message) }
 }
 
 function requestOptions(token: string, init?: ApiOptions): RequestInit {
@@ -43,7 +43,7 @@ async function responseError(response: Response): Promise<ApiError> {
   }
   const payload: unknown = await response.json().catch(() => null)
   const detail = payload && typeof payload === "object" && "error" in payload ? payload.error : null
-  return new ApiError(response.status, typeof detail === "string" ? detail : `Request failed (${response.status}). Try again.`)
+  return new ApiError(response.status, typeof detail === "string" ? detail : `Request failed (${response.status}). Try again.`, payload)
 }
 
 export async function apiResponse(token: string, path: string, init?: ApiOptions): Promise<Response> {

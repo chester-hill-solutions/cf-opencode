@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { ConversationStore, type ConversationState } from "../src/state"
+import { ConversationStore, TURN_REPLY_PREFIX, type ConversationState } from "../src/state"
 import { newTurn, TURN_RETENTION_COUNT, TURN_RETENTION_MS, turnDigest } from "../src/turns"
 
 /**
@@ -37,6 +37,14 @@ async function queuedConversation(key: string) {
 }
 
 describe("turn identity", () => {
+  it("includes an explicit native-check grant in the idempotency identity", async () => {
+    const base = { text: "edit then test", delivery: "queue" }
+    const ordinary = await turnDigest(base)
+    const granted = await turnDigest({ ...base, nativeCheckGrant: "workspace-test-v1" })
+    expect(await turnDigest({ ...base, nativeCheckGrant: "workspace-test-v1" })).toBe(granted)
+    expect(granted).not.toBe(ordinary)
+  })
+
   it("returns a turn for a queued submission and serves it from status", async () => {
     await queuedConversation("turns:identity")
     const first = await send("turns:identity", { text: "work", idempotencyKey: "k1" })
@@ -115,6 +123,7 @@ describe("turn retention", () => {
       const store = new ConversationStore(runtime.storage)
       const old = Date.now() - TURN_RETENTION_MS - 60_000
       let oldest = ""
+      let expired = ""
       for (let index = 0; index < TURN_RETENTION_COUNT + 10; index++) {
         const turn = newTurn({
           delivery: "queue",
@@ -124,8 +133,15 @@ describe("turn retention", () => {
         })
         if (index === TURN_RETENTION_COUNT + 9) oldest = turn.id
         await store.beginTurn(turn, index === 0 ? { active: true } : {})
+        if (index < 2) {
+          await runtime.storage.put(TURN_REPLY_PREFIX + turn.id, `Archived reply ${index}`)
+          if (index === 1) expired = turn.id
+        }
       }
       const kept = await store.get()
+      expect(await runtime.storage.get(TURN_REPLY_PREFIX + expired)).toBeUndefined()
+      expect(await store.readTurnOutput(expired)).toBeUndefined()
+      expect(await runtime.storage.get(TURN_REPLY_PREFIX + kept.turnID)).toBe("Archived reply 0")
       return { count: kept.turns?.length ?? 0, active: kept.turnID, hasOldest: kept.turns?.some((turn) => turn.id === oldest) }
     })
     expect(result.count).toBe(TURN_RETENTION_COUNT + 1)

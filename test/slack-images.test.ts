@@ -4,6 +4,7 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import type { ConversationState } from "../src/state"
 import worker from "../src/index"
 import type { Env } from "../src/env"
+import { captureSlackIntake, signedSlackEvent } from "./helpers/slack-events"
 
 type ApiCall = { method: string; path: string; body?: unknown }
 
@@ -325,18 +326,11 @@ describe("Slack image routing", () => {
   })
 
   it("forwards signed Slack file_share events with files intact", async () => {
-    const received: Array<{ key: string; body: Record<string, unknown> }> = []
+    const received: Array<{ key: string; path: string; body: Record<string, unknown> }> = []
     const pending: Promise<unknown>[] = []
     const testEnv = {
       SLACK_SIGNING_SECRET: "test-secret",
-      CONVERSATION: { getByName: (key: string) => ({
-        fetch: async (input: string | URL | Request, init?: RequestInit) => {
-          const request = input instanceof Request ? input : new Request(input, init)
-          received.push({ key, body: await request.clone().json() as Record<string, unknown> })
-          return new Response("ok")
-        },
-      }) },
-      SETTINGS: { getByName: () => ({ fetch: async () => new Response("{}") }) },
+      SETTINGS: captureSlackIntake(received),
     } as unknown as Env
     const context = {
       waitUntil: (promise: Promise<unknown>) => pending.push(promise),
@@ -346,22 +340,16 @@ describe("Slack image routing", () => {
       type: "message", subtype: "file_share", channel: "D_ROUTE", channel_type: "im", ts: "route.1",
       files: [{ id: "F_ROUTE", mimetype: "image/png", size: png.length, url_private_download: "https://files.slack.com/f/route" }],
     }
-    const body = JSON.stringify({ type: "event_callback", team_id: "T_ROUTE", event_id: "route-file", event })
-    const timestamp = String(Math.floor(Date.now() / 1000))
-    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode("test-secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
-    const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v0:${timestamp}:${body}`))
-    const signature = `v0=${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("")}`
-    const response = await worker.fetch(new Request("https://test/slack/events", {
-      method: "POST", body,
-      headers: { "x-slack-request-timestamp": timestamp, "x-slack-signature": signature },
-    }), testEnv, context)
+    const response = await worker.fetch(await signedSlackEvent(event, { origin: "https://test", teamID: "T_ROUTE", eventID: "route-file" }), testEnv, context)
     await Promise.all(pending)
     expect(response.status).toBe(200)
     expect(received).toHaveLength(1)
-    expect(received[0]?.key).toBe("D_ROUTE:dm")
-    expect(received[0]?.body).toMatchObject({
-      eventID: "route-file",
-      event: { subtype: "file_share", files: [{ id: "F_ROUTE", url_private_download: "https://files.slack.com/f/route" }] },
+    expect(received[0]).toMatchObject({
+      key: "slack-intake:D_ROUTE:dm", path: "/slack/intake",
+      body: { key: "D_ROUTE:dm", dispatch: {
+        eventID: "route-file",
+        event: { subtype: "file_share", files: [{ id: "F_ROUTE", url_private_download: "https://files.slack.com/f/route" }] },
+      } },
     })
   })
 })

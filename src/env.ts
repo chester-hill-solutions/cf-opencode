@@ -20,6 +20,10 @@ export interface Env {
   SETTINGS: DurableObjectNamespace<import("./settings-do").Settings>
   WORKSPACE_REPO?: string
   WORKSPACE_BRANCH?: string
+  /** Optional trusted host that imports selected repositories into durable Stow. */
+  WORKSPACE_IMPORTER?: Fetcher
+  /** Dedicated private peer credential for WORKSPACE_IMPORTER; never a public API token. */
+  WORKSPACE_IMPORTER_PEER_TOKEN?: string
   OPENCODE_MODEL: string
   POLL_SECONDS: string
   /** Exact DO key allowed to select the isolated event-retention canary image. */
@@ -48,6 +52,8 @@ export interface Env {
   /** Collector image's actual architecture, not the agent VM architecture. */
   CHECK_RUNNER_PLATFORM?: string
   CHECK_RUNNER_TIMEOUT_MS?: string
+  /** Optional pin for usage attribution to one verified offline machine profile. */
+  CHECK_RUNNER_MACHINE_IDENTITY_SHA256?: string
   CHECK_SLACK_CHANNEL_ID?: string
   /** Signed legacy-router probe: restrict new thread ownership to this channel. */
   SLACK_CANARY_CHANNEL?: string

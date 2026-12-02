@@ -218,7 +218,7 @@ async function mergedSmokeConfig(config: unknown) {
   } finally { await rm(root, { recursive: true, force: true }) }
 }
 
-test("actual 2.2.5 schema and evaluator allow fixture shell work while retaining hard denials", async () => {
+test("installed runtime schema and evaluator allow fixture shell work while retaining hard denials", async () => {
   // Import the installed native runtime, rather than a test policy evaluator.
   const modules = new URL("../../runtime/opencode/node_modules/", import.meta.url)
   const [{ Config }, { Permission }, { Agent }, { Schema }] = await Promise.all([
@@ -231,7 +231,7 @@ test("actual 2.2.5 schema and evaluator allow fixture shell work while retaining
   const existingBuildRules = [{ action: "shell", resource: "git clean *", effect: "deny" }, { action: "shell", resource: "python3 *", effect: "ask" }]
   const original = { model: "opencode/deepseek-v4.1-flash", permissions: rootRules,
     agents: { build: { description: "Retained build description", permissions: existingBuildRules }, title: { disabled: true }, explore: { hidden: true } },
-    experimental: { background_compaction: false }, providers: { unrelated: { name: "Retained provider" } } }
+    compaction: { background: false }, providers: { unrelated: { name: "Retained provider" } } }
   const merged = await mergedSmokeConfig(original)
   const decoded = Schema.decodeUnknownSync(Config.Info)(merged)
   const defaults = Agent.Info.default("build").permissions
@@ -249,7 +249,7 @@ test("actual 2.2.5 schema and evaluator allow fixture shell work while retaining
   expect(merged.agents.build.description).toBe(original.agents.build.description)
   expect(merged.agents.title).toEqual(original.agents.title)
   expect(merged.agents.explore).toEqual(original.agents.explore)
-  expect(merged.experimental).toEqual(original.experimental)
+  expect(merged.compaction).toEqual(original.compaction)
   expect(merged.providers.unrelated).toEqual(original.providers.unrelated)
   expect(merged.default_agent).toBe("build")
   expect(merged.model).toBe("opencode/deepseek-v4.1-flash")

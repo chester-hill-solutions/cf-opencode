@@ -44,7 +44,7 @@ function harness(runtime: DurableObjectState, store: ConversationStore, client: 
       slackBotToken: () => undefined,
     },
     conversationKey: () => "C1:observe-silent-runtime",
-    jobs: { schedule: async () => {} },
+    jobs: () => ({ schedule: async () => {} }),
     settings: async () => defaultSettings({}),
     releaseBudgetReservation: async () => true,
     waitUntil: () => {},

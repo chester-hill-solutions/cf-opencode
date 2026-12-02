@@ -4,7 +4,11 @@ export interface MessageInfo {
   /** Stable message id; used to find the start of the current turn. */
   id?: string
   type?: string
-  content?: Array<{ type?: string; text?: string }>
+  content?: Array<{
+    type?: string
+    text?: string
+    time?: { created?: unknown; ran?: unknown; completed?: unknown }
+  }>
   time?: { created?: number; completed?: number }
   finish?: string
   /** Provider/runtime failure attached to a terminal `idle` message. */
@@ -20,6 +24,38 @@ export interface MessageInfo {
  */
 export function toMillis(value: number): number {
   return value < 1e12 ? value * 1000 : value
+}
+
+const MIN_TOOL_ACTIVITY_AT = Date.UTC(2000, 0, 1)
+const TOOL_ACTIVITY_FUTURE_SKEW_MS = 5 * 60_000
+
+function validToolTimestamp(value: unknown, now: number): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
+  const at = toMillis(value)
+  return Number.isFinite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS ? at : undefined
+}
+
+function toolPartActivityAt(part: NonNullable<MessageInfo["content"]>[number], now: number): number | undefined {
+  if (part?.type !== "tool") return undefined
+  let latest: number | undefined
+  for (const value of [part.time?.created, part.time?.ran, part.time?.completed]) {
+    const at = validToolTimestamp(value, now)
+    if (at !== undefined && (latest === undefined || at > latest)) latest = at
+  }
+  return latest
+}
+
+/** Most recent bounded timestamp from a tool part in the current turn. */
+export function latestToolActivityAt(messages: MessageInfo[], afterID?: string, now = Date.now()): number | undefined {
+  let latest: number | undefined
+  for (const message of turnMessages(messages, afterID)) {
+    if (message.type !== "assistant") continue
+    for (const part of Array.isArray(message.content) ? message.content : []) {
+      const at = toolPartActivityAt(part, now)
+      if (at !== undefined && (latest === undefined || at > latest)) latest = at
+    }
+  }
+  return latest
 }
 
 /**

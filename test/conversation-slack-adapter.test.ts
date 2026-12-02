@@ -74,6 +74,29 @@ function event(text: string, eventID = "event-1"): SlackEventRequest {
   return { eventID, event: { type: "app_mention", channel: "C1", ts: "1.0", text, channel_type: "channel" } }
 }
 
+const publicationRevision = {
+  bindingID: "11111111-1111-4111-8111-111111111111",
+  base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null,
+}
+const publishCommand = `!publish ${publicationRevision.bindingID} ${publicationRevision.base} ${publicationRevision.commit} ${publicationRevision.tree} none`
+
+function publicationFixture() {
+  const publish = vi.fn(async (_input: { requestID: string; title?: string }) => Response.json({
+    publication: {
+      branch: "aboiteau/fixture", commit: "b".repeat(40),
+      pullRequest: { draft: true, number: 12, url: "https://github.com/example/fixture/pull/12" },
+    },
+  }))
+  const f = fixture({ workspaceCommands: {
+    enabled: (target: { channel: string }) => target.channel === "C1",
+    repository: async () => Response.json({ workspaceRepository: null }),
+    check: async () => "",
+    checks: async () => "No checks.",
+    publish,
+  } })
+  return { ...f, publish }
+}
+
 describe("ConversationSlackAdapter delivery controls", () => {
   test("workspace controls use channel gates, typed benign claims and stable event identity without prompt dispatch", async () => {
     const workspace: Array<unknown[]> = []
@@ -94,6 +117,43 @@ describe("ConversationSlackAdapter delivery controls", () => {
     expect(workspace).toHaveLength(before)
     expect(f.replies.at(-1)).toContain("unavailable")
   })
+
+  test("uses an event-scoped publication request when dispatch is replayed", async () => {
+    const f = publicationFixture()
+    const input = event(`${publishCommand} Review &amp; ship`, "publish-event")
+    expect(await (await f.adapter.onEvent(input)).json()).toMatchObject({ command: true })
+    await f.adapter.onEvent(input)
+    await f.adapter.onEvent(event(`${publishCommand} Review &amp; ship`, "new-publish-event"))
+    const legacyInput = { event: input.event }
+    await f.adapter.onEvent(legacyInput)
+    await f.adapter.onEvent(legacyInput)
+
+    const requests = f.publish.mock.calls.map(([request]) => request)
+    const first = requests[0]
+    expect(first).toEqual({ requestID: expect.stringMatching(/^[0-9a-f-]{36}$/), title: "Review & ship", revision: publicationRevision })
+    expect(requests).toHaveLength(5)
+    expect(requests[1]).toEqual(first)
+    expect(requests[2]?.requestID).not.toBe(first?.requestID)
+    expect(first?.requestID).not.toBe(await slackWorkspaceDiscardRequestID("conversation", "publish-event"))
+    expect(f.calls).toContainEqual(["claimEvent", "slack:C1:1.0", undefined])
+    expect(requests[3]).toEqual({ requestID: expect.stringMatching(/^[0-9a-f-]{36}$/), title: first?.title, revision: publicationRevision })
+    expect(requests[3]?.requestID).not.toBe(first?.requestID)
+    expect(requests[4]).toEqual(requests[3])
+    expect(f.replies[0]).toContain("Draft pull request #12")
+    expect(f.calls.some(([name]) => name === "prompt" || name === "dispatch")).toBe(false)
+  })
+
+  test("refuses publication outside its configured channel or with an oversized title", async () => {
+    const f = publicationFixture()
+    const input = event("!publish", "other-channel")
+    await f.adapter.onEvent({ ...input, event: { ...input.event, channel: "C2" } })
+    expect(f.replies.at(-1)).toContain("unavailable")
+    await f.adapter.onEvent(event(`${publishCommand} ${"x".repeat(201)}`, "oversized-title"))
+    expect(f.replies.at(-1)).toContain("Copy the reviewed revision from Work")
+    expect(f.publish).not.toHaveBeenCalled()
+    expect(f.calls.some(([name]) => name === "prompt" || name === "dispatch")).toBe(false)
+  })
+
   test("routes steer and stop commands to shared controls and includes turn observation in status", async () => {
     const f = fixture()
     const input = { event: { type: "app_mention", channel: "C1", ts: "1.0", text: "!steer be concise", channel_type: "channel" } } as SlackEventRequest

@@ -100,7 +100,11 @@ async function runQueued(key: string, binding: WorkspaceRepositoryReceipt, obser
       const refs = line ? (4 + line.length).toString(16).padStart(4, "0") + line : ""
       return new Response("001e# service=git-upload-pack\n0000" + refs + "0000", { headers: { "content-type": "application/x-git-upload-pack-advertisement" } })
     })
-    const marker = observed.failDispatchMarker ? vi.spyOn(budgetOptions.store as ConversationStore, "markBudgetReservationDispatched").mockResolvedValue(false) : undefined
+    // Dispatch marks through a fresh store created inside its transaction, so
+    // the refusal must be installed on the class rather than one instance.
+    const marker = observed.failDispatchMarker
+      ? vi.spyOn(ConversationStore.prototype, "markBudgetReservationDispatched").mockResolvedValue(false)
+      : undefined
     try { return { dispatched: await admissions.drainQueue(), calls, state: await store.get() } }
     finally { github.mockRestore(); marker?.mockRestore() }
   })

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
 
 const BASE = "https://harness.test"
 const API = { authorization: "Bearer test-token" }
@@ -123,12 +125,13 @@ describe("worker surface", () => {
   it("forwards the public SSE cursor, resets expired cursors, and exposes legacy state inspection", async () => {
     const key = "public-events-replay"
     const stub = env.CONVERSATION.getByName(key)
+    const completed = newTurn({ delivery: "queue", digest: "reply-cursor", state: "running" })
     await runInDurableObject(stub, async (_instance, state) => {
       await state.storage.put("seq", 9)
       await state.storage.put("events", [
-        { seq: 7, event: { type: "assistant", text: "seven" } },
-        { seq: 8, event: { type: "settled" } },
-        { seq: 9, event: { type: "assistant", text: "nine" } },
+        { seq: 7, event: { type: "assistant", text: "final reply", turnID: completed.id } },
+        { seq: 8, event: { type: "settled", turnID: completed.id } },
+        { seq: 9, event: { type: "assistant", text: "unrelated latest", turnID: "turn_other" } },
       ])
       await state.storage.put("state", {
         sessionID: "ses_current",
@@ -136,6 +139,9 @@ describe("worker surface", () => {
         seen: [],
         pending: {},
       })
+      const store = new ConversationStore(state.storage)
+      await store.beginTurn(completed)
+      await store.transitionTurn(completed.id, { state: "completed", startedAt: 1, finishedAt: 2 })
     })
 
     async function readStream(headers: Record<string, string> = {}): Promise<string> {
@@ -160,9 +166,9 @@ describe("worker surface", () => {
     }
 
     const resumed = await readStream({ "last-event-id": "8" })
-    expect(resumed).toContain("id: 9\nevent: assistant\ndata: {\"type\":\"assistant\",\"text\":\"nine\"}")
+    expect(resumed).toContain(`id: 9\nevent: assistant\ndata: {"type":"assistant","text":"unrelated latest","turnID":"turn_other"}`)
     expect(resumed).not.toContain("id: 8\n")
-    expect(resumed).not.toContain("\"text\":\"seven\"")
+    expect(resumed).not.toContain("id: 7\n")
 
     const fromStart = await readStream()
     expect(fromStart).toContain("id: 7\n")
@@ -175,9 +181,99 @@ describe("worker surface", () => {
     expect(expired.indexOf("event: reset")).toBeLessThan(expired.indexOf("id: 7\n"))
     expect(expired).toContain(": connected\n\n")
 
+    const replyResponse = await SELF.fetch(`${BASE}/api/conversations/${key}/turns/${completed.id}/reply`, { headers: API })
+    expect(replyResponse.status).toBe(200)
+    expect(replyResponse.headers.get("x-aboiteau-reply-cursor")).toBe("9")
+    expect(await replyResponse.json()).toEqual({ available: true, reply: "final reply", replay: "retained" })
+
     const stateResponse = await SELF.fetch(`${BASE}/api/conversations/${key}`, { headers: API })
     expect(stateResponse.status).toBe(200)
     expect(await stateResponse.json()).toMatchObject({ sessionID: "ses_current", phase: "idle" })
+  })
+
+  it("evicts beyond the 200-event retention window while keeping the exact-turn reply and global cursor", async () => {
+    const key = "public-events-retention-eviction"
+    const stub = env.CONVERSATION.getByName(key)
+    const completed = newTurn({ delivery: "queue", digest: "reply-retention", state: "running" })
+    await runInDurableObject(stub, async (_instance, state) => {
+      // Seed pre-upgrade rows both with and without a turn identity.
+      await state.storage.put("seq", 2)
+      await state.storage.put("events", [
+        { seq: 1, event: { type: "assistant", text: "legacy assistant without turnID" } },
+        { seq: 2, event: { type: "assistant", text: "older reply snapshot", turnID: completed.id } },
+      ])
+      const store = new ConversationStore(state.storage)
+      await store.beginTurn(completed)
+      await store.transitionTurn(completed.id, { state: "completed", startedAt: 1, finishedAt: 2 })
+      await store.appendEvent({ type: "assistant", text: "newest reply snapshot", turnID: completed.id })
+      for (let index = 0; index < 199; index += 1) {
+        await store.appendEvent({ type: "assistant", text: `unrelated ${index}`, turnID: "turn_other" })
+      }
+    })
+
+    const turnURL = `${BASE}/api/conversations/${key}/turns/${completed.id}`
+    const beforeEviction = await SELF.fetch(`${turnURL}/reply`, { headers: API })
+    expect(beforeEviction.headers.get("x-aboiteau-reply-cursor")).toBe("202")
+    expect(await beforeEviction.json()).toEqual({ available: true, reply: "newest reply snapshot", replay: "retained" })
+    await runInDurableObject(stub, async (_instance, state) => {
+      const store = new ConversationStore(state.storage)
+      await store.appendEvent({ type: "assistant", text: "unrelated 199", turnID: "turn_other" })
+      await store.appendEvent({ type: "assistant", text: "unrelated 200", turnID: "turn_other" })
+    })
+
+    const response = await SELF.fetch(`${BASE}/api/conversations/${key}/events`, {
+      headers: { ...API, "last-event-id": "1" },
+    })
+    expect(response.status).toBe(200)
+    if (!response.body) throw new Error("event stream has no body")
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let stream = ""
+    try {
+      while (!stream.includes(": connected\n\n")) {
+        const next = await reader.read()
+        if (next.done) break
+        stream += decoder.decode(next.value, { stream: true })
+      }
+    } finally {
+      await reader.cancel()
+    }
+    expect(stream.startsWith('event: reset\ndata: {"type":"reset"}\n\n')).toBe(true)
+    const replayedIDs = [...stream.matchAll(/^id: (\d+)$/gm)].map((match) => Number(match[1]))
+    expect(replayedIDs).toEqual(Array.from({ length: 200 }, (_, index) => index + 5))
+    expect(stream).not.toContain("older reply snapshot")
+    expect(stream).not.toContain("newest reply snapshot")
+    expect(stream).not.toContain("legacy assistant without turnID")
+
+    const replyResponse = await SELF.fetch(`${turnURL}/reply`, { headers: API })
+    expect(replyResponse.status).toBe(200)
+    expect(replyResponse.headers.get("x-aboiteau-reply-cursor")).toBe("204")
+    expect(await replyResponse.json()).toEqual({ available: true, reply: "newest reply snapshot", replay: "retained" })
+
+    const turnResponse = await SELF.fetch(turnURL, { headers: API })
+    expect(turnResponse.status).toBe(200)
+    expect(await turnResponse.json()).toMatchObject({
+      turn: { id: completed.id, state: "completed", output: { available: true, replay: "retained" } },
+    })
+
+    const currentStream = await SELF.fetch(`${BASE}/api/conversations/${key}/events`, {
+      headers: { ...API, "last-event-id": "203" },
+    })
+    expect(currentStream.status).toBe(200)
+    if (!currentStream.body) throw new Error("event stream has no body")
+    const currentReader = currentStream.body.getReader()
+    const currentDecoder = new TextDecoder()
+    let current = ""
+    try {
+      while (!current.includes(": connected\n\n")) {
+        const next = await currentReader.read()
+        if (next.done) break
+        current += currentDecoder.decode(next.value, { stream: true })
+      }
+    } finally {
+      await currentReader.cancel()
+    }
+    expect(current).toContain("id: 204\n")
   })
 
   it("rejects interactivity with an unknown action", async () => {
@@ -221,6 +317,21 @@ describe("worker surface", () => {
     })
     expect(res.status).toBe(400)
     expect(await res.json()).toMatchObject({ error: "empty message" })
+  })
+
+  it("accepts native write grant syntax only after API authentication and path validation", async () => {
+    const url = `${BASE}/api/conversations/native-write-grant-parse/messages`
+    const body = { text: "run the granted writer", idempotencyKey: "native-write:parse:1",
+      nativeCheckGrant: { scope: "workspace-write-v1", paths: [".git/config"] } }
+    const unauthorized = await SELF.fetch(url, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    })
+    const forbiddenPath = await SELF.fetch(url, {
+      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify(body),
+    })
+    expect(unauthorized.status).toBe(401)
+    expect(forbiddenPath.status).toBe(400)
+    expect(await forbiddenPath.json()).toMatchObject({ error: "invalid nativeCheckGrant" })
   })
 
   it("rejects consumed invalid JSON before recording conversations or changing settings", async () => {

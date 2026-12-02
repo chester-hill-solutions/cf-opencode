@@ -6,10 +6,13 @@ import type { Conversation } from "../src/conversation"
 import { ConversationStore } from "../src/state"
 import { workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
-import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
+import type { WorkspaceCheckIntent, WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import type { WorkspaceReview } from "../src/workspace-review"
 import { parseWorkspacePatch } from "../src/workspace-patch"
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
+import { workspaceCheckRequestID } from "../src/conversation/workspace-check-dispatcher"
+import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check-grants"
+import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { runtimeCache } from "./helpers/runtime-cache"
 
 const token = "test-collector-capability-distinct-0123456789"
@@ -51,10 +54,12 @@ async function fixture(instance: Conversation, state: DurableObjectState) {
   } })
   await Reflect.get(instance, "controlPlane").token()
   runtimeCache(instance).markVerified(instance.transport(4000), "test-generation", true)
-  const service = dispatcher(instance), options = Reflect.get(service, "options"), realSchedule = options.schedule
+  const service = dispatcher(instance), options = Reflect.get(service, "options"), realSchedule = options.schedule, realRegister = options.register
   options.schedule = async () => { schedules++ }
+  let registrations = 0
+  options.register = async () => { registrations++; await realRegister() }
   options.notify = async (target: { channel: string; replyTs?: string }, text: string) => { messages.push({ ...target, text }); return !failNotify }
-  return { service, store, calls, messages, graph, realSchedule, schedules: () => schedules, failNotify(value: boolean) { failNotify = value } }
+  return { service, store, storage: state.storage, calls, messages, graph, realSchedule, schedules: () => schedules, registrations: () => registrations, failNotify(value: boolean) { failNotify = value } }
 }
 async function queue(key: string, eventID = "event-check") {
   await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
@@ -68,20 +73,166 @@ async function claim(key: string, claimRequestID = crypto.randomUUID()): Promise
   expect(result.status).toBe(200)
   return parseWorkspaceCheckCollectorClaim((await result.json() as { claim: unknown }).claim)
 }
-async function completion(claim: WorkspaceCheckCollectorClaim, cleanup = true) {
+async function completion(claim: WorkspaceCheckCollectorClaim, cleanup = true, machineIdentitySHA256?: string) {
   const empty = { sha256: await hash(""), bytes: 0, capturedBytes: 0, truncated: false }
   const intent = claim.workspaceCheck, now = Date.now()
   const receipt: WorkspaceCheckLocalReceipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request: {
     requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs,
   }, binding: intent.binding, treeOID: intent.source!.treeOID, sourceSHA256: intent.source!.sourceSHA256, platform: "linux/amd64", startedAt: now, finishedAt: now,
     outcome: cleanup ? "passed" : "cleanup_unknown", exitCode: 0, cleanupConfirmed: cleanup, freshness: { before: "matched", after: "matched" },
-    worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: empty, stderr: empty } }
+    worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: empty, stderr: empty },
+    ...(machineIdentitySHA256 ? { machineExecution: { state: "measured" as const, startedAt: now, stoppedAt: now,
+      machineIdentitySHA256, receiptSHA256: await hash("verified QEMU result") } } : {}) }
   return { collectorID: claim.collectorID, claimRequestID: claim.claimRequestID, attemptID: claim.attemptID, receipt, logs: { stdoutBase64: "", stderrBase64: "" } }
 }
 
 beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
 
 describe("trusted workspace check dispatch", () => {
+  it("records only pinned QEMU evidence on completion and replays it idempotently", async () => {
+    const key = "check-dispatch-native-usage"
+    const machineIdentitySHA256 = "e".repeat(64), argv = ["bun", "--no-env-file", "--no-install", "test"]
+    let samples: unknown[] = []
+    let claimValue: WorkspaceCheckCollectorClaim | undefined
+    let body: Awaited<ReturnType<typeof completion>> | undefined
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const options = Reflect.get(f.service, "options") as Record<string, unknown> & { checks: { turnOwner: (id: string) => Promise<unknown>; assertTurnOwner: () => Promise<void> } }
+      const owner = { turnID: `turn_${crypto.randomUUID()}`, sessionID: "ses_native_meter", operationID: crypto.randomUUID(), revisionID: crypto.randomUUID() }
+      options.checks.turnOwner = async () => owner
+      options.checks.assertTurnOwner = async () => {}
+      options.turnCommand = async () => argv
+      options.config = () => ({ collectorID, imageID, timeoutMs: 1000, platform: "linux/amd64", machineIdentitySHA256 })
+      options.usage = { record: async (_owner: unknown, _requestID: string, sample: unknown) => { samples.push(sample) } }
+      await f.service.queue(argv, { channel }, "native-usage-event")
+      expect(samples).toEqual([{ state: "pending" }])
+      claimValue = await claim(key)
+      body = await completion(claimValue, true, machineIdentitySHA256)
+    })
+    if (!claimValue || !body) throw new Error("meter fixture did not claim a check")
+    const measured = body.receipt.machineExecution
+    if (!measured || measured.state !== "measured") throw new Error("meter fixture did not attest QEMU execution")
+    const wrongPin = { ...body, receipt: { ...body.receipt, machineExecution: { ...measured, machineIdentitySHA256: "0".repeat(64) } } }
+    expect((await api(`conversations/${key}/attempts/${claimValue.attemptID}/complete`, "POST", wrongPin)).status).toBe(409)
+    expect(samples).toEqual([{ state: "pending" }])
+    const first = await api(`conversations/${key}/attempts/${claimValue.attemptID}/complete`, "POST", body)
+    expect(first.status).toBe(200)
+    expect(samples).toEqual([{ state: "pending" }, { state: "measured", startedAt: body.receipt.machineExecution?.state === "measured" ? body.receipt.machineExecution.startedAt : -1,
+      stoppedAt: body.receipt.machineExecution?.state === "measured" ? body.receipt.machineExecution.stoppedAt : -1,
+      machineIdentitySHA256, receiptSHA256: await hash("verified QEMU result") }])
+    const replay = await api(`conversations/${key}/attempts/${claimValue.attemptID}/complete`, "POST", body)
+    expect(replay.status).toBe(200)
+    expect(samples).toHaveLength(3)
+    expect(samples[1]).toEqual(samples[2])
+  })
+
+  it("accepts a legacy unpinned collector receipt without treating its timing as measured", async () => {
+    const key = "check-dispatch-legacy-unpinned-machine", argv = ["bun", "--no-env-file", "--no-install", "test"]
+    const samples: unknown[] = []
+    let claimed: WorkspaceCheckCollectorClaim | undefined
+    let body: Awaited<ReturnType<typeof completion>> | undefined
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state), options = Reflect.get(f.service, "options") as Record<string, unknown> & {
+        checks: { turnOwner: (id: string) => Promise<unknown>; assertTurnOwner: () => Promise<void> }
+      }
+      const owner = { turnID: `turn_${crypto.randomUUID()}`, sessionID: "ses_legacy_meter", operationID: crypto.randomUUID(), revisionID: crypto.randomUUID() }
+      options.checks.turnOwner = async () => owner
+      options.checks.assertTurnOwner = async () => {}
+      options.turnCommand = async () => argv
+      options.usage = { record: async (_owner: unknown, _requestID: string, sample: unknown) => { samples.push(sample) } }
+      await f.service.queue(argv, { channel }, "legacy-unpinned-event")
+      claimed = await claim(key)
+      body = await completion(claimed, true, "e".repeat(64))
+    })
+    if (!claimed || !body) throw new Error("legacy meter fixture did not claim a check")
+    const response = await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", body)
+    expect(response.status).toBe(200)
+    expect(samples).toEqual([{ state: "pending" }])
+  })
+
+  it("rejects malformed operator grant revocation bodies before forwarding", async () => {
+    const url = "https://harness.test/api/conversations/check-revoke-parse/native-check/grant/revoke"
+    const response = await worker.fetch(new Request(url, { method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      body: JSON.stringify({ turnID: `turn_${crypto.randomUUID()}`, extra: true }) }), env, { waitUntil() {} } as unknown as ExecutionContext)
+    expect(response.status).toBe(400)
+    const unauthenticated = await worker.fetch(new Request(url, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnID: `turn_${crypto.randomUUID()}` }) }), env, { waitUntil() {} } as unknown as ExecutionContext)
+    expect(unauthenticated.status).toBe(401)
+  })
+
+  it("skips a revoked queued grant so a later authorized job can be claimed", async () => {
+    const key = "check-dispatch-revoked-queue"
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const argv = ["bun", "--no-env-file", "--no-install", "test"]
+      const first = await workspaceCheckRequestID(key, "revoked-event")
+      const second = await workspaceCheckRequestID(key, "authorized-event")
+      const options = Reflect.get(f.service, "options") as { checks: { turnOwner: (id: string) => Promise<unknown>; assertTurnOwner: () => Promise<void> }; turnCommand?: (...args: [unknown, string, unknown]) => Promise<string[]> }
+      const owners = new Map([first, second].map(requestID => [requestID, { turnID: `turn_${crypto.randomUUID()}`, sessionID: `ses_${requestID.slice(0, 8)}`, operationID: crypto.randomUUID(), revisionID: crypto.randomUUID() }]))
+      const samples: { requestID: string; state: string }[] = []
+      let revokeFirst = false
+      Reflect.set(options, "config", () => ({ collectorID, imageID, timeoutMs: 1000, platform: "linux/amd64", machineIdentitySHA256: "e".repeat(64) }))
+      Reflect.set(options, "usage", { record: async (_owner: unknown, requestID: string, sample: { state: string }) => { samples.push({ requestID, state: sample.state }) } })
+      options.checks.turnOwner = async requestID => owners.get(requestID)
+      options.checks.assertTurnOwner = async () => {}
+      options.turnCommand = async (_owner, requestID) => {
+        if (requestID === first && revokeFirst) throw new OperatorNativeCheckGrantDenied()
+        return argv
+      }
+      await f.service.queue(argv, { channel }, "revoked-event")
+      await f.service.queue(argv, { channel }, "authorized-event")
+      expect(samples).toEqual([{ requestID: first, state: "pending" }, { requestID: second, state: "pending" }])
+      revokeFirst = true
+      const claimRequestID = crypto.randomUUID()
+      const response = await instance.fetch(new Request("https://conversation/workspace/check-collector/claim", {
+        method: "POST", headers: { "x-conversation-key": key, "content-type": "application/json" },
+        body: JSON.stringify({ collectorID, claimRequestID, imageID }),
+      }))
+      expect(response.status).toBe(200)
+      const claimed = parseWorkspaceCheckCollectorClaim((await response.json() as { claim: unknown }).claim)
+      expect(claimed.workspaceCheck.requestID).toBe(second)
+      expect(samples).toContainEqual({ requestID: first, state: "not_started" })
+      expect(await f.service.get(first)).toBeUndefined()
+      expect((await f.service.get(second))?.status).toBe("claimed")
+    })
+  })
+
+  it("durably enqueues and replays an exported non-Slack request without widening its revision or grant", async () => {
+    const key = "check-dispatch-trusted-request"
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state)
+      const request = {
+        requestID: crypto.randomUUID(), expectedBindingID: f.graph.workspaceRepository.bindingID,
+        commitOID: f.graph.commit, argv: ["bun", "--no-env-file", "--no-install", "test", "test/ledger-bom-crlf.test.ts"],
+        imageID, timeoutMs: 1000,
+      }
+      const exported = await instance.fetch(new Request("https://conversation/workspace/checks", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request),
+      }))
+      expect(exported.status).toBe(201)
+      await expect(f.service.enqueueExported({ ...request, commitOID: "b".repeat(40) })).rejects.toThrow()
+      await expect(f.service.enqueueExported({ ...request, argv: ["bun", "test", "other.test.ts"] })).rejects.toThrow()
+      expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(0)
+
+      const first = await f.service.enqueueExported(request)
+      const replay = await f.service.enqueueExported(request)
+      await expect(f.service.enqueueExported(request, { channel, replyTs: "100.1" })).rejects.toThrow()
+      expect(first).toEqual(replay)
+      expect(first).toMatchObject({ requestID: request.requestID, status: "queued", target: null, notification: { status: "not_requested" } })
+      expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(1)
+      expect(f.registrations()).toBe(3)
+
+      const claimed = await claim(key)
+      expect(claimed.workspaceCheck.requestID).toBe(request.requestID)
+      const completed = await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", await completion(claimed))
+      expect(completed.status).toBe(200)
+      const saved = parseWorkspaceCheckExecution((await completed.json() as { execution: unknown }).execution)
+      expect(saved.notification).toEqual({ status: "not_requested", attempts: 0, nextAttemptAt: expect.any(Number) })
+      expect(f.schedules()).toBe(0)
+      expect(f.messages).toEqual([])
+    })
+  })
+
   it("reads an unbound workspace without registering it or starting jobs", async () => {
     const key = "review-unbound"
     const url = `https://harness.test/api/conversations/${key}/workspace/review`
@@ -257,6 +408,55 @@ describe("trusted workspace check dispatch", () => {
     expect(pending.pending.some(row => row.status === "claimed" && row.attemptID === first.attemptID)).toBe(true)
     expect(pending.owner).not.toBeNull()
     await runInDurableObject(env.CONVERSATION.getByName("dispatch-first"), async instance => expect((await instance.fetch(new Request("https://conversation/reset", { method: "POST" }))).status).toBe(409))
+  })
+
+  it("revalidates owned grants before new and replayed claims, but retains already claimed completion after revocation", async () => {
+    const key = "dispatch-owned-grant-revocation"
+    await queue(key)
+    const claimRequestID = crypto.randomUUID()
+    let active = false
+    let requestID = ""
+    await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
+      const service = dispatcher(instance), options = Reflect.get(service, "options")
+      const rows = await Reflect.get(service, "rows").call(service) as { requestID: string }[]
+      const queued = rows[0]
+      if (!queued) throw new Error("Expected one queued workspace check")
+      requestID = queued.requestID
+      const intent = await options.checks.get(requestID)
+      if (!intent) throw new Error("Expected the queued intent")
+      const owner: WorkspaceCheckTurnOwner = { turnID: `turn_${crypto.randomUUID()}`, sessionID: "ses_claim_fixture", operationID: crypto.randomUUID(), revisionID: crypto.randomUUID() }
+      options.checks.turnOwner = async (id: string) => id === requestID ? owner : undefined
+      options.checks.assertTurnOwner = async (candidate: typeof owner, binding: unknown) => {
+        if (!active || candidate.turnID !== owner.turnID || JSON.stringify(binding) !== JSON.stringify(intent.binding)) throw new Error("grant revoked")
+      }
+      options.turnCommand = async (_owner: WorkspaceCheckTurnOwner, authorizedID: string, binding: WorkspaceCheckIntent["binding"]) => {
+        expect(authorizedID).toBe(requestID)
+        expect(binding).toEqual(intent.binding)
+        return intent.argv
+      }
+    })
+
+    const body = { collectorID, claimRequestID, imageID }
+    const denied = await api(`conversations/${key}/claim`, "POST", body)
+    expect(denied.status).not.toBe(200)
+    await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
+      expect((await dispatcher(instance).get(requestID))?.status).toBe("queued")
+    })
+
+    active = true
+    const claimResponse = await api(`conversations/${key}/claim`, "POST", body)
+    expect(claimResponse.status).toBe(200)
+    const claimed = parseWorkspaceCheckCollectorClaim((await claimResponse.json() as { claim: unknown }).claim)
+    expect(claimed.workspaceCheck.requestID).toBe(requestID)
+
+    active = false
+    const replay = await api(`conversations/${key}/claim`, "POST", body)
+    expect(replay.status).not.toBe(200)
+    const accepted = await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", await completion(claimed))
+    expect(accepted.status).toBe(200)
+    const execution = parseWorkspaceCheckExecution((await accepted.json() as { execution: unknown }).execution)
+    expect(execution.status).toBe("completed")
+    expect(execution.receipt?.outcome).toBe("passed")
   })
 
   it("rejects injected receipts/logs, encrypts accepted captured logs and makes completion retry exact", async () => {

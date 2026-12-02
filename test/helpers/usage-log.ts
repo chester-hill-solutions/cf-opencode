@@ -140,3 +140,10 @@ export function usageLogResponse(
   const body = output.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("")
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
 }
+
+/** Creation, lookup and the empty durable log of the same retained test session. */
+export function emptySessionResponse(path: string, input: Request | string | URL): Response | undefined {
+  if (["/api/session", "/api/session/ses_1"].includes(path)) return Response.json({ data: { id: "ses_1" } })
+  if (path === "/api/experimental/session/ses_1/log") return usageLogResponse(input, "ses_1", [])
+  return undefined
+}

@@ -1,0 +1,224 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "result": "passed",
+  "qualification": "local synthetic native Stow process persistence compared with embedded Stow workspace contract",
+  "command": "node bench/hybrid/storage/native-service.mjs /private/tmp/aboiteau-stow-044.r7i9gF",
+  "rawEvidence": {
+    "path": "/private/tmp/aboiteau-native-service-release-final-2026-12-02.json",
+    "sha256": "ea678f09d89e1b659ad897b7998930e4f20d3b6c1718ee5cb2fe734a0386ac1a"
+  },
+  "runtime": {
+    "stow": "0.4.4",
+    "stowBinarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+    "node": "v26.3.1",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "wrangler": "4.169.0"
+  },
+  "source": {
+    "sha256": "5f0e1deb53cfeee3bf5faa578e0d2197ae7b450467d467079e8d8254d9e0a3ac",
+    "files": [
+      {
+        "path": "bench/hybrid/storage/native-service.mjs",
+        "sha256": "66582c22ba7a4f4a391bb8c82410844cb682f9e77bf4f827cc05c4f3b2af485a"
+      },
+      {
+        "path": "bench/hybrid/storage/native-service.test.mjs",
+        "sha256": "6de045fa59828694bb91d937c96899b49547675a8c1cffca9c2e62caa13f9a2e"
+      },
+      {
+        "path": "bench/hybrid/storage/workspace-check.mjs",
+        "sha256": "6d96c656859056285ec3dc8079f75b2c434f67d4b60f6130727ab5daa5d2f595"
+      },
+      {
+        "path": "storage/backup.mjs",
+        "sha256": "a607a4bbf0e0b03caab28bed3266d10e19acc3d9c14028775c4095669240b3ea"
+      },
+      {
+        "path": "storage/bun.lock",
+        "sha256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6"
+      },
+      {
+        "path": "storage/content-adapter.ts",
+        "sha256": "c036ae88dcc63c0842b58eced4277d70d806c1ab659e4eb6ed1f69dab0c2a7f5"
+      },
+      {
+        "path": "storage/contract.mjs",
+        "sha256": "7c5e6fcf172f568148119c20d7fa1ef330658f14f9db8a2dfd1bc4e7d4a90227"
+      },
+      {
+        "path": "storage/package.json",
+        "sha256": "560f0fd62bdfbcf6fb3b32358f30b887c30a08ed0d46f8c28456eee885f39f34"
+      },
+      {
+        "path": "storage/worker.js",
+        "sha256": "1262145fea11a63bb0edc95c0a1652900849a5b6644246a9c1b1b3af99b240c2"
+      },
+      {
+        "path": "storage/workspace-api.mjs",
+        "sha256": "97f13d5128d0cfd211e584247cbe962d3ff5abe1bbb7e511a2ce1011c6d78e0c"
+      },
+      {
+        "path": "storage/workspace-check.mjs",
+        "sha256": "6d96c656859056285ec3dc8079f75b2c434f67d4b60f6130727ab5daa5d2f595"
+      },
+      {
+        "path": "storage/workspace-core.mjs",
+        "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+      },
+      {
+        "path": "storage/workspace-format.mjs",
+        "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+      },
+      {
+        "path": "storage/workspace-writers.mjs",
+        "sha256": "70709de48fd3b834951d4eb9049b11c83715efb2dddd1e83d54fcafc50da9035"
+      },
+      {
+        "path": "storage/workspace.mjs",
+        "sha256": "796f00975ec65c7e36cb706e48577c753b166fbabbdc547ee74a3ded2421fa2a"
+      },
+      {
+        "path": "storage/wrangler.json",
+        "sha256": "fd13faac75def5e8c9ff1d72c31bfa0e9b059e5a189d034e8452cfc940c036ce"
+      }
+    ]
+  },
+  "nativeService": {
+    "protocol": "Authenticated S3-compatible HTTP through Stow.connect to an independently spawned stow-s3 serve child.",
+    "mode": "local",
+    "backend": "filesystem",
+    "host": "127.0.0.1",
+    "persistentDataAndCache": "One private temporary repository directory and cache directory reused across all service generations.",
+    "capabilities": {
+      "persistent": true,
+      "conditionalWrites": true,
+      "maxBytes": 1000000,
+      "maxObjects": 16
+    },
+    "serviceGenerations": 5,
+    "binaryVersionConsistentAcrossGenerations": true,
+    "abruptStops": [],
+    "finalObjectCount": 15,
+    "finalStoredPayloadBytes": 4423,
+    "objectWrites": 18
+  },
+  "embeddedReference": {
+    "workerInvocations": 15,
+    "durableObjectEvictionBetweenCalls": true,
+    "contentChunks": 18,
+    "contentRecords": 37,
+    "accountedPhysicalBytes": 65836
+  },
+  "workspaceContract": {
+    "nativeStatus": "passed",
+    "embeddedStatus": "passed",
+    "gitTree": "517116a2dfff8174d654ec32f9bafb4022f268fa",
+    "sameGitTree": true,
+    "sameFilesAndModes": true,
+    "files": [
+      {
+        "path": "payload.bin",
+        "mode": "100644",
+        "executable": false,
+        "bytes": 5,
+        "sha256": "b0874e92cddcf0a9556f1b2e0764ddafd5dfbd51e4a35f62ab8450244eac69b5"
+      },
+      {
+        "path": "README.md",
+        "mode": "100644",
+        "executable": false,
+        "bytes": 26,
+        "sha256": "8bf16de9ec5b08592609add5be4bc7dc306d7c2af4a2061a58a4c4fc1fb51602"
+      },
+      {
+        "path": "verify.sh",
+        "mode": "100755",
+        "executable": true,
+        "bytes": 53,
+        "sha256": "b1b398e59bbf302beb75f9331960061d7d3f37202568d33947adc3aed5e9a492"
+      }
+    ],
+    "checks": [
+      "text and binary bytes verified at immutable revisions",
+      "executable bit preserved",
+      "deletion applied while prior snapshot remained readable",
+      "stale edit conflict retained its candidate and did not replace head",
+      "conflict recovery required zero writes",
+      "edit recovery required zero writes after process restart",
+      "wrong-parent receipt classified unknown",
+      "Git tree modes and blobs verified in a fresh disposable checkout"
+    ]
+  },
+  "limits": {
+    "bytes": 1000000,
+    "objects": 16
+  },
+  "sourceFiles": [
+    {
+      "path": "bench/hybrid/storage/native-service.mjs",
+      "sha256": "9dcd8131319902fcb979115fa0e81d3a729bfc4359b8dddcc345c4d59ad9c896"
+    },
+    {
+      "path": "bench/hybrid/storage/native-service.test.mjs",
+      "sha256": "6de045fa59828694bb91d937c96899b49547675a8c1cffca9c2e62caa13f9a2e"
+    },
+    {
+      "path": "bench/hybrid/storage/workspace-check.mjs",
+      "sha256": "6d96c656859056285ec3dc8079f75b2c434f67d4b60f6130727ab5daa5d2f595"
+    },
+    {
+      "path": "storage/backup.mjs",
+      "sha256": "a607a4bbf0e0b03caab28bed3266d10e19acc3d9c14028775c4095669240b3ea"
+    },
+    {
+      "path": "storage/bun.lock",
+      "sha256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6"
+    },
+    {
+      "path": "storage/content-adapter.ts",
+      "sha256": "c036ae88dcc63c0842b58eced4277d70d806c1ab659e4eb6ed1f69dab0c2a7f5"
+    },
+    {
+      "path": "storage/contract.mjs",
+      "sha256": "7c5e6fcf172f568148119c20d7fa1ef330658f14f9db8a2dfd1bc4e7d4a90227"
+    },
+    {
+      "path": "storage/package.json",
+      "sha256": "560f0fd62bdfbcf6fb3b32358f30b887c30a08ed0d46f8c28456eee885f39f34"
+    },
+    {
+      "path": "storage/worker.js",
+      "sha256": "1262145fea11a63bb0edc95c0a1652900849a5b6644246a9c1b1b3af99b240c2"
+    },
+    {
+      "path": "storage/workspace-api.mjs",
+      "sha256": "a2ce605753174b5277eecd4e18084263911a6cd62e9c1c03282ab8af1f04ae09"
+    },
+    {
+      "path": "storage/workspace-check.mjs",
+      "sha256": "6d96c656859056285ec3dc8079f75b2c434f67d4b60f6130727ab5daa5d2f595"
+    },
+    {
+      "path": "storage/workspace-core.mjs",
+      "sha256": "33f69a292de8614e5439597d3c2cd8c005e440a17bb36853d1ecfee56527faf0"
+    },
+    {
+      "path": "storage/workspace-format.mjs",
+      "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+    },
+    {
+      "path": "storage/workspace-writers.mjs",
+      "sha256": "70709de48fd3b834951d4eb9049b11c83715efb2dddd1e83d54fcafc50da9035"
+    },
+    {
+      "path": "storage/workspace.mjs",
+      "sha256": "796f00975ec65c7e36cb706e48577c753b166fbabbdc547ee74a3ded2421fa2a"
+    },
+    {
+      "path": "storage/wrangler.json",
+      "sha256": "fd13faac75def5e8c9ff1d72c31bfa0e9b059e5a189d034e8452cfc940c036ce"
+    }
+  ]
+}

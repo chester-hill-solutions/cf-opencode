@@ -183,7 +183,7 @@ describe("accounting cutover", () => {
 
     const unsafe = await runInDurableObject(env.CONVERSATION.getByName("C1:cutover-unsafe"), async (instance, state) => {
       await seedState(instance, state.storage, {
-        config: [{ type: "document", info: { experimental: { background_compaction: true }, agents: { title: { disabled: false } } } }],
+        config: [{ type: "document", info: { compaction: { background: true }, agents: { title: { disabled: false } } } }],
       })
       const response = await preview(instance)
       return { body: await response.json() as { canApply: boolean; blockers: string[] }, state: await state.storage.get("state") }

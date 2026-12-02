@@ -31,6 +31,29 @@ discovering that, and one that has the wrong tools will spend turns installing.
 - `aws-cli` (heavy; `stow-s3` already ships). Add per profile when AWS work is declared.
 - `docker`, `kubectl`, `terraform` — task-specific.
 - Language SDKs beyond Node and Python — installed per profile.
+- `chromium` — a real browser is provisioned per conversation outside this image
+  and attached at runtime by the `crab-browser` plugin. Adding it here would
+  spend the 600 MB image budget and the 2 GiB execution shape on an idle
+  browser.
+
+## Browser attachment
+
+One `crab-headless` instance per conversation, not a shared browser. The
+operator exports these to the container; the plugin turns them into a local MCP
+server entry and `crab-mcp` connects to that instance:
+
+| Variable | Meaning |
+|---|---|
+| `CRAB_BROWSER_MCP` | absolute path to the `crab-mcp` bridge binary |
+| `CRAB_BROWSER_SUPPORT_DIR` | support directory of a browser on the same host (Unix socket) |
+| `CRAB_BROWSER_TCP` | `host:port` of a remote browser's authenticated bridge |
+| `CRAB_BROWSER_TOKEN_FILE` | `0600` token file for `CRAB_BROWSER_TCP` |
+
+Set either the support directory or the TCP pair, never both. The token itself
+never enters the OpenCode environment; the agent's shell tools inherit that
+environment, so only the file path is forwarded. Without `CRAB_BROWSER_MCP` the
+plugin is not bundled and the image behaves exactly as before. The bridge
+binary is not shipped in this image yet: mount or bake it in and name it.
 
 ## Principles
 

@@ -11,6 +11,8 @@ import { WorkReview } from "./work-review"
 import { WorkTurns, type WorkTurnSelection } from "./work-turns"
 import { WorkAutomation } from "./work-automation"
 import { WorkGitHubReviewPreview } from "./work-github-review-preview"
+import { WorkRepositoryBinding } from "./work-repository-binding"
+import type { WorkSubmission } from "./work-submissions"
 
 const phaseLabels: Record<ConversationTurnList["phase"], string> = {
   idle: "Idle",
@@ -155,6 +157,10 @@ interface WorkPanelProps {
   token: string
   conversation: string
   fresh: boolean
+  initialTurnID?: string
+  recoveryScope: string | null
+  submission: WorkSubmission | undefined
+  onSubmissions(entries: WorkSubmission[]): void
   onAccepted(key: string): void
   onClose(): void
 }
@@ -186,12 +192,32 @@ function WorkAttention({ work, token, conversation, refresh }: WorkAttentionProp
   )
 }
 
-export function WorkPanel({ token, conversation, fresh, onAccepted, onClose }: WorkPanelProps) {
+function selectedWorkTurn(selection: WorkTurnSelection | null, submission: WorkSubmission | undefined) {
+  if (selection) return selection
+  return submission?.kind === "receipt" ? { turnID: submission.turnID, request: 0 } : null
+}
+
+function FreshWorkRepository({ work, submission, ...source }: Parameters<typeof WorkRepositoryBinding>[0] & {
+  work: ConversationTurnList | undefined; submission: WorkSubmission | undefined
+}) {
+  if (work?.phase !== "idle" || work.sessionID || work.turns.length > 0 || work.queueDepth > 0 || submission) return null
+  return <WorkRepositoryBinding {...source} />
+}
+
+export function WorkPanel({
+  token, conversation, fresh, initialTurnID, recoveryScope, submission, onSubmissions, onAccepted, onClose,
+}: WorkPanelProps) {
   const { snapshot, error, refresh } = useWork(token, conversation)
   const work = snapshot?.work
   const heading = useRef<HTMLHeadingElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
-  const [selection, setSelection] = useState<WorkTurnSelection | null>(null)
+  const [selection, setSelection] = useState<WorkTurnSelection | null>(() =>
+    initialTurnID ? { turnID: initialTurnID, request: 0, openReply: true } : null)
+  const [bindingSaving, setBindingSaving] = useState(false)
+
+  function viewTurn(turnID: string) {
+    setSelection(current => ({ turnID, request: (current?.request ?? 0) + 1 }))
+  }
 
   /**
    * @effect Move keyboard focus to the conversation the user opened.
@@ -201,6 +227,7 @@ export function WorkPanel({ token, conversation, fresh, onAccepted, onClose }: W
    */
   useEffect(() => { heading.current?.focus() }, [])
 
+  const slackConnected = Boolean(work?.slackConnected)
   const canSend = work ? !work.slackConnected : fresh
   return (
     <section className="settings-section inspection-panel" aria-labelledby="inspection-heading">
@@ -219,20 +246,23 @@ export function WorkPanel({ token, conversation, fresh, onAccepted, onClose }: W
         </>
       )}
       {canSend && <>
-        <WorkComposer token={token} conversation={conversation} promptRef={prompt} onAccepted={() => {
+        <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation} onSaving={setBindingSaving} />
+        <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
+          submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
           onAccepted(conversation)
           refresh()
+          viewTurn(turnID)
         }} />
         <WorkAutomation token={token} conversation={conversation} onSaved={() => onAccepted(conversation)}
-          onWorkChanged={refresh} onViewTurn={(turnID) => setSelection((current) => ({ turnID, request: (current?.request ?? 0) + 1 }))} />
+          onWorkChanged={refresh} onViewTurn={viewTurn} />
         <WorkGitHubReviewPreview token={token} conversation={conversation} />
       </>}
-      {work?.slackConnected && <p className="connection-note">Send follow-up requests in the connected Slack conversation.</p>}
-      <WorkReview token={token} conversation={conversation} />
+      {slackConnected && <p className="connection-note">Send follow-up requests in the connected Slack conversation.</p>}
+      <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected} />
       <h3>Recent turns</h3>
       {snapshot ? (
         <WorkTurns work={snapshot.work} readRevision={snapshot.revision} token={token} conversation={conversation}
-          onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selection} />
+          onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selectedWorkTurn(selection, submission)} />
       ) : !error && <p>Reading turns…</p>}
     </section>
   )

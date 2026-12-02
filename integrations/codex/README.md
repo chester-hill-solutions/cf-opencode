@@ -34,6 +34,8 @@ codex plugin add aboiteau@aboiteau-local
 You can also install **Aboiteau** from its marketplace in the desktop Plugins
 Directory once the marketplace is registered. Use the `aboiteau-work` skill in
 a new chat with an Aboiteau conversation key and, for existing work, its turn ID.
+When `submit` returns a `workURL`, another authorized browser can use it to
+open that exact turn in Work.
 
 To check a proposed PR review condition, ask the skill to preview a PR by
 number in the repository selected for that Work conversation. Supply the

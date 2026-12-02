@@ -1,57 +1,145 @@
 import { useRef, useState, type FormEvent, type Ref } from "react"
 import { Button, Field, FieldLabel, Textarea } from "@aboiteau/ui"
+import { ApiError } from "../shared/api"
 import { errorMessage, submitWork } from "./work-data"
+import {
+  replaceWorkSubmission, submissionCanReplay, workPromptFingerprint, type PendingSubmission, type WorkSubmission,
+} from "./work-submissions"
 
 interface ComposerProps {
   token: string
   conversation: string
+  scope: string | null
+  submission: WorkSubmission | undefined
   promptRef: Ref<HTMLTextAreaElement>
-  onAccepted(): void
+  bindingSaving: boolean
+  onSubmissions(entries: WorkSubmission[]): void
+  onAccepted(turnID: string): void
 }
 
-interface Attempt {
-  text: string
-  key: string
+async function prepareSubmission(
+  conversation: string, submission: WorkSubmission | undefined, text: string, asNew: boolean,
+): Promise<PendingSubmission> {
+  if (!asNew && submission && submission.kind !== "receipt") {
+    if (!submissionCanReplay(submission)) throw new Error("This request can no longer be retried.")
+    if (await workPromptFingerprint(submission.key, text) !== submission.fingerprint) {
+      throw new Error("Enter the same request text to retry.")
+    }
+    if (!submissionCanReplay(submission)) throw new Error("The retry window has expired.")
+    return submission
+  }
+  const key = crypto.randomUUID()
+  const fingerprint = await workPromptFingerprint(key, text)
+  return { kind: "pending", conversation, key, fingerprint, startedAt: Date.now() }
 }
 
-export function WorkComposer({ token, conversation, promptRef, onAccepted }: ComposerProps) {
+function recoveryInstructions(submission: WorkSubmission): string {
+  if (submission.kind === "conflict") {
+    return "The saved request key belongs to different input. Check recent turns."
+  }
+  if (!submissionCanReplay(submission)) {
+    return "This request’s retry window has expired. Check recent turns."
+  }
+  return "The previous request may have been accepted. Enter the same text to retry. If the server no longer has the key, retrying can create another turn. Check recent turns first."
+}
+
+function refusal(cause: unknown, attempt: PendingSubmission, retry: boolean): WorkSubmission | undefined {
+  if (!(cause instanceof ApiError)) return attempt
+  const { conversation, key, startedAt } = attempt
+  if (cause.status === 409 && cause.message === "idempotency_conflict") {
+    return { kind: "conflict", conversation, key, startedAt }
+  }
+  if (cause.status === 410) return { kind: "expired", conversation, key, startedAt }
+  return !retry && [400, 401, 429].includes(cause.status) ? undefined : attempt
+}
+
+function submitError(cause: unknown, next: WorkSubmission | undefined): string {
+  if (next?.kind === "conflict" || next?.kind === "expired") return recoveryInstructions(next)
+  if (cause instanceof ApiError && cause.message === "admission_in_progress") {
+    return "The request is still being admitted. Retry with the same text to check it."
+  }
+  return next
+    ? `${errorMessage(cause)} Retry with the same text to check the previous request.`
+    : errorMessage(cause)
+}
+
+function WorkSubmitActions({
+  recovering, pending, bindingSaving, notice, sendNew,
+}: { recovering: WorkSubmission | undefined; pending: boolean; bindingSaving: boolean; notice: string; sendNew(): void }) {
+  return <>
+    {recovering && <p className="connection-note">Sending as new can create another turn. This tab will track the new request.</p>}
+    <div className="work-actions">
+      {(!recovering || submissionCanReplay(recovering)) && (
+        <Button type="submit" isDisabled={bindingSaving} pending={pending} pendingLabel="Sending…">{recovering ? "Retry request" : "Send request"}</Button>
+      )}
+      {recovering && <Button type="button" variant="outline" isDisabled={pending || bindingSaving} onPress={sendNew}>Send as new request</Button>}
+      <span role="status">{notice}</span>
+    </div>
+  </>
+}
+
+export function WorkComposer({ token, conversation, scope, submission, promptRef, bindingSaving, onSubmissions, onAccepted }: ComposerProps) {
   const [draft, setDraft] = useState("")
   const [pending, setPending] = useState(false)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
-  const attempt = useRef<Attempt | null>(null)
   const sending = useRef(false)
+  const recovering = submission && submission.kind !== "receipt" ? submission : undefined
 
-  async function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (sending.current) return
+  function save(current: WorkSubmission | undefined, next: WorkSubmission | undefined) {
+    onSubmissions(replaceWorkSubmission(scope, conversation, current, next))
+  }
+
+  async function dispatch(text: string, attempt: PendingSubmission) {
+    let result: Awaited<ReturnType<typeof submitWork>>
+    try {
+      result = await submitWork(token, conversation, text, attempt.key)
+    } catch (cause) {
+      const next = refusal(cause, attempt, attempt.key === submission?.key)
+      if (next !== attempt) save(attempt, next)
+      setError(submitError(cause, next))
+      return
+    }
+    setDraft("")
+    setNotice(result.unconfirmed ? "Request recorded. Dispatch is unconfirmed. Check the selected turn." : "Request accepted.")
+    try {
+      save(attempt, { kind: "receipt", conversation, key: attempt.key, startedAt: attempt.startedAt, turnID: result.turnID })
+    } finally {
+      onAccepted(result.turnID)
+    }
+  }
+
+  async function send(asNew: boolean) {
+    if (sending.current || bindingSaving) return
     const text = draft.trim()
     if (!text) {
       setError("Enter a request to send.")
       return
     }
-    if (attempt.current?.text !== text) attempt.current = { text, key: crypto.randomUUID() }
     sending.current = true
     setPending(true)
     setNotice("")
     setError("")
     try {
-      const result = await submitWork(token, conversation, text, attempt.current.key)
-      if (!result.turn?.id) throw new Error("Aboiteau returned no turn receipt.")
-      attempt.current = null
-      setDraft("")
-      setNotice("Request accepted.")
-      onAccepted()
+      const attempt = await prepareSubmission(conversation, submission, text, asNew)
+      save(submission, attempt)
+      await dispatch(text, attempt)
     } catch (cause) {
-      setError(`${errorMessage(cause)} Resend the same text to retry this request.`)
+      setError(errorMessage(cause))
     } finally {
       sending.current = false
       setPending(false)
     }
   }
 
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void send(false)
+  }
+
   return (
-    <form className="work-composer" onSubmit={send}>
+    <form className="work-composer" onSubmit={submit}>
+      {recovering && <p id="work-submit-recovery" className="connection-note">{recoveryInstructions(recovering)}</p>}
       <Field>
         <FieldLabel htmlFor="workspace-prompt">Request (required)</FieldLabel>
         <Textarea
@@ -63,16 +151,14 @@ export function WorkComposer({ token, conversation, promptRef, onAccepted }: Com
           value={draft}
           required
           readOnly={pending}
+          aria-describedby={recovering ? "work-submit-recovery" : undefined}
           onChange={(event) => {
             setDraft(event.target.value)
             setError("")
           }}
         />
       </Field>
-      <div className="work-actions">
-        <Button type="submit" pending={pending} pendingLabel="Sending…">Send request</Button>
-        <span role="status">{notice}</span>
-      </div>
+      <WorkSubmitActions recovering={recovering} pending={pending} bindingSaving={bindingSaving} notice={notice} sendNew={() => void send(true)} />
       <p role="alert" className="field-error">{error}</p>
     </form>
   )

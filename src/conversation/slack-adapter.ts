@@ -5,7 +5,7 @@ import { chunkText, formatSlackContext, mrkdwnEscape } from "../adapters/slack"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
-import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
+import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
 import { conversationProgress } from "../work-progress"
@@ -30,6 +30,7 @@ import { isBusyPhase } from "./admissions"
 import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
+import { readWorkspaceCheckBytes } from "./workspace-checks"
 
 /** The two halves of the general-workspace brief, kept beside its rendering. */
 const GENERAL_WORKSPACE = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
@@ -60,6 +61,7 @@ export interface ConversationSlackAdapterOptions {
     workspace?: SlackWorkspaceCommandServices["workspace"]
     repository: SlackWorkspaceCommandServices["repository"]
     publish?: SlackWorkspaceCommandServices["publish"]
+    publishStatus?: SlackWorkspaceCommandServices["publishStatus"]
     check(argv: string[], target: SlackTarget, eventID: string | undefined): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
@@ -89,6 +91,7 @@ export class ConversationSlackAdapter {
   async handleControl(text: string, input: SlackEventRequest, target: SlackTarget): Promise<void> {
     const workspace = this.options.workspaceCommands
     const workspaceEnabled = workspace && (!workspace.enabled || workspace.enabled(target))
+    const eventID = input.eventID ?? `slack:${target.channel}:${input.event.ts}`
     const memory = this.options.memory
     await handleSlackCommand(text, {
       getState: async () => {
@@ -118,8 +121,11 @@ export class ConversationSlackAdapter {
       setupUrl: input.appUrl ? `${new URL(input.appUrl).origin}/onboarding/` : "the web app's /onboarding/ page",
       ...(workspaceEnabled ? { workspace: {
         ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
-        discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), input.eventID ?? `slack:${target.channel}:${input.event.ts}`),
+        discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
         repository: workspace.repository,
+        publish: workspace.publish,
+        publishStatus: workspace.publishStatus,
+        publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
         check: (argv: string[]) => workspace.check(argv, target, input.eventID),
         checks: () => workspace.checks(target),
       } } : {}),
@@ -190,7 +196,7 @@ export class ConversationSlackAdapter {
     const target: SlackTarget = { channel: event.channel, ...(input.replyTs ? { replyTs: input.replyTs } : {}) }
     const provenance = command ? benignSlackControlCommand(command.name) : undefined
     const eventID = input.eventID ?? (command ? `slack:${event.channel}:${event.ts}` : undefined)
-    if (eventID && !(await this.options.store.claimEvent(eventID, provenance))) return Response.json({ ok: true })
+    if (eventID && !(await this.options.store.claimEvent(eventID, provenance))) return Response.json({ ok: true, duplicate: true })
     if (!isDm && event.type === "app_mention") await this.options.store.patch({ slackEngaged: true })
 
     if (command) {
@@ -209,9 +215,7 @@ export class ConversationSlackAdapter {
     } catch (error) {
       logEvent("admission.failed", { transport: "slack", stage: "context" })
       if (hasImage) {
-        await this.postChunked(target.channel, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.", target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true })
+        return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.")
       }
       const queued = await this.enqueueSlackTurn(prompt, target)
       accepted = queued.kind === "enqueued"
@@ -222,9 +226,7 @@ export class ConversationSlackAdapter {
 
     if (!(await this.options.admissions.claim())) {
       if (hasImage) {
-        await this.postChunked(target.channel, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.", target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true, queued: false })
+        return this.refuseSlackTurn(target, input.eventID, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.")
       }
       const queued = await this.enqueueSlackTurn(prompt, target)
       accepted = queued.kind === "enqueued"
@@ -236,12 +238,13 @@ export class ConversationSlackAdapter {
     if (hasImage) {
       try {
         sessionID = await this.options.sessions.ensure(text, "slack", target)
-      } catch {
+      } catch (error) {
         this.options.admissions.finishLocal()
         await this.options.store.advance("idle")
-        await this.postChunked(target.channel, "⚠️ I couldn't start the session, so I didn't send or queue this image. No usage hold was created; please resend it later.", target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true, queued: false })
+        const message = error instanceof Error && error.message.includes("container capacity reached")
+          ? "⚠️ I couldn't start the session, so I didn't send or queue this image. No usage hold was created; please resend it later."
+          : "⚠️ I couldn't confirm the session's image model, so I didn't send or queue this image. No usage hold was created. Check with `!model`, then resend the image."
+        return this.refuseSlackTurn(target, input.eventID, message)
       }
 
       let check: ImageModelCheck
@@ -279,9 +282,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         imageAttachment = undefined
         await this.options.store.advance("idle")
-        await this.postChunked(target.channel, "⚠️ I couldn't start the session, so I didn't send or queue this image. No usage hold was created; please resend it later.", target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true, queued: false })
+        return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't start the session, so I didn't send or queue this image. No usage hold was created; please resend it later.")
       }
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
@@ -301,32 +302,24 @@ export class ConversationSlackAdapter {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
-      await this.postChunked(target.channel, `⚠️ ${reservation.message}. Raise the budget in settings or wait for the daily reset.`, target.replyTs).catch(() => {})
-      if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-      return Response.json({ ok: true })
+      return this.refuseSlackTurn(target, input.eventID, `⚠️ ${reservation.message}. Raise the budget in settings or wait for the daily reset.`)
     }
     if (reservation.kind === "conflict" || reservation.kind === "unavailable") {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
-      await this.postChunked(target.channel, `⚠️ ${reservation.message}. No prompt was sent; please try again shortly.`, target.replyTs).catch(() => {})
-      if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-      return Response.json({ ok: true })
+      return this.refuseSlackTurn(target, input.eventID, `⚠️ ${reservation.message}. No prompt was sent; please try again shortly.`)
     }
     if (reservation.kind === "already-dispatched") {
       imageAttachment = undefined
       await this.options.admissions.resumeDispatched()
-      await this.postChunked(target.channel, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.", target.replyTs).catch(() => {})
-      if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-      return Response.json({ ok: true })
+      return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
     if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted")))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
-      await this.postChunked(target.channel, "⚠️ Could not persist dispatch state. No prompt was sent; please retry shortly.", target.replyTs).catch(() => {})
-      if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-      return Response.json({ ok: true })
+      return this.refuseSlackTurn(target, input.eventID, "⚠️ Could not persist dispatch state. No prompt was sent; please retry shortly.")
     }
     try {
       await this.options.withClient((client) => client.session.prompt({
@@ -340,7 +333,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.recordAccepted(baseline, "ambiguous")
       if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
       await this.options.deliver({ type: "error", message: `prompt dispatch outcome is unknown; reservation retained: ${this.errorMessage(error)}` }).catch(() => {})
-      return Response.json({ ok: true })
+      return Response.json({ ok: true, unconfirmed: true })
     }
     accepted = true
     imageAttachment = undefined
@@ -349,6 +342,12 @@ export class ConversationSlackAdapter {
     const settings = await this.options.settings().catch(() => undefined)
     if (settings?.streaming) this.options.waitUntil(this.options.turnExecution.startStream(sessionID))
     return Response.json({ ok: true, sessionID })
+  }
+
+  private async refuseSlackTurn(target: SlackTarget, eventID: string | undefined, message: string): Promise<Response> {
+    await this.postChunked(target.channel, message, target.replyTs).catch(() => {})
+    if (eventID) await this.options.store.releaseEvent(eventID).catch(() => {})
+    return Response.json({ ok: true, queued: false })
   }
 
   private async enqueueSlackTurn(prompt: string, target: SlackTarget) {
@@ -403,6 +402,27 @@ export class ConversationSlackAdapter {
       return
     }
     for (const chunk of chunkText(text)) await this.slack("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) })
+  }
+
+  async postFinalReply(target: SlackTarget, text: string): Promise<void> {
+    const token = this.options.env().SLACK_BOT_TOKEN
+    if (!token) throw new Error("Slack delivery is unavailable")
+    const response = await fetch("https://slack.com/api/chat.postMessage", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        channel: target.channel, ...(target.replyTs ? { thread_ts: target.replyTs } : {}),
+        text, parse: "none", unfurl_links: false, unfurl_media: false,
+      }),
+      signal: AbortSignal.timeout(10000),
+      redirect: "manual",
+    })
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      throw new Error("Slack delivery was not acknowledged")
+    }
+    const body = JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, 32 * 1024, 10000))) as { ok?: boolean }
+    if (body.ok !== true) throw new Error("Slack delivery was not acknowledged")
   }
 
   private async postPermission(target: SlackTarget, event: Extract<ConversationEvent, { type: "permission" }>): Promise<void> {

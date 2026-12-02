@@ -1,0 +1,300 @@
+{
+  "schemaVersion": 1,
+  "result": "passed",
+  "source": {
+    "sha256": "0ea82deb88c1a57c31d45d2fa397874ec30487c4841e1fc718bfcd2e3a63b1fd",
+    "files": [
+      {
+        "path": "src/index.ts",
+        "sha256": "dff551398d5b107e823ee0e75826eb4148079d660bc8522ca3082d341478ee7d"
+      },
+      {
+        "path": "src/conversation.ts",
+        "sha256": "02f67416df4cd90b41603c7ef1811aba1dccda58dffebc999cdb9b6b30d477ad"
+      },
+      {
+        "path": "src/conversation/session-host.ts",
+        "sha256": "6291d4e8d1fc8b4b9f859975b3dfe8dd6009f8087343f72c3d7435fa6f54680f"
+      },
+      {
+        "path": "src/conversation/session-owner.ts",
+        "sha256": "c1d616df41d57f066d4e726bd73cc4468ad13cb871bbecf5eb5faaff9a2ed470"
+      },
+      {
+        "path": "src/conversation/message-pipeline.ts",
+        "sha256": "3379abbfc22dcf7b10b3b86f872354ae28438fcfe064d4eb341af405a664e024"
+      },
+      {
+        "path": "src/conversation/workspace-file-tools.ts",
+        "sha256": "aaaa816c00ed4bce252a4e5b634b73173a3d94646241bac03011c03478328887"
+      },
+      {
+        "path": "src/conversation/repository-import.ts",
+        "sha256": "1d6b7c2059faf14b532fcc697aee26377545a089879c7d2c701d8b0270fd6a83"
+      },
+      {
+        "path": "src/conversation/workspace-repository-route.ts",
+        "sha256": "ff7d80f24be807ec8ce8ed5d5e9910bad9bde6b49ad2ec6f48565c214de4c95e"
+      },
+      {
+        "path": "src/state.ts",
+        "sha256": "3f7ed43cf8851321edeeadf1e3b8312615bb770ef855108b1a503ff13ef10a33"
+      },
+      {
+        "path": "src/workspace-repository.ts",
+        "sha256": "d5c80919d914569b2a32fed16f7e5780458dda086fa8551a143559b16baa31d7"
+      },
+      {
+        "path": "bench/hybrid/harness/provider.ts",
+        "sha256": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-program.ts",
+        "sha256": "b835a69db60f111d30fefc01807d730d904d40b7d13ab902c3a631c6bfd44e5b"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-conversation.ts",
+        "sha256": "cba7a7d10d77959fec1f3c2c7e8ad3575d3947c142d09084e2441a348c67c66e"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-entry.ts",
+        "sha256": "35bf9d46651f51e059ce62cffe63e1716db2d6dbfbcf579ba0b15b2cc08225e1"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-proxy.ts",
+        "sha256": "8c4f60f155b4f78a8bf2b090bcb312072503165de01b8323a2aaf633c47ef90e"
+      },
+      {
+        "path": "bench/hybrid/harness/wrangler.repository-import.json",
+        "sha256": "f15f41eb2e4be16c86b451ed4a66f7969a014a7bf0f5b5f00e7df19d870179cf"
+      },
+      {
+        "path": "bench/hybrid/harness/wrangler.repository-import-proxy.json",
+        "sha256": "35d809ec4b8165185412749501de1c0d6b4a13e8831d8d315b9bbcd83e8e7404"
+      },
+      {
+        "path": "bench/hybrid/harness/wrangler.repository-import-no-host.json",
+        "sha256": "26a077e02711d9ff12b8a04b9548c59d1329d1ed663cd1e858c99f3f844d5152"
+      },
+      {
+        "path": "workspace-repository.ts",
+        "sha256": "19720e7dc3052ef1d51b85ee5987870617ae73a073ef153583b8186510ebb8d0"
+      },
+      {
+        "path": "workspace-check-snapshot.ts",
+        "sha256": "25cf155c95342ee41c63e74f418b8935545e2eb73501b1ca7600abc19b0eddce"
+      },
+      {
+        "path": "workspace-repository-import.ts",
+        "sha256": "7349ec792d961e8c6913c5c80fbdbe5364dab49a2ab299fdc778712a6be8a896"
+      },
+      {
+        "path": "workspace-repository-import-service.ts",
+        "sha256": "582239e4d7c974f92906f44ee3bfdaf32f98ac894bcdd2a6d5c0251aaf0cc1a3"
+      },
+      {
+        "path": "workspace-repository-import-stow.ts",
+        "sha256": "f6f89ff99500a8f7176c20798df8f5d26bd154c47707776c9c1725c824823b77"
+      },
+      {
+        "path": "src/stow-workspace-check-source.ts",
+        "sha256": "fc1bd7855626bd60f5316ad8cb1490c1850a36e52240d19ba5bd0e625400d2cb"
+      },
+      {
+        "path": "runtime/stow/s3-signing.ts",
+        "sha256": "9dbd7fc2fe8fbf2aa44d648438e80b591114e64fc1b4d559494d31b05d789486"
+      },
+      {
+        "path": "runtime/stow/workspace.mjs",
+        "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+      },
+      {
+        "path": "runtime/stow/workspace-core.mjs",
+        "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+      },
+      {
+        "path": "runtime/stow/workspace-format.mjs",
+        "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+      },
+      {
+        "path": "runtime/stow/workspace-writers.mjs",
+        "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+      },
+      {
+        "path": "bench/hybrid/storage/native-service.mjs",
+        "sha256": "3c5c41cb00db44c797ff2c86c7f4e435f1fa2840a6af028b813d0e8aad537823"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-public-verify.mjs",
+        "sha256": "2f6ca73c70deb836d376c7662ff04f9a720072e05d2bffb24df34f3e1c68ce7a"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-peer.ts",
+        "sha256": "d365571313ac1d1112ecb80705b1c8f7fac04b6b6651f3e7a9c421a0f32e3d93"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-transport.ts",
+        "sha256": "8384c6f1d193686da96643489f0668c026a300123508e3ef39c4b7a56f028ac5"
+      },
+      {
+        "path": "bench/hybrid/harness/bun.lock",
+        "sha256": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8"
+      },
+      {
+        "path": "bench/hybrid/storage/bun.lock",
+        "sha256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6"
+      },
+      {
+        "path": "bench/hybrid/acceptance.json",
+        "sha256": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a"
+      }
+    ]
+  },
+  "scope": "authenticated public repository selection and message admission trigger trusted private Git import into standalone Stow, then embedded CodeMode consumes and edits that exact revision",
+  "localOnly": true,
+  "taskVM": false,
+  "deployment": false,
+  "externalProvider": false,
+  "public": {
+    "unauthorizedStatus": 401,
+    "selectionStatus": 201,
+    "selectionStatusBeforeAdmission": "pending",
+    "messageStatus": 200,
+    "messageTurn": "turn_ff5cbfd9-6a87-4c7d-93a6-33c49d1d9b72",
+    "turnState": "completed",
+    "accounting": "settled",
+    "replyRevision": "4cc60cf6-c463-4b7e-9344-fc57705f5018"
+  },
+  "private": {
+    "importAttempts": 3,
+    "successfulImports": 2,
+    "preOperationUnavailableNoDispatch": true,
+    "lostAcknowledgementRecovered": true,
+    "importerReplay": [
+      {
+        "status": 200,
+        "reused": false,
+        "pid": 33534,
+        "credentialLookups": 1,
+        "writesBefore": 0,
+        "writesAfter": 3,
+        "gitRequestsBefore": 0,
+        "gitRequestsAfter": 2
+      },
+      {
+        "status": 200,
+        "reused": true,
+        "pid": 33599,
+        "credentialLookups": 0,
+        "writesBefore": 3,
+        "writesAfter": 3,
+        "gitRequestsBefore": 2,
+        "gitRequestsAfter": 2
+      }
+    ],
+    "unavailableRetryNoDispatch": true,
+    "workspacePhases": [
+      "/workspace-head",
+      "/workspace-file",
+      "/workspace-edit",
+      "/workspace-file",
+      "/workspace-head",
+      "/workspace-file",
+      "/workspace-file",
+      "/workspace-head",
+      "/workspace-head"
+    ],
+    "allowedReadPath": "README.md",
+    "importRevision": "6fa9c764-2edf-8fe0-b3a4-a8439bbaf7bf",
+    "editedRevision": "4cc60cf6-c463-4b7e-9344-fc57705f5018",
+    "noVM": true,
+    "modelCalls": 2
+  },
+  "stow": {
+    "version": "0.4.4",
+    "backend": "standalone native filesystem",
+    "samePersistentDataDir": true,
+    "importCommit": "1487e846d933936ff20378252fcf38342de0b80d",
+    "tree": "b920bda0c936160c7c516840f592e7a9d1120b4a",
+    "snapshotSHA256": "4bb1aa88865e425c77b65a11b649f693e9ac0a303b1f4c1b32697540a052c1a0",
+    "finalTreeRevision": "4cc60cf6-c463-4b7e-9344-fc57705f5018",
+    "readmeSHA256": "272634d354cc46a89037857e5a80607ee91e764bf6b6648d04ad64578ff8fb38",
+    "parentRevision": "6fa9c764-2edf-8fe0-b3a4-a8439bbaf7bf",
+    "signedImportPutCount": 3,
+    "writeCountBeforeRestart": 3,
+    "writeCountAfterRestartReplay": 0
+  },
+  "noImporter": {
+    "pendingSelectionReturns503": true,
+    "modelCalls": 0,
+    "remainsPending": true
+  },
+  "restart": {
+    "serviceRestarted": true,
+    "conversationRestarted": true,
+    "generationChanged": true,
+    "sameImportIdentity": true,
+    "replayedTurn": "turn_ff5cbfd9-6a87-4c7d-93a6-33c49d1d9b72",
+    "importerCallsAfterReplay": 2
+  },
+  "git": {
+    "fixtureHost": "127.0.0.1",
+    "authenticatedRequests": 2,
+    "rejectedRequests": 0
+  },
+  "reproduce": "sh bench/hybrid/run-local.sh private-import",
+  "rawReport": {
+    "path": "/private/tmp/aboiteau-public-import-recheck-kv2omajg/report.json",
+    "sha256": "72ffd6afd14f67ecc6e4eb0b50381d828fa08c0da350af5b9f6257a9cc3c6853"
+  },
+  "qualification": "Authenticated local workerd with a deterministic OpenCode provider and a private native Stow scope. A synthetic credential authenticated the local Git fixture. The standalone scope initializer and protected commit recovery have separate package evidence. Hosted credential delivery, service provisioning, comparative performance and release selection remain open.",
+  "packageEvidence": "hybrid-private-import-host-linux-2026-12-02.json",
+  "priorRuns": [
+    {
+      "rawReport": {
+        "path": "/private/tmp/aboiteau-public-repository-import-final2.raw.json",
+        "sha256": "6cc14b62a3d8b1c56ec024bbbc6676544380254ea0b17aab10a2a5db58541b59"
+      },
+      "sourceSHA256": "03d49cb0d3f429acc7daf51a70536e521d3cb689a58e58e69126e2d974720825",
+      "turnID": "turn_d199ec14-7d97-49a1-a2f8-a29baeb5c107"
+    },
+    {
+      "rawReport": {
+        "path": "/private/tmp/aboiteau-public-repository-import-final-repeat.json",
+        "sha256": "270abf010a13fedc04bd0177e50e4df22de5785b33e0e4151c2cd6e05da46544"
+      },
+      "sourceSHA256": "03d49cb0d3f429acc7daf51a70536e521d3cb689a58e58e69126e2d974720825",
+      "turnID": "turn_e407a51c-9077-4b42-a051-33f55172e006",
+      "importerReplay": [
+        {
+          "status": 200,
+          "reused": false,
+          "pid": 80842,
+          "credentialLookups": 1,
+          "writesBefore": 0,
+          "writesAfter": 3,
+          "gitRequestsBefore": 0,
+          "gitRequestsAfter": 2
+        },
+        {
+          "status": 200,
+          "reused": true,
+          "pid": 80963,
+          "credentialLookups": 0,
+          "writesBefore": 3,
+          "writesAfter": 3,
+          "gitRequestsBefore": 2,
+          "gitRequestsAfter": 2
+        }
+      ],
+      "restart": {
+        "serviceRestarted": true,
+        "conversationRestarted": true,
+        "generationChanged": true,
+        "sameImportIdentity": true,
+        "replayedTurn": "turn_e407a51c-9077-4b42-a051-33f55172e006",
+        "importerCallsAfterReplay": 2
+      }
+    }
+  ]
+}

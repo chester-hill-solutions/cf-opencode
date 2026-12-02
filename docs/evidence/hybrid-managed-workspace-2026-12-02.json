@@ -1,0 +1,303 @@
+{
+  "schemaVersion": 1,
+  "scope": "Managed standalone workspace service using the native filesystem Stow 0.4.4 release. Local qualification only.",
+  "linuxArm64InstallAndCrashRecovery": {
+    "reproduce": "bun --no-install bench/hybrid/standalone/verify-managed-qemu.mjs <pinned-linux-arm64-stow-archive>",
+    "receipt": {
+      "path": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/aboiteau-managed-qemu-95b9rF/receipt.json",
+      "sha256": "ad0bbf106de5e8698418fc2992e21cc9762e97dd5823ec3234ae65a02c4fab97"
+    },
+    "serviceVM": true,
+    "taskVMsStarted": 0,
+    "externalNetwork": false,
+    "runtime": "Linux arm64, unprivileged service account, Bun 1.4.5, Stow 0.4.4",
+    "inputs": {
+      "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+      "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+      "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+      "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+      "serialLogSHA256": "e8004032baf9e6200efc23649a582bac0747b93febb6e2d2de1e616be125e39c",
+      "verifierSHA256": "f6214464294f585b3fc16929d5d61f325033969493ba9ef72058b1aaf8f4386a",
+      "smokeSHA256": "937858e9e56b141d5ad711a708a6dce5bb6d023ee02d07662afcb4c055512c0f",
+      "guestInitSourceSHA256": "1f943ae6e895aad2e11033325ad99e8471c0ba54f4fa026525b399ae2dff54f2",
+      "guestInitBinarySHA256": "038cd57efe4b26174b437cfdfd4f187936f781045bafd134863230e647dce04e"
+    },
+    "package": {
+      "archiveSHA256": "43dc71817674839e585d05be5a5d6161e75884fc4abcd658d03e9a1fcff9eef8",
+      "hostSHA256": "85fef812d8db17551c785c74727befa86704df06be8a804951bb330603de8f34",
+      "stowSHA256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd",
+      "manifestSHA256": "4025828f7c9da2a4140610857b4dc8a83df58e8ba52d55105d05d033b709d672",
+      "manifest": {
+        "schemaVersion": 1,
+        "component": "workspace-host",
+        "platform": "linux-arm64",
+        "stow": {
+          "release": "@chester-hill-solutions/stow-s3-linux-arm64@0.4.4",
+          "integrity": "sha512-hu9wJyDFUGMT6P0ArIFzz/t9ZStB0fTsikURgB05lvURnJ4X5jsmrzP+4fcKwdJjj1w/JkwbEy+1X/NGkwQM+A=="
+        },
+        "files": {
+          "import-host.js": {
+            "sha256": "85fef812d8db17551c785c74727befa86704df06be8a804951bb330603de8f34"
+          },
+          "stow-s3": {
+            "sha256": "22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd"
+          }
+        }
+      }
+    },
+    "assertions": {
+      "initManaged": true,
+      "managedHostListenedOnLoopback": true,
+      "authorization": {
+        "missingPeerStatus": 401,
+        "foreignPeerStatus": 401,
+        "validPeerStatus": 200
+      },
+      "concurrentScopeDenied": true,
+      "hostSIGKILLStoppedItsIdentifiedStowChild": true,
+      "sameScopeRestartAccepted": true,
+      "unexpectedStowChildDeathMadeHostFail": true,
+      "erasedStowDataRejectedBeforeListening": true
+    },
+    "successfulHostGenerations": 2,
+    "startupAttempts": 4
+  },
+  "macOSPublicConversation": {
+    "reproduce": "STOW_PACKAGE_CACHE=<pinned-native-Stow-package-root> node bench/hybrid/standalone/verify-managed-stow.mjs <locked-public-harness-dependency-root>",
+    "platform": "macOS arm64 for Stow and Bun. The public Conversation ran on local workerd with a deterministic OpenCode provider.",
+    "receipt": {
+      "path": "/private/tmp/aboiteau-managed-stow-public-final6.json",
+      "sha256": "c1e037d563f037e9c3d0d4807bc17e3588a45b87769691edd0a9016218ddf672"
+    },
+    "sourceManifest": [
+      {
+        "path": "bench/hybrid/standalone/prepare-managed-checkout.ts",
+        "sha256": "a320deac519b857473e33e3775b773ef3ff2a1257092c7aef4d4280056aa0a83"
+      },
+      {
+        "path": "scripts/serve-workspace-import.ts",
+        "sha256": "527f9e11e00cd8e2956806fb6380812ab6a448c6778e755f4d43182c0dde2f71"
+      },
+      {
+        "path": "scripts/managed-stow.ts",
+        "sha256": "aab64466768dd2c8e34d515f4dba0521c35e674cf64945a0492f89e8ca30c6ad"
+      },
+      {
+        "path": "scripts/managed-workspace-routes.ts",
+        "sha256": "5025e474de3bb513f3ab625a0587f0e134b404c8b873598c638bab9f17fa0d17"
+      },
+      {
+        "path": "scripts/managed-stow-authority.ts",
+        "sha256": "bb5692e2e2912f9d494cef3025031c8000d2276648e91c7d7d33a4b6fb62626f"
+      },
+      {
+        "path": "scripts/importer-scope.ts",
+        "sha256": "81b3fa2707901a4894a3d2752e920a05eddf7b73da92dbfa68ee21fc12e2df0a"
+      },
+      {
+        "path": "scripts/provision-import-scope.ts",
+        "sha256": "51c23851d3d2373b756735508e965b36d17ddf4943ccebf565674bcc44df6d6c"
+      },
+      {
+        "path": "workspace-repository-import-service.ts",
+        "sha256": "582239e4d7c974f92906f44ee3bfdaf32f98ac894bcdd2a6d5c0251aaf0cc1a3"
+      },
+      {
+        "path": "workspace-repository-import.ts",
+        "sha256": "7349ec792d961e8c6913c5c80fbdbe5364dab49a2ab299fdc778712a6be8a896"
+      },
+      {
+        "path": "workspace-repository-import-stow.ts",
+        "sha256": "65cdc1bb284a8068b1dd42940faafd09c13370851e70f6187a5238121a57bedb"
+      },
+      {
+        "path": "workspace-repository.ts",
+        "sha256": "19720e7dc3052ef1d51b85ee5987870617ae73a073ef153583b8186510ebb8d0"
+      },
+      {
+        "path": "workspace-check-snapshot.ts",
+        "sha256": "25cf155c95342ee41c63e74f418b8935545e2eb73501b1ca7600abc19b0eddce"
+      },
+      {
+        "path": "stow-workspace.ts",
+        "sha256": "b3d824995ee1672be49e449bdbd0a24253a734862e5767fe8660e2cf01f69317"
+      },
+      {
+        "path": "runtime/stow/s3-signing.ts",
+        "sha256": "9dbd7fc2fe8fbf2aa44d648438e80b591114e64fc1b4d559494d31b05d789486"
+      },
+      {
+        "path": "src/control-auth.ts",
+        "sha256": "6b30d7c78667a72f8886585b6481a0a0d2b65d9a6dd1f81fbd3d3505434d7b2f"
+      },
+      {
+        "path": "src/http-json.ts",
+        "sha256": "cee2ad8c5c10dfea7caa68c4132d9bb053a8fec97c9faf6fa3c94878b1c17913"
+      },
+      {
+        "path": "src/workspace-file-limits.ts",
+        "sha256": "cd8f52a31265012d0faeafd599e6587811b097dbcdf0ac5ff17cf4a721157d1c"
+      },
+      {
+        "path": "src/workspace-revision-snapshot.ts",
+        "sha256": "3c056d0a024fc70139028869352894c6fc4b8bafe1a76f9ccee513fe0d4008af"
+      },
+      {
+        "path": "src/stow-workspace-check-source.ts",
+        "sha256": "fc1bd7855626bd60f5316ad8cb1490c1850a36e52240d19ba5bd0e625400d2cb"
+      },
+      {
+        "path": "src/workspace-check-snapshot.ts",
+        "sha256": "afdf6f2d62fed1ea37090462e4c5ea99409395a2137305830b9638968621952d"
+      },
+      {
+        "path": "src/workspace-repository.ts",
+        "sha256": "d5c80919d914569b2a32fed16f7e5780458dda086fa8551a143559b16baa31d7"
+      },
+      {
+        "path": "runtime/stow/workspace.mjs",
+        "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+      },
+      {
+        "path": "runtime/stow/workspace-core.mjs",
+        "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+      },
+      {
+        "path": "runtime/stow/workspace-format.mjs",
+        "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+      },
+      {
+        "path": "runtime/stow/workspace-writers.mjs",
+        "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-transport.ts",
+        "sha256": "8384c6f1d193686da96643489f0668c026a300123508e3ef39c4b7a56f028ac5"
+      },
+      {
+        "path": "bench/hybrid/harness/provider.ts",
+        "sha256": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-program.ts",
+        "sha256": "b835a69db60f111d30fefc01807d730d904d40b7d13ab902c3a631c6bfd44e5b"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-conversation.ts",
+        "sha256": "cba7a7d10d77959fec1f3c2c7e8ad3575d3947c142d09084e2441a348c67c66e"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-entry.ts",
+        "sha256": "35bf9d46651f51e059ce62cffe63e1716db2d6dbfbcf579ba0b15b2cc08225e1"
+      },
+      {
+        "path": "bench/hybrid/harness/repository-import-proxy.ts",
+        "sha256": "13ec0ef6997ae99a8e1bfb8f5413124b8eb4002ea69ea539c3f9430be88b1836"
+      },
+      {
+        "path": "bench/hybrid/harness/wrangler.repository-import.json",
+        "sha256": "f15f41eb2e4be16c86b451ed4a66f7969a014a7bf0f5b5f00e7df19d870179cf"
+      },
+      {
+        "path": "bench/hybrid/harness/wrangler.repository-import-proxy.json",
+        "sha256": "35d809ec4b8165185412749501de1c0d6b4a13e8831d8d315b9bbcd83e8e7404"
+      },
+      {
+        "path": "src/index.ts",
+        "sha256": "dff551398d5b107e823ee0e75826eb4148079d660bc8522ca3082d341478ee7d"
+      },
+      {
+        "path": "src/conversation.ts",
+        "sha256": "8ca4f1952d0afa121fc7f451acde7c53eb78099c5b16de434afe66e9a229a0d0"
+      },
+      {
+        "path": "src/conversation/repository-import.ts",
+        "sha256": "1d6b7c2059faf14b532fcc697aee26377545a089879c7d2c701d8b0270fd6a83"
+      },
+      {
+        "path": "src/conversation/session-host.ts",
+        "sha256": "93d086320bf3a9e20967009ea89456f6d89128cd927609e302c121f929d1d74f"
+      },
+      {
+        "path": "src/conversation/workspace-file-tools.ts",
+        "sha256": "1813a284478403fc1c1c98e522e0e7df216a6da81604ea5453c2ead4191c0b78"
+      },
+      {
+        "path": "src/conversation/workspace-repository-route.ts",
+        "sha256": "ff7d80f24be807ec8ce8ed5d5e9910bad9bde6b49ad2ec6f48565c214de4c95e"
+      },
+      {
+        "path": "src/conversation/message-pipeline.ts",
+        "sha256": "15c6d54b7f1375d746ef8dec0c585e13a4496a757310d2081034edf10330bff4"
+      },
+      {
+        "path": "src/conversation/sessions.ts",
+        "sha256": "360345886322fc6257c7fd5f2f128999a3da78f9b6e85265cb711aee1a942708"
+      },
+      {
+        "path": "src/state.ts",
+        "sha256": "3f7ed43cf8851321edeeadf1e3b8312615bb770ef855108b1a503ff13ef10a33"
+      },
+      {
+        "path": "src/env.ts",
+        "sha256": "119a3b4ffca567282db2647295480b074d7fd3ca9c57d8757f8e22ec1d4d622e"
+      },
+      {
+        "path": "src/workspace-peer.ts",
+        "sha256": "933cb592387c3863346a7869b681bb1296aaa3ba40cafc7fa8d0c1d0bfca3002"
+      }
+    ],
+    "bundleSHA256": "85fef812d8db17551c785c74727befa86704df06be8a804951bb330603de8f34",
+    "stowSHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+    "public": {
+      "selectionStatus": 201,
+      "admissionStatus": 200,
+      "turnState": "completed",
+      "accountingState": "settled",
+      "replayedTurn": "turn_fd194fd5-d6ee-46d6-8524-d17b48250b94",
+      "modelCalls": 2,
+      "importRevision": "575193f4-3155-8978-b311-aa5a8cea2ee4",
+      "editedRevision": "31b1441c-cc56-4b0a-a4f4-4ad206a2163b",
+      "editParent": "575193f4-3155-8978-b311-aa5a8cea2ee4",
+      "fixtureNativeBinding": false
+    },
+    "workspace": {
+      "initialRevision": "575193f4-3155-8978-b311-aa5a8cea2ee4",
+      "editedRevision": "31b1441c-cc56-4b0a-a4f4-4ad206a2163b",
+      "headAfterRestart": "31b1441c-cc56-4b0a-a4f4-4ad206a2163b",
+      "editParent": "575193f4-3155-8978-b311-aa5a8cea2ee4",
+      "oldNamedReadVerified": true,
+      "newNamedReadVerified": true,
+      "readOnlyInspectWrites": 0
+    },
+    "repository": {
+      "canonicalURL": "https://github.com/fixture/private",
+      "fixtureHost": "127.0.0.1",
+      "baseCommit": "238bd23f9fd5553df03be614d75daae5abbb5d3d",
+      "bindingID": "ad9146ae-1ef6-427c-9ba0-016b1bb7cea3",
+      "importRevision": "575193f4-3155-8978-b311-aa5a8cea2ee4",
+      "acceptedGitRequests": 3,
+      "gitRequestsAfterPreparation": 0,
+      "receiptStableAfterRestart": true
+    },
+    "host": {
+      "managedReadyBeforeListening": true,
+      "stdoutOnlyListeningRecord": true,
+      "competingOwnerRejected": true,
+      "generations": 2,
+      "restartReusedScope": true,
+      "peerCredentialNotReturned": true,
+      "persistedAuthorityMarkerVerified": true,
+      "completeQuiescentScopeCopyRecovered": true,
+      "copiedImportReceiptStable": true,
+      "copiedOriginalAndEditedNamedRevisionsVerified": true,
+      "missingStowDataRejectedBeforeListening": true
+    },
+    "taskVMsStarted": 0
+  },
+  "limits": [
+    "The public Conversation path ran with a deterministic model under local workerd. The managed service imported a verified, prepared Git checkout into fresh Stow storage. The Git fixture used authenticated loopback HTTP.",
+    "The Linux run exercised installation, private access, single-owner exclusion and process failures. A quiescent copy restored both named revisions on macOS. Coordinated controller and collector restore, including interrupted native ownership, still needs a release gate.",
+    "The functional runs do not establish comparative latency, cost per accepted task, release-backend selection, or whole-system upgrade and rollback."
+  ]
+}

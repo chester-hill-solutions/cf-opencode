@@ -1,16 +1,18 @@
+import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationAdmissions } from "./admissions"
 import type { ConversationDeliveryControls, DeliveryControlResult } from "./delivery-controls"
 import type { ConversationSessions } from "./sessions"
-import type { MessageRequest } from "./requests"
+import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
 import { ConversationStore, type BudgetReservation } from "../state"
 import { existingTurnKey, newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
-import { repositoryConflictDetail, WorkspaceRepositoryConflictError } from "../workspace-repository"
+import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
 import { submitWorkspaceRevision } from "./workspace-revision"
+import type { OperatorNativeCheckGrants } from "./native-check-grants"
 import {
   queueAcceptedReceipt,
   queueRefusalReceipt,
@@ -41,9 +43,10 @@ type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
 type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string }
 
 export interface ConversationMessagePipelineOptions {
+  nativeUsage?: Pick<NativeExecutionUsage, "get" | "getMany">
   store: ConversationStore
   admissions: ConversationAdmissions
-  deliveryControls: ConversationDeliveryControls
+  deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop">
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   recovery: {
     providerRepairPending(): Promise<boolean>
@@ -54,11 +57,12 @@ export interface ConversationMessagePipelineOptions {
     acquire(): Promise<BudgetReservationResult>
     dispatch(reservation: BudgetReservation, baseline: string | undefined): Promise<boolean>
   }
-  prompt(sessionID: string, text: string): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string): Promise<void>
   deliver(event: ConversationEvent): Promise<void>
   count(name: string): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   startStream(sessionID: string): void
+  nativeCheckGrants?: OperatorNativeCheckGrants
 }
 
 /**
@@ -74,6 +78,10 @@ export class ConversationMessagePipeline {
     if (!body.ok) return body.response
     const key = messageKey(input.idempotencyKey)
     if (!key.ok) return key.response
+    const grantError = nativeCheckGrantError(input, body.value, key.value, {
+      grants: Boolean(this.options.nativeCheckGrants), writer: Boolean(this.options.nativeCheckGrants?.writeAvailable),
+    })
+    if (grantError) return grantError
     if (input.revision !== undefined) return (await this.maintenance(body.value.delivery)) ?? submitWorkspaceRevision(this.options, input, body.value.text, key.value)
     return this.accept({ input, body: body.value, idempotencyKey: key.value })
   }
@@ -98,12 +106,14 @@ export class ConversationMessagePipeline {
     idempotencyKey?: string
   }): Promise<Response> {
     const { input, body } = request
+    const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
     const prompt = input.user ? `${input.user}: ${body.text}` : body.text
     const message: TurnMessage = {
       input, text: body.text, prompt, delivery: body.delivery,
       ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
       model: body.model,
-      digest: await turnDigest({ text: prompt, delivery: body.delivery, model: body.model }),
+      digest: await turnDigest({ text: prompt, delivery: body.delivery, model: body.model,
+        ...(nativeCheckGrant ? { nativeCheckGrant } : {}) }),
     }
     if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
     return this.queueMessage(message)
@@ -159,33 +169,56 @@ export class ConversationMessagePipeline {
   private async queueMessage(message: TurnMessage): Promise<Response> {
     const key = message.idempotencyKey
     const prior = key ? existingTurnKey(await this.options.store.get(), key, message.digest) : undefined
-    if (prior) return refusedTurnReceipt(this.options.store, prior)
+    if (prior) return this.replayMessage(message, key, prior)
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
     // Explicit model preparation borrows the runtime and checks its catalogue.
     // Persist the receipt first so admission never waits on that network work.
     if (message.input.replaceQueue || message.model) return this.queuedReceipt(message)
-    const turn = newTurn({ delivery: "queue", digest: message.digest, state: "accepted" })
+    const turn = this.messageTurn(message, "accepted")
     const decision: { refused?: Exclude<TurnBeginResult, { kind: "created" }> } = {}
-    const claimed = await this.options.admissions.claim(async () => {
-      const begun = await this.options.store.beginTurn(turn, { key, active: true })
-      if (begun.kind === "created") return true
+    const claimed = await this.options.admissions.claim(async scope => {
+      const begun = await scope.store.beginTurn(turn, { key, active: true })
+      if (begun.kind === "created") {
+        if (message.input.nativeCheckGrant && message.idempotencyKey) {
+          await this.options.nativeCheckGrants?.reserveAdmission(turn.id, message.idempotencyKey, message.input.nativeCheckGrant, scope)
+        }
+        return true
+      }
       decision.refused = begun
       return false
     })
-    if (decision.refused) return refusedTurnReceipt(this.options.store, decision.refused)
+    if (decision.refused) return refusedTurnReceipt(this.options.store, decision.refused, this.options.nativeUsage)
+    if (message.input.nativeCheckGrant && !claimed) {
+      return Response.json({ ok: false, error: "native check grant requires an immediately admitted turn" }, { status: 409 })
+    }
     return claimed ? this.dispatch(message, turn) : this.queuedReceipt(message)
   }
 
+  private async replayMessage(message: TurnMessage, key: string | undefined,
+    prior: Exclude<ReturnType<typeof existingTurnKey>, undefined>): Promise<Response> {
+    if (message.input.nativeCheckGrant && prior.kind === "replayed" && key &&
+      !await this.options.nativeCheckGrants?.hasAdmissionGrant(prior.turn.id, key, message.input.nativeCheckGrant)) {
+      return Response.json({ ok: false, error: "native check grant receipt is unavailable" }, { status: 503 })
+    }
+    return refusedTurnReceipt(this.options.store, prior, this.options.nativeUsage)
+  }
+
+  private messageTurn(message: TurnMessage, state: "accepted" | "queued"): TurnRecord {
+    const turn = newTurn({ delivery: "queue", digest: message.digest, state, model: message.model })
+    if (this.options.nativeUsage && !message.input.nativeCheckGrant) turn.nativeExecutionExcluded = true
+    return turn
+  }
+
   private async queuedReceipt(message: TurnMessage): Promise<Response> {
-    const queuedTurn = newTurn({ delivery: "queue", digest: message.digest, state: "queued", model: message.model })
+    const queuedTurn = this.messageTurn(message, "queued")
     const result = await this.options.admissions.enqueue(message.prompt, undefined, {
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,
     })
     if (result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired") {
-      return refusedTurnReceipt(this.options.store, result)
+      return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage)
     }
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
     return queueAcceptedReceipt(result, queuedTurn)
@@ -209,7 +242,7 @@ export class ConversationMessagePipeline {
         { status: 503 },
       )
     }
-    return this.promptTurn(message, turn, session)
+    return this.promptTurn(message, turn, session, reservation.reservation.reservationID)
   }
 
   private async ensureSession(message: TurnMessage, turn: TurnRecord): Promise<Session | Response> {
@@ -233,6 +266,9 @@ export class ConversationMessagePipeline {
           { ok: false, error: "workspace repository verification failed; no message was queued", code: "WORKSPACE_REPOSITORY_CONFLICT", ...(detail ? { detail } : {}) },
           { status: 409 },
         )
+      }
+      if (error instanceof WorkspaceRepositoryImportUnavailableError) {
+        return Response.json({ ok: false, error: error.message, code: error.code }, { status: 503 })
       }
       return this.queuedReceipt(message)
     }
@@ -273,9 +309,9 @@ export class ConversationMessagePipeline {
    * The durable dispatch marker is written, so any transport error is ambiguous:
    * keep the hold and never turn it into queueable work.
    */
-  private async promptTurn(message: TurnMessage, turn: TurnRecord, session: Session): Promise<Response> {
+  private async promptTurn(message: TurnMessage, turn: TurnRecord, session: Session, operationID: string): Promise<Response> {
     try {
-      await this.options.prompt(session.sessionID, message.prompt)
+      await this.options.prompt(session.sessionID, message.prompt, operationID)
     } catch (error) {
       return this.unknownDispatch(message, turn, session, error)
     }
@@ -349,4 +385,22 @@ function messageKey(value: string | undefined): Parsed<string | undefined> {
     return { ok: false, response: Response.json({ ok: false, error: "invalid idempotencyKey" }, { status: 400 }) }
   }
   return { ok: true, value }
+}
+
+function validGrantAdmissionShape(input: MessageRequest, body: ParsedMessage, key: string | undefined): boolean {
+  return Boolean(key) && body.delivery === "queue" && input.revision === undefined && input.model === undefined && input.replaceQueue === undefined
+}
+
+function nativeCheckGrantError(input: MessageRequest, body: ParsedMessage, key: string | undefined,
+  availability: { grants: boolean; writer: boolean }): Response | undefined {
+  if (input.nativeCheckGrant === undefined) return undefined
+  const grant = parseNativeCheckGrant(input.nativeCheckGrant)
+  if (!grant || !validGrantAdmissionShape(input, body, key)) {
+    return Response.json({ ok: false, error: "invalid native check grant admission" }, { status: 400 })
+  }
+  if (!availability.grants) return Response.json({ ok: false, error: "native check grants are unavailable" }, { status: 409 })
+  if (typeof grant !== "string" && !availability.writer) {
+    return Response.json({ ok: false, error: "native workspace writer is unavailable" }, { status: 409 })
+  }
+  return undefined
 }

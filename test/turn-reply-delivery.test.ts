@@ -22,14 +22,25 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
       ...(execution === "interrupted" ? { error: { message: "Step interrupted" } } : {}),
       tokens: { input: 1, output: 1 }, time: { created: now - 5, completed: now } },
   ]
-  let contextReads = 0, attempts = 0, checkpointCaptures = 0
+  let contextReads = 0, attempts = 0, checkpointCaptures = 0, prompts = 0
   const delivered: { text: string; channel: string; thread: string }[] = []
+  const sessionPath = `/api/session/${sessionID}`
+  const runtimeResponses = new Map([
+    ["/api/config", () => Response.json(accountingPolicyConfig)],
+    [sessionPath, () => Response.json({ data: { id: sessionID } })],
+    [`${sessionPath}/model`, () => new Response(null, { status: 204 })],
+    [`${sessionPath}/prompt`, () => {
+      prompts++
+      return Response.json({ data: {} })
+    }],
+  ])
   instance.transport = port => ({ async fetch(input, init) {
     const request = input instanceof Request ? input : new Request(input, init), path = new URL(request.url).pathname
     if (path === "/health") return Response.json({ ok: true })
     if (port === 4001 && path === "/status") return Response.json({ initialized: true })
     if (port === 4001 && path === "/start") return Response.json(accountingPolicyStart)
-    if (path === "/api/config") return Response.json(accountingPolicyConfig)
+    const runtimeResponse = runtimeResponses.get(path)
+    if (runtimeResponse) return runtimeResponse()
     if (path.endsWith("/context")) { contextReads++; return Response.json({ data: messages }) }
     if (path.endsWith("/permission") || path.endsWith("/form")) return Response.json({ data: [] })
     if (path.endsWith("/log")) return usageLogResponse(request, sessionID, messages, { execution })
@@ -62,7 +73,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
     }
   }
   async function delivery() { await dueReplies(); await driveConversationJobs(instance, runtime.storage, ["reply:deliver"]) }
-  return { store, scheduler, finalReplies, replyOptions, delivered, delivery, dueReplies, attempts: () => attempts, contextReads: () => contextReads, checkpoints: () => checkpointCaptures }
+  return { store, scheduler, finalReplies, replyOptions, delivered, delivery, dueReplies, attempts: () => attempts, contextReads: () => contextReads, checkpoints: () => checkpointCaptures, prompts: () => prompts }
 }
 
 async function trackRequestedStop(store: ConversationStore): Promise<string> {
@@ -71,6 +82,16 @@ async function trackRequestedStop(store: ConversationStore): Promise<string> {
   await store.beginTurn({ ...turn, sessionID: state.sessionID, reservationID: state.budgetReservation?.reservationID,
     executionBaseline: 0, cancellation: { requested: true, observedStop: false, settled: false } }, { active: true })
   return turn.id
+}
+
+function refuseFirstRelease(instance: Conversation) {
+  const release = instance.releaseBudgetReservation.bind(instance)
+  let attempts = 0
+  instance.releaseBudgetReservation = async (reservation) => {
+    if (++attempts === 1) return false
+    return release(reservation)
+  }
+  return () => attempts
 }
 
 beforeEach(async () => {
@@ -87,6 +108,117 @@ describe("final Slack response acknowledgement", () => {
       expect(f.delivered).toEqual([{ text: "A concrete final answer.", channel: "CREPLYTEST", thread: "100.1" }])
       expect((await f.store.get()).phase).toBe("idle")
       expect((await f.store.get()).budgetReservation).toBeUndefined()
+    })
+  })
+
+  it("retains the full Slack reply at the durable byte limit", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:byte-limit"), async (instance, runtime) => {
+      const text = "A".repeat(96 * 1024)
+      const f = await fixture(instance, runtime, false, { text })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+
+      const rows = await runtime.storage.list({ prefix: "finalReply:" })
+      expect([...rows.values()]).toEqual([expect.objectContaining({ text, status: "pending" })])
+      expect(await f.store.get()).toMatchObject({ phase: "idle" })
+      expect((await f.store.get()).budgetReservation).toBeUndefined()
+      await f.delivery()
+      expect(f.delivered.map((reply) => reply.text)).toEqual(chunkText(text).slice(0, 4))
+    })
+  })
+
+  it("replays an oversized Slack fallback across release retry and admits the queued successor", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:oversized-reply"), async (instance, runtime) => {
+      const text = "👌".repeat(24 * 1024) + "!"
+      expect(new TextEncoder().encode(text)).toHaveLength(96 * 1024 + 1)
+      const f = await fixture(instance, runtime, false, { text })
+      const initial = await f.store.get()
+      const turn = newTurn({ delivery: "queue", digest: "oversized", state: "running" })
+      await f.store.beginTurn({ ...turn, sessionID: initial.sessionID, reservationID: initial.budgetReservation?.reservationID }, { active: true })
+      const submit = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "Queued successor" }),
+      }))
+      expect(submit.status).toBe(202)
+      const { turn: successor } = await submit.json() as { turn: { id: string } }
+
+      const releaseAttempts = refuseFirstRelease(instance)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+
+      const paused = await f.store.get()
+      expect(paused).toMatchObject({
+        phase: "settling",
+        budgetReservation: initial.budgetReservation,
+        turnCompletion: { turnID: turn.id, outcome: "completed" },
+      })
+      expect(releaseAttempts()).toBe(1)
+      const rows = await runtime.storage.list({ prefix: "finalReply:" })
+      const [entry] = [...rows]
+      expect(rows.size).toBe(1)
+      expect(entry?.[1]).toMatchObject({ turnID: turn.id, status: "pending", text: expect.stringMatching(/too large for Slack/i) })
+
+      Reflect.set(instance, "finalReplies", new ConversationFinalReplies(f.replyOptions))
+      await f.scheduler.capability.cancel("reply:deliver")
+      await Reflect.get(f.scheduler, "installLegacyAlarmBootstrap").call(f.scheduler)
+      expect(f.scheduler.has("reply:deliver")).toBe(true)
+      await f.delivery()
+      expect(f.delivered).toEqual([])
+
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const settled = await f.store.get()
+      expect(settled.phase).toBe("idle")
+      expect(settled.budgetReservation).toBeUndefined()
+      expect(settled.queue?.map((queued) => queued.turnID)).toEqual([successor.id])
+      expect(await f.store.getTurn(turn.id)).toMatchObject({ state: "completed" })
+      const afterRetry = await runtime.storage.list({ prefix: "finalReply:" })
+      expect([...afterRetry.keys()]).toEqual([...rows.keys()])
+      expect(afterRetry.get(entry?.[0] ?? "")).toMatchObject({ turnID: turn.id, status: "pending" })
+      const original = await instance.fetch(new Request(`https://conversation/turns/${turn.id}/reply`))
+      expect(await original.json()).toMatchObject({ reply: text, replay: "retained" })
+
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      const dispatched = await f.store.get()
+      expect(dispatched).toMatchObject({ phase: "running", turnID: successor.id, queue: [] })
+      expect(dispatched.budgetReservation?.reservationID).not.toBe(initial.budgetReservation?.reservationID)
+      expect(f.prompts()).toBe(1)
+
+      await f.delivery()
+      await f.delivery()
+      expect(f.delivered).toEqual([{ text: expect.stringMatching(/too large for Slack/i), channel: "CREPLYTEST", thread: "100.1" }])
+      expect(f.attempts()).toBe(1)
+    })
+  })
+
+  it("records Slack backlog refusal once and settles without displacing pending replies", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:saturated-outbox"), async (instance, runtime) => {
+      const f = await fixture(instance, runtime, false)
+      const initial = await f.store.get()
+      for (let index = 1; index <= 20; index++) {
+        const priorTurn = await f.store.patch({ runStartedAt: Date.now() - 100 + index })
+        await f.finalReplies.prepare(priorTurn, `Pending answer ${index}`, `pending-${index}`)
+      }
+      await f.store.patch({ runStartedAt: initial.runStartedAt })
+      const preceding = await runtime.storage.list({ prefix: "finalReply:" })
+      expect(preceding.size).toBe(20)
+      const turn = newTurn({ delivery: "queue", digest: "backlog-refusal", state: "running" })
+      await f.store.beginTurn({ ...turn, sessionID: initial.sessionID, reservationID: initial.budgetReservation?.reservationID }, { active: true })
+      const releaseAttempts = refuseFirstRelease(instance)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(releaseAttempts()).toBe(1)
+      expect((await f.store.get()).budgetReservation).toEqual(initial.budgetReservation)
+
+      Reflect.set(instance, "finalReplies", new ConversationFinalReplies(f.replyOptions))
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+
+      const settled = await f.store.get()
+      expect(releaseAttempts()).toBe(2)
+      expect(settled.phase).toBe("idle")
+      expect(settled.budgetReservation).toBeUndefined()
+      expect(settled.settlementError).toBeUndefined()
+      expect(await f.store.getTurn(turn.id)).toMatchObject({ state: "completed" })
+      expect(await runtime.storage.list({ prefix: "finalReply:" })).toEqual(preceding)
+      const backlogEvents = (await f.store.eventsAfter(0)).map(({ event }) => event)
+        .filter((event) => event.type === "error" && /Slack delivery backlog/i.test(event.message))
+      expect(backlogEvents).toEqual([{ type: "error", turnID: turn.id, message: expect.stringMatching(/Slack delivery backlog/i) }])
+      expect(f.delivered).toEqual([])
     })
   })
 

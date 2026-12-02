@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 2,
+  "date": "2026-12-02",
+  "result": "passed",
+  "command": "bun run ci:local",
+  "scope": "Combined full local CI gate on the reconciled candidate after merging origin/main and adding automatic standalone wake processing. Dedicated VM runs, their pinned inputs, public conversation runs, and Stow persistence qualification have separate receipts.",
+  "hostedServices": false,
+  "log": {
+    "path": "/tmp/ci-final2.log",
+    "sha256": "e90eeead339cfdde567b08d69273c30c1717e65cd979cc5d1ec995a7c1d67492"
+  },
+  "checks": {
+    "config": "passed",
+    "typecheck": "passed",
+    "providerEgressPreflight": "passed_offline",
+    "uiBuild": "passed",
+    "lintRatchet": "passed_no_new_debt",
+    "strictTypes": "passed_no_new_debt",
+    "dry": "passed",
+    "telemetry": "advisory",
+    "fileSize": "passed_no_growth",
+    "clientBundle": "passed"
+  },
+  "tests": {
+    "bun": {
+      "passed": 952,
+      "failed": 0,
+      "files": 130
+    },
+    "runtime": {
+      "passed": 18,
+      "failed": 0,
+      "files": 3
+    },
+    "vitest": {
+      "passed": 767,
+      "failed": 0,
+      "files": 114
+    },
+    "totalPassed": 1737,
+    "totalFailed": 0
+  },
+  "candidateSpecificFailure": null,
+  "source": {
+    "baseCommit": "ec47550ff8883c163d577af5ed71a8ee12df678a",
+    "workingTree": false,
+    "pathspecs": [
+      "src",
+      "test",
+      "tests",
+      "scripts",
+      "web",
+      "runtime",
+      "packages",
+      "integrations",
+      "migrations",
+      "house-rules",
+      "bench/hybrid",
+      "Dockerfile",
+      "bun.lock",
+      "control-lifecycle.ts",
+      "control-server.ts",
+      "entrypoint.sh",
+      "eslint.config.mjs",
+      "package.json",
+      "stow-workspace.ts",
+      "tsconfig.json",
+      "tsconfig.tests.json",
+      "tsconfig.ui.json",
+      "tsconfig.worker-tests.json",
+      "vitest.config.ts",
+      "workspace-check-snapshot.ts",
+      "workspace-patch.ts",
+      "workspace-preflight.ts",
+      "workspace-repository.ts",
+      "workspace-repository-import.ts",
+      "workspace-repository-import-service.ts",
+      "workspace-repository-import-stow.ts",
+      "workspace-source-checkpoint.ts",
+      "workspace-sync.ts",
+      "scripts/serve-workspace-import.ts"
+    ],
+    "files": 857,
+    "sha256": "0b218ca4b3b4d7f5f9ad1afd2c2f6031e8759db87d1dff7e059b51048af86f58",
+    "algorithm": "Sort distinct present paths from git ls-files -co --exclude-standard by path bytes. For each path append path, NUL, lowercase hex SHA-256 of file bytes, and LF. For symlinks hash the link target string. Hash the concatenation with SHA-256.",
+    "identicalBeforeAndAfterGate": true
+  }
+}

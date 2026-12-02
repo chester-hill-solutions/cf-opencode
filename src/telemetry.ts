@@ -27,3 +27,9 @@ export function traceId(): string | undefined {
 export function annotate(attributes: Attributes): void {
   tracing.getActiveSpan()?.setAttributes(attributes)
 }
+
+/** Worker tracing adapter for the shared turn settlement path. */
+export const conversationTracing = {
+  traceId,
+  settle: (attributes: Attributes, run: () => Promise<void>) => withSpan("conversation.settle", run, attributes),
+}

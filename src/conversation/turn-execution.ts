@@ -1,14 +1,16 @@
-import { makeClient, type ContainerPort } from "../opencode"
+import type { makeClient, ContainerPort } from "../opencode"
 import {
   ConversationStore,
   type BudgetReservation,
   type ConversationState,
+  type KeyValueStorage,
 } from "../state"
 import {
   failureKey,
   isSettled,
   lastTurnPair,
   latestAssistantReply,
+  latestToolActivityAt,
   turnMessages,
   turnFailure,
   type MessageInfo,
@@ -19,11 +21,11 @@ import type { ConversationEvent } from "../events"
 import type { ConversationUsage } from "./usage"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationControlPlane } from "./control-plane"
-import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
+import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
+import type { AdmissionJobs } from "./admissions"
 import type { HarnessSettings } from "../settings"
 import { answerHint, describeForm, formButtons, type Form } from "../slack-forms"
 import { logEvent } from "../log"
-import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
 import { hasVerifiedStop } from "../turns"
 import { SETTLEMENT_BACKOFF_AFTER_MS } from "../settlement"
@@ -43,13 +45,14 @@ interface StreamOwner {
 
 export interface ConversationTurnExecutionOptions {
   conversationID: string
-  storage: DurableObjectStorage
+  storage: ConversationTransactionStorage
   store: ConversationStore
   usage: Pick<ConversationUsage, "refresh" | "recordContext">
-  checkpoints: Pick<ConversationCheckpoints, "capture">
+  checkpoints: Pick<ConversationCheckpoints, "capture"> & { verify?: never } |
+    { verify(state: ConversationState): Promise<boolean>; capture?: never }
   controlPlane: Pick<ConversationControlPlane, "pendingForms"> & Partial<Pick<ConversationControlPlane, "applyRepositoryInspectionGrant">>
   runtime: {
-    openStream(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
+    openStream?(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
     withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
   }
   guards: {
@@ -64,10 +67,8 @@ export interface ConversationTurnExecutionOptions {
     slackBotToken(): string | undefined
   }
   conversationKey(): string | undefined
-  jobs: {
-    schedule(kind: ConversationJobKind, at: number, payload?: ConversationJobPayload): Promise<void>
-  }
-  settings(): Promise<HarnessSettings>
+  jobs(storage: KeyValueStorage): AdmissionJobs
+  settings(): Promise<Pick<HarnessSettings, "streaming">>
   /** Bound on one runtime read; a hung read must not wedge the pump for the instance. */
   observeTimeoutMs?: number
   releaseBudgetReservation(reservation: BudgetReservation): Promise<boolean>
@@ -76,6 +77,10 @@ export interface ConversationTurnExecutionOptions {
   /** Post-turn review of the user prompt and reply. It must never affect settlement. */
   memoryReview?(turn: { user: string; assistant: string }): void
   telemetry?(input: ConversationTelemetryInput): void
+  tracing?: {
+    settle(attributes: Record<string, string | number | boolean>, run: () => Promise<void>): Promise<void>
+    traceId(): string | undefined
+  }
 }
 
 const POLL_MS = 2_000
@@ -114,14 +119,16 @@ export class ConversationTurnExecution {
   private streamOwner?: StreamOwner
   private nextStreamToken = 0
   private readonly retry: ConversationTurnRetry
+  private readonly jobs: AdmissionJobs
 
   constructor(private readonly options: ConversationTurnExecutionOptions) {
+    this.jobs = options.jobs(options.storage)
     this.retry = new ConversationTurnRetry({
       conversationID: options.conversationID,
       store: options.store,
       runtime: options.runtime,
       delivery: options.delivery,
-      jobs: options.jobs,
+      jobs: this.jobs,
     })
   }
 
@@ -132,7 +139,7 @@ export class ConversationTurnExecution {
   get observedEvents(): ReadonlyMap<string, number> { return new Map(this.seenEvents) }
 
   async startStream(sessionID: string): Promise<void> {
-    if (this.streamOwner) return
+    if (this.streamOwner || !this.options.runtime.openStream) return
     const owner: StreamOwner = {
       token: ++this.nextStreamToken,
       sessionID,
@@ -142,7 +149,7 @@ export class ConversationTurnExecution {
     }
     this.streamOwner = owner
     this.streaming = true
-    owner.flight = this.runStream(owner)
+    owner.flight = this.runStream(owner, this.options.runtime.openStream)
     await owner.flight
   }
 
@@ -177,12 +184,12 @@ export class ConversationTurnExecution {
     return this.streamOwner === owner && !owner.cancelled
   }
 
-  private async runStream(owner: StreamOwner): Promise<void> {
+  private async runStream(owner: StreamOwner, openStream: NonNullable<ConversationTurnExecutionOptions["runtime"]["openStream"]>): Promise<void> {
     const timeout = setTimeout(() => owner.controller.abort(), 10 * 60_000)
     try {
       const settings = await this.options.settings().catch(() => undefined)
       if (!this.owns(owner) || !settings?.streaming) return
-      const response = await this.options.runtime.openStream((port) => port.fetch("http://container/api/event", {
+      const response = await openStream((port) => port.fetch("http://container/api/event", {
         headers: { accept: "text/event-stream" },
         signal: owner.controller.signal,
       }))
@@ -239,7 +246,7 @@ export class ConversationTurnExecution {
       if (stillOwner && !owner.cancelled) {
         const state = await this.options.store.get()
         if (state.budgetReservation?.dispatched) {
-          await this.options.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
+          await this.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
             reservationID: state.budgetReservation.reservationID,
             reservationDate: state.budgetReservation.date,
             sessionID: owner.sessionID,
@@ -267,6 +274,7 @@ export class ConversationTurnExecution {
       const resumed = await this.retry.resume(state)
       if (!resumed) return false
       const observed = await this.observe(state, sessionID, resumed.baseline)
+      this.observeToolActivity(state, sessionID, resumed.baseline, observed)
       await this.observeRequestedStop(state.turnID, sessionID)
       if (observed.reply && observed.reply !== state.lastReply) {
         await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
@@ -285,6 +293,19 @@ export class ConversationTurnExecution {
     } finally {
       this.endPump(token)
     }
+  }
+
+  /** Persist bounded tool timestamps in the background; the state store rechecks ownership. */
+  private observeToolActivity(
+    state: ConversationState,
+    sessionID: string,
+    baseline: string | undefined,
+    observed: { messages: MessageInfo[]; settled: boolean; failure: TurnFailure | undefined },
+  ): void {
+    if (state.phase !== "running" || !state.turnID || state.sessionID !== sessionID || observed.settled || observed.failure) return
+    const at = latestToolActivityAt(observed.messages, baseline)
+    if (at === undefined) return
+    this.options.waitUntil(this.options.store.observeToolActivity(state.turnID, sessionID, at).catch(() => false))
   }
 
   /** Read the session, its permissions and questions in one bounded poll. */
@@ -392,10 +413,10 @@ export class ConversationTurnExecution {
       now - started > SETTLEMENT_BACKOFF_AFTER_MS
     const delay = stale ? PAUSED_SETTLEMENT_POLL_MS : POLL_MS
     const previous = current.settlementProgress
-    await this.options.storage.transaction(async () => {
+    await mutateConversation(this.options, async ({ store, jobs }) => {
       // Persist the retry beside its error so a caller can say whether anything
       // will still happen, instead of inferring it from elapsed time.
-      await this.options.store.patch({
+      await store.patch({
         ...(newlyPaused ? { settlementError: message } : {}),
         settlementProgress: {
           pausedAt: previous?.pausedAt ?? now,
@@ -404,7 +425,7 @@ export class ConversationTurnExecution {
           nextRetryAt: now + delay,
         },
       })
-      await this.options.jobs.schedule("turn:observe", now + delay, {
+      await jobs.schedule("turn:observe", now + delay, {
         reservationID: current.budgetReservation?.reservationID,
         reservationDate: current.budgetReservation?.date,
         sessionID: current.sessionID,
@@ -464,14 +485,14 @@ export class ConversationTurnExecution {
   }
 
   private async finishTurn(state: ConversationState, reply: string, failure?: TurnFailure, messages?: MessageInfo[]): Promise<void> {
-    await withSpan("conversation.settle", async (span) => {
-      span.setAttributes({
-        "conversation.failed": Boolean(failure),
-        ...(state.runStartedAt ? { "conversation.turn_ms": Date.now() - state.runStartedAt } : {}),
-        "conversation.reply_chars": reply.length,
-      })
-      await this.settleTurn(state, reply, failure, messages)
-    }, { "conversation.key": this.options.conversationKey() ?? "unknown" })
+    const run = () => this.settleTurn(state, reply, failure, messages)
+    if (!this.options.tracing) return run()
+    return this.options.tracing.settle({
+      "conversation.key": this.options.conversationKey() ?? "unknown",
+      "conversation.failed": Boolean(failure),
+      ...(state.runStartedAt ? { "conversation.turn_ms": Date.now() - state.runStartedAt } : {}),
+      "conversation.reply_chars": reply.length,
+    }, run)
   }
 
   private async settleTurn(
@@ -510,6 +531,7 @@ export class ConversationTurnExecution {
       await this.pauseSettlement("terminal usage context is unavailable; reservation retained")
       return
     }
+    if (!await this.verifyWorkspace(state)) return
     const stopped = await this.verifiedStop(state.turnID)
     const publicReply = stopped ? "" : reply || (!failure ? "The run finished without a public answer. Send a follow-up to continue." : "")
     if (publicReply && this.options.finalReply) {
@@ -533,14 +555,11 @@ export class ConversationTurnExecution {
       await this.options.store.patch({ lastSlackReply: publicReply })
     }
     await this.options.delivery.event({ type: "settled", turnID: state.turnID })
-    const saved = await this.options.checkpoints.capture()
-    if (!saved && !failure) {
-      await this.options.delivery.event({ type: "error", message: "workspace checkpoint failed; retrying in the background" })
-    }
-    await this.options.storage.transaction(async () => {
-      const queued = (await this.options.store.get()).queue?.[0]
-      await this.options.store.advance("idle")
-      if (queued) await this.options.jobs.schedule(
+    await this.archiveNativeWorkspace(failure)
+    await mutateConversation(this.options, async ({ store, jobs }) => {
+      const queued = (await store.get()).queue?.[0]
+      await store.advance("idle")
+      if (queued) await jobs.schedule(
         "admission:retry",
         Math.max(Date.now() + 1000, queued.nextAttemptAt ?? 0),
         { queueID: queued.id, reason: "turn-settled-queue-wake" },
@@ -549,6 +568,26 @@ export class ConversationTurnExecution {
     const reviewed = failure || !messages ? undefined : lastTurnPair(messages)
     if (reviewed) this.options.memoryReview?.(reviewed)
     this.recordTurnTelemetry(state, failure)
+  }
+
+  private async verifyWorkspace(state: ConversationState): Promise<boolean> {
+    const { verify } = this.options.checkpoints
+    if (!verify) return true
+    try {
+      if (await verify(state)) return true
+    } catch {
+      // Keep the original turn and hold until its durable revision can be verified.
+    }
+    await this.pauseSettlement("workspace revision is unverified; reservation retained")
+    return false
+  }
+
+  private async archiveNativeWorkspace(failure?: TurnFailure): Promise<void> {
+    if (!this.options.checkpoints.capture) return
+    const saved = await this.options.checkpoints.capture()
+    if (!saved && !failure) {
+      await this.options.delivery.event({ type: "error", message: "workspace checkpoint failed; retrying in the background" })
+    }
   }
 
   private async verifiedStop(turnID: string | undefined): Promise<boolean> {
@@ -575,7 +614,7 @@ export class ConversationTurnExecution {
       reasonCode: failure ? "provider_failure" : "terminal_usage_acknowledged",
     } satisfies ConversationTelemetryInput
     if (this.options.telemetry) this.options.telemetry(telemetry)
-    else emitConversationTelemetry(telemetry, undefined, traceId)
+    else emitConversationTelemetry(telemetry, undefined, this.options.tracing?.traceId)
   }
 
   /**

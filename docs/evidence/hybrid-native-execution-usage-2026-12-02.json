@@ -1,0 +1,347 @@
+{
+  "schemaVersion": 1,
+  "kind": "local-native-execution-usage-evidence",
+  "date": "2026-12-02",
+  "scope": "Authenticated local Conversation turns covering lightweight work, writable and read-only native jobs, prelaunch and in-flight revocation, and collector recovery.",
+  "units": {
+    "starts": "Count of actual pinned offline QEMU launches verified by the trusted runner receipt.",
+    "activeMs": "Elapsed milliseconds from QEMU launch to verified stop. Queueing, checkout and persistent-service idle time are measured separately.",
+    "costUSD": "Zero for a confirmed no-start case. Local measured executions have no verified rate and report null."
+  },
+  "acceptanceProtocol": {
+    "path": "bench/hybrid/acceptance.json",
+    "sha256": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a",
+    "status": "not-measured",
+    "executionEligible": false,
+    "interpretation": "The digest identifies the frozen comparison protocol. These local runs verify correctness of usage attribution. Comparative performance and cost remain open."
+  },
+  "pinnedMachine": {
+    "profile": "offline-qemu-arm64-v1",
+    "accelerator": "hvf",
+    "identitySHA256": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61"
+  },
+  "representativeCurrentSourceSHA256": [
+    {
+      "path": "src/conversation.ts",
+      "sha256": "a1a6f6f30b930afd15557fc21ffd73916430447ee49a3180646ab6246d2e783a"
+    },
+    {
+      "path": "src/turns.ts",
+      "sha256": "6c20626e74e8c7933f71d7dc2bf8fd56cc3a0ec7883082552368edd66b4b2992"
+    },
+    {
+      "path": "src/conversation/native-execution-usage.ts",
+      "sha256": "9cd7db97d75957e103459ebaafa1a3c41efea3a426355337b2d2e350de37d0a5"
+    },
+    {
+      "path": "src/conversation/native-check-registration.ts",
+      "sha256": "02a70e3e68ca899e7dc1caf6c75502a29ebc0995353e8af9730c0e0e29b1079f"
+    },
+    {
+      "path": "src/conversation/workspace-check-dispatcher.ts",
+      "sha256": "adf2654c5b5f6f0d8e750682ea006f8c7ce2ac280debc36c3fa2210e7661ce24"
+    },
+    {
+      "path": "src/workspace-check.ts",
+      "sha256": "e8aee8701706b09e6f38af5f549d1250457ee0fa2161baf2ca50a2707fcf791e"
+    },
+    {
+      "path": "src/native-execution.ts",
+      "sha256": "8b89d6b510f0f6138e63b9b1c2a6b4ab2915c3926e8763c0bbc8d6dd1f095303"
+    }
+  ],
+  "runs": [
+    {
+      "name": "public-light",
+      "raw": "/private/tmp/aboiteau-hybrid-conversation.CeTJG0/result.json",
+      "rawSHA256": "9d317523cb74790d7755c4ce0e28891e72f8dfa86b111a2f03a2b4ea998f7a3a",
+      "sourceManifestEntries": 11,
+      "scope": "Authenticated public conversation API on local workerd with the production Conversation, Lifecycle scheduler, OpenCodeHarness, persistent Stow and Settings",
+      "unauthenticatedStatus": 401,
+      "turnID": "turn_801f3922-f21c-4a52-b748-ba1c76bcb285",
+      "terminalPhase": "idle",
+      "sample": {
+        "state": "not_started",
+        "starts": 0,
+        "activeMs": 0,
+        "costUSD": 0
+      },
+      "publicReadReplayEvidence": {
+        "replyAvailable": true,
+        "replayed": true,
+        "afterDOEvictionRevision": "32b8b78b-3c66-478d-ac69-2cd95a7839da",
+        "afterDOEvictionEffects": 1,
+        "modelCalls": 2,
+        "captureRetryHeldSample": {
+          "state": "not_started",
+          "starts": 0,
+          "activeMs": 0,
+          "costUSD": 0
+        },
+        "captureRetryCompleted": true
+      },
+      "representativeSourceMatches": {
+        "src/conversation.ts": true,
+        "src/turns.ts": true,
+        "src/conversation/native-execution-usage.ts": true,
+        "src/conversation/native-check-registration.ts": true,
+        "src/workspace-check.ts": true,
+        "src/native-execution.ts": true
+      },
+      "verificationContract": {
+        "source": {
+          "path": "bench/hybrid/harness/conversation-verify.mjs",
+          "sha256": "1eadbc56894e816855a5262b058f2264b5a05069734eb2e2e1291b69217f8827"
+        },
+        "assertions": [
+          "unauthenticated POST rejected",
+          "The completed turn exposes the native sample and the reply route returns the retained reply.",
+          "single turn and turns list agree",
+          "duplicate public POST returns original sample",
+          "Conversation DO eviction followed by GET/list and idempotent replay preserves sample",
+          "capture refusal leaves sample at zero until successful retry"
+        ]
+      },
+      "fingerprintKind": "run source manifest"
+    },
+    {
+      "name": "public-writer",
+      "raw": "/private/tmp/aboiteau-hybrid-public-writer.d3953Y/result.json",
+      "rawSHA256": "f8de18429c9027491b3d7b68c6d280b1a8770015c8dcb32017d3ce2a75eea261",
+      "sourceManifestEntries": 27,
+      "scope": "authenticated public write grant through real Conversation, pinned offline QEMU and Stow",
+      "accounting": "settled",
+      "vmStarts": 2,
+      "expectedVMStarts": 2,
+      "claimAckRecovery": true,
+      "competingClaimDenied": true,
+      "cases": [
+        {
+          "actor": "product-public-writer",
+          "turnID": "turn_ec05c683-e4b2-4e48-9013-08992dc85e60",
+          "revisionID": "b5d3489a-0e16-4745-b193-e2063d912a8f",
+          "vmStarts": 1,
+          "sample": {
+            "state": "measured",
+            "starts": 1,
+            "activeMs": 15716,
+            "costUSD": null
+          },
+          "pendingBeforeProof": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          },
+          "machine": {
+            "requestID": "6bf38d82-a81b-4782-8966-e3b6f4891cb3",
+            "machineIdentitySHA256": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61",
+            "startedAt": "2026-12-02T12:56:26.766Z",
+            "stoppedAt": "2026-12-02T12:56:42.482Z",
+            "intervalMs": 15716,
+            "duplicateExecutionRejected": true
+          },
+          "measurementMatchesMachineInterval": true,
+          "pendingAtDispatch": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          }
+        },
+        {
+          "actor": "product-public-writer-revoke",
+          "turnID": "turn_d1d7337a-02cc-4a98-8264-84de66680a72",
+          "revisionID": null,
+          "vmStarts": 0,
+          "sample": {
+            "state": "not_started",
+            "starts": 0,
+            "activeMs": 0,
+            "costUSD": 0
+          },
+          "pendingBeforeProof": null,
+          "machine": null,
+          "pendingAtDispatch": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          }
+        },
+        {
+          "actor": "product-public-writer-lost-reservation",
+          "turnID": "turn_dd5ab016-0925-41dc-b416-e87000105224",
+          "revisionID": null,
+          "vmStarts": 0,
+          "sample": {
+            "state": "not_started",
+            "starts": 0,
+            "activeMs": 0,
+            "costUSD": 0
+          },
+          "pendingBeforeProof": null,
+          "machine": null,
+          "pendingAtDispatch": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          }
+        },
+        {
+          "actor": "product-public-writer-revoke-inflight",
+          "turnID": "turn_b5dbd1dc-8822-455f-af13-837e3aea8289",
+          "revisionID": null,
+          "vmStarts": 1,
+          "sample": {
+            "state": "measured",
+            "starts": 1,
+            "activeMs": 15396,
+            "costUSD": null
+          },
+          "pendingBeforeProof": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          },
+          "machine": {
+            "requestID": "30dd5ee5-a245-429b-8124-b19ae81c447a",
+            "machineIdentitySHA256": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61",
+            "startedAt": "2026-12-02T12:58:22.399Z",
+            "stoppedAt": "2026-12-02T12:58:37.795Z",
+            "intervalMs": 15396,
+            "duplicateExecutionRejected": true
+          },
+          "measurementMatchesMachineInterval": true,
+          "pendingAtDispatch": {
+            "state": "pending",
+            "starts": null,
+            "activeMs": null,
+            "costUSD": null
+          }
+        }
+      ],
+      "representativeSourceMatches": {
+        "src/conversation.ts": true,
+        "src/turns.ts": true,
+        "src/conversation/native-execution-usage.ts": true,
+        "src/conversation/native-check-registration.ts": true,
+        "src/workspace-check.ts": true,
+        "src/native-execution.ts": true
+      },
+      "verificationContract": {
+        "source": {
+          "path": "bench/hybrid/harness/public-writer-verify.mjs",
+          "sha256": "d7f45980f2bd3634ff21728dde105a6436e2b80eb8c102996e124548727d474d"
+        },
+        "assertions": [
+          "public turn list records pending usage at dispatch",
+          "measured cases remain pending before proof delivery",
+          "single turn and turns list agree on terminal usage",
+          "duplicate public admission replay preserves sample",
+          "Conversation DO eviction followed by GET and replay preserves sample"
+        ]
+      },
+      "fingerprintKind": "run source manifest"
+    },
+    {
+      "name": "mixed-lost-ack",
+      "raw": "/private/tmp/aboiteau-hybrid-mixed.cWuQVP/result.json",
+      "rawSHA256": "55c5948a86eea6100fd27c5e2d8960288e3aa0a969c59246ecf46b7142f2c207",
+      "sourceManifestEntries": 29,
+      "sourceManifestMismatches": [],
+      "scope": "Local workerd product turn with real CodeMode, Stow workspace, collector routes and pinned offline QEMU checker",
+      "mode": "offline-qemu-lost-ack-recovery",
+      "status": "passed",
+      "turnID": "turn_c9e0f650-ebda-4ac8-90dd-329821a908ce",
+      "requestID": "3626ad47-abe0-4a43-86a0-2a8c551020fa",
+      "pendingBeforeCollector": {
+        "state": "pending",
+        "starts": null,
+        "activeMs": null,
+        "costUSD": null
+      },
+      "terminal": {
+        "state": "measured",
+        "starts": 1,
+        "activeMs": 1286,
+        "costUSD": null
+      },
+      "machineIdentitySHA256": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61",
+      "machineIntervalMs": 1286,
+      "receiptSHA256": "0e5bbe5a925cecc81d419e0da69cbab505dcc738e0048a8ff5e23e3fb23751bf",
+      "qemuStartedAt": "2026-12-02T12:53:16.934Z",
+      "qemuFinishedAt": "2026-12-02T12:53:18.220Z",
+      "qemuIntervalMs": 1286,
+      "firstCollectorVMStarts": 1,
+      "recoveryVMStarts": 0,
+      "recoveryClaimRequests": 0,
+      "representativeSourceMatches": {
+        "src/conversation.ts": true,
+        "src/turns.ts": true,
+        "src/conversation/native-execution-usage.ts": true,
+        "src/conversation/native-check-registration.ts": true,
+        "src/conversation/workspace-check-dispatcher.ts": true,
+        "src/workspace-check.ts": true,
+        "src/native-execution.ts": true
+      },
+      "measurementMatchesMachineInterval": true,
+      "stagedDependencyLockSHA256": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+      "verificationContract": {
+        "source": {
+          "path": "bench/hybrid/harness/mixed-verify.mjs",
+          "sha256": "5b76c215538bc992d76759f10cb435ab6c7bd7a58aeed1fa4a04d332f0b79325"
+        },
+        "assertions": [
+          "native execution usage is pending before collector evidence",
+          "terminal public turn sample equals machine interval",
+          "second collector process recovers the existing receipt without a claim or second VM",
+          "duplicate public admission preserves the sample"
+        ]
+      },
+      "fingerprintKind": "staged input manifest",
+      "authorityReplay": {
+        "replayed": true,
+        "turnID": "turn_c9e0f650-ebda-4ac8-90dd-329821a908ce",
+        "samplePreserved": true
+      }
+    }
+  ],
+  "aggregateObserved": {
+    "writerQemuStarts": 2,
+    "mixedQemuStarts": 1,
+    "totalQemuStarts": 3,
+    "measuredWriterActiveMs": [
+      15716,
+      15396
+    ],
+    "mixedMeasuredActiveMs": 1286,
+    "prelaunchRevocationAndLostReservationStarts": 0,
+    "noGrantLightStarts": 0,
+    "mixedRecoveryAdditionalStarts": 0
+  },
+  "trustAndLimits": [
+    "The private collector verifies the raw QEMU result against its pinned machine identity. Aboiteau binds the resulting evidence to the admitted job and turn.",
+    "Single-turn and list reads, idempotent message replay and host recreation covered usage retention in the lightweight and writer workflows. The read-only lost-reply workflow recovered the existing receipt on a new collector process.",
+    "Verified pricing, persistent-service charges, host restore, portable installation and comparative performance remain open. All recorded runs used local fixtures."
+  ],
+  "reproduction": [
+    {
+      "profile": "conversation",
+      "command": "sh bench/hybrid/run-local.sh conversation",
+      "notes": "Public lightweight turn with persistent Stow and a deterministic provider."
+    },
+    {
+      "profile": "public-writer",
+      "command": "HYBRID_CHECK_IMAGE=sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2 sh bench/hybrid/run-local.sh public-writer",
+      "notes": "Uses the pinned local checker image across four writer cases."
+    },
+    {
+      "profile": "mixed-lost-ack",
+      "command": "HYBRID_CHECK_IMAGE=sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2 HYBRID_CHECK_VM=1 HYBRID_LOSE_CHECK_ACK=1 sh bench/hybrid/run-local.sh mixed",
+      "notes": "Uses the pinned local checker image and restarts the collector after a lost acknowledgement."
+    }
+  ]
+}

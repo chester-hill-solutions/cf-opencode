@@ -84,6 +84,116 @@ That commit remains immutable; it is not the task's latest working commit.
 Neither status means dependencies were installed, checks passed or the task
 finished. Global default changes do not switch an explicitly selected task.
 
+### Importing into a hybrid workspace
+
+On a host running the embedded OpenCode session, the first message resolves
+the saved selection through the private `WORKSPACE_IMPORTER` service binding.
+The Conversation sends the stored selection and its tenant and conversation ID.
+Before the model can use a file tool, the Conversation records the verified Git
+base, tree, snapshot digest and immutable Stow root together. A retry of the
+same message can recover an import whose acknowledgement was lost. A 503 with
+`WORKSPACE_REPOSITORY_IMPORT_UNAVAILABLE` means to retry with the original message
+key. The ordinary Cloudflare container still uses its existing checkout path.
+
+The standalone workspace host serves one tenant and conversation per process. It
+can start its own persistent Stow service and create the bucket on first launch.
+Install Bun and Git on the host. Give the service account a private directory
+for workspace scopes. Save the repository selection command's `--json` response
+and the Git read credential as owner-only files. A restored, verified checkout
+can start without the Git credential.
+
+Build the Linux workspace package from the source checkout and the platform's
+Stow release archive. The build reads the archive locally, verifies it against
+the qualification lockfile and writes the Bun bundle, native executable and a
+manifest to a new directory. This example uses Linux arm64 and Stow 0.4.4.
+
+```sh
+bun --no-install scripts/package-workspace-host.ts linux-arm64 \
+  /path/to/stow-s3-linux-arm64-0.4.4.tgz /path/to/new-workspace-host
+```
+
+On the Linux machine, install those three files in a root- or service-owned
+directory, preserving the executable bit. Read the pin from the trusted
+package manifest. Run setup and the foreground service as the service account.
+
+```sh
+package=/opt/aboiteau/workspace-host
+scope=/var/lib/aboiteau/workspaces/task-123
+stow_sha=$(jq -er '.files["stow-s3"].sha256' "$package/manifest.json")
+bun --no-install "$package/import-host.js" init-managed "$scope" \
+  team-a task-123 workspace-123 workspace-123 \
+  /path/to/selection.json "$package/stow-s3" "$stow_sha" /path/to/github-token
+bun --no-install "$package/import-host.js" "$scope" 4003
+```
+
+The managed service accepts connections on loopback after it verifies the
+pinned executable, signs a bucket request and confirms that the storage belongs
+to this scope. It passes fresh Stow credentials through a private pipe on each
+start. A single process serves Git import and the named-revision head, file,
+edit and inspection calls. Supply the generated `peer-token` only to the
+trusted Conversation host. OpenCode tools keep their existing path grants and
+durable edit receipts. The storage service continues across lightweight calls.
+
+When the importer and Stow have separate supervisors, use the existing
+`init` command. Provision a dedicated bucket and save the current Stow
+readiness record as an owner-only file.
+
+```sh
+bun build --target=bun scripts/serve-workspace-import.ts --outfile=import-host.js
+bun --no-install import-host.js init /path/to/private-parent/task-123 \
+  team-a task-123 workspace-123 workspace-123 \
+  /path/to/selection.json /path/to/stow-ready.json /path/to/github-token
+bun --no-install import-host.js /path/to/private-parent/task-123 4003
+```
+
+The four identifiers are the tenant, conversation, workspace and bucket, in
+that order. Setup publishes the scope directory in one rename and prints
+`installed`. Repeating the command with the same inputs prints `existing`
+and preserves the peer credential. A different selection, bucket or supplied
+credential causes setup to fail. Supply the generated `peer-token` through
+the Conversation host's private `WORKSPACE_IMPORTER_PEER_TOKEN` binding.
+When restoring a previously imported workspace, the Git credential argument
+is optional. A saved pending selection can accept its later bound request
+when the importer's protected receipt verifies the same base commit.
+
+| File in the scope directory | Purpose |
+| --- | --- |
+| `scope.json` | Identifies the tenant, conversation, workspace, bucket and server-selected repository binding. |
+| `managed-stow.json` | Records the managed executable path and pinned digest. |
+| `managed-stow-authority.json`, `stow-data/` | Pair the control directory with its persistent bucket. Preserve them together when backing up or restoring. |
+| `stow-cache/` | Holds the verified executable copy and Stow cache. The filesystem must allow execution. |
+| `stow-ready.json` | Supplies readiness in externally supervised mode. Refresh atomically after that Stow service restarts. |
+| `peer-token` | Authenticates the private Conversation-to-importer request. |
+| `github-token` | Supplies the one-shot credential for a fresh clone. |
+
+The host prints its loopback listening address. Point the private service
+binding at its `POST /workspace/repository/import` route through the trusted
+host transport. Keep the checkout, state, run directory and ownership database
+together across restarts. A second listener for the same directory refuses to
+start. Use a separate directory and Stow bucket for another workspace.
+
+For a managed workspace backup, stop its foreground service and wait for both
+processes to exit. Copy the entire scope as one owner-private directory,
+including the checkout, Git import receipt, SQLite ownership database,
+`peer-token`, authority confirmation and Stow data. Keep a separate trusted
+copy of the pinned release. To restore, keep the original host stopped, install
+the release at the configured executable path, restore ownership and start
+the copied scope. Verify the saved import revision and latest acknowledged
+edit before reopening admission. The ownership lock is local to one directory.
+A full-system restore must also recover the Conversation and collector records
+that authorized the workspace's jobs.
+
+To verify the bundle starts and recovers its ownership lock after process
+termination on the pinned local Linux arm64 image, run
+`sh bench/hybrid/standalone/verify-import-host.sh`. The check uses a read-only
+image, a temporary directory and disabled external networking.
+Pass the pinned Linux arm64 Stow archive as the script's argument to exercise
+the managed package and its process-failure checks on the same image.
+On a macOS arm64 development host with the qualified offline QEMU cache,
+`bun --no-install bench/hybrid/standalone/verify-managed-qemu.mjs /path/to/stow-s3-linux-arm64-0.4.4.tgz`
+runs the same managed service checks in an unprivileged Linux guest with
+loopback and no external network device. It prints the path to its receipt.
+
 Full workspace/state checkpoint and cold restore must preserve binding evidence,
 Git data and Stow identity. Account credential seeds must not copy task bindings
 between conversations. A mismatch blocks preparation; it does not authorize
@@ -93,6 +203,91 @@ a still-pending controller binding: it needs the trusted bound controller/base
 or the surviving trusted runtime receipt. No binding repair or rebind endpoint
 is shipped. Preserve evidence for manual operator recovery or use a new
 conversation; do not overwrite the checkout to clear the conflict.
+
+### Granting a native workspace edit
+
+On an embedded host configured with a private writer collector, an authenticated
+operator can authorize a native job in the ordinary message request. Send
+`POST /api/conversations/:key/messages` with an idempotency key. For example,
+this grant permits the repository's offline `bun test` job to update two files.
+
+```json
+{
+  "text": "Run the native generator and verify its outputs.",
+  "delivery": "queue",
+  "idempotencyKey": "generate-assets-01",
+  "nativeCheckGrant": {
+    "scope": "workspace-write-v1",
+    "paths": ["assets/icon.bin", "src/generated.ts"]
+  }
+}
+```
+
+The grant applies to one turn, one immutable input revision and the named
+paths. The model can request the job and inspect its result. The host selects
+the command, workspace, collector and machine profile. Reuse the key for a
+message retry and the request ID for a job retry. The existing
+`"workspace-test-v1"` grant authorizes verification only.
+
+Revoke the grant with `POST /api/conversations/:key/native-check/grant/revoke`
+and `{"turnID":"<owning turn ID>"}`. Revocation before claim prevents launch.
+For a job already in flight, the collector must verify the VM has stopped
+before it can release the workspace. A revocation received before Stow
+accepts publication causes the host to discard the output. If Stow has
+already accepted the fenced publication, recovery finishes that same decision.
+If the collector loses the workspace reservation reply, it can recover the
+original handoff with the same collector ID and claim nonce while authorized.
+If the grant is revoked before the coordinator issues the handoff, inspect the
+original job again. Its result releases the exact Stow reservation, resumes
+queued edits and reports `revoked` once Stow confirms cancellation. A lost
+cancellation reply can be retried on the same job. A handoff already issued to
+a collector still needs evidence of machine shutdown before releasing its slot.
+
+The host integration supplies a private collector ID, pinned machine hash,
+immutable Git snapshot reader and access to the task's Stow workspace. It
+keeps collection endpoints private. Give the collector one persistent,
+owner-only directory outside the checkout. It stores each launch under its
+request ID. With the trusted machine input in an owner-only handoff file, run
+`bun scripts/native-writer-collection.ts execute COLLECTOR_ROOT HANDOFF_FILE`
+once. After interruption,
+`bun scripts/native-writer-collection.ts recover COLLECTOR_ROOT HANDOFF_FILE`
+revalidates the saved result and emits the proof for the host. A dispatch
+marker without a verified result reports an unknown outcome. Keep that
+directory and reconcile the original request before another execution.
+[Writer host](../../src/conversation/stow-native-writer.ts) · [Private collector](../../scripts/native-writer-collection.ts)
+
+### Machine identity and usage
+
+On the native collector host, query the pinned local QEMU profile before task
+execution. First use may prepare or verify the local image cache.
+
+```sh
+bun -e 'import { getOfflineQemuIdentity } from "./bench/hybrid/vm/run.ts"; console.log((await getOfflineQemuIdentity("hvf")).identityHash)'
+```
+
+Set `CHECK_RUNNER_MACHINE_IDENTITY_SHA256` to that lowercase SHA-256 value in
+the Aboiteau environment that admits read-only checks. Configure the private
+writer host's `machineIdentityHash` with the same value. It identifies the QEMU
+executable, kernel, runner, guest initializer, prepared filesystem and pinned
+image. Give the trusted collector its own `CHECK_COLLECTOR_TOKEN`. Store it
+outside the checkout and guest, independently of the operator and Git credentials.
+
+For a metered turn, read `accounting.nativeExecution` through the authenticated
+`GET /api/conversations/:key/turns`,
+`GET /api/conversations/:key/turns/:turnID`, and a replay of the original
+`POST /api/conversations/:key/messages` with the same idempotency key. A
+write grant authorizes the named paths. The VM starts when the collector
+executes the job.
+
+The public fields are `state`, `starts`, `activeMs` and `costUSD`.
+`not_started` records zero for a lightweight turn admitted without a native
+grant or a job confirmed unissued. `pending` leaves the three numbers unknown
+until the collector supplies evidence. `measured` records one start and the
+elapsed milliseconds between the verified QEMU start and stop. The host
+retains the timestamps and proof digests privately. An omitted field on an
+older or uncovered turn means usage is unknown. The dollar amount covers the
+task VM only. It is zero for `not_started` and `null` for a local measured run
+without a verified price.
 
 ## Limits and exit codes
 

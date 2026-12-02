@@ -30,6 +30,7 @@ function fakeKV(storage: ReturnType<typeof fakeStorage>): KeyValueStorage {
   return {
     get: (key) => storage.get(key),
     put: (key, value) => storage.put(key, value),
+    delete: async (key) => storage.map.delete(key),
   }
 }
 

@@ -1,0 +1,24 @@
+import type { Env } from "../env"
+import type { SlackTarget } from "../state"
+import { checkCollectorConfig } from "../workspace-check-collector"
+
+export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>) {
+  return { config: () => checkCollectorConfig(env), schedule, register: () => registerCheckConversation(env, key), notify: (target: SlackTarget, text: string) => notifyCheck(env, target, text) }
+}
+
+async function registerCheckConversation(env: Env, key: () => string): Promise<void> {
+  const result = await env.SETTINGS.getByName("global").fetch("https://settings/conversations", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: key() }),
+  })
+  if (!result.ok) throw new Error("check registry unavailable")
+}
+
+async function notifyCheck(env: Env, target: SlackTarget, text: string): Promise<boolean> {
+  if (!env.SLACK_BOT_TOKEN) return false
+  const result = await fetch("https://slack.com/api/chat.postMessage", {
+    method: "POST", headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify({ channel: target.channel, thread_ts: target.replyTs, text, unfurl_links: false, unfurl_media: false, parse: "none" }),
+    signal: AbortSignal.timeout(10_000), redirect: "manual",
+  })
+  return result.ok && (await result.json() as { ok?: boolean }).ok === true
+}

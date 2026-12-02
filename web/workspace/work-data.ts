@@ -3,12 +3,13 @@ import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
+import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type WorkspaceRepositorySelection } from "../../src/workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
 import type { DailyOccurrence } from "../../src/automation-schedule"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
-import { api, apiAck, apiBlob } from "../shared/api"
+import { api, apiAck, apiBlob, ApiError } from "../shared/api"
 
 export type ListedTurn = ConversationTurnList["turns"][number]
 
@@ -57,6 +58,20 @@ export function readReview(token: string, key: string, signal: AbortSignal) {
   return read<WorkspaceReview>(token, `${conversationPath(key)}/workspace/review`, signal)
 }
 
+export async function readWorkspaceRepository(token: string, key: string, signal: AbortSignal) {
+  const { workspaceRepository } = await read<{ workspaceRepository: unknown }>(token, `${conversationPath(key)}/workspace/repository`, signal)
+  return workspaceRepository === null ? null : parseWorkspaceRepositoryBinding(workspaceRepository)
+}
+
+export async function bindWorkspaceRepository(token: string, key: string, body: WorkspaceRepositorySelection) {
+  const { workspaceRepository } = await api<{ workspaceRepository: unknown }>(token, `${conversationPath(key)}/workspace/repository`, { method: "PUT", body })
+  const binding = parseWorkspaceRepositoryBinding(workspaceRepository)
+  if (!sameWorkspaceRepositorySelection(binding, body)) {
+    throw new Error("The saved repository binding does not match this selection.")
+  }
+  return binding
+}
+
 export function readSyncStatus(token: string, key: string, signal: AbortSignal) {
   return read<WorkspaceSyncStatus>(token, `${conversationPath(key)}/workspace/sync`, signal)
 }
@@ -84,10 +99,34 @@ export async function readCheckpointPatch(token: string, key: string, source: So
   return patch
 }
 
-export function submitWork(token: string, key: string, text: string, idempotencyKey: string) {
-  return api<{ turn?: { id: string } }>(token, `${conversationPath(key)}/messages`, {
-    body: { text, idempotencyKey, delivery: "queue" },
-  })
+function isSubmissionTurn(value: unknown): value is { id: string; state?: unknown } {
+  return Boolean(value && typeof value === "object" && "id" in value &&
+    typeof value.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value.id))
+}
+
+function submissionReceipt(value: unknown, unconfirmed = false) {
+  if (value && typeof value === "object" && "turn" in value && isSubmissionTurn(value.turn)) {
+    const { turn } = value
+    return { turnID: turn.id, unconfirmed: unconfirmed || turn.state === "unknown" }
+  }
+  return undefined
+}
+
+export async function submitWork(token: string, key: string, text: string, idempotencyKey: string) {
+  try {
+    const response = await api<unknown>(token, `${conversationPath(key)}/messages`, {
+      body: { text, idempotencyKey, delivery: "queue" },
+    })
+    const receipt = submissionReceipt(response)
+    if (!receipt) throw new Error("Aboiteau returned no turn receipt.")
+    return receipt
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 502) {
+      const receipt = submissionReceipt(cause.details, true)
+      if (receipt) return receipt
+    }
+    throw cause
+  }
 }
 
 export function cancelWork(token: string, key: string, turnID: string) {

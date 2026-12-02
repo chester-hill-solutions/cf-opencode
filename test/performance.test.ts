@@ -50,7 +50,7 @@ function fakeContainer(counters: Counters) {
         return json({ ok: true })
       }
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-      if (url.pathname === "/api/session") return json({ data: { id: "ses_1" } })
+      if (["/api/session", "/api/session/ses_1"].includes(url.pathname)) return json({ data: { id: "ses_1" } })
       if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
       if (url.pathname === "/api/session/ses_1/prompt") {
         counters.prompt++

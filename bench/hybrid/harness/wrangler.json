@@ -1,0 +1,14 @@
+{
+  "name": "aboiteau-local-harness-proof",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [
+    { "name": "PROBE", "class_name": "Probe" },
+    { "name": "SETTINGS", "class_name": "Settings" }
+  ] },
+  "exports": {
+    "Probe": { "type": "durable-object", "storage": "sqlite" },
+    "Settings": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

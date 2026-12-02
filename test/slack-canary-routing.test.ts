@@ -10,6 +10,7 @@ function fixture() {
     SLACK_CANARY_NEW_THREADS: "true", SLACK_CANARY_START_TS: "1794769999.000000",
     SETTINGS: { getByName() { return { async fetch(input: string, init?: RequestInit) {
       const path = new URL(input).pathname
+      if (path === "/slack/intake") { effects.push("intake"); return Response.json({ key: JSON.parse(String(init?.body)).key }, { status: 202 }) }
       if (path !== "/slack/canary-thread") { effects.push("registry"); return Response.json({}) }
       const value = JSON.parse(String(init?.body)), key = `${value.channel}:${value.threadTs}`
       effects.push(value.action)
@@ -46,7 +47,7 @@ describe("signed canary ingress", () => {
     expect(f.effects).toEqual(["lookup", "claim"])
     expect((await worker.fetch(await request("/slack/events", root), f.env, f.ctx)).status).toBe(200)
     await f.settle()
-    expect(f.effects).toEqual(["lookup", "claim", "lookup", "registry", "dispatch"])
+    expect(f.effects).toEqual(["lookup", "claim", "lookup", "intake", "registry"])
   })
   it("ignores direct unowned traffic and other channels before registry writes", async () => {
     const f = fixture()

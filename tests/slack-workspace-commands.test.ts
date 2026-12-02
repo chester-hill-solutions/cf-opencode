@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { handleSlackWorkspaceCommand, slackWorkspaceDiscardRequestID } from "../src/slack-workspace-commands"
 import { handleSlackCommand, type SlackCommandServices } from "../src/slack-commands"
+import type { PublicationRequest } from "../src/workspace-publication"
 
 const binding = { schemaVersion: 1, bindingID: "11111111-1111-4111-8111-111111111111", status: "pending", baseCommit: null, repository: "https://github.com/owner/repo", baseBranch: "main", workingBranch: "aboiteau/task" }
 function fixture() {
@@ -243,28 +244,61 @@ test("a previously refused discard keeps its prepared tuple and cannot refreeze 
 
 test("publish names the draft pull request and reports a refusal without claiming success", async () => {
   const f = fixture()
+  const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const revision = { bindingID: requestID, base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
+  const args = `${revision.bindingID} ${revision.base} ${revision.commit} ${revision.tree} none`
   const published = {
     ...f.service,
-    publish: async (input: { requestID: string; title?: string }) => {
-      expect(input.requestID).toMatch(/^[0-9a-f-]{36}$/)
-      expect(input.title).toBe("Ship the parser")
+    publishRequestID: async () => requestID,
+    publish: async (input: PublicationRequest) => {
+      expect(input).toEqual({ requestID, title: "Ship the parser", revision })
       return Response.json({
         publication: { branch: "aboiteau/task", commit: "a".repeat(40), pullRequest: { number: 12, url: "https://github.com/o/r/pull/12", draft: true } },
       })
     },
   }
-  const text = await handleSlackWorkspaceCommand("publish", "Ship the parser", published)
-  expect(text).toContain("Draft pull request #12 opened: https://github.com/o/r/pull/12")
-  expect(text).toContain("does not establish that checks passed")
+  const text = await handleSlackWorkspaceCommand("publish", `${args} Ship the parser`, published)
+  expect(text).toContain("Draft pull request #12: https://github.com/o/r/pull/12")
+  expect(text).toContain("Check results are available separately")
+
+  const ready = {
+    ...published,
+    publish: async () => Response.json({
+      publication: { branch: "aboiteau/task", commit: "a".repeat(40), pullRequest: { number: 12, url: "https://github.com/o/r/pull/12", draft: false } },
+    }),
+  }
+  expect(await handleSlackWorkspaceCommand("publish", args, ready)).toStartWith("Pull request #12: https://github.com/o/r/pull/12")
 
   const refused = {
-    ...f.service,
+    ...published,
     publish: async () => Response.json({ error: "The agent is still working.", code: "WORKSPACE_BUSY" }, { status: 409 }),
   }
-  const busy = await handleSlackWorkspaceCommand("publish", "", refused)
+  const busy = await handleSlackWorkspaceCommand("publish", args, refused)
   expect(busy).toContain("The agent is still working.")
-  expect(busy).toContain("No push or pull request is confirmed")
+  expect(busy).not.toContain("Draft pull request #")
 
   const unavailable = await handleSlackWorkspaceCommand("publish", "", { ...f.service, publish: undefined })
   expect(unavailable).toContain("No push or pull request was attempted")
+  const missingIdentity = await handleSlackWorkspaceCommand("publish", `${args} Ship the parser`, { ...published, publishRequestID: undefined })
+  expect(missingIdentity).toContain("No push or pull request was attempted")
+})
+
+test("Slack publication requires an explicit revision and retries only the frozen request ID", async () => {
+  const f = fixture()
+  const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const calls: unknown[] = []
+  const service = {
+    ...f.service,
+    publishRequestID: async () => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    publish: async (input: unknown) => {
+      calls.push(input)
+      return Response.json({ code: "WORKSPACE_PUBLICATION_PENDING", requestID }, { status: 503 })
+    },
+  }
+  await handleSlackWorkspaceCommand("publish", "Unreviewed title", service)
+  await handleSlackWorkspaceCommand("publish", `retry ${requestID} modified`, service)
+  expect(calls).toEqual([])
+  const reply = await handleSlackWorkspaceCommand("publish", `retry ${requestID}`, service)
+  expect(calls).toEqual([{ requestID }])
+  expect(reply).toContain(requestID)
 })

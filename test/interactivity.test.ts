@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
+import { captureSlackIntake, signedSlackEvent } from "./helpers/slack-events"
 
 /**
  * Route-level coverage for the Slack adapters: the signature gate, the
@@ -28,6 +29,7 @@ function harness() {
   const env = {
     SLACK_SIGNING_SECRET: SECRET,
     SLACK_BOT_TOKEN: "xoxb-test",
+    SETTINGS: captureSlackIntake(calls),
     CONVERSATION: {
       getByName(name: string) {
         return {
@@ -191,21 +193,7 @@ describe("Slack interactivity", () => {
 describe("Slack event routing", () => {
   async function dispatch(event: Record<string, unknown>, eventID: string) {
     const { env, ctx, calls, settle } = harness()
-    const body = JSON.stringify({ type: "event_callback", event_id: eventID, event })
-    const timestamp = String(Math.floor(Date.now() / 1000))
-    const response = await worker.fetch(
-      new Request("https://harness.test/slack/events", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-slack-request-timestamp": timestamp,
-          "x-slack-signature": await sign(body, timestamp),
-        },
-        body,
-      }),
-      env,
-      ctx,
-    )
+    const response = await worker.fetch(await signedSlackEvent(event, { eventID }), env, ctx)
     await settle()
     return { status: response.status, calls }
   }
@@ -217,8 +205,8 @@ describe("Slack event routing", () => {
     )
     expect(status).toBe(200)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ key: "D1:dm", path: "/slack" })
-    expect(calls[0]!.body).not.toHaveProperty("replyTs")
+    expect(calls[0]).toMatchObject({ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "D1:dm" } })
+    expect(calls[0]?.body.dispatch).not.toHaveProperty("replyTs")
   })
 
   it("uses the thread root for a threaded mention", async () => {
@@ -226,8 +214,7 @@ describe("Slack event routing", () => {
       { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", text: "<@UBOT> hello" },
       "evt_thread",
     )
-    expect(calls[0]).toMatchObject({ key: "C1:10", path: "/slack" })
-    expect(calls[0]!.body.replyTs).toBe("10")
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "C1:10", dispatch: { replyTs: "10" } } })
   })
 
   it("roots a top-level mention at its own timestamp", async () => {
@@ -235,7 +222,6 @@ describe("Slack event routing", () => {
       { type: "app_mention", channel: "C1", ts: "12", text: "<@UBOT> hello" },
       "evt_top",
     )
-    expect(calls[0]).toMatchObject({ key: "C1:12", path: "/slack" })
-    expect(calls[0]!.body.replyTs).toBe("12")
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "C1:12", dispatch: { replyTs: "12" } } })
   })
 })

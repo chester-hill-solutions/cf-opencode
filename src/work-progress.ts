@@ -9,7 +9,7 @@ export type { SettlementState, SettlementStatus } from "./settlement"
 export { turnRetryStatus }
 export type { TurnRetryStatus } from "./conversation/failure-policy"
 
-type ProgressKind = TurnState | "step_observed" | "completed_unsettled" | "failed_unsettled" | "retrying" |
+type ProgressKind = TurnState | "step_observed" | "tool_observed" | "completed_unsettled" | "failed_unsettled" | "retrying" |
   "stop_requested" | "stop_confirmed" | "stop_settled" | "removed_from_queue"
 export interface WorkProgress {
   turnID: string
@@ -25,6 +25,7 @@ export const workProgressLabel: Record<ProgressKind, string> = {
   dispatched: "Request sent to the runtime",
   running: "Turn started",
   step_observed: "Execution step recorded",
+  tool_observed: "Tool activity observed",
   stop_requested: "Stop requested",
   stop_confirmed: "Interruption confirmed",
   stop_settled: "Turn stopped and usage settled",
@@ -78,6 +79,19 @@ function stepMilestone(execution: NonNullable<ConversationState["usageExecution"
   return { kind: "step_observed" as const, observedAt: execution.latestStepAt ?? null }
 }
 
+function activeToolTurn(state: ConversationState, turn: TurnRecord): boolean {
+  return (turn.state === "running" || turn.state === "dispatched") && state.turnID === turn.id &&
+    Boolean(turn.sessionID && turn.sessionID === state.sessionID)
+}
+
+function observedActivity(state: ConversationState, turn: TurnRecord): Milestone | undefined {
+  const step = observedStep(state, turn)
+  if (!activeToolTurn(state, turn)) return step
+  const toolAt = turn.lastToolActivityAt
+  if (typeof toolAt !== "number" || !Number.isFinite(toolAt) || (step?.observedAt ?? 0) >= toolAt) return step
+  return { kind: "tool_observed", observedAt: toolAt }
+}
+
 /**
  * A durable completion receipt outlives the accounting that has not caught up.
  * It never outranks an explicit stop or a recorded terminal state.
@@ -100,7 +114,7 @@ function retryMilestone(state: ConversationState, turn: TurnRecord): Milestone |
 export function turnProgress(state: ConversationState, turn: TurnRecord): WorkProgress {
   return {
     turnID: turn.id,
-    ...(turnMilestone(turn) ?? retryMilestone(state, turn) ?? completionMilestone(state, turn) ?? observedStep(state, turn) ?? {
+    ...(turnMilestone(turn) ?? retryMilestone(state, turn) ?? completionMilestone(state, turn) ?? observedActivity(state, turn) ?? {
       kind: turn.state,
       observedAt: acceptanceTime(turn),
     }),

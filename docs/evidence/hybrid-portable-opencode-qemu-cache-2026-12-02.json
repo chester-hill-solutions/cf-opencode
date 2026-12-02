@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "status": "verified-cold-cache-identity",
+  "guestStarted": false,
+  "cacheBuild": "pinned stopped checker image; --pull=never; --network=none",
+  "identity": {
+    "schemaVersion": 1,
+    "profile": "offline-qemu-arm64-v1",
+    "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+    "accelerator": "hvf",
+    "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+    "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+    "runnerSHA256": "19090aca44af3c4e15162f82b40f5d092581ca6a5b96bc6fdbf22ce02492a183",
+    "guestInitSHA256": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+    "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+    "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+    "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+    "identityHash": "0d25335d5c8d7070b522c74913a40c404707bfa48168be9d35743b086ad38fe3"
+  }
+}

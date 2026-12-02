@@ -4,13 +4,13 @@
 
 Research date: 2026-11-12 UTC. Scope: concepts for Aboiteau and feasibility of isolated WASM execution with durable storage. This is source research, not a deployment or runtime compatibility certification.
 
-**Planning status — retained research.** Keep OpenCode in Cloudflare Containers,
-the current stow-s3 workspace and R2 checkpoints. No AgentOS adoption, WASM/storage
-port or alternative-runtime experiment is scheduled. The
-[roadmap runtime direction and revisit gate](../roadmap.md#runtime-direction--retain-the-current-stack)
-take precedence over the possible architectures and qualification tasks below.
-Use the applicable capability, recovery and resource-limit concepts in the existing
-roadmap tickets; future execution adapters require a measured product need.
+**Planning status — reconciled 2026-12-01.** Retain this as dated source research.
+The [hybrid execution target](../roadmap.md#hybrid-execution) now owns independent
+Stow authority, bounded host-backed workerd storage qualification and native-job
+handoff under PORT-4a/5b. The earlier blanket deferral is superseded; AgentOS
+adoption and a POSIX reimplementation are not scheduled. The current source
+review updates the relevant Stow/OpenCode seams without treating these older
+package versions or proposed platform adapters as shipped support.
 
 ## Findings
 

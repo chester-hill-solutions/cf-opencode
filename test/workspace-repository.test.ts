@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -8,7 +8,8 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { runtimeCache } from "./helpers/runtime-cache"
 import { encryptBytes } from "../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
-import { workspaceID } from "../src/vault"
+import { GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
+import { mockWorkspacePublication } from "./helpers/workspace-publication"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 const PATH = "/workspace/repository"
@@ -111,6 +112,26 @@ function installRuntime(instance: Conversation, options: { configureStatus?: num
 async function settings(value: Record<string, unknown>) {
   const response = await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify(value) })
   expect(response.status).toBe(200)
+}
+
+async function seedBoundArchives(instance: Conversation, state: DurableObjectState) {
+  expect((await put(instance)).status).toBe(201)
+  const store = new ConversationStore(state.storage)
+  const binding = (await store.get()).workspaceRepository
+  if (!binding) throw new Error("Repository fixture was not selected")
+  const receipt: WorkspaceRepositoryReceipt = { ...binding, status: "bound", baseCommit: commit }
+  expect(await store.acknowledgeWorkspaceRepository(receipt)).toBe(true)
+  const key = await deriveWorkspaceKey(env.VAULT_MASTER_KEY ?? "", workspaceID(env))
+  const parts = { workspace: "synthetic restored workspace bytes", state: "synthetic restored harness bytes" }
+  const workspace = await encryptBytes(new TextEncoder().encode(parts.workspace), key)
+  const harness = await encryptBytes(new TextEncoder().encode(parts.state), key)
+  const prefix = `workspaces/${state.id.toString()}/repository-fixture`
+  await env.CHECKPOINTS.put(`${prefix}/workspace`, workspace, { customMetadata: { encrypted: "1" } })
+  await env.CHECKPOINTS.put(`${prefix}/state`, harness, { customMetadata: { encrypted: "1" } })
+  await store.patch({ checkpointManifest: { workspace: { key: `${prefix}/workspace`, size: workspace.byteLength, encrypted: true },
+    state: { key: `${prefix}/state`, size: harness.byteLength, encrypted: true }, createdAt: Date.now() }, containerStarts: 1 })
+  await state.storage.put("containerImageVariant", "evented")
+  return { parts, receipt, store }
 }
 
 beforeEach(async () => {
@@ -260,21 +281,7 @@ describe("opt-in workspace repository API", () => {
 
   it("restores split encrypted archives and verifies the retained binding/base despite changed defaults", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("repository-restore"), async (instance, state) => {
-      expect((await put(instance)).status).toBe(201)
-      const store = new ConversationStore(state.storage)
-      const binding = (await store.get()).workspaceRepository!
-      const receipt: WorkspaceRepositoryReceipt = { ...binding, status: "bound", baseCommit: commit }
-      expect(await store.acknowledgeWorkspaceRepository(receipt)).toBe(true)
-      const key = await deriveWorkspaceKey(env.VAULT_MASTER_KEY!, workspaceID(env))
-      const parts = { workspace: "synthetic restored workspace bytes", state: "synthetic restored harness bytes" }
-      const workspace = await encryptBytes(new TextEncoder().encode(parts.workspace), key)
-      const harness = await encryptBytes(new TextEncoder().encode(parts.state), key)
-      const prefix = `workspaces/${state.id.toString()}/repository-fixture`
-      await env.CHECKPOINTS.put(`${prefix}/workspace`, workspace, { customMetadata: { encrypted: "1" } })
-      await env.CHECKPOINTS.put(`${prefix}/state`, harness, { customMetadata: { encrypted: "1" } })
-      await store.patch({ checkpointManifest: { workspace: { key: `${prefix}/workspace`, size: workspace.byteLength, encrypted: true },
-        state: { key: `${prefix}/state`, size: harness.byteLength, encrypted: true }, createdAt: Date.now() }, containerStarts: 1 })
-      await state.storage.put("containerImageVariant", "evented")
+      const { parts, receipt, store } = await seedBoundArchives(instance, state)
       await settings({ workspaceRepo: "https://github.com/example/changed", workspaceBranch: "changed-base" })
       const runtime = installRuntime(instance)
       await internal(instance).ensureReady()
@@ -283,6 +290,61 @@ describe("opt-in workspace repository API", () => {
       expect((await store.get()).workspaceRepository).toEqual(receipt)
       expect(runtime.materializations()).toBe(0)
       expect(runtime.prompts()).toBe(0)
+    })
+  })
+
+  it.each([
+    { label: "matching", receipt: undefined, expectedStatus: 200 },
+    { label: "wrong base", receipt: "wrong-base" as const, expectedStatus: 503 },
+  ])("handles a $label restored binding for publication without starting a model turn or hold", async ({ label, receipt: restoreReceipt, expectedStatus }) => {
+    const token = `gho_${"a".repeat(36)}`
+    const saved = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+      method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
+    })
+    expect(saved.status).toBe(200)
+    await runInDurableObject(env.CONVERSATION.getByName(`repository-cold-publish-${expectedStatus}`), async (instance, state) => {
+      const { parts, receipt, store } = await seedBoundArchives(instance, state)
+      const revision = { bindingID: receipt.bindingID, base: receipt.baseCommit, commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
+      const requestID = crypto.randomUUID()
+      const github = mockWorkspacePublication({ ...receipt, token })
+      const control = vi.fn(async (request: Request) => {
+        expect(await request.json()).toEqual({ revision, token })
+        github.remote.head = revision.commit
+        return Response.json({ commit: revision.commit, pushed: true })
+      })
+      const runtime = installRuntime(instance, { receipt: restoreReceipt })
+      const getTcpPort = runtime.container.getTcpPort.bind(runtime.container)
+      runtime.container.getTcpPort = port => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        if (port !== 4001 || new URL(request.url).pathname !== "/workspace/publish-reviewed") return getTcpPort(port).fetch(request)
+        runtime.calls.push("4001 POST /workspace/publish-reviewed")
+        return control(request)
+      } })
+      try {
+        expect(runtimeCache(instance).ready).toBe(false)
+        const response = await instance.fetch(new Request("https://conversation/workspace/publish", {
+          method: "POST", body: JSON.stringify({ requestID, revision }),
+        }))
+        const result: unknown = await response.json()
+        expect(response.status, JSON.stringify(result)).toBe(expectedStatus)
+        if (label === "matching") {
+          expect(result).toMatchObject({ publication: { requestID, commit: revision.commit, pullRequest: { number: 12, draft: true } } })
+          expect(runtime.calls.indexOf("4001 POST /restore")).toBeLessThan(runtime.calls.indexOf("4001 POST /workspace/publish-reviewed"))
+          expect(control).toHaveBeenCalledTimes(1)
+        } else {
+          expect(result).toMatchObject({ code: "WORKSPACE_PUBLICATION_PENDING", requestID })
+          expect(control).not.toHaveBeenCalled()
+          expect(github.calls.every(call => call.operation === "read branch")).toBe(true)
+        }
+        expect(runtime.restores).toEqual([`workspace:${parts.workspace}`, `state:${parts.state}`])
+        expect(runtime.configured.at(-1)?.workspaceRepository).toEqual(receipt)
+        expect(runtime.materializations()).toBe(0)
+        expect(runtime.prompts()).toBe(0)
+        expect(runtime.sessions()).toBe(0)
+        const current = await store.get()
+        expect(current.turns ?? []).toEqual([])
+        expect(current.budgetReservation).toBeUndefined()
+      } finally { github.fetcher.mockRestore() }
     })
   })
 

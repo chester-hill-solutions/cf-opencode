@@ -1,0 +1,329 @@
+{
+  "schemaVersion": 2,
+  "date": "2026-12-02",
+  "result": "passed",
+  "qualification": "Real local Stow 0.4.4 native-service reservation, settlement inspection, restart recovery, and unissued-writer cancellation with durable replay and queued-editor promotion; no task VM executed.",
+  "commands": {
+    "settlementInspection": "ABOITEAU_NATIVE_WRITER_STOW=1 ABOITEAU_NATIVE_WRITER_CACHE_ROOT=/private/tmp/aboiteau-stow-044.r7i9gF ABOITEAU_NATIVE_WRITER_REPORT=/private/tmp/aboiteau-native-writer-inspection-final-20261202.json node --test bench/hybrid/storage/native-writer-inspection.test.mjs",
+    "unissuedCancellation": "ABOITEAU_NATIVE_WRITER_CANCEL_STOW=1 ABOITEAU_NATIVE_WRITER_CACHE_ROOT=/private/tmp/aboiteau-stow-044.r7i9gF ABOITEAU_NATIVE_WRITER_CANCEL_REPORT=/private/tmp/aboiteau-native-writer-cancel-final-20261202.json node --test bench/hybrid/storage/native-writer-inspection.test.mjs"
+  },
+  "rawReports": [
+    {
+      "name": "settlement-inspection",
+      "path": "/private/tmp/aboiteau-native-writer-inspection-final-20261202.json",
+      "sha256": "9cedf2f05556b98e841ed9e06cc6eb24b535d281cecc6e13e9307505bd16edb1"
+    },
+    {
+      "name": "unissued-cancellation-and-queued-editor-promotion",
+      "path": "/private/tmp/aboiteau-native-writer-cancel-final-20261202.json",
+      "sha256": "cd76207637592f1e67b8cd4e2c346b7ef8eb7790e2b5926ee7840a20f7288bc3"
+    }
+  ],
+  "previousInspectionRun": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-native-writer-inspection-final-2026-12-02.raw.json",
+      "sha256": "f1609c87f397ab6c00a955281955250ca92ed7b8570fb805536b844a822bd45b"
+    },
+    "sourceSHA256": "8ff04f82cf58449d4c6d569f61cef050024e0826454f781dbb4f7db276af52d2",
+    "requestID": "983b0282-99f3-4400-8534-eb32bab41307",
+    "candidateRevisionID": "ebdb7a33-7bb0-4318-a408-9d0f544d56c0",
+    "result": "passed"
+  },
+  "runtime": {
+    "node": "v26.3.1",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "stow": "0.4.4",
+    "binarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343"
+  },
+  "source": {
+    "sha256": "46bcfc9628b84043e212a6cbe67885692a2a06dbffcab2af6c8ebd750e719133",
+    "files": [
+      {
+        "path": "bench/hybrid/storage/native-service.mjs",
+        "sha256": "3c5c41cb00db44c797ff2c86c7f4e435f1fa2840a6af028b813d0e8aad537823"
+      },
+      {
+        "path": "bench/hybrid/storage/native-writer-inspection.test.mjs",
+        "sha256": "e0920606818bfe87d16f2ed214897ab89ecc592cf817db5fe61213f1ebf498af"
+      },
+      {
+        "path": "bench/hybrid/storage/workspace-api.mjs",
+        "sha256": "85fa619c03c634acc5ccf9de43b72aeb354858686eec2f12978adaa01b9361d2"
+      },
+      {
+        "path": "runtime/stow/workspace.mjs",
+        "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+      },
+      {
+        "path": "runtime/stow/workspace-core.mjs",
+        "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+      },
+      {
+        "path": "runtime/stow/workspace-format.mjs",
+        "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+      },
+      {
+        "path": "runtime/stow/workspace-writers.mjs",
+        "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+      }
+    ],
+    "exactMatchesCurrentCheckout": true,
+    "algorithm": "SHA-256 of file rows encoded in listed order as path + NUL + lowercase file SHA-256 + LF."
+  },
+  "process": {
+    "generations": [
+      {
+        "generation": 1,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1",
+        "capabilities": {
+          "persistent": true,
+          "multipart": true,
+          "upstream": false,
+          "conditionalWrites": true,
+          "presignedUrls": true,
+          "maxBytes": 1000000,
+          "maxMultipartUploads": 1024,
+          "maxObjects": 16,
+          "maxRequestBytes": 8388608,
+          "maxConcurrentRequests": 16
+        }
+      },
+      {
+        "generation": 2,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1",
+        "capabilities": {
+          "persistent": true,
+          "multipart": true,
+          "upstream": false,
+          "conditionalWrites": true,
+          "presignedUrls": true,
+          "maxBytes": 1000000,
+          "maxMultipartUploads": 1024,
+          "maxObjects": 16,
+          "maxRequestBytes": 8388608,
+          "maxConcurrentRequests": 16
+        }
+      },
+      {
+        "generation": 3,
+        "binaryVersion": "0.4.4",
+        "endpointHost": "127.0.0.1",
+        "capabilities": {
+          "persistent": true,
+          "multipart": true,
+          "upstream": false,
+          "conditionalWrites": true,
+          "presignedUrls": true,
+          "maxBytes": 1000000,
+          "maxMultipartUploads": 1024,
+          "maxObjects": 16,
+          "maxRequestBytes": 8388608,
+          "maxConcurrentRequests": 16
+        }
+      }
+    ],
+    "stopped": [
+      {
+        "generation": 1,
+        "code": 0,
+        "signal": null
+      },
+      {
+        "generation": 2,
+        "code": 0,
+        "signal": null
+      },
+      {
+        "generation": 3,
+        "code": 0,
+        "signal": null
+      }
+    ],
+    "samePersistentDataDirectory": true,
+    "stoppedAndRestartedTwice": true,
+    "serviceFixtureDirectory": "private disposable temp directory",
+    "machineExecutionCount": 0
+  },
+  "settlementInspection": {
+    "writer": {
+      "baseRevision": "5032c25e-3f33-497b-b394-7bc3a1fdfcc3",
+      "requestID": "7fb1a456-af0b-45f2-b7d6-7136c623548a",
+      "candidateRevisionID": "268eba74-a124-4221-b570-78beced9129d",
+      "ownerFence": 1,
+      "identitySHA256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "failureRequestID": "1ee176d6-d3c3-437a-8e99-36de0297e7a2",
+      "failureIdentitySHA256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "tryReserve": "owner",
+      "busyTryReserve": {
+        "status": "busy"
+      },
+      "headUnchangedOnBusy": true,
+      "busyWrites": 0,
+      "lostAcknowledgement": "publication committed in Stow; caller acknowledgement deliberately dropped by local wrapper",
+      "recoveryInspection": {
+        "status": "committed",
+        "revisionID": "268eba74-a124-4221-b570-78beced9129d",
+        "parentRevision": "5032c25e-3f33-497b-b394-7bc3a1fdfcc3"
+      },
+      "changedProofRefused": true,
+      "committedFiles": {
+        "README.md": {
+          "path": "README.md",
+          "data": [
+            99,
+            111,
+            109,
+            109,
+            105,
+            116,
+            116,
+            101,
+            100,
+            32,
+            110,
+            97,
+            116,
+            105,
+            118,
+            101,
+            10
+          ],
+          "executable": false,
+          "mode": 420
+        },
+        "bin/tool": {
+          "path": "bin/tool",
+          "data": [
+            0,
+            255,
+            7,
+            9
+          ],
+          "executable": true,
+          "mode": 493
+        }
+      },
+      "failureReceipt": {
+        "status": "failed",
+        "candidateRevision": "68c4d035-1ec3-457c-8e5e-d1d8603b3884",
+        "parentRevision": "268eba74-a124-4221-b570-78beced9129d",
+        "headRevision": "268eba74-a124-4221-b570-78beced9129d",
+        "identitySHA256": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "failureInspection": {
+        "status": "failed",
+        "candidateRevision": "68c4d035-1ec3-457c-8e5e-d1d8603b3884",
+        "parentRevision": "268eba74-a124-4221-b570-78beced9129d",
+        "headRevision": "268eba74-a124-4221-b570-78beced9129d",
+        "identitySHA256": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "headUnchangedAfterFailure": true,
+      "committedBytesAndModesRetained": true
+    },
+    "machineExecutionCount": 0
+  },
+  "unissuedCancellation": {
+    "service": {
+      "generations": [
+        {
+          "generation": 1,
+          "binaryVersion": "0.4.4",
+          "endpointHost": "127.0.0.1"
+        },
+        {
+          "generation": 2,
+          "binaryVersion": "0.4.4",
+          "endpointHost": "127.0.0.1"
+        },
+        {
+          "generation": 3,
+          "binaryVersion": "0.4.4",
+          "endpointHost": "127.0.0.1"
+        }
+      ],
+      "cleanStops": [
+        {
+          "generation": 1,
+          "code": 0,
+          "signal": null
+        },
+        {
+          "generation": 2,
+          "code": 0,
+          "signal": null
+        },
+        {
+          "generation": 3,
+          "code": 0,
+          "signal": null
+        }
+      ],
+      "samePersistentDataDirectory": true,
+      "restarts": 2,
+      "noVMStarts": 0
+    },
+    "owner": {
+      "jobID": "2b0bdc7c-7030-4d44-bb92-31fe090386ce",
+      "candidateRevisionID": "ad2c3879-046d-450e-bc58-e1d03638e935",
+      "baseRevision": "dca92858-1420-4474-bbaa-3232983fbb65",
+      "fence": 1,
+      "cancellation": {
+        "status": "cancelled"
+      },
+      "lostAcknowledgement": "Stow durably cancelled the owner; the local transport wrapper deliberately discarded its acknowledgement",
+      "recoveredCancellation": {
+        "status": "cancelled"
+      },
+      "delayedReserve": {
+        "status": "cancelled",
+        "settled": true
+      },
+      "queuedEditorCandidate": "ee845fa6-793d-4fa4-a1ec-bc85cc32cda4",
+      "promotedHead": "ee845fa6-793d-4fa4-a1ec-bc85cc32cda4",
+      "queuedEditorCommitted": true
+    },
+    "refusals": {
+      "foreignCandidateRefused": true,
+      "foreignOwnerPreserved": true,
+      "foreignOwnerJobID": "34255663-ca5a-4976-8612-7b966364688f",
+      "foreignOwnerFence": 4,
+      "forgedOwnerCancellationRefused": true,
+      "oldCancellationDidNotClearForeignOwner": true
+    },
+    "sourceManifest": {
+      "sha256": "46bcfc9628b84043e212a6cbe67885692a2a06dbffcab2af6c8ebd750e719133",
+      "path": [
+        "bench/hybrid/storage/native-service.mjs",
+        "bench/hybrid/storage/native-writer-inspection.test.mjs",
+        "bench/hybrid/storage/workspace-api.mjs",
+        "runtime/stow/workspace.mjs",
+        "runtime/stow/workspace-core.mjs",
+        "runtime/stow/workspace-format.mjs",
+        "runtime/stow/workspace-writers.mjs"
+      ],
+      "sharedWithSettlementReport": true
+    }
+  },
+  "namedContentRestore": {
+    "evidence": "docs/evidence/hybrid-storage-recovery-2026-12-02.json",
+    "qualification": "The named workspace object-set restore preserves the selected revision data and modes in the named target. It does not restore a running Conversation, operator grant, collector handoff, or machine execution state.",
+    "nativeToEmbedded": {
+      "restoredObjects": 6,
+      "restoredBytes": 840,
+      "exactObjectSetRestored": true
+    },
+    "embeddedToNative": {
+      "restoredObjects": 6,
+      "restoredBytes": 840,
+      "exactObjectSetRestored": true
+    }
+  },
+  "limitations": [
+    "The inspection report uses a bounded synthetic native stop witness; no guest VM or task execution ran in either standalone Stow test.",
+    "The cancellation report proves cleanup only for an unissued native reservation and queued-editor promotion. Already-issued machine/collector crash recovery is addressed separately by the public writer fixture but is not fully qualified for production.",
+    "Stow-level results do not measure Conversation usage settlement or native VM cost attribution; these remain separate qualification work."
+  ]
+}

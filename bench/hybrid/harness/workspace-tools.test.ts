@@ -1,0 +1,188 @@
+import { expect, test } from "bun:test"
+import { createWorkspaceToolsPlugin, workspaceToolNames } from "./workspace-tools"
+
+const baseRevision = "10000000-0000-4000-8000-000000000000"
+
+function durableLedger() {
+  const values = new Map<string, unknown>()
+  return {
+    async transaction<T>(callback: (transaction: {
+      get<V = unknown>(key: string): Promise<V | undefined>
+      put(key: string, value: unknown): Promise<void>
+    }) => Promise<T>): Promise<T> {
+      return callback({
+        get: async <V>(key: string) => structuredClone(values.get(key)) as V | undefined,
+        put: async (key, value) => { values.set(key, structuredClone(value)) },
+      })
+    },
+  }
+}
+
+async function registeredTools(plugin: ReturnType<typeof createWorkspaceToolsPlugin>) {
+  const tools = new Map<string, { execute(input?: unknown, context?: unknown): Promise<{ content: string }> }>()
+  await plugin.setup({
+    tool: {
+      transform: async callback => callback({ add: tool => tools.set(tool.name, tool) }),
+    },
+  })
+  return tools
+}
+
+function getTool(tools: Awaited<ReturnType<typeof registeredTools>>) {
+  const tool = tools.get(workspaceToolNames.edit)
+  if (!tool) throw new Error("workspace edit tool was not registered")
+  return tool
+}
+
+test("reconciles a lost edit acknowledgement after inspection is unavailable without repeating the effect", async () => {
+  let head = baseRevision
+  let candidate = ""
+  let editCalls = 0
+  let inspectCalls = 0
+  let ackLost = false
+  const workspace = {
+    async fetch(request: Request): Promise<Response> {
+      const operation = new URL(request.url).pathname.slice(1)
+      const payload = await request.json() as Record<string, unknown>
+      if (operation === "workspace-edit") {
+        editCalls++
+        candidate = String(payload.candidate)
+        head = candidate
+        ackLost = true
+        return new Response("acknowledgement lost", { status: 503 })
+      }
+      if (operation === "workspace-inspect") {
+        inspectCalls++
+        if (inspectCalls === 1) return new Response("inspection unavailable", { status: 503 })
+        return Response.json({ observed: {
+          status: "committed", revisionID: payload.revisionID,
+          parentRevision: payload.parentRevision, headRevision: head, writes: 0,
+        } })
+      }
+      throw new Error(`unexpected workspace request ${operation}`)
+    },
+  }
+  const ledger = durableLedger()
+  const options = { workspace, ledger, operationID: async () => "reservation-fixed" }
+  const call = { sessionID: "ses-fixed", messageID: "msg-fixed", id: "call-fixed" }
+  const input = {
+    expectedRevision: baseRevision,
+    edits: [{ path: "src/index.ts", text: "repaired bytes" }],
+  }
+
+  const firstTools = await registeredTools(createWorkspaceToolsPlugin(options))
+  const first = JSON.parse((await getTool(firstTools).execute(input, call)).content)
+  expect(first).toMatchObject({ status: "unknown", parentRevision: baseRevision })
+  expect(ackLost).toBe(true)
+  expect(editCalls).toBe(1)
+  expect(inspectCalls).toBe(1)
+
+  // A replacement host reuses durable intent but performs read-only inspection.
+  const restartedTools = await registeredTools(createWorkspaceToolsPlugin(options))
+  const recovered = JSON.parse((await getTool(restartedTools).execute(input, call)).content)
+  expect(recovered).toEqual({ status: "committed", revisionID: candidate, parentRevision: baseRevision })
+  expect(inspectCalls).toBe(2)
+  expect(editCalls).toBe(1)
+
+  const replayed = JSON.parse((await getTool(restartedTools).execute(input, call)).content)
+  expect(replayed).toEqual(recovered)
+  expect(editCalls).toBe(1)
+  await expect(getTool(restartedTools).execute({
+    expectedRevision: baseRevision,
+    edits: [{ path: "src/index.ts", text: "changed input" }],
+  }, call)).rejects.toThrow("identity was reused with different input")
+  expect(editCalls).toBe(1)
+})
+
+test("caches a proven conflict only from a zero-write inspection receipt", async () => {
+  let head = baseRevision
+  let candidate = ""
+  let editCalls = 0
+  let inspectCalls = 0
+  const workspace = {
+    async fetch(request: Request): Promise<Response> {
+      const operation = new URL(request.url).pathname.slice(1)
+      const payload = await request.json() as Record<string, unknown>
+      if (operation === "workspace-edit") {
+        editCalls++
+        candidate = String(payload.candidate)
+        head = "20000000-0000-4000-8000-000000000000"
+        return new Response("lost response", { status: 503 })
+      }
+      if (operation === "workspace-inspect") {
+        inspectCalls++
+        if (inspectCalls === 1) return new Response("inspection unavailable", { status: 503 })
+        return Response.json({ observed: {
+          status: "conflict", candidateRevision: payload.revisionID,
+          parentRevision: payload.parentRevision,
+          headRevision: inspectCalls === 2 ? "unknown" : head,
+          writes: inspectCalls === 3 ? 1 : 0,
+        } })
+      }
+      throw new Error(`unexpected workspace request ${operation}`)
+    },
+  }
+  const options = { workspace, ledger: durableLedger(), operationID: async () => "reservation-conflict" }
+  const call = { sessionID: "ses-conflict", messageID: "msg-conflict", id: "call-conflict" }
+  const input = { expectedRevision: baseRevision, edits: [{ path: "src/index.ts", text: "losing candidate" }] }
+  const tools = await registeredTools(createWorkspaceToolsPlugin(options))
+  const first = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(first.status).toBe("unknown")
+
+  const unproven = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(unproven).toMatchObject({ status: "unknown", candidateRevision: candidate, parentRevision: baseRevision })
+  expect(inspectCalls).toBe(2)
+
+  const writeClaim = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(writeClaim.status).toBe("unknown")
+  expect(inspectCalls).toBe(3)
+
+  const conflict = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(conflict).toEqual({ status: "conflict", candidateRevision: candidate, parentRevision: baseRevision, headRevision: head })
+  expect(inspectCalls).toBe(4)
+  expect(editCalls).toBe(1)
+
+  const cached = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(cached).toEqual(conflict)
+  expect(inspectCalls).toBe(4)
+  expect(editCalls).toBe(1)
+})
+
+test("another bounded program observes a queued edit through host replacement without resubmission", async () => {
+  const calls: string[] = []
+  const newer = "20000000-0000-4000-8000-000000000000"
+  let released = false
+  let operation = "reservation-owner"
+  const options = { ledger: durableLedger(), operationID: async () => operation, workspace: {
+    async fetch(request: Request) {
+      const name = new URL(request.url).pathname.slice(1)
+      const payload = await request.json() as Record<string, unknown>
+      calls.push(name)
+      const inspecting = name === "workspace-inspect"
+      return Response.json({ observed: { status: released ? "conflict" : "queued",
+        parentRevision: baseRevision, headRevision: released ? newer : baseRevision,
+        candidateRevision: inspecting ? payload.revisionID : payload.candidate, ...(inspecting ? { writes: 0 } : {}),
+      } })
+    },
+  } }
+  const first = await registeredTools(createWorkspaceToolsPlugin(options))
+  const context = { sessionID: "session-owner", messageID: "first", id: "create" }
+  const input = { expectedRevision: baseRevision, edits: [{ path: "src/index.ts", text: "second writer" }] }
+  const queued = JSON.parse((await getTool(first).execute(input, context)).content)
+  expect(queued.status).toBe("queued")
+  const restarted = await registeredTools(createWorkspaceToolsPlugin(options))
+  const observer = restarted.get(workspaceToolNames.editResult)
+  if (!observer) throw new Error("workspace edit result tool was not registered")
+  const handle = { candidateRevision: queued.candidateRevision }
+  const later = { ...context, messageID: "later", id: "observe" }
+  await expect(observer.execute(handle, { ...later, sessionID: "different-session" })).rejects.toThrow("No edit receipt")
+  operation = "different-operation"
+  await expect(observer.execute(handle, later)).rejects.toThrow("No edit receipt")
+  operation = "reservation-owner"
+  expect(JSON.parse((await observer.execute(handle, later)).content)).toEqual(queued)
+  released = true
+  const result = JSON.parse((await observer.execute(handle, later)).content)
+  expect(result).toEqual({ ...queued, status: "conflict", headRevision: newer })
+  expect(JSON.parse((await getTool(restarted).execute(input, context)).content)).toEqual(result)
+  expect(calls).toEqual(["workspace-edit", "workspace-inspect", "workspace-inspect"])
+})

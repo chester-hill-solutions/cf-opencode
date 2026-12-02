@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { archiveKeyId } from "../src/vault"
-import { archiveKeyRing, archiveMetadata, configuredMasters, selectArchiveKey } from "../src/conversation/archive-keys"
+import { archiveMetadata } from "../src/archive-metadata"
+import { archiveKeyRing, configuredMasters, selectArchiveKey } from "../src/conversation/archive-keys"
 
 /**
  * Rotation must be possible without orphaning retained archives. Archives record

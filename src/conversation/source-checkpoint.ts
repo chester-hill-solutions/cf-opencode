@@ -1,4 +1,4 @@
-import { archiveMetadata } from "./archive-keys"
+import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import { readBoundedResponseBytes } from "../http-json"
 import type { ContainerPort } from "../opencode"

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256 } from "../src/workspace-check"
+import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256, type WorkspaceCheckMachineExecution } from "../src/workspace-check"
 import { checkBinding, checkRequest } from "./fixtures/workspace-check"
 
 test("check requests strictly bind bounded argv, full object ID, image and idempotency identity", async () => {
@@ -28,5 +28,16 @@ test("local receipt validator never upgrades incomplete cleanup or relabels prov
   const log = { sha256: "a".repeat(64), bytes: 0, capturedBytes: 0, truncated: false }
   const receipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding: checkBinding, treeOID: "b".repeat(40), sourceSHA256: "c".repeat(64), platform: "linux/amd64", startedAt: 10, finishedAt: 20, outcome: "passed", exitCode: 0, cleanupConfirmed: true, freshness: { before: "matched", after: "matched" }, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: log, stderr: log } }
   expect(parseWorkspaceCheckLocalReceipt(receipt).outcome).toBe("passed")
+  expect(parseWorkspaceCheckLocalReceipt(receipt).machineExecution).toBeUndefined()
+  const machineExecution: WorkspaceCheckMachineExecution = { state: "measured", startedAt: 10, stoppedAt: 20, machineIdentitySHA256: "e".repeat(64), receiptSHA256: "f".repeat(64) }
+  expect(parseWorkspaceCheckLocalReceipt({ ...receipt, machineExecution }).machineExecution).toEqual(machineExecution)
+  const notStarted: WorkspaceCheckMachineExecution = { state: "not_started", machineIdentitySHA256: "e".repeat(64) }
+  expect(parseWorkspaceCheckLocalReceipt({ ...receipt, outcome: "not_run", exitCode: null, freshness: { before: "unknown", after: "unknown" }, machineExecution: notStarted }).machineExecution).toEqual(notStarted)
+  for (const machine of [
+    { ...machineExecution, startedAt: -1 },
+    { ...machineExecution, stoppedAt: 1021 },
+    { ...machineExecution, receiptSHA256: "bad" },
+    { state: "not_started", machineIdentitySHA256: "e".repeat(64), extra: true },
+  ]) expect(() => parseWorkspaceCheckLocalReceipt({ ...receipt, machineExecution: machine })).toThrow()
   for (const input of [{ ...receipt, provenance: "server" }, { ...receipt, exitCode: 1 }, { ...receipt, cleanupConfirmed: false }, { ...receipt, baselineChecks: "passed" }, { ...receipt, testOrConfigChanges: "none" }, { ...receipt, finishedAt: 9 }, { ...receipt, logs: { stdout: { ...log, bytes: 1 }, stderr: log } }]) expect(() => parseWorkspaceCheckLocalReceipt(input)).toThrow()
 })

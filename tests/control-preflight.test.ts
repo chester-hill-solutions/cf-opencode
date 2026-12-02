@@ -19,7 +19,7 @@ async function controlFixture(inspector?: string) {
   for (const file of [
     "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
     "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
-    "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/harness-feedback-contract.ts",
+    "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts",
     "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts",
     "src/repository-inspection.ts",
   ]) {
@@ -126,6 +126,23 @@ async function controlFixture(inspector?: string) {
 }
 
 describe("control workspace preflight", () => {
+  test("requires the versioned reviewed publication endpoint and refuses unprepared checkouts", async () => {
+    const fixture = await controlFixture()
+    const revision = { bindingID: "12345678-1234-4123-8123-123456789abc", base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
+    const input = { revision, token: `gho_${"a".repeat(36)}` }
+    const route = "/workspace/publish-reviewed"
+    try {
+      expect((await fixture.request(route, "POST", false, input)).status).toBe(401)
+      expect((await fixture.request("/workspace/publish", "POST", true, input)).status).toBe(404)
+      expect((await fixture.request(route)).status).toBe(405)
+      const refused = await fixture.request(route, "POST", true, input)
+      expect(refused.status).toBe(409)
+      expect(await refused.json()).toEqual({ code: "WORKSPACE_PUBLICATION_STALE" })
+      expect(readdirSync(fixture.workspace)).toEqual([])
+      expect(readdirSync(fixture.state)).toEqual([])
+    } finally { await fixture.close() }
+  })
+
   test("check head/source endpoints authenticate and refuse unprepared workspaces without creating state", async () => {
     const fixture = await controlFixture()
     const workspaceRepository = { schemaVersion: 1, bindingID: "12345678-1234-4123-8123-123456789abc", repository: "https://github.com/example/snapshot", baseBranch: "main", workingBranch: "aboiteau/check", status: "bound", baseCommit: "a".repeat(40) }

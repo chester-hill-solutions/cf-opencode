@@ -11,10 +11,12 @@ import {
 } from "../workspace-repository"
 import { LEGACY_ALARM_MIGRATION_KEY, isFreshLegacyAlarmMigration } from "./job-state"
 import { isWorkspaceLifecycleMetadata } from "../workspace-profile"
+import { isRetainedPublicationMetadata } from "./workspace-publish"
+import { isEmbeddedSessionOwnerMetadata } from "./session-owner"
 
 type RepositoryDefaults = Pick<HarnessSettings, "workspaceRepo" | "workspaceBranch">
 type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepository">
-type RepositoryStorage = Pick<DurableObjectStorage, "list">
+interface RepositoryStorage { list(): Promise<Map<string, unknown>> }
 
 export interface WorkspaceRepositoryRouteOptions {
   store: RepositoryStore
@@ -90,7 +92,7 @@ function isTombstoneKey(key: string): boolean {
 }
 
 function isAllowedStorageMetadata(key: string, value: unknown): boolean {
-  return key === "state" || isWorkspaceLifecycleMetadata(key, value) ||
+  return key === "state" || isEmbeddedSessionOwnerMetadata(key, value) || isWorkspaceLifecycleMetadata(key, value) || isRetainedPublicationMetadata(key, value) ||
     (key === "conversationJobEpoch" && Number.isSafeInteger(value) && (value as number) > 0) ||
     (key === LEGACY_ALARM_MIGRATION_KEY && isFreshLegacyAlarmMigration(value))
 }

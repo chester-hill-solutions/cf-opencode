@@ -198,9 +198,9 @@ Set `MCP_ENABLED=1` to expose the caller contract as a stateless MCP server at
 connector can be revoked without breaking the HTTP API.
 
 Tools: `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`.
-`submit` returns a turn immediately — MCP clients time out long before a coding
-turn finishes — and `wait` polls for at most 45 seconds. Every tool takes the
-conversation key explicitly and returns the same payload as the HTTP route.
+`submit` returns a turn immediately and includes its browser link in `workURL`
+when available. Opening the link requires access to the deployment. `wait`
+polls for at most 45 seconds. Every tool takes the conversation key explicitly.
 
 ```sh
 claude mcp add --transport http cf-opencode https://<worker>/mcp \
@@ -218,8 +218,10 @@ only the public HTTP surface; set `CF_OPENCODE_URL` and `API_TOKEN`.
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
 bun run cli -- submit --conversation demo --file ./work-order.md --model opencode/deepseek-v4.1-flash --key review-1
+bun run cli -- submit --conversation demo --issue https://github.com/OWNER/REPO/issues/123 --key issue-123
 bun run cli -- turns  --conversation demo
 bun run cli -- wait   --conversation demo --turn turn_…
+bun run cli -- link   --conversation demo --turn turn_…
 bun run cli -- read   --conversation demo --turn turn_…
 bun run cli -- cancel --conversation demo --turn turn_…
 bun run cli -- questions --conversation demo
@@ -227,11 +229,22 @@ bun run cli -- answer --conversation demo --question <id> --decision once
 ```
 
 Output is JSON on stdout; a contract error exits non-zero with its status and code.
-Submit exactly one of `--text` and `--file`. `--model` applies to a new queued
-turn. That turn's receipt records the requested model and the model applied
-before dispatch. An unavailable model fails the queued turn before inference.
-An existing key replays the same work order and model. To choose a different
-model after a failure, submit with a new key.
+Submit exactly one of `--text`, `--file`, and `--issue`. Issue input requires
+the [GitHub CLI](https://cli.github.com/) authenticated for `github.com` with
+access to the issue. Aboiteau receives the issue title, body and canonical URL
+as the work order. Repository routing follows the conversation's explicit
+binding.
+
+`--model` applies to a new queued turn. That turn's receipt records the
+requested model and the model applied before dispatch. An unavailable model
+fails the queued turn before inference. An existing key replays the same work
+order and model. If the issue changes between attempts, reusing its key can
+return `idempotency_conflict`. Use a new key to submit the edited issue as new
+work or to choose a different model after a failure.
+
+`link` verifies the exact turn and prints its Work URL. Another authorized
+browser can open the link, connect to the deployment, and read the selected
+turn after it leaves the recent list.
 
 ### Browser workspace
 
@@ -431,11 +444,10 @@ Git/package egress remain gated in R1-7a/R1-7.
 
 ## Roadmap
 
-The single canonical plan — product direction, current gate status, the ordered
-next-step queue and acceptance criteria — is [docs/roadmap.md](docs/roadmap.md).
-Every other file under `docs/plans/` and `docs/design/` is evidence, design input,
-research or an operational reference; none of them schedules work. Operating notes
-(deploy, health, first turn, failures, rollback) are in
+The [Aboiteau master plan](docs/roadmap.md) owns product direction, release gates
+and acceptance criteria. Start with the [ordered work queue](docs/roadmap.md#current-product-sequence).
+The [document index](docs/roadmap.md#document-index) links supporting designs
+and evidence. Operating notes (deploy, health, first turn, failures, rollback) are in
 [docs/runbook.md](docs/runbook.md); the test layers are in
 [docs/testing.md](docs/testing.md).
 

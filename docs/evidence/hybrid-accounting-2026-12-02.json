@@ -1,0 +1,171 @@
+{
+  "schemaVersion": 3,
+  "accounting": {
+    "initial": {
+      "stage": "ack-dropped",
+      "instance": "941fa6b5-d8ea-48e6-9b5d-143d50c7418d",
+      "receipt": {
+        "operationId": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "session": "ses_root",
+        "accepted": true
+      },
+      "result": {
+        "operationId": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "session": "ses_root",
+        "status": "done",
+        "text": "alpha-7:beta-11"
+      },
+      "droppedError": "usage report was rejected: 503",
+      "reservationID": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+      "date": "2026-12-02",
+      "turnID": "turn-a203536f-130d-42da-94bb-79ccb3a599b8",
+      "reservation": {
+        "reservationID": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "dispatched": true,
+        "date": "2026-12-02"
+      },
+      "usageError": "usage report was rejected: 503",
+      "today": {
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "reservedUSD": 0.1,
+        "admittedUSD": 0.1,
+        "input": 10,
+        "output": 1,
+        "conversations": 1,
+        "historicalUsageUnreconciled": false,
+        "unknownReconciliationCount": 0
+      },
+      "modelCalls": 2,
+      "syntheticAlpha": 1,
+      "syntheticBeta": 1,
+      "nativeBinding": false
+    },
+    "reconciled": {
+      "stage": "reconciled",
+      "instance": "4987bd4f-5424-4203-8b10-fbc2bae06070",
+      "operationId": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+      "result": {
+        "operationId": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "session": "ses_root",
+        "status": "done",
+        "text": "alpha-7:beta-11"
+      },
+      "turnID": "turn-a203536f-130d-42da-94bb-79ccb3a599b8",
+      "terminal": {
+        "sessionID": "ses_root",
+        "assistantMessageID": "msg_23524f74e001iWrWRf2ikP9ZKg",
+        "seq": 18
+      },
+      "execution": {
+        "sessionID": "ses_root",
+        "startedSeq": 2,
+        "terminalSeq": 19,
+        "latestStepSeq": 18,
+        "latestStepAt": 1796187944796,
+        "terminalOutcome": "succeeded"
+      },
+      "reservationBeforeRelease": {
+        "reservationID": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "dispatched": true,
+        "date": "2026-12-02"
+      },
+      "reservationAfterRelease": null,
+      "retirement": {
+        "conversationID": "a3c190fb2cc81a454a286ba3fc4ea84fadf4fd21cbf51e915a945cccddaedd86",
+        "reservationID": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "date": "2026-12-02",
+        "reason": "released",
+        "retiredAt": 1796187974727,
+        "released": true
+      },
+      "usageRows": [
+        {
+          "date": "2026-12-02",
+          "costUSD": 0,
+          "input": 20,
+          "output": 2,
+          "sourced": true,
+          "updatedAt": 1796187974725
+        }
+      ],
+      "accountingSnapshot": {
+        "conversationID": "a3c190fb2cc81a454a286ba3fc4ea84fadf4fd21cbf51e915a945cccddaedd86",
+        "sessionID": "ses_root",
+        "reservationID": "b923293f-4530-46d5-bea3-d5ecd7af01c2",
+        "originDate": null,
+        "snapshotID": "d5f4d16c060b4e1acc18416101f6a19eda855a191ce408fca1c2226c569fbe3e",
+        "hold": null,
+        "sessionSources": [
+          {
+            "sourceID": "evt_23524f745001GRu7Qi1QJx3X7u",
+            "date": "2026-12-02",
+            "costUSD": 0,
+            "input": 10,
+            "output": 1,
+            "assistantMessageID": "msg_23524f71c001mm5ZBcopO5Wur1",
+            "sourceKind": "native"
+          },
+          {
+            "sourceID": "evt_23524f75c001F5fYp2INTMuzc7",
+            "date": "2026-12-02",
+            "costUSD": 0,
+            "input": 10,
+            "output": 1,
+            "assistantMessageID": "msg_23524f74e001iWrWRf2ikP9ZKg",
+            "sourceKind": "native"
+          }
+        ],
+        "ledgerRows": [
+          {
+            "date": "2026-12-02",
+            "costUSD": 0,
+            "input": 20,
+            "output": 2,
+            "sourced": true,
+            "updatedAt": 1796187974725
+          }
+        ],
+        "projectedDayBasis": {
+          "basis": "historical_origin_date_attribution",
+          "date": null,
+          "actualUSD": 0,
+          "reservedUSD": 0,
+          "attributedUSD": 0
+        },
+        "currentBudgetBasis": {
+          "date": "2026-12-02",
+          "actualUSD": 0,
+          "reservedUSD": 0,
+          "budgetUSD": 0,
+          "admittedUSD": 0,
+          "remainingUSD": null,
+          "blockers": []
+        },
+        "existingReceipt": null,
+        "blockers": [
+          "additional_or_legacy_holds_present",
+          "matching_reservation_missing_or_malformed"
+        ],
+        "observedActualBlockers": [
+          "existing_positive_session_source"
+        ]
+      },
+      "today": {
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "reservedUSD": 0,
+        "admittedUSD": 0,
+        "input": 20,
+        "output": 2,
+        "conversations": 1,
+        "historicalUsageUnreconciled": false,
+        "unknownReconciliationCount": 0
+      },
+      "modelCalls": 2,
+      "syntheticAlpha": 1,
+      "syntheticBeta": 1,
+      "nativeBinding": false
+    }
+  }
+}
