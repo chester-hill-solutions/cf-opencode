@@ -129,10 +129,11 @@ leave a stale socket, which the next start replaces only when it refuses.
 
 **Version pin.** Pin the image by digest, not `:latest`. Build `crab-mcp` from
 the same commit as the image with
-`cargo build --release -p crab-mcp --locked`; it reports `0.1.0` today and has
-no published release asset. The discovery `protocol_version` is `1`; `crab-mcp`
-relays it without enforcing it. The upstream contract is
-[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
+`cargo build --release -p crab-mcp --locked`, or take the private
+`crab-mcp-0.1.0-linux-amd64.tar.gz` release asset; both report `0.1.0` today
+and carry the same tool contract. The discovery `protocol_version` is `1`;
+`crab-mcp` relays it without enforcing it. The upstream contract is
+[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/ec3c33f4/rust/crab-headless/INTEGRATION.md).
 
 ## Principles
 

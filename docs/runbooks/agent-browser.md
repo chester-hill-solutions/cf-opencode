@@ -22,8 +22,14 @@ implemented yet.
 
   This token is for the image registry only. It cannot check out the private
   `crab-browser` source; that needs a separate contents-read token.
+
+  Pinned build (`sha-ec3c33f`, 2026-12-02):
+
+  ```sh
+  ghcr.io/chester-hill-solutions/crab-headless@sha256:519b825d48a61b4a1c4b097e703bd75a97269048b928d8c94dfc6aad462b70ad
+  ```
 - `crab-mcp` built for the image platform. The image workflow builds it from
-  `480efa31`; locally:
+  `ec3c33f4`; locally:
 
   ```sh
   bash scripts/build-crab-mcp.sh /path/to/crab-browser
@@ -48,7 +54,7 @@ implemented yet.
 ```sh
 export CRAB_BROWSER_HOST_ROOT=/var/lib/aboiteau/browser
 bun scripts/browser-host.ts up task-123 \
-  --image ghcr.io/chester-hill-solutions/crab-headless@sha256:... \
+  --image ghcr.io/chester-hill-solutions/crab-headless@sha256:519b825d48a61b4a1c4b097e703bd75a97269048b928d8c94dfc6aad462b70ad \
   --print-env
 ```
 
@@ -139,4 +145,4 @@ curl -s -H "Authorization: Bearer $CONTROL_TOKEN" \
 ```
 
 The upstream contract and local receipt are in
-[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
+[`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/ec3c33f4/rust/crab-headless/INTEGRATION.md).
