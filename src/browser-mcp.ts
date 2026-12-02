@@ -21,11 +21,55 @@ export const BROWSER_MCP_ENV = [
   "CRAB_BROWSER_TOKEN_FILE",
 ] as const
 
+/**
+ * Inputs for the `cloudflared access tcp` client the control server starts
+ * when the browser is reached through a tunnel instead of a shared directory.
+ * The control server turns them into the four attachment values above.
+ */
+export const BROWSER_TUNNEL_ENV = [
+  "CRAB_BROWSER_TUNNEL_HOSTNAME",
+  "CRAB_BROWSER_TUNNEL_PORT",
+  "CRAB_BROWSER_ACCESS_CLIENT_ID",
+  "CRAB_BROWSER_ACCESS_CLIENT_SECRET",
+  "CRAB_BROWSER_TCP_TOKEN",
+] as const
+
+/** Everything the container must receive to attach a browser; unset names are absent. */
+export const BROWSER_CONTAINER_ENV = [
+  "CRAB_BROWSER_ENABLED",
+  "CRAB_BROWSER_REQUIRED",
+  "CRAB_BROWSER_MODE",
+  "CRAB_BROWSER_MCP",
+  "CRAB_BROWSER_SUPPORT_DIR",
+  "CRAB_BROWSER_TCP",
+  "CRAB_BROWSER_TOKEN_FILE",
+  ...BROWSER_TUNNEL_ENV,
+] as const
+
+export type BrowserContainerSource = Partial<Record<(typeof BROWSER_CONTAINER_ENV)[number], string | undefined>>
+
 export type BrowserMcpEnvironment = Record<string, string | undefined>
 
 /** A configured binary is enough to load the plugin; the plugin then validates the mode. */
 export function browserMcpConfigured(env: BrowserMcpEnvironment): boolean {
   return (env.CRAB_BROWSER_MCP?.length ?? 0) > 0
+}
+
+/**
+ * Start the container with the browser configuration it needs, and nothing
+ * else. The tunnel values are inputs for the control server; it replaces them
+ * with the derived attachment values before OpenCode starts.
+ */
+export function browserContainerEnvironment(source: BrowserContainerSource): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const name of BROWSER_CONTAINER_ENV) {
+    const value = source[name]
+    if (value !== undefined && value !== "") env[name] = value
+  }
+  if (env.CRAB_BROWSER_ENABLED === "1" && env.CRAB_BROWSER_TUNNEL_HOSTNAME && !env.CRAB_BROWSER_MCP) {
+    env.CRAB_BROWSER_MCP = "/usr/local/bin/crab-mcp"
+  }
+  return env
 }
 
 /**

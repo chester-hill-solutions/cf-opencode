@@ -58,6 +58,25 @@ MCP server entry and `crab-mcp` connects to that instance:
 | `CRAB_BROWSER_TCP` | `host:port` of a remote browser's authenticated bridge |
 | `CRAB_BROWSER_TOKEN_FILE` | `0600` token file for `CRAB_BROWSER_TCP` |
 
+**Tunnel transport.** When the harness cannot share a directory with the
+browser — Cloudflare Containers, or any host without a usable bind mount — set
+`CRAB_BROWSER_TUNNEL_HOSTNAME`. The control server then runs `cloudflared
+access tcp` on loopback and derives `CRAB_BROWSER_TCP` and
+`CRAB_BROWSER_TOKEN_FILE` itself, so the operator never writes a socket path.
+The image carries a pinned `cloudflared`; the browser bridge still checks its own
+token.
+
+| Variable | Meaning |
+|---|---|
+| `CRAB_BROWSER_TUNNEL_HOSTNAME` | Access-protected hostname routed to the browser's TCP bridge |
+| `CRAB_BROWSER_TUNNEL_PORT` | loopback port for the local proxy; default `18765` |
+| `CRAB_BROWSER_ACCESS_CLIENT_ID`, `CRAB_BROWSER_ACCESS_CLIENT_SECRET` | Access service token, set together |
+| `CRAB_BROWSER_TCP_TOKEN` | browser bridge token, written to a `0600` file |
+
+The Worker forwards exactly these names into the container. The control server
+deletes the bridge token and the Access secret from its own environment once the
+proxy is up, so an agent shell cannot inherit them.
+
 Set either the support directory or the TCP pair, never both. The token itself
 never enters the OpenCode environment; the agent's shell tools inherit that
 environment, so only the file path is forwarded. Without `CRAB_BROWSER_MCP` the

@@ -35,7 +35,7 @@ import { createOperatorNativeCheckGrants, connectOperatorNativeChecks, nativeChe
 import { postCodeChat } from "./code-chat"
 import { handleIssueWork, isIssueWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
-import { feedbackContainerEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
+import { containerStartupEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
@@ -242,7 +242,7 @@ export class Conversation extends DurableObject<Env> {
         EVENTED_FRESH_CONVERSATIONS: this.env.EVENTED_FRESH_CONVERSATIONS,
         CONTAINER_INSTANCE_PROFILE: this.env.CONTAINER_INSTANCE_PROFILE,
       }),
-      startupEnvironment: () => feedbackContainerEnvironment(this.env, this.key, this.controlPlane.cachedToken),
+      startupEnvironment: () => containerStartupEnvironment(this.env, this.key, this.controlPlane.cachedToken),
       count: (name) => this.count(name),
     })
     this.leases = new ConversationLease({

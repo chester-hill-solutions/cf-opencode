@@ -12,6 +12,7 @@
 #   base image       — Bun 1.4.5 pinned by manifest-list digest
 #   @opencode/server — locked to the client contract the Worker is built against
 #   Stow binaries    — npm v0.4.4 platform packages with fixed SHA-512 integrity
+#   cloudflared      — v2026.11.2 release binary with fixed SHA-256 integrity
 #
 # OpenCode's event-persistent server is installed as an isolated, locked runtime
 # package. The control plane remains in the root Bun application.
@@ -43,6 +44,22 @@ RUN set -eu; \
     tar -xOf "$archive" package/bin/stow-s3 > /usr/local/bin/stow-s3; \
     chmod 0755 /usr/local/bin/stow-s3; \
     rm "$archive"
+
+# The tunnel client for an externally hosted browser. It is a static binary;
+# the digest pin is the supply-chain check, since GitHub serves the asset.
+ARG CLOUDFLARED_VERSION=2026.11.2
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) digest=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf ;; \
+      arm64) digest=04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281 ;; \
+      *) echo "unsupported cloudflared architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
+      --output /usr/local/bin/cloudflared; \
+    printf '%s  %s\n' "$digest" /usr/local/bin/cloudflared | sha256sum --check --strict; \
+    chmod 0755 /usr/local/bin/cloudflared; \
+    /usr/local/bin/cloudflared --version | grep -q "version ${CLOUDFLARED_VERSION}"
 
 WORKDIR /app
 # The pinned crab-mcp bridge is built before the image by
