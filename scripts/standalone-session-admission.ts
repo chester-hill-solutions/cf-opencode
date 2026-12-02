@@ -379,6 +379,8 @@ export async function openStandaloneSessionAdmission(
       await sessionJobs.acknowledge(due.kind, due.token)
       return false
     }
+    // Stale-admission recovery belongs to a dispatcher, not to observation.
+    if (due.kind === "recovery:wake" && !(await store.get()).budgetReservation?.dispatched) return false
     const progressed = await observe()
     if (progressed) await sessionJobs.acknowledge(due.kind, due.token)
     else if (due.kind === "turn:observe") await sessionJobs.observe(Date.now() + OBSERVE_RETRY_MS, due.payload)

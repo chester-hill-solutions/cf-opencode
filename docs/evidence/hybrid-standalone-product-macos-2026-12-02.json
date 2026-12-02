@@ -54,8 +54,8 @@
     "editReceiptAndHandleRecoveredAfterBothServerStops": true
   },
   "conversation": {
-    "sessionID": "ses_dc8215b73ffeyMJ6zm5TVgkaex",
-    "completedAssistantMessageID": "msg_237dea56a001hBsTN7KB8Sn46J",
+    "sessionID": "ses_dc81b204fffe8XmjBbmdo7Mw7u",
+    "completedAssistantMessageID": "msg_237e4e090001m1OgAUysbxioSI",
     "completionEventPersisted": true,
     "completionMessageSurvivedRestart": true,
     "codeModeCalls": [
@@ -66,17 +66,17 @@
       "workspace_read_file"
     ],
     "admissionReplay": {
-      "turnID": "turn_8d21be86-3af0-4fcd-8bc5-4754b77d5325",
-      "sessionID": "ses_dc8215b73ffeyMJ6zm5TVgkaex",
-      "operationID": "8221700c-905c-4aed-b3e6-dd9919141e4e",
+      "turnID": "turn_47f13d60-eaf8-42c6-accf-f4fcfa66af95",
+      "sessionID": "ses_dc81b204fffe8XmjBbmdo7Mw7u",
+      "operationID": "61f23c15-1513-409a-8fd6-7391f8eeb9bd",
       "promptIDs": [
-        "msg_8221700c-905c-4aed-b3e6-dd9919141e4e"
+        "msg_61f23c15-1513-409a-8fd6-7391f8eeb9bd"
       ],
       "durableTurns": 1,
       "replayed": true
     },
     "settlement": {
-      "turnID": "turn_8d21be86-3af0-4fcd-8bc5-4754b77d5325",
+      "turnID": "turn_47f13d60-eaf8-42c6-accf-f4fcfa66af95",
       "lostUsageAcknowledgement": true,
       "automaticWakeProcessing": true,
       "sourceRows": 2,
@@ -88,18 +88,18 @@
     }
   },
   "workspace": {
-    "baseRevision": "4d35d3ce-68b3-4ae4-8123-0ac20fef24b4",
-    "editedRevision": "3d4fa5fa-5281-42e0-a8b7-09992bd12e8e",
-    "revisionAfterRestart": "3d4fa5fa-5281-42e0-a8b7-09992bd12e8e",
+    "baseRevision": "2e520e28-d22c-417c-9baf-940a9eefa68d",
+    "editedRevision": "18c8b51c-02e8-4a52-8d43-061887e8290d",
+    "revisionAfterRestart": "18c8b51c-02e8-4a52-8d43-061887e8290d",
     "baseReadAfterRestartSHA256": "d5bb59585a8cadbbc44b3bdefca8d6cde0b257ff75cfb80e110cb4b25ce6649c",
     "editedReadAfterRestartSHA256": "5b9767f0f202358c19675a00ece45f40340da7d256eeb9afa31a780e8d2133a8",
     "editReceipt": {
-      "operationID": "8221700c-905c-4aed-b3e6-dd9919141e4e",
-      "sessionID": "ses_dc8215b73ffeyMJ6zm5TVgkaex",
-      "messageID": "msg_237dea4bd001IduadnzIMVgVf3",
-      "callID": "call_237dea519001s0ixk4qB32xQ9G",
-      "candidateRevision": "3d4fa5fa-5281-42e0-a8b7-09992bd12e8e",
-      "expectedRevision": "4d35d3ce-68b3-4ae4-8123-0ac20fef24b4",
+      "operationID": "61f23c15-1513-409a-8fd6-7391f8eeb9bd",
+      "sessionID": "ses_dc81b204fffe8XmjBbmdo7Mw7u",
+      "messageID": "msg_237e4e019001kqlDjEiQ0eiPDO",
+      "callID": "call_237e4e0580019hDWAkV4h4Ev5w",
+      "candidateRevision": "18c8b51c-02e8-4a52-8d43-061887e8290d",
+      "expectedRevision": "2e520e28-d22c-417c-9baf-940a9eefa68d",
       "status": "committed",
       "handleMatches": true
     }
@@ -123,7 +123,7 @@
     "scripts/managed-stow.ts": "aab64466768dd2c8e34d515f4dba0521c35e674cf64945a0492f89e8ca30c6ad",
     "scripts/managed-workspace-routes.ts": "5025e474de3bb513f3ab625a0587f0e134b404c8b873598c638bab9f17fa0d17",
     "scripts/standalone-conversation-storage.ts": "2c21d6ddaeefa1e5ef13f0efce6105914f86563c39c4140aef8b7f3c7e95946e",
-    "scripts/standalone-session-admission.ts": "2f195043878a8a8c57cc86238a9f7cbcf9cb38ce594727893c6aaf442211cc16",
+    "scripts/standalone-session-admission.ts": "c6593ac66a26793c3c0b892c0f35739985e4c3883bc6cddbb18dcd292f621b2d",
     "scripts/standalone-session-jobs.ts": "3e5cd25c7704ff42fea4523861059ffa699aaf3ec168a96115a87184e1e77c4d",
     "scripts/standalone-session-observer.ts": "73e31f848e0336e4f32e12dda97f3734950805263cc245b420121dd2867ccf10",
     "scripts/standalone-session-routes.ts": "56fcfefac8c258834da212e49a2dcb38f931af6d6699eaf657362c10c38b8c33",

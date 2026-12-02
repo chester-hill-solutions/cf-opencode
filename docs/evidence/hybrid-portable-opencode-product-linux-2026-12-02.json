@@ -39,7 +39,7 @@
   "invocation": {
     "archiveSHA256": "43dc71817674839e585d05be5a5d6161e75884fc4abcd658d03e9a1fcff9eef8",
     "dependencyDirectory": "/private/tmp/opencode-linux-deps-7j4mS6",
-    "containerID": "d7146c7e4c920f2340c3b52fad5d1a5f648f6837787ca550369e2ccaae0459d4",
+    "containerID": "3f0360731bb031c0945f4366af434b8260391d5c6799243f14ea2dade7fae984",
     "containerCleanupConfirmed": true,
     "command": "bun verify-portable-container.mjs PINNED_STOW_ARCHIVE.tgz FROZEN_LINUX_DEPENDENCY_DIR --product"
   },
@@ -60,8 +60,8 @@
   "fingerprints": {
     "runnerSHA256": "a561afd0e55a9420a06d797487497dcfcd5e4718d7f4194faadffe873cadd11b",
     "guestDriverSHA256": "88ad4f79bbc7e7fe576d380d6c79d9a7f9bdd03c033f6c56bbc2ad6130773650",
-    "sourceTreeSHA256": "29768f3e29c627f7327f973896974657dbf93af44ce1a1c683688e0687415fd3",
-    "sourceManifestSHA256": "725208fb0a3e64425458b404003aa01d29dbada92e572e5d7b4e26d8425d74b8",
+    "sourceTreeSHA256": "88c611370f0a74d93841d75f5666a78ccaa8ebae4a28cc1edfa2f1f42275f9a2",
+    "sourceManifestSHA256": "bad18bd5683f7eb21d8ded25ac5d67747c7656395b65602b49ddebffa3d49335",
     "dependencyTreeSHA256": "885d9a7a3c47e37c8a5b4b822781a7c91a04b6a2fd79e1e7dd191e2da8f4f6c5",
     "runtimePackageJSONSHA256": "0eba52cb95beae1faccef2197c301ee9b526c05cba677169c7ea7ca47652f22a",
     "runtimeBunLockSHA256": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
@@ -140,8 +140,8 @@
       "editReceiptAndHandleRecoveredAfterBothServerStops": true
     },
     "conversation": {
-      "sessionID": "ses_dc8205c7affejPQQgLgMRRL3w0",
-      "completedAssistantMessageID": "msg_237dfa57b001riGQhdpMzfACuc",
+      "sessionID": "ses_dc81a36aeffemOHYNeKU54vNdF",
+      "completedAssistantMessageID": "msg_237e5cac5001rD2okattQDByv9",
       "completionEventPersisted": true,
       "completionMessageSurvivedRestart": true,
       "codeModeCalls": [
@@ -152,17 +152,17 @@
         "workspace_read_file"
       ],
       "admissionReplay": {
-        "turnID": "turn_ac76ed41-cad0-4309-ad02-a1d38424aa0a",
-        "sessionID": "ses_dc8205c7affejPQQgLgMRRL3w0",
-        "operationID": "3133e305-483d-423f-be17-53d7e6a1912e",
+        "turnID": "turn_2faa4659-b73d-4fe2-91d1-16c8455c0f8b",
+        "sessionID": "ses_dc81a36aeffemOHYNeKU54vNdF",
+        "operationID": "5f503f18-6dc3-43e2-b135-f1c63dc5774c",
         "promptIDs": [
-          "msg_3133e305-483d-423f-be17-53d7e6a1912e"
+          "msg_5f503f18-6dc3-43e2-b135-f1c63dc5774c"
         ],
         "durableTurns": 1,
         "replayed": true
       },
       "settlement": {
-        "turnID": "turn_ac76ed41-cad0-4309-ad02-a1d38424aa0a",
+        "turnID": "turn_2faa4659-b73d-4fe2-91d1-16c8455c0f8b",
         "lostUsageAcknowledgement": true,
         "automaticWakeProcessing": true,
         "sourceRows": 2,
@@ -174,18 +174,18 @@
       }
     },
     "workspace": {
-      "baseRevision": "1d4efde9-5787-4a9b-89f0-fe93e72e9d5a",
-      "editedRevision": "971048d8-8628-4933-b1df-ef6235b96655",
-      "revisionAfterRestart": "971048d8-8628-4933-b1df-ef6235b96655",
+      "baseRevision": "ab454eda-33d0-490f-8287-d8655dd580c9",
+      "editedRevision": "877c5537-3eb7-4e1e-8036-ac52b54ec7b8",
+      "revisionAfterRestart": "877c5537-3eb7-4e1e-8036-ac52b54ec7b8",
       "baseReadAfterRestartSHA256": "d5bb59585a8cadbbc44b3bdefca8d6cde0b257ff75cfb80e110cb4b25ce6649c",
       "editedReadAfterRestartSHA256": "5b9767f0f202358c19675a00ece45f40340da7d256eeb9afa31a780e8d2133a8",
       "editReceipt": {
-        "operationID": "3133e305-483d-423f-be17-53d7e6a1912e",
-        "sessionID": "ses_dc8205c7affejPQQgLgMRRL3w0",
-        "messageID": "msg_237dfa441001EFwd8RsM8Osvxy",
-        "callID": "call_237dfa51e001bWo4MdvyUc1HaO",
-        "candidateRevision": "971048d8-8628-4933-b1df-ef6235b96655",
-        "expectedRevision": "1d4efde9-5787-4a9b-89f0-fe93e72e9d5a",
+        "operationID": "5f503f18-6dc3-43e2-b135-f1c63dc5774c",
+        "sessionID": "ses_dc81a36aeffemOHYNeKU54vNdF",
+        "messageID": "msg_237e5c9b4001HGr3T9N9nNR3cm",
+        "callID": "call_237e5ca6c0016N7xZHxB6sT2KV",
+        "candidateRevision": "877c5537-3eb7-4e1e-8036-ac52b54ec7b8",
+        "expectedRevision": "ab454eda-33d0-490f-8287-d8655dd580c9",
         "status": "committed",
         "handleMatches": true
       }
@@ -209,7 +209,7 @@
       "scripts/managed-stow.ts": "aab64466768dd2c8e34d515f4dba0521c35e674cf64945a0492f89e8ca30c6ad",
       "scripts/managed-workspace-routes.ts": "5025e474de3bb513f3ab625a0587f0e134b404c8b873598c638bab9f17fa0d17",
       "scripts/standalone-conversation-storage.ts": "2c21d6ddaeefa1e5ef13f0efce6105914f86563c39c4140aef8b7f3c7e95946e",
-      "scripts/standalone-session-admission.ts": "2f195043878a8a8c57cc86238a9f7cbcf9cb38ce594727893c6aaf442211cc16",
+      "scripts/standalone-session-admission.ts": "c6593ac66a26793c3c0b892c0f35739985e4c3883bc6cddbb18dcd292f621b2d",
       "scripts/standalone-session-jobs.ts": "3e5cd25c7704ff42fea4523861059ffa699aaf3ec168a96115a87184e1e77c4d",
       "scripts/standalone-session-observer.ts": "73e31f848e0336e4f32e12dda97f3734950805263cc245b420121dd2867ccf10",
       "scripts/standalone-session-routes.ts": "56fcfefac8c258834da212e49a2dcb38f931af6d6699eaf657362c10c38b8c33",
@@ -425,10 +425,10 @@
   "portableQualification": {
     "verifiedInputs": {
       "source": {
-        "sha256": "29768f3e29c627f7327f973896974657dbf93af44ce1a1c683688e0687415fd3",
+        "sha256": "88c611370f0a74d93841d75f5666a78ccaa8ebae4a28cc1edfa2f1f42275f9a2",
         "files": 229,
         "symlinks": 1,
-        "bytes": 2011829
+        "bytes": 2012011
       },
       "dependencies": {
         "sha256": "885d9a7a3c47e37c8a5b4b822781a7c91a04b6a2fd79e1e7dd191e2da8f4f6c5",
@@ -449,5 +449,5 @@
       "probeExitCode": 0
     }
   },
-  "containerOutputSHA256": "674d48b18d52f15413cf77a8c0f35c789be5be45eb9cc019472527757bca6a5a"
+  "containerOutputSHA256": "91109fd001e7a47d33b47ea2f39e492525d61ac3d73482f6a2937bd22ed09c77"
 }
