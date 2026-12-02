@@ -121,21 +121,30 @@ provider's fixed host, and returns the response with the value redacted.
 - The provider catalog fixes the host and the auth style. A caller cannot
   choose another host, an absolute URL, a redirect, `Authorization` or
   `Cookie`; only `Accept` and `Content-Type` pass through.
+- The host also fixes the operations: reads (`GET`) within the credential's own
+  provider permissions, plus a short named list of writes. For Resend that is
+  `POST /emails`, `/emails/batch` and `/emails/{id}/cancel`; for Cloudflare,
+  writes under `/client/v4/zones/`; for GitHub, `POST`/`PUT`/`PATCH` under
+  `/repos/` with no `DELETE`. Everything else is refused with `403` before the
+  credential is read. `src/credential-operations.ts` is the table.
 - Methods are `GET`, `POST`, `PUT`, `PATCH` and `DELETE`. Responses are capped
   at 64 KiB, requests at 256 KiB, and the outbound call at 15 seconds.
 - The response body is redacted before the agent sees it. The credential is
   never logged, returned or placed in the container.
 
-The broker core is host-neutral: it takes the provider catalog, a
-`provider:<id>:<field>` read port and `fetch`. The Cloudflare adapter is
-`src/settings-credentials.ts`; the standalone adapter is
+The broker core is host-neutral: it takes the provider catalog, an operation
+policy, a `provider:<id>:<field>` read port and `fetch`. The Cloudflare adapter
+is `src/settings-credentials.ts`; the standalone adapter is
 `runtime/opencode/secret-request/broker.ts`, which reads the local vault. The
 standalone tool is registered when the credential catalog is installed; the
 local secret page still works without it.
 
-This is provider-level use, not a per-request scope: a caller with the
-capability can hit any path on the provider's host with the credential's own
-permissions. Method/path scopes and OAuth2 are the next policy layer.
+The scope is per request, not per credential: the policy names methods and
+path patterns, so a read-only use cannot become a delete and an email key
+cannot become a key-management tool. It does not carve a single credential into
+separate grants — rotating or narrowing that belongs to the provider's own
+token permissions and to the operation table. OAuth2, renewal and the native
+exposure/egress matrix remain open.
 
 ## Security properties
 

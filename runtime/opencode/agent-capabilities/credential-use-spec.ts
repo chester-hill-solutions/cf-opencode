@@ -33,7 +33,7 @@ export function credentialUseRequest(input: CredentialUseInput) {
 export function credentialUseSpec(execute: (input: CredentialUseInput) => Promise<string>) {
   return {
     name: "use_credential",
-    description: "Call a provider API with a stored provider credential. The credential is attached by the host and never shown. Providers: resend, cloudflare, github. Request it first with request_credential using namespace provider and the same provider id; the path must stay on the provider's fixed host. Returns the provider's status and body.",
+    description: "Call a provider API with a stored provider credential. The credential is attached by the host and never shown. Providers: resend, cloudflare, github. Request it first with request_credential using namespace provider and the same provider id. The path must stay on the provider's fixed host, and only operations the host permits are accepted (reads, plus named writes; a refused operation returns 403). Returns the provider's status and body.",
     options: { codemode: false },
     input: Schema.Struct({
       provider: Schema.String.check(Schema.isMaxLength(64)),

@@ -36,4 +36,13 @@ describe("standalone credential broker", () => {
     await expect(tool.execute({ provider: "nope", path: "/" })).rejects.toThrow("provider is not supported")
     expect(called).toBe(0)
   })
+
+  test("applies the same operation policy as the hosted broker", async () => {
+    let called = 0
+    const fetcher = async () => { called += 1; return Response.json({}) }
+    const tool = credentialTool(local({ "provider:github:token": "github_pat_secret_789" }), fetcher)
+    await expect(tool.execute({ provider: "github", method: "DELETE", path: "/repos/o/r" }))
+      .rejects.toThrow("is not allowed for this provider")
+    expect(called).toBe(0)
+  })
 })

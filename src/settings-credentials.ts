@@ -1,6 +1,7 @@
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import type { Vault } from "@chester-hill-solutions/vault/core"
 import { credentialUseResponse } from "./credential-broker"
+import { credentialOperations } from "./credential-operations"
 
 /** The Settings-side credential-use route. The value never leaves this object. */
 export async function credentialUse(request: Request, vault: Vault | Response, workspaceId: string): Promise<Response> {
@@ -17,6 +18,7 @@ export async function credentialUse(request: Request, vault: Vault | Response, w
   }
   return credentialUseResponse(value, {
     catalog: Object.values(providerCredentialCatalog),
+    operations: credentialOperations,
     read: (key) => vault.getSecret(workspaceId, key),
     fetch: (input, init) => fetch(input, init),
   })
