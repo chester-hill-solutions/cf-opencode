@@ -6,8 +6,9 @@ harness, and attach through the `CRAB_BROWSER_*` values. The browser is an
 optional capability; a conversation without one behaves exactly as before.
 
 This is the standalone path. Cloudflare Containers have no shared host
-filesystem and no inbound port, so they need a tunnel or sidecar that is not
-implemented yet.
+filesystem and no inbound port, so a deployed harness reaches the browser
+through an outbound tunnel instead; see [Cloudflare or a remote
+harness](#cloudflare-or-a-remote-harness).
 
 ## Prerequisites
 
@@ -87,6 +88,36 @@ bun scripts/browser-host.ts up task-123 --image ... \
 origins only. It is the operator's approval for unattended access; there is no
 per-action prompt inside headless mode. Proxies must not carry inline
 credentials.
+
+## Cloudflare or a remote harness
+
+A harness that cannot share a directory uses the tunnel. The image already
+contains a pinned `cloudflared`; the browser host needs no inbound port.
+
+On the browser host, run one tunnel per conversation and route its hostname to
+the bridge:
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /etc/cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: browser-task-123.example.com
+    service: tcp://127.0.0.1:18765
+  - service: http_status:404
+```
+
+Protect that hostname with an Access application whose policy admits only a
+service token. Then give the Worker the tunnel inputs: the vars
+`CRAB_BROWSER_ENABLED=1`, `CRAB_BROWSER_TUNNEL_HOSTNAME`,
+`CRAB_BROWSER_ACCESS_CLIENT_ID` and, when not default, `CRAB_BROWSER_TUNNEL_PORT`;
+the secrets `CRAB_BROWSER_ACCESS_CLIENT_SECRET` and `CRAB_BROWSER_TCP_TOKEN`. Set
+them with `cf`, not `wrangler`. `CRAB_BROWSER_REQUIRED=1` is still an admission
+gate: leave it unset when a missing browser should only degrade the toolset.
+
+A tunnel ingress routes a hostname, not a port, so each conversation needs its
+own hostname (or its own tunnel). The control server writes the bridge token to
+a `0600` file, starts the proxy, and removes both secrets from its environment
+before OpenCode starts.
 
 ## Security boundary
 

@@ -1,4 +1,5 @@
 import { agentToolEnvironment } from "./agent-tool-config"
+import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp"
 import { KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
@@ -56,8 +57,14 @@ export function feedbackRuntimeEnvironment(env: FeedbackEnv, key: string | undef
   return feedbackToolEnvironment(env, key)
 }
 
-export function feedbackContainerEnvironment(env: FeedbackEnv, key: string | undefined, controlToken: string | undefined) {
-  return { ...feedbackRuntimeEnvironment(env, key), ...agentToolEnvironment(env, key, controlToken), ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}) }
+/** Everything the conversation container needs at start: feedback tools and an optional browser. */
+export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerSource, key: string | undefined, controlToken: string | undefined) {
+  return {
+    ...feedbackRuntimeEnvironment(env, key),
+    ...agentToolEnvironment(env, key, controlToken),
+    ...browserContainerEnvironment(env),
+    ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}),
+  }
 }
 
 function feedbackToolEnvironment(env: FeedbackEnv, key: string | undefined): Record<string, string> {

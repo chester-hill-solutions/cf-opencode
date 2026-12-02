@@ -59,6 +59,7 @@ import {
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
 import { browserMcpEnvironment } from "./src/browser-mcp"
+import { BROWSER_TUNNEL_ENV, browserTunnelFromEnv, startBrowserTunnel, type BrowserTunnel } from "./src/browser-tunnel"
 import {
   browserAttachmentConfig,
   browserAttachmentEnv,
@@ -118,6 +119,7 @@ let opencodeEventPersistence = false
 let stow: ReturnType<typeof spawn> | undefined
 let stowReadiness: WorkspaceReadiness | undefined
 let browserAttachment: BrowserAttachmentState = { enabled: false, ready: false, reason: "disabled" }
+let browserTunnel: BrowserTunnel | undefined
 let workspaceIdentity: WorkspaceIdentity | undefined
 let opencodePassword = ""
 const runLifecycle = createLifecycleGate()
@@ -736,8 +738,46 @@ async function ensureBrowserAttachment(): Promise<void> {
     }
     return
   }
+  if (!(await ensureBrowserTunnel())) return
   const config = parseBrowserAttachment()
   if (config) await attachBrowser(config)
+}
+
+/**
+ * A tunnel replaces the direct endpoint: `cloudflared access tcp` opens a
+ * loopback port and the attachment uses it. The service-token secrets and the
+ * browser token are cleared from this process once they are consumed, so the
+ * agent never inherits them.
+ */
+async function ensureBrowserTunnel(): Promise<boolean> {
+  if (browserTunnel) return true
+  let spec
+  try {
+    spec = browserTunnelFromEnv(process.env)
+  } catch (error) {
+    return tunnelUnavailable(error)
+  }
+  if (!spec) return true
+  try {
+    browserTunnel = await startBrowserTunnel(spec)
+    process.env.CRAB_BROWSER_TCP = `127.0.0.1:${spec.port}`
+    process.env.CRAB_BROWSER_TOKEN_FILE = spec.tokenFile
+    process.once("exit", () => browserTunnel?.stop())
+    logEvent("browser.tunnel", { hostname: spec.hostname, port: spec.port })
+  } catch (error) {
+    return tunnelUnavailable(error)
+  } finally {
+    for (const name of BROWSER_TUNNEL_ENV) delete process.env[name]
+  }
+  return true
+}
+
+function tunnelUnavailable(error: unknown): false {
+  const reason = error instanceof Error ? error.message : String(error)
+  setBrowserUnavailable(reason)
+  if (process.env.CRAB_BROWSER_REQUIRED === "1") throw error
+  logEvent("browser.unavailable", { reason })
+  return false
 }
 
 function parseBrowserAttachment(): BrowserAttachmentConfig | undefined {
