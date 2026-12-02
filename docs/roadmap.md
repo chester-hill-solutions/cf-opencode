@@ -1241,8 +1241,11 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
   entering model context. The hosted form now accepts arbitrary text fields
   (API key, username and password, account ID and token), writes secret fields
   to the Settings vault and returns `vault:<key>` receipts; Slack refuses the
-  answer and points to Work. This is still a local/hosted intake slice, not the
-  scoped use broker; renewal and the native exposure/egress matrix remain open. Extend it with
+  answer and points to Work. `use_credential` now attaches catalog provider
+  credentials server-side in the Settings Durable Object and returns only the
+  provider's redacted response. This is provider-level use, not a per-request
+  method/path scope; OAuth2, renewal and the native exposure/egress matrix
+  remain open. Extend it with
   renewal/expiry, restore, Git/package access and current-runtime synthetic
   exposure/egress probes. Local guardrails must not defer this work. Retain
   default-deny networking, credential-free repository execution and archives,
