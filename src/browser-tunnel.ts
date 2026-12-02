@@ -128,11 +128,18 @@ export async function startBrowserTunnel(
 
 async function waitForPort(port: number, waitMs: number, probe: (port: number) => Promise<boolean>): Promise<boolean> {
   const deadline = Date.now() + waitMs
-  for (;;) {
-    if (await probe(port)) return true
-    if (Date.now() >= deadline) return false
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
+  return waitForPortInner(port, deadline, probe)
+}
+
+async function waitForPortInner(
+  port: number,
+  deadline: number,
+  probe: (port: number) => Promise<boolean>,
+): Promise<boolean> {
+  if (Date.now() >= deadline) return false
+  if (await probe(port)) return true
+  await new Promise(resolve => setTimeout(resolve, 100))
+  return waitForPortInner(port, deadline, probe)
 }
 
 function probePort(port: number): Promise<boolean> {
