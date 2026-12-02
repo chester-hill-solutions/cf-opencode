@@ -77,7 +77,7 @@ import { workspacePreflightRoute } from "./conversation/workspace-preflight-rout
 import { ConversationFinalReplies } from "./conversation/final-replies"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
-import { readCredential } from "./credential-read"
+import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
 import { ConversationAutomations, isAutomationRead, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope } from "./conversation/automations"
@@ -230,7 +230,7 @@ export class Conversation extends DurableObject<Env> {
       withWarmClient: this.host.warm,
       withAdmissionLock: (task) => this.admissions.withLock(task),
       hasPendingRuntimeUpgrade: () => this.runtimeUpgrades.hasPending(),
-      scheduleObservation: (at, payload) => this.scheduler.schedule("turn:observe", at, payload),
+      scheduleObservation: (at, payload) => this.scheduler.schedule("turn:observe", at, payload), writeSecret: (key, value) => writeCredential(this.env, key, value),
     })
     this.images = new ConversationImages({
       storage: ctx.storage,

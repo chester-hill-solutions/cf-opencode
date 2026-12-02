@@ -71,6 +71,36 @@ public route to answer before returning, because a new route can reset while the
 bridge applies it. The first tunnel on a machine can still take up to a minute
 to issue its certificate.
 
+## Hosted credential requests
+
+The hosted product uses the same idea without a tunnel. The agent calls
+`request_credential` to get a form spec, then asks its normal form tool. The
+request names its target and can carry any text fields: an API key alone, a
+username and password, an account ID and token, or another shape.
+
+```json
+{
+  "target": "resend",
+  "namespace": "provider",
+  "fields": [
+    { "key": "apiKey", "label": "Resend API key", "secret": true }
+  ]
+}
+```
+
+- Secret fields get the key `secret:<provider|connection|credential>:<target>:<field>`.
+  The control plane writes those values to the Settings vault and replies to
+  the form with `vault:<key>`; the agent never receives the value.
+- Non-secret fields (a username, an account ID) pass through unchanged.
+- Only namespaced vault keys are accepted. A form cannot overwrite an
+  account-level record such as `github.token`.
+- Work renders a secret field as a password input and shows the target, field
+  labels and instructions. Slack refuses a credential answer and points the
+  user to Work.
+- The agent uses the receipt through the existing credential path or the
+  scoped broker once that lands. The form flow itself only stores the
+  credential; it does not grant a use.
+
 ## Security properties
 
 - The request id and form token are independent 256-bit values. The link is

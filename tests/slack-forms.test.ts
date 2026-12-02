@@ -157,3 +157,24 @@ describe("describeAnswer", () => {
     expect(describeAnswer({ repo: "callcaster" }, chooseRepo.fields)).toBe("Repository: `callcaster`")
   })
 })
+
+const credential: Form = {
+  id: "frm_secret",
+  sessionID: "ses_1",
+  title: "Connect Resend",
+  fields: [
+    { key: "username", type: "string", title: "Username" },
+    { key: "secret:provider:resend:apiKey", type: "string", title: "Resend API key", required: true },
+  ],
+}
+
+describe("credential requests in Slack", () => {
+  test("hides the vault key and points the answer to Work", () => {
+    const out = describeForm(credential)
+    expect(out).toContain("Resend API key")
+    expect(out).toContain("secret — enter in Work")
+    expect(out).not.toContain("secret:provider")
+    expect(answerHint(credential)).toContain("Open Work")
+    expect(formButtons(credential)).toEqual([])
+  })
+})

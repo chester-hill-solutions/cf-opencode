@@ -2,13 +2,18 @@ import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
+import type { Form } from "../src/slack-forms"
 import type { makeClient } from "../src/opencode"
 
 type Client = ReturnType<typeof makeClient>
 
 function makeControlPlane(
   runtime: DurableObjectState,
-  options: { pendingUpgrade?: () => Promise<boolean>; upstreamCalls?: { count: number } } = {},
+  options: {
+    pendingUpgrade?: () => Promise<boolean>
+    upstreamCalls?: { count: number }
+    writeSecret?: (key: string, value: string) => Promise<void>
+  } = {},
 ) {
   const upstreamCalls = options.upstreamCalls ?? { count: 0 }
   const store = new ConversationStore(runtime.storage)
@@ -26,6 +31,7 @@ function makeControlPlane(
       withAdmissionLock: async <T>(task: () => Promise<T>) => task(),
       hasPendingRuntimeUpgrade: options.pendingUpgrade ?? (async () => false),
       scheduleObservation: async () => {},
+      writeSecret: options.writeSecret ?? (async () => {}),
     }),
   }
 }
@@ -110,5 +116,116 @@ describe("ConversationControlPlane", () => {
     expect(result.unknown).toEqual({ status: 404, body: { ok: false, error: "unknown request" } })
     expect(result.stale).toEqual({ status: 409, body: { error: "stale question or wrong channel" } })
     expect(result.calls).toBe(0)
+  })
+})
+
+
+describe("credential requests", () => {
+  const secretForm = {
+    id: "form-secret",
+    sessionID: "ses_q",
+    title: "Connect Resend",
+    state: { status: "pending" },
+    fields: [{ key: "secret:provider:resend:apiKey", type: "string", title: "Resend API key", required: true }],
+  } as unknown as Form
+
+  function client(replies: Array<Record<string, unknown>>, form: Form = secretForm): Client {
+    return {
+      permission: { list: async () => [], reply: async () => {} },
+      session: {
+        form: {
+          list: async () => [{ id: form.id }],
+          get: async () => form,
+          reply: async ({ answer }: { answer: Record<string, unknown> }) => { replies.push(answer) },
+          cancel: async () => {},
+        },
+      },
+    } as unknown as Client
+  }
+
+  function controlPlaneFor(
+    runtime: DurableObjectState,
+    upstream: Client,
+    writes: Array<[string, string]>,
+  ) {
+    return new ConversationControlPlane({
+      storage: runtime.storage,
+      store: new ConversationStore(runtime.storage),
+      withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(upstream),
+      withWarmClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(upstream),
+      withAdmissionLock: async <T>(task: () => Promise<T>) => task(),
+      hasPendingRuntimeUpgrade: async () => false,
+      scheduleObservation: async () => {},
+      writeSecret: async (key, value) => { writes.push([key, value]) },
+    })
+  }
+
+  it("writes a secret answer and replies with a vault reference", async () => {
+    const stub = env.CONVERSATION.getByName("control-plane:secret-seal")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const writes: Array<[string, string]> = []
+      const replies: Array<Record<string, unknown>> = []
+      await runtime.storage.put("state", { phase: "running", sessionID: "ses_q", turnID: "turn_1", pending: {} })
+      await controlPlaneFor(runtime, client(replies), writes).replyToForm(
+        "ses_q",
+        "form-secret",
+        { "secret:provider:resend:apiKey": "re_secret_value" },
+        "turn_1",
+      )
+      return { writes, replies }
+    })
+
+    expect(result.writes).toEqual([["provider:resend:apiKey", "re_secret_value"]])
+    expect(result.replies).toEqual([{ "secret:provider:resend:apiKey": "vault:provider:resend:apiKey" }])
+    expect(JSON.stringify(result.replies)).not.toContain("re_secret_value")
+  })
+
+  it("refuses an account-level key without writing or replying", async () => {
+    const stub = env.CONVERSATION.getByName("control-plane:secret-invalid-key")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const writes: Array<[string, string]> = []
+      const replies: Array<Record<string, unknown>> = []
+      const invalid = {
+        ...secretForm,
+        fields: [{ key: "secret:github.token", type: "string", required: true }],
+      } as unknown as Form
+      await runtime.storage.put("state", { phase: "running", sessionID: "ses_q", turnID: "turn_1", pending: {} })
+      const control = controlPlaneFor(runtime, client(replies, invalid), writes)
+      let error = ""
+      try {
+        await control.replyToForm("ses_q", "form-secret", { "secret:github.token": "ghp_value" }, "turn_1")
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message : "failed"
+      }
+      return { writes, replies, error }
+    })
+
+    expect(result.writes).toEqual([])
+    expect(result.replies).toEqual([])
+    expect(result.error).toContain("invalid vault key")
+  })
+
+  it("refuses a secret answer from Slack", async () => {
+    const stub = env.CONVERSATION.getByName("control-plane:secret-slack")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const replies: Array<Record<string, unknown>> = []
+      await runtime.storage.put("state", {
+        phase: "running", sessionID: "ses_q", turnID: "turn_1", pending: {},
+        slack: { channel: "C_CURRENT" },
+      })
+      const control = controlPlaneFor(runtime, client(replies), [])
+      const response = await control.onSlackForm({
+        sessionID: "ses_q",
+        formID: "form-secret",
+        channel: "C_CURRENT",
+        field: "secret:provider:resend:apiKey",
+        value: "re_secret_value",
+      })
+      return { status: response.status, body: await response.json(), replies }
+    })
+
+    expect(result.status).toBe(409)
+    expect(result.body).toEqual({ error: "credential_request_requires_work" })
+    expect(result.replies).toEqual([])
   })
 })

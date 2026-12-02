@@ -39,3 +39,23 @@ export async function readCredential(
     return undefined
   }
 }
+
+/**
+ * Write one credential into the Settings vault.
+ *
+ * The value is sent in the request body to the Durable Object and is never
+ * logged here. A failed write says which key and status, never the value.
+ */
+export async function writeCredential(
+  env: Pick<Env, "SETTINGS">,
+  key: string,
+  value: string,
+): Promise<void> {
+  const response = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+    method: "POST",
+    body: JSON.stringify({ key, value }),
+  })
+  if (response.ok) return
+  logEvent("credential.write.failed", { key, status: response.status })
+  throw new Error("The vault did not accept the credential.")
+}

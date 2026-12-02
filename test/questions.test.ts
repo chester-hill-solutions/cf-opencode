@@ -82,6 +82,7 @@ function controlPlane(runtime: DurableObjectState, client: Client, hooks: {
     },
     hasPendingRuntimeUpgrade: async () => false,
     scheduleObservation: async () => {},
+    writeSecret: async () => {},
   })
 }
 

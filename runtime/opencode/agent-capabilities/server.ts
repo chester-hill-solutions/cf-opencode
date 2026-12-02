@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
+import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
 
 const TRIAGE_FILE = ".issue-triage/triage.json"
 const ISSUE_FILE = ".issue-triage/issue.json"
@@ -10,6 +11,12 @@ const SHORT = 8 * 1024
 
 type Reply = { status: number; body: unknown }
 type Target = { origin: string; token: string; conversation: string }
+
+function credentialNamespace(value: string | undefined): CredentialNamespace | undefined {
+  if (value === undefined) return undefined
+  if (value === "provider" || value === "connection" || value === "credential") return value
+  throw new Error("Credential namespace must be provider, connection or credential.")
+}
 
 async function post(target: Target, path: string, body: unknown, timeout: number): Promise<Reply> {
   const response = await fetch(`${target.origin}/api/agent/${path}`, {
@@ -96,6 +103,68 @@ async function publishAction(target: Target, input: { title?: string; body?: str
   return publishMessage(reply)
 }
 
+interface CredentialToolInput {
+  target: string
+  displayName?: string
+  namespace?: string
+  instructions?: string
+  fields: ReadonlyArray<{
+    key: string
+    label: string
+    secret?: boolean
+    required?: boolean
+    placeholder?: string
+    description?: string
+  }>
+}
+
+function credentialRequestTool() {
+  return {
+        name: "request_credential",
+        description: "Describe a credential the user should enter in Work. Returns the title, description and fields for the form tool. Secret fields are stored in the vault and returned as vault:<key>; never ask for the value in chat.",
+        options: { codemode: false },
+        input: Schema.Struct({
+          target: Schema.String.check(Schema.isMaxLength(64)),
+          displayName: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+          namespace: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(32))),
+          instructions: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1_000))),
+          fields: Schema.Array(Schema.Struct({
+            key: Schema.String.check(Schema.isMaxLength(64)),
+            label: Schema.String.check(Schema.isMaxLength(100)),
+            secret: Schema.optionalKey(Schema.Boolean),
+            required: Schema.optionalKey(Schema.Boolean),
+            placeholder: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(100))),
+            description: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(300))),
+          })),
+        }),
+        output: Schema.Struct({
+          title: Schema.String,
+          description: Schema.String,
+          fields: Schema.Array(Schema.Struct({
+            key: Schema.String,
+            title: Schema.String,
+            type: Schema.String,
+            required: Schema.Boolean,
+            description: Schema.optionalKey(Schema.String),
+            placeholder: Schema.optionalKey(Schema.String),
+          })),
+          vaultKeys: Schema.Array(Schema.String),
+          message: Schema.String,
+        }),
+    execute: async (input: CredentialToolInput) => {
+          const namespace = credentialNamespace(input.namespace)
+          const spec = buildCredentialForm({
+            target: input.target,
+            ...(input.displayName ? { displayName: input.displayName } : {}),
+            ...(namespace ? { namespace } : {}),
+            ...(input.instructions ? { instructions: input.instructions } : {}),
+            fields: input.fields,
+          })
+          return { output: spec, content: `${spec.message}\n\n${JSON.stringify(spec.fields, null, 2)}` }
+        },
+      }
+}
+
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
@@ -155,6 +224,9 @@ export default Plugin.define({
           return { output: { message }, content: message }
         },
       })
+
+
+      tools.add(credentialRequestTool())
 
       tools.add({
         name: "publish_workspace",

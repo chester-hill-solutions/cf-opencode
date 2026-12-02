@@ -1,14 +1,20 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import type { QuestionField } from "../../src/questions"
-import type { FormValue } from "../../src/slack-forms"
+import { isSecretField, type FormValue } from "../../src/slack-forms"
 
 type Choice = { value: string; label: string }
 type SetValue = (value: FormValue | undefined) => void
 type FieldProps = { field: QuestionField; value: FormValue | undefined; change: SetValue }
 
 const booleanChoices = [{ value: "true", label: "Yes" }, { value: "false", label: "No" }]
+function baseLabel(field: QuestionField): string {
+  if (field.title) return field.title
+  if (isSecretField(field)) return field.key.split(":").pop() ?? field.key
+  return field.key
+}
+
 const displayLabel = (field: QuestionField) =>
-  field.required ? `${field.title ?? field.key} (required)` : (field.title ?? field.key)
+  field.required ? `${baseLabel(field)} (required)` : baseLabel(field)
 
 function FieldDescription({ id, field }: { id: string; field: QuestionField }) {
   return field.description ? <p id={id} className="connection-note">{field.description}</p> : null
@@ -103,30 +109,57 @@ function numberConstraints(field: QuestionField) {
   }
 }
 
-function TextOrNumberField({ field, value, change }: FieldProps) {
+function FieldFrame({ field, children }: {
+  field: QuestionField
+  children: (id: string, describedBy: string | undefined) => ReactNode
+}) {
   const id = useId()
-  const description = field.description ? `${id}-description` : undefined
-  const choices = field.options ?? []
-  const number = field.type === "number" || field.type === "integer"
+  const describedBy = field.description ? `${id}-description` : undefined
   return (
     <div className="question-field">
       <label htmlFor={id}>{displayLabel(field)}</label>
       <FieldDescription id={`${id}-description`} field={field} />
-      {number ? (
-        <input id={id} className="question-input" type="number" value={String(value ?? "")}
-          aria-describedby={description} required={field.required} {...numberConstraints(field)}
-          onChange={(event) => change(event.target.value === "" ? undefined : event.target.valueAsNumber)} />
-      ) : (
-        <input id={id} className="question-input" value={String(value ?? "")}
-          aria-describedby={description} required={field.required} placeholder={field.placeholder}
-          minLength={field.minLength} maxLength={field.maxLength}
-          list={choices.length ? `${id}-choices` : undefined}
-          onChange={(event) => change(event.target.value === "" ? undefined : event.target.value)} />
-      )}
+      {children(id, describedBy)}
+    </div>
+  )
+}
+
+function NumberField({ field, value, change }: FieldProps) {
+  return (
+    <FieldFrame field={field}>{(id, describedBy) => (
+      <input id={id} className="question-input" type="number" value={String(value ?? "")}
+        aria-describedby={describedBy} required={field.required} {...numberConstraints(field)}
+        onChange={(event) => change(event.target.value === "" ? undefined : event.target.valueAsNumber)} />
+    )}</FieldFrame>
+  )
+}
+
+function SecretField({ field, value, change }: FieldProps) {
+  return (
+    <FieldFrame field={field}>{(id, describedBy) => (<>
+      <input id={id} className="question-input" type="password" value={String(value ?? "")}
+        aria-describedby={describedBy} required={field.required} placeholder={field.placeholder}
+        minLength={field.minLength} maxLength={field.maxLength}
+        autoComplete="new-password" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+        onChange={(event) => change(event.target.value === "" ? undefined : event.target.value)} />
+      <p className="connection-note">Stored in the encrypted vault; the agent receives a reference, not the value.</p>
+    </>)}</FieldFrame>
+  )
+}
+
+function TextField({ field, value, change }: FieldProps) {
+  const choices = field.options ?? []
+  return (
+    <FieldFrame field={field}>{(id, describedBy) => (<>
+      <input id={id} className="question-input" type="text" value={String(value ?? "")}
+        aria-describedby={describedBy} required={field.required} placeholder={field.placeholder}
+        minLength={field.minLength} maxLength={field.maxLength}
+        list={choices.length ? `${id}-choices` : undefined}
+        onChange={(event) => change(event.target.value === "" ? undefined : event.target.value)} />
       {choices.length > 0 && (
         <datalist id={`${id}-choices`}>{choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</datalist>
       )}
-    </div>
+    </>)}</FieldFrame>
   )
 }
 
@@ -134,5 +167,7 @@ export function QuestionFieldInput(props: FieldProps) {
   const { field } = props
   if (field.type === "multiselect") return <MultiField {...props} />
   if (field.type === "boolean" || (field.options?.length && !field.custom)) return <ChoiceField {...props} />
-  return <TextOrNumberField {...props} />
+  if (field.type === "number" || field.type === "integer") return <NumberField {...props} />
+  if (isSecretField(field)) return <SecretField {...props} />
+  return <TextField {...props} />
 }
