@@ -64,6 +64,21 @@ The error envelope is the schema fix, observed in the container rather than in
 the native build. The browser ran as uid `1001` inside a read-only container
 with only `/data` and a `noexec` `/tmp` writable.
 
+## Headed mode in the same image
+
+Rerunning the image with `--headed` started Xvfb and Chromium as uid `1001`
+inside the read-only container, and the MCP surface behaved the same:
+
+| Check | Result |
+| --- | --- |
+| Page text | `headed container hello` |
+| Screenshot | 23,524 B PNG at 1200×750 |
+| `navigator.userAgent` | `Mozilla/5.0 (X11; Linux x86_64) … Chrome/156.0.0.0 Safari/537.36`, no `Headless` token |
+| Processes | `Xvfb` and `chromium` both running as uid `1001` |
+
+The user agent is the point of headed mode: bot protection treats it differently
+from headless Chromium. Only the container and transport gaps below remain.
+
 ## Limits
 
 - The agent run and the container both ran on arm64 from source; the published
