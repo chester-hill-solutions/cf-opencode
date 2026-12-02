@@ -90,9 +90,9 @@ export async function runWithSecrets(
     stdout: "pipe" as const,
     stderr: "pipe" as const,
   };
-  // A detached child is its own process-group leader, so a timeout can kill
-  // background grandchildren that would otherwise keep the secret in their
-  // environment and hold the output pipes open.
+  // A detached child is its own process-group leader. Kill the group on
+  // timeout and again when the shell exits, so a background grandchild cannot
+  // keep the secret in its environment or hold the output pipes open.
   const child = Bun.spawn(["/bin/sh", "-c", input.command], Object.assign(base, {
     detached: process.platform !== "win32",
   }));
@@ -102,8 +102,12 @@ export async function runWithSecrets(
     killGroup(child.pid);
   }, timeoutSeconds * 1_000);
   (deadline as { unref?: () => void }).unref?.();
+  const exited = child.exited.then((code) => {
+    killGroup(child.pid);
+    return code;
+  });
   const [exitCode, stdout, stderr] = await Promise.all([
-    child.exited,
+    exited,
     readCappedText(child.stdout, OUTPUT_LIMIT),
     readCappedText(child.stderr, OUTPUT_LIMIT),
   ]).finally(() => clearTimeout(deadline));

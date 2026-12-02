@@ -97,6 +97,9 @@ to issue its certificate.
   submit a value or cancel the request, but cannot read the stored secret.
 - Output redaction is exact-value replacement. A command that transforms the
   secret (hashing, encoding, truncating) can still print a derived value.
+- The command is its own process-group leader. The group is killed when the
+  shell exits, so a background child cannot outlive the tool with the secret in
+  its environment. Background processes are not supported.
 - An abrupt host exit can leave a tunnel route pointing at a dead port until it
   is removed with `opentunnel route list` / `opentunnel route remove <name>`.
 
