@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import { CredentialUseError, useCredential } from "../src/credential-broker"
 
 const RESEND_KEY = "provider:resend:apiKey"
@@ -11,6 +12,7 @@ function deps(values: Record<string, string>, respond: (url: URL, init?: Request
   return {
     calls,
     broker: {
+      catalog: Object.values(providerCredentialCatalog),
       read: async (key: string) => values[key] ?? null,
       fetch: async (input: Request | string | URL, init?: RequestInit) => {
         const url = new URL(String(input))
@@ -98,6 +100,7 @@ describe("credential broker", () => {
     expect(large.status).toBe(502)
 
     const failed = {
+      catalog: Object.values(providerCredentialCatalog),
       read: async () => RESEND_SECRET,
       fetch: async () => { throw new Error("network down") },
     }

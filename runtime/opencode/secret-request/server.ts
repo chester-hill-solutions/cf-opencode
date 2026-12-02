@@ -167,6 +167,13 @@ export default Plugin.define({
       return;
     }
     if (!local) return;
+    let credentialTool: typeof import("./broker.ts").credentialTool | undefined
+    try {
+      credentialTool = (await import("./broker.ts")).credentialTool
+    } catch {
+      // The catalog is optional in a minimal standalone install; the local
+      // secret page still works without the broker.
+    }
     const host = createSecretRequestHost({
       vault: local.vault,
       workspaceId: local.workspaceId,
@@ -179,6 +186,7 @@ export default Plugin.define({
       tools.add(requestTool(host));
       tools.add(statusTool(host));
       tools.add(runTool(local, ctx.location.directory));
+      if (credentialTool) tools.add(credentialTool(local));
     });
     return () => host.close();
   },

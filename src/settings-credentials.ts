@@ -1,3 +1,4 @@
+import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import type { Vault } from "@chester-hill-solutions/vault/core"
 import { credentialUseResponse } from "./credential-broker"
 
@@ -15,6 +16,7 @@ export async function credentialUse(request: Request, vault: Vault | Response, w
     return Response.json({ error: "invalid json" }, { status: 400 })
   }
   return credentialUseResponse(value, {
+    catalog: Object.values(providerCredentialCatalog),
     read: (key) => vault.getSecret(workspaceId, key),
     fetch: (input, init) => fetch(input, init),
   })

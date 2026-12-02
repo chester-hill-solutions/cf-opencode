@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
 import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
+import { credentialUseRequest, credentialUseSpec, type CredentialUseInput } from "./credential-use-spec.ts"
 
 const TRIAGE_FILE = ".issue-triage/triage.json"
 const ISSUE_FILE = ".issue-triage/issue.json"
@@ -101,27 +102,6 @@ async function commitAction(target: Target, input: { message: string; paths: str
 
 const CREDENTIAL_LIMIT = 300 * 1024
 
-interface CredentialUseToolInput {
-  provider: string
-  method?: string
-  path: string
-  body?: string
-  contentType?: string
-}
-
-function credentialPayload(input: CredentialUseToolInput): Record<string, unknown> {
-  const headers = input.body !== undefined || input.contentType
-    ? { "content-type": input.contentType ?? "application/json" }
-    : undefined
-  return {
-    provider: input.provider,
-    ...(input.method ? { method: input.method } : {}),
-    path: input.path,
-    ...(input.body !== undefined ? { body: input.body } : {}),
-    ...(headers ? { headers } : {}),
-  }
-}
-
 function credentialReply(reply: Reply): string {
   const body = reply.body as { status?: unknown; contentType?: unknown; body?: unknown; error?: unknown } | undefined
   if (reply.status === 200 && typeof body?.status === "number" && typeof body.body === "string") {
@@ -131,8 +111,8 @@ function credentialReply(reply: Reply): string {
   return `Credential use failed (${reply.status}). ${String(body?.error ?? "No detail.")}`
 }
 
-async function useCredentialAction(target: Target, input: CredentialUseToolInput): Promise<string> {
-  const reply = await post(target, "credential-use", credentialPayload(input), {
+async function useCredentialAction(target: Target, input: CredentialUseInput): Promise<string> {
+  const reply = await post(target, "credential-use", credentialUseRequest(input), {
     timeout: 45_000,
     limit: CREDENTIAL_LIMIT,
   }).catch(() => ({ status: 0, body: undefined }))
@@ -211,23 +191,7 @@ function credentialRequestTool() {
 }
 
 function credentialUseTool(target: Target) {
-  return {
-        name: "use_credential",
-        description: "Call a provider API with a stored provider credential. The credential is attached server-side and never shown. Providers: resend, cloudflare, github. Request it first with request_credential using namespace provider and the same provider id; the path must stay on the provider's fixed host. Returns the provider's status and body.",
-        options: { codemode: false },
-        input: Schema.Struct({
-          provider: Schema.String.check(Schema.isMaxLength(64)),
-          method: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16))),
-          path: Schema.String.check(Schema.isMaxLength(2_048)),
-          body: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256 * 1024))),
-          contentType: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
-        }),
-        output: Schema.Struct({ message: Schema.String }),
-    execute: async (input: CredentialUseToolInput) => {
-          const message = await useCredentialAction(target, input)
-          return { output: { message }, content: message }
-        },
-      }
+  return credentialUseSpec((input) => useCredentialAction(target, input))
 }
 
 export default Plugin.define({

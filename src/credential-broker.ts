@@ -13,9 +13,8 @@
  * read.
  */
 
-import { providerCredentialCatalog, type ProviderCredentialDescriptor } from "@chester-hill-solutions/credential-catalog"
+import type { ProviderCredentialDescriptor } from "@chester-hill-solutions/credential-catalog"
 import { createRedactor } from "@chester-hill-solutions/vault/core"
-import { readBoundedResponseBytes } from "./http-json"
 
 const REQUEST_LIMIT = 256 * 1024
 const RESPONSE_LIMIT = 64 * 1024
@@ -39,6 +38,8 @@ export interface CredentialUseResult {
 }
 
 export interface CredentialBrokerDeps {
+  /** The provider descriptors the host trusts. The Cloudflare and standalone adapters pass the CHS catalog. */
+  catalog: readonly ProviderCredentialDescriptor[]
   read(key: string): Promise<string | null>
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>
 }
@@ -49,8 +50,8 @@ export class CredentialUseError extends Error {
   }
 }
 
-function descriptorFor(provider: string): ProviderCredentialDescriptor | undefined {
-  return Object.values(providerCredentialCatalog).find((descriptor) => descriptor.id === provider)
+function descriptorFor(catalog: readonly ProviderCredentialDescriptor[], provider: string): ProviderCredentialDescriptor | undefined {
+  return catalog.find((descriptor) => descriptor.id === provider)
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -154,13 +155,36 @@ function upstreamHeaders(input: CredentialUseInput, auth: { name: string; value:
   return headers
 }
 
+async function boundedBytes(response: Response, limit: number): Promise<Uint8Array> {
+  const body = response.body
+  if (!body) return new Uint8Array()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  const timer = setTimeout(() => { void body.cancel().catch(() => undefined) }, 10_000)
+  try {
+    for await (const chunk of body) {
+      total += chunk.byteLength
+      if (total > limit) throw new CredentialUseError(502, "provider response was too large")
+      chunks.push(chunk)
+    }
+  } catch (error) {
+    if (error instanceof CredentialUseError) throw error
+    throw new CredentialUseError(502, "provider response timed out")
+  } finally {
+    clearTimeout(timer)
+  }
+  const joined = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    joined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return joined
+}
+
 async function responseOf(response: Response, secret: string): Promise<CredentialUseResult> {
   if (response.status >= 300 && response.status < 400) throw new CredentialUseError(502, "provider redirect refused")
-  const bytes = response.body
-    ? await readBoundedResponseBytes(response, RESPONSE_LIMIT, 10_000).catch(() => {
-        throw new CredentialUseError(502, "provider response was too large or timed out")
-      })
-    : new Uint8Array()
+  const bytes = await boundedBytes(response, RESPONSE_LIMIT)
   const body = new TextDecoder().decode(bytes)
   return {
     status: response.status,
@@ -171,7 +195,7 @@ async function responseOf(response: Response, secret: string): Promise<Credentia
 
 export async function useCredential(value: unknown, deps: CredentialBrokerDeps): Promise<CredentialUseResult> {
   const input = inputOf(value)
-  const descriptor = descriptorFor(input.provider)
+  const descriptor = descriptorFor(deps.catalog, input.provider)
   if (!descriptor) throw new CredentialUseError(404, "provider is not supported")
   const url = target(descriptor, input.path)
   const auth = await authFor(descriptor, deps)

@@ -126,6 +126,13 @@ provider's fixed host, and returns the response with the value redacted.
 - The response body is redacted before the agent sees it. The credential is
   never logged, returned or placed in the container.
 
+The broker core is host-neutral: it takes the provider catalog, a
+`provider:<id>:<field>` read port and `fetch`. The Cloudflare adapter is
+`src/settings-credentials.ts`; the standalone adapter is
+`runtime/opencode/secret-request/broker.ts`, which reads the local vault. The
+standalone tool is registered when the credential catalog is installed; the
+local secret page still works without it.
+
 This is provider-level use, not a per-request scope: a caller with the
 capability can hit any path on the provider's host with the credential's own
 permissions. Method/path scopes and OAuth2 are the next policy layer.
