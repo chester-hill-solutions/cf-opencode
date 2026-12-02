@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { offlineQemuBackend, verifyOfflineWriterFailure } from "../scripts/workspace-check-machine"
 import type { OfflineQemuIdentity, VMCheckResult } from "../bench/hybrid/vm/run"
@@ -13,7 +14,7 @@ const hash = (value: Uint8Array | string) => createHash("sha256").update(value).
 const imageID = "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2"
 
 async function machineFixture(overrides: Partial<VMCheckResult> = {}) {
-  const directory = await mkdtemp(join("/private/tmp", "aboiteau-machine-test-")); directories.push(directory)
+  const directory = await mkdtemp(join(tmpdir(), "aboiteau-machine-test-")); directories.push(directory)
   const snapshot = await checkSnapshot(), original = await checkRequest()
   const request = { ...original, imageID, argv: ["bun", "test"] }
   const values = {
