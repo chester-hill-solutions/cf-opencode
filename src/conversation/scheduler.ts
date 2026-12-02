@@ -2,13 +2,14 @@ import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
 import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
-import { ConversationStore, type ConversationState } from "../state"
+import { ConversationStore, TURN_REPLY_PREFIX, type ConversationState } from "../state"
 import { LEGACY_ALARM_MIGRATION_KEY, type LegacyAlarmMigration } from "./job-state"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 
 const POLL_MS = 2000
 const CHECKPOINT_RETRY_MS = 30_000
+const RESET_KEY_PREFIXES = ["tombstones:", TURN_REPLY_PREFIX]
 
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainWork = (payload: ConversationJobPayload) => Promise<DomainOutcome>
@@ -345,7 +346,7 @@ export class ConversationScheduler {
         if (key === "containerIdle" || key === "state" || key === "seq" || key === "events" || key === "controlToken" ||
           key === "snapshot" || key === "containerImageVariant" || key === "runtimeUpgradePending" ||
           key === "runtimeUpgradeCompletion" || key === "conversationJobClaims" || key === "lifecycleJobsSealed" ||
-          key.startsWith("tombstones:")) {
+          RESET_KEY_PREFIXES.some(prefix => key.startsWith(prefix))) {
           await this.options.storage.delete(key)
         }
       }

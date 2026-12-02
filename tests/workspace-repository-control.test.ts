@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { executeRepositoryAction, invokeRepositoryAction, WorkspaceRepositoryHost, type RepositoryGitRunner } from "../workspace-repository"
+import { executeRepositoryAction, invokeRepositoryAction, WorkspaceRepositoryHost, type RepositoryCloneEnvironment, type RepositoryGitRunner } from "../workspace-repository"
 import { accountSeedContainsStow } from "../control-server"
 import type { WorkspaceRepositoryBinding } from "../src/workspace-repository"
 
@@ -12,10 +12,10 @@ function fixture() {
   const source = join(root, "source"), bare = join(root, "remote.git"), workspace = join(root, "workspace"), stateRoot = join(root, "state"), runDir = join(root, "run")
   for (const path of [source, workspace, stateRoot]) mkdirSync(path)
   mkdirSync(join(workspace, ".stow"))
-  const command = (args: string[], cwd = source) => {
+  const command = (args: string[], cwd = source, cloneEnvironment?: RepositoryCloneEnvironment) => {
     const result = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], {
       cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 10_000,
-      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "file:https", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null" },
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "0", GIT_ALLOW_PROTOCOL: "file:https", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", ...(cloneEnvironment ?? {}) },
     })
     if (result.exitCode !== 0) throw new Error("synthetic Git fixture command failed")
     return result.stdout.toString().trim()
@@ -29,7 +29,7 @@ function fixture() {
   command(["clone", "--bare", source, bare])
   const pending: WorkspaceRepositoryBinding = { schemaVersion: 1, bindingID: randomUUID(), repository: "https://github.com/example/synthetic", baseBranch: "main", workingBranch: "aboiteau/task", status: "pending", baseCommit: null }
   let cloneCount = 0
-  const run: RepositoryGitRunner = async (args, cwd) => {
+  const run: RepositoryGitRunner = async (args, cwd, cloneEnvironment) => {
     const offset = args[0] === "-c" ? 2 : 0
     if (args[offset] === "clone") {
       cloneCount++
@@ -37,7 +37,7 @@ function fixture() {
       // This private fixture transport never appears in the production API.
       args = args.map(arg => arg === pending.repository ? bare : arg)
     }
-    return command(args, cwd)
+    return command(args, cwd, cloneEnvironment)
   }
   const perform = (input: Parameters<typeof executeRepositoryAction>[0]) => executeRepositoryAction(input, run)
   const syncGit: RepositoryGitRunner = async (args, cwd) => command(args.map(arg => arg === pending.repository ? bare : arg), cwd)
@@ -154,21 +154,28 @@ describe("trusted workspace repository materialization", () => {
     const f = fixture()
     try {
       const token = `gho_${"a".repeat(36)}`
-      const seen: string[][] = []
+      const seen: Array<{ args: string[]; environment?: RepositoryCloneEnvironment }> = []
       const host = new WorkspaceRepositoryHost({
         workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir,
-        perform: input => executeRepositoryAction(input, async (args, cwd) => {
-          if (input.action === "clone") seen.push(args)
-          return f.run(args, cwd)
+        perform: input => executeRepositoryAction(input, async (args, cwd, environment) => {
+          seen.push({ args, ...(environment ? { environment } : {}) })
+          return f.run(args, cwd, environment)
         }),
         authorization: () => token,
       })
       host.configure(f.pending)
       await host.prepare()
       const header = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
-      const clone = seen[0] ?? []
-      expect(clone.slice(0, 2)).toEqual(["-c", `http.https://github.com/.extraheader=${header}`])
+      const cloneCall = seen.find(call => call.args.includes("clone"))
+      const clone = cloneCall?.args ?? []
+      expect(clone.some(argument => argument.includes(token) || argument.includes(header) || argument.toLowerCase().includes("extraheader"))).toBe(false)
       expect(clone).toContain("clone")
+      expect(cloneCall?.environment).toEqual({
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0: header,
+      })
+      expect(seen.filter(call => !call.args.includes("clone")).every(call => call.environment === undefined)).toBe(true)
       const config = readFileSync(join(f.workspace, ".git", "config"), "utf8")
       expect(config).not.toContain("extraheader")
       expect(config).not.toContain("AUTHORIZATION")
@@ -176,36 +183,88 @@ describe("trusted workspace repository materialization", () => {
     } finally { f.close() }
   })
 
-  test("publishes only new commits and carries the credential as a one-shot header", async () => {
+  test("publishes the reviewed object with an exact lease outside the agent checkout", async () => {
     const f = fixture()
     try {
       const token = `gho_${"a".repeat(36)}`
       const pushes: string[][] = []
       const host = new WorkspaceRepositoryHost({
         workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir,
-        perform: input => executeRepositoryAction(input, async (args, cwd) => {
-          if (args.includes("push")) { pushes.push(args); return "" }
-          return f.run(args, cwd)
-        }),
-        authorization: () => token,
+        perform: input => {
+          if (input.action === "publish") expect(input.authorization).toBeUndefined()
+          return f.perform(input)
+        },
+        publishGit: async (args, cwd) => {
+          if (args.includes("push")) {
+            expect(cwd).not.toBe(f.workspace)
+            pushes.push(args)
+          }
+          return f.command(args.map(arg => arg === f.pending.repository ? f.bare : arg), cwd)
+        },
       })
       host.configure(f.pending)
-      await host.prepare()
-      expect(await host.publishBranch()).toEqual({ commit: f.baseCommit, pushed: false })
+      const binding = await host.prepare()
+      const baseTree = f.command(["rev-parse", "HEAD^{tree}"], f.workspace)
+      const revision = { bindingID: binding.bindingID, base: binding.baseCommit, commit: binding.baseCommit, tree: baseTree, remoteHead: null }
+      await expect(host.publishBranch(revision, token)).rejects.toThrow()
       expect(pushes).toHaveLength(0)
       f.command(["config", "user.name", "Fixture"], f.workspace)
       f.command(["config", "user.email", "fixture@example.invalid"], f.workspace)
+      f.command(["config", "remote.origin.pushurl", "https://github.com/example/unreviewed"], f.workspace)
       writeFileSync(join(f.workspace, "work.txt"), "work\n")
       f.command(["add", "work.txt"], f.workspace)
       f.command(["commit", "-m", "work"], f.workspace)
-      const head = f.command(["rev-parse", "HEAD"], f.workspace)
-      expect(await host.publishBranch()).toEqual({ commit: head, pushed: true })
-      const push = pushes[0] ?? []
-      const header = `http.https://github.com/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
-      expect(push).toContain(header)
-      expect(push).toContain("push")
-      expect(push).toContain("HEAD:refs/heads/aboiteau/task")
+      const reviewed = { ...revision, commit: f.command(["rev-parse", "HEAD"], f.workspace), tree: f.command(["rev-parse", "HEAD^{tree}"], f.workspace) }
+      await expect(host.publishBranch({ ...reviewed, tree: baseTree }, token)).rejects.toThrow()
+      await expect(host.publishBranch({ ...reviewed, bindingID: randomUUID() }, token)).rejects.toThrow()
+      expect(pushes).toHaveLength(0)
+      expect(await host.publishBranch(reviewed, token)).toEqual({ commit: reviewed.commit, pushed: true })
+      const ref = "refs/heads/aboiteau/task"
+      expect(pushes[0]).toContain(`--force-with-lease=${ref}:`)
+      expect(pushes[0]).toContain(`${reviewed.commit}:${ref}`)
+      expect(pushes[0]).toContain(f.pending.repository)
+      expect(pushes[0]).not.toContain("origin")
+      expect(f.command(["--git-dir", f.bare, "rev-parse", ref])).toBe(reviewed.commit)
+      f.command(["commit", "--allow-empty", "-m", "later work"], f.workspace)
+      await expect(host.publishBranch({ ...reviewed, remoteHead: reviewed.commit }, token)).rejects.toThrow()
+      expect(f.command(["--git-dir", f.bare, "rev-parse", ref])).toBe(reviewed.commit)
+      expect(pushes).toHaveLength(1)
+
+      const updated = { ...reviewed, commit: f.command(["rev-parse", "HEAD"], f.workspace), remoteHead: reviewed.commit }
+      expect(await host.publishBranch(updated, token)).toEqual({ commit: updated.commit, pushed: true })
+      expect(pushes.at(-1)).toContain(`--force-with-lease=${ref}:${reviewed.commit}`)
+      expect(f.command(["--git-dir", f.bare, "rev-parse", ref])).toBe(updated.commit)
+
+      f.command(["switch", "-c", "independent-work", f.baseCommit], f.workspace)
+      f.command(["commit", "--allow-empty", "-m", "independent work"], f.workspace)
+      const divergent = f.command(["rev-parse", "HEAD"], f.workspace)
+      f.command(["push", "--force", f.bare, `${divergent}:${ref}`], f.workspace)
+      f.command(["switch", f.pending.workingBranch], f.workspace)
+      await expect(host.publishBranch({ ...updated, remoteHead: divergent }, token)).rejects.toThrow()
+      expect(f.command(["--git-dir", f.bare, "rev-parse", ref])).toBe(divergent)
+      expect(pushes).toHaveLength(2)
       expect(readFileSync(join(f.runDir, "workspace-repository.json"), "utf8")).not.toContain(token)
+    } finally { f.close() }
+  }, 20_000)
+
+  test("preserves a remote branch that appeared after the reviewed absent-head expectation", async () => {
+    const f = fixture()
+    try {
+      const ref = "refs/heads/aboiteau/task", token = `gho_${"a".repeat(36)}`
+      const host = new WorkspaceRepositoryHost({
+        workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir, perform: f.perform,
+        publishGit: async (args, cwd) => {
+          if (args.includes("push")) f.command(["push", f.bare, `${f.baseCommit}:${ref}`])
+          return f.command(args.map(arg => arg === f.pending.repository ? f.bare : arg), cwd)
+        },
+      })
+      host.configure(f.pending)
+      const binding = await host.prepare()
+      f.command(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "work"], f.workspace)
+      const revision = { bindingID: binding.bindingID, base: binding.baseCommit, remoteHead: null,
+        commit: f.command(["rev-parse", "HEAD"], f.workspace), tree: f.command(["rev-parse", "HEAD^{tree}"], f.workspace) }
+      await expect(host.publishBranch(revision, token)).rejects.toThrow()
+      expect(f.command(["--git-dir", f.bare, "rev-parse", ref])).toBe(f.baseCommit)
     } finally { f.close() }
   })
 

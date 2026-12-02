@@ -13,15 +13,19 @@ import {
 import { SiteHeader } from "../shared/site-header"
 import { TokenForm } from "../shared/token-form"
 import { readToken, rememberToken } from "../shared/api"
+import { readWorkTurnLink } from "../../src/work-turn-link"
 import { loadOverview, type Overview } from "./data"
 import { dateTime } from "./work-data"
 import { WorkPanel } from "./work-panel"
+import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
 
 type LoadState =
   | { kind: "empty" }
   | { kind: "loading" }
   | { kind: "loaded"; token: string; data: Overview; at: number }
-type Selection = { key: string; fresh: boolean }
+type Selection = { key: string; fresh: boolean; turnID?: string }
+type Recovery = { scope: string | null; entries: WorkSubmission[] }
+const emptyRecovery: Recovery = { scope: null, entries: [] }
 const money = (amount: number) =>
   new Intl.NumberFormat("en-CA", {
     style: "currency",
@@ -30,14 +34,42 @@ const money = (amount: number) =>
     maximumFractionDigits: 4,
   }).format(amount)
 
+function restoredSelection(entries: WorkSubmission[]): Selection | null {
+  const link = readWorkTurnLink(window.location.search)
+  if (link) return { key: link.conversation, fresh: false, turnID: link.turnID }
+  const entry = entries.find(value => value.kind !== "receipt") ?? entries[0]
+  return entry ? { key: entry.conversation, fresh: true } : null
+}
+
+function RecoverRequests({
+  entries, selected, open,
+}: { entries: WorkSubmission[]; selected: string | undefined; open(key: string, fresh: boolean, target: Element): void }) {
+  return entries.filter(entry => entry.kind !== "receipt" && entry.conversation !== selected).map(entry => (
+    <Button key={entry.conversation} variant="outline" onPress={event => open(entry.conversation, true, event.target)}>
+      Recover request in {entry.conversation}
+    </Button>
+  ))
+}
+
+function OverviewStatus({ pending, data }: { pending: boolean; data: Overview | null }) {
+  if (pending) return <Status tone="busy">Loading workspace…</Status>
+  if (!data) return <Status tone="neutral">Not connected</Status>
+  const available = [data.usage, data.conversations].filter(resource => resource.kind === "ready").length
+  if (available === 2) return <Status tone="success">Connected</Status>
+  if (available === 1) return <Status tone="warning">Partially available</Status>
+  return <Status tone="error">Connection unavailable</Status>
+}
+
 export function WorkspaceApp() {
   const [token, setToken] = useState(readToken)
   const [state, setState] = useState<LoadState>({ kind: "empty" })
   const [selection, select] = useState<Selection | null>(null)
+  const [recovery, setRecovery] = useState<Recovery>(emptyRecovery)
   const [filter, setFilter] = useState("")
   const [storageNote, setStorageNote] = useState("")
   const request = useRef<AbortController | null>(null)
   const opener = useRef<HTMLElement | null>(null)
+  const restoredScope = useRef<string | null>(null)
   const pending = state.kind === "loading"
   const data = state.kind === "loaded" && state.token === token.trim() ? state.data : null
   const conversations = data?.conversations.kind === "ready" ? data.conversations.data : null
@@ -45,28 +77,29 @@ export function WorkspaceApp() {
   const bothFailed = data?.conversations.kind === "error" && data.usage.kind === "error"
 
   const load = useCallback(async (value: string) => {
-    if (!value.trim()) return
+    const credential = value.trim()
+    if (!credential) return
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
     setState({ kind: "loading" })
-    const next = await loadOverview(
-      value.trim(),
-      AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-    )
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+    const [next, scope] = await Promise.all([loadOverview(credential, signal), workSubmissionScope(credential)])
     if (controller.signal.aborted) return
     setState({
       kind: "loaded",
-      token: value.trim(),
+      token: credential,
       data: next,
       at: Date.now(),
     })
-    if (
-      (next.usage.kind === "ready" || next.conversations.kind === "ready") &&
-      !rememberToken(value.trim())
-    ) {
-      setStorageNote("Browser storage is unavailable. Enter your token again next time.")
+    if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
+    const entries = readWorkSubmissions(scope)
+    setRecovery({ scope, entries })
+    if (restoredScope.current !== scope) {
+      restoredScope.current = scope
+      select(current => current ?? restoredSelection(entries))
     }
+    if (!rememberToken(credential)) setStorageNote("Browser storage is unavailable. Enter your token again next time.")
   }, [])
 
   function recordAccepted(key: string) {
@@ -88,6 +121,11 @@ export function WorkspaceApp() {
   function closeConversation() {
     select(null)
     opener.current?.focus()
+  }
+
+  const recoveryScope = recovery.scope
+  function recordSubmissions(entries: WorkSubmission[]) {
+    setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
   }
 
   /**
@@ -125,6 +163,8 @@ export function WorkspaceApp() {
               request.current?.abort()
               setToken(value)
               setState({ kind: "empty" })
+              restoredScope.current = null
+              setRecovery(emptyRecovery)
               select(null)
             }}
             pending={pending}
@@ -138,29 +178,7 @@ export function WorkspaceApp() {
           )}
         </section>
         <div className="overview-status" role="status">
-          <Status
-            tone={
-              pending
-                ? "busy"
-                : bothFailed
-                  ? "error"
-                  : data
-                    ? usage && conversations
-                      ? "success"
-                      : "warning"
-                    : "neutral"
-            }
-          >
-            {pending
-              ? "Loading workspace…"
-              : bothFailed
-                ? "Connection unavailable"
-                : data
-                  ? usage && conversations
-                    ? "Connected"
-                    : "Partially available"
-                  : "Not connected"}
-          </Status>
+          <OverviewStatus pending={pending} data={data} />
           {state.kind === "loaded" && data && (
             <span>Last checked {dateTime(state.at)}. Refresh for updates.</span>
           )}
@@ -170,6 +188,7 @@ export function WorkspaceApp() {
             <Button onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, event.target)}>
               New conversation
             </Button>
+            <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
           </div>
         )}
         {selection && (
@@ -177,7 +196,10 @@ export function WorkspaceApp() {
             key={selection.key}
             token={token.trim()}
             conversation={selection.key}
-            fresh={selection.fresh}
+            fresh={selection.fresh} initialTurnID={selection.turnID}
+              recoveryScope={recoveryScope}
+              submission={recovery.entries.find(entry => entry.conversation === selection.key)}
+              onSubmissions={recordSubmissions}
             onAccepted={recordAccepted}
             onClose={closeConversation}
           />

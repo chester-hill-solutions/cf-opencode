@@ -1,0 +1,719 @@
+{
+  "schemaVersion": 2,
+  "date": "2026-12-02",
+  "scope": "Local workerd public API episodes with deterministic OpenCode, bounded CodeMode, embedded Stow, and an offline checker on either Docker Desktop or a per-job QEMU VM.",
+  "configScope": {
+    "loopbackOnly": true,
+    "checkerImageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+    "localConfigVariableNames": [
+      "API_TOKEN (synthetic)",
+      "CHECK_COLLECTOR_ID",
+      "CHECK_COLLECTOR_TOKEN",
+      "CHECK_RUNNER_IMAGE_ID",
+      "CHECK_RUNNER_PLATFORM",
+      "CHECK_RUNNER_TIMEOUT_MS",
+      "VAULT_MASTER_KEY (synthetic)",
+      "HYBRID_RESTART_HARNESS (restart probe only)"
+    ],
+    "credentialValuesRecorded": false,
+    "runnerEnvironmentNames": [
+      "HYBRID_CHECK_IMAGE",
+      "HYBRID_LOSE_CHECK_ACK (ACK recovery profile only)",
+      "HYBRID_RESTART_HARNESS (eviction probe only)",
+      "BUN_INSTALL_CACHE_DIR",
+      "STOW_FIXTURE_CACHE",
+      "PATH",
+      "TMPDIR"
+    ]
+  },
+  "ordinary": {
+    "rawReport": "/private/tmp/aboiteau-hybrid-mixed.AWb158/result.json",
+    "sourceDigests": {
+      "mixed-verify.mjs": "2431684b8c63889447de30f6359d88549041f21587493c6648ba8d6b74686dd3",
+      "mixed-collector.ts": "d8d555a058e6182843f1ba1069f8a4c6be78f4080fdb765e8607565c906773a1",
+      "provider.ts": "b08ae8a388f6c9d665adbe791dc58be73b6624c9197d7bb5c2fe6e7294e8a2ec",
+      "mixed-workspace.ts": "bcd9b1953cfc5d65db81fcd9c11ee48e7e4456f34983606796b346170998bd92",
+      "conversation-worker.ts": "dcb5a0061c4b702b010ae8ce97b549295f19382b69e6f63e013d29e852df4207"
+    },
+    "unauthenticatedStatus": 401,
+    "sessionID": "ses_dca597ea9ffeBj0yWpEVI9Qt4h",
+    "turnID": "turn_09144d9f-acb2-4d97-8c04-51f13688729f",
+    "turnState": "completed",
+    "accounting": "settled",
+    "operationID": "5c86b90c-7353-4717-a5eb-7086b7f2a9ae",
+    "modelAttempts": 3,
+    "successfulModelResponses": 3,
+    "interruptedAttempts": 0,
+    "harnessGenerations": 1,
+    "modelCalls": 3,
+    "workspaceEffects": 1,
+    "approvalCount": 0,
+    "nativeBinding": false,
+    "revisions": {
+      "initial": "5d23956c-fd21-4f6a-9392-1d3898d02542",
+      "input": "cf941932-fa95-41cc-a537-47ba934c9924",
+      "published": "73e0b3aa-f4b6-49f1-816b-edfff41929c5"
+    },
+    "git": {
+      "baseCommit": "3343ffb71569a29be4d2f56bc08c1db2ba66031b",
+      "commit": "853a040d9f29a543c7a75d14588852e4c7e1a39d",
+      "tree": "071d783cb685db38660a473358146809e001b71b",
+      "sourceSHA256": "81e84aba486dae0a631a7547606691fa41f3f6d8cf7a9705046721ffbbbb9e75",
+      "snapshotSHA256": "81e84aba486dae0a631a7547606691fa41f3f6d8cf7a9705046721ffbbbb9e75"
+    },
+    "receipt": {
+      "requestID": "73e0b3aa-f4b6-49f1-816b-edfff41929c5",
+      "attemptID": "ad906792-f69a-4486-9064-06ea93d99950",
+      "completionSHA256": "d6bcd4742409da28e17fe350555d04af1ad131228049ff7899aa8271e8314d7a",
+      "receiptSHA256": "b2e99b13726818254a48645cf37631f120854b3a801c2c9c83b49e4b5f790d65",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+      "platform": "linux/arm64",
+      "outcome": "passed",
+      "cleanupConfirmed": true,
+      "freshness": {
+        "before": "matched",
+        "after": "matched"
+      },
+      "logDigests": {
+        "stdout": {
+          "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "8bdde83267646387c73aec147df18148684ba30a6495d9be2d063ace3f79d371",
+          "bytes": 247,
+          "capturedBytes": 247,
+          "truncated": false
+        }
+      },
+      "dockerStarts": 1
+    },
+    "tests": {
+      "names": [
+        "preserves physical line numbers across a BOM, blank lines and CRLF",
+        "basic ledger operations"
+      ],
+      "passes": 2,
+      "failures": 0,
+      "stdout": {
+        "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+        "bytes": 28,
+        "capturedBytes": 28,
+        "truncated": false
+      },
+      "stderr": {
+        "sha256": "8bdde83267646387c73aec147df18148684ba30a6495d9be2d063ace3f79d371",
+        "bytes": 247,
+        "capturedBytes": 247,
+        "truncated": false
+      },
+      "outputSummary": "2 pass\n 0 fail"
+    },
+    "reply": {
+      "requestID": "73e0b3aa-f4b6-49f1-816b-edfff41929c5",
+      "inputRevision": "cf941932-fa95-41cc-a537-47ba934c9924",
+      "publishedRevision": "73e0b3aa-f4b6-49f1-816b-edfff41929c5",
+      "nativeOutcome": "passed",
+      "sourceVerified": true,
+      "testVerified": true
+    }
+  },
+  "lostAcknowledgementRecovery": {
+    "rawReport": "/private/tmp/aboiteau-hybrid-mixed.sLbfYs/result.json",
+    "sourceDigests": {
+      "mixed-verify.mjs": "2431684b8c63889447de30f6359d88549041f21587493c6648ba8d6b74686dd3",
+      "mixed-collector.ts": "d8d555a058e6182843f1ba1069f8a4c6be78f4080fdb765e8607565c906773a1",
+      "provider.ts": "b08ae8a388f6c9d665adbe791dc58be73b6624c9197d7bb5c2fe6e7294e8a2ec",
+      "mixed-workspace.ts": "bcd9b1953cfc5d65db81fcd9c11ee48e7e4456f34983606796b346170998bd92",
+      "conversation-worker.ts": "dcb5a0061c4b702b010ae8ce97b549295f19382b69e6f63e013d29e852df4207"
+    },
+    "unauthenticatedStatus": 401,
+    "sessionID": "ses_dca593205ffeuRheAbfYpooeLs",
+    "turnID": "turn_ff8d80bc-904e-4898-96b2-f7711b7d83b2",
+    "turnState": "completed",
+    "accounting": "settled",
+    "operationID": "a9684367-a58f-4728-b011-d2c26dc1c1a4",
+    "modelAttempts": 3,
+    "successfulModelResponses": 3,
+    "interruptedAttempts": 0,
+    "harnessGenerations": 1,
+    "modelCalls": 3,
+    "workspaceEffects": 1,
+    "approvalCount": 0,
+    "nativeBinding": false,
+    "revisions": {
+      "initial": "80007840-da06-4808-9f7f-46af6d5172e1",
+      "input": "3fb0c09c-2bf3-43d6-9db3-63c4593ac31d",
+      "published": "ebf4b78b-786a-4d10-8581-202195e06705"
+    },
+    "git": {
+      "baseCommit": "88dc5b3656087fb72c1f072fca3b4133da7c172c",
+      "commit": "3442f12f64f5f217212f197dead1c6b4c1cd7aa8",
+      "tree": "071d783cb685db38660a473358146809e001b71b",
+      "sourceSHA256": "128f5ef1487c1dc785db722290fd39fd6386b013d98acec2b7fbd27f8dbdb89d",
+      "snapshotSHA256": "128f5ef1487c1dc785db722290fd39fd6386b013d98acec2b7fbd27f8dbdb89d"
+    },
+    "receipt": {
+      "requestID": "ebf4b78b-786a-4d10-8581-202195e06705",
+      "attemptID": "a513727f-968f-4315-b910-1d86e981de35",
+      "completionSHA256": "bfc39d974dc691e3561f60aa80c0a2761ee375f30e1db4637232f120b9eefccd",
+      "receiptSHA256": "89ead3eea6205f6c33800a2f9a41149ac1e4da9fa46874163460aa4252be7d28",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+      "platform": "linux/arm64",
+      "outcome": "passed",
+      "cleanupConfirmed": true,
+      "freshness": {
+        "before": "matched",
+        "after": "matched"
+      },
+      "logDigests": {
+        "stdout": {
+          "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "a31c60e014667b10af631c16ce626a058a787fafd0c0e9339f69201004556a3b",
+          "bytes": 247,
+          "capturedBytes": 247,
+          "truncated": false
+        }
+      },
+      "dockerStarts": 1
+    },
+    "tests": {
+      "names": [
+        "preserves physical line numbers across a BOM, blank lines and CRLF",
+        "basic ledger operations"
+      ],
+      "passes": 2,
+      "failures": 0,
+      "stdout": {
+        "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+        "bytes": 28,
+        "capturedBytes": 28,
+        "truncated": false
+      },
+      "stderr": {
+        "sha256": "a31c60e014667b10af631c16ce626a058a787fafd0c0e9339f69201004556a3b",
+        "bytes": 247,
+        "capturedBytes": 247,
+        "truncated": false
+      },
+      "outputSummary": "2 pass\n 0 fail"
+    },
+    "reply": {
+      "requestID": "ebf4b78b-786a-4d10-8581-202195e06705",
+      "inputRevision": "3fb0c09c-2bf3-43d6-9db3-63c4593ac31d",
+      "publishedRevision": "ebf4b78b-786a-4d10-8581-202195e06705",
+      "nativeOutcome": "passed",
+      "sourceVerified": true,
+      "testVerified": true
+    },
+    "faultRecovery": {
+      "lostFirstSuccessfulClaimResponse": true,
+      "claimRetryResponses": [
+        {
+          "attemptID": "a513727f-968f-4315-b910-1d86e981de35",
+          "claimRequestID": "9e86c411-ceef-4287-a7c9-f78be18ae4d1"
+        },
+        {
+          "attemptID": "a513727f-968f-4315-b910-1d86e981de35",
+          "claimRequestID": "9e86c411-ceef-4287-a7c9-f78be18ae4d1"
+        }
+      ],
+      "firstProcessStatus": "error",
+      "journalBeforeRecovery": {
+        "phase": "receipt_ready",
+        "claimRequestID": "9e86c411-ceef-4287-a7c9-f78be18ae4d1",
+        "attemptID": "a513727f-968f-4315-b910-1d86e981de35"
+      },
+      "lostSuccessfulCompletionResponse": true,
+      "completionAck": {
+        "status": "completed",
+        "requestID": "ebf4b78b-786a-4d10-8581-202195e06705",
+        "completionSHA256": "bfc39d974dc691e3561f60aa80c0a2761ee375f30e1db4637232f120b9eefccd",
+        "attemptID": "a513727f-968f-4315-b910-1d86e981de35",
+        "outcome": "passed",
+        "cleanupConfirmed": true
+      },
+      "secondProcessStatus": "completed",
+      "secondProcessClaimRequests": 0,
+      "secondProcessDockerStarts": 0,
+      "sameAttempt": true,
+      "sameReceipt": true,
+      "firstProcessExitedBeforeRecovery": true,
+      "totalActualDockerStarts": 1
+    }
+  },
+  "harnessEvictionProbe": {
+    "status": "unsupported-active-reference-blocker",
+    "exitCode": 2,
+    "rawReport": "/private/tmp/aboiteau-hybrid-mixed.zGJQCs/result.json",
+    "sourceDigests": {
+      "mixed-verify.mjs": "2431684b8c63889447de30f6359d88549041f21587493c6648ba8d6b74686dd3",
+      "mixed-collector.ts": "d8d555a058e6182843f1ba1069f8a4c6be78f4080fdb765e8607565c906773a1",
+      "provider.ts": "b08ae8a388f6c9d665adbe791dc58be73b6624c9197d7bb5c2fe6e7294e8a2ec",
+      "mixed-workspace.ts": "bcd9b1953cfc5d65db81fcd9c11ee48e7e4456f34983606796b346170998bd92",
+      "conversation-worker.ts": "dcb5a0061c4b702b010ae8ce97b549295f19382b69e6f63e013d29e852df4207"
+    },
+    "exactBlocker": "Timed out waiting to evict Durable Object: it still has active references.",
+    "activeTurn": {
+      "sessionID": "ses_dca5af1c6ffezuUjWh3yPHawei",
+      "turnID": "turn_c5594ab5-1b5a-4487-b1b7-cb4fdb0af97f",
+      "operationID": "758c86f3-c746-4542-9780-3e1eac0c4872",
+      "held": true
+    },
+    "hostGenerationBefore": "d912296d-8476-43f4-95fe-1b29851fe4ba",
+    "hostGenerationAfter": "d912296d-8476-43f4-95fe-1b29851fe4ba",
+    "modelGate": {
+      "attempt": 2,
+      "stateBefore": "blocked",
+      "stateAfter": "released",
+      "requestID": "be24491b-1d98-496a-862e-41509bdf54ec",
+      "inputRevision": "f203d603-191a-4fce-96d2-c3c6af9fce4a",
+      "preservedInput": "{\"requestID\":\"be24491b-1d98-496a-862e-41509bdf54ec\",\"inputRevision\":\"f203d603-191a-4fce-96d2-c3c6af9fce4a\",\"status\":\"queued\"}"
+    },
+    "afterRejectedEviction": {
+      "continuationReleasedForCleanup": true,
+      "turnState": "completed",
+      "accounting": "settled",
+      "modelAttempts": 3,
+      "successfulModelResponses": 3,
+      "interruptedAttempts": 0,
+      "harnessGenerations": 1,
+      "workspaceEffects": 1,
+      "approvalCount": 0,
+      "requestID": "be24491b-1d98-496a-862e-41509bdf54ec",
+      "attemptID": "b8130f6d-2181-4b66-acab-6db883dfd1ff",
+      "completionSHA256": "a55d27392ea184a5b8a0560164f059e278315e511db8bbf5c34ad42378691be3",
+      "receiptSHA256": "f9329292e5e78f1b86746507e2751e0123672bdfd8066be0873a22f954c6ea72",
+      "sourceSHA256": "9ffff965a626bd79e41d26c9ec635f0a785348b9acb8f8397035a6a6071e67d3",
+      "treeOID": "071d783cb685db38660a473358146809e001b71b",
+      "logDigests": {
+        "stdout": {
+          "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "0d4d1d38035c211fda64397c20017f64023102442234d2fdbb58caab10f83ccb",
+          "bytes": 247,
+          "capturedBytes": 247,
+          "truncated": false
+        }
+      },
+      "dockerStarts": 1,
+      "outcome": "passed",
+      "cleanupConfirmed": true,
+      "tests": {
+        "names": [
+          "preserves physical line numbers across a BOM, blank lines and CRLF",
+          "basic ledger operations"
+        ],
+        "passes": 2,
+        "failures": 0,
+        "stdout": {
+          "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "0d4d1d38035c211fda64397c20017f64023102442234d2fdbb58caab10f83ccb",
+          "bytes": 247,
+          "capturedBytes": 247,
+          "truncated": false
+        },
+        "output": "bun test v1.4.5 (a7733435c)\n\ntest/ledger-bom-crlf.test.ts:\n(pass) preserves physical line numbers across a BOM, blank lines and CRLF [0.96ms]\n\ntest/basic.test.ts:\n(pass) basic ledger operations [0.24ms]\n\n 2 pass\n 0 fail\n 6 expect() calls\nRan 2 tests across 2 files. [6.00ms]\n"
+      }
+    },
+    "conclusion": "DO eviction was rejected while the real OpenCode wake job held an active reference. No restart/resume pass is claimed. The private fixture release was used only to complete the same turn and clean up after recording the blocker.",
+    "abortExperiment": {
+      "rawDiagnosticLog": "/private/tmp/mixed-restart-abort-debug2.log",
+      "openCodeAbortReturned": true,
+      "gateAfterAbort": "blocked",
+      "modelAttempts": 6,
+      "successfulModelResponses": 2,
+      "interruptedAttempts": 0,
+      "conversationRetryReason": "Step interrupted",
+      "evictionAttempted": false,
+      "conclusion": "Abort did not close the gated provider operation or make the host evictable; production retry increased model attempts. It was not used for the final same-turn cleanup path."
+    }
+  },
+  "forcedRestartAfterRequest": {
+    "profile": "Forced workerd Durable Object restart after the native request was persisted, before the second bounded program. Generation 2 resumed the transcript through the normal OpenCode lifecycle. The local collector ran on shared Docker Desktop.",
+    "rawReport": "/private/tmp/aboiteau-hybrid-mixed.3gnUlf/result.json",
+    "rawReportSHA256": "0616d6941bd840cf03cc8e819d795b1a43be0f6c26912ff115cf794555d5ebee",
+    "workerSourceSHA256": {
+      "conversation-worker.ts": "31dcf510ef7c69f5a2709932e5fd6b06c04fd4d46e3f02c336495fb29e9c7a9a",
+      "mixed-workspace.ts": "dc646b76dda3c81e6c7f14e72c66a3a45b2f32001078588450814c065739e5d0",
+      "provider.ts": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968"
+    },
+    "frozenProtocolSHA256": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a",
+    "sessionID": "ses_dca42a046ffevOxyztP1NO5zLg",
+    "turnID": "turn_475be5d0-909e-45e3-b5ac-84d4c74643b4",
+    "reservationID": "83a31bac-782b-49bc-9232-43ae4234a0f9",
+    "generationBefore": "d88a0e00-02d5-4fd7-b80f-a546566e826b",
+    "generationAfter": "d9b9c5db-f11d-471e-803e-a84f38b4f4a6",
+    "boundRequestID": "f3d8f1e9-a795-41cb-8c3a-c054b1b521cb",
+    "inputRevision": "5a9c8662-3330-48c9-b53b-c2ed41de39f3",
+    "publishedRevision": "f3d8f1e9-a795-41cb-8c3a-c054b1b521cb",
+    "git": {
+      "commit": "cc9015f4d5e747556df761047b82737266e4053a",
+      "parent": "48642546f24ba2d4b1e795c4ebc8f82f598e6b55",
+      "tree": "071d783cb685db38660a473358146809e001b71b",
+      "snapshotSHA256": "97f06d56bf18a905aaaddde4e428875ef8ea322e410f03ac45c46f2bc2e4dd95"
+    },
+    "modelAttempts": 4,
+    "successfulModelResponses": 3,
+    "interruptedModelAttempts": 1,
+    "editReceipts": 1,
+    "nativeStarts": 1,
+    "cleanupConfirmed": true,
+    "testOutput": "bun test v1.4.5 (a7733435c)\n\n\ntest/ledger-bom-crlf.test.ts:\n(pass) preserves physical line numbers across a BOM, blank lines and CRLF [0.69ms]\n\ntest/basic.test.ts:\n(pass) basic ledger operations [0.36ms]\n\n 2 pass\n 0 fail\n 6 expect() calls\nRan 2 tests across 2 files. [5.00ms]\n",
+    "turnState": "completed",
+    "accounting": "settled"
+  },
+  "dedicatedVM": {
+    "qualification": "Local correctness and recovery; paired performance, provider cost, and production qualification remain unmeasured.",
+    "harnessRestart": {
+      "mode": "offline-qemu-harness-eviction",
+      "rawReport": "/private/tmp/aboiteau-hybrid-mixed.0DmUbM/result.json",
+      "rawReportSHA256": "f38cd185aea95460c81c33b76614a5046799b9a8a3942784d2143aa4518f7b0d",
+      "provenance": {
+        "verifierSHA256": "f624dcaaf2a92114a5a7e213df0ac2e64289d5d12b8678f527eb27e223b6173b",
+        "stagedInputsSHA256": {
+          "bun.lock": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+          "stow/bun.lock": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+          "bench/hybrid/acceptance.json": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a",
+          "bench/comparison/fixtures.ts": "8791deb1bf25dc85bb54aaa25f10efadb97ab9b1a9648ccba888ae3efa2c85c9",
+          "bench/comparison/prepare.ts": "0eec441e84fd9cb1bb5dc0a7a6acda1f2690a50bb7f57fb9022655a0923463f5",
+          "bench/comparison/oracle.ts": "02b2cf3f516e62152c87eb445130978b06db446861cb321169425a9ff5258c47",
+          "bench/comparison/protocol.ts": "c707754294508f1487b9b0c36d402ad298527be95c84ed941623726c0b964d6b",
+          "bench/hybrid/harness/provider.ts": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968",
+          "bench/hybrid/harness/mixed-collector.ts": "9a1324e2b8beaa6001544cddb73d4c2cc3be950cbceeb946af39867f707086b4",
+          "bench/hybrid/harness/mixed-workspace.ts": "25a458b1d8fa91d252df597d33ae1881132e7eeb8db8261a5b6849a59d7c9361",
+          "bench/hybrid/harness/conversation-worker.ts": "31dcf510ef7c69f5a2709932e5fd6b06c04fd4d46e3f02c336495fb29e9c7a9a",
+          "scripts/workspace-check-runner.ts": "6027644ecdd8d7d3dcd5b84f0aefc7c8a1488dfc6ca945a09efef1108c982a80",
+          "scripts/workspace-check-docker.ts": "e733e7b416558375fda899ac77981286a700b6df5015242285c89de137d2bde7",
+          "scripts/workspace-check-machine.ts": "4fb389fb4543d89477af4e7c5334395cd5613208e414979132879e8197a30364",
+          "bench/hybrid/vm/run.ts": "9fe2054def500ed99c8265cfed51a5b072e00f2536194380aad94248be1430f1",
+          "bench/hybrid/vm/prepare.go": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+          "bench/hybrid/vm/guest-init.go": "3a2ba7fc1b90142b855590065d06c0455ad795d5127ff0198db14ad7325ae499",
+          "src/conversation/native-check-grants.ts": "a8803a1ac752a23910a862dbdae3eda801f11dbbecb891307d90d2b59af971e7",
+          "src/conversation/turn-native-check.ts": "3907eb403426298be67f5333efb2e941e7c33113961c7bee6664f7d72cd4565c",
+          "src/conversation/workspace-checks.ts": "52be5ae32c763ded27eb262c0b41827307cdaf268bd2b5824a977eeb9bce1fef",
+          "src/conversation/workspace-check-dispatcher.ts": "46a6fc3cfe92fa95ba39d470dfbc8ccb4af96916675230bdae890f007d8fdbc5"
+        }
+      },
+      "sessionID": "ses_dca229165ffespU8tvHszjt7Lg",
+      "turnID": "turn_dabc0d1c-be35-4ca0-b6ae-44ee37c1bc80",
+      "scope": "workspace-test-v1",
+      "admission": {
+        "unauthenticated": 401,
+        "turnID": "turn_dabc0d1c-be35-4ca0-b6ae-44ee37c1bc80",
+        "replayed": true,
+        "changedScopeStatus": 409
+      },
+      "workspace": {
+        "bindingID": "2ee7c2de-486d-43d6-8eac-bd969c140493",
+        "originalRevision": "98b33835-2f4d-4e45-aa8e-9063300e9f7f",
+        "checkedRevision": "431cd457-ddf4-4a5b-944b-8cf277363895",
+        "publishedRevision": "0b7a1cab-c13a-4440-8179-040a3100edd2",
+        "editReceipts": 1,
+        "checkedSourceAndRegressionReadBack": true
+      },
+      "git": {
+        "commit": "c54c5db8de38c0610ba6b191cee377189667799a",
+        "parent": "8f85941eaf677eab8670b67acd4ea9c854f7840c",
+        "tree": "071d783cb685db38660a473358146809e001b71b",
+        "snapshotSHA256": "98552aad747eb532a43233ba94e4e141c5a5016064dbd880d2a4aa4df20585bb",
+        "oracle": {
+          "taskID": "L1",
+          "passed": true,
+          "tree": "071d783cb685db38660a473358146809e001b71b"
+        }
+      },
+      "job": {
+        "requestID": "0b7a1cab-c13a-4440-8179-040a3100edd2",
+        "attemptID": "5d93a97f-9cc2-4db1-91c6-155cf5206827",
+        "receiptSHA256": "2c161dfcdcbc40a460ddd80d4f9ead0b95f03672246461ff9d18aaa0e507b8f3",
+        "publicationSHA256": "74d62c7db1796282d7079cbcebbadcd5dc32ed1984b555c733ddb68e5381e57a",
+        "command": [
+          "bun",
+          "test"
+        ],
+        "freshness": {
+          "before": "matched",
+          "after": "matched"
+        },
+        "log": "bun test v1.4.5 (a7733435c)\n\n\ntest/ledger-bom-crlf.test.ts:\n(pass) preserves physical line numbers across a BOM, blank lines and CRLF [0.66ms]\n\ntest/basic.test.ts:\n(pass) basic ledger operations [0.15ms]\n\n 2 pass\n 0 fail\n 6 expect() calls\nRan 2 tests across 2 files. [4.00ms]"
+      },
+      "machine": {
+        "identity": {
+          "schemaVersion": 1,
+          "profile": "offline-qemu-arm64-v1",
+          "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+          "accelerator": "hvf",
+          "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+          "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+          "runnerSHA256": "9fe2054def500ed99c8265cfed51a5b072e00f2536194380aad94248be1430f1",
+          "guestInitSHA256": "3a2ba7fc1b90142b855590065d06c0455ad795d5127ff0198db14ad7325ae499",
+          "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+          "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+          "initramfsSHA256": "550add7ffb50e38ef0d30775729b4395b6c6e8cae5745f23fb7174b055d12b4a",
+          "identityHash": "c372b054028efcfaa6058bd8402dab8af58c956530b366327f9aea919040472d"
+        },
+        "vmStarted": true,
+        "accelerator": "hvf",
+        "qemuStartedAt": "2026-12-02T08:27:16.643Z",
+        "qemuFinishedAt": "2026-12-02T08:27:17.871Z",
+        "qemuExitCode": 0,
+        "qemuSignal": null,
+        "qemuStopped": true,
+        "commandOutcome": "passed",
+        "commandExitCode": 0,
+        "commandSignal": null,
+        "cleanupConfirmed": true,
+        "stderrSHA256": "7546cd3465952a160e242557448c9ca919e9107227c121002b6daecb3ab90a05",
+        "stdoutSHA256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+        "rootfsCacheHit": true,
+        "vmInvocations": 1,
+        "vmStarts": 1,
+        "additionalVMStarts": 0,
+        "dockerStarts": 0
+      },
+      "turnState": "completed",
+      "settlement": "settled",
+      "model": {
+        "generations": 2,
+        "attempts": 4,
+        "responses": 3,
+        "interruptedAttempts": 1
+      },
+      "hostRestart": {
+        "previousGeneration": "655025ae-ff74-41c4-bdf0-20567eb4cd12",
+        "resumedGeneration": "cf246084-e1c6-4a12-90fa-3b4f1fb1c123",
+        "originalToolResult": {
+          "inputRevision": "431cd457-ddf4-4a5b-944b-8cf277363895"
+        },
+        "nativeJobRequestsBeforeRestart": 0,
+        "reservationRetained": true,
+        "restoredToolResult": {
+          "inputRevision": "431cd457-ddf4-4a5b-944b-8cf277363895"
+        }
+      }
+    },
+    "lostAcknowledgements": {
+      "mode": "offline-qemu-lost-ack-recovery",
+      "rawReport": "/private/tmp/aboiteau-hybrid-mixed.XX2GyU/result.json",
+      "rawReportSHA256": "1cefe57e0126da353100821256cb45952c37b304cf6156009f56d649a63972eb",
+      "provenance": {
+        "verifierSHA256": "f624dcaaf2a92114a5a7e213df0ac2e64289d5d12b8678f527eb27e223b6173b",
+        "stagedInputsSHA256": {
+          "bun.lock": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+          "stow/bun.lock": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+          "bench/hybrid/acceptance.json": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a",
+          "bench/comparison/fixtures.ts": "8791deb1bf25dc85bb54aaa25f10efadb97ab9b1a9648ccba888ae3efa2c85c9",
+          "bench/comparison/prepare.ts": "0eec441e84fd9cb1bb5dc0a7a6acda1f2690a50bb7f57fb9022655a0923463f5",
+          "bench/comparison/oracle.ts": "02b2cf3f516e62152c87eb445130978b06db446861cb321169425a9ff5258c47",
+          "bench/comparison/protocol.ts": "c707754294508f1487b9b0c36d402ad298527be95c84ed941623726c0b964d6b",
+          "bench/hybrid/harness/provider.ts": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968",
+          "bench/hybrid/harness/mixed-collector.ts": "9a1324e2b8beaa6001544cddb73d4c2cc3be950cbceeb946af39867f707086b4",
+          "bench/hybrid/harness/mixed-workspace.ts": "25a458b1d8fa91d252df597d33ae1881132e7eeb8db8261a5b6849a59d7c9361",
+          "bench/hybrid/harness/conversation-worker.ts": "31dcf510ef7c69f5a2709932e5fd6b06c04fd4d46e3f02c336495fb29e9c7a9a",
+          "scripts/workspace-check-runner.ts": "6027644ecdd8d7d3dcd5b84f0aefc7c8a1488dfc6ca945a09efef1108c982a80",
+          "scripts/workspace-check-docker.ts": "e733e7b416558375fda899ac77981286a700b6df5015242285c89de137d2bde7",
+          "scripts/workspace-check-machine.ts": "4fb389fb4543d89477af4e7c5334395cd5613208e414979132879e8197a30364",
+          "bench/hybrid/vm/run.ts": "9fe2054def500ed99c8265cfed51a5b072e00f2536194380aad94248be1430f1",
+          "bench/hybrid/vm/prepare.go": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+          "bench/hybrid/vm/guest-init.go": "3a2ba7fc1b90142b855590065d06c0455ad795d5127ff0198db14ad7325ae499",
+          "src/conversation/native-check-grants.ts": "a8803a1ac752a23910a862dbdae3eda801f11dbbecb891307d90d2b59af971e7",
+          "src/conversation/turn-native-check.ts": "3907eb403426298be67f5333efb2e941e7c33113961c7bee6664f7d72cd4565c",
+          "src/conversation/workspace-checks.ts": "52be5ae32c763ded27eb262c0b41827307cdaf268bd2b5824a977eeb9bce1fef",
+          "src/conversation/workspace-check-dispatcher.ts": "46a6fc3cfe92fa95ba39d470dfbc8ccb4af96916675230bdae890f007d8fdbc5"
+        }
+      },
+      "sessionID": "ses_dca1f7c3bffe3cyKij7vJAUFYi",
+      "turnID": "turn_120a7fc6-d8c5-4fb8-adaa-1bc1342c485a",
+      "scope": "workspace-test-v1",
+      "admission": {
+        "unauthenticated": 401,
+        "turnID": "turn_120a7fc6-d8c5-4fb8-adaa-1bc1342c485a",
+        "replayed": true,
+        "changedScopeStatus": 409
+      },
+      "workspace": {
+        "bindingID": "aae9b4eb-d205-44ca-95ac-b52f471e4a6d",
+        "originalRevision": "b7d8be20-b226-4a32-9149-037a0652ff96",
+        "checkedRevision": "14226731-8c12-4fc6-8384-f5cdf0cc5d6c",
+        "publishedRevision": "9d323bb6-5251-4256-86a7-94198bb9508d",
+        "editReceipts": 1,
+        "checkedSourceAndRegressionReadBack": true
+      },
+      "git": {
+        "commit": "0b2ae7455d3adf4bf764f2c70aea14103d80d6cb",
+        "parent": "8f85941eaf677eab8670b67acd4ea9c854f7840c",
+        "tree": "071d783cb685db38660a473358146809e001b71b",
+        "snapshotSHA256": "0c7c2bec8f994b55d2292de9ab9c5139dbe778df864ccc6947d5cb1e17a9c179",
+        "oracle": {
+          "taskID": "L1",
+          "passed": true,
+          "tree": "071d783cb685db38660a473358146809e001b71b"
+        }
+      },
+      "job": {
+        "requestID": "9d323bb6-5251-4256-86a7-94198bb9508d",
+        "attemptID": "d0efdc58-aa02-48fe-9998-e14a546abc60",
+        "receiptSHA256": "bea8602224c5b57ad16eb126836ee9989770385d5e7a4258ae9798310ff47e17",
+        "publicationSHA256": "10fde0f1f69a89ffed285ab714acb4e074482c4e2395098ad6454b89f49cbc8b",
+        "command": [
+          "bun",
+          "test"
+        ],
+        "freshness": {
+          "before": "matched",
+          "after": "matched"
+        },
+        "log": "bun test v1.4.5 (a7733435c)\n\n\ntest/ledger-bom-crlf.test.ts:\n(pass) preserves physical line numbers across a BOM, blank lines and CRLF [0.85ms]\n\ntest/basic.test.ts:\n(pass) basic ledger operations [0.19ms]\n\n 2 pass\n 0 fail\n 6 expect() calls\nRan 2 tests across 2 files. [5.00ms]"
+      },
+      "machine": {
+        "identity": {
+          "schemaVersion": 1,
+          "profile": "offline-qemu-arm64-v1",
+          "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+          "accelerator": "hvf",
+          "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+          "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+          "runnerSHA256": "9fe2054def500ed99c8265cfed51a5b072e00f2536194380aad94248be1430f1",
+          "guestInitSHA256": "3a2ba7fc1b90142b855590065d06c0455ad795d5127ff0198db14ad7325ae499",
+          "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+          "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+          "initramfsSHA256": "550add7ffb50e38ef0d30775729b4395b6c6e8cae5745f23fb7174b055d12b4a",
+          "identityHash": "c372b054028efcfaa6058bd8402dab8af58c956530b366327f9aea919040472d"
+        },
+        "vmStarted": true,
+        "accelerator": "hvf",
+        "qemuStartedAt": "2026-12-02T08:30:38.989Z",
+        "qemuFinishedAt": "2026-12-02T08:30:40.650Z",
+        "qemuExitCode": 0,
+        "qemuSignal": null,
+        "qemuStopped": true,
+        "commandOutcome": "passed",
+        "commandExitCode": 0,
+        "commandSignal": null,
+        "cleanupConfirmed": true,
+        "stderrSHA256": "7d3031df62cc9164299f6e2a022311e90889aa9c19502796080e49ffd19703cc",
+        "stdoutSHA256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+        "rootfsCacheHit": true,
+        "vmInvocations": 1,
+        "vmStarts": 1,
+        "additionalVMStarts": 0,
+        "dockerStarts": 0
+      },
+      "turnState": "completed",
+      "settlement": "settled",
+      "model": {
+        "generations": 1,
+        "attempts": 3,
+        "responses": 3,
+        "interruptedAttempts": 0
+      },
+      "ackRecovery": {
+        "firstProcessExitedBeforeRecovery": true,
+        "claimRequestID": "26e2a873-eef3-4918-8369-bcebf8af38d8",
+        "sameAttempt": true,
+        "firstClaimResponses": [
+          {
+            "attemptID": "d0efdc58-aa02-48fe-9998-e14a546abc60",
+            "claimRequestID": "26e2a873-eef3-4918-8369-bcebf8af38d8"
+          },
+          {
+            "attemptID": "d0efdc58-aa02-48fe-9998-e14a546abc60",
+            "claimRequestID": "26e2a873-eef3-4918-8369-bcebf8af38d8"
+          }
+        ],
+        "savedPhase": "receipt_ready",
+        "sameCompletedReceipt": true,
+        "newClaims": 0,
+        "newVMInvocations": 0,
+        "newVMStarts": 0,
+        "newDockerCheckerStarts": 0
+      }
+    },
+    "earlyIdentityMismatch": {
+      "rawAttemptDirectory": "/private/tmp/aboiteau-hybrid-mixed.0aN6zd/aboiteau-mixed-runner-7nkBH1/d025a021-c1d9-4f7b-9916-ea43696fe6c2/evidence",
+      "result": "Withheld completion after a mismatch between pre-claim and observed rootfs identity. The candidate now hashes normalized filesystem entries, records the transport checksum independently, and validates the pinned machine identity again before launch."
+    }
+  },
+  "postWriterQueueRegression": {
+    "result": "passed",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-mixed.NYeCOQ/result.json",
+      "sha256": "b873bff710f04c4b456ab68884e2361f4cc99e4c38a778df4641053db72ffc56"
+    },
+    "scope": "Public read-only native check grant with harness restart and competing-writer-aware Stow.",
+    "turnID": "turn_bd1f8e53-e086-4901-8ce2-64a8a5acb245",
+    "inputRevision": "be11a0d4-a088-4519-bef0-b1310f52668f",
+    "oracle": {
+      "taskID": "L1",
+      "passed": true,
+      "tree": "071d783cb685db38660a473358146809e001b71b"
+    },
+    "vmStarts": 1,
+    "dockerCheckerStarts": 0,
+    "cleanup": "QEMU exited and its private job files were removed",
+    "tests": {
+      "passed": 2,
+      "failed": 0
+    },
+    "accounting": "settled",
+    "authorityReplay": {
+      "turnID": "turn_bd1f8e53-e086-4901-8ce2-64a8a5acb245",
+      "replayed": true,
+      "changedScopeStatus": 409
+    }
+  },
+  "postPrivateImportSessionRegression": {
+    "result": "passed",
+    "scope": "Public mixed workflow with the session-scoped Stow file tools and lazy import hook, using the established prebound Git source.",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-mixed-private-import-regression.json",
+      "sha256": "84068394d436ffb441155e6d577e648fb3889732363889f7ce500faecb389d7d"
+    },
+    "turnID": "turn_781f930f-f56f-462c-8927-4c3c9b6d731f",
+    "inputRevision": "aa192737-df87-472f-bacf-2b1bbb71df61",
+    "oracle": {
+      "taskID": "L1",
+      "passed": true,
+      "tree": "071d783cb685db38660a473358146809e001b71b"
+    },
+    "vmStarts": 1,
+    "dockerCheckerStarts": 0,
+    "cleanup": "QEMU exited and its private job files were removed",
+    "tests": {
+      "passed": 2,
+      "failed": 0
+    },
+    "accounting": "settled",
+    "authorityReplay": {
+      "turnID": "turn_781f930f-f56f-462c-8927-4c3c9b6d731f",
+      "replayed": true,
+      "changedScopeStatus": 409
+    },
+    "harnessRecovery": "restarted"
+  }
+}

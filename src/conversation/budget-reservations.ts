@@ -1,4 +1,5 @@
-import { ConversationStore, type BudgetReservation } from "../state"
+import { ConversationStore, type BudgetReservation, type KeyValueStorage } from "../state"
+import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 import type { DispatchTurnOptions } from "../turns"
 
@@ -27,10 +28,10 @@ export interface BudgetReservationJobsPort {
 
 export interface ConversationBudgetReservationsOptions {
   conversationID: string
-  storage: DurableObjectStorage
+  storage: ConversationTransactionStorage
   store: ConversationStore
   settings(): BudgetSettingsPort
-  jobs: BudgetReservationJobsPort
+  jobs(storage: KeyValueStorage): BudgetReservationJobsPort
   beforeDispatch(): Promise<void>
 }
 
@@ -147,17 +148,17 @@ export class ConversationBudgetReservations {
     try {
       await this.options.beforeDispatch()
       await options.verify?.()
-      return await this.options.storage.transaction(async () => {
-        const marked = await this.options.store.markBudgetReservationDispatched(
+      return await mutateConversation(this.options, async ({ store, jobs }) => {
+        const marked = await store.markBudgetReservationDispatched(
           reservation.reservationID,
           reservation.date!,
           turnBaseline,
           options,
         )
         if (!marked) return false
-        const state = await this.options.store.get()
-        await this.options.jobs.cancelQueuedAdmission()
-        await this.options.jobs.observe(Date.now() + POLL_MS, {
+        const state = await store.get()
+        await jobs.cancelQueuedAdmission()
+        await jobs.observe(Date.now() + POLL_MS, {
           reservationID: reservation.reservationID,
           reservationDate: reservation.date!,
           sessionID: state.sessionID,

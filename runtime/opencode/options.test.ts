@@ -65,7 +65,7 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
   })
 
-  test("points configured plugins at importable server files", () => {
+  test("points configured plugins at loadable directories", () => {
     const env: RuntimeEnvironment = {
       ...base,
       WORKSPACE: "/workspace",
@@ -78,10 +78,37 @@ describe("evented runtime options", () => {
     }
     const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
     expect(content.plugins).toHaveLength(2)
-    expect(content.plugins?.[0]?.endsWith("repository-inspection/server.ts")).toBe(true)
-    expect(content.plugins?.[1]?.endsWith("harness-feedback/server.ts")).toBe(true)
-    // A directory fails to import and silently empties the provider catalogue.
-    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isFile()).toBe(true)
+    expect(content.plugins?.[0]?.endsWith("repository-inspection")).toBe(true)
+    expect(content.plugins?.[1]?.endsWith("harness-feedback")).toBe(true)
+    // OpenCode 2.4 resolves configured plugins as packages or directories and
+    // drops a bare file path without loading it.
+    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isDirectory()).toBe(true)
+  })
+
+  test("bundles the crab browser plugin only when a browser binary is configured", () => {
+    const env: RuntimeEnvironment = {
+      ...base,
+      WORKSPACE: "/workspace",
+      OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}',
+    }
+    const plugins = (value: RuntimeEnvironment) =>
+      (JSON.parse(serverOptions(value, runtimePaths(value), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }).plugins ?? []
+    expect(plugins(env)).toHaveLength(1)
+    const browser = plugins({ ...env, CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp" })
+    expect(browser).toHaveLength(2)
+    expect(browser[1]?.endsWith("crab-browser")).toBe(true)
+    expect(statSync(browser[1] ?? "").isDirectory()).toBe(true)
+  })
+
+  test("keeps the feedback investigator free of the browser plugin", () => {
+    const env = {
+      ...base,
+      HARNESS_FEEDBACK_AGENT: "1",
+      CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
+      OPENCODE_CONFIG_CONTENT: '{"agents":{"title":{"disabled":true}}}',
+    }
+    const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
+    expect(content.plugins).toBeUndefined()
   })
 
   test("selects the named feedback agent and preserves the accounting policy", () => {

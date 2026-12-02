@@ -1,0 +1,443 @@
+{
+  "schemaVersion": 4,
+  "stow": "0.4.4",
+  "native": [
+    {
+      "name": "stage",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "writes": 7,
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "publish",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "writes": 2,
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "later",
+      "observed": {
+        "laterHead": "job-later",
+        "parent": "job-alpha"
+      },
+      "writes": 3,
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile",
+      "observed": {
+        "status": "resolved",
+        "winner": "job-alpha",
+        "priorBase": "verified",
+        "losingCandidate": "not-in-committed-ancestry",
+        "head": "job-later",
+        "ancestry": [
+          "job-later",
+          "job-alpha",
+          "base"
+        ],
+        "unknownReason": null,
+        "reconciliationWrites": 0
+      },
+      "writes": 0,
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile-missing",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [],
+        "unknownReason": "missing revision job-later",
+        "reconciliationWrites": 0
+      },
+      "writes": 0,
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile-truncated",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [
+          "job-later"
+        ],
+        "unknownReason": "ancestry inspection limit reached",
+        "reconciliationWrites": 0
+      },
+      "writes": 0,
+      "termination": "SIGKILL"
+    }
+  ],
+  "embedded": [
+    {
+      "name": "stage",
+      "instance": "08786e63-ca2d-4ad9-a2cc-a2dbdc6036d7",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 7,
+        "records": 15,
+        "physicalBytes": 11081
+      }
+    },
+    {
+      "name": "publish",
+      "instance": "8ed3ef2b-6d58-4657-89c8-f97aa94f45d1",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 9,
+        "records": 17,
+        "physicalBytes": 13435
+      }
+    },
+    {
+      "name": "later",
+      "instance": "15922083-1ab5-4ca8-a145-5e7a4372edb1",
+      "observed": {
+        "laterHead": "job-later",
+        "parent": "job-alpha"
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21903
+      }
+    },
+    {
+      "name": "reconcile",
+      "instance": "89a29277-743d-4a3a-bd91-af5264007a92",
+      "observed": {
+        "status": "resolved",
+        "winner": "job-alpha",
+        "priorBase": "verified",
+        "losingCandidate": "not-in-committed-ancestry",
+        "head": "job-later",
+        "ancestry": [
+          "job-later",
+          "job-alpha",
+          "base"
+        ],
+        "unknownReason": null,
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21903
+      }
+    },
+    {
+      "name": "reconcile-missing",
+      "instance": "4cc92b86-c4ec-4ce5-bd25-ac87c6242fab",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [],
+        "unknownReason": "missing revision job-later",
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21903
+      }
+    },
+    {
+      "name": "reconcile-truncated",
+      "instance": "3474faeb-6565-4a4a-b356-cac48e72d783",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [
+          "job-later"
+        ],
+        "unknownReason": "ancestry inspection limit reached",
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21903
+      }
+    }
+  ],
+  "nativeToEmbedded": {
+    "restored": {
+      "restoredObjects": 9,
+      "restoredBytes": 326
+    },
+    "plaintextSHA256": "8212091b76fe5d5691746ed675ef93267714810224642479888943e37098ab22",
+    "archiveBytes": 1388,
+    "tamperRejected": true,
+    "originalWinner": "job-alpha",
+    "head": "job-later"
+  },
+  "embeddedToNative": {
+    "restored": {
+      "restoredObjects": 9,
+      "restoredBytes": 326
+    },
+    "plaintextSHA256": "8212091b76fe5d5691746ed675ef93267714810224642479888943e37098ab22",
+    "archiveBytes": 1388,
+    "tamperRejected": true,
+    "originalWinner": "job-alpha",
+    "head": "job-later"
+  },
+  "nativeWorkspace": {
+    "status": "passed",
+    "localProcessOnly": true,
+    "baseRevision": "70f4974b-18dd-432f-842c-373a24b90fae",
+    "revisionID": "1dc3eebe-6177-4bbc-9be0-7f4750984a5e",
+    "parentRevision": "70f4974b-18dd-432f-842c-373a24b90fae",
+    "candidateRevision": "4ee5982e-c636-4b18-806d-32684fcde5f4",
+    "candidateParentRevision": "70f4974b-18dd-432f-842c-373a24b90fae",
+    "headRevision": "1dc3eebe-6177-4bbc-9be0-7f4750984a5e",
+    "conflict": {
+      "status": "conflict",
+      "headUnchanged": true,
+      "candidateRetained": true
+    },
+    "files": [
+      {
+        "path": "payload.bin",
+        "mode": 420,
+        "executable": false,
+        "bytes": 5,
+        "sha256": "b0874e92cddcf0a9556f1b2e0764ddafd5dfbd51e4a35f62ab8450244eac69b5"
+      },
+      {
+        "path": "README.md",
+        "mode": 420,
+        "executable": false,
+        "bytes": 26,
+        "sha256": "8bf16de9ec5b08592609add5be4bc7dc306d7c2af4a2061a58a4c4fc1fb51602"
+      },
+      {
+        "path": "verify.sh",
+        "mode": 493,
+        "executable": true,
+        "bytes": 53,
+        "sha256": "b1b398e59bbf302beb75f9331960061d7d3f37202568d33947adc3aed5e9a492"
+      }
+    ],
+    "gitTree": "517116a2dfff8174d654ec32f9bafb4022f268fa",
+    "recoveredConflict": {
+      "status": "conflict",
+      "candidateRevision": "4ee5982e-c636-4b18-806d-32684fcde5f4",
+      "parentRevision": "70f4974b-18dd-432f-842c-373a24b90fae",
+      "headRevision": "1dc3eebe-6177-4bbc-9be0-7f4750984a5e",
+      "writes": 0
+    },
+    "editRecovery": {
+      "recovered": {
+        "status": "committed",
+        "revisionID": "d82cdfac-7232-4beb-82df-c74d0e10caee",
+        "parentRevision": "1dc3eebe-6177-4bbc-9be0-7f4750984a5e",
+        "writes": 0
+      },
+      "laterRevision": "7a70133b-74b0-4a1a-831d-77fb285d3eac",
+      "mismatchedParent": "unknown"
+    },
+    "nativeCheck": "git add --all; git diff --cached --check; git write-tree; verify tree modes and blobs"
+  },
+  "embeddedWorkspace": {
+    "status": "passed",
+    "localProcessOnly": true,
+    "baseRevision": "b56d6c6c-0a86-49a9-90aa-07970b6d0719",
+    "revisionID": "3e9a754e-692c-4e15-9d4d-33b240e8e060",
+    "parentRevision": "b56d6c6c-0a86-49a9-90aa-07970b6d0719",
+    "candidateRevision": "99e2825a-bc5c-408a-b821-fb76a17e0a23",
+    "candidateParentRevision": "b56d6c6c-0a86-49a9-90aa-07970b6d0719",
+    "headRevision": "3e9a754e-692c-4e15-9d4d-33b240e8e060",
+    "conflict": {
+      "status": "conflict",
+      "headUnchanged": true,
+      "candidateRetained": true
+    },
+    "files": [
+      {
+        "path": "payload.bin",
+        "mode": 420,
+        "executable": false,
+        "bytes": 5,
+        "sha256": "b0874e92cddcf0a9556f1b2e0764ddafd5dfbd51e4a35f62ab8450244eac69b5"
+      },
+      {
+        "path": "README.md",
+        "mode": 420,
+        "executable": false,
+        "bytes": 26,
+        "sha256": "8bf16de9ec5b08592609add5be4bc7dc306d7c2af4a2061a58a4c4fc1fb51602"
+      },
+      {
+        "path": "verify.sh",
+        "mode": 493,
+        "executable": true,
+        "bytes": 53,
+        "sha256": "b1b398e59bbf302beb75f9331960061d7d3f37202568d33947adc3aed5e9a492"
+      }
+    ],
+    "gitTree": "517116a2dfff8174d654ec32f9bafb4022f268fa",
+    "recoveredConflict": {
+      "status": "conflict",
+      "candidateRevision": "99e2825a-bc5c-408a-b821-fb76a17e0a23",
+      "parentRevision": "b56d6c6c-0a86-49a9-90aa-07970b6d0719",
+      "headRevision": "3e9a754e-692c-4e15-9d4d-33b240e8e060",
+      "writes": 0
+    },
+    "editRecovery": {
+      "recovered": {
+        "status": "committed",
+        "revisionID": "969b4971-a366-4acb-8ff1-f55b9cd679c8",
+        "parentRevision": "3e9a754e-692c-4e15-9d4d-33b240e8e060",
+        "writes": 0
+      },
+      "laterRevision": "eb35e564-c22b-471b-825a-840d58fd7ce6",
+      "mismatchedParent": "unknown"
+    },
+    "nativeCheck": "git add --all; git diff --cached --check; git write-tree; verify tree modes and blobs"
+  },
+  "nativeCheckPublication": {
+    "status": "passed",
+    "baseRevision": "555d604d-8766-4c93-82da-9d0bf35b796f",
+    "requestID": "859600d0-5c84-4d90-ae56-b471c1597e3e",
+    "revisionID": "859600d0-5c84-4d90-ae56-b471c1597e3e",
+    "parentRevision": "555d604d-8766-4c93-82da-9d0bf35b796f",
+    "completionSHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "laterRevision": "d1bf7de4-d13a-47d4-90bf-673c60987efc",
+    "losingCandidate": {
+      "requestID": "e2f79f84-e203-4011-8d53-613a8403303e",
+      "completionSHA256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "status": "conflict",
+      "parentRevision": "555d604d-8766-4c93-82da-9d0bf35b796f",
+      "retained": true
+    },
+    "exactReplayAfterLaterHead": "committed",
+    "losingReplayAfterLaterHead": "conflict",
+    "conflictingDigestsRejected": true,
+    "replayWrites": [
+      0,
+      0
+    ]
+  },
+  "embeddedCheckPublication": {
+    "status": "passed",
+    "baseRevision": "9b3dbe55-eabb-41b9-973b-c36f2aca3b98",
+    "requestID": "d6ca1b01-cc09-4788-a974-dd571bfc8cb3",
+    "revisionID": "d6ca1b01-cc09-4788-a974-dd571bfc8cb3",
+    "parentRevision": "9b3dbe55-eabb-41b9-973b-c36f2aca3b98",
+    "completionSHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "laterRevision": "a7655a18-3c9b-4d10-8671-25c07e0f021f",
+    "losingCandidate": {
+      "requestID": "5a80dc0a-ab5f-4aef-a339-c5bce015d634",
+      "completionSHA256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "status": "conflict",
+      "parentRevision": "9b3dbe55-eabb-41b9-973b-c36f2aca3b98",
+      "retained": true
+    },
+    "exactReplayAfterLaterHead": "committed",
+    "losingReplayAfterLaterHead": "conflict",
+    "conflictingDigestsRejected": true,
+    "replayWrites": "verified-by-unchanged-embedded-usage"
+  }
+}

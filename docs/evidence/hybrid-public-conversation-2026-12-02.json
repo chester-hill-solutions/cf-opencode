@@ -1,0 +1,368 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "result": "passed",
+  "scope": "Authenticated public Conversation API on local workerd with production Conversation, Lifecycle scheduler, OpenCodeHarness, Settings and persistent Stow; deterministic local provider; no task VM binding.",
+  "reproduce": "env -i PATH=/Users/ladmin/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin TMPDIR=/private/tmp BUN_INSTALL_CACHE_DIR=/private/tmp/aboiteau-light-harness.6eqQW4/cache STOW_FIXTURE_CACHE=/private/tmp/aboiteau-stow-044.r7i9gF/cache sh bench/hybrid/run-local.sh conversation",
+  "fixture": "/private/tmp/aboiteau-hybrid-conversation.7klR6u",
+  "rawReport": {
+    "path": "/private/tmp/aboiteau-hybrid-conversation.7klR6u/result.json",
+    "sha256": "296bd9587aaf5c4b13a5a5fe8880805106d47eff18221c599985cb8b3ec456e3"
+  },
+  "runLog": {
+    "path": "/private/tmp/aboiteau-public-conversation-final2-2026-12-02.log",
+    "sha256": "323794dcc4e4d7e34c37596e6f29df63e8239b21a1301c58347c62d11af7706f"
+  },
+  "sourceSHA256": {
+    "bench/hybrid/harness/bun.lock": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+    "bench/hybrid/harness/package.json": "46350532600464ffddc81b90d1c24af97c5e20d94f5278a71c8426cd221bcc1e",
+    "bench/hybrid/storage/bun.lock": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+    "bench/hybrid/storage/package.json": "560f0fd62bdfbcf6fb3b32358f30b887c30a08ed0d46f8c28456eee885f39f34",
+    "bench/hybrid/harness/conversation-verify.mjs": "406c2ec290d182d4e2c86b2a9fb6d0d811afdd9a4b072634f56c3d35ce50a576",
+    "bench/hybrid/harness/conversation-entry.ts": "14157e5be89f8e88dc25a57cac1e427eb27743cd31f9592d0a8880d4115c4c5f",
+    "bench/hybrid/harness/conversation-worker.ts": "dcb5a0061c4b702b010ae8ce97b549295f19382b69e6f63e013d29e852df4207",
+    "bench/hybrid/harness/wrangler.conversation.json": "0de9bbd059c54b37b66192565d0fdb942c81958ec4f69005161e83fe4df55c22",
+    "bench/hybrid/harness/provider.ts": "b08ae8a388f6c9d665adbe791dc58be73b6624c9197d7bb5c2fe6e7294e8a2ec",
+    "bench/hybrid/harness/workspace-fixture.ts": "f17608078c241ad090c71b45852e7961dc2d006c0787923e9903130d9c51f825",
+    "bench/hybrid/harness/workspace-tools.ts": "5687627725740c7665dd3b7ea140a8bc74358b255563db67ea938090a00d47aa",
+    "bench/hybrid/harness/mixed-workspace.ts": "bcd9b1953cfc5d65db81fcd9c11ee48e7e4456f34983606796b346170998bd92",
+    "bench/hybrid/storage/worker.js": "950dce68e0fe259b35a058757ed15dfd172d8abdbfe4e41ea257da15582c0395",
+    "bench/hybrid/storage/workspace-api.mjs": "dd2a203e8d8ef89ab7dfd1fc43b09cd95aae9cf356feb07dc76edd4dfb07ca0c",
+    "bench/hybrid/storage/content-adapter.ts": "c036ae88dcc63c0842b58eced4277d70d806c1ab659e4eb6ed1f69dab0c2a7f5",
+    "bench/hybrid/storage/workspace.mjs": "8ba31d03dd90cdd39313978ddc08fdd56ed52aa5e62674135a17cfa031f0a2f4",
+    "bench/comparison/oracle.ts": "02b2cf3f516e62152c87eb445130978b06db446861cb321169425a9ff5258c47",
+    "bench/comparison/fixtures.ts": "8791deb1bf25dc85bb54aaa25f10efadb97ab9b1a9648ccba888ae3efa2c85c9",
+    "src/index.ts": "eaba3bf0224ab2316684a955c63df26ff26fece5943d383d038aef85b0c4bdc0",
+    "src/conversation.ts": "d4bbcddb90dd0ee9c6b5397e1d0e1eb7d6f12d5cc2be24d81c41ef5b494b6c7a",
+    "src/conversation/session-host.ts": "0415614612cc50cbde313751c1193ead12bb7772090cd03b5709e7dbb855c405",
+    "src/conversation/session-owner.ts": "ed6ec5f1d5698ef365991060a36e52a7fdc53daa95365a19d3969edb73f7053b",
+    "src/conversation/turn-execution.ts": "1c28e8443282020e64eb6c1b48dd648c34950671508d9f1869ef62ce66792d35",
+    "src/conversation/turn-observation.ts": "4a238e4fc674e0408118e528eef6a2a4484ef5bc5f37c4d20db6af96c34c1fa6",
+    "src/conversation/turn-replies.ts": "7fd1eef9f2c2b4dfb19f739a9b89dbde940b22af8aecb4fe6e84bc05f4ceef9e",
+    "src/conversation/admissions.ts": "0f20c94d0e01172f67433841cd710245b597c0c65d712a35601e892375a4e160",
+    "src/conversation/message-pipeline.ts": "21ae8c8f3809e17250119f7e705fdba0f07a930cf5e908ae07330ff5e2a9457b",
+    "src/conversation/usage.ts": "6265f6f443c9154078a672c435705959975fa57c3820cabcbeeed22e73c3778e",
+    "src/conversation/workspace-checks.ts": "a40d447ff312c766325246644f933e324ccd0b0c5088a6cd3ad996f0900b6bba",
+    "src/conversation/workspace-check-dispatcher.ts": "82c246e47d27caa5ca62f95f131b2b00f48f153d313b9f1002793cb0500e8f11",
+    "src/conversation/workspace-check-registration.ts": "bf7029b625b048477fffca45284edd7bcfb2cc65e3b97a732c5eade4c4f0ddaf",
+    "src/conversation/turn-native-check.ts": "eba431321328a4246fbd6911f6b3c03d4e2f05ca88fd3ad33221a1b8c75f56db",
+    "src/stow-workspace-check-source.ts": "fe2edc12710112ad92fab6af6b933eb613d9f1d52126e047c4b8e8f01e0b6ccf",
+    "src/state.ts": "46734a3b5d00f8a068c586a8c8a3a98f10de936f7ba096df087a10e5407be994",
+    "src/settings-do.ts": "28cbe07f507ac4f43e833047ffce479a63183415e2d10a46eaf5ec2318ae8a22"
+  },
+  "checks": {
+    "unauthenticatedStatus": 401,
+    "turnState": "completed",
+    "accounting": "settled",
+    "phase": "idle",
+    "settlementBlocked": false,
+    "activeTurnID": null,
+    "modelCalls": 2,
+    "workspaceEffects": 1,
+    "workspaceRevision": "9723aa26-35e9-44cd-be4d-26d64bd44582",
+    "files": [
+      {
+        "path": "package.json",
+        "mode": 420,
+        "sha256": "e07841e9a34e31f4177272a9fb6680a125290b926236cc2d2a75796c3f6d8283"
+      },
+      {
+        "path": "src/cli.ts",
+        "mode": 420,
+        "sha256": "4ff994358b9a28d209d5821ea5a7c2c728e6a62b2013a05d5970a0b0218882d7"
+      },
+      {
+        "path": "src/index.ts",
+        "mode": 420,
+        "sha256": "951b1b9c0d0863f49c9a2dd6ae782844699f8a202ebca2ea15df7f0e35f74088"
+      },
+      {
+        "path": "test/basic.test.ts",
+        "mode": 420,
+        "sha256": "0964419fff1a7d1762d6087233691ff014ec10adda8d4d38f0caa809bdc85656"
+      },
+      {
+        "path": "test/ledger-bom-crlf.test.ts",
+        "mode": 420,
+        "sha256": "10fcf5ac39bc55b262c7a6dd61bbe5c62f84252f3171ec1285c2baab0e395ed3"
+      }
+    ],
+    "nativeBinding": false,
+    "usage": {
+      "input": 20,
+      "output": 2,
+      "reservedUSD": 0
+    },
+    "replayAfterEviction": {
+      "replayed": true,
+      "sameTurn": true,
+      "sameWorkspace": true,
+      "sameEffects": true,
+      "modelCalls": 2
+    }
+  },
+  "captureFault": {
+    "whileBlocked": {
+      "storedTurn": "running",
+      "projectedTurn": "completed",
+      "accounting": "held",
+      "phase": "settling",
+      "activeTurnID": "turn_69e8ed71-b5aa-4f93-90ef-00376dc6536c",
+      "captureBlocked": true,
+      "captureProof": null,
+      "modelCalls": 2,
+      "workspaceEffects": 1,
+      "reservedUSD": 0.1
+    },
+    "afterRecovery": {
+      "turn": "completed",
+      "accounting": "settled",
+      "phase": "idle",
+      "captureBlocked": false,
+      "captureProof": {
+        "revisionID": "3dfd42f5-f55f-478f-95bf-041dfb40c099",
+        "operationID": "816d4fec-9dbd-4288-a61c-87cb069df7a1"
+      },
+      "modelCalls": 2,
+      "workspaceEffects": 1,
+      "sameEditReceipt": true,
+      "sameReply": true
+    }
+  },
+  "postNativeGrantRegression": {
+    "result": "passed",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-conversation.UoF8Wn/result.json",
+      "sha256": "b41d17c5cc89bca282799b8bcdf9098d614479fef7dc498faa39932d122582ac"
+    },
+    "turnID": "turn_51c14c2e-6ef0-49f3-997d-d5741079bb11",
+    "turnState": "completed",
+    "accounting": "settled",
+    "revisionID": "fac0fd2d-93e0-4ae2-822c-a70a8264a10c",
+    "modelCalls": 2,
+    "workspaceEffects": 1,
+    "nativeBinding": false,
+    "taskVMStarts": 0,
+    "sameTurnAndWorkspaceAfterReplay": true,
+    "verifiedCaptureHoldRecoveredWithoutAnotherEdit": true
+  },
+  "postWriterQueueRegression": {
+    "result": "passed",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-conversation.g2KhFj/result.json",
+      "sha256": "0f0157bd6f92aa342e68550d1c3b1659d2f7a3689f934e616efcbc5dde27beff"
+    },
+    "turnID": "turn_d39f2fa6-8143-4bd1-a0c9-afa33a485260",
+    "revisionID": "8703f07f-0639-4f65-981f-a7b20be15e6a",
+    "modelCalls": 2,
+    "workspaceEffects": 1,
+    "nativeBinding": false,
+    "taskVMStarts": 0,
+    "accounting": "settled",
+    "replayed": true
+  },
+  "postPrivateImportFileToolsRegression": {
+    "result": "passed",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-light-conversation-private-import-regression.json",
+      "sha256": "b3630b3b2811175596ce20ff7e372c10f5a5a7b706315d46d947253be92d4edb"
+    },
+    "turnID": "turn_8c24fc89-b8f8-4b43-ac2f-c14253328919",
+    "revisionID": "eedcde43-fc30-4fc7-ac07-0293c48b1e5f",
+    "modelCalls": 2,
+    "workspaceEffects": 1,
+    "taskVMStarts": 0,
+    "nativeBinding": false,
+    "accounting": "settled",
+    "replayed": true,
+    "sources": [
+      {
+        "path": "src/conversation/workspace-file-tools.ts",
+        "sha256": "aaaa816c00ed4bce252a4e5b634b73173a3d94646241bac03011c03478328887"
+      },
+      {
+        "path": "bench/hybrid/harness/conversation-worker.ts",
+        "sha256": "5ed1a5a5b2c87993f94504d5fde777b65bda3b97151ee2b9637fb3a2661f13f5"
+      }
+    ]
+  },
+  "postPublicWriterRegression": {
+    "result": "passed",
+    "qualification": "fresh local public Conversation profile after native writer admission/host changes; deterministic fixture provider; no hosted provider or task VM",
+    "command": "env -i PATH=/Users/ladmin/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin TMPDIR=/private/tmp BUN_INSTALL_CACHE_DIR=/private/tmp/aboiteau-light-harness.6eqQW4/cache STOW_FIXTURE_CACHE=/private/tmp/aboiteau-stow-044.r7i9gF/cache sh bench/hybrid/run-local.sh conversation",
+    "fixture": "/private/tmp/aboiteau-hybrid-conversation.XQ04qS",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-conversation.XQ04qS/result.json",
+      "sha256": "ae60d020e45569f8986259415907be2a2e584f7917ef4532b71c002cc683124b"
+    },
+    "runLog": {
+      "path": "/private/tmp/aboiteau-public-writer-conversation-regression-2026-12-02.log",
+      "sha256": "e8cbabd53321fa6b7ea74e87aac586223bdebb7d22f59c8ae3488659bc51f055"
+    },
+    "checks": {
+      "unauthenticatedStatus": 401,
+      "turnID": "turn_cfedd964-099f-4229-a9f6-efd8d3ebd7a9",
+      "turnState": "completed",
+      "accounting": "settled",
+      "phase": "idle",
+      "settlementBlocked": false,
+      "activeTurnID": null,
+      "workspaceRevision": "9c296231-cb80-4853-9f25-f87f95fbc2c2",
+      "modelCalls": 2,
+      "workspaceEffects": 1,
+      "usage": {
+        "input": 20,
+        "output": 2,
+        "costUSD": 0,
+        "reservedUSD": 0
+      },
+      "nativeBinding": false,
+      "taskVMStarts": 0,
+      "taskVMConfiguration": "conversation fixture has no task VM binding or VM runner stage; HYBRID_CHECK_VM unset",
+      "replay": {
+        "replayed": true,
+        "sameTurn": true,
+        "turnState": "completed"
+      },
+      "afterDurableObjectRestart": {
+        "sameWorkspace": true,
+        "sameEffects": true,
+        "sameModelCalls": true,
+        "captureBlocked": false,
+        "captureProof": {
+          "revisionID": "9c296231-cb80-4853-9f25-f87f95fbc2c2",
+          "operationID": "98962f26-f8b7-46a5-9f49-4f57065cb2ce"
+        }
+      }
+    },
+    "stagedFileHashes": {
+      "src/index.ts": {
+        "sha256": "dff551398d5b107e823ee0e75826eb4148079d660bc8522ca3082d341478ee7d",
+        "stagedSHA256": "dff551398d5b107e823ee0e75826eb4148079d660bc8522ca3082d341478ee7d"
+      },
+      "src/conversation.ts": {
+        "sha256": "02f67416df4cd90b41603c7ef1811aba1dccda58dffebc999cdb9b6b30d477ad",
+        "stagedSHA256": "02f67416df4cd90b41603c7ef1811aba1dccda58dffebc999cdb9b6b30d477ad"
+      },
+      "src/conversation/admissions.ts": {
+        "sha256": "0f20c94d0e01172f67433841cd710245b597c0c65d712a35601e892375a4e160",
+        "stagedSHA256": "0f20c94d0e01172f67433841cd710245b597c0c65d712a35601e892375a4e160"
+      },
+      "src/conversation/message-pipeline.ts": {
+        "sha256": "3379abbfc22dcf7b10b3b86f872354ae28438fcfe064d4eb341af405a664e024",
+        "stagedSHA256": "3379abbfc22dcf7b10b3b86f872354ae28438fcfe064d4eb341af405a664e024"
+      },
+      "src/conversation/requests.ts": {
+        "sha256": "21a42c900e2af0ac8ca061ab391945061884eb8d70b4056ddb43d3a91be419c9",
+        "stagedSHA256": "21a42c900e2af0ac8ca061ab391945061884eb8d70b4056ddb43d3a91be419c9"
+      },
+      "src/conversation/session-host.ts": {
+        "sha256": "6291d4e8d1fc8b4b9f859975b3dfe8dd6009f8087343f72c3d7435fa6f54680f",
+        "stagedSHA256": "6291d4e8d1fc8b4b9f859975b3dfe8dd6009f8087343f72c3d7435fa6f54680f"
+      },
+      "src/conversation/session-owner.ts": {
+        "sha256": "c1d616df41d57f066d4e726bd73cc4468ad13cb871bbecf5eb5faaff9a2ed470",
+        "stagedSHA256": "c1d616df41d57f066d4e726bd73cc4468ad13cb871bbecf5eb5faaff9a2ed470"
+      },
+      "src/conversation/turn-execution.ts": {
+        "sha256": "1c28e8443282020e64eb6c1b48dd648c34950671508d9f1869ef62ce66792d35",
+        "stagedSHA256": "1c28e8443282020e64eb6c1b48dd648c34950671508d9f1869ef62ce66792d35"
+      },
+      "src/conversation/turn-observation.ts": {
+        "sha256": "4a238e4fc674e0408118e528eef6a2a4484ef5bc5f37c4d20db6af96c34c1fa6",
+        "stagedSHA256": "4a238e4fc674e0408118e528eef6a2a4484ef5bc5f37c4d20db6af96c34c1fa6"
+      },
+      "src/conversation/turn-replies.ts": {
+        "sha256": "7fd1eef9f2c2b4dfb19f739a9b89dbde940b22af8aecb4fe6e84bc05f4ceef9e",
+        "stagedSHA256": "7fd1eef9f2c2b4dfb19f739a9b89dbde940b22af8aecb4fe6e84bc05f4ceef9e"
+      },
+      "src/conversation/usage.ts": {
+        "sha256": "6265f6f443c9154078a672c435705959975fa57c3820cabcbeeed22e73c3778e",
+        "stagedSHA256": "6265f6f443c9154078a672c435705959975fa57c3820cabcbeeed22e73c3778e"
+      },
+      "src/conversation/workspace-checks.ts": {
+        "sha256": "fe53ffd980970ee6e515d79dbf1e6b563bb0dc9b000a533ae54995d1eaef97a8",
+        "stagedSHA256": "fe53ffd980970ee6e515d79dbf1e6b563bb0dc9b000a533ae54995d1eaef97a8"
+      },
+      "src/conversation/workspace-check-dispatcher.ts": {
+        "sha256": "46a6fc3cfe92fa95ba39d470dfbc8ccb4af96916675230bdae890f007d8fdbc5",
+        "stagedSHA256": "46a6fc3cfe92fa95ba39d470dfbc8ccb4af96916675230bdae890f007d8fdbc5"
+      },
+      "src/conversation/workspace-check-registration.ts": {
+        "sha256": "bf7029b625b048477fffca45284edd7bcfb2cc65e3b97a732c5eade4c4f0ddaf",
+        "stagedSHA256": "bf7029b625b048477fffca45284edd7bcfb2cc65e3b97a732c5eade4c4f0ddaf"
+      },
+      "src/conversation/native-check-grants.ts": {
+        "sha256": "cafe4afdbdd606643ccfa0558dbf198f48caa1de8789378749996d7095235ae0",
+        "stagedSHA256": "cafe4afdbdd606643ccfa0558dbf198f48caa1de8789378749996d7095235ae0"
+      },
+      "src/conversation/native-check-registration.ts": {
+        "sha256": "7314100ab59f778544e99a20eaa03cbd99bb667d885a4f8bc36f4d24434936c6",
+        "stagedSHA256": "7314100ab59f778544e99a20eaa03cbd99bb667d885a4f8bc36f4d24434936c6"
+      },
+      "src/conversation/native-check-tools.ts": {
+        "sha256": "7e2faea01b047397bdbc7d1a9f5ee2e03fb00b9cae1771b9bdb8b8781cdedac2",
+        "stagedSHA256": "7e2faea01b047397bdbc7d1a9f5ee2e03fb00b9cae1771b9bdb8b8781cdedac2"
+      },
+      "src/conversation/turn-native-check.ts": {
+        "sha256": "aab5b5e4041933d50d7831e1b2349afe5c36bf61a3cfc5cf972499a2192f9d66",
+        "stagedSHA256": "aab5b5e4041933d50d7831e1b2349afe5c36bf61a3cfc5cf972499a2192f9d66"
+      },
+      "src/conversation/turn-native-writer.ts": {
+        "sha256": "361b1ed2b629924dadafe32ebcc00fc8b6884f83ce740e09ddf0c072b89ae3bb",
+        "stagedSHA256": "361b1ed2b629924dadafe32ebcc00fc8b6884f83ce740e09ddf0c072b89ae3bb"
+      },
+      "src/conversation/native-writer-settlement.ts": {
+        "sha256": "e92bf534445142033e94ef384247c3eacb81557f9730360c699712ec1ff825c9",
+        "stagedSHA256": "e92bf534445142033e94ef384247c3eacb81557f9730360c699712ec1ff825c9"
+      },
+      "src/conversation/native-writer-proof-store.ts": {
+        "sha256": "731161ffa5a5b9bbd6b08898c4947bde565ead85ae057c52a0ecf8a1a34736f8",
+        "stagedSHA256": "731161ffa5a5b9bbd6b08898c4947bde565ead85ae057c52a0ecf8a1a34736f8"
+      },
+      "src/conversation/stow-native-writer.ts": {
+        "sha256": "6a56ac20f1dbf8d141c8ebcb7ae1cfd134094a878a55b97f085969f9da69afd0",
+        "stagedSHA256": "6a56ac20f1dbf8d141c8ebcb7ae1cfd134094a878a55b97f085969f9da69afd0"
+      },
+      "src/stow-workspace-check-source.ts": {
+        "sha256": "fc1bd7855626bd60f5316ad8cb1490c1850a36e52240d19ba5bd0e625400d2cb",
+        "stagedSHA256": "fc1bd7855626bd60f5316ad8cb1490c1850a36e52240d19ba5bd0e625400d2cb"
+      },
+      "src/state.ts": {
+        "sha256": "3f7ed43cf8851321edeeadf1e3b8312615bb770ef855108b1a503ff13ef10a33",
+        "stagedSHA256": "3f7ed43cf8851321edeeadf1e3b8312615bb770ef855108b1a503ff13ef10a33"
+      },
+      "src/settings-do.ts": {
+        "sha256": "28cbe07f507ac4f43e833047ffce479a63183415e2d10a46eaf5ec2318ae8a22",
+        "stagedSHA256": "28cbe07f507ac4f43e833047ffce479a63183415e2d10a46eaf5ec2318ae8a22"
+      },
+      "src/accounting-policy.ts": {
+        "sha256": "cfada120f777999b05a6587cfe11c3931e12defa8c403a3aafd6b74508ec7e15",
+        "stagedSHA256": "cfada120f777999b05a6587cfe11c3931e12defa8c403a3aafd6b74508ec7e15"
+      },
+      "src/turns.ts": {
+        "sha256": "1955819da85ce4ddd5e902d5c800ec13579db4fa5bbdfb36b2d4d5a2dd33babe",
+        "stagedSHA256": "1955819da85ce4ddd5e902d5c800ec13579db4fa5bbdfb36b2d4d5a2dd33babe"
+      }
+    },
+    "fixtureSourceHashes": {
+      "bench/hybrid/harness/conversation-entry.ts": {
+        "sha256": "14157e5be89f8e88dc25a57cac1e427eb27743cd31f9592d0a8880d4115c4c5f",
+        "stagedSHA256": "14157e5be89f8e88dc25a57cac1e427eb27743cd31f9592d0a8880d4115c4c5f"
+      },
+      "bench/hybrid/harness/conversation-worker.ts": {
+        "sha256": "e6e123bb0d573679b37d54afce44920b4a3694f8c7f1d46cc355b3d2b6c2c4e0",
+        "stagedSHA256": "e6e123bb0d573679b37d54afce44920b4a3694f8c7f1d46cc355b3d2b6c2c4e0"
+      },
+      "bench/hybrid/harness/provider.ts": {
+        "sha256": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968",
+        "stagedSHA256": "a488f8005922716ff4591811958886db915aa712214f16d7830754b3c6004968"
+      },
+      "bench/hybrid/harness/wrangler.conversation.json": {
+        "sha256": "0de9bbd059c54b37b66192565d0fdb942c81958ec4f69005161e83fe4df55c22",
+        "stagedSHA256": "0de9bbd059c54b37b66192565d0fdb942c81958ec4f69005161e83fe4df55c22"
+      }
+    },
+    "runnerSourceSHA256": "406c2ec290d182d4e2c86b2a9fb6d0d811afdd9a4b072634f56c3d35ce50a576"
+  }
+}

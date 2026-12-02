@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
-import { ConversationStore } from "../src/state"
+import { ConversationStore, TURN_REPLY_PREFIX } from "../src/state"
 import { ConversationWorkspaceLifecycle, WorkspaceMaintenanceError } from "../src/conversation/workspace-lifecycle"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
 import type { WorkspaceProfile } from "../src/workspace-profile"
@@ -107,6 +107,8 @@ describe("workspace retention and explicit discard", () => {
       await store.patch({ phase: "running" })
       expect((await call(instance, "discard", "POST", alias)).status).toBe(409)
       await store.patch({ phase: "idle" })
+      const replyKey = TURN_REPLY_PREFIX + "turn_discarded"
+      await runtime.storage.put(replyKey, "Archived answer from the retiring workspace")
       const checkpoints = Reflect.get(instance, "checkpoints"), original = checkpoints.deleteAll.bind(checkpoints)
       let deletes = 0
       checkpoints.deleteAll = async () => { deletes++; if (deletes === 1) { entered.resolve(); await release.promise; throw new Error("synthetic R2 failure") }; return original() }
@@ -126,6 +128,7 @@ describe("workspace retention and explicit discard", () => {
       expect(messageFinished).toBe(false)
       release.resolve()
       expect((await first).status).toBe(503)
+      expect(await runtime.storage.get(replyKey)).toBe("Archived answer from the retiring workspace")
       expect((await message).status).toBe(503)
       expect((await store.get()).queue ?? []).toEqual([])
       expect(await warm).toBeInstanceOf(WorkspaceMaintenanceError)
@@ -134,6 +137,7 @@ describe("workspace retention and explicit discard", () => {
       expect((await call(instance, "profile", "PUT", { expectedProfileID: p.profileID, expectedRevision: p.revision, retention: "persistent" })).status).toBe(409)
       const recovered = await call(instance, "discard", "POST", alias)
       expect(recovered.status).toBe(200)
+      expect(await runtime.storage.get(replyKey)).toBeUndefined()
       expect(await core(instance).hasPending()).toBe(false)
       expect(await (await call(instance, "discard?requestID=" + alias.requestID)).json()).toMatchObject({ discard: { requestID: alias.requestID, status: "complete" } })
       const current = await mode(instance, "disposable", "New work")

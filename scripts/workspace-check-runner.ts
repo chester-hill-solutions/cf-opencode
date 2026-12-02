@@ -9,21 +9,52 @@ import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import { workspaceAPITarget, workspaceAPIRequest, type WorkspaceFetcher } from "./lib/workspace-api"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, runDocker, type DockerRunner, type Freshness } from "./workspace-check-docker"
+import type { WorkspaceCheckMachineBackend } from "./workspace-check-machine"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const KEY = /^[A-Za-z0-9:._-]{1,256}$/
 const IMAGE = /^sha256:[0-9a-f]{64}$/
 type Claim = WorkspaceCheckCollectorClaim
-type Journal = { schemaVersion: 1; origin: string; collectorID: string; claimRequestID: string; conversationKey: string; imageID: string; phase: "claim_requested" | "claimed" | "collecting" | "receipt_ready" | "completed"; claim: Claim | null }
-export interface RunnerOptions { url: string; directory: string; collectorID: string; imageID: string; token: string; reconcile?: boolean; fetcher?: WorkspaceFetcher; docker?: DockerRunner }
+type RunnerAPI = (path: string, extra?: Parameters<typeof workspaceAPIRequest>[2], cursor?: string) => ReturnType<typeof workspaceAPIRequest>
+type Journal = { schemaVersion: 1; origin: string; collectorID: string; claimRequestID: string; conversationKey: string; imageID: string; machineIdentity: string | null; machineDescriptor: string | null; phase: "claim_requested" | "claimed" | "collecting" | "machine_start_requested" | "receipt_ready" | "completed"; claim: Claim | null }
+export interface RunnerOptions { url: string; directory: string; collectorID: string; imageID: string; token: string; reconcile?: boolean; fetcher?: WorkspaceFetcher; docker?: DockerRunner; machine?: WorkspaceCheckMachineBackend }
 export interface RunnerResult { status: "idle" | "completed" | "reconciled" | "blocked" | "busy" | "error"; attemptID?: string; executionRetried: false; outcome?: WorkspaceCheckLocalReceipt["outcome"] }
 const obj = (value: unknown): Record<string, unknown> => { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid metadata"); return value as Record<string, unknown> }
 function parseJournal(value: unknown): Journal {
   const v = obj(value)
-  if (Object.keys(v).sort().join(",") !== "claim,claimRequestID,collectorID,conversationKey,imageID,origin,phase,schemaVersion" || v.schemaVersion !== 1 || typeof v.origin !== "string" || typeof v.collectorID !== "string" || !UUID.test(v.collectorID) || typeof v.claimRequestID !== "string" || !UUID.test(v.claimRequestID) || typeof v.conversationKey !== "string" || !KEY.test(v.conversationKey) || [".", ".."].includes(v.conversationKey) || typeof v.imageID !== "string" || !IMAGE.test(v.imageID) || !["claim_requested", "claimed", "collecting", "receipt_ready", "completed"].includes(String(v.phase))) throw new Error("Invalid journal")
+  const keys = Object.keys(v).sort().join(",")
+  const legacy = keys === "claim,claimRequestID,collectorID,conversationKey,imageID,origin,phase,schemaVersion"
+  const machineIdentity = legacy ? null : v.machineIdentity
+  const machineDescriptor = legacy ? null : v.machineDescriptor
+  if (invalidJournalShape(v, keys, legacy) || invalidMachineIdentity(machineIdentity, machineDescriptor)) throw new Error("Invalid journal")
   const claim = v.claim === null ? null : parseWorkspaceCheckCollectorClaim(v.claim)
   if ((v.phase !== "claim_requested" && !claim) || (claim && (claim.collectorID !== v.collectorID || claim.claimRequestID !== v.claimRequestID || claim.conversationKey !== v.conversationKey || claim.workspaceCheck.imageID !== v.imageID))) throw new Error("Journal identity mismatch")
-  return { schemaVersion: 1, origin: v.origin, collectorID: v.collectorID, claimRequestID: v.claimRequestID, conversationKey: v.conversationKey, imageID: v.imageID, phase: v.phase as Journal["phase"], claim }
+  if (v.phase === "machine_start_requested" && machineIdentity === null) throw new Error("Machine journal identity missing")
+  return { schemaVersion: 1, origin: String(v.origin), collectorID: String(v.collectorID), claimRequestID: String(v.claimRequestID), conversationKey: String(v.conversationKey), imageID: String(v.imageID), machineIdentity: machineIdentity as string | null, machineDescriptor: machineDescriptor as string | null, phase: v.phase as Journal["phase"], claim }
+}
+function invalidJournalShape(v: Record<string, unknown>, keys: string, legacy: boolean) {
+  const validKeys = legacy || keys === "claim,claimRequestID,collectorID,conversationKey,imageID,machineDescriptor,machineIdentity,origin,phase,schemaVersion"
+  return !validKeys || v.schemaVersion !== 1 || !validJournalOrigin(v) || !validJournalOwner(v) ||
+    !validJournalConversation(v) || !validJournalPhase(v)
+}
+function validJournalOrigin(v: Record<string, unknown>) { return typeof v.origin === "string" }
+function validJournalOwner(v: Record<string, unknown>) {
+  return typeof v.collectorID === "string" && UUID.test(v.collectorID) &&
+    typeof v.claimRequestID === "string" && UUID.test(v.claimRequestID)
+}
+function validJournalConversation(v: Record<string, unknown>) {
+  return typeof v.conversationKey === "string" && KEY.test(v.conversationKey) &&
+    ![".", ".."].includes(v.conversationKey) && typeof v.imageID === "string" && IMAGE.test(v.imageID)
+}
+function validJournalPhase(v: Record<string, unknown>) {
+  return ["claim_requested", "claimed", "collecting", "machine_start_requested", "receipt_ready", "completed"].includes(String(v.phase))
+}
+function invalidMachineIdentity(identity: unknown, descriptor: unknown) {
+  if ((identity === null) !== (descriptor === null)) return true
+  if (identity === null) return false
+  return typeof identity !== "string" || !/^[0-9a-f]{64}$/.test(identity) || typeof descriptor !== "string" ||
+    descriptor.length > 8192 || createHash("sha256").update(descriptor).digest("hex") !== identity ||
+    JSON.stringify(JSON.parse(descriptor)) !== descriptor
 }
 async function syncDir(path: string) { const fd = await open(path, "r"); try { await fd.sync() } finally { await fd.close() } }
 async function privateDirectory(path: string) {
@@ -66,6 +97,7 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
   // Validate credentials/origin and fixed operator image before any disk or network effects.
   const target = workspaceAPITarget(options.url, "collector", options.token)
   if (!UUID.test(options.collectorID) || !IMAGE.test(options.imageID)) throw new Error("Invalid collector configuration")
+  const { machineIdentity, machineDescriptor } = machineConfiguration(options.machine)
   target.url.pathname = "/api/check-collector/"
   const api = (path: string, extra: Parameters<typeof workspaceAPIRequest>[2] = {}, cursor?: string) => {
     const pageTarget = { ...target, url: new URL(target.url) }; if (cursor) pageTarget.url.searchParams.set("cursor", cursor)
@@ -82,7 +114,7 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
     let journal: Journal
     if (recovering) {
       journal = parseJournal(raw)
-      if (journal.origin !== target.url.origin || journal.collectorID !== options.collectorID || journal.imageID !== options.imageID) throw new Error("Runner configuration changed with unresolved evidence")
+      assertJournalConfiguration(journal, target.url.origin, options, { machineIdentity, machineDescriptor })
     } else {
       let candidate: Record<string, unknown> | undefined, cursor: string | undefined
       const seen = new Set<string>()
@@ -115,7 +147,7 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
       if (!candidate) return { status: "idle", executionRetried: false }
       const key = candidate.conversationKey
       if (typeof key !== "string" || !KEY.test(key) || [".", ".."].includes(key)) throw new Error("Invalid queue key")
-      journal = { schemaVersion: 1, origin: target.url.origin, collectorID: options.collectorID, claimRequestID: options.reconcile ? String(candidate.claimRequestID) : crypto.randomUUID(), conversationKey: key, imageID: options.imageID, phase: "claim_requested", claim: null }
+      journal = { schemaVersion: 1, origin: target.url.origin, collectorID: options.collectorID, claimRequestID: options.reconcile ? String(candidate.claimRequestID) : crypto.randomUUID(), conversationKey: key, imageID: options.imageID, machineIdentity, machineDescriptor, phase: "claim_requested", claim: null }
       journal = parseJournal(journal)
       await save(root, "active.json", journal)
     }
@@ -140,45 +172,18 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
     const attemptRoot = join(root, journal.claimRequestID)
     await mkdir(attemptRoot, { mode: 0o700, recursive: true }); await privateDirectory(attemptRoot)
     const evidence = join(attemptRoot, "evidence"), route = prefix + "/attempts/" + claim.attemptID
-    if (options.reconcile) {
-      // An explicit operator observation can release ownership, never change the result or run code.
-      const result = await (options.docker ?? runDocker)(["container", "ls", "--all", "--filter", "label=org.aboiteau.check.request=" + claim.workspaceCheck.requestID, "--format", "{{.ID}}"], { timeoutMs: 10000 })
-      if (result.exitCode !== 0 || result.timedOut || result.outputExceeded || result.stdoutBytes !== 0 || result.stdout.byteLength !== 0) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
-      const body = { collectorID: journal.collectorID, claimRequestID: journal.claimRequestID, attemptID: claim.attemptID, cleanupConfirmed: true }
-      await save(attemptRoot, "reconcile-request.json", body)
-      const response = await api(route + "/reconcile", { method: "POST", body, maxBytes: 32768 })
-      const ack = parseWorkspaceCheckExecution(obj(response.value).execution)
-      if (response.status !== 200 || ack.requestID !== claim.workspaceCheck.requestID || ack.attempt?.attemptID !== claim.attemptID || ack.attempt.collectorID !== journal.collectorID || ack.attempt.claimRequestID !== journal.claimRequestID || ack.cleanupReconciledAt === null) throw new Error("Reconciliation acknowledgement unavailable")
-      await save(attemptRoot, "reconciled.json", ack)
-      await unlink(join(root, "active.json")); await syncDir(root)
-      return { status: "reconciled", attemptID: claim.attemptID, executionRetried: false }
-    }
+    if (options.reconcile) return await reconcileRunner({ options, api, journal, claim, root, attemptRoot, route })
     let receipt: WorkspaceCheckLocalReceipt | undefined
     try { receipt = (await readLocalCheck(evidence)).receipt }
     catch (error) { if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error }
     if (recovering && !receipt) {
-      try { await observeWorkspaceCheck(evidence, options.docker) } catch {}
-      return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
+      receipt = await recoverMachineEvidence({ options, api, journal, claim, evidence, route })
+      if (!receipt) return await blockRecovery(options, journal, claim, evidence)
     }
     if (journal.phase === "completed" && receipt && !receipt.cleanupConfirmed) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
-    if (!receipt) {
-      const source = await api(route + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
-      if (source.status !== 200) throw new Error("Source unavailable")
-      const snapshot = await verifyWorkspaceCheckSnapshot(source.value), intent = claim.workspaceCheck
-      if (snapshot.commit !== intent.commitOID || snapshot.tree !== intent.source!.treeOID || snapshot.snapshotSHA256 !== intent.source!.sourceSHA256 || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(intent.binding)) throw new Error("Source identity mismatch")
-      const freshness = async (): Promise<Freshness> => {
-        try {
-          const r = await api(route + "/freshness"), v = obj(r.value)
-          if (r.status !== 200 || v.requestID !== intent.requestID || v.expectedBindingID !== intent.expectedBindingID || v.commitOID !== intent.commitOID || v.mode !== "committed_only" || v.worktreeChanges !== "unverified" || v.checksNotRun !== true) return "unknown"
-          return v.status === "stale" ? "stale" : v.status === "current" && v.observedCommitOID === intent.commitOID && v.observedTreeOID === snapshot.tree ? "matched" : "unknown"
-        } catch { return "unknown" }
-      }
-      journal.phase = "collecting"; await save(root, "active.json", journal)
-      await mkdir(evidence, { mode: 0o700 })
-      const request = parseWorkspaceCheckRequest({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs })
-      receipt = await collectWorkspaceCheck({ directory: evidence, request, snapshot, before: await freshness(), after: freshness, docker: options.docker })
-    }
+    if (!receipt) receipt = await collectEvidence({ options, api, journal, claim, root, evidence, route })
     receipt = parseWorkspaceCheckLocalReceipt(receipt)
+    if (journal.machineIdentity !== null) await validateMachineReceipt({ options, identity: journal.machineIdentity, evidence, receipt, claim })
     if (!matches(receipt, claim)) throw new Error("Receipt identity mismatch")
     journal.phase = "receipt_ready"; await save(root, "active.json", journal)
     const logs = { stdoutBase64: await capturedLog(evidence, "stdout", receipt), stderrBase64: await capturedLog(evidence, "stderr", receipt) }
@@ -196,6 +201,102 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
     return { status: "completed", attemptID: claim.attemptID, outcome: receipt.outcome, executionRetried: false }
   } catch { return { status: "error", executionRetried: false } }
   finally { await rm(lock, { recursive: true, force: true }); await syncDir(root) }
+}
+
+function machineConfiguration(machine: WorkspaceCheckMachineBackend | undefined) {
+  const machineIdentity = machine?.identityHash ?? null, machineDescriptor = machine?.identityJSON ?? null
+  if (invalidMachineIdentity(machineIdentity, machineDescriptor)) throw new Error("Invalid machine descriptor")
+  return { machineIdentity, machineDescriptor }
+}
+function assertJournalConfiguration(journal: Journal, origin: string, options: RunnerOptions, identity: { machineIdentity: string | null; machineDescriptor: string | null }) {
+  if (journal.origin !== origin || journal.collectorID !== options.collectorID || journal.imageID !== options.imageID ||
+    journal.machineIdentity !== identity.machineIdentity || journal.machineDescriptor !== identity.machineDescriptor) {
+    throw new Error("Runner configuration changed with unresolved evidence")
+  }
+}
+async function reconcileRunner(input: { options: RunnerOptions; api: RunnerAPI; journal: Journal; claim: Claim; root: string; attemptRoot: string; route: string }): Promise<RunnerResult> {
+  const { options, api, journal, claim, root, attemptRoot, route } = input
+  if (journal.machineIdentity !== null) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
+  const result = await (options.docker ?? runDocker)(["container", "ls", "--all", "--filter", "label=org.aboiteau.check.request=" + claim.workspaceCheck.requestID, "--format", "{{.ID}}"], { timeoutMs: 10000 })
+  if (!dockerAbsenceConfirmed(result)) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
+  const body = { collectorID: journal.collectorID, claimRequestID: journal.claimRequestID, attemptID: claim.attemptID, cleanupConfirmed: true }
+  await save(attemptRoot, "reconcile-request.json", body)
+  const response = await api(route + "/reconcile", { method: "POST", body, maxBytes: 32768 })
+  const ack = parseWorkspaceCheckExecution(obj(response.value).execution)
+  if (!reconcileAckMatches(response.status, ack, journal, claim)) throw new Error("Reconciliation acknowledgement unavailable")
+  await save(attemptRoot, "reconciled.json", ack); await unlink(join(root, "active.json")); await syncDir(root)
+  return { status: "reconciled", attemptID: claim.attemptID, executionRetried: false }
+}
+function dockerAbsenceConfirmed(result: Awaited<ReturnType<DockerRunner>>) {
+  return result.exitCode === 0 && !result.timedOut && !result.outputExceeded && result.stdoutBytes === 0 && result.stdout.byteLength === 0
+}
+function reconcileAckMatches(status: number, ack: ReturnType<typeof parseWorkspaceCheckExecution>, journal: Journal, claim: Claim) {
+  return status === 200 && ack.requestID === claim.workspaceCheck.requestID && ack.attempt?.attemptID === claim.attemptID &&
+    ack.attempt.collectorID === journal.collectorID && ack.attempt.claimRequestID === journal.claimRequestID && ack.cleanupReconciledAt !== null
+}
+async function blockRecovery(options: RunnerOptions, journal: Journal, claim: Claim, evidence: string): Promise<RunnerResult> {
+  if (journal.machineIdentity === null) { try { await observeWorkspaceCheck(evidence, options.docker) } catch {} }
+  return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
+}
+async function collectEvidence(input: { options: RunnerOptions; api: RunnerAPI; journal: Journal; claim: Claim; root: string; evidence: string; route: string }): Promise<WorkspaceCheckLocalReceipt> {
+  const { options, api, journal, claim, root, evidence, route } = input
+  const source = await api(route + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
+  if (source.status !== 200) throw new Error("Source unavailable")
+  const snapshot = await verifyWorkspaceCheckSnapshot(source.value), intent = claim.workspaceCheck
+  assertSnapshotIdentity(snapshot, intent)
+  const freshness = createFreshnessReader(api, route, intent, snapshot.tree)
+  await mkdir(evidence, { mode: 0o700 })
+  const request = parseWorkspaceCheckRequest({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs })
+  const before = await freshness()
+  journal.phase = journal.machineIdentity === null || before !== "matched" ? "collecting" : "machine_start_requested"
+  await save(root, "active.json", journal)
+  if (journal.machineIdentity === null) return collectWorkspaceCheck({ directory: evidence, request, snapshot, before, after: freshness, docker: options.docker })
+  const machine = options.machine
+  if (!machine) throw new Error("Pinned machine backend unavailable")
+  return machine.collect({ directory: evidence, request, snapshot, before, after: freshness, identityHash: journal.machineIdentity })
+}
+function assertSnapshotIdentity(snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>, intent: Claim["workspaceCheck"]) {
+  if (snapshot.commit !== intent.commitOID || snapshot.tree !== intent.source?.treeOID ||
+    snapshot.snapshotSHA256 !== intent.source?.sourceSHA256 || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(intent.binding)) {
+    throw new Error("Source identity mismatch")
+  }
+}
+function createFreshnessReader(api: RunnerAPI, route: string, intent: Claim["workspaceCheck"], treeOID: string): () => Promise<Freshness> {
+  return async () => {
+    try {
+      const response = await api(route + "/freshness"), value = obj(response.value)
+      return freshnessValue(response.status, value, intent, treeOID)
+    } catch { return "unknown" }
+  }
+}
+function freshnessValue(status: number, value: Record<string, unknown>, intent: Claim["workspaceCheck"], treeOID: string): Freshness {
+  if (status !== 200 || !freshnessIntentMatches(value, intent)) return "unknown"
+  if (value.status === "stale") return "stale"
+  return value.status === "current" && value.observedCommitOID === intent.commitOID && value.observedTreeOID === treeOID ? "matched" : "unknown"
+}
+function freshnessIntentMatches(value: Record<string, unknown>, intent: Claim["workspaceCheck"]) {
+  return value.requestID === intent.requestID && value.expectedBindingID === intent.expectedBindingID &&
+    value.commitOID === intent.commitOID && value.mode === "committed_only" &&
+    value.worktreeChanges === "unverified" && value.checksNotRun === true
+}
+async function validateMachineReceipt(input: { options: RunnerOptions; identity: string; evidence: string; receipt: WorkspaceCheckLocalReceipt; claim: Claim }) {
+  const machine = input.options.machine
+  if (!machine || !(await machine.validateReceipt({ directory: input.evidence, receipt: input.receipt, claim: input.claim, identityHash: input.identity }))) throw new Error("Machine result identity mismatch")
+}
+async function recoverMachineEvidence(input: { options: RunnerOptions; api: RunnerAPI; journal: Journal; claim: Claim; evidence: string; route: string }) {
+  const machine = input.options.machine
+  if (input.journal.machineIdentity === null || input.journal.phase !== "machine_start_requested" || !machine?.recover) return undefined
+  try {
+    const response = await input.api(input.route + "/source", { maxBytes: WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes, timeoutMs: WORKSPACE_CHECK_EXPORT_TIMEOUT_MS })
+    if (response.status !== 200) return undefined
+    const snapshot = await verifyWorkspaceCheckSnapshot(response.value), intent = input.claim.workspaceCheck
+    assertSnapshotIdentity(snapshot, intent)
+    const request = parseWorkspaceCheckRequest({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID,
+      commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs })
+    const freshness = createFreshnessReader(input.api, input.route, intent, snapshot.tree)
+    return await machine.recover({ directory: input.evidence, request, snapshot, after: freshness, identityHash: input.journal.machineIdentity })
+  }
+  catch { return undefined }
 }
 
 export async function runnerCLI(args: string[]): Promise<number> {

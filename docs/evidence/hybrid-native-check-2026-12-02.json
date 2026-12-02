@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 1,
+  "scope": "Local deterministic product composition, followed by a separately invoked offline Linux check of the inspected Stow revision. Docker Desktop uses a shared Linux VM.",
+  "productReportSHA256": "33fa881f058fbb3e1dd8f4d35e7626f2f2cefbaa9cedb1a420381bb2a5b6514c",
+  "light": {
+    "turnID": "turn_dcc2706a-96ff-4957-bdbb-b04ae9daaa24",
+    "sessionID": "ses_dcacaa976ffebvMkOiTGdrB7gX",
+    "reservationID": "6fcb65cc-9cc6-4b47-90dd-9451194353f2",
+    "replayState": "completed",
+    "phase": "idle",
+    "nativeBinding": false,
+    "modelCallsAfterEviction": 2,
+    "beforeUsage": {
+      "input": 20,
+      "output": 2
+    },
+    "afterEvictionUsage": {
+      "input": 40,
+      "output": 4
+    },
+    "effect": {
+      "operationID": "6fcb65cc-9cc6-4b47-90dd-9451194353f2",
+      "sessionID": "ses_dcacaa976ffebvMkOiTGdrB7gX",
+      "messageID": "msg_235355a4a001Srq6rnFCCv8gla",
+      "callID": "call_235355b90001nivptl7CnlF8nD",
+      "candidateID": "3f4fe129-4c39-4c3b-819f-ff8da2894b39",
+      "result": {
+        "status": "committed",
+        "revisionID": "3f4fe129-4c39-4c3b-819f-ff8da2894b39",
+        "parentRevision": "536d7166-42b9-49b0-97f0-9615004e0a66"
+      }
+    },
+    "verifiedFiles": [
+      {
+        "path": "package.json",
+        "mode": 420,
+        "bytes": 119,
+        "sha256": "e07841e9a34e31f4177272a9fb6680a125290b926236cc2d2a75796c3f6d8283"
+      },
+      {
+        "path": "src/cli.ts",
+        "mode": 420,
+        "bytes": 340,
+        "sha256": "4ff994358b9a28d209d5821ea5a7c2c728e6a62b2013a05d5970a0b0218882d7"
+      },
+      {
+        "path": "src/index.ts",
+        "mode": 420,
+        "bytes": 812,
+        "sha256": "951b1b9c0d0863f49c9a2dd6ae782844699f8a202ebca2ea15df7f0e35f74088"
+      },
+      {
+        "path": "test/basic.test.ts",
+        "mode": 420,
+        "bytes": 415,
+        "sha256": "0964419fff1a7d1762d6087233691ff014ec10adda8d4d38f0caa809bdc85656"
+      },
+      {
+        "path": "test/ledger-bom-crlf.test.ts",
+        "mode": 420,
+        "bytes": 320,
+        "sha256": "10fcf5ac39bc55b262c7a6dd61bbe5c62f84252f3171ec1285c2baab0e395ed3"
+      }
+    ]
+  },
+  "previousChecker": {
+    "intent": {
+      "stowRevisionID": "3f4fe129-4c39-4c3b-819f-ff8da2894b39",
+      "sessionID": "ses_dcacaa976ffebvMkOiTGdrB7gX",
+      "operationID": "6fcb65cc-9cc6-4b47-90dd-9451194353f2",
+      "request": {
+        "requestID": "029ae00b-8ac7-41f3-bbe9-8e617687ec26",
+        "expectedBindingID": "a2359bd2-e9c4-4b3c-a37f-441c8eec0ce4",
+        "commitOID": "2a62083d0790d75d53532d8eb7730d167ef82498",
+        "argv": [
+          "bun",
+          "test"
+        ],
+        "imageID": "sha256:62e5059df2afffc3192972569964bcdd9c6da88a401ea1cabfff74ca20e3e215",
+        "timeoutMs": 120000
+      },
+      "commitOID": "2a62083d0790d75d53532d8eb7730d167ef82498",
+      "treeOID": "071d783cb685db38660a473358146809e001b71b",
+      "snapshotSHA256": "4ca79aee3447f5be44396ffb54b170e7dbb37dcc44faf54baa180e45e4871383"
+    },
+    "receipt": {
+      "schemaVersion": 1,
+      "mode": "committed_only",
+      "provenance": "local_operator",
+      "request": {
+        "requestID": "029ae00b-8ac7-41f3-bbe9-8e617687ec26",
+        "expectedBindingID": "a2359bd2-e9c4-4b3c-a37f-441c8eec0ce4",
+        "commitOID": "2a62083d0790d75d53532d8eb7730d167ef82498",
+        "argv": [
+          "bun",
+          "test"
+        ],
+        "imageID": "sha256:62e5059df2afffc3192972569964bcdd9c6da88a401ea1cabfff74ca20e3e215",
+        "timeoutMs": 120000
+      },
+      "binding": {
+        "repository": "https://github.com/example/aboiteau-product-fixture",
+        "baseBranch": "main",
+        "workingBranch": "aboiteau/check",
+        "schemaVersion": 1,
+        "bindingID": "a2359bd2-e9c4-4b3c-a37f-441c8eec0ce4",
+        "status": "bound",
+        "baseCommit": "d66ef923453b70cf9ebed5add0fb30507ef5115d"
+      },
+      "treeOID": "071d783cb685db38660a473358146809e001b71b",
+      "sourceSHA256": "4ca79aee3447f5be44396ffb54b170e7dbb37dcc44faf54baa180e45e4871383",
+      "platform": "linux/arm64",
+      "startedAt": 1796189469550,
+      "finishedAt": 1796189470825,
+      "outcome": "failed",
+      "exitCode": 1,
+      "cleanupConfirmed": true,
+      "freshness": {
+        "before": "matched",
+        "after": "matched"
+      },
+      "worktreeChanges": "unverified",
+      "baselineChecks": "not_run",
+      "testOrConfigChanges": "not_evaluated",
+      "logs": {
+        "stdout": {
+          "sha256": "d6684989b8dd63b37d2f1954270826fbe1bd89a8debd12bcacf03ed1c6140ef6",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "85cd81cdcace902753520c5614f24bd516a5781f5e0ea85d865aa96742a9a645",
+          "bytes": 163,
+          "capturedBytes": 163,
+          "truncated": false
+        }
+      }
+    },
+    "stdout": "bun test v1.3.14 (0d9b296a)\n",
+    "stderr": "No tests found!\n\nTests need \".test\", \"_test_\", \".spec\" or \"_spec_\" in the filename (ex: \"MyApp.test.ts\")\n\nLearn more about bun test: https://bun.com/docs/cli/test\n"
+  },
+  "alignedChecker": {
+    "intent": {
+      "schemaVersion": 1,
+      "provenance": "local_operator",
+      "stowRevisionID": "3f4fe129-4c39-4c3b-819f-ff8da2894b39",
+      "sessionID": "ses_dcacaa976ffebvMkOiTGdrB7gX",
+      "operationID": "6fcb65cc-9cc6-4b47-90dd-9451194353f2",
+      "request": {
+        "requestID": "a411023a-5190-46e8-99e7-19e984842e5b",
+        "expectedBindingID": "79a02819-c89f-481c-8a0b-e9130cc7eb7a",
+        "commitOID": "6d5ba68829b8b7cdeece590e42a2fcfdfb3926c9",
+        "argv": [
+          "bun",
+          "test"
+        ],
+        "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+        "timeoutMs": 120000
+      },
+      "binding": {
+        "schemaVersion": 1,
+        "bindingID": "79a02819-c89f-481c-8a0b-e9130cc7eb7a",
+        "repository": "https://github.com/example/aboiteau-product-fixture",
+        "baseBranch": "main",
+        "workingBranch": "aboiteau/check",
+        "status": "bound",
+        "baseCommit": "cf665f272efddcd2220f9b8ba06713b3984ae7d7"
+      },
+      "commitOID": "6d5ba68829b8b7cdeece590e42a2fcfdfb3926c9",
+      "treeOID": "071d783cb685db38660a473358146809e001b71b",
+      "snapshotSHA256": "7833a0ea787df0aea6d63c5728c986021f27a3d2f43d7ed67bec70199645d7d4"
+    },
+    "receipt": {
+      "schemaVersion": 1,
+      "mode": "committed_only",
+      "provenance": "local_operator",
+      "request": {
+        "requestID": "a411023a-5190-46e8-99e7-19e984842e5b",
+        "expectedBindingID": "79a02819-c89f-481c-8a0b-e9130cc7eb7a",
+        "commitOID": "6d5ba68829b8b7cdeece590e42a2fcfdfb3926c9",
+        "argv": [
+          "bun",
+          "test"
+        ],
+        "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+        "timeoutMs": 120000
+      },
+      "binding": {
+        "repository": "https://github.com/example/aboiteau-product-fixture",
+        "baseBranch": "main",
+        "workingBranch": "aboiteau/check",
+        "schemaVersion": 1,
+        "bindingID": "79a02819-c89f-481c-8a0b-e9130cc7eb7a",
+        "status": "bound",
+        "baseCommit": "cf665f272efddcd2220f9b8ba06713b3984ae7d7"
+      },
+      "treeOID": "071d783cb685db38660a473358146809e001b71b",
+      "sourceSHA256": "7833a0ea787df0aea6d63c5728c986021f27a3d2f43d7ed67bec70199645d7d4",
+      "platform": "linux/arm64",
+      "startedAt": 1796189750742,
+      "finishedAt": 1796189753836,
+      "outcome": "passed",
+      "exitCode": 0,
+      "cleanupConfirmed": true,
+      "freshness": {
+        "before": "matched",
+        "after": "matched"
+      },
+      "worktreeChanges": "unverified",
+      "baselineChecks": "not_run",
+      "testOrConfigChanges": "not_evaluated",
+      "logs": {
+        "stdout": {
+          "sha256": "b3e72acbeaa96d7965ccd9e73a918c679aad805e9bf2f069ceb4cc6805a00ae8",
+          "bytes": 28,
+          "capturedBytes": 28,
+          "truncated": false
+        },
+        "stderr": {
+          "sha256": "bc79ef22467b67f32cf90dcb6c6892ba64c61f69f26e2218c51838b951313ba0",
+          "bytes": 248,
+          "capturedBytes": 248,
+          "truncated": false
+        }
+      }
+    },
+    "stdout": "bun test v1.4.5 (a7733435c)\n",
+    "stderr": "\ntest/ledger-bom-crlf.test.ts:\n(pass) preserves physical line numbers across a BOM, blank lines and CRLF [1.45ms]\n\ntest/basic.test.ts:\n(pass) basic ledger operations [0.47ms]\n\n 2 pass\n 0 fail\n 6 expect() calls\nRan 2 tests across 2 files. [12.00ms]\n"
+  },
+  "recovery": {
+    "freshProcessObservedReceiptIdentical": true,
+    "reusedJobID": "a411023a-5190-46e8-99e7-19e984842e5b",
+    "startsOnObservation": 0
+  },
+  "qualification": "The task edited through OpenCode and Stow. The operator invoked the native collector after the turn. Same-turn native dispatch, conditional result publication and dedicated VM launch remain open."
+}

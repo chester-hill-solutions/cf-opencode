@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { emptySessionResponse } from "./helpers/usage-log"
 import type { ConversationState } from "../src/conversation-state"
 
 const settings = () => env.SETTINGS.getByName("global")
@@ -162,7 +163,7 @@ describe("admission queue", () => {
             return json({ error: "not found" }, 404)
           }
           if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-          if (url.pathname === "/api/session") return json({ data: { id: "ses_1" } })
+          if (["/api/session", "/api/session/ses_1"].includes(url.pathname)) return json({ data: { id: "ses_1" } })
           if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
           if (url.pathname === "/api/session/ses_1/prompt") {
             prompts++
@@ -223,7 +224,8 @@ describe("admission queue", () => {
             return json({ error: "not found" }, 404)
           }
           if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-          if (url.pathname === "/api/session") return json({ data: { id: "ses_1" } })
+          const session = emptySessionResponse(url.pathname, input)
+          if (session) return session
           if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
           if (url.pathname === "/api/session/ses_1/context") {
             contextReads++

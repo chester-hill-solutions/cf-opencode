@@ -2,7 +2,7 @@
  * Reference CLI for the public caller contract (R1-4c).
  *
  * Usage:
- *   cf-opencode submit --conversation <key> (--text <text> | --file <path>) [--model <provider/model>] [--key <idempotency>] [--delivery queue|steer|interrupt]
+ *   cf-opencode submit --conversation <key> (--text <text> | --file <path> | --issue <url>) [--model <provider/model>] [--key <idempotency>] [--delivery queue|steer|interrupt]
  *   cf-opencode review --conversation <key>
  *   cf-opencode source-checkpoint --conversation <key>
  *   cf-opencode capture-source --conversation <key>
@@ -10,6 +10,7 @@
  *   cf-opencode revise --conversation <key> --key <idempotency> --text <feedback> --binding <id> --base <sha> --commit <sha> --tree <sha> --remote-head <sha|absent>
  *   cf-opencode turns --conversation <key>
  *   cf-opencode status  --conversation <key> --turn <id>
+ *   cf-opencode link    --conversation <key> --turn <id>
  *   cf-opencode wait    --conversation <key> --turn <id> [--timeout 45]
  *   cf-opencode read    --conversation <key> --turn <id>
  *   cf-opencode cancel  --conversation <key> --turn <id>
@@ -20,7 +21,9 @@
  */
 import { readFile, writeFile } from "node:fs/promises"
 import { client, CliError, type AnswerBody, type CliClient, type Delivery } from "./client"
+import { issueAsText } from "./github-issue"
 import { waitCanReturn, type WorkAttention } from "../../src/work-progress"
+import { workTurnURL } from "../../src/work-turn-link"
 
 type Options = Record<string, string | true>
 
@@ -63,7 +66,19 @@ export async function run(argv: string[], options: RunOptions = { env: {} }): Pr
   const token = options.env.token
   if (!url || !token) throw new Error("CF_OPENCODE_URL and API_TOKEN are required")
   const { command, options: flags } = parse(argv)
-  return dispatch(client({ baseUrl: url, token }), command, required(flags, "conversation"), flags)
+  const api = client({ baseUrl: url, token })
+  const conversation = required(flags, "conversation")
+  if (command === "link") return linkCommand(api, url, conversation, required(flags, "turn"))
+  return dispatch(api, command, conversation, flags)
+}
+
+async function linkCommand(api: CliClient, baseURL: string, conversation: string, turnID: string) {
+  const deployment = new URL(baseURL)
+  if (deployment.protocol !== "https:" && deployment.protocol !== "http:") throw new Error("A Work link requires an HTTP deployment URL.")
+  const url = workTurnURL(deployment, conversation, turnID)
+  if (!url) throw new Error("A valid conversation and turn ID are required for a Work link.")
+  await api.status(conversation, turnID)
+  return { conversation, turnID, url }
 }
 
 async function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
@@ -79,7 +94,9 @@ async function submitCommand(api: CliClient, conversation: string, flags: Option
 }
 
 async function submitText(flags: Options): Promise<string> {
-  if ((flags.text === undefined) === (flags.file === undefined)) throw new Error("Use exactly one of --text or --file.")
+  const provided = ["text", "file", "issue"].filter((name) => flags[name] !== undefined)
+  if (provided.length !== 1) throw new Error("Use exactly one of --text, --file, or --issue.")
+  if (flags.issue !== undefined) return issueAsText(required(flags, "issue"))
   if (flags.file === undefined) return required(flags, "text")
   const text = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(required(flags, "file")))
   if (!text.trim()) throw new Error("The work order file is empty.")

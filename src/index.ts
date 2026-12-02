@@ -1,5 +1,6 @@
 import type { Env } from "./env"
 import type { MessageRequest, PermissionRequest } from "./conversation"
+import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
 import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import { ACCOUNT_STATE_KEY } from "./conversation"
 import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
@@ -12,6 +13,7 @@ import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { isOnboardingProxyPath } from "./onboarding"
 import { handleSlackIngress } from "./slack-ingress"
+import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { bearerAuthorized } from "./control-auth"
 import { enforceRateLimit } from "./rate-limit"
@@ -76,6 +78,12 @@ function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
 }
 
+function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
+  if (value === undefined) return { valid: true }
+  const grant = parseNativeCheckGrant(value)
+  return grant ? { valid: true, grant } : { valid: false }
+}
+
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
@@ -87,6 +95,19 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
   if (posted) return posted
   return handleApi(request, env, url, ctx)
+}
+
+async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+  if (suffix.length !== 3 || suffix[0] !== "native-check" || suffix[1] !== "grant" || suffix[2] !== "revoke") return undefined
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  if (Object.keys(parsed.value).length !== 1 || typeof parsed.value.turnID !== "string") {
+    return Response.json({ error: "turnID is required" }, { status: 400 })
+  }
+  return conversation.fetch("https://conversation/native-check/grant/revoke", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
+  })
 }
 
 /** HTTP/SSE adapter: any client can drive a conversation. */
@@ -217,8 +238,14 @@ async function handleApi(
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
-  const conversation = conversationStub(env, key)
   const suffix = parts.slice(3)
+  if (suffix.length === 1 && suffix[0] === "slack-intake") {
+    if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
+    return slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}?key=${encodeURIComponent(key)}`)
+  }
+  const conversation = conversationStub(env, key)
+  const grantRevoke = await nativeCheckGrantRevokeRoute(request, suffix, conversation)
+  if (grantRevoke) return grantRevoke
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
     if (!allowed.includes(request.method)) return new Response("method not allowed", { status: 405, headers: { allow: allowed.join(", ") } })
@@ -357,6 +384,10 @@ async function handleApi(
     if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") {
       return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
     }
+    const nativeCheckGrant = publicNativeCheckGrant(body.nativeCheckGrant)
+    if (!nativeCheckGrant.valid) {
+      return Response.json({ error: "invalid nativeCheckGrant" }, { status: 400 })
+    }
     if (typeof body.idempotencyKey === "string" && body.idempotencyKey && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
       return Response.json({ error: "invalid idempotencyKey" }, { status: 400 })
     }
@@ -379,6 +410,7 @@ async function handleApi(
       model: body.model,
       ...(body.user ? { user: body.user as string } : {}),
       ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey as string } : {}),
+      ...(nativeCheckGrant.grant ? { nativeCheckGrant: nativeCheckGrant.grant } : {}),
     }
     const res = await conversation.fetch("https://conversation/message", {
       method: "POST",

@@ -33,7 +33,7 @@ export default [
   {
     // Built assets, qualification bundles, external snapshots and upstream UI
     // primitives have their own source of truth. Local UI code remains in scope.
-    ignores: ['**/node_modules/**', '**/.git/**', '.wrangler/**', 'public/**',
+    ignores: ['**/node_modules/**', '**/.git/**', '.wrangler/**', '**/.wrangler/tmp/**', 'public/**',
       'vendor/**', 'tools/vendor/**', 'coverage/**', 'hillclimb/**',
       'bench/comparison/baseline/**', '**/dist/**', '**/build/**',
       'packages/ui/src/components/ui/**'],

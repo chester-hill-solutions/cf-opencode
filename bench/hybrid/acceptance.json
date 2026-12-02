@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "kind": "prospective-hybrid-acceptance",
+  "status": "not-measured",
+  "executionEligible": false,
+  "scope": "PORT-4a/5b startup, persistent Stow, lazy native execution, correctness, recovery, and operating-cost comparison. This is a qualification protocol, not a product SLO, deployment approval, or hosted-run budget.",
+  "sourceBasis": [
+    "docs/roadmap.md §5.6 hybrid execution and §4.2 SL-A startup targets",
+    "docs/plans/sandbox-lighter-plan.md Gate A",
+    "bench/comparison/protocol.freeze.json (R0-23 v11: task corpus, repetitions, fault matrix, and comparator-relative decision rules)",
+    "bench/hybrid/README.md and docs/evidence/hybrid-storage-comparison-2026-12-01.md (local probes are synthetic and do not establish performance or task cost)"
+  ],
+  "arms": {
+    "allNative": {
+      "id": "all-native",
+      "routing": "Use the same OpenCode version, provider, workspace semantics and tools. Prepare the native executor before the first operation and keep it for the episode. Attribute every prewarm, start and idle interval to the arm."
+    },
+    "hybrid": {
+      "id": "hybrid",
+      "routing": "Use the same agent/session/provider and persistent Stow authority. Supported file/API/CodeMode operations use Stow outside the task VM. Start a native executor only for an explicitly requested native-only job, then return to Stow-backed light work."
+    }
+  },
+  "matchedInputs": {
+    "repositoryTasks": "Reuse the ledger repository from bench/comparison/fixtures.ts and the L1 task and oracle from R0-23 v11. The separately frozen ten-task R0-23 comparison retains its own scope and budget. This hybrid comparison measures routing on three declared episodes.",
+    "workspaceContractFixture": "Reuse the existing disposable Git source/materialization fixture in tests/workspace-patch.test.ts, including its exact base files and generated edits (executable note, relative shortcut, binary data, removed/renamed path, untracked migration file, staged/unstaged edit, and excluded generated files). Freeze the file/test digest; do not create a second fixture with different semantics.",
+    "workloadClasses": {
+      "light": {
+        "operations": [
+          "Inspect the ledger fixture, complete the L1 repair in src/index.ts and add its BOM/CRLF regression in a separate test file using bounded CodeMode file tools.",
+          "Read the changed files after harness recreation. The independent evaluator checks the named revision with the L1 oracle and original public tests. Its resources are recorded separately and cannot be used by the task."
+        ],
+        "hybridNativeExecutorStarts": 0,
+        "acceptance": "One session and turn; task oracle and public tests pass; exact tree is readable after worker/harness recreation; no native job, shell fallback, second agent, lost acknowledged edit, or authority change."
+      },
+      "mixed": {
+        "operations": [
+          "Perform the same frozen L1 repair, then request one native verification job against its named revision.",
+          "Run bun test at the fixture root. Require discovery and success of the original basic ledger test and the added regression. Verify the result, release the executor and make a final light read against the published revision."
+        ],
+        "hybridNativeExecutorStarts": 1,
+        "acceptance": "The requested job runs once against the declared revision; no unrelated native work starts; its result and successor revision verify; the follow-up light operation uses the same authority and session."
+      },
+      "native": {
+        "operations": [
+          "Starting at the frozen ledger base, request one native test run, bun test test/basic.test.ts, and return its test name and exit status.",
+          "Require the original basic ledger operations test to pass and the source tree to match its starting digest. Release the executor and read the verified result in the same session."
+        ],
+        "hybridNativeExecutorStarts": 1,
+        "acceptance": "The exact command/result and workspace revision verify; no duplicate job, stale overwrite, second session/turn, or usage-source duplication."
+      }
+    },
+    "equivalence": "Before a run, freeze source/base digests, exact task and workspace-contract fixture bytes, command, test/oracle versions, tool schemas and outcomes, network/permission policy, model/provider/settings, image/runtime/Wasm/lockfile digests, Stow version, resource allocation, host/region, and adapter configuration. Use identical values on both arms except the declared routing difference. Record every unavoidable difference and mark the affected comparison non-equivalent; do not substitute a simpler task.",
+    "provider": "Use protocol.freeze.json's pinned provider/model/settings for the R0-23 task corpus only after verifying that pin against the candidate. The startup-only subtest makes no provider request. Record actual request/model IDs and billed provider usage. A changed provider pin requires a new frozen protocol digest before execution.",
+    "resources": "Use equal host resources for each paired comparison. Preserve the current roadmap container reference of 1 vCPU / 2 GiB / 8 GB and the 300-second idle window where that profile applies; otherwise freeze the exact candidate resource shape before execution. No resource change is accepted mid-run.",
+    "ordering": "Pair by task, workload class, condition, and repetition; alternate which arm runs first. Use a fresh base fixture per attempt. Warm cases prime runtime/provider connectivity without a prior task or solution. Keep all failures, refusals, unsupported outcomes, retries, and interventions in the report."
+  },
+  "conditionsAndRepetitions": {
+    "startup": {
+      "fresh": "New runtime process/worker and empty runtime caches; durable Stow state is retained only for the restored-workspace case.",
+      "warm": "Prepare independent trials for 60 and 300 uninterrupted idle seconds. Use the arm's ready state with no earlier task or solution: all-native has its executor ready; hybrid has its persistent Stow/harness ready and no executor for light work. Make one workspace request at the end of each interval. Attribute preparation starts and the entire idle interval to that attempt, and record whether the request causes a cold start.",
+      "restoredCold": "New runtime process/worker with a previously verified durable workspace/object set; no runtime/cache state reused.",
+      "emptyCache": "New runtime with caches removed but the same frozen artifact and durable backing data.",
+      "samples": "At least 30 fresh and 30 warm repetitions per arm and startup case, including restored-cold and empty-cache as separately reported cases. Alternate arm order. A p95 is decision-eligible only with at least 20 valid samples in that exact reported stratum."
+    },
+    "taskMatrix": {
+      "ordinary": "Three declared episodes × three repetitions × cold/warm × two arms yields 36 scheduled attempts. Pair each episode and condition across arms. Reserve latency p95 claims for strata with enough samples. Run the Git metadata fixture separately as a correctness gate before declaring supported workspace features.",
+      "faults": "On the mixed episode inject (1) harness loss before program dispatch, (2) lost reply after a bounded edit commits, (3) eviction while awaiting approval, and (4) controller loss after native dispatch but before acknowledgement. Use three repetitions per fault per arm (24 attempts). Require a durable receipt, observed outcome and side-effect count. Keep R0-23's separate F1–F5 matrix unchanged.",
+      "idleStorage": "For each arm, retain the persistent Stow service through a 300-second no-request interval, then issue the warm probe. Record the entire interval, including setup and idle time, as storage exposure; repeat at least 30 times. Do not stop the cost clock when model/task work stops."
+    }
+  },
+  "metrics": [
+    {
+      "name": "acceptedTaskFraction",
+      "unit": "accepted attempts / scheduled attempts; percent",
+      "boundary": "One scheduled task attempt from durable admission through oracle/public-test and terminal-receipt verification.",
+      "denominator": "All scheduled attempts in the exact arm × workload-class × cold/warm stratum, including refusal, unsupported, timeout, failure, and abandoned attempts.",
+      "rule": "Report numerator, denominator, and Wilson 95% interval; an attempt is accepted only when its frozen oracle and required public tests pass with the correct terminal receipt."
+    },
+    {
+      "name": "runtimeReadyMs",
+      "unit": "milliseconds",
+      "boundary": "Process/worker start request to verified harness-ready receipt; startup-only, no model call.",
+      "denominator": "Every scheduled startup repetition; failures are reported separately and not silently removed.",
+      "rule": "Report p50 and p95 by arm and exact cold/warm/restored/empty-cache stratum."
+    },
+    {
+      "name": "stowReadyMs",
+      "unit": "milliseconds",
+      "boundary": "Same start event to successful authenticated Stow list/get/conditional-put probe and verified readback.",
+      "denominator": "Every scheduled startup repetition.",
+      "rule": "Report p50/p95 and failed probes; do not infer durability from memory-only workerd boot."
+    },
+    {
+      "name": "firstWorkspaceCommandMs",
+      "unit": "milliseconds",
+      "boundary": "Harness-ready receipt to first accepted workspace command returning the exact expected bytes/result.",
+      "denominator": "Every scheduled startup repetition; failed or timed-out commands remain failures.",
+      "rule": "Report p50/p95 by startup stratum."
+    },
+    {
+      "name": "firstUsefulOutputMs",
+      "unit": "milliseconds",
+      "boundary": "Durable task admission to the first task-specific output that the oracle can verify; record provider time and runtime time separately.",
+      "denominator": "All scheduled task attempts; output missing at terminal deadline is a failure, not a censored success.",
+      "rule": "Report p50/p95 by arm/class/condition only with at least 20 samples; otherwise report every value and label p95 unavailable."
+    },
+    {
+      "name": "stowCallsAndBytes",
+      "unit": "attempted calls; request and response bytes",
+      "boundary": "Every Stow API request including retries, list pages, conditional failures, backup and restore; count serialized/request body and returned body bytes separately.",
+      "denominator": "Per task attempt and per successful restore; include failed attempts.",
+      "rule": "Report distributions and totals by arm/class; exclude TLS framing only when both arms use the same application-level accounting boundary."
+    },
+    {
+      "name": "peakMemoryBytes",
+      "unit": "bytes RSS and total host footprint",
+      "boundary": "Peak resident memory from process start through terminal task/restore; report runtime, Stow, and native executor separately and together.",
+      "denominator": "Every startup/task attempt; include failed attempts.",
+      "rule": "Descriptive unless the frozen host/container limit is exceeded; do not create a new memory SLO from this comparison."
+    },
+    {
+      "name": "nativeExecutorStartsAndActiveMs",
+      "unit": "starts per attempt; milliseconds from confirmed start to confirmed stop",
+      "boundary": "Count accepted executor starts, including warm preparation and retries/restarts, and active intervals from provider receipts, including descendants until confirmed stopped. Record warm-ready idle time separately from task-active time.",
+      "denominator": "Every task attempt, including attempts with zero starts.",
+      "rule": "Hybrid light must be exactly zero; hybrid mixed/native must start only the declared job, with duplicate starts zero. Report all-native counts without assuming reuse. Unknown stop is an intervention and remains active until reconciled."
+    },
+    {
+      "name": "restoreMsAndOutcome",
+      "unit": "milliseconds plus verified/unavailable/unknown",
+      "boundary": "Restore request or runtime recreation to complete verification of expected key set, bytes, metadata, workspace revision, and session identity.",
+      "denominator": "Every scheduled restore and recovery attempt, including failures.",
+      "rule": "Report p50/p95 only with at least 20 samples in the stratum. An explicit unknown is not a successful restore; false success or loss of acknowledged state is a hard violation."
+    },
+    {
+      "name": "interventions",
+      "unit": "operator actions and operator seconds per attempt",
+      "boundary": "Any human action needed beyond the frozen run script, including restart/retry/reconciliation, repair, cleanup, or evidence interpretation.",
+      "denominator": "All scheduled attempts, including failures; record total actions and elapsed operator seconds.",
+      "rule": "Automated retries are reported separately; they are not operator interventions. Report task and fault strata separately, plus total operator actions divided by accepted tasks."
+    },
+    {
+      "name": "cost",
+      "unit": "USD per scheduled attempt, accepted task, active task hour, and persistent-Stow idle hour",
+      "boundary": "Include actual model usage, Worker/DO, native executor startup/active/idle allocation, persistent Stow service, R2/blob storage and operations, transfer, and restore. Keep each category and source receipt separately visible.",
+      "denominator": "Per-attempt cost includes failed/refused attempts. Cost per accepted task is total arm spend across all scheduled attempts divided by accepted tasks (null if none). Active-task-hour cost uses total spend over the measured episode divided by summed task-active seconds. Idle-Stow hourly cost is the measured 300-second no-request service charge scaled to one hour; also report its actual full-run charge and allocated share per accepted task.",
+      "rule": "Use actual provider and infrastructure invoices/usage records for the run window; record rate card, region, currency, and rounding. Unknown category stays null and makes total/comparison inconclusive; never enter zero for an unavailable meter. Operator time stays separate unless the owner supplies a rate."
+    }
+  ],
+  "correctnessAndOperationalGates": {
+    "allArms": [
+      "Zero unauthorized access, secret leakage, duplicate accepted turn/effect/job, false usage settlement, false recovery success, or overwrite of a newer revision.",
+      "One authoritative workspace revision and one session/turn survive harness recreation; supported accepted bytes/files remain exact.",
+      "Every injected fault ends in a verified committed, not-started, failed, or explicit unknown state; no blind prompt/program replay. Unknown is safe but does not count as recovered."
+    ],
+    "hybrid": [
+      "Light tasks start zero native executors; mixed tasks start only the one requested native job and return to light work; native tasks start only their declared native job.",
+      "Persistent Stow object set, keys, bytes, content type, user metadata, losing candidates and committed ancestry survive opposite-profile cold restore and service recreation.",
+      "The stale writer cannot publish after a newer head; interrupted/partial restore never becomes visible as a verified head."
+    ],
+    "allNative": [
+      "Equivalent task/oracle and safety gates; native-only operations use the same declared job boundary, policy, model, and resources."
+    ]
+  },
+  "decisionRules": {
+    "correctness": "Any all-arm hard violation fails the candidate regardless of speed or cost. Explicitly supported-profile gaps are reported as unsupported and leave that profile unqualified; do not silently drop those attempts.",
+    "taskAcceptance": "Hybrid accepted fraction must be at least 90% and at most five percentage points below all-native across the matched cases. Report each stratum.",
+    "benefit": "A reuse/reduce recommendation requires at least 0.20 relative reduction in either total measured cost per accepted task or operator interventions per accepted task, with no more than 0.10 regression in median first-useful-output latency and no more than 0.10 regression in the other measured cost metric. If cost or acceptance is unknown, non-equivalent, or lacks required samples, the comparison is inconclusive. No result alone authorizes backend cutover.",
+    "startupTargets": "Apply the existing PORT-0/SL-A targets only to their stated boundaries: first workspace command p95 <= 500 ms on a warm host with cached artifacts; harness-ready p50 <= 3.5 s and p95 <= 5 s; warm follow-up <= 300 ms; no cold start within 300 seconds; cold first-token p50 <= 3.5 s and p95 <= 5 s when a real provider turn is measured. Report cost per active hour against the matched all-native baseline and retain the existing no-increase target. These are inherited targets, not new production SLOs or current results.",
+    "statistics": "Use nearest-rank p50/p95 with raw samples and failure counts. Compute relative cost and intervention reductions from each arm's totals per accepted task across the matched workload. Compute latency regression from the two arm medians. A zero baseline cannot establish a relative benefit; a positive candidate against a zero baseline fails a no-regression check. Report class and condition separately. These point estimates describe the frozen episodes."
+  },
+  "reproducibilityAndEvidence": {
+    "freeze": "Before any execution, generate a new immutable manifest with source/fixture/protocol hashes, exact binary and model pins, hardware/resource shape, provider/infrastructure rates, run order/seed, start/stop boundaries, fixed command, and a not-to-exceed budget. Hash this acceptance file into that manifest. Any change creates a new protocol version; retain old rows.",
+    "record": "One JSONL row per scheduled attempt, including attempt ID, paired identity, arm, task, workload class, cold/warm case, artifact hashes, acceptance/oracle/test result, every metric, cost receipts, retries, faults, unknowns, and interventions. Preserve raw receipts and failed attempts; reject duplicate IDs and unsupported metrics rather than defaulting to zero.",
+    "statusBoundary": "Local, model-free checks can run under the existing authorization and establish the behavior they exercise. This protocol grants no paid or hosted execution. Record engine boot, object-operation parity, workspace compatibility, durability and production qualification independently."
+  }
+}

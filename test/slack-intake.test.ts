@@ -1,0 +1,237 @@
+import { describe, expect, it, vi } from "vitest"
+import { env as bindings, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import worker from "../src/index"
+import type { Conversation, SlackEventRequest } from "../src/conversation"
+import type { Env } from "../src/env"
+import { ConversationStore } from "../src/state"
+import { drainSlackIntake } from "../src/slack-intake"
+import { signedSlackEvent } from "./helpers/slack-events"
+
+const SECRET = "slack-intake-test-secret"
+const CHANNEL = "CINTAKE"
+const EVENT_TS = "1710000000.000001"
+const mention = { type: "app_mention", channel: CHANNEL, ts: EVENT_TS, user: "UOPERATOR", text: "Synthetic intake request" }
+const API = { authorization: "Bearer test-token" }
+
+function signedEvent(event: Record<string, unknown> = mention, secret = SECRET, eventID = "Ev-synthetic-intake") {
+  return signedSlackEvent(event, { secret, eventID, teamID: "TINTAKE", origin: "https://intake.test" })
+}
+
+function workerContext() {
+  const pending: Promise<unknown>[] = []
+  return {
+    context: { waitUntil: (job: Promise<unknown>) => { pending.push(job) } } as ExecutionContext,
+    drain: () => Promise.allSettled(pending),
+  }
+}
+
+function offlineFixture() {
+  const fetch = vi.fn(async () => new Response("unavailable", { status: 503 }))
+  const namespace = { getByName: () => ({ fetch }) }
+  const env = { SLACK_SIGNING_SECRET: SECRET, CONVERSATION: namespace, SETTINGS: namespace } as unknown as Env
+  return { env, fetch, ...workerContext() }
+}
+
+interface IntakeDelivery {
+  eventID: string
+  state: "pending" | "delivered" | "failed" | "unconfirmed"
+  attempts: number
+  reason?: string
+}
+
+interface PendingIntake {
+  attempts: number
+  nextAt: number
+}
+
+function mailbox(key: string) {
+  return bindings.SETTINGS.getByName("slack-intake:" + key)
+}
+
+function statusRequest(key: string) {
+  return `https://harness.test/api/conversations/${encodeURIComponent(key)}/slack-intake`
+}
+
+async function status(key: string): Promise<IntakeDelivery[]> {
+  const response = await SELF.fetch(statusRequest(key), { headers: API })
+  expect(response.status).toBe(200)
+  return (await response.json<{ deliveries: IntakeDelivery[] }>()).deliveries
+}
+
+async function runMailboxAlarm(key: string, eventID: string) {
+  await runInDurableObject(mailbox(key), async (instance, runtime) => {
+    const pendingKey = "slack-intake:pending:" + eventID
+    const row = await runtime.storage.get<PendingIntake>(pendingKey)
+    if (row) await runtime.storage.put(pendingKey, { ...row, nextAt: 0 })
+    await instance.alarm()
+  })
+}
+
+interface IntakeTarget {
+  onEvent(input: SlackEventRequest): Promise<Response>
+  slack(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>>
+}
+
+function targetAdapter(instance: Conversation): IntakeTarget {
+  return Reflect.get(instance, "slackAdapter")
+}
+
+async function readyBusyConversation(key: string, rejectFirst: number, acceptBeforeRefusal = false) {
+  return runInDurableObject(bindings.CONVERSATION.getByName(key), async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await store.patch({ phase: "running", sessionID: "ses_existing", runStartedAt: Date.now() })
+    const adapter = targetAdapter(instance)
+    const original = adapter.onEvent.bind(adapter)
+    let first = true
+    adapter.onEvent = async (dispatch) => {
+      if (!first) return original(dispatch)
+      first = false
+      if (acceptBeforeRefusal) await original(dispatch)
+      return Response.json({ error: "synthetic private diagnostic" }, { status: rejectFirst })
+    }
+    adapter.slack = async () => ({ ok: true, messages: [] })
+  })
+}
+
+async function expectOneQueuedTurn(key: string) {
+  await runInDurableObject(bindings.CONVERSATION.getByName(key), async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    expect(state.queue).toHaveLength(1)
+    expect(state.queue?.[0]).toMatchObject({ source: "slack", text: expect.stringContaining(mention.text) })
+    expect(state.turns).toMatchObject([{ id: state.queue?.[0]?.turnID, state: "queued" }])
+  })
+}
+
+async function attemptFirstDelivery(key: string, eventID: string) {
+  const initial = await status(key)
+  expect(initial).toMatchObject([{ eventID, state: "pending" }])
+  if (initial[0]?.attempts === 0) await runMailboxAlarm(key, eventID)
+  await vi.waitFor(() => runInDurableObject(mailbox(key), async (_instance, runtime) => {
+    const pending = await runtime.storage.get<PendingIntake>("slack-intake:pending:" + eventID)
+    expect(pending).toMatchObject({ attempts: 1 })
+    // The claimed attempt carries a longer watchdog until the failed dispatch has settled.
+    expect(pending?.nextAt).toBeLessThan(Date.now() + 5_000)
+  }))
+}
+
+async function sendToWorker(event: Record<string, unknown>, eventID: string, retry = false) {
+  const request = await signedSlackEvent(event, { eventID, teamID: "TINTAKE" })
+  if (retry) request.headers.set("x-slack-retry-num", "1")
+  const response = await SELF.fetch(request)
+  await response.text()
+  return response.status
+}
+
+describe("signed Slack intake", () => {
+  it("returns a retryable failure when the durable receipt cannot be written", async () => {
+    const f = offlineFixture()
+    const response = await worker.fetch(await signedEvent(), f.env, f.context)
+    await f.drain()
+    expect(response.status).toBe(503)
+    expect(f.fetch).toHaveBeenCalled()
+  })
+
+  it("checks the signature and filters ignored events before contacting durable intake", async () => {
+    const f = offlineFixture()
+    const invalid = await worker.fetch(await signedEvent(mention, "wrong-secret"), f.env, f.context)
+    const ignored = await worker.fetch(await signedEvent({ ...mention, bot_id: "BBOT" }), f.env, f.context)
+    await f.drain()
+    expect(invalid.status).toBe(401)
+    expect(ignored.status).toBe(200)
+    expect(f.fetch).not.toHaveBeenCalled()
+  })
+
+  it("rehydrates a transient dispatch failure and admits one turn despite Slack redelivery", async () => {
+    const key = CHANNEL + ":" + EVENT_TS
+    const eventID = "Ev-retry"
+    await readyBusyConversation(key, 503)
+    expect(await sendToWorker(mention, eventID)).toBe(200)
+    expect(await sendToWorker(mention, eventID, true)).toBe(200)
+    expect(await sendToWorker({ ...mention, text: "Different content under the same event ID" }, eventID)).toBe(409)
+    expect(await SELF.fetch(statusRequest(key))).toHaveProperty("status", 401)
+    await attemptFirstDelivery(key, eventID)
+
+    await evictDurableObject(mailbox(key))
+    expect(await status(key)).toMatchObject([{ eventID, state: "pending", attempts: 1 }])
+    await runMailboxAlarm(key, eventID)
+    const delivered = await status(key)
+    expect(delivered).toMatchObject([{ eventID, state: "delivered", attempts: 2 }])
+    expect(await sendToWorker(mention, eventID, true)).toBe(200)
+    await runMailboxAlarm(key, eventID)
+    expect(await status(key)).toEqual(delivered)
+
+    await expectOneQueuedTurn(key)
+  })
+
+  it("preserves one turn and records uncertainty when the dispatch acknowledgement is lost", async () => {
+    const event = { ...mention, ts: "1710000000.000003" }
+    const key = CHANNEL + ":" + event.ts
+    const eventID = "Ev-ack-lost"
+    await readyBusyConversation(key, 503, true)
+    expect(await sendToWorker(event, eventID)).toBe(200)
+    await attemptFirstDelivery(key, eventID)
+    await expectOneQueuedTurn(key)
+    await evictDurableObject(mailbox(key))
+    expect(await sendToWorker(event, eventID, true)).toBe(200)
+    await runMailboxAlarm(key, eventID)
+    expect(await status(key)).toMatchObject([{
+      eventID, state: "unconfirmed", attempts: 2, reason: "dispatch-outcome-unknown",
+    }])
+    await expectOneQueuedTurn(key)
+  })
+
+  it("keeps a terminal dispatch failure visible after eviction and redelivery", async () => {
+    const event = { ...mention, ts: "1710000000.000002" }
+    const key = CHANNEL + ":" + event.ts
+    const eventID = "Ev-terminal"
+    await readyBusyConversation(key, 422)
+    expect(await sendToWorker(event, eventID)).toBe(200)
+    await runMailboxAlarm(key, eventID)
+    const failed = await status(key)
+    expect(failed).toMatchObject([{ eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }])
+    expect(JSON.stringify(failed)).not.toContain("synthetic private diagnostic")
+
+    await evictDurableObject(mailbox(key))
+    expect(await sendToWorker(event, eventID, true)).toBe(200)
+    await runMailboxAlarm(key, eventID)
+    expect(await status(key)).toEqual(failed)
+  })
+
+  it("keeps the frozen receipt and blocks dispatch when the Slack channel moves to another tenant", async () => {
+    const event = { ...mention, ts: "1710000000.000004" }
+    const eventID = "Ev-tenant-moved"
+    const thread = CHANNEL + ":" + event.ts
+    const originalKey = "tenant:original:agent:agent-a:" + thread
+    const newKey = "tenant:replacement:agent:agent-b:" + thread
+    let binding = { tenant_id: "original", agent_id: "agent-a" }
+    const conversation = vi.fn(() => ({ fetch: async () => Response.json({ ok: true }) }))
+    const env = {
+      SLACK_SIGNING_SECRET: SECRET,
+      SETTINGS: bindings.SETTINGS,
+      CONVERSATION: { getByName: conversation },
+      TENANCY: { prepare: () => ({ bind: () => ({ first: async () => binding }) }) },
+    } as unknown as Env
+
+    // Drive the production alarm handler only after changing the binding.
+    await runInDurableObject(mailbox(thread), (instance) => { instance.alarm = async () => {} })
+    const { context, drain } = workerContext()
+    const request = await signedEvent(event, SECRET, eventID)
+    const replay = request.clone()
+    replay.headers.set("x-slack-retry-num", "1")
+    expect((await worker.fetch(request, env, context)).status).toBe(200)
+    await drain()
+    expect(await status(originalKey)).toMatchObject([{ eventID, state: "pending", attempts: 0 }])
+
+    binding = { tenant_id: "replacement", agent_id: "agent-b" }
+    await runInDurableObject(mailbox(thread), async (_instance, runtime) => {
+      await drainSlackIntake(runtime.storage, env)
+    })
+    const failure = await status(originalKey)
+    expect(failure).toMatchObject([{ eventID, attempts: 1, state: "failed", reason: "authorization-changed" }])
+    expect((await worker.fetch(replay, env, context)).status).toBe(200)
+    await drain()
+    expect(await status(originalKey)).toEqual(failure)
+    expect(await status(newKey)).toEqual([])
+    expect(conversation).not.toHaveBeenCalled()
+  })
+})

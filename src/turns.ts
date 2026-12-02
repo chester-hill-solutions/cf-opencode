@@ -1,6 +1,8 @@
 import { canTransition, type BudgetReservation, type ConversationState, type SlackTarget } from "./conversation-state"
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
+import type { NativeCheckGrantRequest } from "./conversation/requests"
+import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
 
 /**
  * Turn records are the caller-facing identity of one accepted request
@@ -46,6 +48,8 @@ export interface TurnRecord {
   reservationID?: string
   /** Durable same-session log watermark captured before dispatch. */
   executionBaseline?: number
+  /** Latest bounded OpenCode tool-part timestamp observed during this active turn. */
+  lastToolActivityAt?: number
   cancellation?: { requested: boolean; observedStop: boolean; settled: boolean; verified?: true; requestedAt?: number; observedAt?: number }
   /** The bot's Slack stop card, retained with this turn until its last update. */
   slackStopNotice?: SlackTarget & { messageTs: string }
@@ -56,6 +60,8 @@ export interface TurnRecord {
   requestedModel?: string
   appliedModel?: string
   repositoryInspection?: RepositoryInspectionGrant
+  /** The embedded host admitted this HTTP turn without a native capability. */
+  nativeExecutionExcluded?: true
 }
 
 /** Idempotency key → turn, bounded by `TURN_KEY_LIMIT` and 24 h. */
@@ -91,9 +97,12 @@ export function hasVerifiedStop(turn: TurnRecord | undefined): boolean {
 }
 
 /** Content digest: the same key with different work is a conflict, not a replay. */
-export async function turnDigest(input: { text: string; user?: string; delivery: string; model?: string }): Promise<string> {
+export async function turnDigest(input: { text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest }): Promise<string> {
   // Keep the existing digest shape for retained keys without an explicit model.
-  const body = JSON.stringify([input.user ?? null, input.delivery, input.text, ...(input.model === undefined ? [] : [input.model])])
+  const grant = typeof input.nativeCheckGrant === "string" ? input.nativeCheckGrant : input.nativeCheckGrant
+    ? JSON.stringify({ scope: input.nativeCheckGrant.scope, paths: [...input.nativeCheckGrant.paths].sort() }) : undefined
+  const body = JSON.stringify([input.user ?? null, input.delivery, input.text,
+    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : [])])
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)
 }
@@ -159,7 +168,7 @@ export interface PublicTurn {
   sessionID?: string
   runtimeGeneration?: string
   configuration: { settingsVersion: number | null; fingerprint: string | null }
-  accounting: { state: "held" | "settled" | "unknown" }
+  accounting: { state: "held" | "settled" | "unknown"; nativeExecution?: NativeExecutionSummary }
   cancellation: { requested: boolean; observedStop: boolean; settled: boolean }
   revision?: WorkspaceRevisionStatus
   admissionFailure?: AdmissionFailure
@@ -250,12 +259,14 @@ export function publicTurn(
   turn: TurnRecord,
   options: {
     activeReservationID?: string
+    nativeExecution?: NativeExecutionSummary
     now?: number
     /** Durable completion evidence for a turn whose accounting is still held. */
     completion?: { at: number; outcome: "completed" | "failed" }
   } = {},
 ): PublicTurn {
   const projected = completionProjection(turn, options.completion)
+  const nativeExecution = options.nativeExecution ?? (turn.nativeExecutionExcluded ? summarizeNativeExecution({ state: "not_started" }) : undefined)
   return {
     id: turn.id,
     state: projected ? projected.state : turn.state,
@@ -268,7 +279,7 @@ export function publicTurn(
     ...turnModel(turn),
     ...inspectionReceipt(turn.repositoryInspection),
     configuration: turnConfiguration(turn),
-    accounting: { state: turnAccounting(turn, options.activeReservationID) },
+    accounting: { state: turnAccounting(turn, options.activeReservationID), ...(nativeExecution && { nativeExecution }) },
     cancellation: turnCancellation(turn),
     recovery: turnRecovery(turn),
   }

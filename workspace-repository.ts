@@ -1,14 +1,16 @@
 import { spawn } from "bun"
-import { constants, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from "node:fs"
-import { lstat, readlink, readdir, realpath, rm } from "node:fs/promises"
+import { constants, chmodSync, closeSync, createWriteStream, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from "node:fs"
+import { chmod, lstat, mkdir, mkdtemp, open, readlink, readdir, realpath, rm } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { randomUUID } from "node:crypto"
+import { pipeline } from "node:stream/promises"
 import {
   parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt,
 } from "./src/workspace-repository"
 import { workspaceSyncCommit, workspaceSyncOutcome, type WorkspaceSyncOutcome } from "./src/workspace-sync"
 import { applyWorkspaceSync, withSyncBundle, type SyncCommits } from "./workspace-sync"
+import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./src/workspace-revision"
 
 const conflict = () => new WorkspaceRepositoryConflictError()
 const BOUND_FILE = "workspace-repository.json"
@@ -18,9 +20,17 @@ const environment = {
   GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "https",
   GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null",
 }
-type Action = { action: "empty" | "clone" | "copy" | "verify" | "cleanup" | "publish" | "sync"; workspace: string; staging: string; binding: WorkspaceRepositoryBinding; authorization?: string; commits?: SyncCommits; bundle?: string }
-type ActionResult = { baseCommit?: string; commit?: string; pushed?: boolean; sync?: WorkspaceSyncOutcome }
-export type RepositoryGitRunner = (args: string[], cwd: string) => Promise<string>
+type Action = { action: "empty" | "clone" | "copy" | "verify" | "cleanup" | "publish" | "sync"; workspace: string; staging: string; binding: WorkspaceRepositoryBinding; authorization?: string; commits?: SyncCommits; bundle?: string; revision?: WorkspaceRevisionSelection }
+type ActionResult = { baseCommit?: string; sync?: WorkspaceSyncOutcome }
+export type RepositoryCloneEnvironment = Readonly<{
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader"
+  GIT_CONFIG_VALUE_0: string
+}>
+export type RepositoryGitRunner = (args: string[], cwd: string, environment?: RepositoryCloneEnvironment) => Promise<string>
+
+/** The trusted controller reached no network push for this refusal. */
+export class WorkspacePublishStale extends Error {}
 
 async function observedExit(exited: Promise<unknown>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -66,8 +76,9 @@ const gitCommand = [
   "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 ]
 
-const git: RepositoryGitRunner = (args, cwd) => boundedCommand([...gitCommand, ...args], cwd, 90_000, {
-  ...environment, GIT_ALLOW_PROTOCOL: ["clone", "push"].includes(gitSubcommand(args) ?? "") ? "https" : "",
+const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedCommand([...gitCommand, ...args], cwd, 90_000, {
+  ...environment, GIT_ALLOW_PROTOCOL: gitSubcommand(args) === "clone" ? "https" : "",
+  ...(commandEnvironment ?? {}),
 })
 
 /** Runs outside the agent checkout. Git credentials stay in the controller child's environment. */
@@ -98,59 +109,106 @@ function gitSubcommand(args: string[]): string | undefined {
   return undefined
 }
 
+export function validRepositoryCloneCredential(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_]{20,255}$/.test(value)
+}
+
 /**
  * The GitHub token for one network command, or undefined.
  *
- * Only clone and push get it, and only as an HTTP header for github.com:
+ * Only clone gets it in the agent helper, and only as an HTTP header for github.com:
  * nothing is written to `.git/config`, so the checkout carries no credential
  * and the agent's own Git calls stay unauthenticated. Private repository work
  * is an explicit binding the operator selects, not ambient access.
  */
 function cloneAuthorization(input: Action, binding: WorkspaceRepositoryBinding): string | undefined {
   if (input.authorization === undefined) return undefined
-  if (typeof input.authorization !== "string" || !/^[A-Za-z0-9_]{20,255}$/.test(input.authorization)) throw conflict()
+  if (!validRepositoryCloneCredential(input.authorization)) throw conflict()
   return /^https:\/\/github\.com\//.test(binding.repository) ? input.authorization : undefined
-}
-
-/** A one-shot credential header for github.com; never persisted by Git. */
-function authorizationHeader(authorization: string): string[] {
-  return ["-c", `http.https://github.com/.extraheader=${githubAuthorization(authorization)}`]
 }
 
 function githubAuthorization(authorization: string) {
   return `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${authorization}`).toString("base64")}`
 }
 
-/** Clone arguments. A credential, when present, is a one-shot HTTP header. */
-function cloneArguments(binding: WorkspaceRepositoryBinding, authorization: string | undefined, staging: string): string[] {
-  const header = authorization === undefined ? [] : authorizationHeader(authorization)
+/** Clone-only credential environment; never present in Git's command arguments. */
+function cloneEnvironment(input: Action, binding: WorkspaceRepositoryBinding): RepositoryCloneEnvironment | undefined {
+  const token = cloneAuthorization(input, binding)
+  if (!token) return undefined
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: githubAuthorization(token),
+  }
+}
+
+/** Clone arguments carry only the selected public repository and branch. */
+function cloneArguments(binding: WorkspaceRepositoryBinding, staging: string): string[] {
   return [
-    ...header,
     "clone", "--no-checkout", "--no-recurse-submodules", "--no-local", "--no-hardlinks", "--single-branch", "--no-tags", "--template=", "--branch", binding.baseBranch, "--", binding.repository, staging,
   ]
 }
 
-/** Push the working branch and report what moved. */
-async function publishBound(
-  input: Action,
-  binding: WorkspaceRepositoryBinding,
-  root: string,
-  run: RepositoryGitRunner,
-): Promise<ActionResult> {
+/** Export only committed Git objects from the agent checkout, without credentials. */
+async function exportPublication(input: Action, binding: WorkspaceRepositoryBinding, root: string, run: RepositoryGitRunner): Promise<ActionResult> {
   const receipt = parseWorkspaceRepositoryReceipt(binding)
+  const revision = parseWorkspaceRevision(input.revision)
+  const bundle = input.bundle
+  if (!bundle || !/^\/tmp\/aboiteau-publish-[a-zA-Z0-9]+\/export\/review.bundle$/.test(bundle)) throw conflict()
   await verifyCheckout(root, receipt, run)
-  const commit = await run(["-C", root, "rev-parse", "HEAD"], root)
-  const ahead = Number(await run(["-C", root, "rev-list", "--count", `${receipt.baseCommit}..HEAD`], root))
-  if (!Number.isSafeInteger(ahead) || ahead < 0) throw conflict()
-  // Nothing to publish is a refusal, not an empty pull request.
-  if (ahead === 0) return { commit, pushed: false }
-  const authorization = cloneAuthorization(input, binding)
-  await run([
-    "-C", root,
-    ...(authorization === undefined ? [] : authorizationHeader(authorization)),
-    "push", "--set-upstream", "origin", `HEAD:refs/heads/${binding.workingBranch}`,
-  ], root)
-  return { commit, pushed: true }
+  await verifyPublicationHead(run, root, "HEAD", revision)
+  await run(["bundle", "create", bundle, `refs/heads/${binding.workingBranch}`], root)
+  await verifyPublicationHead(run, root, "HEAD", revision)
+  return {}
+}
+
+async function verifyPublicationHead(run: RepositoryGitRunner, cwd: string, ref: string, revision: WorkspaceRevisionSelection) {
+  const commit = await run(["rev-parse", "--verify", ref], cwd)
+  if (commit !== revision.commit || await run(["rev-parse", "--verify", `${commit}^{tree}`], cwd) !== revision.tree) throw conflict()
+}
+
+async function sealPublicationBundle(source: string, destination: string) {
+  const file = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const info = await file.stat()
+    if (!info.isFile() || info.nlink !== 1 || info.size < 1 || info.size > 1024 ** 3) throw conflict()
+    await pipeline(file.createReadStream({ end: info.size - 1, autoClose: false }), createWriteStream(destination, { flags: "wx", mode: 0o600 }))
+  } finally { await file.close() }
+}
+
+function publicationGit(token: string): RepositoryGitRunner {
+  return (args, cwd) => {
+    const operation = gitSubcommand(args)
+    const push = operation === "push"
+    return boundedCommand([...gitCommand, ...args], cwd, 90_000, {
+      ...environment, GIT_ALLOW_PROTOCOL: push ? "https" : operation === "fetch" ? "file" : "",
+      ...(push ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: githubAuthorization(token) } : {}),
+    })
+  }
+}
+
+async function stagePublication(
+  directory: string, input: Action & { revision: WorkspaceRevisionSelection },
+  run: RepositoryGitRunner, perform: (input: Action) => Promise<ActionResult>,
+): Promise<string> {
+  const output = join(directory, "export"), source = join(output, "review.bundle")
+  const bundle = join(directory, "review.bundle"), bare = join(directory, "push.git")
+  const ref = `refs/heads/${input.binding.workingBranch}`
+  const { revision } = input
+  try {
+    await mkdir(output)
+    await chmod(output, 0o733)
+    await chmod(directory, 0o711)
+    await perform({ ...input, bundle: source })
+    await chmod(directory, 0o700)
+    await sealPublicationBundle(source, bundle)
+    await run(["init", "--bare", "--template=", `--object-format=${revision.commit.length === 40 ? "sha1" : "sha256"}`, "--", bare], directory)
+    await run(["fetch", "--no-tags", "--no-recurse-submodules", "--", bundle, `${ref}:refs/heads/reviewed`], bare)
+    await verifyPublicationHead(run, bare, "refs/heads/reviewed", revision)
+    await run(["merge-base", "--is-ancestor", revision.base, revision.commit], bare)
+    if (revision.remoteHead) await run(["merge-base", "--is-ancestor", revision.remoteHead, revision.commit], bare)
+    return bare
+  } catch { throw new WorkspacePublishStale() }
 }
 
 function contained(root: string, path: string): boolean {
@@ -198,7 +256,7 @@ function repositoryActionPaths(input: Action) {
 
 async function cloneRepository(input: Action, binding: WorkspaceRepositoryBinding, staging: string, run: RepositoryGitRunner) {
   await rm(staging, { recursive: true, force: true })
-  await run(cloneArguments(binding, cloneAuthorization(input, binding), staging), dirname(staging))
+  await run(cloneArguments(binding, staging), dirname(staging), cloneEnvironment(input, binding))
   // Keep the canonical credential-free URL even when a test transport is used.
   await run(["-C", staging, "remote", "set-url", "origin", binding.repository], staging)
   const baseCommit = await run(["-C", staging, "rev-parse", "--verify", `refs/remotes/origin/${binding.baseBranch}`], staging)
@@ -230,7 +288,7 @@ export async function executeRepositoryAction(input: Action, run: RepositoryGitR
   if (input.action === "cleanup") { await rm(staging, { recursive: true, force: true }); return {} }
   if (input.action === "empty") return emptyWorkspace(root)
   if (input.action === "clone") return cloneRepository(input, binding, staging, run)
-  if (input.action === "publish") return publishBound(input, binding, root, run)
+  if (input.action === "publish") return exportPublication(input, binding, root, run)
   if (input.action === "sync") return syncRepository(input, binding, root, run)
   if (input.action === "copy") {
     await emptyWorkspace(root)
@@ -273,7 +331,7 @@ export async function invokeRepositoryAction(input: Action, agentCommand: (args:
 }
 
 type Intent = { phase: "intent" | "copying" | "bound"; binding: WorkspaceRepositoryBinding; staging: string }
-interface HostOptions { workspace: string; stateRoot: string; runDir: string; perform: (input: Action) => Promise<ActionResult>; authorization?: () => string; syncGit?: RepositoryGitRunner }
+interface HostOptions { workspace: string; stateRoot: string; runDir: string; perform: (input: Action) => Promise<ActionResult>; authorization?: () => string; syncGit?: RepositoryGitRunner; publishGit?: RepositoryGitRunner }
 
 /** Root-owned receipt survives controller restarts; archived mirror is untrusted. */
 export class WorkspaceRepositoryHost {
@@ -341,22 +399,30 @@ export class WorkspaceRepositoryHost {
     await this.options.perform({ action: "verify", workspace: this.options.workspace, staging: intent.staging, binding: receipt })
     return receipt
   }
-  /**
-   * Push the working branch. The checkout is verified first, so a changed
-   * remote, branch or base refuses instead of publishing something else.
-   */
-  async publishBranch(): Promise<{ commit: string; pushed: boolean }> {
+  /** Push the reviewed object from Git metadata that the checkout cannot edit. */
+  async publishBranch(revision: WorkspaceRevisionSelection, token: string): Promise<{ commit: string; pushed: boolean }> {
+    if (!/^[A-Za-z0-9_]{20,255}$/.test(token)) throw conflict()
+    const input = this.publicationAction(revision)
+    const directory = await mkdtemp("/tmp/aboiteau-publish-")
+    try {
+      const run = this.options.publishGit ?? publicationGit(token)
+      const ref = `refs/heads/${input.binding.workingBranch}`
+      const bare = await stagePublication(directory, input, run, this.options.perform)
+      const { commit, remoteHead } = revision
+      if (remoteHead === commit) return { commit, pushed: false }
+      const status = await run(["push", "--porcelain", `--force-with-lease=${ref}:${remoteHead ?? ""}`, "--", input.binding.repository, `${commit}:${ref}`], bare)
+      const flag = status.split("\n").map(line => line.split("\t")).find(([, edge]) => edge?.endsWith(`:${ref}`))?.[0]
+      if (flag !== "=" && flag !== " " && flag !== "*" && flag !== "+") throw conflict()
+      return { commit, pushed: flag !== "=" }
+    } finally { await rm(directory, { force: true, recursive: true }) }
+  }
+
+  private publicationAction(revision: WorkspaceRevisionSelection): Action & { revision: WorkspaceRevisionSelection } {
     const intent = this.intent()
-    if (!intent || intent.phase !== "bound") throw conflict()
-    const receipt = parseWorkspaceRepositoryReceipt(intent.binding)
-    const authorization = this.options.authorization?.()
-    const result = await this.options.perform({
-      action: "publish", workspace: this.options.workspace, staging: intent.staging, binding: receipt,
-      ...(authorization ? { authorization } : {}),
-    })
-    if (typeof result.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.commit) ||
-      typeof result.pushed !== "boolean") throw conflict()
-    return { commit: result.commit, pushed: result.pushed }
+    if (!intent || intent.phase !== "bound") throw new WorkspacePublishStale()
+    const binding = parseWorkspaceRepositoryReceipt(intent.binding)
+    if (revision.bindingID !== binding.bindingID || revision.base !== binding.baseCommit || revision.commit === revision.base) throw new WorkspacePublishStale()
+    return { action: "publish", workspace: this.options.workspace, staging: intent.staging, binding, revision }
   }
   async syncBranch(binding: WorkspaceRepositoryReceipt, commits: SyncCommits, token?: string, signal?: AbortSignal): Promise<WorkspaceSyncOutcome> {
     const receipt = this.boundReceipt(binding), intent = this.intent()

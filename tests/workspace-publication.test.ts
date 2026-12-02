@@ -10,22 +10,34 @@ import {
 
 const repository = "https://github.com/chester-hill-solutions/callcaster"
 const token = `gho_${"a".repeat(36)}`
+const requestID = "11111111-1111-4111-8111-111111111111"
+const revision = {
+  bindingID: "22222222-2222-4222-8222-222222222222",
+  base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null,
+}
 
 function json(value: unknown, status = 200): Response {
   return Response.json(value, { status })
 }
 
 describe("publication metadata", () => {
-  test("accepts a minimal request and rejects unknown or oversized fields", () => {
-    expect(parsePublicationRequest({ requestID: "11111111-1111-4111-8111-111111111111" })).toEqual({
-      requestID: "11111111-1111-4111-8111-111111111111",
-    })
+  test("reads the reviewed revision and still parses retained legacy replay requests", () => {
+    expect(parsePublicationRequest({ requestID, revision })).toEqual({ requestID, revision })
+    expect(parsePublicationRequest({ requestID })).toEqual({ requestID })
+  })
+
+  test("rejects malformed revisions and unknown or oversized fields", () => {
     for (const bad of [
       {},
       { requestID: "not-a-uuid" },
-      { requestID: "11111111-1111-4111-8111-111111111111", extra: true },
-      { requestID: "11111111-1111-4111-8111-111111111111", title: "" },
-      { requestID: "11111111-1111-4111-8111-111111111111", title: "x".repeat(201) },
+      { requestID, extra: true },
+      { requestID, title: "" },
+      { requestID, title: "x".repeat(201) },
+      { requestID, revision: { ...revision, remoteHead: undefined } },
+      { requestID, revision: { ...revision, remoteHead: "" } },
+      { requestID, revision: { ...revision, bindingID: "unknown" } },
+      { requestID, revision: { ...revision, tree: "short" } },
+      { requestID, revision: { ...revision, selectedAt: 1 } },
     ]) {
       expect(() => parsePublicationRequest(bad)).toThrow(WorkspacePublicationError)
     }
@@ -98,6 +110,31 @@ describe("draft pull request", () => {
     const fetcher = (async () => json({ message: "nope" }, 403)) as unknown as typeof fetch
     await expect(ensureDraftPullRequest({ repository, branch: "b", baseBranch: "main", title: "t", body: "b", token, fetcher }))
       .rejects.toBeInstanceOf(WorkspacePublicationError)
+  })
+
+  test("requires a reviewed draft's head commit and both bound repository refs", async () => {
+    const fullName = new URL(repository).pathname.slice(1)
+    const ref = { full_name: fullName }, branch = "aboiteau/task", baseBranch = "master"
+    const pull = {
+      number: 7, html_url: `${repository}/pull/7`, draft: true,
+      head: { sha: revision.commit, ref: branch, repo: ref }, base: { ref: baseBranch, repo: ref },
+    }
+    const input = { repository, branch, baseBranch, title: "t", body: "b", token, commit: revision.commit }
+    const exact = (async (target: URL | Request | string) => {
+      expect(new URL(String(target)).searchParams.get("base")).toBe(baseBranch)
+      return json([pull])
+    }) as typeof fetch
+    expect(await ensureDraftPullRequest({ ...input, fetcher: exact })).toMatchObject({ number: 7, draft: true })
+    for (const wrong of [
+      { ...pull, head: { ...pull.head, sha: revision.base } },
+      { ...pull, head: { ...pull.head, ref: "another-branch" } },
+      { ...pull, head: { ...pull.head, repo: { full_name: "another/repository" } } },
+      { ...pull, base: { ...pull.base, ref: "another-branch" } },
+      { ...pull, base: { ...pull.base, repo: { full_name: "another/repository" } } },
+    ]) {
+      const fetcher = (async () => json([wrong])) as unknown as typeof fetch
+      await expect(ensureDraftPullRequest({ ...input, fetcher })).rejects.toBeInstanceOf(WorkspacePublicationError)
+    }
   })
 })
 

@@ -12,7 +12,7 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
 function fakeContainer() {
   let prompted = false
   let answered = false
-  const counters = { prompts: 0 }
+  const promptIDs: string[] = []
 
   const transport = (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
@@ -32,11 +32,12 @@ function fakeContainer() {
 
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
 
-      if (url.pathname === "/api/session") return json({ data: { id: "ses_1" } })
+      if (["/api/session", "/api/session/ses_1"].includes(url.pathname)) return json({ data: { id: "ses_1" } })
       if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
       if (url.pathname === "/api/session/ses_1/prompt") {
         prompted = true
-        counters.prompts++
+        const body = await request.json<{ id: string }>()
+        promptIDs.push(body.id)
         return json({ data: {} })
       }
       if (url.pathname === "/api/session/ses_1/context") {
@@ -73,7 +74,7 @@ function fakeContainer() {
     },
   })
 
-  return { transport, counters, answer: () => (answered = true) }
+  return { transport, promptIDs, answer: () => (answered = true) }
 }
 
 async function send(instance: { fetch(request: Request): Promise<Response> }, text: string) {
@@ -88,6 +89,13 @@ async function state(instance: { fetch(request: Request): Promise<Response> }) {
   return (await response.json()) as { phase?: string; queue?: unknown[] }
 }
 
+async function currentReservationID(storage: DurableObjectStorage) {
+  const row = await storage.get<{ budgetReservation?: { reservationID: string } }>("state")
+  const id = row?.budgetReservation?.reservationID
+  if (!id) throw new Error("expected a durable budget reservation")
+  return id
+}
+
 describe("simultaneous admissions", () => {
   it("admits one message, queues the other, and drains after the turn", async () => {
     const stub = env.CONVERSATION.getByName("C1:simultaneous")
@@ -97,7 +105,8 @@ describe("simultaneous admissions", () => {
 
       const [first, second] = await Promise.all([send(instance, "one"), send(instance, "two")])
       expect([first.status, second.status].sort()).toEqual([200, 202])
-      expect(fake.counters.prompts).toBe(1)
+      const firstID = await currentReservationID(runtime.storage)
+      expect(fake.promptIDs).toEqual([`msg_${firstID}`])
       expect((await state(instance)).queue).toHaveLength(1)
 
       // The first turn completes and settles.
@@ -107,7 +116,9 @@ describe("simultaneous admissions", () => {
 
       // The queued message starts on the next alarm.
       await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
-      expect(fake.counters.prompts).toBe(2)
+      const secondID = await currentReservationID(runtime.storage)
+      expect(secondID).not.toBe(firstID)
+      expect(fake.promptIDs).toEqual([`msg_${firstID}`, `msg_${secondID}`])
       expect((await state(instance)).queue).toHaveLength(0)
     })
   })

@@ -356,28 +356,35 @@ A repository bound per conversation (`!repo`, `POST /api/conversations/:key/work
 may be **private**: the GitHub token stored at onboarding is attached to that one
 clone as an HTTP header. It is never written into the checkout or `.git/config`,
 and the agent's own Git commands stay unauthenticated, so repository-controlled
-code cannot read it. There is no push path yet — the agent can clone and work,
-but publishing a branch is not implemented.
+code cannot read it. Use the authorized publication operation below to push the
+bound working branch.
 
 ### Publishing a bound branch
 
-`POST /api/conversations/:key/workspace/publish` (or `!publish [title]` in Slack)
-pushes the bound working branch and opens a **draft** pull request:
+`GET /api/conversations/:key/workspace/publish` returns the observable revision,
+any pending request and the latest publication receipt. Work displays the exact
+commit, tree and expected remote head in Review. Approve that selection before
+sending it to `POST /api/conversations/:key/workspace/publish` with a new UUID.
+Use JSON `null` for a verified absent remote branch.
 
 ```sh
 curl -X POST https://<worker>/api/conversations/<key>/workspace/publish \
   -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" \
-  -d '{"requestID":"<uuid>","title":"Optional title"}'
+  -d '{"requestID":"<uuid>","revision":{"bindingID":"<binding-uuid>","base":"<base-sha>","commit":"<reviewed-commit>","tree":"<reviewed-tree>","remoteHead":null},"title":"Optional title"}'
 ```
 
-The container verifies the bound checkout first, refuses a branch with no commits
-beyond the base, and pushes without force, so a diverged remote refuses rather
-than overwriting. The GitHub token is attached to that one push as an HTTP header
-and is never written into the checkout. The Durable Object then opens the draft
-through the GitHub API and stores a receipt keyed by `requestID`: a retry returns
-the first pull request instead of opening a second one, and an open pull request
-for the same head is reused. Publishing requires a bound repository and an idle,
-warm workspace.
+In an authorized Slack channel, copy the command from Review or use
+`!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`.
+The publication operation requires an idle, bound workspace and restores a
+cold checkout when needed. It verifies the selected commit and tree and allows
+only creation of the expected absent branch or a fast-forward from the expected
+remote head. GitHub credentials stay in the controller during the push.
+
+After an interrupted response, POST the same request ID to reconcile the
+remote branch and pull request. Work offers an explicit retry. In Slack, use
+`!publish status` and then `!publish retry <requestID>`. When the branch has
+changed, refresh Review and inspect any reported partial effects before starting
+a new publication.
 
 ## Usage and budget
 
@@ -388,7 +395,7 @@ warm workspace.
 {"date":"2026-11-06","costUSD":0.42,"reservedUSD":0.10,"admittedUSD":0.52,"input":120000,"output":8000,"conversations":2,"budgetUSD":5}
 ```
 
-At settlement, each conversation replays OpenCode 2.2.5's finite durable session
+At settlement, each conversation replays OpenCode's finite durable session
 log. Individual step and auxiliary usage events supply the amount and original UTC
 event date. Settings records each conversation/session/event identity once and
 atomically updates its daily aggregate; an older report cannot lower a recorded
@@ -421,7 +428,7 @@ reconcile the turn before retrying the destructive action. A timeout alone does 
 prove that model work stopped.
 
 **Foreground accounting policy.** OpenCode starts with fixed runtime config
-`experimental.background_compaction: false` and `agents.title.disabled: true`.
+`compaction.background: false` and `agents.title.disabled: true`.
 Foreground automatic compaction remains available. Request-derived session titles
 still work. The Worker requires the controller's `foreground-usage-v1` process
 generation proof and validates effective provider config before caching readiness;

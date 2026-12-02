@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { client, CliError } from "../tools/cli/client"
 import { run } from "../tools/cli/main"
 import { workspacePatchHeader } from "../src/workspace-patch"
@@ -47,6 +47,7 @@ beforeAll(() => {
       if (url.pathname.includes("/waiting/turns/")) {
         return Response.json({ turn: { state: "queued", attention: url.pathname.split("/").at(-1) } })
       }
+      if (url.pathname.endsWith("/turns/turn_missing")) return Response.json({ error: "unknown_turn" }, { status: 404 })
       return Response.json({ ok: true, path: url.pathname })
     },
   })
@@ -95,6 +96,21 @@ describe("reference client", () => {
     await expect(run(["status"], { env: { url: baseUrl, token: "t" } })).rejects.toThrow("--conversation")
   })
 
+  test("links to a verified exact turn without carrying credentials", async () => {
+    const options = { env: { url: baseUrl, token: "test-secret" } }
+    expect(await run(["link", "--conversation", "tenant:work.1", "--turn", "turn_1"], options)).toEqual({
+      conversation: "tenant:work.1", turnID: "turn_1",
+      url: `${baseUrl}/workspace/?conversation=tenant%3Awork.1&turn=turn_1`,
+    })
+    expect(seen.at(-1)).toMatchObject({
+      method: "GET", path: "/api/conversations/tenant%3Awork.1/turns/turn_1", authorization: "Bearer test-secret",
+    })
+    await expect(run(["link", "--conversation", "work", "--turn", "turn_missing"], options)).rejects.toThrow("unknown_turn")
+    const count = seen.length
+    await expect(run(["link", "--conversation", "..", "--turn", "turn_1"], options)).rejects.toThrow("valid conversation")
+    expect(seen).toHaveLength(count)
+  })
+
   test("run dispatches submit through the client", async () => {
     const payload = await run(["submit", "--conversation", "c", "--text", "work"], {
       env: { url: baseUrl, token: "t" },
@@ -112,9 +128,94 @@ describe("reference client", () => {
       const options = { env: { url: baseUrl, token: "t" } }
       await run(argv, options)
       expect(seen.at(-1)).toMatchObject({ path: "/api/conversations/repo%3Awork/messages", body: { text, idempotencyKey: "work-1", model: "provider/explicit" } })
-      await expect(run([...argv, "--text", "other"], options)).rejects.toThrow("exactly one of --text or --file")
-      await expect(run(["submit", "--conversation", "repo:work"], options)).rejects.toThrow("exactly one of --text or --file")
+      await expect(run([...argv, "--text", "other"], options)).rejects.toThrow("exactly one of --text, --file, or --issue")
+      await expect(run(["submit", "--conversation", "repo:work"], options)).rejects.toThrow("exactly one of --text, --file, or --issue")
       await expect(run(argv.slice(0, -1), options)).rejects.toThrow("--model is required")
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("issue submissions resolve through gh and preserve the CLI request contract", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "aboiteau-cli-gh-"))
+    const bin = join(directory, "bin")
+    await mkdir(bin)
+    const ghLog = join(directory, "gh.log")
+    const gh = join(bin, "gh")
+    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${API_TOKEN+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
+    await chmod(gh, 0o755)
+    const invoke = async (url: string, extraEnv: Record<string, string> = {}) => {
+      const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", "--issue", url, "--key", "issue-key", "--model", "provider/model", "--delivery", "steer"], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token",
+          PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog,
+          GH_TOKEN_STATE: join(directory, "gh-token-state"), GH_PROMPT_STATE: join(directory, "gh-prompt-state"),
+          GH_JSON: JSON.stringify({ title: "Resolved title", body: "Resolved body", url: "https://github.com/Canonical/Repo/issues/42" }),
+          ...extraEnv,
+        }, stdout: "pipe", stderr: "pipe",
+      })
+      const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+      return { exitCode, stdout, stderr }
+    }
+    try {
+      const before = seen.length
+      const result = await invoke("https://github.com/Owner/Repo/issues/42/?tab=comments#issuecomment-8")
+      expect(result.exitCode).toBe(0)
+      expect(await readFile(ghLog, "utf8")).toBe("issue\nview\nhttps://github.com/Owner/Repo/issues/42\n--json\ntitle,body,url\n")
+      expect(await readFile(join(directory, "gh-token-state"), "utf8")).toBe("")
+      expect(await readFile(join(directory, "gh-prompt-state"), "utf8")).toBe("1")
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, path: "/api/conversations/issue-conv/messages" })
+      expect(seen.slice(before)).toEqual([{
+        method: "POST", path: "/api/conversations/issue-conv/messages", authorization: "Bearer private-api-token",
+        body: {
+          text: "# Resolved title\n\nSource: https://github.com/Canonical/Repo/issues/42\n\nResolved body",
+          idempotencyKey: "issue-key", model: "provider/model", delivery: "steer",
+        },
+      }])
+
+      for (const body of ["", null]) {
+        const emptyBody = await invoke("https://github.com/acme/repo/issues/1", {
+          GH_JSON: JSON.stringify({ title: "No description", body, url: "https://github.com/acme/repo/issues/1" }),
+        })
+        expect(emptyBody.exitCode).toBe(0)
+        expect(seen.at(-1)?.body).toMatchObject({ text: "# No description\n\nSource: https://github.com/acme/repo/issues/1" })
+      }
+
+      await rm(ghLog)
+      for (const args of [
+        ["--issue"],
+        ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed"],
+        ["--issue", "https://github.com/acme/repo/issues/1", "--file", "some.md"],
+        ["--issue", "https://github.com/acme/repo/issues/1", "--text", "mixed", "--file", "some.md"],
+        ["--issue", "https://example.com/acme/repo/issues/1"],
+        ["--issue", "http://github.com/acme/repo/issues/1"],
+        ["--issue", "https://github.com/acme/repo%2Fmore/issues/1"],
+        ["--issue", "https://github.com/acme/repo/pull/1"],
+      ]) {
+        const oldCount = seen.length
+        const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", ...args], {
+          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
+        })
+        expect(await proc.exited).not.toBe(0)
+        expect(await new Response(proc.stderr).text()).toContain("--issue")
+        expect(seen).toHaveLength(oldCount)
+      }
+      expect(await Bun.file(ghLog).exists()).toBe(false)
+
+      const failingGhFixtures: Record<string, string>[] = [
+        { GH_EXIT: "1" },
+        { GH_JSON: "not-json" },
+        { GH_JSON: "null" },
+        { GH_JSON: JSON.stringify({ title: "", body: "x", url: "https://github.com/a/b/issues/1" }) },
+        { GH_JSON: JSON.stringify({ title: "title", body: "x", url: "https://github.com/a/b/issues/2" }) },
+      ]
+      for (const env of failingGhFixtures) {
+        const oldCount = seen.length
+        const failure = await invoke("https://github.com/acme/repo/issues/1", env)
+        expect(failure.exitCode).not.toBe(0)
+        expect(seen).toHaveLength(oldCount)
+      }
     } finally {
       await rm(directory, { recursive: true, force: true })
     }

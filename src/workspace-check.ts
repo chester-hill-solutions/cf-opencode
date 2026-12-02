@@ -28,6 +28,11 @@ export interface WorkspaceCheckLog {
   truncated: boolean
 }
 
+/** Optional attestation emitted only by the pinned offline QEMU collector. */
+export type WorkspaceCheckMachineExecution =
+  | { state: "not_started"; machineIdentitySHA256: string }
+  | { state: "measured"; startedAt: number; stoppedAt: number; machineIdentitySHA256: string; receiptSHA256: string }
+
 export interface WorkspaceCheckLocalReceipt {
   schemaVersion: 1
   mode: "committed_only"
@@ -47,6 +52,8 @@ export interface WorkspaceCheckLocalReceipt {
   baselineChecks: "not_run"
   testOrConfigChanges: "not_evaluated"
   logs: { stdout: WorkspaceCheckLog; stderr: WorkspaceCheckLog }
+  /** Absent on legacy and non-QEMU receipts; absence is not evidence of zero execution. */
+  machineExecution?: WorkspaceCheckMachineExecution
 }
 
 export class WorkspaceCheckValidationError extends Error {
@@ -130,20 +137,61 @@ function log(value: unknown): WorkspaceCheckLog {
 }
 
 export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckLocalReceipt {
-  const record = fields(value, ["schemaVersion", "mode", "provenance", "request", "binding", "treeOID", "sourceSHA256", "platform", "startedAt", "finishedAt", "outcome", "exitCode", "cleanupConfirmed", "freshness", "worktreeChanges", "baselineChecks", "testOrConfigChanges", "logs"])
+  const record = receiptFields(value)
   const request = parseWorkspaceCheckRequest(record.request), binding = parseWorkspaceRepositoryReceipt(record.binding)
-  const outcomes = ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
-  const outcome = outcomes.find(candidate => candidate === record.outcome)
-  const fresh = fields(record.freshness, ["before", "after"])
-  const freshnessValue = (value: unknown): WorkspaceCheckLocalReceipt["freshness"]["before"] => value === "matched" || value === "stale" || value === "unknown" ? value : invalid()
-  const freshness = { before: freshnessValue(fresh.before), after: freshnessValue(fresh.after) }
-  const logs = fields(record.logs, ["stdout", "stderr"])
-  const startedAt = integer(record.startedAt), finishedAt = integer(record.finishedAt)
+  const outcome = parseOutcome(record.outcome), freshness = parseFreshness(record.freshness)
+  const startedAt = integer(record.startedAt), finishedAt = integer(record.finishedAt), exitCode = parseExitCode(record.exitCode)
   if (record.schemaVersion !== 1 || record.mode !== "committed_only" || record.provenance !== "local_operator" || binding.bindingID !== request.expectedBindingID || !outcome || record.worktreeChanges !== "unverified" || record.baselineChecks !== "not_run" || record.testOrConfigChanges !== "not_evaluated" || typeof record.cleanupConfirmed !== "boolean" || finishedAt < startedAt || typeof record.platform !== "string" || !/^[a-z0-9_]+\/[a-z0-9_]+$/.test(record.platform)) return invalid()
-  const exitCode = record.exitCode === null ? null : integer(record.exitCode, 255)
   if (outcome === "passed" && (exitCode !== 0 || !record.cleanupConfirmed)) return invalid()
   if (!record.cleanupConfirmed && outcome !== "cleanup_unknown") return invalid()
   const treeOID = identifier(record.treeOID, oid)
   if (treeOID.length !== request.commitOID.length) return invalid()
-  return { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding, treeOID, sourceSHA256: identifier(record.sourceSHA256, digest), platform: record.platform, startedAt, finishedAt, outcome, exitCode, cleanupConfirmed: record.cleanupConfirmed, freshness, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: log(logs.stdout), stderr: log(logs.stderr) } }
+  const machineExecution = optionalMachineExecution(record.machineExecution, { startedAt, finishedAt, outcome, freshness, cleanupConfirmed: record.cleanupConfirmed })
+  return { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding, treeOID, sourceSHA256: identifier(record.sourceSHA256, digest), platform: record.platform, startedAt, finishedAt, outcome, exitCode, cleanupConfirmed: record.cleanupConfirmed, freshness, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: parseLogs(record.logs), ...(machineExecution ? { machineExecution } : {}) }
+}
+
+const receiptKeys = ["schemaVersion", "mode", "provenance", "request", "binding", "treeOID", "sourceSHA256", "platform", "startedAt", "finishedAt", "outcome", "exitCode", "cleanupConfirmed", "freshness", "worktreeChanges", "baselineChecks", "testOrConfigChanges", "logs"]
+function receiptFields(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).some(key => !receiptKeys.includes(key) && key !== "machineExecution") || receiptKeys.some(key => !Object.hasOwn(record, key))) return invalid()
+  return record
+}
+function parseOutcome(value: unknown): WorkspaceCheckLocalReceipt["outcome"] {
+  const outcomes = ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
+  const outcome = outcomes.find(candidate => candidate === value)
+  return outcome ?? invalid()
+}
+function parseFreshness(value: unknown): WorkspaceCheckLocalReceipt["freshness"] {
+  const fresh = fields(value, ["before", "after"])
+  const state = (item: unknown) => item === "matched" || item === "stale" || item === "unknown" ? item : invalid()
+  return { before: state(fresh.before), after: state(fresh.after) }
+}
+function parseExitCode(value: unknown): number | null { return value === null ? null : integer(value, 255) }
+function parseLogs(value: unknown): WorkspaceCheckLocalReceipt["logs"] {
+  const logs = fields(value, ["stdout", "stderr"])
+  return { stdout: log(logs.stdout), stderr: log(logs.stderr) }
+}
+function optionalMachineExecution(value: unknown, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution | undefined {
+  return value === undefined ? undefined : parseMachineExecution(value, receipt)
+}
+
+function parseMachineExecution(value: unknown, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
+  const record = value as Record<string, unknown>
+  const machineIdentitySHA256 = identifier(record.machineIdentitySHA256, digest)
+  if (record.state === "not_started") return parseNotStarted(record, machineIdentitySHA256, receipt)
+  if (record.state !== "measured" || Object.keys(record).length !== 5) return invalid()
+  const startedAt = integer(record.startedAt), stoppedAt = integer(record.stoppedAt)
+  validateMeasuredInterval(startedAt, stoppedAt, receipt)
+  return { state: "measured", startedAt, stoppedAt, machineIdentitySHA256, receiptSHA256: identifier(record.receiptSHA256, digest) }
+}
+function parseNotStarted(record: Record<string, unknown>, machineIdentitySHA256: string,
+  receipt: { outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution {
+  if (Object.keys(record).length !== 2 || receipt.outcome !== "not_run" || !receipt.cleanupConfirmed || receipt.freshness.before === "matched") return invalid()
+  return { state: "not_started", machineIdentitySHA256 }
+}
+function validateMeasuredInterval(startedAt: number, stoppedAt: number, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; cleanupConfirmed: boolean }): void {
+  if (stoppedAt < startedAt || startedAt < receipt.startedAt - 1000 || stoppedAt > receipt.finishedAt + 1000 ||
+    !receipt.cleanupConfirmed || receipt.outcome === "not_run" || receipt.outcome === "cleanup_unknown") invalid()
 }

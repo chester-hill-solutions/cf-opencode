@@ -1,0 +1,16 @@
+{
+  "name": "aboiteau-local-product-proof",
+  "main": "product-worker.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": { "OPENCODE_MODEL": "aboiteau-fixture/receipt-reader" },
+  "durable_objects": { "bindings": [
+    { "name": "PRODUCT", "class_name": "Product" },
+    { "name": "WORKSPACE", "class_name": "Workspace", "script_name": "aboiteau-local-stow-proof" },
+    { "name": "SETTINGS", "class_name": "Settings" }
+  ] },
+  "exports": {
+    "Product": { "type": "durable-object", "storage": "sqlite" },
+    "Settings": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

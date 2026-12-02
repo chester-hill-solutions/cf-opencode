@@ -1,6 +1,10 @@
 # Settlement visibility for a completed turn
 
-**Status** Implemented locally on the working tree based on `14a4229`; nothing is deployed or qualified on a hosted runtime. The [roadmap](../roadmap.md#dispatch-friction) owns sequencing and this plan supplies the slice design the roadmap's acceptance row asks for. Paths and line references describe that working tree.
+> **Design and local verification.** The [master plan](../roadmap.md#dispatch-friction) owns current status, sequencing and acceptance.
+
+The completion and settlement projections are in the checkout. The check record
+below describes the working tree based on `14a4229`. Hosted reproduction of the
+missing usage acknowledgement and the stale tool-activity follow-up remain open.
 
 An operator saw a delivered, verified Git tree while the exact turn still reported `running`, the successor stayed queued, and the service repeated “terminal assistant usage is not acknowledged in the durable log”. The conversation alternated between idle and settling, and a snapshot-guarded retry returned `202` but the condition recurred.
 
@@ -37,7 +41,7 @@ The lifecycle invariant that a turn becomes terminal only after accounting is de
 
 - Changing the durable-log proof or the acknowledgment condition itself. That is a separate investigation of why the hosted runtime produced the shape; this slice must report it honestly either way.
 - Releasing a reservation without acknowledged usage.
-- The stale tool-activity half of #148 (a turn with live tools still reporting its start time). It is the next slice; see §7.
+- The original settlement slice deferred tool activity for a live turn. The local follow-up is recorded in §7.
 - Work UI changes. The UI has its own focused session; this plan exposes data on the HTTP/turn surfaces and the shared label module.
 - Any deploy or hosted qualification.
 
@@ -125,15 +129,23 @@ The state is deliberately time-based, not attempt-based: the fast cadence is two
 5. **Operator retry.** In [`reopenClosedTurn`](../../src/conversation/recovery-actions.ts#L393), also clear `settlementProgress` so a re-armed turn reports `retrying` rather than a stale `needs_operator`.
 6. **Do not resend.** Nothing in the settlement path calls the prompt route; the retry re-reads the session context and the durable log. The regression in §8 asserts the prompt count does not change.
 
-## 7. Deferred: stale activity for a live turn
+## 7. Tool activity for a live turn
 
-The first half of #148 is a different defect: during a long tool execution the only durable step signal is `session.step.ended`, so `observedStep` ([`work-progress.ts`](../../src/work-progress.ts#L57)) cannot move until the model step ends. The options, in preference order, are:
+The isolated #149 run confirmed that OpenCode's assistant tool parts expose
+creation, execution and completion timestamps. The existing Work status still
+showed the turn's start time while the tool awaited approval. The local #148
+follow-up reads the newest valid tool timestamp from the already fetched
+session context and saves it on the current turn. The state write checks turn
+and session ownership and advances only when the timestamp increases.
 
-1. Record a bounded `lastObservedAt` on the turn when `pumpOnce` successfully reads the runtime, throttled to about 30 s, and expose a `runtime_observed` progress kind that is honest about being liveness rather than tool completion.
-2. Derive tool activity from message parts when the context response exposes tool state.
-3. Leave the observation to the existing `turnObservation` block, but label the elapsed threshold as “active, not stopped”.
-
-This plan deliberately does not pick one; it needs the hosted message shape to avoid inventing a signal.
+Work projects `tool_observed` when that timestamp is newer than the latest
+execution step. Stop, retry and completion milestones keep precedence. The
+progress write carries a timestamp only. The hosted progress check and the
+missing usage acknowledgement rehearsal are tracked in the master plan.
+[Runtime poll](../../src/conversation/turn-execution.ts) ·
+[Progress projection](../../src/work-progress.ts) ·
+[Regression](../../test/turn-stop-observation.test.ts) ·
+[Master plan](../roadmap.md#dispatch-friction).
 
 ## 8. Test plan
 

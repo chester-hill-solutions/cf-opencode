@@ -1,6 +1,6 @@
 # Harness feedback triage
 
-**Status** Proposed implementation plan for R2-9.7c. The [roadmap](../roadmap.md#agent-automations) owns sequencing. The [runbook](../runbooks/harness-feedback.md) describes the existing workflow.
+> **Design proposal for R2-9.7c.** The [master plan](../roadmap.md#agent-automations) owns current status, sequencing and acceptance. The [runbook](../runbooks/harness-feedback.md) describes the existing workflow.
 
 An agent can report a harness problem and get a durable reference. Aboiteau screens the report, checks for duplicates, and determines whether it needs information, belongs in the backlog, or is ready for review. The feedback agent gets a scoped work order only after an authorized person approves that exact revision.
 

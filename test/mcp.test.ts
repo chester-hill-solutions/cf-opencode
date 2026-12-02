@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { env } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from "@modelcontextprotocol/server"
 import { mcpRoute } from "../src/mcp"
 import type { Env } from "../src/env"
+import { readWorkTurnLink } from "../src/work-turn-link"
 
 /**
  * R1-4e: the MCP connector is opt-in, bearer-authenticated, and exposes the
@@ -20,16 +22,23 @@ function runtime(overrides: Partial<Env> = {}): Env {
   } as unknown as Env
 }
 
-function rpc(body: unknown, token?: string) {
-  return new Request("https://harness.test/mcp", {
+function rpc(body: unknown, token?: string, options: { url?: string; headers?: Record<string, string> } = {}) {
+  return new Request(options.url ?? "https://harness.test/mcp", {
     method: "POST",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...options.headers,
     },
     body: JSON.stringify(body),
   })
+}
+
+async function result(response: Response): Promise<{ isError?: boolean; structuredContent: Record<string, unknown>; content: { text?: string }[] }> {
+  const raw = await response.text()
+  expect(response.status, raw).toBe(200)
+  return JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw).result
 }
 
 describe("MCP connector", () => {
@@ -53,5 +62,57 @@ describe("MCP connector", () => {
     for (const name of ["submit", "status", "wait", "read", "cancel", "questions", "answer", "preview_github_review"]) {
       expect(body).toContain(`"${name}"`)
     }
+    expect(body).toContain('"workURL"')
+  }, 15_000)
+
+  it("returns a credential-free Work URL for the exact submission and its replay", async () => {
+    const conversation = "mcp:linked-work.1"
+    const stub = env.CONVERSATION.getByName(conversation)
+    await runInDurableObject(stub, async (_instance, state) => state.storage.put("state", {
+      phase: "running", sessionID: "ses_mcp_link",
+      budgetReservation: { reservationID: "mcp-link-hold", date: "2026-11-25", dispatched: true },
+    }))
+    const auth = runtime({ MCP_TOKEN: "fixture-mcp-bearer" })
+    const body = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+      name: "submit", arguments: { conversation, text: "synthetic work", idempotencyKey: "link-replay" },
+    } }
+    const first = await result((await mcpRoute(rpc(body, auth.MCP_TOKEN, {
+      url: "https://harness.test/mcp?fixture=ignored",
+      headers: { "x-forwarded-host": "untrusted.invalid" },
+    }), auth, ctx)) as Response)
+    expect(first.isError).not.toBe(true)
+    const { id } = first.structuredContent.turn as { id: string }
+    expect(id).toMatch(/^turn_/)
+    expect(first.structuredContent).toMatchObject({
+      replayed: false, turn: { state: "queued" },
+      workURL: `https://harness.test/workspace/?conversation=mcp%3Alinked-work.1&turn=${id}`,
+    })
+    expect(JSON.parse(first.content[0]?.text ?? "null")).toEqual(first.structuredContent)
+
+    const modern = "2026-07-28"
+    const replayBody = { ...body, id: 3, params: { ...body.params, _meta: {
+      [PROTOCOL_VERSION_META_KEY]: modern, [CLIENT_CAPABILITIES_META_KEY]: {},
+    } } }
+    const replay = await result((await mcpRoute(rpc(replayBody, auth.MCP_TOKEN, {
+      url: "https://alternate.test/mcp",
+      headers: { "mcp-protocol-version": modern, "mcp-method": "tools/call", "mcp-name": "submit" },
+    }), auth, ctx)) as Response)
+    expect(replay.structuredContent).toMatchObject({
+      replayed: true, turn: { id, state: "queued" },
+      workURL: `https://alternate.test/workspace/?conversation=mcp%3Alinked-work.1&turn=${id}`,
+    })
+    const state = await runInDurableObject(stub, async (_instance, context) =>
+      context.storage.get<{ queue: { turnID: string }[] }>("state"))
+    expect(state?.queue.map(entry => entry.turnID)).toEqual([id])
+
+    const link = new URL(String(first.structuredContent.workURL))
+    const selected = readWorkTurnLink(link.search)
+    expect(selected).toEqual({ conversation, turnID: id })
+    const status = new URL(`/api/conversations/${encodeURIComponent(conversation)}/turns/${id}`, link.origin)
+    const denied = await SELF.fetch(status.href, { headers: { authorization: `Bearer ${auth.MCP_TOKEN}` } })
+    expect(denied.status).toBe(401)
+    const allowed = await SELF.fetch(status.href, { headers: { authorization: "Bearer test-token" } })
+    expect(allowed.status).toBe(200)
+    expect(await allowed.json()).toMatchObject({ turn: { id, state: "queued" } })
   }, 15_000)
 })

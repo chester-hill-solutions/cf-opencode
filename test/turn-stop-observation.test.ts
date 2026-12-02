@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { assert, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { ConversationUsage } from "../src/conversation/usage"
@@ -6,6 +6,7 @@ import { makeClient } from "../src/opencode"
 import { defaultSettings } from "../src/settings"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { turnProgress } from "../src/work-progress"
 import { runtimeCache } from "./helpers/runtime-cache"
 
 const sessionID = "ses_stop"
@@ -41,6 +42,7 @@ async function setup(runtime: DurableObjectState, executionBaseline = 0, existin
   let beforeLog = async () => {}
   let syncLog = true
   let releaseAllowed = false
+  const background: Promise<unknown>[] = []
   const client = makeClient(async (request) => {
     const url = new URL(request instanceof Request ? request.url : String(request))
     if (url.pathname.endsWith("/context")) return Response.json({ data: messages })
@@ -75,8 +77,8 @@ async function setup(runtime: DurableObjectState, executionBaseline = 0, existin
       event: async () => {}, toSlack: async () => {}, slack: async () => ({}),
       count: async () => {}, slackBotToken: () => undefined,
     },
-    conversationKey: () => "stop:observation", jobs: { schedule: async () => {} },
-    settings: async () => defaultSettings({}), waitUntil: () => {}, telemetry: () => {},
+    conversationKey: () => "stop:observation", jobs: () => ({ schedule: async () => {} }),
+    settings: async () => defaultSettings({}), waitUntil: (task) => { background.push(task) }, telemetry: () => {},
     releaseBudgetReservation: async (reservation) => releaseAllowed && reservation.date !== undefined
       && store.clearBudgetReservation(reservation.reservationID, reservation.date),
   })
@@ -85,8 +87,10 @@ async function setup(runtime: DurableObjectState, executionBaseline = 0, existin
     turnID,
     turn: () => store.getTurn(turnID),
     pump: () => pump.pumpOnce(),
+    flushBackground: () => Promise.all(background.splice(0)),
     refresh: () => usage.refresh(sessionID),
     setRows: (next: typeof rows) => { rows = next },
+    setMessages: (next: object[]) => { messages = next },
     beforeLog: (callback: typeof beforeLog) => { beforeLog = callback },
     omitSync: () => { syncLog = false },
     makeSettling: () => {
@@ -256,4 +260,60 @@ it("retains exact progress through a controller reset, targeted stop and same-co
   expect(await workSnapshot()).toMatchObject({ sessionID, turns: expect.arrayContaining([
     expect.objectContaining({ id: queued.id, state: "queued" }),
   ]) })
+})
+
+it("records newer tool activity without regressing to a repeated or historical sample", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("progress:tool-activity"), async (_instance, runtime) => {
+    const active = await setup(runtime)
+    const now = Date.now()
+    await active.store.transitionTurn(active.turnID, { cancellation: undefined, startedAt: now - 1000 })
+    await active.store.patch({ runStartedAt: now - 1000 })
+    const stepEvent = { ...step(), created: now - 600 }
+    active.setRows([started(), stepEvent])
+    await active.refresh()
+
+    const observedAt = now - 100
+    active.setMessages([
+      { id: "u1", type: "user" },
+      {
+        id: "a-tool", type: "assistant", content: [{
+          type: "tool", time: { created: observedAt - 200, ran: observedAt - 100, completed: observedAt },
+        }],
+      },
+    ])
+    await active.pump()
+    await active.flushBackground()
+
+    const observedTurn = await active.turn()
+    assert(observedTurn)
+    expect(observedTurn).toMatchObject({ id: active.turnID, state: "running", lastToolActivityAt: observedAt })
+    expect(turnProgress(await active.store.get(), observedTurn)).toEqual({ turnID: active.turnID, kind: "tool_observed", observedAt })
+
+    // A later execution refresh with an older step timestamp cannot outrank tool activity.
+    await active.refresh()
+    const reloadedStore = new ConversationStore(runtime.storage)
+    const reloadedTurn = await reloadedStore.getTurn(active.turnID)
+    assert(reloadedTurn)
+    expect(reloadedTurn.lastToolActivityAt).toBe(observedAt)
+    expect(turnProgress(await reloadedStore.get(), reloadedTurn)).toEqual({ turnID: active.turnID, kind: "tool_observed", observedAt })
+
+    // Reobserving the same tool does not advance the timestamp.
+    await active.pump()
+    await active.flushBackground()
+    expect((await active.turn())?.lastToolActivityAt).toBe(observedAt)
+
+    // An older historical tool and a tool part without timestamps cannot
+    // replace current progress with stale data.
+    active.setMessages([
+      { id: "old-tool", type: "assistant", content: [{ type: "tool", time: { created: observedAt - 5000 } }] },
+      { id: "untimed-tool", type: "assistant", content: [{ type: "tool" }] },
+      { id: "future-tool", type: "assistant", content: [{ type: "tool", time: { created: now + 86_400_000 } }] },
+    ])
+    await active.pump()
+    await active.flushBackground()
+    const latestTurn = await active.turn()
+    assert(latestTurn)
+    expect(latestTurn.lastToolActivityAt).toBe(observedAt)
+    expect(turnProgress(await active.store.get(), latestTurn)).toEqual({ turnID: active.turnID, kind: "tool_observed", observedAt })
+  })
 })

@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "command": "bun bench/hybrid/standalone/portable-opencode-verify.mjs /Users/ladmin/.bun/install/cache/@chester-hill-solutions/stow-s3-darwin-arm64@0.4.4@@registry.npmjs.org@@@1/bin/stow-s3 a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343 --product",
+  "platform": {
+    "os": "darwin",
+    "arch": "arm64",
+    "bun": "1.4.4"
+  },
+  "packages": {
+    "server": "2.4.2",
+    "client": "2.4.2",
+    "plugin": "2.4.2",
+    "stow": "0.4.4"
+  },
+  "stowBinarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+  "isolated": {
+    "home": "temporary private HOME/XDG root",
+    "provider": "fixture-only deterministic LanguageModelV3",
+    "providerFetchDisabled": true,
+    "childEnvironment": [
+      "HOME",
+      "LANG",
+      "OPENCODE_CHANNEL",
+      "OPENCODE_CONFIG_CONTENT",
+      "OPENCODE_CONFIG_PROJECT_DISABLE",
+      "OPENCODE_DISABLE_MODELS_FETCH",
+      "OPENCODE_PASSWORD",
+      "OPENCODE_PORT",
+      "PATH",
+      "PORTABLE_ALLOWED_ENV_KEYS",
+      "PORTABLE_ENV_REPORT",
+      "PORTABLE_LEDGER_STATE",
+      "PORTABLE_OWNER_ORIGIN",
+      "PORTABLE_OWNER_PEER",
+      "PORTABLE_WORKSPACE_ORIGIN",
+      "PORTABLE_WORKSPACE_PEER",
+      "TMPDIR",
+      "XDG_CACHE_HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_STATE_HOME"
+    ],
+    "explicitFixtureCredentials": [
+      "OPENCODE_PASSWORD",
+      "PORTABLE_WORKSPACE_PEER",
+      "PORTABLE_OWNER_PEER"
+    ],
+    "storageCredentialsPassedToProvider": false,
+    "inheritedSecretsOrTaskHandles": false,
+    "taskVMStarts": 0,
+    "admissionOwner": "standalone product message pipeline and durable SQLite reservation",
+    "receiptLedger": "scripts/standalone-workspace-ledger.ts SQLite store",
+    "editReceiptAndHandleRecoveredAfterBothServerStops": true
+  },
+  "conversation": {
+    "sessionID": "ses_dc8765dfaffetLi7USTzf1VOYD",
+    "completedAssistantMessageID": "msg_23789a5e80010vcV4xTjoEHm39",
+    "completionEventPersisted": true,
+    "completionMessageSurvivedRestart": true,
+    "codeModeCalls": [
+      "workspace_head",
+      "workspace_read_file",
+      "workspace_edit_files",
+      "workspace_edit_result",
+      "workspace_read_file"
+    ],
+    "admissionReplay": {
+      "turnID": "turn_2f07084b-dfa6-478e-b4ab-53256c07cd58",
+      "sessionID": "ses_dc8765dfaffetLi7USTzf1VOYD",
+      "operationID": "8192681a-c9e2-4b61-bc2d-c0077f5d74a0",
+      "promptIDs": [
+        "msg_8192681a-c9e2-4b61-bc2d-c0077f5d74a0"
+      ],
+      "durableTurns": 1,
+      "replayed": true
+    },
+    "settlement": {
+      "turnID": "turn_2f07084b-dfa6-478e-b4ab-53256c07cd58",
+      "lostUsageAcknowledgement": true,
+      "sourceRows": 2,
+      "retirements": 1,
+      "input": 20,
+      "output": 2,
+      "phase": "idle",
+      "replayState": "completed"
+    }
+  },
+  "workspace": {
+    "baseRevision": "14d6eeb8-935f-409c-9a3f-bc83fad8715e",
+    "editedRevision": "12a0bb70-c8dd-4f28-9deb-c58015b20d9b",
+    "revisionAfterRestart": "12a0bb70-c8dd-4f28-9deb-c58015b20d9b",
+    "baseReadAfterRestartSHA256": "d5bb59585a8cadbbc44b3bdefca8d6cde0b257ff75cfb80e110cb4b25ce6649c",
+    "editedReadAfterRestartSHA256": "5b9767f0f202358c19675a00ece45f40340da7d256eeb9afa31a780e8d2133a8",
+    "editReceipt": {
+      "operationID": "8192681a-c9e2-4b61-bc2d-c0077f5d74a0",
+      "sessionID": "ses_dc8765dfaffetLi7USTzf1VOYD",
+      "messageID": "msg_23789a2c0001NN7bv5EjruBlxr",
+      "callID": "call_23789a435001ANnWc2TwXyEu2O",
+      "candidateRevision": "12a0bb70-c8dd-4f28-9deb-c58015b20d9b",
+      "expectedRevision": "14d6eeb8-935f-409c-9a3f-bc83fad8715e",
+      "status": "committed",
+      "handleMatches": true
+    }
+  },
+  "sourceManifest": {
+    "bench/hybrid/standalone/portable-opencode-plugin.ts": "a58bf643761a21db15562f02c05143b6d7085068ee20a0a85dd23505717bc1ba",
+    "bench/hybrid/standalone/portable-opencode-verify.mjs": "0d7c4c9264c76cff1ec2fd7a5ea94358895c7dc19176b83515e73ef0349d6181",
+    "runtime/opencode/server.ts": "ea4e282c7cbd9c21552b825abffe0efbb85e356ce0e431887fef05adf22df283",
+    "runtime/opencode/options.ts": "f877a2cc67fc5d0e638522109415c0d09796b5690212db27be28eeeb0b6e3909",
+    "runtime/opencode/package.json": "0eba52cb95beae1faccef2197c301ee9b526c05cba677169c7ea7ca47652f22a",
+    "runtime/opencode/bun.lock": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
+    "src/conversation/workspace-file-tools.ts": "1813a284478403fc1c1c98e522e0e7df216a6da81604ea5453c2ead4191c0b78",
+    "src/conversation/native-check-tools.ts": "24197494925881b503205a186947de070be03b24a14b78c3c8ead1e01d62350e",
+    "src/workspace-file-limits.ts": "cd8f52a31265012d0faeafd599e6587811b097dbcdf0ac5ff17cf4a721157d1c",
+    "src/workspace-revision-snapshot.ts": "3c056d0a024fc70139028869352894c6fc4b8bafe1a76f9ccee513fe0d4008af",
+    "src/http-json.ts": "cee2ad8c5c10dfea7caa68c4132d9bb053a8fec97c9faf6fa3c94878b1c17913",
+    "src/workspace-peer.ts": "933cb592387c3863346a7869b681bb1296aaa3ba40cafc7fa8d0c1d0bfca3002",
+    "scripts/managed-workspace-routes.ts": "5025e474de3bb513f3ab625a0587f0e134b404c8b873598c638bab9f17fa0d17",
+    "scripts/managed-stow.ts": "aab64466768dd2c8e34d515f4dba0521c35e674cf64945a0492f89e8ca30c6ad",
+    "scripts/standalone-workspace-ledger.ts": "fdc183129e6ab09aeb9b8db6424d4cb75757e4496406fab144444d89a3694a09",
+    "scripts/importer-scope.ts": "81b3fa2707901a4894a3d2752e920a05eddf7b73da92dbfa68ee21fc12e2df0a",
+    "stow-workspace.ts": "b3d824995ee1672be49e449bdbd0a24253a734862e5767fe8660e2cf01f69317",
+    "workspace-repository-import-stow.ts": "65cdc1bb284a8068b1dd42940faafd09c13370851e70f6187a5238121a57bedb",
+    "runtime/stow/s3-signing.ts": "9dbd7fc2fe8fbf2aa44d648438e80b591114e64fc1b4d559494d31b05d789486",
+    "runtime/stow/workspace.mjs": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9",
+    "runtime/stow/workspace-core.mjs": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5",
+    "runtime/stow/workspace-format.mjs": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50",
+    "runtime/stow/workspace-writers.mjs": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+  }
+}

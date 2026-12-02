@@ -1,0 +1,42 @@
+{
+  // Copy beside this template. Use a separate staging namespace, container
+  // application, checkpoint bucket and credentials. Run a dry build first.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "aboiteau-work-reply-qualification",
+  "account_id": "__SET_STAGING_ACCOUNT_ID__",
+  "main": "./worker.ts",
+  "workers_dev": true,
+  "preview_urls": false,
+  "compatibility_date": "2026-11-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "../../public" },
+  "vars": {
+    "OPENCODE_MODEL": "opencode/deepseek-v4.1-flash-free",
+    "POLL_SECONDS": "2",
+    "EVENTED_FRESH_CONVERSATIONS": "true",
+    "ALLOW_PLAINTEXT_ARCHIVES": "0"
+  },
+  "containers": [
+    {
+      "class_name": "WorkReplyQualificationConversation",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": { "image": "__SET_QUALIFIED_E14_BASE_IMAGE_BY_DIGEST__" },
+        "evented": { "image": "__SET_QUALIFIED_E14_EVENTED_IMAGE_BY_DIGEST__" }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "class_name": "WorkReplyQualificationConversation", "name": "WORK_REPLY_FIXTURE" },
+      { "class_name": "Settings", "name": "SETTINGS" }
+    ]
+  },
+  "r2_buckets": [
+    { "binding": "CHECKPOINTS", "bucket_name": "__SET_UNIQUE_EMPTY_WORK_REPLY_BUCKET__" }
+  ],
+  "exports": {
+    "WorkReplyQualificationConversation": { "type": "durable-object", "storage": "sqlite" },
+    "Settings": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

@@ -1,10 +1,12 @@
-import type { ConversationWorkspaceChecks } from "./workspace-checks"
+import type { ConversationWorkspaceChecks, WorkspaceCheckTurnOwner } from "./workspace-checks"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { SlackTarget } from "../state"
+import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "./archive-keys"
 import { encryptBytes } from "../archive-crypto"
-import { parseWorkspaceCheckArgv, sameWorkspaceCheckRequest, WorkspaceCheckValidationError } from "../workspace-check"
+import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest } from "../workspace-check"
 import {
   CHECK_UUID, parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorClaimRequest,
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
@@ -14,6 +16,17 @@ import {
 const PREFIX = "workspaceCheckExecution:"
 const encoder = new TextEncoder()
 const response = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
+function receiptUsageSample(row: WorkspaceCheckExecution): NativeExecutionSample | undefined {
+  const receipt = row.receipt, evidence = receipt?.machineExecution
+  if (!receipt || !evidence || !machineUsagePinMatches(row, receipt, evidence)) return undefined
+  if (evidence.state === "not_started") return { state: "not_started" }
+  const { startedAt, stoppedAt, receiptSHA256, machineIdentitySHA256 } = evidence
+  if (startedAt < receipt.startedAt - 1000 || stoppedAt > receipt.finishedAt + 1000) return undefined
+  return { state: "measured", startedAt, stoppedAt, machineIdentitySHA256, receiptSHA256 }
+}
+function machineUsagePinMatches(row: WorkspaceCheckExecution, receipt: NonNullable<WorkspaceCheckExecution["receipt"]>, evidence: NonNullable<WorkspaceCheckExecution["receipt"]>["machineExecution"]): boolean {
+  return Boolean(evidence && row.machineIdentitySHA256 && row.machinePlatform && evidence.machineIdentitySHA256 === row.machineIdentitySHA256 && receipt.platform === row.machinePlatform)
+}
 class DispatchError extends Error { constructor(readonly code: string, readonly status = 409) { super(code) } }
 async function digest(value: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : new Uint8Array(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("")
@@ -27,15 +40,48 @@ async function bounded<T>(operation: Promise<T>): Promise<T> {
 function unresolved(execution: WorkspaceCheckExecution): boolean {
   return execution.cleanupReconciledAt === null && (execution.status === "claimed" || execution.receipt?.cleanupConfirmed === false)
 }
+function matchesExportedRequest(intent: WorkspaceCheckIntent | undefined, request: WorkspaceCheckRequest, config: ReturnType<Options["config"]>): intent is WorkspaceCheckIntent {
+  return Boolean(intent && intent.status === "exported" && intent.source && sameWorkspaceCheckRequest(intent, request) &&
+    intent.binding.bindingID === request.expectedBindingID && request.imageID === config.imageID && request.timeoutMs === config.timeoutMs)
+}
+function verifyPriorExecution(prior: WorkspaceCheckExecution, intent: WorkspaceCheckIntent, request: WorkspaceCheckRequest, target: SlackTarget | null): WorkspaceCheckExecution {
+  if (JSON.stringify(prior.target) !== JSON.stringify(target)) throw new DispatchError("CHECK_TARGET_CONFLICT")
+  if (prior.receipt && (!sameWorkspaceCheckRequest(prior.receipt.request, request) ||
+    prior.receipt.binding.bindingID !== intent.binding.bindingID || prior.receipt.treeOID !== intent.source?.treeOID ||
+    prior.receipt.sourceSHA256 !== intent.source?.sourceSHA256)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+  return prior
+}
+type CompletionReceiptInput = { receipt: NonNullable<WorkspaceCheckExecution["receipt"]>; intent: WorkspaceCheckIntent | undefined; row: WorkspaceCheckExecution; platform: string; now: number }
+function receiptMatchesIntent(receipt: NonNullable<WorkspaceCheckExecution["receipt"]>, intent: WorkspaceCheckIntent | undefined): boolean {
+  return Boolean(intent?.source && sameWorkspaceCheckRequest(receipt.request, intent) && JSON.stringify(receipt.binding) === JSON.stringify(intent.binding) &&
+    receipt.treeOID === intent.source.treeOID && receipt.sourceSHA256 === intent.source.sourceSHA256)
+}
+function receiptWithinAttempt(input: { receipt: NonNullable<WorkspaceCheckExecution["receipt"]>; row: WorkspaceCheckExecution; platform: string; now: number; timeoutMs: number }): boolean {
+  const { receipt, row, platform, now, timeoutMs } = input
+  const claimedAt = row.attempt?.claimedAt
+  return claimedAt !== undefined && receipt.platform === platform && receipt.startedAt >= claimedAt - 60_000 && receipt.finishedAt <= now + 60_000 &&
+    receipt.finishedAt - receipt.startedAt <= timeoutMs + 180_000
+}
+function receiptOutcomeAllowed(receipt: NonNullable<WorkspaceCheckExecution["receipt"]>): boolean {
+  return receipt.outcome !== "passed" || receipt.freshness.before === "matched"
+}
+function completionReceiptMatches(input: CompletionReceiptInput): boolean {
+  return Boolean(input.intent && receiptMatchesIntent(input.receipt, input.intent) && receiptWithinAttempt({ ...input, timeoutMs: input.intent.timeoutMs }) && receiptOutcomeAllowed(input.receipt))
+}
+export function workspaceCheckRequestID(key: string, eventID: string): Promise<string> {
+  return digest(`${key}\0${eventID}`).then(hash => `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`)
+}
 interface Options {
   storage: DurableObjectStorage
   id: string
   key(): string
   checks: ConversationWorkspaceChecks
+  turnCommand?(owner: WorkspaceCheckTurnOwner, requestID: string, binding: WorkspaceCheckIntent["binding"]): Promise<string[]>
   bucket: R2Bucket
   checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
   admission<T>(operation: () => Promise<T>): Promise<T>
-  config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64" }
+  config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
+  usage?: Pick<NativeExecutionUsage, "record">
   register(): Promise<void>
   schedule(at: number): Promise<void>
   notify(target: SlackTarget, text: string): Promise<boolean>
@@ -43,6 +89,7 @@ interface Options {
 
 /** Separate authorization/attempt/outbox state; exported intents never become run receipts. */
 export class ConversationWorkspaceCheckDispatcher {
+  private readonly completions = new EventTarget()
   constructor(private readonly options: Options) {}
   private key(id: string): string { return PREFIX + id }
   private async rows(): Promise<WorkspaceCheckExecution[]> {
@@ -54,15 +101,88 @@ export class ConversationWorkspaceCheckDispatcher {
   }
   async hasUnresolved(): Promise<boolean> { return (await this.rows()).some(row => row.status === "queued" || unresolved(row) || row.notification.status === "pending") }
 
+  /** The stored execution is authoritative across evictions. A local wake avoids polling while this host is alive. */
+  async waitForCompletion(requestID: string) {
+    const listener = new AbortController()
+    const ready = new Promise<void>(resolve => {
+      this.completions.addEventListener(requestID, () => resolve(), { once: true, signal: listener.signal })
+      listener.signal.addEventListener("abort", () => resolve(), { once: true })
+    })
+    const timer = setTimeout(() => listener.abort(), 25_000)
+    try {
+      if ((await this.get(requestID))?.status !== "completed") await ready
+    } finally {
+      clearTimeout(timer)
+      listener.abort()
+    }
+  }
+
+  /** Queue an already exported request supplied by a trusted host integration. */
+  async enqueueExported(requestValue: WorkspaceCheckRequest, target: SlackTarget | null = null): Promise<WorkspaceCheckExecution> {
+    const request = parseWorkspaceCheckRequest(requestValue)
+    return this.enqueueVerifiedExported(request, target)
+  }
+
+  private async enqueueVerifiedExported(request: WorkspaceCheckRequest, target: SlackTarget | null): Promise<WorkspaceCheckExecution> {
+    return this.options.admission(async () => {
+      const intent = await this.options.checks.get(request.requestID)
+      const config = this.options.config()
+      if (!matchesExportedRequest(intent, request, config)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+      await this.authorizeTurn(intent)
+      // Register discovery before the row becomes claimable by the external runner.
+      await this.options.register()
+      const prior = await this.get(request.requestID)
+      if (prior) {
+        await this.recordUsage(intent, { state: "pending" })
+        return verifyPriorExecution(prior, intent, request, target)
+      }
+      const row = parseWorkspaceCheckExecution({ schemaVersion: 1, requestID: request.requestID, status: "queued", queuedAt: Date.now(), target,
+        attempt: null, receipt: null, completedAt: null, completionSHA256: null, cleanupReconciledAt: null, logs: null,
+        notification: { status: "not_requested", attempts: 0, nextAttemptAt: 0 }, machineIdentitySHA256: config.machineIdentitySHA256 ?? null,
+        machinePlatform: config.machineIdentitySHA256 ? config.platform : null })
+      // The admission lock keeps collectors from claiming the row until both are durable.
+      await this.recordUsage(intent, { state: "pending" })
+      await this.options.storage.put(this.key(request.requestID), row)
+      return row
+    })
+  }
+
+  private async authorizeTurn(intent: WorkspaceCheckIntent) {
+    const owner = await this.options.checks.turnOwner(intent.requestID)
+    if (!owner) return
+    await this.options.checks.assertTurnOwner(owner, intent.binding)
+    let allowed: string[] | undefined
+    try { allowed = await this.options.turnCommand?.(owner, intent.requestID, intent.binding) }
+    catch (error) {
+      if (error instanceof OperatorNativeCheckGrantDenied) throw new DispatchError("CHECK_TURN_GRANT_REVOKED", 403)
+      throw error
+    }
+    if (!allowed || JSON.stringify(allowed) !== JSON.stringify(intent.argv)) throw new DispatchError("CHECK_TURN_GRANT_REVOKED", 403)
+  }
+
+  private async claimIntent(id: string) {
+    const intent = await this.options.checks.get(id)
+    if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
+    await this.authorizeTurn(intent)
+    return intent
+  }
+
+  private async claimQueuedIntent(id: string): Promise<WorkspaceCheckIntent | undefined> {
+    try { return await this.claimIntent(id) }
+    catch (error) {
+      if (!(error instanceof DispatchError) || error.code !== "CHECK_TURN_GRANT_REVOKED") throw error
+      await this.recordQueuedNotStarted(await this.get(id))
+      await this.options.storage.delete(this.key(id))
+      return undefined
+    }
+  }
+
   async queue(argvValue: string[], target: SlackTarget, eventID: string | undefined): Promise<string> {
     const argv = parseWorkspaceCheckArgv(argvValue), config = this.options.config()
     if (!eventID || eventID.length > 512) throw new DispatchError("CHECK_EVENT_ID_REQUIRED", 400)
-    const hash = await digest(`${this.options.key()}\0${eventID}`)
-    const requestID = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`
+    const requestID = await workspaceCheckRequestID(this.options.key(), eventID)
     let intent = await this.options.checks.get(requestID)
     if (intent && (JSON.stringify(intent.argv) !== JSON.stringify(argv) || intent.imageID !== config.imageID || intent.timeoutMs !== config.timeoutMs)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
-    // Discovery must be durable before execution is authorized, including Slack retries.
-    await this.options.register()
     if (!intent) {
       const head = await this.options.checks.currentHead()
       const exported = await this.options.checks.create({ requestID, expectedBindingID: head.binding.bindingID, commitOID: head.commit,
@@ -70,26 +190,18 @@ export class ConversationWorkspaceCheckDispatcher {
       if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
       intent = await this.options.checks.get(requestID)
     } else if (intent.status !== "exported") {
-      const exported = await this.options.checks.create(intent)
+      const exported = await this.options.checks.create({
+        requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
+        argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs,
+      })
       if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
       intent = await this.options.checks.get(requestID)
     }
     if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_EXPORT_UNAVAILABLE", 503)
-    const selected = intent
-    const execution = await this.options.admission(async () => {
-      const retained = await this.options.checks.get(requestID)
-      if (!retained || JSON.stringify(retained) !== JSON.stringify(selected)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
-      const prior = await this.get(requestID)
-      if (prior) {
-        if (JSON.stringify(prior.target) !== JSON.stringify(target)) throw new DispatchError("CHECK_TARGET_CONFLICT")
-        return prior
-      }
-      const row = parseWorkspaceCheckExecution({ schemaVersion: 1, requestID, status: "queued", queuedAt: Date.now(), target,
-        attempt: null, receipt: null, completedAt: null, completionSHA256: null, cleanupReconciledAt: null, logs: null,
-        notification: { status: "not_requested", attempts: 0, nextAttemptAt: 0 } })
-      await this.options.storage.put(this.key(requestID), row)
-      return row
-    })
+    const execution = await this.enqueueVerifiedExported({
+      requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
+      argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs,
+    }, target)
     return `Check ${execution.requestID} ${execution.status}. This checks the frozen committed tree only; working edits, baseline checks and test/config changes are unverified.`
   }
 
@@ -107,15 +219,15 @@ export class ConversationWorkspaceCheckDispatcher {
       const rows = await this.rows()
       const prior = rows.find(row => row.attempt?.collectorID === request.collectorID && row.attempt.claimRequestID === request.claimRequestID)
       let row: WorkspaceCheckExecution
-      if (prior) row = prior
+      let intent: WorkspaceCheckIntent | undefined
+      if (prior) { row = prior; intent = await this.claimIntent(prior.requestID) }
       else {
         if (request.imageID !== config.imageID) throw new DispatchError("CHECK_COLLECTOR_MISMATCH", 403)
         if (rows.some(unresolved)) throw new DispatchError("CHECK_ATTEMPT_UNRESOLVED")
         let next: WorkspaceCheckExecution | undefined
         for (const queued of rows.filter(row => row.status === "queued").sort((a, b) => a.queuedAt - b.queuedAt)) {
-          const candidate = await this.options.checks.get(queued.requestID)
-          if (!candidate || candidate.status !== "exported") throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
-          if (candidate.imageID === request.imageID) { next = queued; break }
+          const candidate = await this.claimQueuedIntent(queued.requestID)
+          if (candidate?.imageID === request.imageID) { next = queued; intent = candidate; break }
         }
         if (!next) return null
         row = parseWorkspaceCheckExecution({ ...next, status: "claimed", attempt: { attemptID: crypto.randomUUID(), collectorID: request.collectorID,
@@ -123,8 +235,7 @@ export class ConversationWorkspaceCheckDispatcher {
         // Persist before releasing an execution authorization to an external host.
         await this.options.storage.put(this.key(row.requestID), row)
       }
-      const intent = await this.options.checks.get(row.requestID)
-      if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
+      if (!intent) throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
       return parseWorkspaceCheckCollectorClaim({ ...request, attemptID: row.attempt!.attemptID, conversationKey: this.options.key(), workspaceCheck: intent })
     })
   }
@@ -143,16 +254,16 @@ export class ConversationWorkspaceCheckDispatcher {
       if (completion.attemptID !== id || completion.collectorID !== row.attempt!.collectorID || completion.claimRequestID !== row.attempt!.claimRequestID) throw new DispatchError("CHECK_ATTEMPT_CONFLICT")
       if (row.status === "completed") {
         if (row.completionSHA256 !== completionSHA256) throw new DispatchError("CHECK_COMPLETION_CONFLICT")
+        await this.recordReceiptUsage(row)
         // Republish a missing wake safely; this never re-authorizes Docker execution.
         if (row.notification.status === "pending") await this.options.schedule(Date.now())
         return row
       }
       if (row.cleanupReconciledAt !== null) throw new DispatchError("CHECK_ATTEMPT_RECONCILED")
       const receipt = completion.receipt
-      if (!intent?.source || !sameWorkspaceCheckRequest(receipt.request, intent) || JSON.stringify(receipt.binding) !== JSON.stringify(intent.binding) ||
-        receipt.treeOID !== intent.source.treeOID || receipt.sourceSHA256 !== intent.source.sourceSHA256 || receipt.platform !== this.options.config().platform ||
-        receipt.startedAt < row.attempt!.claimedAt - 60_000 || receipt.finishedAt > Date.now() + 60_000 ||
-        receipt.finishedAt - receipt.startedAt > intent.timeoutMs + 180_000 || (receipt.outcome === "passed" && receipt.freshness.before !== "matched")) throw new DispatchError("CHECK_RECEIPT_CONFLICT")
+      const expectedPlatform = row.machinePlatform ?? this.options.config().platform
+      if (!completionReceiptMatches({ receipt, intent, row, platform: expectedPlatform, now: Date.now() })) throw new DispatchError("CHECK_RECEIPT_CONFLICT")
+      this.validateMachineEvidence(row, receipt)
       for (const name of ["stdout", "stderr"] as const) {
         const captured = bytes(completion.logs[`${name}Base64`])
         if (captured.length !== receipt.logs[name].capturedBytes || await digest(captured) !== receipt.logs[name].sha256) throw new DispatchError("CHECK_LOG_CONFLICT")
@@ -179,8 +290,38 @@ export class ConversationWorkspaceCheckDispatcher {
         await txn.put(this.key(row.requestID), next)
         if (next.target) await this.options.schedule(Date.now())
       })
+      await this.recordReceiptUsage(next)
+      this.completions.dispatchEvent(new Event(row.requestID))
       return next
     })
+  }
+
+  private async recordUsage(intent: WorkspaceCheckIntent, sample: NativeExecutionSample): Promise<void> {
+    const owner = await this.options.checks.turnOwner(intent.requestID)
+    if (owner) await this.options.usage?.record(owner, intent.requestID, sample)
+  }
+
+  private async recordQueuedNotStarted(row: WorkspaceCheckExecution | undefined): Promise<void> {
+    if (!row || !row.machineIdentitySHA256 || !row.machinePlatform) return
+    const intent = await this.options.checks.get(row.requestID)
+    if (!intent) return
+    await this.recordUsage(intent, { state: "not_started" })
+  }
+
+  private async recordReceiptUsage(row: WorkspaceCheckExecution): Promise<void> {
+    const sample = receiptUsageSample(row)
+    if (!sample) return
+    const intent = await this.options.checks.get(row.requestID)
+    if (intent) await this.recordUsage(intent, sample)
+  }
+
+  private validateMachineEvidence(row: WorkspaceCheckExecution, receipt: WorkspaceCheckExecution["receipt"]): void {
+    if (!receipt?.machineExecution) return
+    if (!row.machineIdentitySHA256 && !row.machinePlatform) return
+    const evidence = receipt.machineExecution
+    if (!row.machineIdentitySHA256 || !row.machinePlatform || evidence.machineIdentitySHA256 !== row.machineIdentitySHA256 || receipt.platform !== row.machinePlatform) {
+      throw new DispatchError("CHECK_MACHINE_EVIDENCE_CONFLICT")
+    }
   }
 
   private async reconcile(value: unknown, id: string): Promise<WorkspaceCheckExecution> {
@@ -222,12 +363,17 @@ export class ConversationWorkspaceCheckDispatcher {
         return response({ execution: operation === "complete" ? await this.complete(value, id) : await this.reconcile(value, id) })
       }
       if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
-      const row = await this.attempt(id)
-      return this.options.checks.fetch(new Request(`https://conversation/workspace/checks/${row.requestID}/${operation}`))
+      return await this.readAttempt(id, operation)
     } catch (error) {
       const status = error instanceof DispatchError ? error.status : error instanceof WorkspaceCheckDispatchError || error instanceof WorkspaceCheckValidationError || error instanceof SyntaxError ? 400 : 503
       return response({ error: "Workspace check collector operation could not be completed.", code: error instanceof DispatchError ? error.code : "CHECK_COLLECTOR_UNAVAILABLE" }, status)
     }
+  }
+
+  private async readAttempt(id: string, operation: string) {
+    const row = await this.attempt(id)
+    if (operation === "source") await this.claimIntent(row.requestID)
+    return this.options.checks.fetch(new Request(`https://conversation/workspace/checks/${row.requestID}/${operation}`))
   }
 
   /** Delivery outbox retries do not re-enter claim, export or execution. */

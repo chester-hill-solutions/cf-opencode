@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 
+type UsageLedgerClient = {
+  experimental: {
+    session: {
+      log(options: { sessionID: string; after: number; follow: false }): AsyncIterable<unknown>
+    }
+  }
+}
+
+type UsageLedgerClientPort = {
+  withClient<T>(fn: (client: UsageLedgerClient) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+}
+
 async function todayUsage(): Promise<{ costUSD: number; input: number; output: number }> {
   const response = await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")
   return (await response.json()) as { costUSD: number; input: number; output: number }
@@ -22,6 +34,39 @@ function durableEvent(
 }
 
 describe("durable usage ledger", () => {
+  it("replays a failed execution with no usage without treating it as measured", async () => {
+    const stub = env.CONVERSATION.getByName("C1:usage-unpriced-failure")
+    await runInDurableObject(stub, async (instance, state) => {
+      await state.storage.put("state", { sessionID: "ses_1", seen: [], pending: {} })
+      const rows = [
+        durableEvent("unpriced-start", 1, "session.execution.started", {}),
+        durableEvent("unpriced-failed", 2, "session.step.failed", {
+          assistantMessageID: "unpriced-assistant", error: { message: "Insufficient balance" },
+        }),
+        durableEvent("unpriced-terminal", 3, "session.execution.failed", {}),
+      ]
+      const target = instance as unknown as {
+        withClient: UsageLedgerClientPort["withClient"]
+        usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
+      }
+      target.withClient = async (fn) => fn({ experimental: { session: {
+        log: async function* ({ after }: { after: number }) {
+          yield* rows.filter((row) => row.durable.seq > after)
+          yield { type: "log.synced", aggregateID: "ses_1", seq: 3 }
+        },
+      } } })
+      await target.usage.refresh("ses_1")
+      expect(await state.storage.get("state")).toMatchObject({
+        usageCursor: { sessionID: "ses_1", seq: 3 },
+        usageExecution: { sessionID: "ses_1", startedSeq: 1, latestStepSeq: 2, terminalSeq: 3 },
+      })
+      expect((await state.storage.get<{ usageTerminal?: unknown }>("state"))?.usageTerminal).toBeUndefined()
+      await expect(target.usage.recordContext([
+        { id: "unpriced-assistant", type: "assistant", finish: "stop" },
+      ])).rejects.toThrow("terminal assistant usage is not acknowledged")
+    })
+  })
+
   it("retains client ownership through log iteration and rejects invalid evidence without recycling", async () => {
     const stub = env.CONVERSATION.getByName("C1:usage-log-borrow")
     await runInDurableObject(stub, async (instance, state) => {
@@ -30,7 +75,7 @@ describe("durable usage ledger", () => {
       let recoveryFlag: boolean | undefined
       let consumed = false
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { refresh(sessionID: string): Promise<void> }
       }
       target.withClient = async (fn, flag) => {
@@ -84,7 +129,7 @@ describe("durable usage ledger", () => {
         yield { type: "log.synced", aggregateID: "ses_1", seq: watermark }
       }
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       target.withClient = async (fn) => fn({
@@ -125,7 +170,7 @@ describe("durable usage ledger", () => {
       ]
       const iterable = async function* () { yield* rows }
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       target.withClient = async (fn) => fn({
@@ -154,7 +199,7 @@ describe("durable usage ledger", () => {
         }),
       ]
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       const iterable = async function* () {
@@ -205,7 +250,7 @@ describe("durable usage ledger", () => {
       ]
       const afterCalls: number[] = []
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
         withUsageLifecycle(cleanup: () => Promise<Response>): Promise<Response>
       }
@@ -290,7 +335,7 @@ describe("durable usage ledger", () => {
         pending: {},
       })
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       const iterable = async function* () {
@@ -317,7 +362,7 @@ describe("durable usage ledger", () => {
       await state.storage.put("state", { sessionID: "ses_1", seen: [], pending: {} })
       const target = instance as unknown as {
         ctx: { id: { toString(): string } }
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       const seed = await env.SETTINGS.getByName("global").fetch("https://settings/usage", {
@@ -388,7 +433,7 @@ describe("durable usage ledger", () => {
         yield { type: "log.synced", aggregateID: "ses_1", seq: 4 }
       }
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       target.withClient = async (fn) => fn({
@@ -432,7 +477,7 @@ describe("durable usage ledger", () => {
       await state.storage.put("state", { sessionID: oldSession, seen: [], pending: {} })
       const target = instance as unknown as {
         ctx: { id: { toString(): string } }
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       const iterable = async function* (after = 0) {
@@ -454,7 +499,7 @@ describe("durable usage ledger", () => {
 
     const reset = await runInDurableObject(stub, async (instance, state) => {
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         checkpoints: { deleteAll(): Promise<void> }
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
@@ -506,7 +551,7 @@ describe("durable usage ledger", () => {
     await runInDurableObject(stub, async (instance, state) => {
       await state.storage.put("state", { sessionID: newSession, seen: [], pending: {} })
       const target = instance as unknown as {
-        withClient<T>(fn: (client: any) => Promise<T>): Promise<T>
+        withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
       const iterable = async function* (after = 0) {

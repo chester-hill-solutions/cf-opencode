@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { lstat, open, readFile, rename, writeFile } from "node:fs/promises"
+import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
 import { type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
@@ -122,7 +122,7 @@ async function syncDirectory(directory: string): Promise<void> {
   const handle = await open(directory, "r")
   try { await handle.sync() } finally { await handle.close() }
 }
-async function durableCreate(directory: string, path: string, content: string): Promise<void> {
+export async function durableCreate(directory: string, path: string, content: string | Uint8Array): Promise<void> {
   const handle = await open(path, "wx", 0o600)
   try { await handle.writeFile(content); await handle.sync() } finally { await handle.close() }
   await syncDirectory(directory)
@@ -183,6 +183,18 @@ function logReceipt(data: Uint8Array, bytes: number): WorkspaceCheckLog {
   return { sha256: sha256(data), bytes, capturedBytes: data.byteLength, truncated: bytes > data.byteLength }
 }
 
+/** Persist both logs and their checksum before the receipt becomes visible to recovery. */
+export async function saveWorkspaceCheckOutput(directory: string, value: Omit<WorkspaceCheckLocalReceipt, "logs">,
+  output: Pick<DockerResult, "stdout" | "stderr" | "stdoutBytes" | "stderrBytes">) {
+  const { stdout, stderr, stdoutBytes, stderrBytes } = output
+  const receipt = parseWorkspaceCheckLocalReceipt({ ...value, logs: { stdout: logReceipt(stdout, stdoutBytes), stderr: logReceipt(stderr, stderrBytes) } })
+  await durableCreate(directory, join(directory, "stdout.log"), stdout)
+  await durableCreate(directory, join(directory, "stderr.log"), stderr)
+  await atomicJSON(directory, "receipt-sha256.json", { sha256: sha256(JSON.stringify(receipt)) })
+  await atomicJSON(directory, "receipt.json", receipt)
+  return receipt
+}
+
 export interface CollectCheckOptions {
   directory: string
   request: WorkspaceCheckRequest
@@ -236,14 +248,10 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
   }
   if (!cleanupConfirmed) outcome = "cleanup_unknown"
   const stdout = execution?.stdout ?? new Uint8Array(), stderr = execution?.stderr ?? new Uint8Array()
-  await writeFile(join(directory, "stdout.log"), stdout, { flag: "wx", mode: 0o600 })
-  await writeFile(join(directory, "stderr.log"), stderr, { flag: "wx", mode: 0o600 })
-  const receipt = parseWorkspaceCheckLocalReceipt({ schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding: snapshot.workspaceRepository,
+  const receipt = await saveWorkspaceCheckOutput(directory, { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding: snapshot.workspaceRepository,
     treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256, platform, startedAt, finishedAt: Date.now(), outcome, exitCode, cleanupConfirmed,
     freshness: { before: options.before, after }, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated",
-    logs: { stdout: logReceipt(stdout, execution?.stdoutBytes ?? 0), stderr: logReceipt(stderr, execution?.stderrBytes ?? 0) } })
-  await atomicJSON(directory, "receipt.json", receipt)
-  await atomicJSON(directory, "receipt-sha256.json", { sha256: sha256(JSON.stringify(receipt)) })
+  }, { stdout, stderr, stdoutBytes: execution?.stdoutBytes ?? 0, stderrBytes: execution?.stderrBytes ?? 0 })
   journal.phase = "settled"; await atomicJSON(directory, "journal.json", journal)
   return receipt
 }

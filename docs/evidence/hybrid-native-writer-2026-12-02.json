@@ -1,0 +1,340 @@
+{
+  "schemaVersion": 2,
+  "date": "2026-12-02",
+  "scope": "A trusted local operator dispatches one offline native writer. A separate authenticated public conversation uses bounded OpenCode programs to inspect, queue and reconcile an edit while that machine runs.",
+  "reproduce": "sh bench/hybrid/run-local.sh writer",
+  "qualification": "Local workflow correctness. The read-only public check grant retains its scope. Production admission for write-capable machines and comparative latency/cost remain open.",
+  "rawReport": {
+    "path": "/private/tmp/aboiteau-hybrid-writer.JzRGh6/result.json",
+    "sha256": "5f6cd0ffdab47031ad3872c7fa8fb7d8ad643ab12b795ce6afd4d1f3b7b7bc3a"
+  },
+  "workflow": {
+    "result": "passed",
+    "scope": "Local operator dispatch with one authenticated concurrent OpenCode editor",
+    "turnID": "turn_6acf7de9-6744-44eb-8961-ffbcd9768e7f",
+    "sessionID": "ses_dc9dedd92ffe1wMN5S767AveZz",
+    "accounting": "settled",
+    "modelCalls": 3,
+    "replayed": true,
+    "baseCommit": "8f85941eaf677eab8670b67acd4ea9c854f7840c",
+    "rootRevision": "0d677a92-63d7-4f49-b21f-e3fcc6a2a5f0",
+    "immutableInput": "95742ff8-636d-4a2c-873e-829540613c6b",
+    "tree": "cebdb21c6d554b47dfcca94a493ba0db65a95f0e",
+    "snapshotSHA256": "d01fbd045a5d436518206a58fcd8b7b2cc917b9ebebcaceb3e50b81d8cc27dd9",
+    "jobID": "3b75da2d-a0a5-494c-938b-5626071b82ce",
+    "fence": 2,
+    "machine": {
+      "schemaVersion": 1,
+      "profile": "offline-qemu-arm64-v1",
+      "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+      "accelerator": "hvf",
+      "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+      "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+      "runnerSHA256": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70",
+      "guestInitSHA256": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+      "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+      "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+      "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+      "identityHash": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61"
+    },
+    "processStartedAt": "2026-12-02T09:41:10.138Z",
+    "processStoppedAt": "2026-12-02T09:41:27.700Z",
+    "vmStarts": 1,
+    "queued": {
+      "candidateRevision": "53b514d0-8ad5-44b4-8983-1157e52bcc5c",
+      "parentRevision": "95742ff8-636d-4a2c-873e-829540613c6b",
+      "readOriginal": true,
+      "observedAt": 1796204473652
+    },
+    "editorReceipt": {
+      "status": "conflict",
+      "candidateRevision": "53b514d0-8ad5-44b4-8983-1157e52bcc5c",
+      "parentRevision": "95742ff8-636d-4a2c-873e-829540613c6b",
+      "headRevision": "198732c0-2abf-4162-a90e-3cec1e6331e7",
+      "writes": 0
+    },
+    "nativeStatus": "committed",
+    "nativeReceipt": {
+      "status": "committed",
+      "revisionID": "198732c0-2abf-4162-a90e-3cec1e6331e7",
+      "parentRevision": "95742ff8-636d-4a2c-873e-829540613c6b"
+    },
+    "finalRevision": "7897f930-a49b-430d-a158-bcbfdcfcee74",
+    "retainedConflict": {
+      "status": "conflict",
+      "candidateRevision": "53b514d0-8ad5-44b4-8983-1157e52bcc5c",
+      "parentRevision": "95742ff8-636d-4a2c-873e-829540613c6b",
+      "headRevision": "198732c0-2abf-4162-a90e-3cec1e6331e7",
+      "writes": 0
+    },
+    "nativeRevision": "198732c0-2abf-4162-a90e-3cec1e6331e7",
+    "nativeFiles": [
+      {
+        "path": "package.json",
+        "mode": 420,
+        "sha256": "e07841e9a34e31f4177272a9fb6680a125290b926236cc2d2a75796c3f6d8283"
+      },
+      {
+        "path": "payload.bin",
+        "mode": 420,
+        "sha256": "192345604f36cfa29999f86d1cb4805fa790075df3d053d566d3b9fb4d680cdc"
+      },
+      {
+        "path": "src/index.ts",
+        "mode": 493,
+        "sha256": "a0eba899e92119a14ab896cc104807f4a186c14cce489d59c2d14604cb3f8b7b"
+      },
+      {
+        "path": "test/basic.test.ts",
+        "mode": 420,
+        "sha256": "44e79a05f98b263190cfd6cce1f2071f2a77825321b10ac8e7ff81e6897bb168"
+      }
+    ],
+    "finalFiles": [
+      {
+        "path": "package.json",
+        "mode": 420,
+        "sha256": "e07841e9a34e31f4177272a9fb6680a125290b926236cc2d2a75796c3f6d8283"
+      },
+      {
+        "path": "payload.bin",
+        "mode": 420,
+        "sha256": "192345604f36cfa29999f86d1cb4805fa790075df3d053d566d3b9fb4d680cdc"
+      },
+      {
+        "path": "src/index.ts",
+        "mode": 493,
+        "sha256": "43d73999d24f23b14d0db0974171d51057a6e38febcad2afe4d45918103e139b"
+      },
+      {
+        "path": "test/basic.test.ts",
+        "mode": 420,
+        "sha256": "44e79a05f98b263190cfd6cce1f2071f2a77825321b10ac8e7ff81e6897bb168"
+      }
+    ],
+    "resultSHA256": "c55544d446279a7b972895086a86df0edaf46b25f746a4925fe75fe82e50bed0",
+    "changesSHA256": "ae8c5e0773d2d013605f4706102e86a8dd2f4965a28d987481ec35926ee0b99f",
+    "publicationAckDiscarded": true,
+    "headBeforeRecovery": "198732c0-2abf-4162-a90e-3cec1e6331e7",
+    "storageRestart": {
+      "previous": "786ecd0b-6e13-412b-bd6d-b491b87c1f4b",
+      "next": "d043170c-3c59-434a-96db-d60e6d293fc6",
+      "sameQueuedReceipt": true,
+      "sameNativeFence": true
+    },
+    "recoveryMatchedOriginal": true,
+    "duplicateLaunchRejected": true,
+    "verifierSHA256": "c53b33fd3378b0db6705eaf1b45b4d681b26c7e55b2842dd6eb2e554bd122215",
+    "sourceSHA256": {
+      "bench/hybrid/harness/writer-program.ts": "78a50d8b9ee8d7c20c93aea1e782d8052b555ed61686d54ae278ef1725aa71bc",
+      "bench/hybrid/harness/writer-job.ts": "0d350a9b9d5e6948e3c926ac4509c425ec2180a947d173df86945753a0c34cb8",
+      "bench/hybrid/harness/writer-fixture.ts": "201ae6d2d8e1ceceb81866ecfbc8110d560dd72b8f6a2ec0895979956bf11200",
+      "bench/hybrid/harness/workspace-tools.ts": "7ce4278935f5b891b7253177026d2295180144f59e5d59299e0a10c662a0d5e9",
+      "bench/hybrid/harness/conversation-worker.ts": "6e3a2212bfb54f0ab64721687b463bb4a8af50dfd56f5d4b92826abe5b737225",
+      "bench/hybrid/vm/run.ts": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70",
+      "bench/hybrid/vm/guest-init.go": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+      "bench/hybrid/vm/prepare.go": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+      "stow/workspace.mjs": "796f00975ec65c7e36cb706e48577c753b166fbabbdc547ee74a3ded2421fa2a",
+      "stow/workspace-core.mjs": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5",
+      "stow/workspace-format.mjs": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50",
+      "stow/workspace-writers.mjs": "70709de48fd3b834951d4eb9049b11c83715efb2dddd1e83d54fcafc50da9035",
+      "stow/workspace-api.mjs": "97f13d5128d0cfd211e584247cbe962d3ff5abe1bbb7e511a2ce1011c6d78e0c",
+      "stow/worker.js": "1262145fea11a63bb0edc95c0a1652900849a5b6644246a9c1b1b3af99b240c2",
+      "scripts/workspace-check-machine.ts": "b708d061a3570ccbf11743c4f85a59f04db35d7b470ae6c62fa46bdeec22ce01",
+      "bench/hybrid/acceptance.json": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a"
+    }
+  },
+  "guestExport": {
+    "rawPath": "/private/tmp/aboiteau-vm-edit-fixture-ca76ff96-c10c-4bb2-a115-89578568a1de/evidence.json",
+    "sha256": "af2409eeffce0bdf309547e329ab7acce18b7948d1989ac94b101f8372ddc805",
+    "runs": [
+      {
+        "scenario": "workspace-edit-export",
+        "status": "completed",
+        "commandOutcome": "passed",
+        "qemuStopped": true,
+        "cleanupConfirmed": true
+      },
+      {
+        "scenario": "unsupported-symlink",
+        "status": "vm_error",
+        "commandOutcome": "guest_error",
+        "qemuStopped": true,
+        "cleanupConfirmed": true
+      }
+    ]
+  },
+  "previousPassingEpisode": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-writer.YiOnOk/result.json",
+      "sha256": "39328a1e45fbee7e8f81034400c10be4f58d77e73a3c1ea97c65637214324289"
+    },
+    "turnID": "turn_acfb4bf6-3089-421d-ab2f-7bea5bf2ea34",
+    "resultSHA256": "d62946e77e27db2d8dcddd61145e4c7eec252383d5d1b633861d8df52cd5d7c9"
+  },
+  "previousAckLossEpisode": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-writer.8APgVs/result.json",
+      "sha256": "a1188f4efed8715d1379c6c3a163a3aa21466e9ababcf6e06e0758a27864f12d"
+    },
+    "turnID": "turn_8d46ce54-a383-47d3-9a57-afcd68ef50b0"
+  },
+  "failedCommand": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-writer.CqPAoz/result.json",
+      "sha256": "be343372381e4e4775d5bc1fd397dd3bf32c51bad5e86f69fca6e76aaf42289a"
+    },
+    "reproduce": "HYBRID_WRITER_FAILURE=1 sh bench/hybrid/run-local.sh writer",
+    "workflow": {
+      "result": "passed",
+      "scope": "Local operator dispatch with one authenticated concurrent OpenCode editor",
+      "turnID": "turn_a52698b9-677d-4a4b-9791-de379e2a2e0c",
+      "sessionID": "ses_dc9dedda7ffe9ypAMTvjah4Jfy",
+      "accounting": "settled",
+      "modelCalls": 3,
+      "replayed": true,
+      "baseCommit": "8f85941eaf677eab8670b67acd4ea9c854f7840c",
+      "rootRevision": "85677607-478f-4d84-9b64-29453c3b176d",
+      "immutableInput": "5c35a36f-e6db-425c-b76a-57229da5f443",
+      "tree": "18277b2c1a5c416164bf54bc20af3e31243256a9",
+      "snapshotSHA256": "1b94c540a6ee1d582306490b8c56c74ce09774ced94106be95c25d874144effd",
+      "jobID": "4358ee6c-ac02-405b-9b04-9200210a9250",
+      "fence": 2,
+      "machine": {
+        "schemaVersion": 1,
+        "profile": "offline-qemu-arm64-v1",
+        "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+        "accelerator": "hvf",
+        "qemuSHA256": "65863db8b6ec93d8d0648ecd1e58ed722d5a53e859b928c4176e0987704776be",
+        "kernelSHA256": "c98649328185953bd1c21a562636de56cc91a569267d88f1540f2358c7c94f55",
+        "runnerSHA256": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70",
+        "guestInitSHA256": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+        "rootfsPreparerSHA256": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+        "rootfsSHA256": "23625d179071961f2df0f6f4fd26b9d9d24a8c8336c2d063d57b06acffcfdb46",
+        "initramfsSHA256": "f5663550db055e69c003de07e2cbc94a2419f8b18b4e8c98503f7a59aeba3200",
+        "identityHash": "5ab4ba3d47d7f1aecbeee39061eb09c9c9cdf896168e900fb9fb643e920b1f61"
+      },
+      "processStartedAt": "2026-12-02T09:41:10.092Z",
+      "processStoppedAt": "2026-12-02T09:41:27.665Z",
+      "vmStarts": 1,
+      "queued": {
+        "candidateRevision": "8f63666d-fec8-4a57-9d34-4c76038047d6",
+        "parentRevision": "5c35a36f-e6db-425c-b76a-57229da5f443",
+        "readOriginal": true,
+        "observedAt": 1796204473656
+      },
+      "editorReceipt": {
+        "status": "committed",
+        "revisionID": "8f63666d-fec8-4a57-9d34-4c76038047d6",
+        "parentRevision": "5c35a36f-e6db-425c-b76a-57229da5f443",
+        "writes": 0
+      },
+      "nativeStatus": "failed",
+      "nativeReceipt": {
+        "status": "failed",
+        "candidateRevision": "ca4ce54f-73b0-4b27-ae65-7017d251ddd2",
+        "parentRevision": "5c35a36f-e6db-425c-b76a-57229da5f443",
+        "headRevision": "5c35a36f-e6db-425c-b76a-57229da5f443",
+        "identitySHA256": "4c272a134c109c8d07cd317372795baaa305e289d9fb5f8dd51aa0e4b801990e"
+      },
+      "finalRevision": "8f63666d-fec8-4a57-9d34-4c76038047d6",
+      "failedChangesDiscarded": true,
+      "finalFiles": [
+        {
+          "path": "package.json",
+          "mode": 420,
+          "sha256": "e07841e9a34e31f4177272a9fb6680a125290b926236cc2d2a75796c3f6d8283"
+        },
+        {
+          "path": "src/cli.ts",
+          "mode": 420,
+          "sha256": "4ff994358b9a28d209d5821ea5a7c2c728e6a62b2013a05d5970a0b0218882d7"
+        },
+        {
+          "path": "src/index.ts",
+          "mode": 420,
+          "sha256": "24588ee69adcc38576120ff2d28a25485f217a8daf090cbcdc1d135046c4c1b1"
+        },
+        {
+          "path": "test/basic.test.ts",
+          "mode": 420,
+          "sha256": "432abc0b8b42d48082d103fd3049fbe29d0698d067a7378d7d5afecb9e14fc8c"
+        }
+      ],
+      "resultSHA256": "4c272a134c109c8d07cd317372795baaa305e289d9fb5f8dd51aa0e4b801990e",
+      "publicationAckDiscarded": true,
+      "headBeforeRecovery": "8f63666d-fec8-4a57-9d34-4c76038047d6",
+      "storageRestart": {
+        "previous": "8194c577-d393-474b-a3b5-f2be703c236c",
+        "next": "6e855499-bbc3-40f7-800f-077d73beabd7",
+        "sameQueuedReceipt": true,
+        "sameNativeFence": true
+      },
+      "recoveryMatchedOriginal": true,
+      "duplicateLaunchRejected": true,
+      "verifierSHA256": "c53b33fd3378b0db6705eaf1b45b4d681b26c7e55b2842dd6eb2e554bd122215",
+      "sourceSHA256": {
+        "bench/hybrid/harness/writer-program.ts": "78a50d8b9ee8d7c20c93aea1e782d8052b555ed61686d54ae278ef1725aa71bc",
+        "bench/hybrid/harness/writer-job.ts": "0d350a9b9d5e6948e3c926ac4509c425ec2180a947d173df86945753a0c34cb8",
+        "bench/hybrid/harness/writer-fixture.ts": "201ae6d2d8e1ceceb81866ecfbc8110d560dd72b8f6a2ec0895979956bf11200",
+        "bench/hybrid/harness/workspace-tools.ts": "7ce4278935f5b891b7253177026d2295180144f59e5d59299e0a10c662a0d5e9",
+        "bench/hybrid/harness/conversation-worker.ts": "6e3a2212bfb54f0ab64721687b463bb4a8af50dfd56f5d4b92826abe5b737225",
+        "bench/hybrid/vm/run.ts": "3806037afa92220eb7680a71fd450e317c41bba229bfb875d34da6bc4e64ac70",
+        "bench/hybrid/vm/guest-init.go": "03d39cf55c75c91869027cecf3b133e2d6c0ce766aff214a20dcc40432968ee2",
+        "bench/hybrid/vm/prepare.go": "102b1bb9b52dd6c165564ba73cd946530c1e2174199f2bdf159962297b9b8126",
+        "stow/workspace.mjs": "796f00975ec65c7e36cb706e48577c753b166fbabbdc547ee74a3ded2421fa2a",
+        "stow/workspace-core.mjs": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5",
+        "stow/workspace-format.mjs": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50",
+        "stow/workspace-writers.mjs": "70709de48fd3b834951d4eb9049b11c83715efb2dddd1e83d54fcafc50da9035",
+        "stow/workspace-api.mjs": "97f13d5128d0cfd211e584247cbe962d3ff5abe1bbb7e511a2ce1011c6d78e0c",
+        "stow/worker.js": "1262145fea11a63bb0edc95c0a1652900849a5b6644246a9c1b1b3af99b240c2",
+        "scripts/workspace-check-machine.ts": "b708d061a3570ccbf11743c4f85a59f04db35d7b470ae6c62fa46bdeec22ce01",
+        "bench/hybrid/acceptance.json": "115f97b3bfd4f94d814f889dc982c5880022bcf60ede1f6f6930b9c461312f2a"
+      }
+    },
+    "priorToStorageRestartFault": {
+      "rawReport": {
+        "path": "/private/tmp/aboiteau-hybrid-writer.iaXKmw/result.json",
+        "sha256": "2ba042b62de51d978ab37268f5380ff1d8f5720caa11e0f264db292263590335"
+      },
+      "turnID": "turn_86b2bf9e-7431-4c06-bb83-781f16c1f50b"
+    }
+  },
+  "priorToStorageRestartFault": {
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-writer.3jzo46/result.json",
+      "sha256": "36fbc8b2a4c0ffd494aca5743d250a872c4897882192467d13c7b634e35cce68"
+    },
+    "turnID": "turn_fc2daaac-c6c0-4e06-ac0e-7e9b9b128e91"
+  },
+  "postPublicWriterRegression": {
+    "date": "2026-12-02",
+    "rawReport": {
+      "path": "/private/tmp/aboiteau-hybrid-writer.OJJVWo/result.json",
+      "sha256": "253ec6a30abbbeaa85c9d59fb6b9f6d782b59c0a02afebfb5681ac11d5ebf65c"
+    },
+    "result": "passed",
+    "observed": {
+      "jobID": "f6e27059-437b-4b43-9352-ec8d517bac53",
+      "fence": 2,
+      "accelerator": "hvf",
+      "vmStarts": 1,
+      "processStartedAt": "2026-12-02T11:21:23.626Z",
+      "processStoppedAt": "2026-12-02T11:21:39.160Z",
+      "nativeStatus": "committed",
+      "retainedEditorConflict": true,
+      "publicationAckDiscarded": true,
+      "recoveryMatchedOriginal": true,
+      "storageRestartPreservedFenceAndQueue": true,
+      "duplicateLaunchRejected": true,
+      "accounting": "settled",
+      "modelCalls": 3,
+      "replayed": true
+    },
+    "stagedSourceSHA256VerifiedAgainstCurrent": {
+      "scripts/native-workspace-writer.ts": "a9eb0ce19c53f305a8d4ca069c96cbd42a33c78bb5d5157b1776eee3ea1e5156",
+      "src/native-writer-intent.ts": "603adfb8528112882ff92a65e2411d3d57bc0a3bbb320ef42ddc876d48e87318"
+    },
+    "note": "These helper files were staged and their bytes matched the current repository, but the legacy verifier's sourceSHA256 map did not list them."
+  }
+}

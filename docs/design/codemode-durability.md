@@ -1,15 +1,71 @@
 # CodeMode durability — what it changes here
 
-> **Design input, not a plan.** Sequencing and gates live in
-> [docs/roadmap.md](../roadmap.md) (queue row R0-24). This note records the
-> decisions the harness will have to make and the ones it must not re-litigate
-> when the upstream API reaches our pin.
+> Sequencing and gates live in the [master plan](../roadmap.md#hybrid-execution):
+> PORT-5b.2 owns bounded first-release recovery; R0-24 owns later interpreter
+> resume. This note records those boundaries and the historical experiment.
 
-Status: **upstream only; not reachable from this repo.** Verified locally on
-2026-11-21: `runtime/opencode/package.json` pins `@opencode/server` 2.2.5, the
-Worker pins `@opencode/client` 2.2.5, and `@opencode/codemode` is in neither
-package graph. Everything below about `Tool.idempotent` / `Tool.durable` comes
-from the upstream summary, not from reading the package here.
+**Current source status, reconciled 2026-12-01.** The runtime lockfile pins
+OpenCode server/core/CodeMode 2.4.2 and Psychoscript 0.3.0; the candidate image
+pins Bun 1.4.5. Installed `agents@0.34.1` contains `OpenCodeHarness`, while the
+application root still lacks its optional `@opencode/sdk` peer. Qualify an
+explicitly aligned SDK/plugin/runtime set before claiming an operating off-VM
+harness. The standalone 0.2.1 interpreter experiment below remains historical;
+it does not establish current server or 0.3.0 snapshot compatibility.
+[Container lockfile](../../runtime/opencode/bun.lock) ·
+[Container base](../../Dockerfile) ·
+[Current CodeMode source](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/codemode/src/codemode/tool-runtime.ts) ·
+[Hybrid source review](../evidence/hybrid-execution-source-review-2026-12-01.md).
+
+**Server boundary.** The 2.4.2 CodeMode library exposes program/suspend/resume,
+stable host-call keys and durable tool handles. Its normal OpenCode tool path
+still invokes `runtime.execute()`; the inspected path does not persist/resume
+the program snapshot. Session restart notices and model-loop continuation do
+not establish interpreter restoration. R0-24 therefore still needs a supported
+server integration proof before claiming full resume, but that proof does not
+block bounded first-release recovery. Reuse OpenCode's path first; Cloudflare's separately
+implemented Code Mode is not an automatic substitute or another journal to nest.
+[Pinned tool execution](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/codemode/tool.ts) ·
+[SDK workerd host](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/sdk/src/workerd.ts).
+
+**Delivery target.** The [master plan's hybrid handoffs](../roadmap.md#hybrid-execution)
+keep the model/tool loop outside the task VM, Stow independently durable and
+native execution available as a scoped job. On December 2 a local public turn
+committed a Stow edit, restarted the OpenCode host between bounded programs,
+then ran a granted check in one dedicated VM. A separate run recovered the
+original job receipt after a lost acknowledgement with zero additional VM
+starts. Both verified the same frozen Git tree. The remaining release gates
+and interpreter resume work are tracked in the master plan.
+[Local workflow and recovery receipts](../evidence/hybrid-mixed-2026-12-02.json).
+
+## First release — bounded programs and durable receipts
+
+The user selected this boundary on 2026-12-01. Keep programs bounded by declared
+CPU/time/output limits, record their attempt identity, and persist tool-effect
+intents before dispatch and receipts after acknowledgement. Persist native-job
+intent/handle and workspace base/result revisions independently of the interpreter.
+Do not assume the upstream library's call key already reaches every production
+tool: PORT-5b.2 must prove that propagation or supply it at the trusted boundary.
+
+After loss, recover the same session/turn and reconcile outstanding calls to
+committed, not-started, failed or unknown. Acknowledged effects stay acknowledged.
+An unknown result needs lookup or explicit reconciliation before another mutation;
+blind replay is not recovery. Show the last confirmed boundary and any partial
+multi-file edits. Resume work only from a declared safe boundary, with ordinary
+permission checks and the existing usage owner. This may require an explicit
+recovery action rather than reconstructing an interrupted program's locals.
+
+Approval waits preserve the pending call/attempt and grant scope. After a restart,
+reattach to that intent and check its current status; never reissue an uncertain
+effect because approval was granted. An adapter that cannot establish a safe
+continuation must expose the recovery outcome instead of rerunning the program.
+
+Test replacement between programs, interruption during a call/approval wait,
+and loss after commit before acknowledgement. Add a durable native-job handle
+that is discoverable after harness replacement. Confirm bounded wakes, no
+duplicate effects or prompt submissions, and one workspace/usage authority.
+This boundary is required for the first hybrid shipment. The snapshot decisions
+below describe the later R0-24 enhancement unless they concern independently
+durable job ownership, fencing or bounded recovery, which apply immediately.
 
 ## The upstream shape
 
@@ -21,12 +77,31 @@ lands:
 | Category | Suspended mid-call | Resumed |
 |---|---|---|
 | plain | suspend refused | — |
-| `Tool.idempotent` | call interrupted | re-executed under the same key, not double-counted |
-| `Tool.durable({ start, wait, cancel })` | job outlives the suspend | `wait` reconnects by handle; `cancel` only on a real abort |
+| `Tool.idempotent` | call interrupted | re-executed under the same key. The host must deduplicate the effect. |
+| `Tool.durable({ start, wait, cancel })` | job outlives the suspend after `start` returns a handle | `wait` reconnects by handle. `cancel` handles abort or program exit with work still outstanding. |
 
-This is journal-and-replay, not engine snapshotting. That is the only version
-available to us: a Cloudflare container cannot be frozen, so "snapshot the
-interpreter" was never on the table.
+Psychoscript serializes the interpreter state as bytes. The host owns the
+journal for external calls and must reattach durable jobs using their handles.
+[Psychoscript suspend and resume](https://github.com/anomalyco/psychoscript#suspend-and-resume).
+
+### Local interpreter experiment
+
+The probe used the published Psychoscript 0.2.1 tarball on macOS arm64 with
+Bun 1.4.4 and Node 26.3.1. It saved a 6,336-byte snapshot after an acknowledged
+host write, a second write with its acknowledgement withheld, and a durable
+job waiting on a stored handle. Each capture process exited before the resume
+process opened the snapshot and a separate on-disk host ledger.
+
+| Case | Observed |
+|---|---|
+| Bun → Bun, Node → Node, Bun → Node | All three resumed to completion. The acknowledged write ran once. The in-flight write ran twice with the same key and the host ledger applied it once. The durable job started once, waited twice on the same handle, and received no cancel. |
+| Resume a 0.2.1 snapshot on 0.3.0 | `SnapshotError` before any synthetic host effect. |
+| Suspend during a plain in-flight call | `SuspendError`. Releasing the call let the original process finish. |
+| Abort during a durable wait | The program rejected with `AbortError` and the job's cancel handler ran once. |
+
+The experiment used a deliberate suspend, a process restart and synthetic
+host calls. Aboiteau's OpenCode server, native image, checkpoint restoration,
+and hosted Work lifecycle remain unverified for R0-24.
 
 ## The harness already has this split — for a different unit of work
 
@@ -36,34 +111,41 @@ interpreter" was never on the table.
 | idempotent tool | lifecycle job: bounded retry fenced by `epoch` + `claimID` (`handoff`, `src/conversation/scheduler.ts`) |
 | durable tool | checkpoint in R2 plus the lease that holds the slot (`src/conversation/checkpoints.ts`, `lease.ts`) |
 
-The mapping is close enough that adoption is mostly naming and three decisions.
+These components give R0-24 existing places to enforce admission, recovery and
+accounting. The server must expose the suspended run and its resume hook.
 
 ## Decision 1 — a suspend is not a stop
 
-Every change this week made `container:idle` **more** willing to stop a
-container. A suspended program needs the opposite, and must be distinguishable
-from both states we already have:
+The current native controller keeps active work alive and can close a stalled
+turn while retaining its accounting hold. The hybrid must distinguish execution
+needs from interpreter and accounting state:
 
-| State | Meaning | Container |
+| State | Meaning | Native executor requirement |
 |---|---|---|
-| dispatched / running | provider work in flight | stays up (`ineligibleReason` → `not_idle_<phase>`) |
-| closed (`closedTurn`) | cannot finish; operator decides the reservation | closes (`idle-close.ts`) |
-| **suspended** | paused on purpose, will resume | **stays up**, and is not an idle candidate |
+| Current dispatched native turn | Provider/process state still belongs to the existing container path | Retain current idle-close behavior until the new ownership/recovery path is qualified. |
+| Closed (`closedTurn`) | Operator must reconcile accounting | Hold alone does not retain the executor; existing close rules apply. |
+| Off-VM interpreter suspended on an independently durable handle | Snapshot and job handle survive harness replacement | No VM merely for the interpreter; reattach by handle with matching contracts and a bounded wake. |
+| Suspended run with a live native job/process | Actual native work or required local state still exists | Retain the owning executor until confirmed stop/publication or an explicit unsaved-work disposition. |
 
-Consequence: a suspended run needs its own marker with its own eligibility rule.
-Reusing `closedTurn` would be wrong — it authorises the close.
+Persist suspension and job/runtime ownership separately. Do not reuse
+`closedTurn`, and do not release today's native container merely because the
+library can serialize an interpreter. The earlier blanket proposal to retain a
+container for every suspended program is superseded by verified job ownership.
 
-## Decision 2 — snapshot identity is image identity
+## Decision 2 — snapshot compatibility and runtime ownership
 
 A snapshot is only valid on the same interpreter build. The repo already pins the
 image digest and `@opencode/server` version, and `ConversationImages.clearSnapshot()`
 is the precedent for invalidating state when the runtime changes.
 
-A resume key must therefore carry at least: **image digest + `@opencode/server`
-version + `runtimeGeneration`**. A repin PR that changes any of them invalidates
-snapshots instead of resuming a program into a mismatched interpreter. Today's
-`runtimeGeneration` is per-instance, so this is a new, independent key — not a
-reuse of the generation fence.
+A snapshot record must bind the conversation, turn, session/run ID, workspace
+revision, host artifact, server and interpreter builds, and host tool contract.
+Include a native image/job identity when a native capability is outstanding;
+an off-VM run need not invent a container image. Record the original
+`runtimeGeneration` for provenance. Claim resume authority against the current
+generation so a replacement process running the same build can resume and a
+stale process cannot claim the run. Apply an explicit recovery outcome when a
+repin makes a snapshot incompatible.
 
 ## Decision 3 — a durable wait is patient, not stalled
 
@@ -78,8 +160,10 @@ the programs this feature exists to preserve. The timeout classification that
 feeds it (`staleAction` → `"timeout"`, `src/lifecycle.ts`) has the same problem:
 it judges by `runStartedAt` age alone.
 
-So: a turn blocked in `wait` must report that fact in persistent state, and both
-the ceiling and the timeout classification must read it.
+A turn blocked in `wait` must persist a verified job handle and a recovery
+deadline. Use those fields in the stall and timeout checks. A scheduled wake
+must recheck job ownership and enter a terminal recovery state if its bound is
+exhausted.
 
 ## Acceptance criteria, taken from this week's failures
 
@@ -96,24 +180,31 @@ implementation has the same shapes and must pass all four:
 4. **Polling forever.** Every "keep checking in case it appears" loop needs a
    ceiling and a terminal state (#116).
 
-## Open questions, to answer when the API lands
+## Open integration questions
 
 - Where snapshots live: DO storage or R2. R2 already holds checkpoints and is
   portable across instances; DO storage is per-object and simpler.
-- Whether `wait` needs the *same* container instance or only a reachable handle.
-  The lease model assumes the latter is possible.
-- Whether our public `idempotencyKey` (`MessageRequest`, validated in
-  `src/index.ts`) should adopt the `<runId>:<callId>` shape or stay opaque.
+- Which jobs require a live native process versus an independently reachable
+  durable handle. Prove each lifetime rather than infer it from a lease.
+- How each supported host effect persists or forwards the stable call key and
+  reconciles a lost acknowledgement. Public turn submission and host calls
+  have separate identities.
 - What a suspend means for an in-flight SSE reader
   (`ConversationTurnExecution.runStream`): today only `recycle` fences one.
-- Where a durable program keeps its own fence. `ConversationState` has no shape
-  version, and the file sits at its size ceiling, so a resumed run that needs
-  persisted state must first extract the record type (or the version has nowhere
-  to live). Do that before the first semantic change, not after.
+- Where the server exposes the suspended program record and how it maps that
+  run to Aboiteau's versioned `ConversationState` and lifecycle job claim.
 
-## Trigger for implementation
+## Implementation order
 
-When `@opencode/server` at a newer pin exposes the API: bump the pin (three
-places — image digest, `runtime/opencode` packages, `@opencode/client`), then add
-the suspended state, the snapshot key, and the durable-wait exemption in that
-order, each with a regression of the criterion it protects.
+Follow PORT-5b.1/4a/5b.2 in the master plan. Align the current harness packages
+in a disposable candidate, qualify independently durable workspace access, then
+prove bounded programs and effect/job recovery with synthetic tools using the
+production permission/accounting seams. This is the first-release path; it does
+not wait for a snapshot API to be integrated into the server.
+
+For later R0-24 work, exercise a supported current OpenCode server hook on a
+disposable build. Prove that it exposes a suspended run and resumes it after
+process replacement on a matching build, with an acknowledged external effect
+and a reattached job. Only then add the suspended-state marker and fenced
+snapshot record and qualify the corresponding package/image repin. Retain the
+bounded recovery path for missing or incompatible snapshots.

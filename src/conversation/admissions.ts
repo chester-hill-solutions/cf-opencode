@@ -1,6 +1,7 @@
-import { ConversationStore, type BudgetReservation, type ConversationPhase, type ConversationState, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
+import { ConversationStore, type KeyValueStorage, type BudgetReservation, type ConversationPhase, type ConversationState, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
 import type { ConversationBudgetReservations } from "./budget-reservations"
-import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
+import type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
+import { mutateConversation, type ConversationMutation, type ConversationTransactionStorage } from "./mutation"
 import type { HarnessSettings } from "../settings"
 import type { ConversationEvent } from "../events"
 import { nextBudgetReset } from "../budget"
@@ -47,11 +48,24 @@ function errorMessage(error: unknown): string {
   try { return JSON.stringify(error) } catch { return String(error) }
 }
 
+/** Immediate provider failures still belong to the durable pre-prompt dispatch time. */
+function dispatchedStartTime(state: ConversationState): number {
+  const startedAt = state.runStartedAt
+  if (state.budgetReservation?.dispatched && typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0) return startedAt
+  return Date.now()
+}
+
+export interface AdmissionJobs {
+  schedule(kind: ConversationJobKind, at: number, payload?: Omit<ConversationJobPayload, "epoch" | "dueAt">): Promise<void>
+}
+
+type AdmissionMutation = ConversationMutation<AdmissionJobs>
+
 export interface ConversationAdmissionsOptions {
   conversationID?: string
   queueLimit?: number
   telemetry?: ConversationTelemetrySink
-  storage: DurableObjectStorage
+  storage: ConversationTransactionStorage
   store: ConversationStore
   budgetReservations: ConversationBudgetReservations
   session: {
@@ -71,10 +85,8 @@ export interface ConversationAdmissionsOptions {
     pendingUpgrade(): Promise<boolean>
     pendingMaintenance?(): Promise<boolean>
   }
-  jobs: {
-    schedule(kind: ConversationJobKind, at: number, payload?: Omit<ConversationJobPayload, "epoch" | "dueAt">): Promise<void>
-  }
-  prompt(sessionID: string, text: string): Promise<void>
+  jobs(storage: KeyValueStorage): AdmissionJobs
+  prompt(sessionID: string, text: string, operationID: string): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
@@ -90,7 +102,11 @@ export class ConversationAdmissions {
   private admissionTail: Promise<unknown> = Promise.resolve()
   private admitting = false
 
-  constructor(private readonly options: ConversationAdmissionsOptions) {}
+  private readonly host: AdmissionMutation
+
+  constructor(private readonly options: ConversationAdmissionsOptions) {
+    this.host = { store: options.store, storage: options.storage, jobs: options.jobs(options.storage) }
+  }
 
   private emitLifecycle(input: Parameters<typeof emitConversationTelemetry>[0]): void {
     emitConversationTelemetry({ ...input, conversationID: this.options.conversationID }, this.options.telemetry)
@@ -115,18 +131,18 @@ export class ConversationAdmissions {
       (state.queue?.length ?? 0) > 0 || isBusyPhase(state.phase)
   }
 
-  claim(accept?: () => Promise<boolean>): Promise<boolean> {
+  claim(accept?: (scope: AdmissionMutation) => Promise<boolean>): Promise<boolean> {
     return this.withLock(async () => {
       let claimed = false
       try {
-        claimed = await this.options.storage.transaction(async () => {
-          const state = await this.options.store.get()
+        claimed = await mutateConversation(this.options, async scope => {
+          const state = await scope.store.get()
           if (await this.claimBlocked(state)) return false
-          if (accept && !await accept()) return false
+          if (accept && !await accept(scope)) return false
           const admissionID = crypto.randomUUID()
           const admissionStartedAt = Date.now()
-          await this.options.store.patch({ phase: "admitting", admissionID, admissionStartedAt })
-          await this.options.jobs.schedule("recovery:wake", admissionStartedAt + POLL_MS, {
+          await scope.store.patch({ phase: "admitting", admissionID, admissionStartedAt })
+          await scope.jobs.schedule("recovery:wake", admissionStartedAt + POLL_MS, {
             admissionID,
             reason: "inflight-admission-recovery",
           })
@@ -147,7 +163,7 @@ export class ConversationAdmissions {
     let outcome: QueueAdmissionOutcome
     try {
       outcome = await this.withLock(() =>
-        this.options.storage.transaction(() => this.enqueueOwned(text, slack, options)))
+        mutateConversation(this.options, scope => this.enqueueOwned(text, slack, options, scope)))
     } catch (error) {
       console.warn("queue admission was not persisted", { error: errorMessage(error) })
       return { kind: "unavailable", message: errorMessage(error) }
@@ -156,7 +172,7 @@ export class ConversationAdmissions {
   }
 
   /** Caller holds the admission lock and transaction through its own receipt write. */
-  async enqueueOwned(text: string, slack: SlackTarget | undefined, options: EnqueueOptions): Promise<QueueAdmissionOutcome> {
+  async enqueueOwned(text: string, slack: SlackTarget | undefined, options: EnqueueOptions, scope = this.host): Promise<QueueAdmissionOutcome> {
     if (this.options.recovery.active()) return { kind: "unavailable", message: "conversation recovery is active" }
     if (await this.options.recovery.pendingUpgrade()) return { kind: "unavailable", message: "runtime upgrade is pending" }
     const plan = { nextAttemptAt: Date.now() + 5000, queueLimit: queueCapacity(this.options.queueLimit) }
@@ -172,7 +188,7 @@ export class ConversationAdmissions {
       attempts: 0,
       nextAttemptAt: plan.nextAttemptAt,
     }
-    return this.persistEnqueue(entry, options, plan)
+    return this.persistEnqueue(entry, options, plan, scope)
   }
 
   /** One admission decision, inside the caller's serialized transaction. */
@@ -180,24 +196,26 @@ export class ConversationAdmissions {
     entry: QueuedMessage,
     options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord },
     plan: EnqueuePlan,
+    scope: AdmissionMutation,
   ): Promise<QueueAdmissionOutcome> {
-    const blocked = await this.blocked(options, plan)
+    const blocked = await this.blocked(options, plan, scope.store)
     if (blocked) return blocked
-    const waiting = await this.waiting(options, plan)
+    const waiting = await this.waiting(options, plan, scope.store)
     if (waiting) return waiting
-    return this.beginAndEnqueue(entry, options, plan)
+    return this.beginAndEnqueue(entry, options, plan, scope)
   }
 
   /** Refusals that outrank a new entry: maintenance, or a replace mid-admission. */
   private async blocked(
     options: { replace?: boolean },
     plan: EnqueuePlan,
+    store: ConversationStore,
   ): Promise<QueueAdmissionOutcome | undefined> {
     if (await this.options.recovery.pendingMaintenance?.()) {
       return { kind: "unavailable", message: "workspace maintenance is pending" }
     }
     if (options.replace && this.admitting) {
-      const state = await this.options.store.get()
+      const state = await store.get()
       return { kind: "admission_in_progress", depth: state.queue?.length ?? 0, limit: plan.queueLimit }
     }
     return undefined
@@ -207,26 +225,28 @@ export class ConversationAdmissions {
   private async waiting(
     options: { idempotencyKey?: string; turn?: TurnRecord },
     plan: EnqueuePlan,
+    store: ConversationStore,
   ): Promise<QueueAdmissionOutcome | undefined> {
     if (!options.idempotencyKey) return undefined
-    return waitingKey(await this.options.store.get(), options.idempotencyKey, plan.queueLimit, options.turn?.digest)
+    return waitingKey(await store.get(), options.idempotencyKey, plan.queueLimit, options.turn?.digest)
   }
 
   private async beginAndEnqueue(
     entry: QueuedMessage,
     options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord },
     plan: EnqueuePlan,
+    scope: AdmissionMutation,
   ): Promise<QueueAdmissionOutcome> {
-    if (!options.turn) return this.storeEntry(entry, options, plan)
-    const begun = await this.options.store.beginTurn(
+    if (!options.turn) return this.storeEntry(entry, options, plan, scope)
+    const begun = await scope.store.beginTurn(
       { ...options.turn, queueID: entry.id },
       { key: options.idempotencyKey },
     )
     if (begun.kind !== "created") return begun
-    const result = await this.storeEntry(entry, options, plan)
+    const result = await this.storeEntry(entry, options, plan, scope)
     if (result.kind !== "enqueued") {
       // Nothing was queued, so the turn and its key must stay reusable.
-      await this.options.store.abandonTurn(options.turn.id, options.idempotencyKey)
+      await scope.store.abandonTurn(options.turn.id, options.idempotencyKey)
       return result
     }
     return { ...result, turn: begun.turn }
@@ -236,10 +256,11 @@ export class ConversationAdmissions {
     entry: QueuedMessage,
     options: { replace?: boolean },
     plan: EnqueuePlan,
+    scope: AdmissionMutation,
   ): Promise<QueueAdmissionOutcome> {
-    const result = await this.options.store.enqueue(entry, plan.queueLimit, options.replace)
+    const result = await scope.store.enqueue(entry, plan.queueLimit, options.replace)
     if (result.kind !== "enqueued" || result.position !== 1) return result
-    await this.options.jobs.schedule("admission:retry", plan.nextAttemptAt, {
+    await scope.jobs.schedule("admission:retry", plan.nextAttemptAt, {
       queueID: entry.id,
       reason: options.replace ? "queued-admission-replaced" : "queued-admission",
     })
@@ -287,23 +308,22 @@ export class ConversationAdmissions {
     updates: Partial<QueuedMessage> = {},
     reason: string,
   ): Promise<void> {
-    await this.options.storage.transaction(async () => {
-      const updated = await this.options.store.updateQueueHead(queued.id, { ...updates, nextAttemptAt: retryAt })
-      const state = await this.options.store.get()
-      if (!updated || state.queue?.[0]?.id !== queued.id) return
-      await this.options.store.advance("queued")
-      await this.options.jobs.schedule("admission:retry", retryAt, { queueID: queued.id, reason })
+    await mutateConversation(this.options, async ({ store, jobs }) => {
+      const updated = await store.updateQueueHead(queued.id, { ...updates, nextAttemptAt: retryAt })
+      if (!updated) return
+      await store.advance("queued")
+      await jobs.schedule("admission:retry", retryAt, { queueID: queued.id, reason })
     })
   }
 
-  private async wakeQueueHead(reason: string): Promise<void> {
-    const head = (await this.options.store.get()).queue?.[0]
+  private async wakeQueueHead(reason: string, scope: AdmissionMutation): Promise<void> {
+    const head = (await scope.store.get()).queue?.[0]
     if (!head) return
-    await this.options.jobs.schedule("admission:retry", Math.max(head.nextAttemptAt ?? 0, Date.now()), { queueID: head.id, reason })
+    await scope.jobs.schedule("admission:retry", Math.max(head.nextAttemptAt ?? 0, Date.now()), { queueID: head.id, reason })
   }
 
   private scheduleCurrentQueueHead(reason: string): Promise<void> {
-    return this.options.storage.transaction(() => this.wakeQueueHead(reason))
+    return mutateConversation(this.options, scope => this.wakeQueueHead(reason, scope))
   }
 
   async drainQueue(): Promise<boolean> {
@@ -341,12 +361,12 @@ export class ConversationAdmissions {
       await this.scheduleQueuedRetry(queued, Date.now() + 30_000, { lastError: "waiting for budget ownership to clear" }, "automation-release-retry")
       return false
     }
-    await this.withLock(() => this.options.storage.transaction(async () => {
-      if (!await this.options.store.removeQueueHead(queued.id)) return
-      if (queued.turnID) await this.options.store.transitionTurn(queued.turnID, { state: "failed", finishedAt: Date.now() })
-      await this.options.store.advance((await this.options.store.get()).queue?.length ? "queued" : "idle")
+    await this.withLock(() => mutateConversation(this.options, async scope => {
+      if (!await scope.store.removeQueueHead(queued.id)) return
+      if (queued.turnID) await scope.store.transitionTurn(queued.turnID, { state: "failed", finishedAt: Date.now() })
+      await scope.store.advance((await scope.store.get()).queue?.length ? "queued" : "idle")
       await this.options.automation?.blockOwned(owner.runID, reason)
-      await this.wakeQueueHead("queued-after-automation-block")
+      await this.wakeQueueHead("queued-after-automation-block", scope)
     }))
     return false
   }
@@ -403,9 +423,9 @@ export class ConversationAdmissions {
   private async blockQueuedRevision(queued: QueuedMessage, code: WorkspaceRevisionBlock): Promise<boolean> {
     const removed = await this.withLock(async () => {
       await this.releaseRevisionHold(queued)
-      return this.options.storage.transaction(async () => {
-        const blocked = await this.options.store.blockQueuedRevision(queued.id, code)
-        if (blocked) await this.wakeQueueHead("queued-after-revision-block")
+      return mutateConversation(this.options, async scope => {
+        const blocked = await scope.store.blockQueuedRevision(queued.id, code)
+        if (blocked) await this.wakeQueueHead("queued-after-revision-block", scope)
         return blocked
       })
     })
@@ -444,9 +464,9 @@ export class ConversationAdmissions {
   }
 
   private async finishFailedQueueHead(queued: QueuedMessage, error: unknown, attempts: number, reason: AdmissionFailure): Promise<false> {
-    await this.withLock(() => this.options.storage.transaction(async () => {
-      if (await this.options.store.failQueueHead(queued.id, errorMessage(error), reason)) {
-        await this.wakeQueueHead(reason === "model_unavailable" ? "queued-after-model-unavailable" : "queued-after-retry-limit")
+    await this.withLock(() => mutateConversation(this.options, async scope => {
+      if (await scope.store.failQueueHead(queued.id, errorMessage(error), reason)) {
+        await this.wakeQueueHead(reason === "model_unavailable" ? "queued-after-model-unavailable" : "queued-after-retry-limit", scope)
       }
     }))
     void this.options.delivery.count("queue.failed")
@@ -532,7 +552,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text)
+      await this.options.prompt(sessionID, queued.text, reservation.reservationID)
     } catch (error) {
       this.admitting = false
       await this.recordAccepted(baseline, "ambiguous")
@@ -578,7 +598,7 @@ export class ConversationAdmissions {
       this.emitLifecycle({ event: "turn.start.failed", result: "failed", reasonCode: "bookkeeping_failed" })
       await this.options.store.patch({ phase: "running", turnBaseline: baseline, lastReply: undefined, lastSlackReply: undefined }).catch(() => {})
       const state = await this.options.store.get().catch(() => undefined)
-      await this.options.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
+      await this.host.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
         reservationID: state?.budgetReservation?.reservationID,
         reservationDate: state?.budgetReservation?.date,
         sessionID: state?.sessionID,
@@ -604,7 +624,7 @@ export class ConversationAdmissions {
       await this.options.store.patch({ phase: "running" }).catch(() => {})
     }
     const state = await this.options.store.get()
-    if (scheduleRecovery) await this.options.jobs.schedule("recovery:wake", Date.now() + POLL_MS, {
+    if (scheduleRecovery) await this.host.jobs.schedule("recovery:wake", Date.now() + POLL_MS, {
       reservationID: state.budgetReservation?.reservationID,
       reservationDate: state.budgetReservation?.date,
       sessionID: state.sessionID,
@@ -614,13 +634,10 @@ export class ConversationAdmissions {
 
   async startRun(turnBaseline?: string): Promise<void> {
     this.admitting = false
-    const current = await this.options.store.get()
-    const dispatchedAt = current.budgetReservation?.dispatched === true &&
-      typeof current.runStartedAt === "number" && Number.isFinite(current.runStartedAt) && current.runStartedAt > 0
-      ? current.runStartedAt
-      : Date.now()
-    await this.options.storage.transaction(async () => {
-      await this.options.store.patch({
+    await mutateConversation(this.options, async ({ store, jobs }) => {
+      const current = await store.get()
+      const dispatchedAt = dispatchedStartTime(current)
+      await store.patch({
         lastReply: undefined,
         lastSlackReply: undefined,
         // Keep the pre-provider durable dispatch time so immediate provider
@@ -632,18 +649,20 @@ export class ConversationAdmissions {
         turnCompletion: undefined,
         turnRetry: undefined,
       })
-      if (!(await this.options.store.advance("running"))) {
-        await this.options.store.patch({ phase: "running" })
+      if (!(await store.advance("running"))) {
+        await store.patch({ phase: "running" })
       }
       if (current.turnID) {
-        await this.options.store.transitionTurn(current.turnID, {
+        await store.transitionTurn(current.turnID, {
           state: "running",
           startedAt: current.runStartedAt ?? dispatchedAt,
           ...(current.sessionID ? { sessionID: current.sessionID } : {}),
         })
       }
-      await this.options.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
-        sessionID: (await this.options.store.get()).sessionID,
+      await jobs.schedule("turn:observe", Date.now() + POLL_MS, {
+        sessionID: current.sessionID,
+        reservationID: current.budgetReservation?.reservationID,
+        reservationDate: current.budgetReservation?.date,
         reason: "turn-started",
       })
     })

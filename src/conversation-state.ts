@@ -6,7 +6,7 @@
  * type or a pure transition rule; importing it from `state.ts` keeps working.
  */
 
-import type { WorkspaceRepositoryBinding } from "./workspace-repository"
+import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
 import type { CheckpointFailure, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
 
@@ -140,6 +140,8 @@ export interface ConversationState {
   stateVersion?: typeof STATE_VERSION
   /** Opt-in immutable task identity; global defaults never overwrite it. */
   workspaceRepository?: WorkspaceRepositoryBinding
+  /** Verified Stow root for the selected Git binding, recorded before dispatch. */
+  workspaceRepositoryImport?: WorkspaceRepositoryImportIdentity
   /** Lifecycle phase; absent means "idle" for conversations from older builds. */
   phase?: ConversationPhase
   /** When the current run was admitted, for turn-duration metrics. */

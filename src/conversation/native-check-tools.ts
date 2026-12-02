@@ -1,0 +1,69 @@
+import { CHECK_UUID } from "../workspace-check-dispatch"
+
+export interface ScopedTool {
+  name: string
+  description: string
+  options: { codemode: true }
+  input: Record<string, unknown>
+  execute(input: unknown, context: unknown): Promise<{ content: string }>
+}
+export interface ScopedToolPlugin {
+  id: string
+  setup(context: { tool: { transform(register: (tools: { add(tool: ScopedTool): void }) => void): Promise<void> } }): Promise<void>
+}
+
+function identifier(value: unknown) {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(value)) throw new Error("Missing OpenCode tool identity")
+  return value
+}
+
+export function openCodeToolIdentity(context: unknown) {
+  if (!context || typeof context !== "object") throw new Error("Missing OpenCode tool context")
+  const { sessionID, messageID, id } = context as Record<string, unknown>
+  return { sessionID: identifier(sessionID), messageID: identifier(messageID), callID: identifier(id) }
+}
+
+function inputID(input: unknown, key: string) {
+  if (!input || typeof input !== "object" || Object.keys(input).length !== 1 || !Object.hasOwn(input, key)) throw new Error("Invalid native check arguments")
+  const id = (input as Record<string, unknown>)[key]
+  if (typeof id !== "string" || !CHECK_UUID.test(id)) throw new Error("Invalid native check identity")
+  return id
+}
+
+type ToolCall = ReturnType<typeof openCodeToolIdentity>
+interface JobPort {
+  start(revisionID: string, call: ToolCall): Promise<unknown>
+  wait(requestID: string, sessionID: string): Promise<unknown>
+}
+
+/** Expose only the server-granted command and an operation-scoped receipt handle to CodeMode. */
+export function nativeCheckTools(port: () => JobPort, onError?: (error: unknown) => Promise<void>): ScopedToolPlugin {
+  return nativeJobTools(port, onError, false)
+}
+
+export function nativeWriterTools(port: () => JobPort, onError?: (error: unknown) => Promise<void>): ScopedToolPlugin {
+  return nativeJobTools(port, onError, true)
+}
+
+function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promise<void>) | undefined, writer: boolean): ScopedToolPlugin {
+  function tool(name: string, key: string, description: string, run: (id: string, call: ToolCall) => Promise<unknown>): ScopedTool {
+    return { name, description, options: { codemode: true },
+      input: { type: "object", properties: { [key]: { type: "string" } }, required: [key], additionalProperties: false },
+      async execute(input, context) {
+        try { return { content: JSON.stringify(await run(inputID(input, key), openCodeToolIdentity(context))) } }
+        catch (error) { await onError?.(error); throw error }
+      },
+    }
+  }
+  const prefix = writer ? "native_writer" : "native_check"
+  return { id: writer ? "aboiteau.native-writer" : "aboiteau.native-check", async setup(context) {
+    await context.tool.transform(tools => {
+      tools.add(tool(prefix + "_start", "revisionID", writer
+        ? "Request the authorized native job for this immutable revision. Only the operator-granted paths may change."
+        : "Request the granted check for this immutable workspace revision.",
+        (id, call) => port().start(id, call)))
+      tools.add(tool(prefix + "_result", "requestID", "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
+        (id, call) => port().wait(id, call.sessionID)))
+    })
+  } }
+}

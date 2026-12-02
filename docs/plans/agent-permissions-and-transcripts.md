@@ -1,6 +1,18 @@
 # Agent permissions and research transcripts
 
-Status: proposed, 2026-11-17. Motivated by running a daily research agent
+> **Historical proposal, 2026-11-17.** The [master plan](../roadmap.md#dispatch-friction) owns permission and retained-output work. The opening observations describe the deployment at the time of the proposal.
+
+**Reconciled 2026-12-01.** Neutral questions/answers and retained turn replies
+now exist. The immediate browser gap is omitted advertised scoped decisions
+(E20), not a missing permission endpoint. Extend the existing grants and caller
+contract under the [master plan's immediate work packets](../roadmap.md#immediate-work-packets).
+The wider presets, auto-approval window, fail-fast behavior and transcript export
+below remain historical proposals; they are not newly scheduled requirements.
+Broader authority belongs to R1-4b/f and sensitive trace capture/export to the
+owned-trace work. Preserve the credential boundary and existing stop/settlement
+semantics.
+
+Motivated by running a daily research agent
 (the parliament-facts ballot) against this instance over HTTP, with no Slack
 target and no human watching.
 

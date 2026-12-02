@@ -23,14 +23,17 @@ export interface WorkspaceCheckExecution {
   cleanupReconciledAt: number | null
   logs: { key: string; sha256: string } | null
   notification: { status: "not_requested" | "pending" | "delivered"; attempts: number; nextAttemptAt: number }
+  /** Pinned at queue time; absent legacy rows normalize to null. */
+  machineIdentitySHA256?: string | null
+  machinePlatform?: "linux/amd64" | "linux/arm64" | null
 }
 export class WorkspaceCheckDispatchError extends Error {
   constructor() { super("Check collector metadata is invalid."); this.name = "WorkspaceCheckDispatchError" }
 }
-function fields(value: unknown, keys: string[]): Record<string, unknown> {
+function fields(value: unknown, keys: string[], optional: string[] = []): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new WorkspaceCheckDispatchError()
   const body = value as Record<string, unknown>
-  if (Object.keys(body).length !== keys.length || keys.some(key => !Object.hasOwn(body, key))) throw new WorkspaceCheckDispatchError()
+  if (keys.some(key => !Object.hasOwn(body, key)) || Object.keys(body).some(key => !keys.includes(key) && !optional.includes(key))) throw new WorkspaceCheckDispatchError()
   return body
 }
 function id(value: unknown): string { if (typeof value !== "string" || !CHECK_UUID.test(value)) throw new WorkspaceCheckDispatchError(); return value }
@@ -55,7 +58,8 @@ export function parseWorkspaceCheckCollectorCompletion(value: unknown): Workspac
   return { collectorID: id(body.collectorID), claimRequestID: id(body.claimRequestID), attemptID: id(body.attemptID), receipt: parseWorkspaceCheckLocalReceipt(body.receipt), logs: { stdoutBase64: logs.stdoutBase64 as string, stderrBase64: logs.stderrBase64 as string } }
 }
 export function parseWorkspaceCheckExecution(value: unknown): WorkspaceCheckExecution {
-  const body = fields(value, ["schemaVersion", "requestID", "status", "queuedAt", "target", "attempt", "receipt", "completedAt", "completionSHA256", "cleanupReconciledAt", "logs", "notification"])
+  const required = ["schemaVersion", "requestID", "status", "queuedAt", "target", "attempt", "receipt", "completedAt", "completionSHA256", "cleanupReconciledAt", "logs", "notification"]
+  const body = fields(value, required, ["machineIdentitySHA256", "machinePlatform"])
   if (body.schemaVersion !== 1 || !["queued", "claimed", "completed"].includes(String(body.status)) || !Number.isSafeInteger(body.queuedAt) || (body.queuedAt as number) < 0) throw new WorkspaceCheckDispatchError()
   let target: SlackTarget | null = null
   if (body.target !== null) {
@@ -83,8 +87,23 @@ export function parseWorkspaceCheckExecution(value: unknown): WorkspaceCheckExec
     (body.status !== "completed" && (body.completedAt !== null || body.completionSHA256 !== null || logs !== null)) ||
     (body.status === "completed" && (!Number.isSafeInteger(body.completedAt) || (body.completedAt as number) < (body.queuedAt as number) || typeof body.completionSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(body.completionSHA256) || !logs)) ||
     (body.cleanupReconciledAt !== null && (!Number.isSafeInteger(body.cleanupReconciledAt) || (body.cleanupReconciledAt as number) < (body.queuedAt as number)))) throw new WorkspaceCheckDispatchError()
+  const { machineIdentitySHA256, machinePlatform } = parseMachineProfile(body)
   return { schemaVersion: 1, requestID: id(body.requestID), status: body.status as WorkspaceCheckExecution["status"], queuedAt: body.queuedAt as number, target, attempt, receipt, logs,
     completedAt: body.completedAt as number | null, completionSHA256: body.completionSHA256 as string | null,
     cleanupReconciledAt: body.cleanupReconciledAt as number | null,
-    notification: { status: note.status as WorkspaceCheckExecution["notification"]["status"], attempts: note.attempts as number, nextAttemptAt: note.nextAttemptAt as number } }
+    notification: { status: note.status as WorkspaceCheckExecution["notification"]["status"], attempts: note.attempts as number, nextAttemptAt: note.nextAttemptAt as number },
+    machineIdentitySHA256: machineIdentitySHA256 as string | null, machinePlatform: machinePlatform as WorkspaceCheckExecution["machinePlatform"] }
+}
+function parseMachineProfile(body: Record<string, unknown>): { machineIdentitySHA256: string | null; machinePlatform: WorkspaceCheckExecution["machinePlatform"] } {
+  const identity = machineIdentity(body.machineIdentitySHA256), platform = machinePlatform(body.machinePlatform)
+  if ((identity === null || identity === undefined) !== (platform === null || platform === undefined)) throw new WorkspaceCheckDispatchError()
+  return { machineIdentitySHA256: identity === undefined ? null : identity as string | null, machinePlatform: platform === undefined ? null : platform as WorkspaceCheckExecution["machinePlatform"] }
+}
+function machineIdentity(value: unknown): unknown {
+  if (value !== undefined && value !== null && (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))) throw new WorkspaceCheckDispatchError()
+  return value
+}
+function machinePlatform(value: unknown): unknown {
+  if (value !== undefined && value !== null && value !== "linux/amd64" && value !== "linux/arm64") throw new WorkspaceCheckDispatchError()
+  return value
 }

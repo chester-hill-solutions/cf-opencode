@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { emptySessionResponse } from "./helpers/usage-log"
 
 /**
  * A prompt may be sent at most once per message. Two failure modes used to
@@ -32,7 +33,8 @@ function fakeContainer() {
 
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
 
-      if (url.pathname === "/api/session") return json({ data: { id: "ses_1" } })
+      const session = emptySessionResponse(url.pathname, input)
+      if (session) return session
       if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
       if (url.pathname === "/api/session/ses_1/prompt") {
         counters.prompts++

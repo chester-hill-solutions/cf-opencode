@@ -1,38 +1,10 @@
-import { createHash, createHmac } from "node:crypto"
 import { connect } from "node:net"
+import { signedRequest, type S3SigningCredentials as ProbeCredentials } from "../../runtime/stow/s3-signing"
 
-export type ProbeCredentials = { endpoint: string; region: string; bucket: string; access_key_id: string; secret_access_key: string }
+export { digest, signedRequest } from "../../runtime/stow/s3-signing"
+export type { S3SigningCredentials as ProbeCredentials } from "../../runtime/stow/s3-signing"
+
 export type ProbeResponse = { status: number; headers: Record<string, string>; body: Buffer }
-export const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex")
-const encode = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`)
-
-/** Raw path is intentional: URL/fetch normalization would invalidate traversal probes. */
-export function signedRequest(credentials: ProbeCredentials, method: string, key: string,
-  options: { query?: Record<string, string>; headers?: Record<string, string>; body?: Uint8Array; now?: Date } = {},
-): { path: string; headers: Record<string, string> } {
-  const endpoint = new URL(credentials.endpoint)
-  if (!/^http:\/\/(127\.0\.0\.1|\[::1\]):\d+\/?$/.test(credentials.endpoint)) throw new Error("loopback S3 endpoint required")
-  const path = `/${encode(credentials.bucket)}/${key.split("/").map(encode).join("/")}`
-  const query = Object.entries(options.query ?? {}).map(([key, value]) => [encode(key), encode(value)])
-    .sort(([a, av], [b, bv]) => a < b ? -1 : a > b ? 1 : av < bv ? -1 : av > bv ? 1 : 0)
-    .map(([key, value]) => `${key}=${value}`).join("&")
-  const timestamp = (options.now ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "")
-  const day = timestamp.slice(0, 8)
-  const payloadHash = digest(options.body ?? new Uint8Array())
-  const headers: Record<string, string> = {
-    ...Object.fromEntries(Object.entries(options.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value])),
-    host: endpoint.host, "x-amz-date": timestamp, "x-amz-content-sha256": payloadHash,
-  }
-  const names = Object.keys(headers).sort()
-  const canonicalHeaders = names.map((name) => `${name}:${headers[name].trim().replace(/\s+/g, " ")}\n`).join("")
-  const canonical = [method, path, query, canonicalHeaders, names.join(";"), payloadHash].join("\n")
-  const scope = `${day}/${credentials.region}/s3/aws4_request`
-  const hmac = (key: string | Buffer, message: string) => createHmac("sha256", key).update(message).digest()
-  const signingKey = hmac(hmac(hmac(hmac(`AWS4${credentials.secret_access_key}`, day), credentials.region), "s3"), "aws4_request")
-  const signature = createHmac("sha256", signingKey).update(`AWS4-HMAC-SHA256\n${timestamp}\n${scope}\n${digest(canonical)}`).digest("hex")
-  headers.authorization = `AWS4-HMAC-SHA256 Credential=${credentials.access_key_id}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`
-  return { path: path + (query ? `?${query}` : ""), headers }
-}
 
 /** Fixed HTTP/1.1 subset for the loopback probe; reject truncated/oversized bodies. */
 export function parseProbeResponse(bytes: Buffer, method: string): ProbeResponse {

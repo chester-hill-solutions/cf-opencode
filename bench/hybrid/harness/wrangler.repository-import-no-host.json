@@ -1,0 +1,29 @@
+{
+  "name": "aboiteau-local-private-import-no-host",
+  "main": "repository-import-entry.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "API_TOKEN": "local-repository-import-api-token",
+    "WORKSPACE_ID": "private-import-local",
+    "OPENCODE_MODEL": "aboiteau-fixture/receipt-reader",
+    "POLL_SECONDS": "2",
+    "IDLE_CLOSE_SECONDS": "300"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CONVERSATION", "class_name": "RepositoryImportConversation" },
+      { "name": "SETTINGS", "class_name": "Settings" }
+    ]
+  },
+  "services": [
+    { "binding": "WORKSPACE", "service": "aboiteau-local-private-import-host" }
+  ],
+  "r2_buckets": [
+    { "binding": "CHECKPOINTS", "bucket_name": "aboiteau-local-private-import-no-host-checkpoints" }
+  ],
+  "exports": {
+    "RepositoryImportConversation": { "type": "durable-object", "storage": "sqlite" },
+    "Settings": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

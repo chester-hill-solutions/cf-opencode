@@ -6,7 +6,8 @@ import { admitSlackActor } from "./slack-actor"
 import { handleSlackCanaryRoute } from "./slack-canary"
 import { handleSlackInteraction } from "./slack-interactivity"
 import { conversationKey, resolveAgentForChannel } from "./tenancy"
-import { conversationStub, settingsDo } from "./worker-routes"
+import { conversationStub, KEY_PATTERN, settingsDo } from "./worker-routes"
+import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 
 type Event = NonNullable<SlackEventEnvelope["event"]>
 
@@ -129,9 +130,9 @@ function threadTarget(event: Event, env: Env): ThreadTarget | undefined {
  * single-tenant key during the migration.
  */
 async function resolveConversationKey(env: Env, teamId: string | undefined, channel: string, legacyKey: string): Promise<string> {
-  const agent = await resolveAgentForChannel(env, teamId, channel).catch((error) => {
-    logEvent("tenancy.resolve_failed", { error: String(error) })
-    return undefined
+  const agent = await resolveAgentForChannel(env, teamId, channel).catch((error: unknown) => {
+    logEvent("tenancy.resolve_failed", { channel })
+    throw error
   })
   if (!agent && env.TENANCY) logEvent("tenancy.unbound", { channel })
   return agent ? conversationKey(agent, legacyKey) : legacyKey
@@ -147,22 +148,42 @@ async function handleEventCallback(body: string, env: Env, ctx: ExecutionContext
   const target = threadTarget(event, env)
   if (!target) return ok()
 
-  const key = await resolveConversationKey(env, payload.team_id, event.channel, target.legacyKey)
-  // The registry is the only way to answer "what conversations exist?".
-  ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
   const dispatch: SlackEventRequest = {
     appUrl: url.origin,
-    ...(payload.event_id ? { eventID: payload.event_id } : {}),
-    ...(target.replyTs ? { replyTs: target.replyTs } : {}),
+    eventID: payload.event_id ?? `slack:${event.channel}:${event.ts}`,
+    replyTs: target.replyTs,
     event,
   }
-  ctx.waitUntil(
-    conversationStub(env, key).fetch("https://conversation/slack", {
-      method: "POST",
-      body: JSON.stringify(dispatch),
-    }),
-  )
+  const accepted = await persistSlackEvent(env, {
+    legacyKey: target.legacyKey, teamID: payload.team_id, channel: event.channel,
+  }, dispatch)
+  if (accepted instanceof Response) return accepted
+  // Use the original route on redelivery, even after a tenancy mapping changes.
+  ctx.waitUntil(settingsDo(env, "/conversations", { key: accepted }).catch(() => undefined))
   return ok()
+}
+
+async function persistSlackEvent(
+  env: Env,
+  { legacyKey, teamID, channel }: { legacyKey: string; teamID?: string; channel: string },
+  dispatch: SlackEventRequest,
+): Promise<string | Response> {
+  try {
+    const key = await resolveConversationKey(env, teamID, channel, legacyKey)
+    const response = await slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}`, {
+      method: "POST", body: JSON.stringify({ key, teamID, dispatch }), signal: AbortSignal.timeout(2_500),
+    })
+    if (response.status !== 202) return response.ok ? intakeUnavailable() : response
+    const accepted = await response.json() as { key?: unknown } | null
+    if (typeof accepted?.key === "string" && KEY_PATTERN.test(accepted.key)) return accepted.key
+  } catch {
+    return intakeUnavailable()
+  }
+  return intakeUnavailable()
+}
+
+function intakeUnavailable() {
+  return new Response("Slack intake is unavailable", { status: 503 })
 }
 
 /** Slack needs an acknowledgement in three seconds: authorization, application and

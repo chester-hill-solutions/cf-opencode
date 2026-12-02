@@ -41,6 +41,16 @@ describe("durable usage events", () => {
     }, "ses_1")).toBeUndefined()
   })
 
+  test("accepts omitted failed-step totals and rejects malformed supplied totals", () => {
+    const failed = event({ type: "session.step.failed" })
+    const data = { sessionID: "ses_1", assistantMessageID: "msg_1" }
+    expect(durableUsageEvent({ ...failed, data }, "ses_1")).toBeUndefined()
+    expect(durableUsageEvent({ ...failed, data: { ...data, cost: 0 } }, "ses_1")).toBeUndefined()
+    expect(() => durableUsageEvent({ ...failed, data: { ...data, cost: -1 } }, "ses_1")).toThrow()
+    expect(() => durableUsageEvent({ ...failed, data: { ...data, tokens: { input: 1 } } }, "ses_1")).toThrow()
+    expect(() => durableUsageEvent(event({ data }), "ses_1")).toThrow()
+  })
+
   test("rejects malformed identity, sequence, or totals", () => {
     expect(() => durableUsageEvent(event({ id: "" }), "ses_1")).toThrow()
     expect(() => durableUsageEvent(event({ durable: { seq: 0 } }), "ses_1")).toThrow()

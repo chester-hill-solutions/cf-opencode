@@ -1,0 +1,316 @@
+{
+  "schemaVersion": 2,
+  "stow": "0.4.4",
+  "native": [
+    {
+      "name": "stage",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "publish",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "later",
+      "observed": {
+        "laterHead": "job-later",
+        "parent": "job-alpha"
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile",
+      "observed": {
+        "status": "resolved",
+        "winner": "job-alpha",
+        "priorBase": "verified",
+        "losingCandidate": "not-in-committed-ancestry",
+        "head": "job-later",
+        "ancestry": [
+          "job-later",
+          "job-alpha",
+          "base"
+        ],
+        "unknownReason": null,
+        "reconciliationWrites": 0
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile-missing",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [],
+        "unknownReason": "missing revision job-later",
+        "reconciliationWrites": 0
+      },
+      "termination": "SIGKILL"
+    },
+    {
+      "name": "reconcile-truncated",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [
+          "job-later"
+        ],
+        "unknownReason": "ancestry inspection limit reached",
+        "reconciliationWrites": 0
+      },
+      "termination": "SIGKILL"
+    }
+  ],
+  "embedded": [
+    {
+      "name": "stage",
+      "instance": "28573ad4-7ec2-4093-a9ef-931ccb60ecad",
+      "observed": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 7,
+        "records": 15,
+        "physicalBytes": 11085
+      }
+    },
+    {
+      "name": "publish",
+      "instance": "918d03e9-e5fd-4ffd-9c95-4fea86aeea02",
+      "observed": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 9,
+        "records": 17,
+        "physicalBytes": 13439
+      }
+    },
+    {
+      "name": "later",
+      "instance": "43bbce99-3936-4c3f-8513-ffd6aeda33e8",
+      "observed": {
+        "laterHead": "job-later",
+        "parent": "job-alpha"
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21906
+      }
+    },
+    {
+      "name": "reconcile",
+      "instance": "6ce4fe4e-5259-43cf-844c-aefa0816937e",
+      "observed": {
+        "status": "resolved",
+        "winner": "job-alpha",
+        "priorBase": "verified",
+        "losingCandidate": "not-in-committed-ancestry",
+        "head": "job-later",
+        "ancestry": [
+          "job-later",
+          "job-alpha",
+          "base"
+        ],
+        "unknownReason": null,
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21906
+      }
+    },
+    {
+      "name": "reconcile-missing",
+      "instance": "8e555fb0-977c-42e8-9674-41cbdbfb5605",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [],
+        "unknownReason": "missing revision job-later",
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21906
+      }
+    },
+    {
+      "name": "reconcile-truncated",
+      "instance": "5a50f99b-c480-41e6-bad3-790f03ea9182",
+      "observed": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [
+          "job-later"
+        ],
+        "unknownReason": "ancestry inspection limit reached",
+        "reconciliationWrites": 0
+      },
+      "capabilities": {
+        "backend": "host",
+        "maxBytes": 1000000,
+        "maxObjects": 16,
+        "persistent": true,
+        "multipart": false,
+        "upstream": false,
+        "conditionalWrites": true,
+        "guardedSaves": false,
+        "durableSaveRequests": false,
+        "recoveryHolds": false
+      },
+      "usage": {
+        "chunks": 12,
+        "records": 23,
+        "physicalBytes": 21906
+      }
+    }
+  ],
+  "nativeToEmbedded": {
+    "restored": {
+      "restoredObjects": 9,
+      "restoredBytes": 326
+    },
+    "plaintextSHA256": "8212091b76fe5d5691746ed675ef93267714810224642479888943e37098ab22",
+    "archiveBytes": 1388,
+    "tamperRejected": true,
+    "originalWinner": "job-alpha",
+    "head": "job-later"
+  },
+  "embeddedToNative": {
+    "restored": {
+      "restoredObjects": 9,
+      "restoredBytes": 326
+    },
+    "plaintextSHA256": "8212091b76fe5d5691746ed675ef93267714810224642479888943e37098ab22",
+    "archiveBytes": 1388,
+    "tamperRejected": true,
+    "originalWinner": "job-alpha",
+    "head": "job-later"
+  },
+  "namedWorkspaceWhileWriting": {
+    "rawReport": "/private/tmp/aboiteau-hybrid-storage.a5sQmc/result.json",
+    "rawReportSHA256": "cae2027fcc227701bae9946bb8e0322f5a036bcb6821498fae479ad8f066a585",
+    "objectLimit": 16,
+    "serializedLimitBytes": 1048576,
+    "nativeToEmbeddedWorkspace": {
+      "selectedRevision": "f4e2e402-8aa3-4c66-bc1b-3d2e5006c595",
+      "advancedHead": "7ae04b57-2372-410f-89ab-eb5f0f76f399",
+      "sourceWritesDuringBackup": 3,
+      "restored": {
+        "restoredObjects": 6,
+        "restoredBytes": 840
+      },
+      "archiveBytes": 2062,
+      "plaintextSHA256": "a92515e9dc75df5db8684938f4731ac3c5f1fab6302b167ae4f6681d0c34a03c",
+      "tamperRejectedBeforeRestore": true,
+      "interruptedRestoreKeptHeadPrivate": true,
+      "parentRevisionRestored": "412d3f3a-7a1c-4126-ba3a-58542c4e8648",
+      "exactObjectSetRestored": true
+    },
+    "embeddedToNativeWorkspace": {
+      "selectedRevision": "b9421334-0413-44d1-bb83-26de5f0b3465",
+      "advancedHead": "33e84bf6-c710-4fab-9c45-ce0ac4d0ac43",
+      "sourceWritesDuringBackup": 3,
+      "restored": {
+        "restoredObjects": 6,
+        "restoredBytes": 840
+      },
+      "archiveBytes": 2062,
+      "plaintextSHA256": "bf5087f65b3a103af6ce5719d88c7d9a1f2c35e7bc5a8920e0210724880e980e",
+      "tamperRejectedBeforeRestore": true,
+      "interruptedRestoreKeptHeadPrivate": true,
+      "parentRevisionRestored": "4785e2bc-61dd-4fe7-bb4b-2aeb4d186f23",
+      "exactObjectSetRestored": true
+    }
+  }
+}

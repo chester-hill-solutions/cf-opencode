@@ -1,0 +1,67 @@
+import { env, runInDurableObject } from "cloudflare:test"
+import { expect, it } from "vitest"
+import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "../src/conversation/native-writer-proof-store"
+
+function key(requestID: string, ref: NativeWriterProofRef, index: number) {
+  return `nativeWriterProof:v1:${requestID}:${ref.sha256}:${index}`
+}
+
+function flipFirstByte(buffer: ArrayBuffer): ArrayBuffer {
+  const bytes = new Uint8Array(buffer)
+  const first = bytes.at(0)
+  if (first === undefined) throw new Error("Expected a nonempty proof chunk")
+  bytes[0] = first ^ 1
+  return bytes.buffer
+}
+
+it("stores large proofs in immutable verified chunks and tolerates same-content retries", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-proof-large"), async (_, runtime) => {
+    const requestID = crypto.randomUUID()
+    const proof = { output: "binary-rendering-" + "x".repeat(220 * 1024), edits: [{ path: "large.bin", data: [0, 127, 255] }] }
+    const [first, concurrent] = await Promise.all([
+      saveNativeWriterProof(runtime.storage, requestID, proof),
+      saveNativeWriterProof(runtime.storage, requestID, proof),
+    ])
+    expect(first).toEqual(concurrent)
+    expect(first.chunkCount).toBeGreaterThan(1)
+    expect(first.byteLength).toBeGreaterThan(128 * 1024)
+    expect(await readNativeWriterProof(runtime.storage, requestID, first)).toEqual(proof)
+    expect(await saveNativeWriterProof(runtime.storage, requestID, proof)).toEqual(first)
+  })
+})
+
+it("rejects missing, corrupt, tampered, and cross-request proof references", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-proof-corrupt"), async (_, runtime) => {
+    const requestID = crypto.randomUUID()
+    const otherRequestID = crypto.randomUUID()
+    const ref = await saveNativeWriterProof(runtime.storage, requestID, { proof: "y".repeat(80 * 1024) })
+    await expect(readNativeWriterProof(runtime.storage, otherRequestID, ref)).rejects.toThrow("reference")
+
+    const badDigest = { ...ref, sha256: "0".repeat(64) }
+    await expect(readNativeWriterProof(runtime.storage, requestID, badDigest)).rejects.toThrow("incomplete or corrupt")
+    await expect(readNativeWriterProof(runtime.storage, requestID, { ...ref, byteLength: ref.byteLength - 1 })).rejects.toThrow("incomplete or corrupt")
+
+    await runtime.storage.delete(key(requestID, ref, 1))
+    await expect(readNativeWriterProof(runtime.storage, requestID, ref)).rejects.toThrow("incomplete or corrupt")
+
+    const replacement = await saveNativeWriterProof(runtime.storage, requestID, { proof: "z".repeat(80 * 1024) })
+    const firstChunkKey = key(requestID, replacement, 0)
+    const existingChunk = await runtime.storage.get<ArrayBuffer>(firstChunkKey)
+    expect(existingChunk).toBeInstanceOf(ArrayBuffer)
+    if (!(existingChunk instanceof ArrayBuffer)) throw new Error("Proof chunk is missing")
+    await runtime.storage.put(firstChunkKey, flipFirstByte(existingChunk))
+    await expect(readNativeWriterProof(runtime.storage, requestID, replacement)).rejects.toThrow("digest mismatch")
+    await expect(saveNativeWriterProof(runtime.storage, requestID, { proof: "z".repeat(80 * 1024) })).rejects.toThrow("Conflicting")
+  })
+})
+
+it("rejects oversized and non-serializable submissions before writing", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-proof-bounds"), async (_, runtime) => {
+    const requestID = crypto.randomUUID()
+    await expect(saveNativeWriterProof(runtime.storage, requestID, "x".repeat(6 * 1024 * 1024))).rejects.toThrow("storage limit")
+    const circular: { self?: unknown } = {}
+    circular.self = circular
+    await expect(saveNativeWriterProof(runtime.storage, requestID, circular)).rejects.toThrow("serializable")
+    expect((await runtime.storage.list({ prefix: "nativeWriterProof:v1:" })).size).toBe(0)
+  })
+})

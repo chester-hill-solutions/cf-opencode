@@ -57,7 +57,7 @@ function harness(runtime: DurableObjectState, post: (id: string) => Promise<void
         toSlack: async () => {}, slack: async () => ({}),
         count: async (name) => { counts.push(name) }, slackBotToken: () => "synthetic",
       },
-      conversationKey: () => "C1:permission", jobs: { schedule: async () => {} },
+      conversationKey: () => "C1:permission", jobs: () => ({ schedule: async () => {} }),
       settings: async () => defaultSettings({}), waitUntil: () => {}, telemetry: () => {},
       releaseBudgetReservation: async () => {
         releases++

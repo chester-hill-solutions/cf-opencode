@@ -1,0 +1,287 @@
+{
+  "schemaVersion": 1,
+  "first": {
+    "instance": "e4dc94f2-6a28-42c2-847c-3f1249484631",
+    "receipt": {
+      "operationId": "aboiteau-hybrid-receipt-probe",
+      "session": "ses_root",
+      "accepted": true
+    },
+    "result": {
+      "operationId": "aboiteau-hybrid-receipt-probe",
+      "session": "ses_root",
+      "status": "done",
+      "text": "ed40884a-3c35-45e5-9c59-727bdcd1a034"
+    },
+    "events": [
+      {
+        "id": "evt_235074a2a001IVSqKwcYEI2Bz3",
+        "seq": 0,
+        "type": "session.created"
+      },
+      {
+        "id": "evt_235074cb8001ulMFoJ33ZbqMZg",
+        "seq": 1,
+        "type": "session.inbox.enqueued"
+      },
+      {
+        "id": "evt_235074cd0001Wq27PvHmHC4aG5",
+        "seq": 2,
+        "type": "session.execution.started"
+      },
+      {
+        "id": "evt_235074cd8001N8jel0sAg3kPXw",
+        "seq": 3,
+        "type": "session.instructions.updated"
+      },
+      {
+        "id": "evt_235074cda001oP7BC8ahtvgA1S",
+        "seq": 4,
+        "type": "session.inbox.delivered"
+      },
+      {
+        "id": "evt_235074ce9001yGwo3W5pJAlYg2",
+        "seq": 5,
+        "type": "session.step.started"
+      },
+      {
+        "id": "evt_235074ced001WaQ9679ZA2J3j8",
+        "seq": 6,
+        "type": "session.step.first-token"
+      },
+      {
+        "id": "evt_235074cf00017YeBLF2nJ1h5sG",
+        "seq": 7,
+        "type": "session.tool.input.started"
+      },
+      {
+        "id": "evt_235074cf2001yqcfeMXxwGQQih",
+        "seq": 8,
+        "type": "session.tool.input.ended"
+      },
+      {
+        "id": "evt_235074cf3001Ea0nT8sMWjDwMe",
+        "seq": 9,
+        "type": "session.tool.called"
+      },
+      {
+        "id": "evt_235074cf5001H4MIHDXxKZb0bT",
+        "seq": 10,
+        "type": "session.step.streamed"
+      },
+      {
+        "id": "evt_235074cfa0017SmTmL4IS3a3ec",
+        "seq": 11,
+        "type": "session.tool.success"
+      },
+      {
+        "id": "evt_235074cfc001F6Gj67f2e6x4tg",
+        "seq": 12,
+        "type": "session.step.ended"
+      },
+      {
+        "id": "evt_235074d07001VBuz00r7qi3w2M",
+        "seq": 13,
+        "type": "session.step.started"
+      },
+      {
+        "id": "evt_235074d0a001eCOQRPueR3IwMi",
+        "seq": 14,
+        "type": "session.step.first-token"
+      },
+      {
+        "id": "evt_235074d0b001PoDNTUj56TIhAc",
+        "seq": 15,
+        "type": "session.text.started"
+      },
+      {
+        "id": "evt_235074d0d001gtbVIJER4A7S34",
+        "seq": 16,
+        "type": "session.text.ended"
+      },
+      {
+        "id": "evt_235074d0e001VaCA8TpckLz67X",
+        "seq": 17,
+        "type": "session.step.streamed"
+      },
+      {
+        "id": "evt_235074d0f001Xm3joE6KMvOJw5",
+        "seq": 18,
+        "type": "session.step.ended"
+      },
+      {
+        "id": "evt_235074d13001WcX8756Epfgtua",
+        "seq": 19,
+        "type": "session.execution.succeeded"
+      }
+    ],
+    "usage": [
+      {
+        "sourceID": "evt_235074cfc001F6Gj67f2e6x4tg",
+        "sessionID": "ses_root",
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "input": 10,
+        "output": 1,
+        "seq": 12,
+        "assistantMessageID": "msg_235074ce1001SA6RTvWacTMNBV"
+      },
+      {
+        "sourceID": "evt_235074d0f001Xm3joE6KMvOJw5",
+        "sessionID": "ses_root",
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "input": 10,
+        "output": 1,
+        "seq": 18,
+        "assistantMessageID": "msg_235074d03001H1IV33Q6kYFrvB"
+      }
+    ],
+    "fixture": "ed40884a-3c35-45e5-9c59-727bdcd1a034",
+    "modelCalls": 2,
+    "toolReads": 1,
+    "nativeBinding": false
+  },
+  "afterEviction": {
+    "instance": "12973ffe-9c1a-49db-848e-0673073afb0f",
+    "receipt": {
+      "operationId": "aboiteau-hybrid-receipt-probe",
+      "session": "ses_root",
+      "accepted": false
+    },
+    "result": {
+      "operationId": "aboiteau-hybrid-receipt-probe",
+      "session": "ses_root",
+      "status": "done",
+      "text": "ed40884a-3c35-45e5-9c59-727bdcd1a034"
+    },
+    "events": [
+      {
+        "id": "evt_235074a2a001IVSqKwcYEI2Bz3",
+        "seq": 0,
+        "type": "session.created"
+      },
+      {
+        "id": "evt_235074cb8001ulMFoJ33ZbqMZg",
+        "seq": 1,
+        "type": "session.inbox.enqueued"
+      },
+      {
+        "id": "evt_235074cd0001Wq27PvHmHC4aG5",
+        "seq": 2,
+        "type": "session.execution.started"
+      },
+      {
+        "id": "evt_235074cd8001N8jel0sAg3kPXw",
+        "seq": 3,
+        "type": "session.instructions.updated"
+      },
+      {
+        "id": "evt_235074cda001oP7BC8ahtvgA1S",
+        "seq": 4,
+        "type": "session.inbox.delivered"
+      },
+      {
+        "id": "evt_235074ce9001yGwo3W5pJAlYg2",
+        "seq": 5,
+        "type": "session.step.started"
+      },
+      {
+        "id": "evt_235074ced001WaQ9679ZA2J3j8",
+        "seq": 6,
+        "type": "session.step.first-token"
+      },
+      {
+        "id": "evt_235074cf00017YeBLF2nJ1h5sG",
+        "seq": 7,
+        "type": "session.tool.input.started"
+      },
+      {
+        "id": "evt_235074cf2001yqcfeMXxwGQQih",
+        "seq": 8,
+        "type": "session.tool.input.ended"
+      },
+      {
+        "id": "evt_235074cf3001Ea0nT8sMWjDwMe",
+        "seq": 9,
+        "type": "session.tool.called"
+      },
+      {
+        "id": "evt_235074cf5001H4MIHDXxKZb0bT",
+        "seq": 10,
+        "type": "session.step.streamed"
+      },
+      {
+        "id": "evt_235074cfa0017SmTmL4IS3a3ec",
+        "seq": 11,
+        "type": "session.tool.success"
+      },
+      {
+        "id": "evt_235074cfc001F6Gj67f2e6x4tg",
+        "seq": 12,
+        "type": "session.step.ended"
+      },
+      {
+        "id": "evt_235074d07001VBuz00r7qi3w2M",
+        "seq": 13,
+        "type": "session.step.started"
+      },
+      {
+        "id": "evt_235074d0a001eCOQRPueR3IwMi",
+        "seq": 14,
+        "type": "session.step.first-token"
+      },
+      {
+        "id": "evt_235074d0b001PoDNTUj56TIhAc",
+        "seq": 15,
+        "type": "session.text.started"
+      },
+      {
+        "id": "evt_235074d0d001gtbVIJER4A7S34",
+        "seq": 16,
+        "type": "session.text.ended"
+      },
+      {
+        "id": "evt_235074d0e001VaCA8TpckLz67X",
+        "seq": 17,
+        "type": "session.step.streamed"
+      },
+      {
+        "id": "evt_235074d0f001Xm3joE6KMvOJw5",
+        "seq": 18,
+        "type": "session.step.ended"
+      },
+      {
+        "id": "evt_235074d13001WcX8756Epfgtua",
+        "seq": 19,
+        "type": "session.execution.succeeded"
+      }
+    ],
+    "usage": [
+      {
+        "sourceID": "evt_235074cfc001F6Gj67f2e6x4tg",
+        "sessionID": "ses_root",
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "input": 10,
+        "output": 1,
+        "seq": 12,
+        "assistantMessageID": "msg_235074ce1001SA6RTvWacTMNBV"
+      },
+      {
+        "sourceID": "evt_235074d0f001Xm3joE6KMvOJw5",
+        "sessionID": "ses_root",
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "input": 10,
+        "output": 1,
+        "seq": 18,
+        "assistantMessageID": "msg_235074d03001H1IV33Q6kYFrvB"
+      }
+    ],
+    "fixture": "ed40884a-3c35-45e5-9c59-727bdcd1a034",
+    "modelCalls": 2,
+    "toolReads": 1,
+    "nativeBinding": false
+  }
+}

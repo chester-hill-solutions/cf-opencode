@@ -1,0 +1,88 @@
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { encryptBytes, decryptBytes } from "../../../src/archive-crypto.ts"
+
+// Transport the fixture through the same authenticated archive framing as the
+// product. Only the local runner holds the disposable key. Sources are quiescent.
+export async function coldRestore(source, destination) {
+  const snapshot = await source("export")
+  const base = snapshot.objects.find(object => object.key === "base")
+  assert.equal(base?.contentType, "application/octet-stream")
+  assert.deepEqual(base.metadata, { purpose: "base-fixture" })
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
+  const archive = await encryptBytes(bytes, key)
+  const damaged = archive.slice()
+  damaged[damaged.length - 1] ^= 1
+  await assert.rejects(decryptBytes(damaged, key), /authentication/)
+  const recovered = JSON.parse(new TextDecoder().decode(await decryptBytes(archive, key)))
+  const restored = await destination("restore", recovered)
+  assert.deepEqual(await destination("export"), snapshot)
+  const reference = await source("reconcile")
+  assert.equal(reference.status, "resolved")
+  assert.deepEqual(await destination("reconcile"), reference)
+  return {
+    restored,
+    plaintextSHA256: createHash("sha256").update(bytes).digest("hex"),
+    archiveBytes: archive.length,
+    tamperRejected: true,
+    originalWinner: reference.winner,
+    head: reference.head,
+  }
+}
+
+/** Archive a named workspace revision while its live head advances, then verify cross-host restore. */
+export async function coldRestoreWorkspace(source, destination, interruptedDestination) {
+  const advanced = await source("workspace-backup-advance")
+  const snapshot = advanced.snapshot
+  assert.notEqual(advanced.selectedRevision, advanced.advancedHead)
+  assert.equal(advanced.sourceWritesDuringBackup, 3, "source writes should belong only to the concurrent editor")
+  const headObject = snapshot.objects.find(object => object.key === "workspace/head")
+  assert.ok(headObject)
+  assert.equal(JSON.parse(new TextDecoder().decode(decodeBase64(headObject.data))).revisionID, advanced.selectedRevision)
+
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
+  const archive = await encryptBytes(bytes, key)
+  const damaged = archive.slice()
+  damaged[damaged.length - 1] ^= 1
+  let corruptDestinationCalls = 0
+  await assert.rejects(async () => {
+    const plaintext = await decryptBytes(damaged, key)
+    corruptDestinationCalls++
+    await destination("workspace-restore", { snapshot: JSON.parse(new TextDecoder().decode(plaintext)) })
+  }, /authentication/)
+  assert.equal(corruptDestinationCalls, 0, "corrupt authenticated backup reached the restore adapter")
+
+  const recovered = JSON.parse(new TextDecoder().decode(await decryptBytes(archive, key)))
+  const interrupted = await interruptedDestination("workspace-restore-interrupted", { snapshot: recovered })
+  assert.equal(interrupted.status, "interrupted")
+  assert.equal(interrupted.headPublished, false, "interrupted restore exposed a head before verification")
+
+  const restored = await destination("workspace-restore", { snapshot: recovered })
+  const roundTrip = await destination("workspace-export", { revisionID: advanced.selectedRevision })
+  assert.deepEqual(roundTrip, snapshot, "restored object set differs from the named immutable revision")
+  const head = await destination("workspace-head", {})
+  assert.deepEqual(head, { revisionID: advanced.selectedRevision })
+  const revision = await destination("workspace-read", { revisionID: advanced.selectedRevision })
+  assert.notEqual(revision.parentRevision, null, "backup omitted the reachable parent revision")
+  assert.ok(revision.files.some(file => file.path === "README.md" && new TextDecoder().decode(Uint8Array.from(file.data)) === "selected\n"))
+  assert.ok(!revision.files.some(file => file.path === "during-backup.txt"), "later live-head edit leaked into the archive")
+  return {
+    selectedRevision: advanced.selectedRevision,
+    advancedHead: advanced.advancedHead,
+    sourceWritesDuringBackup: advanced.sourceWritesDuringBackup,
+    restored,
+    archiveBytes: archive.length,
+    plaintextSHA256: createHash("sha256").update(bytes).digest("hex"),
+    tamperRejectedBeforeRestore: true,
+    interruptedRestoreKeptHeadPrivate: true,
+    parentRevisionRestored: revision.parentRevision,
+    exactObjectSetRestored: true,
+  }
+}
+
+function decodeBase64(value) {
+  const binary = atob(value)
+  return Uint8Array.from(binary, character => character.charCodeAt(0))
+}

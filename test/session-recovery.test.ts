@@ -10,7 +10,10 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
  * harness must verify the session and create a replacement.
  */
 
-function fakeContainer() {
+function fakeContainer(lookupStatus = 404) {
+  const lookupBody = lookupStatus === 404
+    ? { _tag: "SessionNotFoundError", sessionID: "ses_old", message: "Session not found" }
+    : { error: "lookup unavailable" }
   const prompts = { old: 0, fresh: 0 }
   const transport = (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
@@ -33,7 +36,7 @@ function fakeContainer() {
 
       // The old session is gone from this OpenCode database.
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-      if (url.pathname === "/api/session/ses_old") return json({ error: "not found" }, 404)
+      if (url.pathname === "/api/session/ses_old") return json(lookupBody, lookupStatus)
       if (url.pathname === "/api/session/ses_old/prompt") {
         prompts.old++
         return json({ error: "not found" }, 404)
@@ -60,6 +63,22 @@ function fakeContainer() {
 }
 
 describe("session recovery", () => {
+  it("retains the session and its approvals when lookup is unavailable", async () => {
+    const stub = env.CONVERSATION.getByName("C1:session-lookup-unavailable")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const pending = { req_old: "ses_old" }
+      await runtime.storage.put("state", { phase: "idle", sessionID: "ses_old", seen: [], pending })
+      const fake = fakeContainer(503)
+      instance.transport = fake.transport
+      const response = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "continue" }),
+      }))
+      expect(response.status).toBe(202)
+      expect(await runtime.storage.get("state")).toMatchObject({ sessionID: "ses_old", pending })
+      expect(fake.prompts).toEqual({ old: 0, fresh: 0 })
+    })
+  })
+
   it("replaces a stored session that OpenCode no longer has", async () => {
     const stub = env.CONVERSATION.getByName("C1:session-recovery")
     const result = await runInDurableObject(stub, async (instance, storage) => {

@@ -5,6 +5,17 @@
 The layers below verify different boundaries. Simulated container/model tests do
 not establish live provider accuracy, availability, latency, cost or task success.
 
+## Current assessment — 2026-12-01
+
+The [working-tree receipt](evidence/code-assessment-2026-12-01.md) records 820
+core/tooling, 16 runtime and 695 Worker/DO test passes, plus passing type/config/UI
+and bundle checks. **The current quality aggregate fails its lint identity
+ratchet.** Ordinary lint's zero-error exit does not make the candidate green.
+The master plan tracks repair as E21/R0-1 and the policy/UI probes as E19/E20.
+Earlier snapshots below retain their dated scope. Use the
+[master plan's verification list](roadmap.md#7-verification-and-measurement)
+and checked-in `ci:local` aggregate for a new candidate.
+
 ## Local aggregate gate — 2026-11-16
 
 `bun run ci:local` passed on macOS arm64 with Bun 1.3.5 and Node 26.3.1: 647 Bun

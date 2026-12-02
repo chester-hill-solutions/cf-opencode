@@ -1102,6 +1102,14 @@ textarea.question-input {
 .review-sync p:empty {
   display: none;
 }
+.work-publication,
+.work-publication .work-summary-status {
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.work-publication :is(p, dd) {
+  overflow-wrap: anywhere;
+}
 .automation-body {
   display: grid;
   gap: 0.85rem;

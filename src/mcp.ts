@@ -5,6 +5,7 @@ import type { Env } from "./env"
 import { conversationStub, KEY_PATTERN } from "./worker-routes"
 import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
 import { waitCanReturn, type WorkAttention } from "./work-progress"
+import { workTurnURL } from "./work-turn-link"
 
 /**
  * R1-4e: an opt-in MCP connector so another agent can offload a turn here.
@@ -25,6 +26,9 @@ const turn = z.string().min(1).max(128).describe("Turn id from submit")
 const TURN_ENVELOPE = z.object({
   turn: z.object({ id: z.string(), state: z.string() }).passthrough(),
 }).passthrough()
+const SUBMIT_ENVELOPE = TURN_ENVELOPE.extend({
+  workURL: z.url().optional().describe("Browser link to this turn. The recipient needs deployment access."),
+})
 const WAIT_ENVELOPE = z.object({ timedOut: z.boolean() }).passthrough()
 const REPLY = z.object({
   available: z.boolean(),
@@ -81,6 +85,14 @@ function structured(payload: unknown) {
   }
 }
 
+function submitReceipt(payload: unknown, conversation: string, requestURL?: string): unknown {
+  if (!requestURL) return payload
+  const receipt = TURN_ENVELOPE.safeParse(payload)
+  if (!receipt.success) return payload
+  const workURL = workTurnURL(new URL(requestURL), conversation, receipt.data.turn.id)
+  return workURL ? { ...receipt.data, workURL } : payload
+}
+
 /** Bounded polling; recursion keeps the wait out of a loop the auditor rejects. */
 async function waitForTurn(env: Env, key: string, turnID: string, deadline: number): Promise<unknown> {
   const status = await call(env, key, `/turns/${encodeURIComponent(turnID)}`) as { turn?: { state?: string; attention?: WorkAttention | null } }
@@ -93,7 +105,7 @@ async function waitForTurn(env: Env, key: string, turnID: string, deadline: numb
 /** The isolate's bindings, set by the route before the handler runs. */
 let bound: Env | undefined
 
-function server(): McpServer {
+function server(requestURL?: string): McpServer {
   const env = bound
   if (!env) throw new Error("MCP environment is not bound")
   const mcp = new McpServer({ name: "cf-opencode", version: "1.0.0" })
@@ -108,7 +120,7 @@ function server(): McpServer {
 
   mcp.registerTool("submit", {
     title: "Submit a turn",
-    description: "Start work in a conversation. Returns immediately with a turn id; use wait or status to follow it.",
+    description: "Start work in a conversation. Returns a turn ID and a Work link when available. Use wait or status to follow it.",
     inputSchema: z.object({
       conversation,
       text: z.string().min(1).describe("The request to run"),
@@ -118,8 +130,8 @@ function server(): McpServer {
       replaceQueue: z.boolean().optional(),
       model: z.string().max(192).optional().describe("Optional provider/model for this queued turn"),
     }),
-    outputSchema: TURN_ENVELOPE,
-  }, async (input) => structured(await call(env, input.conversation, "/message", input)))
+    outputSchema: SUBMIT_ENVELOPE,
+  }, async (input) => structured(submitReceipt(await call(env, input.conversation, "/message", input), input.conversation, requestURL)))
 
   mcp.registerTool("status", {
     title: "Turn status",
@@ -181,7 +193,8 @@ let handlerFlight: Promise<StatelessMcpHandler> | undefined
 
 /** Built on first use: loading the MCP runtime must not slow every Worker. */
 function mcpHandler(): Promise<StatelessMcpHandler> {
-  handlerFlight ??= import("agents/mcp").then(({ createMcpHandler }) => createMcpHandler(() => server(), { route: "/mcp" }))
+  handlerFlight ??= import("agents/mcp").then(({ createMcpHandler }) =>
+    createMcpHandler(({ requestInfo }) => server(requestInfo?.url), { route: "/mcp" }))
   return handlerFlight
 }
 

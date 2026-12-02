@@ -4,26 +4,16 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
+import {
+  coalescedConversationJobTime,
+  conversationJobDescriptor,
+  conversationJobKindForFunction,
+  parseConversationJobPayload,
+  type ConversationJobKind,
+  type ConversationJobPayload,
+} from "./job-descriptors"
 
-export type ConversationJobKind = "turn:observe" | "admission:retry" | "checkpoint:retry" | "recovery:wake" | "legacy:bootstrap" | "lease:renew" | "container:idle" | "check:notify" | "reply:deliver" | "workspace:sync" | "automation:run" | "github-review:run" | "harness-feedback:verify"
-
-export interface ConversationJobPayload {
-  idleID?: string
-  epoch?: number
-  claimID?: string
-  admissionID?: string
-  queueID?: string
-  reservationID?: string
-  reservationDate?: string
-  sessionID?: string
-  runtimeGeneration?: string
-  automationRuleID?: string
-  automationRevision?: number
-  /** Due-time fence; stale jobs must not run work before the domain deadline. */
-  dueAt?: number
-  /** Optional reason for telemetry and narrowly scoped recovery. */
-  reason?: string
-}
+export type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
 
 export interface ConversationJobHandlers {
   onStart(): Promise<void>
@@ -44,24 +34,6 @@ export interface ConversationJobHandlers {
   onMemoryLimit(context: MemoryLimitContext): Promise<void>
 }
 
-const JOBS = {
-  "turn:observe": { id: "turn:observe", fn: "turnObserve" },
-  "admission:retry": { id: "admission:retry", fn: "admissionRetry" },
-  "checkpoint:retry": { id: "checkpoint:retry", fn: "checkpointRetry" },
-  "recovery:wake": { id: "recovery:wake", fn: "recoveryWake" },
-  "legacy:bootstrap": { id: "legacy:bootstrap", fn: "legacyBootstrap" },
-  "lease:renew": { id: "lease:renew", fn: "leaseRenew" },
-  "container:idle": { id: "container:idle", fn: "idleClose" },
-  "check:notify": { id: "check:notify", fn: "checkNotify" },
-  "reply:deliver": { id: "reply:deliver", fn: "replyDeliver" },
-  "workspace:sync": { id: "workspace:sync", fn: "workspaceSync" },
-  "automation:run": { id: "automation:run", fn: "automationRun" },
-  "github-review:run": { id: "github-review:run", fn: "githubReviewRun" },
-  "harness-feedback:verify": { id: "harness-feedback:verify", fn: "harnessFeedbackVerify" },
-} as const satisfies Record<ConversationJobKind, { id: string; fn: keyof ConversationJobHandlers }>
-
-const KIND_BY_FUNCTION = new Map<string, ConversationJobKind>(Object.entries(JOBS).map(([kind, value]) => [value.fn, kind as ConversationJobKind]))
-
 /** Lifecycle's durable SQLite queue carries wake/deadline intents, never prompts. */
 export class ConversationJobs extends LifecycleCapability {
   constructor(private readonly handlers: ConversationJobHandlers) {
@@ -75,17 +47,16 @@ export class ConversationJobs extends LifecycleCapability {
   }
 
   async schedule(kind: ConversationJobKind, time: number, payload: ConversationJobPayload = {}): Promise<void> {
-    const job = JOBS[kind]
+    const job = conversationJobDescriptor(kind)
     if (!Number.isSafeInteger(time) || time < 0) throw new Error("conversation job time must be an epoch millisecond")
     // Ensure the SDK-owned queue schema exists before publishing an explicit
     // durable intent, including from a transactional legacy bootstrap.
     this.lifecycle.jobs.list()
     const prior = this.lifecycle.jobs.get(job.id)
-    const sameOwner = prior?.fn === job.fn && sameJobOwner(parsePayload(prior.payload), payload)
     // A handler may publish its next deadline while its due row is executing.
     // Never let that already-due row replace the new backoff (which would
     // create a tight retry loop); only preserve a still-future external wake.
-    const effectiveTime = sameOwner && prior!.time > Date.now() ? Math.min(prior!.time, time) : time
+    const effectiveTime = coalescedConversationJobTime(prior, { fn: job.fn, time, payload }, Date.now())
     await this.lifecycle.jobs.push({
       id: job.id,
       fn: job.fn,
@@ -99,16 +70,16 @@ export class ConversationJobs extends LifecycleCapability {
   }
 
   async cancel(kind: ConversationJobKind): Promise<void> {
-    await this.lifecycle.jobs.cancel(JOBS[kind].id)
+    await this.lifecycle.jobs.cancel(conversationJobDescriptor(kind).id)
   }
 
   getPayload(kind: ConversationJobKind): ConversationJobPayload | undefined {
-    const job = this.lifecycle.jobs.get(JOBS[kind].id)
-    return job ? parsePayload(job.payload) : undefined
+    const job = this.lifecycle.jobs.get(conversationJobDescriptor(kind).id)
+    return job ? parseConversationJobPayload(job.payload) : undefined
   }
 
   has(kind: ConversationJobKind): boolean {
-    return this.lifecycle.jobs.get(JOBS[kind].id) !== undefined
+    return this.lifecycle.jobs.get(conversationJobDescriptor(kind).id) !== undefined
   }
 
   async runHostTask<T>(task: () => Promise<T>): Promise<T> {
@@ -120,54 +91,21 @@ export class ConversationJobs extends LifecycleCapability {
   }
 
   async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome> {
-    const kind = KIND_BY_FUNCTION.get(context.job.fn)
+    const kind = conversationJobKindForFunction(context.job.fn)
     if (!kind) return undefined
-    const payload = parsePayload(context.job.payload)
-    return await this.lifecycle.runInHostContext(() => this.handlers[JOBS[kind].fn]?.(payload)) as LifecycleJobOutcome
+    const payload = parseConversationJobPayload(context.job.payload)
+    const handler = conversationJobDescriptor(kind).fn
+    return await this.lifecycle.runInHostContext(() => this.handlers[handler]?.(payload)) as LifecycleJobOutcome
   }
 
   async onJobError(context: LifecycleJobContext, error: unknown): Promise<LifecycleJobOutcome> {
-    const kind = KIND_BY_FUNCTION.get(context.job.fn)
+    const kind = conversationJobKindForFunction(context.job.fn)
     if (!kind) return undefined
-    const payload = parsePayload(context.job.payload)
+    const payload = parseConversationJobPayload(context.job.payload)
     return await this.lifecycle.runInHostContext(() => this.handlers.onJobError(kind, payload, error)) as LifecycleJobOutcome
   }
 
   async onMemoryLimit(context: MemoryLimitContext): Promise<void> {
     await this.lifecycle.runInHostContext(() => this.handlers.onMemoryLimit(context))
   }
-}
-
-function parsePayload(value: unknown): ConversationJobPayload {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
-  const raw = value as Record<string, unknown>
-  return {
-    ...(typeof raw.epoch === "number" && Number.isSafeInteger(raw.epoch) && raw.epoch >= 0 ? { epoch: raw.epoch } : {}),
-    ...(typeof raw.idleID === "string" ? { idleID: raw.idleID } : {}),
-    ...(typeof raw.claimID === "string" ? { claimID: raw.claimID } : {}),
-    ...(typeof raw.admissionID === "string" ? { admissionID: raw.admissionID } : {}),
-    ...(typeof raw.queueID === "string" ? { queueID: raw.queueID } : {}),
-    ...(typeof raw.reservationID === "string" ? { reservationID: raw.reservationID } : {}),
-    ...(typeof raw.reservationDate === "string" ? { reservationDate: raw.reservationDate } : {}),
-    ...(typeof raw.sessionID === "string" ? { sessionID: raw.sessionID } : {}),
-    ...(typeof raw.runtimeGeneration === "string" ? { runtimeGeneration: raw.runtimeGeneration } : {}),
-    ...automationPayload(raw),
-    ...(typeof raw.dueAt === "number" && Number.isSafeInteger(raw.dueAt) && raw.dueAt >= 0 ? { dueAt: raw.dueAt } : {}),
-    ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
-  }
-}
-
-function automationPayload(raw: Record<string, unknown>): Pick<ConversationJobPayload, "automationRuleID" | "automationRevision"> {
-  return {
-    ...(typeof raw.automationRuleID === "string" ? { automationRuleID: raw.automationRuleID } : {}),
-    ...(typeof raw.automationRevision === "number" && Number.isSafeInteger(raw.automationRevision) && raw.automationRevision >= 0 ? { automationRevision: raw.automationRevision } : {}),
-  }
-}
-
-function sameJobOwner(left: ConversationJobPayload, right: ConversationJobPayload): boolean {
-  const fields = [
-    "idleID", "epoch", "claimID", "admissionID", "queueID", "reservationID", "reservationDate",
-    "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
-  ] as const
-  return fields.every((field) => left[field] === right[field])
 }

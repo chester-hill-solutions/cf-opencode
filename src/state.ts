@@ -5,11 +5,14 @@
 
 import {
   parseWorkspaceRepositoryBinding,
+  parseWorkspaceRepositoryImportIdentity,
   parseWorkspaceRepositoryReceipt,
   parseWorkspaceRepositorySelection,
   sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError,
   type WorkspaceRepositoryBinding,
+  type WorkspaceRepositoryImportIdentity,
+  type WorkspaceRepositoryReceipt,
   type WorkspaceRepositorySelection,
 } from "./workspace-repository"
 
@@ -44,6 +47,7 @@ export interface StoredEventEntry {
 export interface KeyValueStorage {
   get<T>(key: string): Promise<T | undefined>
   put(key: string, value: unknown): Promise<void>
+  delete(key: string): Promise<boolean>
 }
 
 export type WorkspaceRepositorySelectionResult = {
@@ -83,6 +87,32 @@ export function isBenignSlackControlTombstones(value: unknown, state: Conversati
     id.length > 0 && id.length <= 256 && !/[\u0000-\u0020\u007f]/.test(id) && benignTombstone(entry))
 }
 
+function activeToolObservationTurn(state: ConversationState, turnID: string, sessionID: string): TurnRecord | undefined {
+  if (state.phase !== "running" || state.turnID !== turnID || state.sessionID !== sessionID) return undefined
+  const turn = turnByID(state, turnID)
+  if (!turn || turn.sessionID !== sessionID) return undefined
+  return turn.state === "running" || turn.state === "dispatched" ? turn : undefined
+}
+
+function importAcknowledgementBinding(state: ConversationState, receipt: WorkspaceRepositoryReceipt,
+  identity: WorkspaceRepositoryImportIdentity): WorkspaceRepositoryBinding | undefined {
+  let binding: WorkspaceRepositoryBinding
+  try { binding = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
+  catch { return undefined }
+  const matchesReceipt = binding.bindingID === receipt.bindingID && sameWorkspaceRepositorySelection(binding, receipt)
+  const matchesCommit = binding.status !== "bound" || receipt.baseCommit === binding.baseCommit
+  if (!matchesReceipt || !matchesCommit || identity.bindingID !== receipt.bindingID || identity.commit !== receipt.baseCommit) return undefined
+  return binding
+}
+
+function existingImportIdentity(state: ConversationState, identity: WorkspaceRepositoryImportIdentity): boolean | undefined {
+  if (state.workspaceRepositoryImport === undefined) return undefined
+  let prior: WorkspaceRepositoryImportIdentity
+  try { prior = parseWorkspaceRepositoryImportIdentity(state.workspaceRepositoryImport) }
+  catch { return false }
+  return JSON.stringify(prior) === JSON.stringify(identity)
+}
+
 /** Reject evidence of any previous execution; harmless pre-start preferences may remain. */
 function freshWorkspaceRepositoryState(state: ConversationState): boolean {
   const allowed = new Set<string>([
@@ -102,8 +132,14 @@ function freshWorkspaceRepositoryState(state: ConversationState): boolean {
 
 const SEEN_LIMIT = 200
 const EVENT_LIMIT = 200
+export const TURN_REPLY_PREFIX = "turnReply:"
 /** Dedupe tombstones live this long before an event id may be re-processed. */
 const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000
+
+function removedTurnIDs(previous: readonly TurnRecord[] = [], next: readonly TurnRecord[] = []): string[] {
+  const retained = new Set(next.map(turn => turn.id))
+  return previous.filter(turn => !retained.has(turn.id)).map(turn => turn.id)
+}
 
 export class ConversationStore {
   /**
@@ -160,9 +196,18 @@ export class ConversationStore {
     return this.serial(async () => {
       const state = await this.read()
       const { next, result } = task(state)
-      if (next) await this.storage.put("state", { ...next, stateVersion: STATE_VERSION })
+      if (next) await this.writeState(state, next)
       return result
     })
+  }
+
+  private async writeState(previous: ConversationState, next: ConversationState): Promise<void> {
+    const removed = previous.turns === next.turns ? [] : removedTurnIDs(previous.turns, next.turns)
+    // Issue the state write and archive deletions in the same SQLite write batch.
+    await Promise.all([
+      this.storage.put("state", { ...next, stateVersion: STATE_VERSION }),
+      ...removed.map(id => this.storage.delete(TURN_REPLY_PREFIX + id)),
+    ])
   }
 
   /** Read the latest state. Reads may interleave; mutations are serialized. */
@@ -198,6 +243,27 @@ export class ConversationStore {
       if (binding.bindingID !== receipt.bindingID || !sameWorkspaceRepositorySelection(binding, receipt)) return { result: false }
       if (binding.status === "bound") return { result: binding.baseCommit === receipt.baseCommit }
       return { next: { ...state, workspaceRepository: receipt }, result: true }
+    })
+  }
+
+  /** Persist the bound selection and verified Stow root in one state write. */
+  async acknowledgeWorkspaceRepositoryImport(value: unknown, identityValue: unknown): Promise<boolean> {
+    let receipt: ReturnType<typeof parseWorkspaceRepositoryReceipt>
+    let identity: WorkspaceRepositoryImportIdentity
+    try {
+      receipt = parseWorkspaceRepositoryReceipt(value)
+      identity = parseWorkspaceRepositoryImportIdentity(identityValue)
+    } catch { return false }
+    return this.transact(state => {
+      const binding = importAcknowledgementBinding(state, receipt, identity)
+      if (!binding) return { result: false }
+      const priorMatches = existingImportIdentity(state, identity)
+      if (priorMatches === false) return { result: false }
+      if (priorMatches === true && binding.status === "bound" && binding.baseCommit === receipt.baseCommit) return { result: true }
+      return {
+        next: { ...state, workspaceRepository: receipt, workspaceRepositoryImport: identity },
+        result: true,
+      }
     })
   }
 
@@ -287,7 +353,7 @@ export class ConversationStore {
   /** Merge fields into the latest state instead of writing a stale snapshot. */
   async patch(patch: Partial<ConversationState>): Promise<ConversationState> {
     if (Object.hasOwn(patch, "slackControlHistory")) throw new Error("Slack control provenance requires a claimed control event")
-    if (Object.hasOwn(patch, "workspaceRepository")) throw new WorkspaceRepositoryConflictError()
+    if (Object.hasOwn(patch, "workspaceRepository") || Object.hasOwn(patch, "workspaceRepositoryImport")) throw new WorkspaceRepositoryConflictError()
     return this.transact((state) => {
       const next = { ...state, ...patch }
       return { next, result: next }
@@ -460,6 +526,19 @@ export class ConversationStore {
     })
   }
 
+  /** Keep only monotonic tool progress observed for the currently running turn/session. */
+  async observeToolActivity(turnID: string, sessionID: string, observedAt: number): Promise<boolean> {
+    if (!Number.isFinite(observedAt) || observedAt <= 0) return false
+    return this.transact((state) => {
+      const turn = activeToolObservationTurn(state, turnID, sessionID)
+      if (!turn) return { result: false }
+      const startedAt = Math.max(turn.startedAt ?? 0, state.runStartedAt ?? 0)
+      if (observedAt < startedAt || observedAt <= (turn.lastToolActivityAt ?? 0)) return { result: false }
+      const moved = transitionedTurn(state, turnID, { lastToolActivityAt: observedAt })
+      return moved ? { next: moved.next, result: true } : { result: false }
+    })
+  }
+
   async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.read(), id) }
 
   /** Remove a waiting item and record cancellation in one serialized write. */
@@ -576,13 +655,49 @@ export class ConversationStore {
    */
   async appendEvent(event: import("./events").ConversationEvent): Promise<number> {
     return this.serial(async () => {
-      const current = (await this.storage.get<number>("seq")) ?? 0
-      const seq = current + 1
-      await this.storage.put("seq", seq)
-      const log = (await this.storage.get<StoredEventEntry[]>("events")) ?? []
+      const [current, stored] = await Promise.all([
+        this.storage.get<number>("seq"), this.storage.get<StoredEventEntry[]>("events"),
+      ])
+      const seq = (current ?? 0) + 1
+      const log = stored ?? []
       log.push({ seq, event })
-      await this.storage.put("events", log.slice(-EVENT_LIMIT))
+      const replies = await this.evictedReplies(log.slice(0, -EVENT_LIMIT))
+      // Move replies into storage keyed by turn in the same batch as trimming the log.
+      await Promise.all([
+        this.storage.put("seq", seq),
+        this.storage.put("events", log.slice(-EVENT_LIMIT)),
+        ...[...replies].map(([id, reply]) => this.storage.put(TURN_REPLY_PREFIX + id, reply)),
+      ])
       return seq
+    })
+  }
+
+  private async evictedReplies(entries: StoredEventEntry[]): Promise<Map<string, string>> {
+    const replies = new Map<string, string>()
+    for (const { event } of entries) {
+      if (event.type === "assistant" && event.turnID) replies.set(event.turnID, event.text)
+    }
+    if (replies.size) {
+      const retained = new Set((await this.read()).turns?.map(turn => turn.id))
+      for (const id of replies.keys()) {
+        if (!retained.has(id)) replies.delete(id)
+      }
+    }
+    return replies
+  }
+
+  /** Read a reply and its live cursor without interleaving a log rollover. */
+  async readTurnOutput(id: string) {
+    return this.serial(async () => {
+      const state = await this.read()
+      const turn = turnByID(state, id)
+      if (!turn) return undefined
+      const events = await this.eventsAfter(0)
+      const cursor = events.at(-1)?.seq ?? 0
+      const latest = events.reverse().find(({ event }) => event.turnID === id && event.type === "assistant")?.event
+      const reply = latest?.type === "assistant" ? latest.text : await this.storage.get<string>(TURN_REPLY_PREFIX + id)
+      const hasOutput = reply !== undefined || events.some(({ event }) => event.turnID === id)
+      return { state, turn, reply, cursor, hasOutput }
     })
   }
 

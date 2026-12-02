@@ -2,18 +2,22 @@ import { parseWorkspaceProfile, parseWorkspaceDiscardRecord, WORKSPACE_UUID, typ
 import { mrkdwnEscape } from "./adapters/slack"
 import { parseWorkspaceCheckArgv } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
+import type { PublicationRequest } from "./workspace-publication"
+import { parseWorkspaceRevision } from "./workspace-revision"
 
 /** Callbacks delegate to the same guarded services as the authenticated HTTP API. */
 export interface SlackWorkspaceCommandServices {
   workspace?(request: Request): Promise<Response>
   discardRequestID?(): Promise<string>
   repository(request: Request): Promise<Response>
-  publish?(input: { requestID: string; title?: string; body?: string }): Promise<Response>
+  publish?(input: PublicationRequest): Promise<Response>
+  publishStatus?(): Promise<Response>
+  publishRequestID?(): Promise<string>
   check(argv: string[]): Promise<string>
   checks(): Promise<string>
 }
 
-const PUBLISH_USAGE = "Use `!publish` to push the bound working branch and open a draft pull request, or `!publish <title>` to set its title. A bound repository and an idle, warm workspace are required."
+const PUBLISH_USAGE = "Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
 const REPO_USAGE = "To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
 const CARRY_WORK = "You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`."
 
@@ -75,36 +79,68 @@ async function checkControl(name: string, rawArgs: string, services: SlackWorksp
   return services.check(argv)
 }
 
-/** Push the bound branch and open a draft pull request. */
+/** Push the explicit reviewed revision or resume its frozen publication. */
 async function publishControl(rawArgs: string, services: SlackWorkspaceCommandServices): Promise<string> {
-  if (!services.publish) return "Publishing is unavailable here. No push or pull request was attempted."
-  const title = decodeSlackCommandEntities(rawArgs).trim()
-  if (title.length > 200) return "A pull-request title must be 200 characters or fewer. No push or pull request was attempted."
+  if (!services.publish || !services.publishRequestID) return "Publishing is unavailable here. No push or pull request was attempted."
+  const args = decodeSlackCommandEntities(rawArgs).trim()
+  if (args === "status") return publishStatus(services)
   let response: Response
   try {
-    response = await services.publish({ requestID: crypto.randomUUID(), ...(title ? { title } : {}) })
+    const selected = parseSlackPublication(args)
+    if (!selected) return PUBLISH_USAGE
+    response = await services.publish({ requestID: selected.requestID ?? await services.publishRequestID(), ...selected })
   } catch {
-    return "Publishing could not be completed. No push or pull request is confirmed; inspect `!repo` before retrying."
+    return "Publication could not be confirmed. Use `!publish status` to check for a pending request."
   }
   return describePublication(response)
 }
 
-function publicationError(error: unknown): string {
-  const reason = typeof error === "string" ? error : "Publishing was refused."
-  return `${reason} No push or pull request is confirmed. ${PUBLISH_USAGE}`
+function parseSlackPublication(args: string): Omit<PublicationRequest, "requestID"> & { requestID?: string } | undefined {
+  const retry = /^retry\s+(\S+)$/.exec(args)
+  if (retry?.[1] && WORKSPACE_UUID.test(retry[1])) return { requestID: retry[1] }
+  const match = /^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+([\s\S]{1,200}))?$/.exec(args)
+  if (!match) return undefined
+  const [, bindingID, base, commit, tree, remote, title] = match
+  try {
+    const revision = parseWorkspaceRevision({ bindingID, base, commit, tree, remoteHead: remote === "none" ? null : remote })
+    return { revision, ...(title ? { title } : {}) }
+  } catch { return undefined }
+}
+
+async function publishStatus(services: SlackWorkspaceCommandServices): Promise<string> {
+  const response = await services.publishStatus?.()
+  if (!response?.ok) return "Publication status is unavailable."
+  const details = await response.json() as { pending?: { requestID?: unknown }; publication?: unknown }
+  const id = details.pending?.requestID
+  if (typeof id === "string" && WORKSPACE_UUID.test(id)) return `Publication is pending. Use \`!publish retry ${id}\` to resume it.`
+  if (details.publication) return describePublication(Response.json(details))
+  return "There is no retained publication for this repository. " + PUBLISH_USAGE
+}
+
+function publicationField(value: unknown): string {
+  return typeof value === "string" ? mrkdwnEscape(value) : ""
 }
 
 /** The Slack reply for a publish response. */
 async function describePublication(response: Response): Promise<string> {
-  const body = await response.json().catch(() => ({})) as { error?: unknown; publication?: { branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown } } }
-  if (!response.ok) return publicationError(body.error)
+  const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; requestID?: unknown; publication?: { branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown; draft?: unknown } } }
+  if (!response.ok) return publicationRefusal(body)
   const pull = body.publication?.pullRequest
   if (!pull || typeof pull.url !== "string" || typeof pull.number !== "number") {
     return "The push completed but the pull request could not be verified. Inspect `!repo` before retrying."
   }
-  const branch = typeof body.publication?.branch === "string" ? mrkdwnEscape(body.publication.branch) : ""
-  const commit = typeof body.publication?.commit === "string" ? body.publication.commit : ""
-  return `Draft pull request #${pull.number} opened: ${pull.url}\nBranch \`${branch}\`, commit \`${commit}\`. This does not establish that checks passed.`
+  const branch = publicationField(body.publication?.branch)
+  const commit = publicationField(body.publication?.commit)
+  const label = pull.draft === true ? "Draft pull request" : "Pull request"
+  return `${label} #${pull.number}: ${pull.url}\nBranch \`${branch}\`, commit \`${commit}\`. Check results are available separately.`
+}
+
+function publicationRefusal(body: { error?: unknown; code?: unknown; requestID?: unknown }): string {
+  const reason = typeof body.error === "string" ? body.error : "Publication was refused."
+  if (body.code === "WORKSPACE_PUBLICATION_PENDING" && typeof body.requestID === "string" && WORKSPACE_UUID.test(body.requestID)) {
+    return `${reason} Use \`!publish retry ${body.requestID}\`.`
+  }
+  return `${reason} ${PUBLISH_USAGE}`
 }
 
 const WORKSPACE_USAGE = "Use `!workspace` for status, `!workspace persistent [name]` to keep work, `!workspace disposable [name]` for an explicitly disposable workspace, or `!workspace discard` to discard a disposable workspace."
@@ -123,9 +159,17 @@ export function describeWorkspaceProfile(profile: WorkspaceProfile): string {
   ].join("\n")
 }
 /** Stable event identity survives reset and never rebinds an old discard to new work. */
-export async function slackWorkspaceDiscardRequestID(conversationKey: string, eventID: string): Promise<string> {
+export function slackWorkspaceDiscardRequestID(conversationKey: string, eventID: string): Promise<string> {
+  return workspaceCommandRequestID("discard", conversationKey, eventID)
+}
+
+export function slackWorkspacePublishRequestID(conversationKey: string, eventID: string): Promise<string> {
+  return workspaceCommandRequestID("publish", conversationKey, eventID)
+}
+
+async function workspaceCommandRequestID(command: "discard" | "publish", conversationKey: string, eventID: string): Promise<string> {
   if (!conversationKey || !eventID || conversationKey.length > 512 || eventID.length > 512) throw new Error("Stable workspace command identity unavailable")
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["aboiteau.slack.workspace.discard.v1", conversationKey, eventID])))).slice(0, 16)
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([`aboiteau.slack.workspace.${command}.v1`, conversationKey, eventID])))).slice(0, 16)
   bytes[6] = (bytes[6]! & 15) | 128; bytes[8] = (bytes[8]! & 63) | 128
   const hex = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("")
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`

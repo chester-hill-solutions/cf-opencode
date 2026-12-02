@@ -1,11 +1,26 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
-import { sendAnswer } from "../web/workspace/work-data"
+import { sendAnswer, submitWork } from "../web/workspace/work-data"
+import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
+import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
 afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
 let fetchMock: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined
+
+test("Work links encode one conversation and one turn and refuse ambiguous or invalid IDs", () => {
+  const path = workTurnPath("tenant:agent:_work.1", "turn_1-2")
+  expect(path).toBe("/workspace/?conversation=tenant%3Aagent%3A_work.1&turn=turn_1-2")
+  expect(readWorkTurnLink(new URL(path ?? "", "https://work.invalid").search)).toEqual({
+    conversation: "tenant:agent:_work.1", turnID: "turn_1-2",
+  })
+  for (const search of ["?conversation=work", "?turn=turn_1", "?conversation=&turn=turn_1",
+    "?conversation=work&conversation=other&turn=turn_1", "?conversation=work&turn=turn_1&turn=turn_2",
+    "?conversation=..&turn=turn_1", "?conversation=work&turn=%2Fsecret", "?conversation=%ZZ&turn=turn_1"]) {
+    expect(readWorkTurnLink(search)).toBeUndefined()
+  }
+})
 
 describe("workspace API boundary", () => {
   test("missing or invalid money is unavailable rather than displayed as zero", () => {
@@ -65,4 +80,56 @@ describe("workspace API boundary", () => {
       status: 409, message: "foreign_turn",
     })
   })
+
+  test("recovers a durable turn from an ambiguous dispatch response and preserves a receipt-less failure", async () => {
+    const error = "prompt dispatch outcome is unknown; reservation retained"
+    fetchMock = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ error, turn: { id: "turn_original" } }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ turn: { id: "turn_original", state: "unknown" }, replayed: true }))
+      .mockResolvedValueOnce(Response.json({ error }, { status: 502 }))
+    await expect(submitWork("test", "work:1", "same text", "original-key")).resolves.toEqual({
+      turnID: "turn_original", unconfirmed: true,
+    })
+    await expect(submitWork("test", "work:1", "same text", "original-key")).resolves.toEqual({
+      turnID: "turn_original", unconfirmed: true,
+    })
+    await expect(submitWork("test", "work:1", "same text", "original-key")).rejects.toMatchObject({
+      status: 502, message: error,
+    })
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
+    }))
+  })
+})
+
+test("isolates pending submission metadata by credential and rejects a stale replacement", async () => {
+  const [scope, otherScope] = await Promise.all([
+    workSubmissionScope("synthetic-deployment-one"),
+    workSubmissionScope("synthetic-deployment-two"),
+  ])
+  const key = crypto.randomUUID()
+  const attempt = {
+    kind: "pending" as const, conversation: "work:1", key,
+    fingerprint: await workPromptFingerprint(key, "synthetic Work prompt"), startedAt: 1,
+  }
+  const receipt = { kind: "receipt" as const, conversation: attempt.conversation, key, startedAt: 1, turnID: "turn_original" }
+  const storage = new Map<string, string>()
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage")
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem(name: string) { return storage.get(name) ?? null },
+      setItem(name: string, value: string) { storage.set(name, value) },
+    },
+  })
+  try {
+    expect(replaceWorkSubmission(scope, attempt.conversation, undefined, attempt)).toEqual([attempt])
+    expect(readWorkSubmissions(otherScope)).toEqual([])
+    expect(replaceWorkSubmission(scope, attempt.conversation, attempt, receipt)).toEqual([receipt])
+    expect(() => replaceWorkSubmission(scope, attempt.conversation, attempt, undefined)).toThrow("This request changed")
+    expect(readWorkSubmissions(scope)).toEqual([receipt])
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor)
+    else Reflect.deleteProperty(globalThis, "sessionStorage")
+  }
 })

@@ -23,6 +23,11 @@ export function makeClient(portFetch: PortFetch, password?: string) {
   })
 }
 
+/** Invoke the SDK on the native port held by the caller's runtime lease. */
+export function withPortClient<T>(port: ContainerPort, fn: (client: ReturnType<typeof makeClient>) => Promise<T>): Promise<T> {
+  return fn(makeClient(portFetch(port)))
+}
+
 /** Rewrite requests to the container's local HTTP server. */
 export function portFetch(port: ContainerPort): PortFetch {
   return (input, init) => {

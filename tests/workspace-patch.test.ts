@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync, truncateSync, existsSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync, truncateSync, existsSync, lstatSync, readlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { invokeWorkspacePatch, WorkspacePatchStale } from "../workspace-patch"
@@ -147,5 +147,10 @@ it("recovers the exact dirty source tree without archiving generated data or cha
   expect(readFileSync(join(checkout, "note.txt"), "utf8")).toBe("latest unstaged edit\n")
   expect(readFileSync(join(checkout, "migration.sql"), "utf8")).toContain("CREATE TABLE directory")
   expect(readFileSync(join(checkout, "data.bin"))).toEqual(Buffer.from([0, 255, 2, 227]))
+  expect(lstatSync(join(checkout, "note.txt")).mode & 0o111).toBe(0o111)
+  expect(lstatSync(join(checkout, "shortcut")).isSymbolicLink()).toBe(true)
+  expect(readlinkSync(join(checkout, "shortcut"))).toBe("note.txt")
+  expect(readFileSync(join(checkout, "renamed with spaces.txt"), "utf8")).toBe("removed\n")
+  expect(existsSync(join(checkout, "removed.txt"))).toBe(false)
   for (const excluded of ["generated.sqlite", ".stow", "local-only"]) expect(existsSync(join(checkout, excluded))).toBe(false)
 })

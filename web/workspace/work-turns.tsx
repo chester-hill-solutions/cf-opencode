@@ -16,9 +16,10 @@ const turnLabels: Record<ListedTurn["state"], string> = {
   unknown: "Outcome unknown",
 }
 
-function WorkTurn({ turn, context, focusRequest }: { turn: ListedTurn; context: TurnControlContext; focusRequest?: number }) {
-  const [open, setOpen] = useState(false)
+function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: TurnControlContext; selection?: WorkTurnSelection }) {
+  const [open, setOpen] = useState(selection?.openReply ?? false)
   const row = useRef<HTMLLIElement>(null)
+  const focusRequest = selection?.request
 
   /**
    * @effect Bring the selected run's existing Work turn into view.
@@ -39,7 +40,7 @@ function WorkTurn({ turn, context, focusRequest }: { turn: ListedTurn; context: 
       <div className="conversation-key">{turn.id}</div>
       <WorkTurnControls turn={turn} context={context} />
       {turn.state !== "queued" && (
-        <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
           <summary>Read reply</summary>
           {open && <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
             live={["accepted", "dispatched", "running"].includes(turn.state)} />}
@@ -52,6 +53,7 @@ function WorkTurn({ turn, context, focusRequest }: { turn: ListedTurn; context: 
 export interface WorkTurnSelection {
   turnID: string
   request: number
+  openReply?: boolean
 }
 
 function useRetainedTurn(context: TurnControlContext, selection: WorkTurnSelection | null) {
@@ -95,7 +97,7 @@ export function WorkTurns({ selection, ...context }: TurnControlContext & { sele
       {retained?.error && <p role="alert" className="field-error">{retained.error}</p>}
       {turns.length ? <ul className="work-turns">
         {turns.map((turn) => <WorkTurn key={turn.id} turn={turn} context={context}
-          focusRequest={selection?.turnID === turn.id ? selection.request : undefined} />)}
+          selection={selection?.turnID === turn.id ? selection : undefined} />)}
       </ul> : <p className="connection-note">No turns recorded yet.</p>}
     </>
   )

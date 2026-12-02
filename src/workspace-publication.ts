@@ -1,4 +1,12 @@
 import { readPublicGitHead } from "./public-git-refs"
+import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./workspace-revision"
+import {
+  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL, PUBLICATION_UUID as UUID,
+  publicationBoolean as booleanField, publicationInteger as integerField, publicationString as stringField,
+  WorkspacePublicationError, type PullRequest,
+} from "./workspace-publication-contract"
+
+export { parsePublicationReceipt, WorkspacePublicationError, type PublicationReceipt, type PullRequest } from "./workspace-publication-contract"
 
 /**
  * Draft pull-request publication for a bound workspace repository.
@@ -8,75 +16,25 @@ import { readPublicGitHead } from "./public-git-refs"
  * request. The GitHub token is read per call and never stored here.
  */
 
-export class WorkspacePublicationError extends Error {
-  readonly code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE"
-  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string) {
-    super(message)
-    this.code = code
-    this.name = "WorkspacePublicationError"
-  }
-}
-
 export interface PublicationRequest {
   requestID: string
+  revision?: WorkspaceRevisionSelection
   title?: string
   body?: string
 }
 
-export interface PullRequest {
-  number: number
-  url: string
-  draft: boolean
-}
-
-export interface PublicationReceipt {
-  schemaVersion: 1
-  requestID: string
-  repository: string
-  branch: string
-  baseBranch: string
-  commit: string
-  pullRequest: PullRequest
-  publishedAt: number
-}
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-const PULL_URL = /^https:\/\/github\.com\/\S+$/
 const MAX_TITLE = 200
 const MAX_BODY = 4000
-
-function invalid(): never {
-  throw new WorkspacePublicationError("INVALID_PUBLICATION", "Publication metadata is invalid.")
-}
-
-function stringField(value: unknown, pattern?: RegExp): string {
-  if (typeof value !== "string" || (pattern !== undefined && !pattern.test(value))) invalid()
-  return value
-}
-
-function booleanField(value: unknown): boolean {
-  if (typeof value !== "boolean") invalid()
-  return value
-}
-
-function integerField(value: unknown, minimum: number): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) invalid()
-  return value
-}
-
-function pullRequestReceipt(value: unknown): PullRequest {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
-  const body = value as Record<string, unknown>
-  return { number: integerField(body.number, 1), url: stringField(body.url, PULL_URL), draft: booleanField(body.draft) }
-}
 
 /** A publish request. `requestID` makes a retry the same publication. */
 export function parsePublicationRequest(value: unknown): PublicationRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
   const body = value as Record<string, unknown>
-  if (Object.keys(body).some((key) => !["requestID", "title", "body"].includes(key))) invalid()
+  if (Object.keys(body).some((key) => !["requestID", "revision", "title", "body"].includes(key))) invalid()
   const request: PublicationRequest = { requestID: stringField(body.requestID, UUID) }
+  if (body.revision !== undefined) {
+    try { request.revision = parseWorkspaceRevision(body.revision) } catch { invalid() }
+  }
   if (body.title !== undefined) request.title = text(body.title, MAX_TITLE, "title")
   if (body.body !== undefined) request.body = text(body.body, MAX_BODY, "body")
   return request
@@ -87,22 +45,6 @@ function text(value: unknown, max: number, field: string): string {
     throw new WorkspacePublicationError("INVALID_PUBLICATION", `${field} must be 1–${max} characters.`)
   }
   return value
-}
-
-export function parsePublicationReceipt(value: unknown): PublicationReceipt {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
-  const body = value as Record<string, unknown>
-  if (body.schemaVersion !== 1) invalid()
-  return {
-    schemaVersion: 1,
-    requestID: stringField(body.requestID, UUID),
-    repository: stringField(body.repository),
-    branch: stringField(body.branch),
-    baseBranch: stringField(body.baseBranch),
-    commit: stringField(body.commit, COMMIT),
-    pullRequest: pullRequestReceipt(body.pullRequest),
-    publishedAt: integerField(body.publishedAt, 0),
-  }
 }
 
 /** `owner/repo` from a canonical GitHub URL; the binding already validated it. */
@@ -122,17 +64,30 @@ interface PullLookup {
   owner: string
   repo: string
   branch: string
+  expected?: { commit: string; baseBranch: string }
 }
 
-function githubPull(value: unknown): PullRequest {
+function githubPull(value: unknown, lookup: PullLookup): PullRequest {
   const raw = value as Record<string, unknown> | null
   if (!raw || typeof raw !== "object") {
     throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected pull request.")
   }
   try {
-    return { number: integerField(raw.number, 1), url: stringField(raw.html_url, PULL_URL), draft: booleanField(raw.draft) }
+    const pull = { number: integerField(raw.number, 1), url: stringField(raw.html_url, PULL_URL), draft: booleanField(raw.draft) }
+    if (lookup.expected) verifyPullIdentity(raw, lookup, pull)
+    return pull
   } catch {
     throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected pull request.")
+  }
+}
+
+function verifyPullIdentity(raw: Record<string, unknown>, lookup: PullLookup, pull: PullRequest) {
+  const head = referenceRecord(raw.head), base = referenceRecord(raw.base)
+  const name = `${lookup.owner}/${lookup.repo}`.toLowerCase()
+  const repository = (branch: Record<string, unknown>) => stringField(referenceRecord(branch.repo).full_name).toLowerCase()
+  if (head.sha !== lookup.expected?.commit || head.ref !== lookup.branch || base.ref !== lookup.expected?.baseBranch ||
+    repository(head) !== name || repository(base) !== name || pull.url.toLowerCase() !== `https://github.com/${name}/pull/${pull.number}`) {
+    throw new Error("Unexpected pull request identity")
   }
 }
 
@@ -207,6 +162,7 @@ export async function readWorkspaceRemoteHead(input: {
 
 async function openPullRequest(input: PullLookup): Promise<PullRequest | undefined> {
   const query = new URLSearchParams({ head: `${input.owner}:${input.branch}`, state: "open", per_page: "1" })
+  if (input.expected) query.set("base", input.expected.baseBranch)
   const response = await github(input.fetcher, input.token, `/repos/${input.owner}/${input.repo}/pulls?${query}`)
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
@@ -216,7 +172,7 @@ async function openPullRequest(input: PullLookup): Promise<PullRequest | undefin
   if (!Array.isArray(found)) {
     throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected lookup result.")
   }
-  return found.length === 0 ? undefined : githubPull(found[0])
+  return found.length === 0 ? undefined : githubPull(found[0], input)
 }
 
 /**
@@ -232,18 +188,20 @@ export async function ensureDraftPullRequest(input: {
   title: string
   body: string
   token: string
+  commit?: string
   fetcher?: typeof fetch
 }): Promise<PullRequest> {
   const fetcher = input.fetcher ?? fetch
   const { owner, repo } = repositoryIdentity(input.repository)
-  const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch }
+  const expected = input.commit ? { commit: input.commit, baseBranch: input.baseBranch } : undefined
+  const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch, expected }
   const existing = await openPullRequest(lookup)
   if (existing) return existing
   const response = await github(fetcher, input.token, `/repos/${owner}/${repo}/pulls`, {
     method: "POST",
     body: JSON.stringify({ title: input.title, head: input.branch, base: input.baseBranch, draft: true, body: input.body }),
   })
-  if (response.ok) return githubPull(await response.json().catch(() => undefined))
+  if (response.ok) return githubPull(await response.json().catch(() => undefined), lookup)
   await response.body?.cancel().catch(() => {})
   // A concurrent attempt may have won between the lookup and the create.
   const raced = await openPullRequest(lookup).catch(() => undefined)

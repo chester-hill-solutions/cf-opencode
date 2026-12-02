@@ -1,0 +1,92 @@
+[
+  {
+    "label": "native filesystem S3",
+    "startupAndContractMs": 174,
+    "checks": [
+      {
+        "name": "binary unicode metadata roundtrip",
+        "pass": true
+      },
+      {
+        "name": "byte range",
+        "pass": true
+      },
+      {
+        "name": "empty object",
+        "pass": true
+      },
+      {
+        "name": "prefix listing",
+        "pass": true
+      },
+      {
+        "name": "conditional create rejects existing object",
+        "pass": true
+      },
+      {
+        "name": "stale conditional overwrite rejected",
+        "pass": true
+      },
+      {
+        "name": "concurrent conditional creates have one winner",
+        "pass": true
+      },
+      {
+        "name": "delete object",
+        "pass": true
+      }
+    ],
+    "survivesCloseReopen": true
+  },
+  {
+    "label": "embedded Go Wasm memory in Node",
+    "startupAndContractMs": 77,
+    "checks": [
+      {
+        "name": "binary unicode metadata roundtrip",
+        "pass": true
+      },
+      {
+        "name": "byte range",
+        "pass": true
+      },
+      {
+        "name": "empty object",
+        "pass": true
+      },
+      {
+        "name": "prefix listing",
+        "pass": true
+      },
+      {
+        "name": "conditional create rejects existing object",
+        "pass": true
+      },
+      {
+        "name": "stale conditional overwrite rejected",
+        "pass": true
+      },
+      {
+        "name": "concurrent conditional creates have one winner",
+        "pass": true
+      },
+      {
+        "name": "delete object",
+        "pass": true
+      }
+    ],
+    "capabilities": {
+      "backend": "memory",
+      "maxBytes": 10000000,
+      "maxObjects": 100,
+      "persistent": false,
+      "multipart": true,
+      "upstream": false,
+      "conditionalWrites": true,
+      "guardedSaves": true,
+      "durableSaveRequests": false,
+      "recoveryHolds": false
+    },
+    "survivesCloseReopen": false
+  }
+]

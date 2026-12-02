@@ -5,6 +5,9 @@ import { WORK_REPLY_CURSOR_HEADER } from "../events"
 import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
 import { turnList } from "./turn-list"
+import type { NativeExecutionUsage } from "./native-execution-usage"
+
+type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
 /**
  * HTTP answers for turn identity (R1-4a). Every receipt is built here so the
@@ -44,7 +47,7 @@ export function queuedEntryReceipt(entry: QueuedEntry | undefined): Record<strin
 }
 
 /** A repeated key answers with the turn it already started. */
-export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord): Promise<Response> {
+export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader): Promise<Response> {
   const state = await store.get()
   const current = turnByID(state, turn.id)
   if (turn.state === "accepted" && (!current || current.state === "accepted")) {
@@ -59,7 +62,7 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
     duplicate: true,
     sessionID: observed.sessionID ?? state.sessionID,
     ...queuedEntryReceipt(entry),
-    turn: publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID }),
+    turn: publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution: await usage?.get(observed.id) }),
   })
 }
 
@@ -72,10 +75,11 @@ export type RefusedTurn =
 export async function refusedTurnReceipt(
   store: ConversationStore,
   result: RefusedTurn,
+  usage?: UsageReader,
 ): Promise<Response> {
   if (result.kind === "conflict") return turnConflictReceipt(result.turnID)
   if (result.kind === "expired") return turnExpiredReceipt()
-  return turnReplayReceipt(store, result.turn)
+  return turnReplayReceipt(store, result.turn, usage)
 }
 
 /** Nothing was queued: the caller gets the refusal, never a turn id. */
@@ -125,18 +129,11 @@ export async function cancelTurn(
 
 /** `GET /turns/:id/reply`: the assistant text this conversation still retains. */
 export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
-  const turn = await store.getTurn(turnID)
-  if (!turn) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const events = await store.eventsAfter(0)
-  const cursor = events.at(-1)?.seq ?? 0
-  const latest = events.reverse().find(({ event }) =>
-    event.turnID === turnID && event.type === "assistant")?.event
-  const reply = latest?.type === "assistant" ? latest.text : ""
-  const available = reply.length > 0
+  const snapshot = await store.readTurnOutput(turnID)
+  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const { cursor, turn, reply = "" } = snapshot
   return Response.json({
-    available,
-    reply,
-    replay: available ? "retained" : turn.startedAt ? "expired" : "none",
+    reply, ...turnOutput(turn, reply.length > 0),
   }, { headers: { [WORK_REPLY_CURSOR_HEADER]: String(cursor), "cache-control": "no-store" } })
 }
 
@@ -158,6 +155,7 @@ function cancelTarget(request: Request, pathname: string): string | undefined {
  * or the live runtime and must never start lifecycle recovery or jobs.
  */
 export interface TurnControl {
+  nativeUsage?: UsageReader
   questions(): Promise<Response>
   answer(requestID: string, body: unknown): Promise<Response>
   cancel(turnID: string): Promise<Response>
@@ -183,22 +181,28 @@ export async function passiveReadRoute(
 }
 
 async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
-  if (pathname === "/turns") return Response.json(turnList(await store.get()))
+  if (pathname === "/turns") {
+    const list = turnList(await store.get())
+    const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))
+    for (const turn of list.turns) {
+      const sample = usage?.get(turn.id)
+      if (sample) turn.accounting.nativeExecution = sample
+    }
+    return Response.json(list)
+  }
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID)
-  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length))
+  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage)
   if (pathname === "/questions") return control.questions()
   return undefined
 }
 
-/** Whether this conversation still holds a replayable frame for the turn. */
-async function turnOutput(store: ConversationStore, turn: TurnRecord) {
-  const retained = (await store.eventsAfter(0)).some((entry) => entry.event.turnID === turn.id)
+function turnOutput(turn: TurnRecord, retained: boolean) {
   if (retained) return { available: true, replay: "retained" as const }
   return { available: false, replay: turn.startedAt ? "expired" as const : "none" as const }
 }
 
-export async function turnStatusReceipt(store: ConversationStore, rawID: string): Promise<Response> {
+export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader): Promise<Response> {
   let id: string
   try {
     id = decodeURIComponent(rawID)
@@ -206,21 +210,22 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string)
     return Response.json({ error: "invalid turn id" }, { status: 400 })
   }
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
-  const state = await store.get()
-  const stored = turnByID(state, id)
-  if (!stored) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const snapshot = await store.readTurnOutput(id)
+  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const { state, turn: stored, hasOutput } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
   return Response.json({
     turn: {
       ...publicTurn(turn, {
         activeReservationID: state.budgetReservation?.reservationID,
+        nativeExecution: await usage?.get(turn.id),
         ...completionOption(state, turn),
       }),
       progress: turnProgress(state, turn),
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
       retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
-      output: await turnOutput(store, turn),
+      output: turnOutput(turn, hasOutput),
     },
   })
 }

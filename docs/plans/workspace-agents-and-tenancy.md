@@ -1,6 +1,15 @@
 # Workspace, agents and multitenancy
 
-Status: proposed, 2026-11-18.
+> **Identity design proposal, 2026-11-18.** The [master plan](../roadmap.md#current-gate-ledger) owns tenancy sequencing and the G1 isolation gate.
+
+**Reconciled 2026-12-01.** R1-5/6/8/9 in the
+[canonical next-step queue](../roadmap.md#current-product-sequence) own strict
+identity, scoped credentials, quotas and cross-tenant proof. One team per account
+or qualified standalone host remains the pilot topology; the shared bearer is
+not external multi-user authorization. The legacy backfill/readability language
+below is conditional on a named retained-data requirement under the master
+plan's hard-cut policy, not a separate migration commitment. This proposal does
+not change PORT's host direction or the current public contract.
 
 This maps the product from one global configuration to tenants, workspaces and
 agents. It builds on the dormant naming layer already in `src/tenancy.ts` and

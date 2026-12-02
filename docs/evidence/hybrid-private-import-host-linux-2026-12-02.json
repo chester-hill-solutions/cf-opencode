@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "result": "passed",
+  "scope": "Offline Linux arm64 package start, private-peer boundary, single-process ownership and forced-termination recovery for the standalone repository import component.",
+  "reproduce": "sh bench/hybrid/standalone/verify-import-host.sh",
+  "imageID": "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2",
+  "runtime": "Linux arm64, Bun 1.4.5 (a7733435c)",
+  "isolation": {
+    "externalNetwork": false,
+    "imagePull": false,
+    "uid": 65532,
+    "gid": 65532,
+    "readOnlyRoot": true,
+    "mountedPackageFiles": [
+      "import-host.js",
+      "installation.test.js"
+    ],
+    "taskExecution": false
+  },
+  "checks": {
+    "passed": 3,
+    "failed": 0,
+    "assertions": 33,
+    "loopbackOnly": true,
+    "wrongPeer": 401,
+    "foreignScope": 404,
+    "concurrentOwnerRefused": true,
+    "hostSIGKILLThenRestart": true,
+    "retargetedScopeRefused": true,
+    "sharedScopeDirectoryRefused": true,
+    "peerPreservedOnConcurrentAndRepeatedInit": true
+  },
+  "artifacts": [
+    {
+      "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/aboiteau-import-host-package.sY9P7Q/import-host.js",
+      "sha256": "654264bf7369975f41c052a1cb427279487e73a56b5af01331787b0cdd46e892"
+    },
+    {
+      "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/aboiteau-import-host-package.sY9P7Q/installation.test.js",
+      "sha256": "6d717fc3aa12e440732dc30dac3ca305768d7411eb12d450ab12bdb9813eb983"
+    }
+  ],
+  "log": {
+    "path": "/private/tmp/aboiteau-import-final-rerun-2026-12-02.J51VwE/import-host.log",
+    "sha256": "7ebf1425fa8a77c89997312522031df4cff3937ffa2263adc5a0b79707a41324"
+  },
+  "sourceFiles": [
+    {
+      "path": "scripts/serve-workspace-import.ts",
+      "sha256": "73dcabc16aeb05e9d5e58ce9dd4ee6df95ab05d346da1388f7137b7b1dde092f"
+    },
+    {
+      "path": "tests/serve-workspace-import.test.ts",
+      "sha256": "0004f6a4161456c8d899010d7295fe1dcdeebe1dc43f2d32c15d3bc1b426c0ef"
+    },
+    {
+      "path": "bench/hybrid/standalone/verify-import-host.sh",
+      "sha256": "284b2bbb5be005334223f97a2fca2f898bb980fffb16623d9ad41170b496fa46"
+    },
+    {
+      "path": "workspace-repository-import-service.ts",
+      "sha256": "582239e4d7c974f92906f44ee3bfdaf32f98ac894bcdd2a6d5c0251aaf0cc1a3"
+    },
+    {
+      "path": "workspace-repository-import-stow.ts",
+      "sha256": "f6f89ff99500a8f7176c20798df8f5d26bd154c47707776c9c1725c824823b77"
+    },
+    {
+      "path": "runtime/stow/s3-signing.ts",
+      "sha256": "9dbd7fc2fe8fbf2aa44d648438e80b591114e64fc1b4d559494d31b05d789486"
+    },
+    {
+      "path": "runtime/stow/workspace.mjs",
+      "sha256": "9c8a611a6318ad8974e67bafe7176a8f6313debf8fdb40f2b51d853a70c8a1e9"
+    },
+    {
+      "path": "runtime/stow/workspace-core.mjs",
+      "sha256": "e5d765a3f2b102b59ecc903391ce5bb6c18f521b35d2c2621b8fa082d40b4fa5"
+    },
+    {
+      "path": "runtime/stow/workspace-format.mjs",
+      "sha256": "01783f401e4a5be8b7ce49988c75b1ad2cdfb74bacf85822ba93b1d4b22f3e50"
+    },
+    {
+      "path": "runtime/stow/workspace-writers.mjs",
+      "sha256": "d648faa2293d6f0f53ec4e2cbdbff98f39fa15c5041898cc11796f0830bbc2d6"
+    },
+    {
+      "path": "workspace-repository.ts",
+      "sha256": "19720e7dc3052ef1d51b85ee5987870617ae73a073ef153583b8186510ebb8d0"
+    }
+  ],
+  "qualification": "Final pinned offline Linux package startup/recovery: three tests and 33 assertions. The paired native Stow verifier covers private Git, pending selection, mismatch refusal, exact revision recovery, restart, and live-head preservation. Full standalone installation, upgrades, and rollback remain open.",
+  "sameBundleRestoreOnMacOS": {
+    "evidence": "hybrid-private-repository-import-2026-12-02.json",
+    "bundleSHA256": "654264bf7369975f41c052a1cb427279487e73a56b5af01331787b0cdd46e892",
+    "receiptStatus": 200,
+    "wrongBaseStatus": 404,
+    "reused": true,
+    "provisionedFromPendingSelection": true,
+    "recoveredRevision": "b8bb7aff-e401-8f32-afbb-c8bc134d1c76",
+    "githubTokenFilePresent": false,
+    "liveHeadPreserved": "d51add6f-d574-412e-967c-754f146741e2",
+    "fixtureGitRequests": 0,
+    "peerPreservedOnRepeatedInit": true
+  },
+  "previousReceipt": {
+    "log": {
+      "path": "/private/tmp/aboiteau-private-import-linux-clone-env-release.log",
+      "sha256": "693634fa4077bd0be2c41d0f943621c465aa29e1b42ab363a3d554c2ac42c748"
+    },
+    "artifacts": [
+      {
+        "path": "/private/tmp/aboiteau-import-host-package.A0evAu/import-host.js",
+        "sha256": "8b1e342c919b1da6e817ea1982c95f47f8b126db252a6d944db09b92b559f844"
+      },
+      {
+        "path": "/private/tmp/aboiteau-import-host-package.A0evAu/installation.test.js",
+        "sha256": "cd6767f311ee2124b38b32f836cdafa08b62b81798b6181efeeaa66a1c1e1f9f"
+      }
+    ],
+    "sameBundleRestoreOnMacOS": {
+      "evidence": "hybrid-private-repository-import-2026-12-02.json",
+      "bundleSHA256": "8b1e342c919b1da6e817ea1982c95f47f8b126db252a6d944db09b92b559f844",
+      "receiptStatus": 200,
+      "reused": true,
+      "recoveredRevision": "c6c63c17-7b05-8e7f-a83b-422c33c04a0e",
+      "githubTokenFilePresent": false,
+      "liveHeadPreserved": "d654f0d5-1b13-45a3-a5e7-277e8af14c59",
+      "fixtureGitRequests": 0
+    }
+  }
+}

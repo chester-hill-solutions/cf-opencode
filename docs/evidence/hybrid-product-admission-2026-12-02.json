@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "scope": "local product composition: ConversationMessagePipeline + ConversationAdmissions + ConversationSessions + real Settings reservation/usage/release",
+  "result": {
+    "admitted": {
+      "ok": true,
+      "replayed": false,
+      "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+      "turn": {
+        "id": "turn_205122a9-dbb8-4f78-8631-a2d9e6cda498",
+        "state": "running",
+        "acceptedAt": "2026-12-02T05:12:11.950Z",
+        "startedAt": "2026-12-02T05:12:12.055Z",
+        "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "configuration": {
+          "settingsVersion": null,
+          "fingerprint": null
+        },
+        "accounting": {
+          "state": "unknown"
+        },
+        "cancellation": {
+          "requested": false,
+          "observedStop": false,
+          "settled": false
+        },
+        "recovery": {
+          "available": false,
+          "fromTurnID": null,
+          "restored": false
+        }
+      }
+    },
+    "settled": {
+      "result": {
+        "operationId": "9156ca35-317f-4db7-ba2e-3c56fa161eec",
+        "session": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "status": "done",
+        "text": "local-fixture:aboiteau-hybrid-product-message-v1"
+      },
+      "reservationID": "9156ca35-317f-4db7-ba2e-3c56fa161eec",
+      "turnID": "turn_205122a9-dbb8-4f78-8631-a2d9e6cda498",
+      "terminal": {
+        "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "assistantMessageID": "msg_2352af8bf001HxPavnWFZJxEse",
+        "seq": 19
+      },
+      "execution": {
+        "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "startedSeq": 3,
+        "terminalSeq": 20,
+        "latestStepSeq": 19,
+        "latestStepAt": 1796188338457,
+        "terminalOutcome": "succeeded"
+      },
+      "conversationID": "4fe40f76cf044778b2d8609fde1e91e0e0f0b55f7ad919afbffe3a4abe6d3b37",
+      "phase": "idle",
+      "settledTurn": {
+        "id": "turn_205122a9-dbb8-4f78-8631-a2d9e6cda498",
+        "state": "completed",
+        "acceptedAt": 1796188331950,
+        "delivery": "queue",
+        "digest": "eb0dbb18dc4de79bbafb4cd1e8a1a22d",
+        "startedAt": 1796188332055,
+        "reservationID": "9156ca35-317f-4db7-ba2e-3c56fa161eec",
+        "executionBaseline": 0,
+        "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "finishedAt": 1796188339688
+      },
+      "turnCompletion": {
+        "turnID": "turn_205122a9-dbb8-4f78-8631-a2d9e6cda498",
+        "at": 1796188339547,
+        "outcome": "completed",
+        "sessionID": "ses_dcad5204cffecxY4sUi1RsItdq",
+        "assistantMessageID": "msg_2352af8bf001HxPavnWFZJxEse"
+      },
+      "reservationAfterRelease": null,
+      "retirement": {
+        "conversationID": "4fe40f76cf044778b2d8609fde1e91e0e0f0b55f7ad919afbffe3a4abe6d3b37",
+        "reservationID": "9156ca35-317f-4db7-ba2e-3c56fa161eec",
+        "date": "2026-12-02",
+        "reason": "released",
+        "retiredAt": 1796188339683,
+        "released": true
+      },
+      "settings": {
+        "date": "2026-12-02",
+        "costUSD": 0,
+        "reservedUSD": 0,
+        "admittedUSD": 0,
+        "input": 20,
+        "output": 2,
+        "conversations": 1,
+        "historicalUsageUnreconciled": false,
+        "unknownReconciliationCount": 0
+      },
+      "fixtureReads": 1,
+      "modelCalls": 2,
+      "nativeBinding": false
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
+import { browserMcpConfigured } from "../../src/browser-mcp.ts"
 import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_AGENT } from "../../src/harness-feedback-contract.ts"
 
 export type RuntimeEnvironment = Record<string, string | undefined>
@@ -77,9 +78,11 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   const reporting = env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN
   const investigation = env.HARNESS_FEEDBACK_AGENT === "1"
   const inspection = env.WORKSPACE === "/workspace"
-  if (!reporting && !investigation && !inspection) return env.OPENCODE_CONFIG_CONTENT
+  // The feedback investigator stays narrow: no browser, no shell.
+  const browser = !investigation && browserMcpConfigured(env)
+  if (!reporting && !investigation && !inspection && !browser) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
-  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, Boolean(reporting) && !investigation) }
+  const configured = { ...content, ...bundledPlugins(content.plugins, inspection, Boolean(reporting) && !investigation, browser) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
@@ -91,12 +94,13 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   return JSON.stringify(configured)
 }
 
-function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean) {
+function bundledPlugins(existing: unknown[] | undefined, inspection: boolean, reporting: boolean, browser: boolean) {
   const plugins = [...(existing ?? [])]
-  // OpenCode imports each entry as a module; a directory is not importable, and
-  // a failed reload leaves the runtime with no provider catalogue at all.
-  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
-  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
+  // OpenCode resolves a configured plugin as a package or a directory and drops
+  // a bare file path without loading it; every entry below is a directory.
+  if (inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
+  if (reporting) plugins.push(fileURLToPath(new URL("harness-feedback", import.meta.url)))
+  if (browser) plugins.push(fileURLToPath(new URL("crab-browser", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 
