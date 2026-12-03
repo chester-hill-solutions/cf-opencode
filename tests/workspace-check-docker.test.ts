@@ -22,12 +22,13 @@ test("owned profile rejects secret environment, overridden entrypoints, volumes 
 })
 
 test("checker image accepts Docker API omission of empty Cmd and explicit empty forms", async () => {
-  const request = await checkRequest(), image = checkerImage(request.imageID)
-  const config = image[0].Config
-  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: undefined } }], request.imageID)).toBe("linux/amd64")
-  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: null } }], request.imageID)).toBe("linux/amd64")
-  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: [] } }], request.imageID)).toBe("linux/amd64")
-  expect(() => inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: ["unexpected"] } }], request.imageID)).toThrow("Checker profile mismatch")
+  const request = await checkRequest(), [image] = checkerImage(request.imageID)
+  if (!image) throw new Error("Checker inspect fixture is missing the image")
+  const config = image.Config
+  expect(inspectCheckerImage([{ ...image, Config: { ...config, Cmd: undefined } }], request.imageID)).toBe("linux/amd64")
+  expect(inspectCheckerImage([{ ...image, Config: { ...config, Cmd: null } }], request.imageID)).toBe("linux/amd64")
+  expect(inspectCheckerImage([{ ...image, Config: { ...config, Cmd: [] } }], request.imageID)).toBe("linux/amd64")
+  expect(() => inspectCheckerImage([{ ...image, Config: { ...config, Cmd: ["unexpected"] } }], request.imageID)).toThrow("Checker profile mismatch")
 })
 
 test("collector journals before create, ignores fake success stdout, and retains exact identity/log digest", async () => {
