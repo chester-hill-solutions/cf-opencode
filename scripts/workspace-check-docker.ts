@@ -83,7 +83,8 @@ function object(value: unknown): Record<string, unknown> {
 export function inspectCheckerImage(value: unknown, expectedID: string): string {
   if (!Array.isArray(value) || value.length !== 1) throw new Error("Checker image invalid")
   const image = object(value[0]), config = object(image.Config), labels = object(config.Labels)
-  if (image.Id !== expectedID || labels["org.aboiteau.check.profile"] !== CHECK_PROFILE || config.User !== "65532:65532" || JSON.stringify(config.Entrypoint) !== JSON.stringify(CHECK_ENTRYPOINT) || (config.Cmd !== null && (!Array.isArray(config.Cmd) || config.Cmd.length)) || (config.Volumes !== null && config.Volumes !== undefined) || (config.OnBuild !== null && config.OnBuild !== undefined && (!Array.isArray(config.OnBuild) || config.OnBuild.length)) || config.Healthcheck) throw new Error("Checker profile mismatch")
+  const command = config.Cmd ?? []
+  if (image.Id !== expectedID || labels["org.aboiteau.check.profile"] !== CHECK_PROFILE || config.User !== "65532:65532" || JSON.stringify(config.Entrypoint) !== JSON.stringify(CHECK_ENTRYPOINT) || !Array.isArray(command) || command.length || (config.Volumes !== null && config.Volumes !== undefined) || (config.OnBuild !== null && config.OnBuild !== undefined && (!Array.isArray(config.OnBuild) || config.OnBuild.length)) || config.Healthcheck) throw new Error("Checker profile mismatch")
   if (!Array.isArray(config.Env) || config.Env.length > 16) throw new Error("Checker environment invalid")
   const names = new Set<string>()
   for (const entry of config.Env) {

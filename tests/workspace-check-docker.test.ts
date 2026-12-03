@@ -21,6 +21,15 @@ test("owned profile rejects secret environment, overridden entrypoints, volumes 
   for (const forbidden of ["--volume", "-v", "--mount", "--env", "-e", "--publish", "--privileged"]) expect(args).not.toContain(forbidden)
 })
 
+test("checker image accepts Docker API omission of empty Cmd and explicit empty forms", async () => {
+  const request = await checkRequest(), image = checkerImage(request.imageID)
+  const config = image[0].Config
+  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: undefined } }], request.imageID)).toBe("linux/amd64")
+  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: null } }], request.imageID)).toBe("linux/amd64")
+  expect(inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: [] } }], request.imageID)).toBe("linux/amd64")
+  expect(() => inspectCheckerImage([{ ...image[0], Config: { ...config, Cmd: ["unexpected"] } }], request.imageID)).toThrow("Checker profile mismatch")
+})
+
 test("collector journals before create, ignores fake success stdout, and retains exact identity/log digest", async () => {
   const dir = await directory(), request = await checkRequest(), snapshot = await checkSnapshot()
   const docker = fakeCheckDocker({ exitCode: 7, onCreate: async () => {
