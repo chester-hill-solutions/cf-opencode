@@ -104,10 +104,17 @@ export class ConversationTurnObservation {
 
   /** Returns true when a stale turn was closed and there is nothing left to poll. */
   private async reconcileStale(state: ConversationState): Promise<boolean> {
-    const action = staleAction(state, Date.now(), false)
+    const action = staleAction(this.observationAge(state), Date.now(), false)
     if (action === "settlement") return this.closeStaleSettlement(state)
     if (action === "timeout") return this.closeStaleTimeout(state)
     return false
+  }
+
+  /** Fresh tool work extends the running turn's observation window, not its accounting. */
+  private observationAge(state: ConversationState): ConversationState {
+    const turn = activeObservationTurn(state)
+    const activity = turn?.lastToolActivityAt
+    return hasFreshToolActivity(state, activity) ? { ...state, runStartedAt: activity } : state
   }
 
   private async closeStaleSettlement(state: ConversationState): Promise<boolean> {
@@ -176,6 +183,18 @@ export class ConversationTurnObservation {
         : (settings?.pollSeconds ?? 2) * 1000),
     }
   }
+}
+
+function activeObservationTurn(state: ConversationState) {
+  if ((state.phase ?? "idle") !== "running" || !state.turnID || !state.sessionID) return undefined
+  const turn = state.turns?.find((candidate) => candidate.id === state.turnID)
+  if (!turn || (turn.state !== "running" && turn.state !== "dispatched")) return undefined
+  return turn.sessionID === state.sessionID ? turn : undefined
+}
+
+function hasFreshToolActivity(state: ConversationState, activity: number | undefined): activity is number {
+  return typeof state.runStartedAt === "number" && typeof activity === "number" && Number.isFinite(activity) &&
+    activity > state.runStartedAt && activity <= Date.now()
 }
 
 /** Whether this turn still expects a provider outcome worth polling. */

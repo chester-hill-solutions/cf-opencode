@@ -1,0 +1,242 @@
+/// <reference types="bun" />
+/** Offline, loopback-only regression for one CLI issue turn across a Worker restart. */
+import assert from "node:assert/strict"
+import { builtinModules } from "node:module"
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { delimiter, dirname, join } from "node:path"
+import { pathToFileURL } from "node:url"
+import { readWorkTurnLink } from "../src/work-turn-link"
+import { accountingPolicyConfig, accountingPolicyStart } from "../test/helpers/accounting-policy"
+import { usageLogResponse } from "../test/helpers/usage-log"
+
+const project = dirname(import.meta.dir)
+const conversation = "portable:issue-work"
+const sessionID = "ses_portable_issue"
+const approvalID = "perm_portable_issue"
+const issueURL = "https://github.com/example/portable-fixture/issues/42"
+const issue = { title: "Check the synthetic handoff", body: "Return a bounded fixture report.", url: issueURL }
+const prompt = `# ${issue.title}\n\nSource: ${issueURL}\n\n${issue.body}`
+const partial = "The synthetic issue is open."
+const reply = "The synthetic issue handoff was verified."
+const apiToken = "local-synthetic-api-token"
+const mcpToken = "local-synthetic-mcp-token"
+const data = (value: unknown) => Response.json({ data: value })
+const empty = () => new Response(null, { status: 204 })
+const sessionPath = `/api/session/${sessionID}`
+
+type RPC = { isError?: boolean; structuredContent?: unknown; content?: { text?: string }[] }
+
+function runtimeFixture() {
+  let starts = 0
+  const prompts: string[] = []
+  const routes: string[] = []
+  const decisions: unknown[] = []
+  const request = { id: approvalID, action: "shell", resources: ["printf synthetic-fixture"], sessionID }
+  const created = Date.now()
+  const comment = (final: boolean) => ({ id: "a_portable_issue", type: "assistant", content: [{ type: "text", text: final ? reply : partial }],
+    time: { created, ...(final ? { completed: Date.now() } : {}) }, ...(final ? { finish: "stop", cost: 0.001, tokens: { input: 10, output: 2 } } : {}) })
+  async function acceptPrompt(input: Request) {
+    const payload = await input.json() as { id?: unknown; text?: unknown; parts?: { text?: unknown }[] }
+    const value = payload.text ?? payload.parts?.map(part => part.text).join("")
+    assert.equal(value, prompt)
+    assert.equal(typeof payload.id, "string")
+    prompts.push(String(payload.id))
+    return data({})
+  }
+  async function runtime(input: Request, pathname: string): Promise<Response> {
+    if (pathname === `${sessionPath}/prompt` && input.method === "POST") return acceptPrompt(input)
+    if (pathname === `${sessionPath}/permission/${approvalID}/reply` && input.method === "POST") {
+      assert.equal(decisions.length, 0)
+      decisions.push(await input.json())
+      return empty()
+    }
+    if (pathname === `${sessionPath}/context`) return data(prompts.length ? [
+      { id: prompts[0], type: "user", content: [{ type: "text", text: prompt }] }, comment(decisions.length === 1),
+    ] : [])
+    if (pathname === `/api/experimental/session/${sessionID}/log`) {
+      return logResponse(input)
+    }
+    return routineRuntime(pathname)
+  }
+  function logResponse(input: Request) {
+    const finished = decisions.length > 0
+    const execution = finished ? "succeeded" : prompts.length ? "running" : undefined
+    return usageLogResponse(input, sessionID, finished ? [comment(true)] : [], { execution })
+  }
+  function routineRuntime(pathname: string): Response {
+    if (pathname === "/api/config") return Response.json(accountingPolicyConfig)
+    if (["/api/session", sessionPath].includes(pathname)) return data({ id: sessionID })
+    if (pathname === `${sessionPath}/model`) return empty()
+    if (pathname === `${sessionPath}/form`) return data([])
+    if (pathname === `${sessionPath}/permission`) return data(prompts.length && !decisions.length ? [request] : [])
+    if (pathname === "/api/event") return new Response("")
+    throw new Error(`Unexpected synthetic runtime request ${pathname}`)
+  }
+  function control(pathname: string): Response {
+    if (pathname === "/status") return Response.json({ initialized: true })
+    if (pathname === "/start") {
+      starts++
+      return Response.json(accountingPolicyStart)
+    }
+    if (pathname === "/configure") return Response.json({ ok: true })
+    if (pathname === "/checkpoint") return empty()
+    throw new Error(`Unexpected synthetic control request ${pathname}`)
+  }
+  async function fetcher(input: Request) {
+    const url = new URL(input.url)
+    routes.push(`${input.method} ${url.port}${url.pathname}`)
+    if (url.hostname !== "runtime.fixture") throw new Error("Outbound network refused by local fixture")
+    if (url.port === "4001" && url.pathname.startsWith("/opencode/")) return runtime(input, url.pathname.slice("/opencode".length))
+    if (url.port === "4001") return control(url.pathname)
+    throw new Error("Unconfigured synthetic runtime port")
+  }
+  return { fetcher, prompts, decisions, routes, starts: () => starts }
+}
+
+async function buildLocalWorker(directory: string, fixture: ReturnType<typeof runtimeFixture>) {
+  const wrangler = dirname(Bun.resolveSync("wrangler", project))
+  const { build } = await import(pathToFileURL(Bun.resolveSync("esbuild", wrangler)).href)
+  const { Miniflare, convertV4MiniflareOptions, Response: ServiceResponse } = await import(pathToFileURL(Bun.resolveSync("miniflare", wrangler)).href)
+  const bundle = join(directory, "worker.mjs")
+  await build({ entryPoints: [join(project, "src/index.ts")], outfile: bundle, bundle: true, format: "esm", platform: "neutral",
+    target: "es2022", external: ["cloudflare:*", "node:*", ...builtinModules], mainFields: ["browser", "module", "main"],
+    conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
+  function open(port: number): { ready: Promise<URL>; dispose(): Promise<void> } {
+    return new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port, resourcePersistencePath: join(directory, "storage"), workers: [{
+      name: "aboiteau-portable-cli-fixture", rootPath: directory, scriptPath: bundle, modules: true,
+      compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
+      durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
+      r2Buckets: ["CHECKPOINTS"], bindings: { API_TOKEN: apiToken, MCP_TOKEN: mcpToken, MCP_ENABLED: "1", VAULT_MASTER_KEY: "ab".repeat(32),
+        CONTAINER_URL: "http://runtime.fixture", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false" },
+      outboundService: async (request: Request) => {
+        const response = await fixture.fetcher(request)
+        return new ServiceResponse(response.status === 204 ? null : await response.arrayBuffer(), {
+          status: response.status, headers: Object.fromEntries(response.headers),
+        })
+      },
+    }] }))
+  }
+  return open
+}
+
+async function cli(origin: string, directory: string, flags: string[]) {
+  const command = Bun.spawn([process.execPath, "--no-env-file", join(project, "tools/cli/main.ts"), ...flags], {
+    cwd: project, env: { HOME: directory, PATH: `${directory}${delimiter}/usr/bin:/bin`, CF_OPENCODE_URL: origin, API_TOKEN: apiToken,
+      GH_FIXTURE_JSON: JSON.stringify(issue) }, stdout: "pipe", stderr: "pipe",
+  })
+  const [status, stdout, stderr] = await Promise.all([command.exited, new Response(command.stdout).text(), new Response(command.stderr).text()])
+  assert.equal(status, 0, stderr)
+  return JSON.parse(stdout) as unknown
+}
+
+async function rpc(origin: string, name: string, args: Record<string, unknown>, token = mcpToken) {
+  return fetch(`${origin}/mcp`, { method: "POST", headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream",
+    "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    redirect: "error", signal: AbortSignal.timeout(10_000) })
+}
+
+async function mcp(origin: string, name: string, args: Record<string, unknown>): Promise<RPC> {
+  const response = await rpc(origin, name, args)
+  const raw = await response.text()
+  assert.equal(response.status, 200, raw)
+  const line = raw.split("\n").find(row => row.startsWith("data: "))
+  return (JSON.parse(line?.slice(6) ?? raw) as { result: RPC }).result
+}
+
+async function waitFor<T>(label: string, read: () => Promise<T | undefined>): Promise<T> {
+  const until = Date.now() + 20_000
+  for (;;) {
+    const value = await read()
+    if (value !== undefined) return value
+    if (Date.now() >= until) throw new Error(`${label} did not become observable`)
+    await Bun.sleep(200)
+  }
+}
+
+async function visibleApproval(origin: string, turnID: string) {
+  const result = await mcp(origin, "questions", { conversation })
+  if (result.isError) return undefined
+  const { questions } = result.structuredContent as { questions: { id: string; turnID: string; kind: string }[] }
+  return questions.find(question => question.id === approvalID && question.turnID === turnID && question.kind === "permission")
+}
+
+async function verifiedStatus(origin: string, turnID: string) {
+  const value = await mcp(origin, "status", { conversation, turn: turnID })
+  if (value.isError) throw new Error("Exact MCP status was unavailable")
+  const { turn } = value.structuredContent as { turn: { id: string; state: string; sessionID: string; attention?: string; accounting: { state: string } } }
+  assert.equal(turn.id, turnID)
+  assert.equal(turn.sessionID, sessionID)
+  return turn
+}
+
+async function verifySecondClient(origin: string, turnID: string, fixture: ReturnType<typeof runtimeFixture>) {
+  const exact = { conversation, turn: turnID }
+  assert.equal((await rpc(origin, "status", exact, apiToken)).status, 401)
+  const pending = await waitFor("Original scoped approval after reopen", () => visibleApproval(origin, turnID))
+  assert.equal((await verifiedStatus(origin, turnID)).attention, "approval")
+  const snapshot = await mcp(origin, "read", exact)
+  assert.deepEqual(snapshot.structuredContent, { available: true, reply: partial, replay: "retained" })
+  const answer = { ...exact, questionID: pending.id, decision: "once" }
+  const wrong = await mcp(origin, "answer", { ...answer, turn: "turn_wrong" })
+  assert.equal(wrong.isError, true)
+  assert.match(wrong.content?.[0]?.text ?? "", /409 foreign_turn/)
+  assert.equal(fixture.decisions.length, 0)
+  const accepted = await mcp(origin, "answer", answer)
+  assert.deepEqual(accepted.structuredContent, { ok: true })
+  const repeated = await mcp(origin, "answer", answer)
+  assert.equal(repeated.isError, true)
+  assert.match(repeated.content?.[0]?.text ?? "", /409 (?:not_pending|foreign_turn)/)
+  assert.deepEqual(fixture.decisions, [{ decision: "once" }])
+  await waitFor("Original turn completion and accounting acknowledgement", async () => {
+    const turn = await verifiedStatus(origin, turnID)
+    return turn.state === "completed" && turn.accounting.state === "settled" ? turn : undefined
+  })
+  const final = await mcp(origin, "read", exact)
+  assert.deepEqual(final.structuredContent, { available: true, reply, replay: "retained" })
+}
+
+const directory = await mkdtemp(join(tmpdir(), "aboiteau-portable-cli-"))
+const fixture = runtimeFixture()
+let local: { ready: Promise<URL>; dispose(): Promise<void> } | undefined
+try {
+  const gh = join(directory, "gh")
+  await writeFile(gh, '#!/bin/sh\n[ "$#" -eq 5 ] && [ "$1" = issue ] && [ "$2" = view ] && [ "$3" = https://github.com/example/portable-fixture/issues/42 ] && [ "$4" = --json ] && [ "$5" = title,body,url ] && [ -z "${API_TOKEN+x}" ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 12\nprintf \'%s\' "$GH_FIXTURE_JSON"\n')
+  await chmod(gh, 0o700)
+  const open = await buildLocalWorker(directory, fixture)
+  local = open(0)
+  const url = await local.ready, origin = url.origin
+  const settings = await fetch(`${origin}/api/settings`, { method: "PUT", headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ dailyBudgetUSD: 1, pollSeconds: 2, streaming: false }), redirect: "error" })
+  assert.equal(settings.status, 200, await settings.text())
+  const submit = ["submit", "--conversation", conversation, "--issue", issueURL, "--key", "portable-fixture-issue"]
+  const first = await cli(origin, directory, submit) as { turn: { id: string }; replayed: boolean }
+  assert.equal(first.replayed, false)
+  const turnID = first.turn.id
+  const saved = await cli(origin, directory, ["link", "--conversation", conversation, "--turn", turnID]) as { url: string }
+  const work = new URL(saved.url)
+  assert.equal(work.origin, origin)
+  assert.equal(work.pathname, "/workspace/")
+  assert.deepEqual([...work.searchParams.keys()], ["conversation", "turn"])
+  assert.deepEqual(readWorkTurnLink(work.search), { conversation, turnID })
+  await waitFor("Original scoped approval", () => visibleApproval(origin, turnID))
+  const firstStarts = fixture.starts()
+  await local.dispose()
+  local = undefined
+  local = open(Number(url.port))
+  assert.equal((await local.ready).origin, work.origin)
+  await verifySecondClient(work.origin, turnID, fixture)
+  assert.ok(fixture.starts() > firstStarts, "restarted worker reverified the existing runtime")
+  const replayed = await cli(work.origin, directory, submit)
+  assert.deepEqual((replayed as typeof first).turn.id, turnID)
+  assert.equal((replayed as typeof first).replayed, true)
+  assert.equal(fixture.prompts.length, 1)
+  console.log(JSON.stringify({ status: "passed", fixture: "offline local Worker + durable SQLite + synthetic issue/runtime", turnID,
+    linkedExactTurn: true, workerRestarted: true, scopeAndSecondClientVerified: true, accountingSettled: true, promptCount: fixture.prompts.length, approvalCount: fixture.decisions.length }))
+} catch (error) {
+  console.error("Synthetic runtime calls", fixture.routes)
+  throw error
+} finally {
+  await local?.dispose()
+  await rm(directory, { recursive: true, force: true })
+}
