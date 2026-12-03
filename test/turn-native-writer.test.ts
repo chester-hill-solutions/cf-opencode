@@ -207,6 +207,55 @@ it("meters a verified collector proof before settlement and recovers a lost mete
   })
 })
 
+it("persists an unverified collector outcome and lets only the exact later proof replace it", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-unverified-outcome"), async (_, runtime) => {
+    const collectorID = crypto.randomUUID(), machineIdentityHash = "2".repeat(64)
+    const claimNonce = "abcdefghijklmnopqrstuvwx12345678"
+    const identity = { schemaVersion: 1, profile: "offline-qemu-arm64-v1", accelerator: "hvf" as const,
+      imageID: "sha256:" + "2".repeat(64), identityHash: machineIdentityHash }
+    let reservation: Record<string, unknown> | undefined
+    let publications = 0
+    const post = async (operation: string, payload: Record<string, unknown>) => {
+      if (operation === "workspace-try-native-writer") {
+        reservation = payload
+        return { status: "owner", owner: { ...payload, kind: "native", fence: 3 } }
+      }
+      if (operation === "workspace-publish-native-edits") {
+        publications++
+        return { status: "committed", revisionID: payload.candidateRevisionID, parentRevision: payload.expectedRevision }
+      }
+      throw new Error("unexpected native writer operation")
+    }
+    const host = new StowNativeWriterHost({ storage: runtime.storage, collectorID, machineIdentityHash,
+      snapshot: async (revision, binding) => buildWorkspaceRevisionSnapshot(binding, binding.baseCommit, revision, []), post })
+    const f = await fixture(runtime.storage, host)
+    const writer = f.connect()
+    const started = await writer.start(f.revision, f.call)
+    await expect(host.claim(started.requestID, identity, collectorID, claimNonce)).resolves.toMatchObject({ claimed: true })
+    await expect(host.markUnverified(started.requestID, "wrong-claim-nonce-1234567890")).rejects.toThrow("another collector")
+    await expect(host.markUnverified(started.requestID, claimNonce)).resolves.toBe(true)
+    await expect(host.markUnverified(started.requestID, claimNonce)).resolves.toBe(true)
+    expect(await writer.observe(started.requestID, f.call.sessionID)).toMatchObject({ status: "unknown" })
+    expect((await runtime.storage.get<Record<string, unknown>>("nativeWriterHost:v1:" + started.requestID))?.outcomeUnknown).toBe(true)
+
+    const job = (await host.input(started.requestID)).job
+    const now = Date.now()
+    const publication = { ...reservation, fence: 3, edits: [{ path: "result.bin", data: [0, 255], executable: false }],
+      verifiedStopEvidence: { ...reservation, fence: 3, verified: true, vmStarted: true,
+        qemuStopped: true, cleanupConfirmed: true, identitySHA256: machineIdentityHash } }
+    const proof = { status: "publish", facts: { identity, inputTree: job.treeOID, snapshotSHA256: job.snapshotSHA256,
+      startedAt: new Date(now).toISOString(), stoppedAt: new Date(now + 1000).toISOString() }, publication }
+    await host.submitProof(started.requestID, claimNonce, proof)
+    expect((await runtime.storage.get<Record<string, unknown>>("nativeWriterHost:v1:" + started.requestID))?.outcomeUnknown).toBeUndefined()
+    expect(await host.observe(job)).toMatchObject({ status: "stopped", outcome: "passed" })
+    await expect(host.markUnverified(started.requestID, claimNonce)).resolves.toBe(false)
+    expect(await writer.reconcile(started.requestID)).toMatchObject({ status: "published", publishedRevision: job.candidateRevision })
+    await expect(host.markUnverified(started.requestID, claimNonce)).resolves.toBe(false)
+    expect(await writer.observe(started.requestID, f.call.sessionID)).toMatchObject({ status: "published" })
+    expect(publications).toBe(1)
+  })
+})
+
 it("fences a revoked preparing handoff before cancellation and recovers a lost cancel acknowledgement", async () => {
   await runInDurableObject(env.CONVERSATION.getByName("native-writer-handoff-cancel"), async (_, runtime) => {
     const collectorID = crypto.randomUUID(), machineIdentityHash = "2".repeat(64)

@@ -51,6 +51,7 @@ export function createStandaloneNativeCollector(input: {
   repositoryRoot: string
   privateRoot: string
   collectorID: string
+  onRunnerStarted?(requestID: string, mode: "execute" | "recover", pid: number): void
   afterProofReady?(requestID: string): Promise<void>
   afterProofSubmitted?(requestID: string): Promise<void> | void
 }) {
@@ -83,7 +84,7 @@ export function createStandaloneNativeCollector(input: {
     return new TextDecoder().decode(bytes)
   }
 
-  async function run(mode: "execute" | "recover", directory: string): Promise<RunnerResult> {
+  async function run(mode: "execute" | "recover", directory: string, requestID: string): Promise<RunnerResult> {
     const runner = join(input.repositoryRoot, "bench/hybrid/harness/native-writer-runner.ts")
     const child = Bun.spawn({
       cmd: [process.execPath, "--no-env-file", runner, mode, directory, "handoff.json"],
@@ -95,6 +96,12 @@ export function createStandaloneNativeCollector(input: {
     const overflowKill = () => { overflow = true; child.kill("SIGKILL") }
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL") }, 240_000)
     try {
+      try { input.onRunnerStarted?.(requestID, mode, child.pid) }
+      catch (error) {
+        child.kill("SIGKILL")
+        await child.exited
+        throw error
+      }
       const [status, stdout] = await Promise.all([
         child.exited,
         readBounded(child.stdout, 8 * 1024 * 1024, overflowKill),
@@ -120,7 +127,12 @@ export function createStandaloneNativeCollector(input: {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await chmod(directory, 0o700)
     await persistHandoff(directory, handoff)
-    const proof = await runOrRecoverProof(run, directory, requestID)
+    let proof: unknown
+    try { proof = await runOrRecoverProof((mode, path) => run(mode, path, requestID), directory, requestID) }
+    catch (error) {
+      if (existsSync(join(directory, requestID, "machine-started.json"))) await input.host.markUnverified(requestID, claimNonce)
+      throw error
+    }
     await input.afterProofReady?.(requestID)
     await input.host.submitProof(requestID, claimNonce, proof)
     await input.afterProofSubmitted?.(requestID)
