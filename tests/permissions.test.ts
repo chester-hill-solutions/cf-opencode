@@ -1,5 +1,32 @@
 import { describe, expect, test } from "bun:test"
 import { buildPermissionRules, DENY_COMMANDS } from "../src/permissions"
+import { defaultSettings } from "../src/settings"
+import { Effect } from "../runtime/opencode/node_modules/effect/dist/index.js"
+// @ts-expect-error The pinned OpenCode runtime ships JS for these internal modules.
+import { scan } from "../runtime/opencode/node_modules/@opencode/core/dist/shell/parse.js"
+// @ts-expect-error The pinned OpenCode runtime ships JS for these internal modules.
+import { evaluate, evaluateAll, fromRules } from "../runtime/opencode/node_modules/@opencode/core/dist/permission/policy.js"
+
+test("installed OpenCode shell policy denies dotenv reads under default settings", async () => {
+  const rules = buildPermissionRules(defaultSettings({}).permissions)
+  const policy = fromRules(rules)
+  const cases = [
+    ["cat /workspace/.env", "deny"],
+    ["head -c 32 /workspace/.env.production", "deny"],
+    ["rg --hidden --no-ignore marker '/workspace/config/.env.local'", "deny"],
+    ["cat /workspace/ordinary.txt", "allow"],
+    ["cat /var/lib/aboiteau/state/auth.json", "deny"],
+    ["cat /workspace/ordinary.txt && rm -rf /workspace/disposable", "deny"],
+  ] as const
+
+  for (const [command, expected] of cases) {
+    const parsed = await Effect.runPromise<{ commands: { resource: string }[] }, never>(scan(command, "/bin/bash", "/workspace"))
+    const resources = parsed.commands.map(({ resource }) => resource)
+    expect(resources.length, command).toBeGreaterThan(0)
+    expect(evaluateAll(policy, "shell", resources), command).toBe(expected)
+  }
+  expect(evaluate(policy, "read", "/workspace/.env").effect).toBe("deny")
+})
 
 describe("buildPermissionRules", () => {
   test("allows workspace edits and web access", () => {
