@@ -141,6 +141,9 @@ export function buildPermissionRules(
     ...stateShellDenies.map((resource) => ({ action: "shell", resource, effect: "deny" as const })),
     { action: "shell", resource: "*169.254.169.254*", effect: "deny" },
     { action: "shell", resource: "*.state*", effect: "deny" },
+    // Shell rules match command strings, so this covers dotenv arguments and
+    // also denies commands that merely mention a dotenv file.
+    { action: "shell", resource: "*.env*", effect: "deny" },
     { action: "webfetch", resource: "*169.254.169.254*", effect: "deny" },
     { action: "read", resource: "**/.ssh/**", effect: "deny" },
     { action: "edit", resource: "**/.ssh/**", effect: "deny" },
