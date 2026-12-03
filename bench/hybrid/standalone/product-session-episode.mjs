@@ -161,6 +161,25 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
     proofReady: native?.proofReady,
     recoveredProof: native?.recoveredProof,
     waitReturned: native?.waitReturned,
+    runnerStarted: native?.runnerStarted,
+    recoveryRunnerStarted: native?.recoveryRunnerStarted,
+    executeCollectorFinished: native?.executeCollectorFinished,
+    recoveryCollectorFinished: native?.recoveryCollectorFinished,
+    runnerStarts: native?.runnerStarts,
+    async state() { return store.get() },
+    async turnOutput(turnID) { return store.readTurnOutput(turnID) },
+    async nativeJobRows(requestID) {
+      return {
+        host: await readState.storage.get("nativeWriterHost:v1:" + requestID),
+        coordinator: await readState.storage.get("nativeWriterJob:v1:" + requestID),
+      }
+    },
+    async budgetLedger() {
+      return settings.transaction(async tx => ({
+        holds: await tx.list({ prefix: "reservation:" }),
+        retirements: await tx.list({ prefix: "reservation-retired:" }),
+      }))
+    },
     collectorRoot: native?.collectorRoot,
     interrupted: native?.interrupted,
     async settle(check) {

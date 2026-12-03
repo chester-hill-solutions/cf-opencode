@@ -4,6 +4,7 @@ import { verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../wo
 import { inspectNativeWriterSettlement, nativeWriterUsageSample, settleNativeWriterProof, validateNativeWriterProof } from "./native-writer-settlement"
 import { nativeWriterTools } from "./native-check-tools"
 import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "./native-writer-proof-store"
+import type { KeyValueStorage } from "../state"
 import type { EmbeddedNativeWriter, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
 import type { ConversationTransactionStorage } from "./mutation"
 
@@ -27,6 +28,7 @@ interface JobRow {
   bundle?: Bundle
   proof?: NativeWriterProofRef
   outcome?: "passed" | "failed"
+  outcomeUnknown?: true
   decision?: Decision
   result?: NativeWriterObservation
   cancelled?: true
@@ -52,8 +54,18 @@ function sameJob(a: NativeWriterJob, b: NativeWriterJob) { return JSON.stringify
 function sameClaim(a: ClaimID, b: ClaimID) {
   return a.claimNonce === b.claimNonce && a.collectorID === b.collectorID && a.identityHash === b.identityHash
 }
+function matchesUnverifiedClaim(row: JobRow, claim: ClaimID | undefined, nonce: string, collectorID: string) {
+  return Boolean(claim && claim.claimNonce === nonce && claim.collectorID === collectorID &&
+    claim.identityHash === row.machineIdentityHash && row.claimIdentity && sameClaim(row.claimIdentity, claim))
+}
 function complete(observation: NativeWriterObservation) {
   return observation.status === "published" || observation.status === "discarded" || observation.status === "conflict"
+}
+function unresolvedObservation(row: JobRow): NativeWriterObservation | undefined {
+  if (row.result) return row.result
+  if (!row.proof) return row.outcomeUnknown ? { status: "unknown" } : { status: row.status === "queued" ? "queued" : "running" }
+  if (!row.outcome) return { status: "running" }
+  return undefined
 }
 function pinnedMachine(value: unknown, hash: string): value is Machine {
   return record(value) && value.schemaVersion === 1 && value.profile === "offline-qemu-arm64-v1" && value.accelerator === "hvf" &&
@@ -242,9 +254,31 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
         if (JSON.stringify(current.proof) !== JSON.stringify(ref)) throw new Error("Native writer completion changed")
         return
       }
-      await tx.put(key(id), { ...current, proof: ref, outcome, status: "stopped" })
+      const completed = { ...current, proof: ref, outcome, status: "stopped" as const }
+      delete completed.outcomeUnknown
+      await tx.put(key(id), completed)
     })
     await this.coordinator().recordMachineUsage(id, proof, bundle.claimIdentity.identityHash)
+  }
+
+  /** Persist an issued claim as unverified when its private collector cannot recover a result. */
+  async markUnverified(id: string, claimNonce: string): Promise<boolean> {
+    if (typeof claimNonce !== "string" || !/^[A-Za-z0-9_-]{24,96}$/.test(claimNonce)) {
+      throw new Error("Native writer claim belongs to another collector")
+    }
+    return this.options.storage.transaction(tx => this.markUnverifiedRow(tx, id, claimNonce))
+  }
+
+  private async markUnverifiedRow(tx: KeyValueStorage, id: string, claimNonce: string): Promise<boolean> {
+    const row = await tx.get<JobRow>(key(id))
+    if (!row || row.job.requestID !== id) throw new Error("Native writer job is unavailable")
+    if (row.cancelled || row.result || row.proof || row.outcome) return false
+    const claim = row.bundle?.claimIdentity
+    if (!matchesUnverifiedClaim(row, claim, claimNonce, this.options.collectorID)) {
+      throw new Error("Native writer claim belongs to another collector")
+    }
+    if (!row.outcomeUnknown) await tx.put(key(id), { ...row, outcomeUnknown: true })
+    return true
   }
 
   private matchesMachineReceipt(proof: unknown, bundle: Bundle) {
@@ -259,8 +293,9 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     const row = await this.row(job.requestID)
     if (!sameJob(row.job, job)) throw new Error("Native writer observation identity changed")
     if (row.proof) await this.recordProofUsage(job, row)
-    if (row.result) return row.result
-    if (!row.proof || !row.outcome) return { status: row.status === "queued" ? "queued" : "running" }
+    const unresolved = unresolvedObservation(row)
+    if (unresolved) return unresolved
+    if (!row.outcome) return { status: "running" }
     if (!row.decision) return { status: "stopped", outcome: row.outcome }
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
     const seen = await inspectNativeWriterSettlement({ job, proof, decision: row.decision, post: this.options.post })

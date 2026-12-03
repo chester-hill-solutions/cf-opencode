@@ -3,6 +3,7 @@ import { join } from "node:path"
 
 const productFiles = [
   "bench/hybrid/standalone/product-source.mjs",
+  "bench/hybrid/standalone/portable-native-interruption.mjs",
   "bench/hybrid/standalone/product-session-episode.mjs",
   "scripts/standalone-conversation-storage.ts",
   "scripts/standalone-session-admission.ts",
