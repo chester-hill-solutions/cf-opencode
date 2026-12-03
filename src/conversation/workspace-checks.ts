@@ -1,5 +1,5 @@
 import type { ContainerPort } from "../opencode"
-import type { ConversationStore } from "../state"
+import type { ConversationState, ConversationStore } from "../state"
 import type { TurnRecord } from "../turns"
 import type { ConversationCheckpoints } from "./checkpoints"
 import { archiveMetadata } from "../archive-metadata"
@@ -32,6 +32,33 @@ export interface WorkspaceCheckTurnOwner {
 export interface EmbeddedWorkspaceCheckSource {
   snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>
   head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
+}
+
+function matchingWorkspaceBinding(state: ConversationState, binding: WorkspaceCheckIntent["binding"]): boolean {
+  try { return JSON.stringify(parseWorkspaceRepositoryReceipt(state.workspaceRepository)) === JSON.stringify(binding) }
+  catch { return false }
+}
+
+function activeTurnMatches(state: ConversationState, turn: TurnRecord | undefined, owner: WorkspaceCheckTurnOwner): boolean {
+  return state.turnID === owner.turnID && state.sessionID === owner.sessionID && state.phase === "running" &&
+    turn?.sessionID === owner.sessionID && (turn?.state === "dispatched" || turn?.state === "running")
+}
+
+function activeTurnReserved(state: ConversationState, turn: TurnRecord | undefined, owner: WorkspaceCheckTurnOwner): boolean {
+  return state.budgetReservation?.reservationID === owner.operationID && state.budgetReservation.dispatched === true &&
+    turn?.reservationID === owner.operationID
+}
+
+function activeTurnSafe(state: ConversationState, turn: TurnRecord | undefined): boolean {
+  return !turn?.cancellation?.requested && !state.lifecycleJobsSealed && !state.checkpointPending && Object.keys(state.pending).length === 0
+}
+
+/** Check the recorded owner and repository before a native check claims work or applies its result. */
+export function matchesWorkspaceCheckTurnOwner(state: ConversationState, owner: WorkspaceCheckTurnOwner,
+  binding: WorkspaceCheckIntent["binding"]): boolean {
+  const turn = state.turns?.find(item => item.id === owner.turnID)
+  return activeTurnMatches(state, turn, owner) && activeTurnReserved(state, turn, owner) && activeTurnSafe(state, turn) &&
+    matchingWorkspaceBinding(state, binding)
 }
 
 function isOID(value: unknown): value is string {
@@ -157,27 +184,8 @@ export class ConversationWorkspaceChecks {
 
   private async assertActiveTurn(owner: WorkspaceCheckTurnOwner, binding: WorkspaceCheckIntent["binding"]): Promise<void> {
     const state = await this.options.store.get()
-    const turn = state.turns?.find(item => item.id === owner.turnID)
-    if (!this.activeTurnMatches(state, turn, owner, binding) || !this.activeTurnReserved(state, turn, owner) ||
-      !this.activeTurnSafe(state, turn)) throw new CheckError(409, "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
+    if (!matchesWorkspaceCheckTurnOwner(state, owner, binding)) throw new CheckError(409, "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
     if (await this.options.embeddedBlocked?.()) throw new CheckError(409, "WORKSPACE_CHECK_WORKSPACE_BUSY")
-  }
-
-  private activeTurnMatches(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined,
-    owner: WorkspaceCheckTurnOwner, binding: WorkspaceCheckIntent["binding"]): boolean {
-    return state.turnID === owner.turnID && state.sessionID === owner.sessionID && state.phase === "running" &&
-      JSON.stringify(parseWorkspaceRepositoryReceipt(state.workspaceRepository)) === JSON.stringify(binding) &&
-      turn?.sessionID === owner.sessionID && (turn?.state === "dispatched" || turn?.state === "running")
-  }
-
-  private activeTurnReserved(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined,
-    owner: WorkspaceCheckTurnOwner): boolean {
-    return state.budgetReservation?.reservationID === owner.operationID && state.budgetReservation.dispatched === true &&
-      turn?.reservationID === owner.operationID
-  }
-
-  private activeTurnSafe(state: Awaited<ReturnType<ConversationStore["get"]>>, turn: TurnRecord | undefined): boolean {
-    return !turn?.cancellation?.requested && !state.lifecycleJobsSealed && !state.checkpointPending && Object.keys(state.pending).length === 0
   }
 
   async turnOwner(requestID: string): Promise<WorkspaceCheckTurnOwner | undefined> {

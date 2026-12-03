@@ -1,4 +1,5 @@
 import type { ConversationStore, ConversationState, KeyValueStorage } from "../state"
+import type { ConversationTransactionStorage } from "./mutation"
 import type { TurnRecord } from "../turns"
 import type { WorkspaceCheckIntent } from "../workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt } from "../workspace-repository"
@@ -36,7 +37,7 @@ export type OperatorNativeCheckGrant = GrantPaths & {
 
 export interface OperatorNativeCheckGrantsOptions {
   conversationID: string
-  storage: DurableObjectStorage
+  storage: ConversationTransactionStorage
   store: ConversationStore
   checks: Pick<ConversationWorkspaceChecks, "assertTurnOwner">
   source: EmbeddedWorkspaceCheckSource
@@ -161,6 +162,17 @@ export class OperatorNativeCheckGrants {
     const grant = await this.options.storage.get<OperatorNativeCheckGrant>(grantKey(turnID))
     return Boolean(grant && grant.schemaVersion === 1 && validStoredGrantPaths(grant) && grant.conversationID === this.options.conversationID &&
       grant.turnID === turnID && grant.idempotencyKey === idempotencyKey && sameGrantRequest(grant, request))
+  }
+
+  /** Return the immutable request pinned to this turn, including after revocation/expiry for lifecycle fencing. */
+  async pinnedRequestID(turnID: string): Promise<string | undefined> {
+    const grant = await this.options.storage.get<OperatorNativeCheckGrant>(grantKey(turnID))
+    if (!grant) return undefined
+    if (grant.schemaVersion !== 1 || grant.conversationID !== this.options.conversationID || grant.turnID !== turnID ||
+      !validStoredGrantPaths(grant)) throw new Error("Native writer grant state is malformed")
+    if (grant.requestID === undefined) return undefined
+    if (!UUID.test(grant.requestID) || !UUID.test(grant.revisionID ?? "")) throw new Error("Native writer grant pin is malformed")
+    return grant.requestID
   }
 
   /** Caller holds the admission lock and storage transaction that created this turn. */

@@ -6,9 +6,17 @@ const productFiles = [
   "bench/hybrid/standalone/product-session-episode.mjs",
   "scripts/standalone-conversation-storage.ts",
   "scripts/standalone-session-admission.ts",
+  "scripts/standalone-native-lifecycle.ts",
+  "scripts/standalone-native-collector.ts",
   "scripts/standalone-session-jobs.ts",
   "scripts/standalone-session-observer.ts",
   "scripts/standalone-session-routes.ts",
+  "scripts/native-writer-collection.ts",
+  "scripts/native-workspace-writer.ts",
+  "scripts/workspace-check-machine.ts",
+  "scripts/workspace-check-docker.ts",
+  "bench/hybrid/harness/native-writer-runner.ts",
+  "bench/hybrid/vm/run.ts",
 ]
 
 async function sourceTree(root, directory) {

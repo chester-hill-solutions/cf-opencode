@@ -18,6 +18,18 @@ import { queueCapacity } from "../src/queue"
 import type { TurnRecord } from "../src/turns"
 import type { makeClient } from "../src/opencode"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
+import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
+import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
+import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
+import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
+import type { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
+import { NativeExecutionUsage, type NativeExecutionUsageStorage } from "../src/conversation/native-execution-usage"
+import type { StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
+import type { EmbeddedWorkspaceCheckSource } from "../src/conversation/workspace-checks"
+import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
+import { matchesWorkspaceCheckTurnOwner, type WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
+import { parseNativeCheckGrant } from "../src/conversation/requests"
+import { CHECK_UUID } from "../src/workspace-check-dispatch"
 
 /** Look at the durable wake table at the product poll cadence. */
 const WAKE_INTERVAL_MS = 1_000
@@ -58,6 +70,15 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  /** Opt-in local native writer; no native authority exists unless the trusted host supplies both components. */
+  nativeWriter?: {
+    source: EmbeddedWorkspaceCheckSource
+    createHost(storage: StowNativeWriterStorage): StowNativeWriterHost
+    config(): { imageID: string; timeoutMs: number }
+    usage?: Pick<NativeExecutionUsage, "record">
+    collect(host: StowNativeWriterHost, requestID: string): void
+    afterWait?(requestID: string, result: unknown): Promise<void> | void
+  }
 }
 
 export interface StandaloneToolOwner {
@@ -72,6 +93,9 @@ export interface StandaloneSessionAdmission {
   message(input: unknown): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
+  /** Serialize an authorized native start against terminal settlement. */
+  startNativeWriter(input: { revisionID: string; call: unknown }): Promise<unknown>
+  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown }): Promise<unknown>
   /** Reconcile and settle the currently persisted dispatched turn. */
   observe(): Promise<boolean>
   /** Run the earliest due durable wake, if any. The host calls this on a timer. */
@@ -82,7 +106,86 @@ export interface StandaloneSessionAdmission {
   close(): Promise<void>
 }
 
-const ALLOWED_MESSAGE_FIELDS = new Set(["text", "idempotencyKey", "delivery", "transport"])
+type NativeWriterConfig = NonNullable<StandaloneSessionAdmissionOptions["nativeWriter"]>
+type NativeJobs = { grants: OperatorNativeCheckGrants; writer: TurnNativeWriter; host: StowNativeWriterHost }
+
+function createNativeStoragePorts(handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>) {
+  const storage: ConversationTransactionStorage = {
+    ...handle.storage,
+    transaction: callback => handle.transaction(transaction => callback(transaction)),
+  }
+  const nativeStorage = Object.assign(storage, {
+    list: <T = unknown>(options?: { prefix?: string; limit?: number }) => handle.transaction(transaction => transaction.list<T>(options)),
+  }) as ConversationTransactionStorage & StowNativeWriterStorage
+  const getNativeValue = async <T>(key: string | string[]) => {
+    if (Array.isArray(key)) {
+      const rows = await Promise.all(key.map(async item => [item, await nativeStorage.get<T>(item)] as const))
+      return new Map(rows.filter((row): row is readonly [string, T] => row[1] !== undefined))
+    }
+    return nativeStorage.get<T>(key)
+  }
+  const usageStorage = Object.assign({}, nativeStorage, { get: getNativeValue }) as NativeExecutionUsageStorage
+  return { storage, nativeStorage, nativeExecutionUsage: new NativeExecutionUsage(usageStorage) }
+}
+
+async function hasNativeRecoveryBlocker(options: StandaloneSessionAdmissionOptions): Promise<boolean> {
+  if (options.recovery.active() || options.recovery.pumping()) return true
+  if (await options.recovery.pendingUpgrade()) return true
+  if (await options.recovery.pendingMaintenance?.()) return true
+  if (await options.recovery.workspacePending()) return true
+  return options.recovery.providerRepairPending()
+}
+
+async function assertNativeTurnOwner(options: StandaloneSessionAdmissionOptions, store: ConversationStore,
+  owner: WorkspaceCheckTurnOwner, expectedBinding?: unknown): Promise<void> {
+  const state = await store.get()
+  let binding
+  try { binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository) }
+  catch { throw new Error("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT") }
+  if ((expectedBinding !== undefined && JSON.stringify(binding) !== JSON.stringify(expectedBinding)) ||
+    !matchesWorkspaceCheckTurnOwner(state, owner, binding) || await hasNativeRecoveryBlocker(options)) {
+    throw new Error("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
+  }
+}
+
+async function resumeNativeJob(input: { current: ConversationState; grants: OperatorNativeCheckGrants; writer: TurnNativeWriter;
+  host: StowNativeWriterHost; config: NativeWriterConfig }): Promise<void> {
+  const { current, grants, writer, host, config } = input
+  const reservation = current.budgetReservation
+  if (current.phase !== "running" || !current.turnID || !current.sessionID || !reservation?.reservationID) return
+  const requestID = await grants.pinnedRequestID(current.turnID)
+  if (requestID && await writer.hasUnresolvedJob(requestID, { turnID: current.turnID, sessionID: current.sessionID,
+    operationID: reservation.reservationID })) config.collect(host, requestID)
+}
+
+async function createNativeJobs(input: { options: StandaloneSessionAdmissionOptions;
+  nativeStorage: StowNativeWriterStorage & ConversationTransactionStorage; store: ConversationStore; usage: NativeExecutionUsage;
+  admission: <T>(task: () => Promise<T>) => Promise<T> }): Promise<NativeJobs | undefined> {
+  const { options, nativeStorage, store, usage, admission } = input
+  const config = options.nativeWriter
+  if (!config) return undefined
+  const checks = { assertTurnOwner: (owner: WorkspaceCheckTurnOwner, binding?: unknown) => assertNativeTurnOwner(options, store, owner, binding) }
+  const grants = new NativeGrantStore({ conversationID: options.conversationID, storage: nativeStorage, store,
+    checks, source: config.source, writeAvailable: true })
+  const host = config.createHost(nativeStorage)
+  const writer = new TurnNativeWriter({ storage: nativeStorage, store, source: config.source, host, config: config.config,
+    usage: config.usage ?? usage, grants, admission })
+  host.connect(writer)
+  const nativeJobs = { grants, writer, host }
+  await resumeNativeJob({ current: await store.get(), grants, writer, host, config })
+  return nativeJobs
+}
+
+async function initializeNativeJobs(handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
+  input: Parameters<typeof createNativeJobs>[0]): Promise<NativeJobs | undefined> {
+  try { return await createNativeJobs(input) }
+  catch (error) {
+    await handle.close().catch(() => undefined)
+    throw error
+  }
+}
+
+const ALLOWED_MESSAGE_FIELDS = new Set(["text", "idempotencyKey", "delivery", "transport", "nativeCheckGrant"])
 const MESSAGE_KEY = /^[A-Za-z0-9:_-]{1,128}$/
 
 export class StandaloneCapabilityUnsupportedError extends Error {
@@ -106,6 +209,7 @@ function ordinaryHttpMessage(value: unknown): MessageRequest | Response {
     delivery: "queue",
     transport: "http",
     ...(typeof input.idempotencyKey === "string" ? { idempotencyKey: input.idempotencyKey } : {}),
+    ...(input.nativeCheckGrant !== undefined ? { nativeCheckGrant: parseNativeCheckGrant(input.nativeCheckGrant) } : {}),
   }
 }
 
@@ -123,6 +227,7 @@ function unsupportedMessageCapability(input: Record<string, unknown>): string | 
   if (Object.keys(input).some(key => !ALLOWED_MESSAGE_FIELDS.has(key))) return "unsupported message capability"
   if (input.delivery !== undefined && input.delivery !== "queue") return "only queued HTTP messages are supported"
   if (input.transport !== undefined && input.transport !== "http") return "only HTTP transport is supported"
+  if (input.nativeCheckGrant !== undefined && !parseNativeCheckGrant(input.nativeCheckGrant)) return "invalid native check grant"
   return undefined
 }
 
@@ -146,6 +251,20 @@ function toolIdentity(value: unknown): { sessionID: string; messageID: string; c
   const { sessionID, messageID, callID } = value
   const valid = (part: unknown) => typeof part === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(part)
   return valid(sessionID) && valid(messageID) && valid(callID) ? { sessionID, messageID, callID } : undefined
+}
+
+function nativeStartInput(value: unknown): { revisionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
+  if (!record(value) || Object.keys(value).sort().join(",") !== "call,revisionID" ||
+    typeof value.revisionID !== "string" || !CHECK_UUID.test(value.revisionID)) return undefined
+  const call = toolIdentity(value.call)
+  return call ? { revisionID: value.revisionID, call } : undefined
+}
+
+function nativeWaitInput(value: unknown): { requestID: string; sessionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
+  if (!record(value) || Object.keys(value).sort().join(",") !== "call,requestID,sessionID" ||
+    typeof value.requestID !== "string" || !CHECK_UUID.test(value.requestID) || typeof value.sessionID !== "string") return undefined
+  const call = toolIdentity(value.call)
+  return call ? { requestID: value.requestID, sessionID: value.sessionID, call } : undefined
 }
 
 function activeDispatchedOwner(
@@ -240,11 +359,15 @@ export async function openStandaloneSessionAdmission(
   if (!options.conversationID || options.conversationID.length > 256) throw new TypeError("Invalid standalone conversation ID")
   if (!isAbsolute(options.workspaceDirectory)) throw new TypeError("OpenCode workspace directory must be absolute")
   const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
-  const storage: ConversationTransactionStorage = {
-    ...handle.storage,
-    transaction: callback => handle.transaction(transaction => callback(transaction)),
-  }
+  const { storage, nativeStorage, nativeExecutionUsage } = createNativeStoragePorts(handle)
   const store = new ConversationStore(storage)
+  let nativeJobs: NativeJobs | undefined
+  const nativeLifecycle = createStandaloneNativeLifecycle({ store, pendingNativeJob: async owner => {
+    const jobs = nativeJobs
+    if (!jobs) return false
+    const requestID = await jobs.grants.pinnedRequestID(owner.turnID)
+    return requestID ? jobs.writer.hasUnresolvedJob(requestID, owner) : false
+  } })
   const jobs = standaloneSessionJobs
   const sessionJobs = standaloneSessionJobs(storage)
   const queueLimit = queueCapacity(options.queueLimit)
@@ -302,6 +425,7 @@ export async function openStandaloneSessionAdmission(
     event: options.delivery.event,
     count: options.delivery.count,
     waitUntil: promise => options.delivery.waitUntil(promise),
+    ...(options.nativeWriter ? { terminalFence: nativeLifecycle.terminalFence } : {}),
   }) : undefined
   const admissionRecovery = {
     active: () => options.recovery.active(),
@@ -331,6 +455,8 @@ export async function openStandaloneSessionAdmission(
     startStream: async () => {},
     waitUntil: options.delivery.waitUntil,
   })
+  nativeJobs = await initializeNativeJobs(handle, { options, nativeStorage, store, usage: nativeExecutionUsage,
+    admission: task => admissions.withLock(task) })
 
   const deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop"> = {
     async steer(): Promise<DeliveryControlResult> {
@@ -361,6 +487,7 @@ export async function openStandaloneSessionAdmission(
     count: options.delivery.count,
     settings: async () => ({ streaming: false } as Pick<HarnessSettings, "streaming">),
     startStream: () => {},
+    ...(nativeJobs ? { nativeCheckGrants: nativeJobs.grants } : {}),
   })
   const observe = async (): Promise<boolean> => {
     if (!observer) throw new StandaloneCapabilityUnsupportedError("turn-observation")
@@ -423,6 +550,10 @@ export async function openStandaloneSessionAdmission(
     async message(input) {
       const parsed = ordinaryHttpMessage(input)
       if (parsed instanceof Response) return parsed
+      if (parsed.nativeCheckGrant !== undefined &&
+        (typeof parsed.nativeCheckGrant === "string" || !nativeJobs)) {
+        return badRequest("requested native capability is unavailable in this standalone host", 409)
+      }
       try {
         await verifySessionOwner(storage, true)
       } catch {
@@ -432,6 +563,35 @@ export async function openStandaloneSessionAdmission(
       catch { return badRequest("conversation admission is unavailable", 503) }
     },
     activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
+    async startNativeWriter(input) {
+      const jobs = nativeJobs
+      const config = options.nativeWriter
+      const parsed = nativeStartInput(input)
+      if (!jobs || !config || !parsed) throw new StandaloneCapabilityUnsupportedError("native-writer")
+      return nativeLifecycle.withFence(async () => {
+        const owner = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
+        if (!owner) throw new Error("native writer has no verified active tool owner")
+        const current = await store.get()
+        if (current.phase !== "running" || current.turnID !== owner.turnID || current.sessionID !== owner.sessionID ||
+          current.budgetReservation?.reservationID !== owner.operationID || !current.budgetReservation.dispatched) {
+          throw new Error("native writer owner changed before admission")
+        }
+        const result = await jobs.writer.start(parsed.revisionID, parsed.call)
+        if (result.status === "queued") config.collect(jobs.host, result.requestID)
+        return result
+      })
+    },
+    async waitNativeWriter(input) {
+      const jobs = nativeJobs
+      const config = options.nativeWriter
+      const parsed = nativeWaitInput(input)
+      if (!jobs || !config || !parsed) throw new StandaloneCapabilityUnsupportedError("native-writer")
+      const owner = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
+      if (!owner || owner.sessionID !== parsed.sessionID) throw new Error("native writer result has no verified active tool owner")
+      const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
+      await config.afterWait?.(parsed.requestID, result)
+      return result
+    },
     observe,
     wakeOnce,
     suspendWakes,

@@ -3,6 +3,7 @@ import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/
 import { createWorkspaceToolsPlugin } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { nativeWriterTools } from "../../../src/conversation/native-check-tools.ts"
 
 const providerID = Provider.ID.make("portable-opencode-fixture")
 const modelID = Model.ID.make("bounded-workspace")
@@ -10,7 +11,7 @@ const usage = {
   inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 1, text: 1, reasoning: 0 },
 }
-const program = `
+const workspaceProgram = `
   const head = JSON.parse(await tools.workspace_head({}));
   const original = JSON.parse(await tools.workspace_read_file({revisionID:head.revisionID,path:"README.md"}));
   const text = original.text + "edited by standalone OpenCode\\n";
@@ -23,6 +24,18 @@ const program = `
   const verified = JSON.parse(await tools.workspace_read_file({revisionID:edit.revisionID,path:"README.md"}));
   return JSON.stringify({base:head.revisionID,revisionID:edit.revisionID,text:verified.text,receipt});
 `
+const nativeProgram = `${workspaceProgram.trim().replace(/return JSON.stringify\([\s\S]*?\);?\s*$/, "")}
+  const started = JSON.parse(await tools.native_writer_start({revisionID:edit.revisionID}));
+  if (!started.requestID) throw new Error("native writer did not return its durable request ID");
+  let native = started;
+  for (let attempt = 0; attempt < 16 && ["queued","running","unknown"].includes(native.status); attempt++) {
+    native = JSON.parse(await tools.native_writer_result({requestID:started.requestID}));
+  }
+  if (native.status !== "published") throw new Error("native writer did not publish: " + native.status);
+  const resultFile = JSON.parse(await tools.workspace_read_file({revisionID:native.publishedRevision,path:"native-result.txt"}));
+  return JSON.stringify({base:head.revisionID,revisionID:edit.revisionID,text:verified.text,receipt,native,resultFile});
+`
+const program = process.env.PORTABLE_NATIVE_WRITER === "1" ? nativeProgram : workspaceProgram
 
 function textParts(text: string) {
   return [
@@ -108,6 +121,7 @@ const ledgerStateDirectory = process.env.PORTABLE_LEDGER_STATE
 const admissionPath = process.env.PORTABLE_ADMISSION
 const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
 const ownerPeer = process.env.PORTABLE_OWNER_PEER
+const nativeWriterEnabled = process.env.PORTABLE_NATIVE_WRITER === "1"
 if (!ledgerStateDirectory || (!admissionPath && !ownerOrigin)) throw new Error("a workspace ledger and admission owner are required")
 const provider = fixtureProvider()
 
@@ -117,7 +131,7 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
   const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
-      workspace, ledger: store.ledger, readPaths: ["README.md"], writePaths: ["README.md"],
+      workspace, ledger: store.ledger, readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
       async operationID(call) {
         if (!admissionPath) {
           if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
@@ -143,6 +157,28 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
       },
     })
     await workspacePlugin.setup(ctx)
+    if (nativeWriterEnabled) {
+      if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted native writer peer required")
+      const nativePlugin = nativeWriterTools(() => ({
+        async start(revisionID, call) {
+          const response = await fetch(new URL("/private/session/native-writer/start", ownerOrigin), {
+            method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+            body: JSON.stringify({ revisionID, call }), redirect: "error", signal: AbortSignal.timeout(10_000),
+          })
+          if (!response.ok) throw new Error("standalone admission refused the native writer start")
+          return response.json()
+        },
+        async wait(requestID, sessionID, call) {
+          const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
+            method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+            body: JSON.stringify({ requestID, sessionID, call }), redirect: "error", signal: AbortSignal.timeout(90_000),
+          })
+          if (!response.ok) throw new Error("standalone admission refused the native writer result")
+          return response.json()
+        },
+      }))
+      await nativePlugin.setup(ctx)
+    }
   } catch (error) {
     await store.close()
     throw error

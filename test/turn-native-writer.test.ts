@@ -69,6 +69,24 @@ it("recovers a lost native enqueue and publication acknowledgement across coordi
   })
 })
 
+it("keeps the exact pinned native job fail closed when its durable row is malformed or mismatched", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-pin-integrity"), async (_, runtime) => {
+    const f = await fixture(runtime.storage)
+    const writer = f.connect()
+    const started = await writer.start(f.revision, f.call)
+    const owner = { turnID: f.state.turnID, sessionID: f.call.sessionID,
+      operationID: f.state.budgetReservation.reservationID }
+    expect(await writer.hasUnresolvedJob(started.requestID, owner)).toBe(true)
+    expect(await writer.hasUnresolvedJob(crypto.randomUUID(), owner)).toBe(false)
+
+    const key = `nativeWriterJob:v1:${started.requestID}`
+    const stored = await runtime.storage.get<Record<string, unknown>>(key)
+    expect(stored).toBeDefined()
+    await runtime.storage.put(key, { ...stored, job: { ...(stored?.job as object), requestID: crypto.randomUUID() } })
+    await expect(writer.hasUnresolvedJob(started.requestID, owner)).rejects.toThrow("malformed")
+  })
+})
+
 it("keeps a busy writer queued, finishes stale inputs without launching, and refuses a revoked claim", async () => {
   await runInDurableObject(env.CONVERSATION.getByName("native-writer-queue"), async (_, runtime) => {
     const f = await fixture(runtime.storage)

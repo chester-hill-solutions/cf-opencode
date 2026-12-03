@@ -74,6 +74,8 @@ export interface ConversationTurnExecutionOptions {
   releaseBudgetReservation(reservation: BudgetReservation): Promise<boolean>
   finalReply?(state: ConversationState, text: string, assistantID?: string): Promise<void>
   workspaceAccess?: Pick<import("./workspace-access").ConversationWorkspaceAccess, "observe">
+  /** Host lifecycle fence for terminal observation and settlement. The observation is complete before this runs. */
+  terminalFence?(state: ConversationState, continueTerminal: () => Promise<boolean>): Promise<boolean>
   waitUntil(promise: Promise<unknown>): void
   /** Post-turn review of the user prompt and reply. It must never affect settlement. */
   memoryReview?(turn: { user: string; assistant: string }): void
@@ -277,20 +279,28 @@ export class ConversationTurnExecution {
       const observed = await this.observe(state, sessionID, resumed.baseline)
       this.observeToolActivity(state, sessionID, resumed.baseline, observed)
       await this.observeRequestedStop(state.turnID, sessionID)
-      if (observed.reply && observed.reply !== state.lastReply) {
-        await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
-        await this.options.store.patch({ lastReply: observed.reply })
+      const continueObservation = async () => {
+        if (observed.reply && observed.reply !== state.lastReply) {
+          await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
+          await this.options.store.patch({ lastReply: observed.reply })
+        }
+        // An unavailable list is not an empty authoritative snapshot.
+        if (observed.pending) {
+          await this.pollPermissions(sessionID, state.turnID, observed.pending).catch(() => this.reportPermissionFailure())
+        }
+        // Connector delivery and its bookkeeping must never prevent accounting.
+        await this.pollQuestions(sessionID, observed.questions).catch((error) => this.reportQuestionFailure(error))
+        if (observed.settled || observed.failure) {
+          return this.completeOrRetry(state, observed.reply, observed.failure, observed.messages)
+        }
+        return false
       }
-      // An unavailable list is not an empty authoritative snapshot.
-      if (observed.pending) {
-        await this.pollPermissions(sessionID, state.turnID, observed.pending).catch(() => this.reportPermissionFailure())
-      }
-      // Connector delivery and its bookkeeping must never prevent accounting.
-      await this.pollQuestions(sessionID, observed.questions).catch((error) => this.reportQuestionFailure(error))
       if (observed.settled || observed.failure) {
-        return this.completeOrRetry(state, observed.reply, observed.failure, observed.messages)
+        return await (this.options.terminalFence
+          ? this.options.terminalFence(state, continueObservation)
+          : continueObservation())
       }
-      return false
+      return await continueObservation()
     } finally {
       this.endPump(token)
     }

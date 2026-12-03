@@ -99,7 +99,7 @@ function grantedEdits(paths: readonly string[], value: unknown) {
     if (!byteFile(edit)) throw new Error("Invalid native file output")
     bytes += edit.data.length
     if (bytes > 1024 * 1024) throw new Error("Native output exceeds the workspace limit")
-    return { path: edit.path, data: edit.data, executable: edit.executable }
+    return { path: edit.path, data: Uint8Array.from(edit.data), executable: edit.executable }
   })
 }
 

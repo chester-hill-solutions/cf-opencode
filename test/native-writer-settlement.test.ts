@@ -18,9 +18,10 @@ function fixture() {
     edits: [edit],
     verifiedStopEvidence: { ...reservation, verified: true, vmStarted: true, qemuStopped: true, cleanupConfirmed: true, identitySHA256: "4".repeat(64) } } }
   const operations: string[] = []
+  const payloads: unknown[] = []
   const responses = { value: {} as Record<string, unknown> }
-  async function post(operation: string) { operations.push(operation); return responses.value }
-  return { job, proof, edit, operations, post, responses }
+  async function post(operation: string, payload: unknown) { operations.push(operation); payloads.push(payload); return responses.value }
+  return { job, proof, edit, operations, payloads, post, responses }
 }
 
 it("rejects a changed output path, grant or machine stop witness before calling Stow", async () => {
@@ -41,6 +42,7 @@ it("requires the matching Stow parent and candidate and sends no edits when disc
   expect(await settleNativeWriterProof({ ...f, decision: "publish" })).toEqual({ status: "unknown" })
   f.responses.value.parentRevision = f.job.inputRevision
   expect(await settleNativeWriterProof({ ...f, decision: "publish" })).toEqual({ status: "published", revisionID: f.job.candidateRevision })
+  expect((f.payloads.at(-1) as { edits: Array<{ data: unknown }> }).edits[0]?.data).toEqual(new Uint8Array([0, 255]))
   const discard = await settleNativeWriterProof({ ...f, decision: "discard", async post(operation, payload) {
     expect(operation).toBe("workspace-abort-native-writer")
     expect(payload).not.toHaveProperty("edits")
