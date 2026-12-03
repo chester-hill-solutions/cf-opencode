@@ -187,6 +187,10 @@ export class ConversationControlPlane {
     return this.cached
   }
 
+  async existingToken(): Promise<string | undefined> {
+    return this.cached ?? this.options.storage.get<string>("controlToken")
+  }
+
   clearCache(): void {
     this.cached = undefined
   }

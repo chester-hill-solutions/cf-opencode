@@ -73,6 +73,7 @@ export interface ConversationTurnExecutionOptions {
   observeTimeoutMs?: number
   releaseBudgetReservation(reservation: BudgetReservation): Promise<boolean>
   finalReply?(state: ConversationState, text: string, assistantID?: string): Promise<void>
+  workspaceAccess?: Pick<import("./workspace-access").ConversationWorkspaceAccess, "observe">
   waitUntil(promise: Promise<unknown>): void
   /** Post-turn review of the user prompt and reply. It must never affect settlement. */
   memoryReview?(turn: { user: string; assistant: string }): void
@@ -332,7 +333,7 @@ export class ConversationTurnExecution {
       ),
       state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
     ])
-    return {
+    const observation = {
       messages,
       pending,
       questions,
@@ -340,6 +341,7 @@ export class ConversationTurnExecution {
       settled: isSettled(messages, baseline),
       failure: turnFailure(messages, baseline, state.runStartedAt),
     }
+    return this.options.workspaceAccess?.observe(state, observation) ?? observation
   }
 
   private async completeOrRetry(

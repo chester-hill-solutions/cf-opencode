@@ -1,4 +1,5 @@
 import { agentKeyPrefix, parseConversationKey } from "./tenancy"
+import { WORKSPACE_ACCESS_ACTION } from "./workspace-access"
 
 export const SLACK_CANARY_CHANNEL = "C0A5YNXLP6C"
 export interface SlackCanaryOptions {
@@ -50,7 +51,7 @@ function interactionCandidate(body: string): Candidate | undefined {
   const channel = payload.channel.id
   if (!Array.isArray(payload.actions) || payload.actions.length !== 1 || !record(payload.actions[0])) return undefined
   const action = payload.actions[0]
-  if (!["oc_perm_once", "oc_perm_always", "oc_perm_reject", "form_answer", "form_cancel"].includes(String(action.action_id)) || typeof action.value !== "string") return undefined
+  if (!["oc_perm_once", "oc_perm_always", "oc_perm_reject", "form_answer", "form_cancel", WORKSPACE_ACCESS_ACTION].includes(String(action.action_id)) || typeof action.value !== "string") return undefined
   const embedded: unknown = JSON.parse(action.value)
   if (!record(embedded) || (embedded.channel !== undefined && embedded.channel !== channel)) throw new Error("interaction channel mismatch")
   const fromKey = keyThread(embedded.key, channel)

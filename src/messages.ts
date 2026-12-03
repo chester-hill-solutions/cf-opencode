@@ -4,6 +4,7 @@ export interface MessageInfo {
   /** Stable message id; used to find the start of the current turn. */
   id?: string
   type?: string
+  text?: string
   content?: Array<{
     type?: string
     text?: string

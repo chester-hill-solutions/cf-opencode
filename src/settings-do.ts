@@ -7,9 +7,9 @@ import {
   type OnboardingState,
 } from "./settings"
 import { workspaceID } from "./vault"
-import { vaultKeysResponse, vaultOrErrorResponse, vaultSecretResponse } from "./vault-access"
+import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
-import { credentialUse } from "./settings-credentials"
+import { credentialUse, readNamedSecret } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
   legacyUsageReservationOwner as legacyReservationOwner,
@@ -36,11 +36,11 @@ import {
   type UsageRow,
   type UsageSource,
 } from "./settings-usage-ledger"
-import { decideSecretRead } from "./secret-read-policy"
 import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
 import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
+import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
 import { decideContainerLease } from "./leases"
 import type { Env } from "./env"
 import { parseCheckCollectorOwner, sameCheckCollectorOwner, type CheckCollectorOwner } from "./workspace-check-collector"
@@ -67,6 +67,14 @@ const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
+  async readSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string) {
+    return new WorkspaceCredentialVault(this.env, this.ctx).read(owner, workspace)
+  }
+
+  async rememberSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string, key: string, verifiedAt: number) {
+    return new WorkspaceCredentialVault(this.env, this.ctx).remember(owner, workspace, key, verifiedAt)
+  }
+
   /**
    * Serializes request handling. Several routes read the settings record,
    * validate it, and write it back; without a queue two concurrent saves can
@@ -398,16 +406,7 @@ export class Settings extends DurableObject<Env> {
     }
 
     if (url.pathname === "/secrets/get" && request.method === "POST") {
-      const body = (await request.json()) as { key?: string }
-      // Decide before touching the vault: a refused name must not be distinguishable
-      // from a missing one, and must not reach decryption at all.
-      const decision = decideSecretRead(body.key)
-      if (!decision.allowed) {
-        return Response.json({ error: "credential is not readable by name" }, { status: 404 })
-      }
-      const vault = this.vaultOrError()
-      if (vault instanceof Response) return vault
-      return vaultSecretResponse(vault, workspaceID(this.env), decision.key)
+      return readNamedSecret(request, workspaceID(this.env), () => this.vaultOrError())
     }
 
     if (url.pathname === "/secrets/delete" && request.method === "POST") {

@@ -1,4 +1,4 @@
-import { agentToolEnvironment } from "./agent-tool-config"
+import { agentToolEnvironment, workspaceStatusEnvironment } from "./agent-tool-config"
 import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp"
 import { KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
@@ -9,7 +9,7 @@ import type { WorkspacePreflightFeedback } from "./workspace-preflight"
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
   "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "API_TOKEN" | "MCP_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
-  "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS">
+  "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN">
 
 export function feedbackRepository(env: FeedbackEnv) {
   const slug = env.HARNESS_FEEDBACK_REPOSITORY
@@ -62,6 +62,7 @@ export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerS
   return {
     ...feedbackRuntimeEnvironment(env, key),
     ...agentToolEnvironment(env, key, controlToken),
+    ...workspaceStatusEnvironment(env, key, controlToken),
     ...browserContainerEnvironment(env),
     ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}),
   }

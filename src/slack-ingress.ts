@@ -5,9 +5,11 @@ import { logEvent } from "./log"
 import { admitSlackActor } from "./slack-actor"
 import { handleSlackCanaryRoute } from "./slack-canary"
 import { handleSlackInteraction } from "./slack-interactivity"
+import { acknowledgeSlackReceipt } from "./slack-receipt"
 import { conversationKey, resolveAgentForChannel } from "./tenancy"
 import { conversationStub, KEY_PATTERN, settingsDo } from "./worker-routes"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
+import { handleWorkspaceAccessAction, isWorkspaceAccessAction } from "./workspace-access-ingress"
 
 type Event = NonNullable<SlackEventEnvelope["event"]>
 
@@ -164,6 +166,7 @@ async function handleEventCallback(body: string, env: Env, ctx: ExecutionContext
     legacyKey: target.legacyKey, teamID: payload.team_id, channel: event.channel,
   }, dispatch)
   if (accepted instanceof Response) return accepted
+  ctx.waitUntil(acknowledgeSlackReceipt(env, accepted, event))
   // Use the original route on redelivery, even after a tenancy mapping changes.
   ctx.waitUntil(settingsDo(env, "/conversations", { key: accepted }).catch(() => undefined))
   return ok()
@@ -195,7 +198,12 @@ function intakeUnavailable() {
 /** Slack needs an acknowledgement in three seconds: authorization, application and
  * feedback stay in one background operation. */
 function handleInteraction(body: string, env: Env, ctx: ExecutionContext): Response {
-  ctx.waitUntil(handleSlackInteraction(parseInteractionBody(body), {
+  const payload = parseInteractionBody(body)
+  if (isWorkspaceAccessAction(payload)) {
+    ctx.waitUntil(handleWorkspaceAccessAction(payload, env))
+    return ok()
+  }
+  ctx.waitUntil(handleSlackInteraction(payload, {
     env,
     dispatch: (key, path, value) => conversationStub(env, key).fetch(`https://conversation${path}`, {
       method: "POST", body: JSON.stringify(value),

@@ -3,17 +3,73 @@
 A way for an agent to ask a human for a credential without the value entering
 chat, a prompt, a log or model context.
 
-The value goes into the [CHS vault](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/vault)
-through a one-time page. The agent receives a receipt with the key name. When it needs to use the
-value, it runs a command with the secret in the environment and reads only the
-redacted output.
+Both the Slack and standalone flows collect credentials through a one-time
+page and encrypt them in the [CHS vault](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/vault).
+Slack uses the key through the Worker’s workspace broker. The standalone
+tool provides a command runner with redacted output.
 
-The page handler lives in `@chester-hill-solutions/vault/request`. It has no
-Vault storage imports: it defines a write-only `setSecret` port and an optional
-audit callback, and records one `vault.secret_request` span, so the same page
-can front another credential store.
+The standalone page handler lives in `@chester-hill-solutions/vault/request`.
+It defines a write-only `setSecret` port and an optional audit callback, so
+the same page can front another credential store.
 
-## Enabling it
+## Workspace access from Slack
+
+Start with an ordinary message such as “@opencode, can you look at December
+outreach in the Outreach Team workspace and tell me how it’s going?” The
+bot adds an eyes reaction to acknowledge receipt. The agent can match a
+known workspace name or resolve a workspace link from Slack through a supported
+provider. If the name is ambiguous, it asks for the workspace link. When the
+connection needs access, Slack shows **Connect workspace** in the thread and
+sends the requester a private link after they click. Enter the read-only
+workspace API key on that page. The Slack bot can use the workspace link to
+offer the form even if the agent misses the workspace tool. A retry can reuse
+a link the same requester already shared in that thread and session.
+
+The requester gets a private receipt in the Slack thread while the Worker
+verifies the key against the configured workspace endpoint. The Settings vault
+stores it encrypted as a `connection:<target>:apiKey` entry. The target binds
+the configured HTTPS endpoint and authentication method. The vault is scoped
+to the Slack team and user within the Aboiteau agent. That same user can reuse
+the connection across threads by identifying the workspace again.
+
+The active turn and request survive Durable Object eviction. Settings uses the
+key to read the configured workspace endpoint and returns only the redacted
+data. OpenCode receives the result in the original session and answers in the
+same turn. A refused key prompts the requester to reconnect.
+
+To move a credential verified before cross-thread reuse was added, an operator
+can call `POST /api/conversations/<key>/workspace-access/migrate` with the
+admin API token. It moves the verified key into the same requester’s scoped
+vault and returns only a receipt. It preserves any newer shared key.
+
+Configure Slack events and interactivity on the Worker’s HTTPS origin. Set
+`WORKSPACE_STATUS_ORIGIN` to that origin and set `VAULT_MASTER_KEY` as a Worker
+secret with 64 hex characters. Register supported providers in
+`WORKSPACE_STATUS_PROVIDERS`. The workspace link supplies the ID at request
+time. Set `WORKSPACE_STATUS_CONNECTIONS` for optional named aliases.
+
+```json
+[
+  {
+    "id": "metrics",
+    "label": "Metrics",
+    "origin": "https://metrics.example.com",
+    "workspacePath": "/workspaces/",
+    "statusPath": "/api/workspaces/{workspace}/status",
+    "auth": "bearer"
+  }
+]
+```
+
+Use an HTTPS endpoint that enforces read access and returns reporting-safe JSON.
+The Worker performs a read-only GET on that configured URL. Set `auth` to `api-key` for the
+`X-API-Key` header. The agent can list the workspace names and labels and
+choose a registered workspace. The requester can renew a 10-minute link
+while the turn is still waiting, up to 20 minutes after the access request.
+CallCaster campaign status is one example of this workflow. Delegated
+sign-in for services that require a user session is a follow-on.
+
+## Enabling standalone secret requests
 
 The tool is part of the OpenCode runtime and is off by default. On a machine
 running the standalone host:
@@ -95,8 +151,8 @@ username and password, an account ID and token, or another shape.
 - Only namespaced vault keys are accepted. A form cannot overwrite an
   account-level record such as `github.token`.
 - Work renders a secret field as a password input and shows the target, field
-  labels and instructions. Slack refuses a credential answer and points the
-  user to Work.
+  labels and instructions. For generic credential forms, Slack points the
+  user to Work. Supported Slack workspace connections use the private page above.
 - The agent uses the receipt through the existing credential path or the
   scoped broker once that lands. The form flow itself only stores the
   credential; it does not grant a use.
@@ -176,8 +232,6 @@ exposure/egress matrix remain open.
   submit a value or cancel the request, but cannot read the stored secret.
 - Output redaction is exact-value replacement. A command that transforms the
   secret (hashing, encoding, truncating) can still print a derived value.
-- The audit records the request shape, not the provider's answer. It shows that
-  a credential was used and where, not what the caller did with the result.
 - The command is its own process-group leader. The group is killed when the
   shell exits, so a background child cannot outlive the tool with the secret in
   its environment. Background processes are not supported.

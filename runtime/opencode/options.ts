@@ -80,7 +80,7 @@ function pluginModes(env: RuntimeEnvironment) {
     reporting: Boolean(env.HARNESS_FEEDBACK_ORIGIN && env.HARNESS_FEEDBACK_REPORT_TOKEN),
     investigation: env.HARNESS_FEEDBACK_AGENT === "1",
     inspection: env.WORKSPACE === "/workspace",
-    capabilities: Boolean(env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN),
+    capabilities: Boolean((env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN) || env.ABOITEAU_WORKSPACE_STATUS_TOKEN),
     secrets: env.SECRET_INTAKE === "1" && Boolean(env.VAULT_MASTER_KEY || env.VAULT_MASTER_KEY_FILE),
   }
 }

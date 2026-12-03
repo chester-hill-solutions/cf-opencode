@@ -8,3 +8,7 @@ import { createHash } from "node:crypto"
 export function agentToolToken(controlToken: string): string {
   return createHash("sha256").update(`aboiteau-agent-tools:v1\0${controlToken}`).digest("hex")
 }
+
+export function workspaceStatusToken(controlToken: string): string {
+  return createHash("sha256").update(`aboiteau-workspace-status:v1\0${controlToken}`).digest("hex")
+}

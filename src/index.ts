@@ -31,6 +31,8 @@ import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
+import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
+import { workspaceConnectPage } from "./workspace-access-ingress"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -72,11 +74,16 @@ export default {
       return apiRoute(request, env, url, ctx)
     }
 
-    return handleSlackIngress(request, env, ctx, url)
+    return publicIngress(request, env, ctx, url)
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
+}
+
+function publicIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  return url.pathname.startsWith(`${WORKSPACE_CONNECT_PATH}/`)
+    ? workspaceConnectPage(request, env, url) : handleSlackIngress(request, env, ctx, url)
 }
 
 /** One configured conversation owns triage; an invalid override falls back rather than 500s. */
@@ -106,6 +113,15 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
   if (posted) return posted
   return handleApi(request, env, url, ctx)
+}
+
+async function workspaceAccessMigrationRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+  if (suffix.join("/") !== "workspace-access/migrate" || request.method !== "POST") return undefined
+  return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
+}
+
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+  return await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
 
 async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
@@ -252,8 +268,8 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const grantRevoke = await nativeCheckGrantRevokeRoute(request, suffix, conversation)
-  if (grantRevoke) return grantRevoke
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation)
+  if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
     if (!allowed.includes(request.method)) return new Response("method not allowed", { status: 405, headers: { allow: allowed.join(", ") } })

@@ -2,12 +2,7 @@ import { DurableObject } from "cloudflare:workers"
 import { Lifecycle } from "agents/lifecycle"
 import { ClientError } from "@opencode/client"
 import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
-import { ConversationStore, type BudgetReservation, type ConversationPhase } from "./state"
-import {
-  isSettled,
-  turnMessages,
-  toMillis,
-} from "./messages"
+import { ConversationStore, type BudgetReservation } from "./state"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
 import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
@@ -23,7 +18,7 @@ import { ConversationLease } from "./conversation/lease"
 import { renewConversationLease } from "./conversation/lease-renewal"
 import { ConversationBudgetReservations, type BudgetReservationResult } from "./conversation/budget-reservations"
 import { ConversationTurnExecution } from "./conversation/turn-execution"
-import { ConversationTurnObservation } from "./conversation/turn-observation"
+import { ConversationTurnObservation, readStopObservation } from "./conversation/turn-observation"
 import { ConversationReadiness } from "./conversation/readiness"
 import { ConversationReconciliation } from "./conversation/reconciliation"
 import { ConversationAccountingCutover } from "./conversation/accounting-cutover"
@@ -57,7 +52,7 @@ import { staleAction } from "./lifecycle"
 import { recoveryRequest } from "./recovery"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, workspaceID } from "./vault"
-import { LEGACY_ACCOUNT_STATE_KEY, parseConversationKey } from "./tenancy"
+import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
@@ -75,6 +70,8 @@ import { ConversationWorkspaceLifecycle, WorkspaceMaintenanceError } from "./con
 import { workspaceRepositoryRoute } from "./conversation/workspace-repository-route"
 import { workspacePreflightRoute } from "./conversation/workspace-preflight-route"
 import { ConversationFinalReplies } from "./conversation/final-replies"
+import { ConversationWorkspaceAccess } from "./conversation/workspace-access"
+import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./workspace-access"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
@@ -142,6 +139,7 @@ export class Conversation extends DurableObject<Env> {
   private readonly providerOnboarding: ConversationProviderOnboarding
   private readonly providerRepair: ConversationProviderRepair
   private readonly finalReplies: ConversationFinalReplies
+  private access?: ConversationWorkspaceAccess
   private readonly workspaceLifecycle: ConversationWorkspaceLifecycle
   private readonly workspaceSync: ConversationWorkspaceSync
   private readonly automations: ConversationAutomations
@@ -289,7 +287,7 @@ export class Conversation extends DurableObject<Env> {
     this.turnExecution = new ConversationTurnExecution({
       conversationID: ctx.id.toString(),
       storage: ctx.storage,
-      store: this.store,
+      store: this.store, workspaceAccess: { observe: (state, observed) => this.workspaceAccess.observe(state, observed) },
       usage: this.usage,
       checkpoints: embedded ? { verify: state => embedded.capture(state) } : this.checkpoints,
       controlPlane: this.controlPlane,
@@ -540,7 +538,7 @@ export class Conversation extends DurableObject<Env> {
       deliver: (event, options) => this.deliver(event, options),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       conversationKey: () => this.key ?? this.ctx.id.name ?? this.ctx.id.toString(),
-      env: () => ({ SLACK_BOT_TOKEN: this.env.SLACK_BOT_TOKEN, SLACK_BOT_USER_ID: this.env.SLACK_BOT_USER_ID }),
+      env: () => slackWorkspaceEnvironment(this.env),
     })
 
     this.reconciliation = new ConversationReconciliation({
@@ -671,6 +669,7 @@ export class Conversation extends DurableObject<Env> {
 
   /** Passive reads and workspace-specific control routes do not start the runtime. */
   private passiveWorkspaceRoute(request: Request, path: string): Promise<Response> | undefined {
+    if (path === WORKSPACE_ACCESS_MIGRATE_PATH) return this.workspaceAccess.route(request)
     const nativeCheck = nativeCheckPassiveRoute({ request, path, store: this.store, checks: this.workspaceChecks,
       dispatcher: this.checkDispatcher, revoke: () => revokeOperatorNativeCheckGrant(request, this.store, task => this.admissions.withLock(task)) })
     if (nativeCheck) return nativeCheck
@@ -688,7 +687,7 @@ export class Conversation extends DurableObject<Env> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
     try {
-      return await this.routeRequest(request)
+      return await (this.workspaceAccess.route(request) ?? this.routeRequest(request))
     } catch (error) {
       if (error instanceof WorkspaceRepositoryConflictError) {
         return Response.json({ error: "workspace repository conflicts with the selected task; use a new conversation", code: "WORKSPACE_REPOSITORY_CONFLICT" }, { status: 409 })
@@ -786,7 +785,7 @@ export class Conversation extends DurableObject<Env> {
       if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
       return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
     }
-    if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await this.stopObservation() })
+    if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
     if (url.pathname === "/health") return Response.json({ ok: true })
     if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
     if (url.pathname === "/provider-status") {
@@ -804,7 +803,7 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/debug" && request.method === "GET") {
       return Response.json({
         turnObservation: await this.turnObservation(),
-        stop: await this.stopObservation(),
+        stop: await readStopObservation(this.ctx.storage, this.store),
         streamState: this.turnExecution.currentStreamState,
         streaming: this.turnExecution.isStreaming,
         ready: this.runtime.ready,
@@ -961,13 +960,14 @@ export class Conversation extends DurableObject<Env> {
     })
   }
 
-  private async stopObservation() {
-    const intent = await this.ctx.storage.get<{ sessionID: string; runStartedAt?: number; reservationID?: string; status: string; requestedAt: number }>("interruptIntent")
-    if (!intent) return null
-    const state = await this.store.get()
-    const current = intent.sessionID === state.sessionID && intent.runStartedAt === (state.runStartedAt ?? null)
-    return { ...intent, current, requested: true, observedStop: null,
-      settled: current && !state.budgetReservation && (state.phase === "idle" || state.phase === "queued") ? true : null }
+  private get workspaceAccess(): ConversationWorkspaceAccess {
+    return this.access ??= new ConversationWorkspaceAccess({
+      env: this.env, storage: this.ctx.storage, store: this.store, key: () => this.ctx.id.name ?? this.key,
+      token: () => this.controlPlane.existingToken(), slack: (method, body) => this.slackAdapter.slack(method, body),
+      waitUntil: task => this.ctx.waitUntil(task),
+      wake: state => this.scheduler.schedule("turn:observe", Date.now(), { sessionID: state.sessionID, reservationID: state.budgetReservation?.reservationID, reservationDate: state.budgetReservation?.date }),
+      withClient: task => this.host.use(task, false),
+    })
   }
 
   private async turnObservation() {
@@ -1022,7 +1022,7 @@ export class Conversation extends DurableObject<Env> {
       await this.workspaceChecks.clear()
       await this.checkDispatcher.clear()
       await this.providerRepair.clear()
-      await this.finalReplies.clear()
+      await Promise.all([this.finalReplies.clear(), this.workspaceAccess.clear()])
       await this.workspaceSync.clear()
       await this.automations.clear()
       await this.scheduler.reset()

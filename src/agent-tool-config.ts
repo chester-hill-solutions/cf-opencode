@@ -4,11 +4,20 @@
  * this module only decides exposure; it holds no secret.
  */
 
-import { agentToolToken } from "./agent-tool-token"
+import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
 
 export interface AgentToolEnv {
   AGENT_TOOLS_ORIGIN?: string
   AGENT_TOOLS_CONVERSATIONS?: string
+  WORKSPACE_STATUS_ORIGIN?: string
+}
+
+export function workspaceStatusEnvironment(env: AgentToolEnv, key: string | undefined, controlToken: string | undefined): Record<string, string> {
+  const origin = env.WORKSPACE_STATUS_ORIGIN
+  if (!origin || !/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(origin) || !key || !controlToken) return {}
+  if (!/(?:^|:)[CDG][A-Z0-9]{1,63}:(?:dm|\d+\.\d+)$/.test(key)) return {}
+  return { ABOITEAU_WORKSPACE_STATUS_ORIGIN: origin, ABOITEAU_WORKSPACE_STATUS_CONVERSATION: key,
+    ABOITEAU_WORKSPACE_STATUS_TOKEN: workspaceStatusToken(controlToken) }
 }
 
 export function agentToolEnvironment(env: AgentToolEnv, key: string | undefined, controlToken: string | undefined): Record<string, string> {

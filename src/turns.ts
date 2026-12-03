@@ -1,7 +1,7 @@
 import { canTransition, type BudgetReservation, type ConversationState, type SlackTarget } from "./conversation-state"
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
-import type { NativeCheckGrantRequest } from "./conversation/requests"
+import type { NativeCheckGrantRequest, SlackAccessRequester } from "./conversation/requests"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
 
 /**
@@ -53,6 +53,8 @@ export interface TurnRecord {
   cancellation?: { requested: boolean; observedStop: boolean; settled: boolean; verified?: true; requestedAt?: number; observedAt?: number }
   /** The bot's Slack stop card, retained with this turn until its last update. */
   slackStopNotice?: SlackTarget & { messageTs: string }
+  /** Signed Slack actor whose turn may request workspace access. */
+  slackAccessRequester?: SlackAccessRequester
   recovery?: { available: boolean; fromTurnID?: string; verifiedAt?: number; restored: boolean }
   revision?: WorkspaceRevisionTurn
   githubReview?: { held: boolean }

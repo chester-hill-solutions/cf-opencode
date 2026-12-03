@@ -6,7 +6,7 @@ import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
-import type { SlackEventRequest } from "./requests"
+import type { SlackAccessRequester, SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
 import { conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
@@ -31,6 +31,8 @@ import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
+import { SLACK_ACTOR_ID, workspaceURLFromSlack } from "../workspace-access"
+import { isWorkspaceRetry } from "./slack-workspace-context"
 
 /** The two halves of the general-workspace brief, kept beside its rendering. */
 const GENERAL_WORKSPACE = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
@@ -39,6 +41,9 @@ const WORKSPACE_PATH = "/workspace is this conversation's working directory; fil
 const ENVIRONMENT = "This container ships a fixed toolset. Only the tools that are installed are available: there is no package manager configured for adding others, so do not install packages to work around a missing tool; name the missing tool and stop. No credentials are configured unless the workspace profile or the user names them: do not hunt for tokens in environment variables, home directories or /data. Outbound network access may be restricted per workspace; when a host is unreachable, say which one and stop instead of retrying. If the data, repository or service a task needs is not in /workspace and no credential is configured for it, say so in your first reply rather than searching filesystem roots."
 
 const CARRY_WORK = "If the user explicitly asks to clone, use or create a repository within /workspace and carry existing work, keep a new checkout in a separate subdirectory unless the user chose an existing checkout. Copy only requested work, excluding workspace/runtime metadata; preserve originals and report conflicts before overwriting. Creating a checkout with tools does not register a conversation repository binding or establish credential access. Push or publish only when the user instructs it."
+
+const SECURE_SLACK_ACCESS = "Slack credential handling: API keys, tokens, passwords and session cookies must only be entered in a secure credential form. Never ask for them in a Slack message or DM or accept them from conversation history. Use a secure credential tool if one is available. If none can connect the service, say that secure entry is unavailable and ask only for non-secret details, such as the workspace URL."
+const SLACK_WORKSPACE_STATUS = "For a request about a hosted workspace, call workspace_status before inspecting local files, fetching the login page or replying. Pass the workspace URL from this message or earlier in the same thread, including when the latest message offers an API key. If only a name or ID is known, use workspace_status to discover supported workspaces and ask for the workspace URL when the match is unclear. When the tool requests access, it posts a Connect workspace button and will resume this turn. Let the secure form handle the key."
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 
@@ -81,7 +86,7 @@ export interface ConversationSlackAdapterOptions {
   deliver(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
   waitUntil(promise: Promise<unknown>): void
   conversationKey(): string
-  env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID">
+  env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID" | "WORKSPACE_STATUS_ORIGIN" | "WORKSPACE_STATUS_PROVIDERS">
 }
 
 /** Slack event policy, commands, model/session controls, and delivery. */
@@ -205,8 +210,8 @@ export class ConversationSlackAdapter {
       return Response.json({ ok: true, command: true })
     }
 
-    let prompt = text
-    let sessionID = ""
+    const requester = slackAccessRequester(input, target, text, this.options.env().WORKSPACE_STATUS_PROVIDERS)
+    let prompt = this.secureAccessBrief(text), sessionID = ""
     let baseline: string | undefined
     let imageAttachment: SlackImageAttachment | undefined
     let accepted = false
@@ -217,7 +222,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target, requester)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -228,7 +233,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target, requester)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -287,7 +292,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.enqueueSlackTurn(prompt, target)
+      const queued = await this.enqueueSlackTurn(prompt, target, requester)
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -315,7 +320,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted")))) {
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", requester)))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
@@ -350,8 +355,8 @@ export class ConversationSlackAdapter {
     return Response.json({ ok: true, queued: false })
   }
 
-  private async enqueueSlackTurn(prompt: string, target: SlackTarget) {
-    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued") })
+  private async enqueueSlackTurn(prompt: string, target: SlackTarget, requester?: SlackAccessRequester) {
+    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued", requester) })
   }
 
   private async requestStop(followUp: string | undefined, target: SlackTarget): Promise<string | undefined> {
@@ -559,7 +564,13 @@ export class ConversationSlackAdapter {
     // Soul, then memory, then the workspace brief, then the message: stability
     // first, so the volatile part of the prompt stays at the end.
     const remembered = renderMemoryContext(memory)
-    return [remembered, await this.workspaceBrief(), prompt].filter((block) => block.length > 0).join("\n\n")
+    return [remembered, await this.workspaceBrief(), this.secureAccessBrief(prompt)].filter((block) => block.length > 0).join("\n\n")
+  }
+
+  private secureAccessBrief(prompt: string): string {
+    const instructions = this.options.env().WORKSPACE_STATUS_ORIGIN
+      ? `${SECURE_SLACK_ACCESS}\n${SLACK_WORKSPACE_STATUS}` : SECURE_SLACK_ACCESS
+    return `<slack_access>\n${instructions}\n</slack_access>\n\n${prompt}`
   }
 
   private memoryContext(user: string | undefined): Promise<MemoryContext | undefined> {
@@ -632,6 +643,32 @@ function button(label: string, style: "primary" | "danger" | undefined, actionID
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)) }
 
-async function slackTurn(text: string, state: "accepted" | "queued") {
-  return newTurn({ delivery: "queue", digest: await turnDigest({ text, delivery: "queue" }), state })
+function slackAccessRequester(input: SlackEventRequest, target: SlackTarget, text: string, catalog?: string): SlackAccessRequester | undefined {
+  const identity = slackAccessIdentity(input, target)
+  if (!identity) return undefined
+  const requester: SlackAccessRequester = identity
+  Object.assign(requester, slackWorkspaceContext(text, catalog))
+  return requester
+}
+
+function slackAccessIdentity(input: SlackEventRequest, target: SlackTarget): SlackAccessRequester | undefined {
+  const user = input.event.user ?? "", team = input.teamID ?? "", origin = input.appUrl
+  const thread = target.replyTs ?? input.event.thread_ts ?? input.event.ts
+  if (!origin?.startsWith("https://") || !thread || !validSlackAccessActors(user, team, target.channel)) return undefined
+  return { user, team, origin, thread, channel: target.channel }
+}
+
+function slackWorkspaceContext(text: string, catalog?: string): Pick<SlackAccessRequester, "workspaceURL" | "retryWorkspace"> {
+  const workspaceURL = workspaceURLFromSlack(text, catalog)
+  if (workspaceURL) return { workspaceURL }
+  return isWorkspaceRetry(text) ? { retryWorkspace: true } : {}
+}
+
+function validSlackAccessActors(user: string, team: string, channel: string): boolean {
+  return [user, team, channel].every(id => SLACK_ACTOR_ID.test(id))
+}
+
+async function slackTurn(text: string, state: "accepted" | "queued", requester?: SlackAccessRequester) {
+  const turn = newTurn({ delivery: "queue", digest: await turnDigest({ text, delivery: "queue" }), state })
+  return requester ? { ...turn, slackAccessRequester: requester } : turn
 }
