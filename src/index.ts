@@ -6,7 +6,6 @@ import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import type { Alert } from "./alerts"
 import { annotate, traceId } from "./telemetry"
 import { postAlert } from "./alert-delivery"
-import { investigateFailedRun, isFailedRunAlert } from "./failed-run-watch"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -697,11 +696,6 @@ async function checkAlerts(env: Env): Promise<Response> {
   })
   const body = (await checked.json()) as { date: string; alerts: Alert[] }
   for (const alert of body.alerts) await postAlert(env, alert)
-  // Failed runs don't just get reported; each new one spins up an investigation
-  // conversation inside Aboiteau. Best effort; never fails alert delivery.
-  await Promise.all(body.alerts.filter(isFailedRunAlert).map(
-    alert => investigateFailedRun(env, alert, body.date).catch(() => undefined),
-  ))
   return Response.json(body)
 }
 
