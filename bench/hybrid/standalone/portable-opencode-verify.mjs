@@ -11,13 +11,17 @@ import { startManagedStow } from "../../../scripts/managed-stow.ts"
 import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { parseImportScope, verifyManagedStowBinary } from "../../../scripts/importer-scope.ts"
 import { stowWorkspaceObjectAPI } from "../../../workspace-repository-import-stow.ts"
-import { createWorkspace, readWorkspaceFile, readWorkspaceHead } from "../../../runtime/stow/workspace.mjs"
+import { createWorkspace, readWorkspaceFile } from "../../../runtime/stow/workspace.mjs"
 import { managedWorkspaceRoute } from "../../../scripts/managed-workspace-routes.ts"
+import { readWorkspaceHead, readWorkspaceRevision, tryReserveNativeWorkspaceWriter,
+  cancelUnissuedNativeWorkspaceWriter, inspectNativeWorkspaceWriter, abortNativeWorkspaceWriter,
+  publishWorkspaceEditsWithWriter } from "../../../runtime/stow/workspace.mjs"
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const [binaryPath, expectedBinarySHA256, mode] = process.argv.slice(2)
-if (mode !== undefined && mode !== "--product") throw new Error("unknown standalone verifier mode")
-const productMode = mode === "--product"
+if (mode !== undefined && mode !== "--product" && mode !== "--native-writer") throw new Error("unknown standalone verifier mode")
+const nativeWriterMode = mode === "--native-writer"
+const productMode = mode === "--product" || nativeWriterMode
 if (productMode) console.log = (...args) => console.error(...args)
 if (!binaryPath || !isAbsolute(binaryPath) || !expectedBinarySHA256 || !/^[a-f0-9]{64}$/.test(expectedBinarySHA256)) {
   throw new Error("Usage: bun portable-opencode-verify.mjs STOW_BINARY ABSOLUTE_BINARY_SHA256")
@@ -61,6 +65,7 @@ const baseEnvironment = {
   PORTABLE_WORKSPACE_PEER: peerToken,
   PORTABLE_LEDGER_STATE: ledgerStateDirectory,
   PORTABLE_ADMISSION: admissionPath,
+  PORTABLE_NATIVE_WRITER: nativeWriterMode ? "1" : "",
   PORTABLE_ENV_REPORT: environmentReportPath,
   PORTABLE_ALLOWED_ENV_KEYS: "[]",
 }
@@ -72,6 +77,34 @@ let product
 let client
 const initialManifest = productMode ? await sourceManifest() : undefined
 
+async function makeNativeBaseSnapshot() {
+  const { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot } = await import("../../../src/workspace-check-snapshot.ts")
+  const testSource = `import { test, expect } from "bun:test"\nimport { readFileSync, writeFileSync } from "node:fs"\ntest("authorized native result", () => {\n  writeFileSync("native-result.txt", "native collector proof\\n")\n  expect(readFileSync("native-result.txt", "utf8")).toBe("native collector proof\\n")\n})\n`
+  const files = [{ path: "README.md", data: "standalone seeded base\n" }, { path: "native-writer.test.ts", data: testSource }]
+  const binding = { schemaVersion: 1, bindingID: randomUUID(), status: "bound", repository: "https://github.com/example/portable-native-fixture",
+    baseBranch: "main", workingBranch: "agent/portable-native-fixture", baseCommit: "0".repeat(40) }
+  const objects = []
+  const entries = []
+  for (const file of files) {
+    const bytes = Buffer.from(file.data)
+    const blob = await workspaceCheckObjectOID("blob", bytes, "SHA-1")
+    objects.push({ oid: blob, type: "blob", contentBase64: bytes.toString("base64") })
+    entries.push({ path: file.path, blob })
+  }
+  const treeBytes = Buffer.concat(entries.map(({ path, blob }) => Buffer.concat([
+    Buffer.from(`100644 ${path}\0`), Buffer.from(blob, "hex"),
+  ])))
+  const tree = await workspaceCheckObjectOID("tree", treeBytes, "SHA-1")
+  objects.push({ oid: tree, type: "tree", contentBase64: treeBytes.toString("base64") })
+  const commitBytes = Buffer.from(`tree ${tree}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nportable native base\n`)
+  const commit = await workspaceCheckObjectOID("commit", commitBytes, "SHA-1")
+  objects.push({ oid: commit, type: "commit", contentBase64: commitBytes.toString("base64") })
+  binding.baseCommit = commit
+  const snapshot = await verifyWorkspaceCheckSnapshot({ schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified",
+    workspaceRepository: binding, commit, tree, objects })
+  return { binding, snapshot, testSource, files }
+}
+
 try {
   await prepareDirectories()
   await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
@@ -79,13 +112,14 @@ try {
   await writeFile(join(pluginDirectory, "server.ts"), `export { default } from ${JSON.stringify(pathToFileURL(pluginSourcePath).href)}\n`, { mode: 0o600 })
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
   assert.ok(pluginEntrypoints.server, "pinned OpenCode plugin host resolved the fixture entrypoint")
+  const nativeBase = nativeWriterMode ? await makeNativeBaseSnapshot() : undefined
   const scope = parseImportScope({
     schemaVersion: 1,
     tenantID: "portable-opencode-tenant",
     conversationID: "portable-opencode-conversation",
     workspaceID: "portable-opencode",
     bucket: "portable-opencode",
-    binding: {
+    binding: nativeBase?.binding ?? {
       schemaVersion: 1,
       bindingID: "11111111-1111-4111-8111-111111111111",
       repository: "https://github.com/example/portable-fixture",
@@ -98,7 +132,9 @@ try {
   const managedStow = await startManagedStow(stowRoot, { binaryPath, binarySHA256 }, scope)
   startedServices.push(managedStow)
   const api = stowWorkspaceObjectAPI(managedStow.readiness)
-  const base = await createWorkspace(api, [{ path: "README.md", data: "standalone seeded base\n" }], randomUUID())
+  const baseFiles = [{ path: "README.md", data: "standalone seeded base\n" },
+    ...(nativeBase ? [{ path: "native-writer.test.ts", data: nativeBase.testSource }] : [])]
+  const base = await createWorkspace(api, baseFiles, randomUUID())
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
   workspaceRoute = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -107,7 +143,92 @@ try {
   baseEnvironment.PORTABLE_WORKSPACE_ORIGIN = workspaceRoute.url.origin
   if (productMode) {
     const { productSessionEpisode } = await import("./product-session-episode.mjs")
-    product = await productSessionEpisode(providerState, workspaceRoot, () => client)
+    if (nativeWriterMode && nativeBase) {
+      const { getOfflineQemuIdentity, PINNED_CHECKER_IMAGE } = await import("../vm/run.ts")
+      const { StowNativeWriterHost } = await import("../../../src/conversation/stow-native-writer.ts")
+      const { StowWorkspaceCheckSource } = await import("../../../src/stow-workspace-check-source.ts")
+      const identity = await getOfflineQemuIdentity("hvf")
+      const binding = nativeBase.snapshot.workspaceRepository
+      const source = new StowWorkspaceCheckSource({
+        head: async () => (await readWorkspaceHead(api)).revisionID,
+        async read(revisionID) {
+          const revision = await readWorkspaceRevision(api, revisionID)
+          return { ...revision, files: revision.files.map(({ path, mode, data }) => ({ path, mode, data })) }
+        },
+        base: async () => ({ revisionID: baseRevision, snapshot: JSON.parse(nativeBase.snapshot.canonicalJSON) }),
+      })
+      const collectorID = randomUUID(), collectorRoot = join(providerState, "native-collector")
+      const runningCollectors = new Map()
+      let proofAckDropped = false
+      let releaseWaitRoute
+      const waitRouteReleased = new Promise(resolve => { releaseWaitRoute = resolve })
+      let resolveProofReady
+      const proofReady = new Promise(resolve => { resolveProofReady = resolve })
+      let resolveRecoveredProof, rejectRecoveredProof
+      const recoveredProof = new Promise((resolve, reject) => { resolveRecoveredProof = resolve; rejectRecoveredProof = reject })
+      let resolveWaitReturned
+      const waitReturned = new Promise(resolve => { resolveWaitReturned = resolve })
+      product = await productSessionEpisode(providerState, workspaceRoot, () => client, {
+        binding,
+        grant: { scope: "workspace-write-v1", paths: ["native-result.txt"] },
+        admission: {
+          source,
+          config: () => ({ imageID: PINNED_CHECKER_IMAGE, timeoutMs: 120_000 }),
+          createHost(storage) {
+            return new StowNativeWriterHost({ storage, collectorID, machineIdentityHash: identity.identityHash,
+              snapshot: (revisionID, jobBinding) => source.snapshot(revisionID, jobBinding),
+              async post(operation, input) {
+                const ports = {
+                  "workspace-try-native-writer": tryReserveNativeWorkspaceWriter,
+                  "workspace-cancel-unissued-native-writer": cancelUnissuedNativeWorkspaceWriter,
+                  "workspace-inspect-native-writer": inspectNativeWorkspaceWriter,
+                  "workspace-abort-native-writer": abortNativeWorkspaceWriter,
+                  "workspace-publish-native-edits": publishWorkspaceEditsWithWriter,
+                }
+                const apply = ports[operation]
+                if (!apply) throw new Error("Unsupported local Stow native operation")
+                return apply(api, input)
+              },
+            })
+          },
+          collect(host, requestID) {
+            if (runningCollectors.has(requestID)) return
+            const task = (async () => {
+              const { createStandaloneNativeCollector } = await import("../../../scripts/standalone-native-collector.ts")
+              const collector = createStandaloneNativeCollector({ host, repositoryRoot: repo, privateRoot: collectorRoot, collectorID,
+                async afterProofReady(id) {
+                  if (id === requestID && !proofAckDropped) {
+                    proofAckDropped = true
+                    resolveProofReady()
+                    throw new Error("simulated collector acknowledgement loss")
+                  }
+                },
+                afterProofSubmitted(id) { if (id === requestID) resolveRecoveredProof(id) },
+              })
+              await collector.collect(requestID)
+            })().catch(error => {
+              const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+              if (proofAckDropped && detail !== "Error: simulated collector acknowledgement loss") rejectRecoveredProof(new Error(detail))
+            }).finally(() => runningCollectors.delete(requestID))
+            runningCollectors.set(requestID, task)
+          },
+          async afterWait(requestID, result) {
+            if (proofAckDropped && ["queued", "running", "unknown"].includes(result?.status)) {
+              resolveWaitReturned(result)
+              await waitRouteReleased
+            }
+          },
+        },
+        releaseWaitRoute() { releaseWaitRoute() },
+        proofReady,
+        recoveredProof,
+        waitReturned,
+        collectorRoot,
+        onWait(interrupted) { product.interrupted = interrupted },
+      })
+    } else {
+      product = await productSessionEpisode(providerState, workspaceRoot, () => client)
+    }
     delete baseEnvironment.PORTABLE_ADMISSION
     baseEnvironment.PORTABLE_OWNER_ORIGIN = product.ownerOrigin
     baseEnvironment.PORTABLE_OWNER_PEER = product.toolPeer
@@ -120,7 +241,59 @@ try {
   const submitted = product ? await product.submit() : await submitFixture(client)
   const operationID = submitted.operationID
   const session = { id: submitted.sessionID }
-  await client.experimental.session.wait({ sessionID: session.id })
+  if (nativeWriterMode) {
+    let watchCompletion = true
+    const unexpectedCompletion = (async () => {
+      while (watchCompletion) {
+        if ((await sessionLog(client, session.id)).some(event => event.type === "session.execution.succeeded")) {
+          const context = await client.session.context({ sessionID: session.id })
+          const calls = context.flatMap(message => message.type === "assistant" ? message.content : [])
+            .filter(part => part.type === "tool" && part.name === "execute")
+            .flatMap(part => part.state?.metadata?.toolCalls ?? [])
+          if (calls.some(call => call.tool === "native_writer_start" && call.status === "error") ||
+            !calls.some(call => call.tool === "native_writer_start")) return true
+        }
+        await Bun.sleep(500)
+      }
+      return false
+    })()
+    const bounded = (promise, message) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(message)), 300_000)
+      Promise.resolve(promise).then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
+    })
+    await Promise.race([bounded(product.proofReady, "native collector did not persist a proof before deadline"),
+      unexpectedCompletion.then(done => { if (done) throw new Error("native start did not issue a collector job") })])
+    const firstWait = await Promise.race([bounded(product.waitReturned, "native result route did not return its unresolved state before deadline"),
+      unexpectedCompletion.then(done => { if (done) throw new Error("native session completed before the unresolved result was observed") })])
+    assert.ok(["queued", "running", "unknown"].includes(firstWait.status), "lost proof acknowledgement remains unresolved")
+    assert.equal(product.interrupted?.requestID, await product.nativeRequestID())
+    assert.equal(product.interrupted?.state?.phase, "running")
+    assert.equal(product.interrupted?.state?.budgetReservation?.dispatched, true, "unresolved native job retains the turn hold")
+    const requestID = await product.nativeRequestID()
+    const markerPath = join(product.collectorRoot, requestID, requestID, "machine-started.json")
+    const resultPath = join(product.collectorRoot, requestID, requestID, "machine-result.json")
+    const before = await Promise.all([readFile(markerPath), readFile(resultPath)])
+    const marker = JSON.parse(before[0].toString("utf8"))
+    const machineResult = JSON.parse(before[1].toString("utf8"))
+    assert.equal(marker.requestID, requestID)
+    assert.equal(machineResult.requestID, requestID)
+    assert.equal(machineResult.vmStarted, true)
+    assert.equal(machineResult.qemuStopped, true)
+    assert.equal(machineResult.cleanupConfirmed, true)
+    await product.reopenNativeCollector()
+    await bounded(product.recoveredProof, "reopened collector did not submit the persisted proof")
+    product.releaseWaitRoute()
+    watchCompletion = false
+    await unexpectedCompletion
+    const sessionWait = client.experimental.session.wait({ sessionID: session.id })
+    await bounded(sessionWait, "native session did not settle after collector recovery")
+    const after = await Promise.all([readFile(markerPath), readFile(resultPath)])
+    assert.deepEqual(after, before, "recovery reused the single immutable machine result")
+    product.nativeRecovery = { requestID, launchCount: 1, recoveredAfterReopen: true,
+      vmStarted: machineResult.vmStarted, qemuStopped: machineResult.qemuStopped,
+      cleanupConfirmed: machineResult.cleanupConfirmed, resultStatus: machineResult.status,
+      markerSHA256: createHash("sha256").update(after[0]).digest("hex"), resultSHA256: createHash("sha256").update(after[1]).digest("hex") }
+  } else await client.experimental.session.wait({ sessionID: session.id })
 
   const firstContext = await client.session.context({ sessionID: session.id })
   const finalAssistant = [...firstContext].reverse().find(message => message.type === "assistant")
@@ -133,17 +306,28 @@ try {
     .filter(part => part.type === "tool" && part.name === "execute")
   assert.equal(codeModeParts.length, 1, "exactly one CodeMode execution")
   const toolCalls = codeModeParts[0].state?.metadata?.toolCalls?.map(call => call.tool)
-  assert.deepEqual(toolCalls, ["workspace_head", "workspace_read_file", "workspace_edit_files", "workspace_edit_result", "workspace_read_file"],
-    "CodeMode used the expected bounded workspace tools")
+  const workspaceCalls = ["workspace_head", "workspace_read_file", "workspace_edit_files", "workspace_edit_result", "workspace_read_file"]
+  if (nativeWriterMode) {
+    assert.deepEqual(toolCalls.slice(0, workspaceCalls.length), workspaceCalls)
+    assert.equal(toolCalls.filter(name => name === "native_writer_start").length, 1)
+    assert.ok(toolCalls.filter(name => name === "native_writer_result").length >= 1)
+  } else assert.deepEqual(toolCalls, workspaceCalls, "CodeMode used the expected bounded workspace tools")
   const observedCalls = product ? product.toolCalls : (await fixtureTicket(session.id, operationID)).toolCalls
-  assert.equal(observedCalls?.length, toolCalls.length)
+  assert.equal(observedCalls?.length, workspaceCalls.length + (nativeWriterMode ? 1 : 0))
+  if (nativeWriterMode) assert.equal(toolCalls.at(-1), "workspace_read_file", "native result file was read after publication")
   const editOwner = observedCalls[2]
   for (const call of observedCalls) assert.equal(call.sessionID, session.id)
-  const finalPayload = JSON.parse(finalText)
+  let finalPayload
+  try { finalPayload = JSON.parse(finalText) }
+  catch { throw new Error(`standalone final response was not JSON: ${finalText}`) }
   assert.equal(finalPayload.base, baseRevision)
   assert.equal(finalPayload.receipt?.status, "committed")
   assert.equal(finalPayload.receipt?.parentRevision, baseRevision)
   assert.equal(finalPayload.receipt?.revisionID, finalPayload.revisionID)
+  if (nativeWriterMode) {
+    assert.equal(finalPayload.native?.status, "published")
+    assert.equal(finalPayload.resultFile?.path, "native-result.txt")
+  }
 
   const editedHead = await readWorkspaceHead(api)
   assert.notEqual(editedHead.revisionID, baseRevision)
@@ -151,8 +335,14 @@ try {
   const editedRead = await readWorkspaceFile(api, editedHead.revisionID, "README.md")
   assert.equal(new TextDecoder().decode(baseRead.data), "standalone seeded base\n")
   assert.equal(new TextDecoder().decode(editedRead.data), "standalone seeded base\nedited by standalone OpenCode\n")
-  assert.ok(finalText.includes(editedHead.revisionID))
+  assert.ok(finalText.includes(finalPayload.revisionID))
   assert.ok(finalText.includes("edited by standalone OpenCode"))
+  if (nativeWriterMode) {
+    assert.equal(finalPayload.native.inputRevision, finalPayload.revisionID)
+    assert.equal(finalPayload.native.publishedRevision, editedHead.revisionID)
+    const nativeRead = await readWorkspaceFile(api, editedHead.revisionID, "native-result.txt")
+    assert.equal(new TextDecoder().decode(nativeRead.data), "native collector proof\n")
+  }
   const completedMessageID = finalAssistant.id
   await stopServer()
   const firstReceiptCheck = await assertCommittedEdit({ operationID, sessionID: session.id, expectedRevision: baseRevision,
@@ -180,7 +370,7 @@ try {
     const head = await readWorkspaceHead(api)
     assert.equal(head.revisionID, editedHead.revisionID)
     const verified = await assertCommittedEdit({ operationID, sessionID: session.id, expectedRevision: baseRevision,
-      candidateRevision: head.revisionID, owner: editOwner })
+      candidateRevision: finalPayload.revisionID, owner: editOwner })
     return verified.status === "committed" && verified.handleMatches === true
   })
   await stopServer()
@@ -199,7 +389,7 @@ try {
   const receipt = {
     schemaVersion: 1,
     status: "passed",
-    command: `bun bench/hybrid/standalone/portable-opencode-verify.mjs ${binaryPath} ${binarySHA256}${productMode ? " --product" : ""}`,
+      command: `bun bench/hybrid/standalone/portable-opencode-verify.mjs ${binaryPath} ${binarySHA256}${nativeWriterMode ? " --native-writer" : productMode ? " --product" : ""}`,
     platform: { os: process.platform, arch: process.arch, bun: Bun.version },
     packages: {
       server: JSON.parse(await readFile(join(repo, "runtime/opencode/node_modules/@opencode/server/package.json"), "utf8")).version,
@@ -216,7 +406,7 @@ try {
       explicitFixtureCredentials: ["OPENCODE_PASSWORD", "PORTABLE_WORKSPACE_PEER", ...(productMode ? ["PORTABLE_OWNER_PEER"] : [])],
       storageCredentialsPassedToProvider: false,
       inheritedSecretsOrTaskHandles: false,
-      taskVMStarts: 0,
+      taskVMStarts: nativeWriterMode ? (product.nativeRecovery?.vmStarted ? 1 : 0) : 0,
       admissionOwner: productMode ? "standalone product message pipeline and durable SQLite reservation" : "local one-turn JSON ticket file written by verifier; not production Conversation admission",
       receiptLedger: "scripts/standalone-workspace-ledger.ts SQLite store",
       editReceiptAndHandleRecoveredAfterBothServerStops: true,
@@ -228,6 +418,7 @@ try {
       completionMessageSurvivedRestart: true,
       codeModeCalls: toolCalls,
       ...(productMode ? { admissionReplay, settlement } : {}),
+      ...(nativeWriterMode ? { nativeCollectorRecovery: product.nativeRecovery } : {}),
     },
     workspace: {
       baseRevision: baseRevision,
@@ -241,6 +432,7 @@ try {
   }
   process.stdout.write(JSON.stringify(receipt, null, 2) + "\n")
 } finally {
+  product?.releaseWaitRoute?.()
   await stopServer()
   await product?.close()
   await workspaceRoute?.stop(true)

@@ -1,4 +1,4 @@
-import type { ConversationStore } from "../state"
+import type { ConversationStore, KeyValueStorage } from "../state"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../workspace-check"
 import { verifyWorkspaceCheckSnapshot } from "../workspace-check-snapshot"
@@ -43,7 +43,7 @@ export interface EmbeddedNativeWriter {
 }
 
 interface Options {
-  storage: DurableObjectStorage
+  storage: KeyValueStorage
   store: Pick<ConversationStore, "get">
   source: EmbeddedWorkspaceCheckSource
   host: EmbeddedNativeWriter
@@ -81,6 +81,42 @@ export interface NativeWriterHandoffIdentity {
 function rowKey(id: string) {
   if (!CHECK_UUID.test(id)) throw new Error("Invalid native writer identity")
   return "nativeWriterJob:v1:" + id
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+interface PinnedNativeWriterRow {
+  job: { requestID: string; owner: { turnID: string; sessionID: string; operationID: string } }
+  result?: { requestID: string; status: string }
+}
+
+function isPinnedJobOwner(value: unknown): value is PinnedNativeWriterRow["job"]["owner"] {
+  return isRecord(value) && typeof value.turnID === "string" && typeof value.sessionID === "string" &&
+    typeof value.operationID === "string"
+}
+
+function isPinnedResult(value: unknown): value is NonNullable<PinnedNativeWriterRow["result"]> {
+  return isRecord(value) && typeof value.requestID === "string" && typeof value.status === "string"
+}
+
+function isPinnedNativeWriterRow(value: unknown): value is PinnedNativeWriterRow {
+  if (!isRecord(value) || !isRecord(value.job)) return false
+  return typeof value.job.requestID === "string" && isPinnedJobOwner(value.job.owner) &&
+    (value.result === undefined || isPinnedResult(value.result))
+}
+
+function pinnedJobRow(value: unknown, requestID: string,
+  owner: { turnID: string; sessionID: string; operationID: string }): PinnedNativeWriterRow {
+  if (!isPinnedNativeWriterRow(value) || value.job.requestID !== requestID) throw new Error("Native writer pinned job is malformed")
+  if (value.job.owner.turnID !== owner.turnID || value.job.owner.sessionID !== owner.sessionID ||
+    value.job.owner.operationID !== owner.operationID) throw new Error("Native writer pinned owner changed")
+  const validStatuses = ["queued", "running", "unknown", "published", "finished", "conflict"]
+  if (value.result && (value.result.requestID !== requestID || !validStatuses.includes(value.result.status))) {
+    throw new Error("Native writer pinned result is malformed")
+  }
+  return value
 }
 
 function result(job: NativeWriterJob, status: WriterStatus, fields: Partial<Result> = {}): Result {
@@ -269,6 +305,20 @@ export class TurnNativeWriter {
         row.job.owner.operationID !== state.budgetReservation?.reservationID) throw new Error("Native writer belongs to another operation")
       return this.reconcileOwned(row)
     })
+  }
+
+  /** Exact owner-keyed unresolved lookup for the terminal lifecycle fence. */
+  async hasUnresolvedJob(requestID: string, owner: { turnID: string; sessionID: string; operationID: string }): Promise<boolean> {
+    if (!CHECK_UUID.test(requestID)) return false
+    // Distinguish a genuinely absent row (preparation failed before issuance)
+    // from a corrupt row stored under this exact key. load() intentionally
+    // treats both an absent row and an embedded requestID mismatch as
+    // unavailable, which is too permissive for a terminal ownership fence.
+    const stored = await this.options.storage.get<unknown>(rowKey(requestID))
+    if (stored === undefined) return false
+    const row = pinnedJobRow(stored, requestID, owner)
+    if (!row.result) return true
+    return row.result.status !== "published" && row.result.status !== "finished" && row.result.status !== "conflict"
   }
 
   /** Called only by the trusted Stow host after storing a validated immutable collector proof. */

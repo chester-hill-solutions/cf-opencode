@@ -33,7 +33,7 @@ function inputID(input: unknown, key: string) {
 type ToolCall = ReturnType<typeof openCodeToolIdentity>
 interface JobPort {
   start(revisionID: string, call: ToolCall): Promise<unknown>
-  wait(requestID: string, sessionID: string): Promise<unknown>
+  wait(requestID: string, sessionID: string, call: ToolCall): Promise<unknown>
 }
 
 /** Expose only the server-granted command and an operation-scoped receipt handle to CodeMode. */
@@ -63,7 +63,7 @@ function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promi
         : "Request the granted check for this immutable workspace revision.",
         (id, call) => port().start(id, call)))
       tools.add(tool(prefix + "_result", "requestID", "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
-        (id, call) => port().wait(id, call.sessionID)))
+        (id, call) => port().wait(id, call.sessionID, call)))
     })
   } }
 }

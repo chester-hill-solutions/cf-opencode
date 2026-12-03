@@ -1,4 +1,5 @@
 import { CHECK_UUID } from "../workspace-check-dispatch"
+import type { KeyValueStorage } from "../state"
 
 const PREFIX = "nativeWriterProof:v1:"
 const CHUNK_BYTES = 48 * 1024
@@ -49,7 +50,22 @@ function parseRef(requestID: string, value: unknown): NativeWriterProofRef {
 function bytesValue(value: unknown): Uint8Array | undefined {
   if (value instanceof ArrayBuffer) return new Uint8Array(value)
   if (value instanceof Uint8Array) return value
+  if (typeof value === "string" && /^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    try {
+      const binary = atob(value)
+      const bytes = Uint8Array.from(binary, character => character.charCodeAt(0))
+      if (btoa(binary) === value) return bytes
+    } catch { return undefined }
+  }
   return undefined
+}
+
+function base64(bytes: Uint8Array): string {
+  let binary = ""
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000))
+  }
+  return btoa(binary)
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
@@ -65,7 +81,7 @@ function serializeProof(proof: unknown): Uint8Array {
   return bytes
 }
 
-async function storeChunk(storage: DurableObjectStorage, input: {
+async function storeChunk(storage: KeyValueStorage, input: {
   requestID: string; sha256: string; index: number; chunk: Uint8Array
 }): Promise<void> {
   const { requestID, sha256, index, chunk } = input
@@ -75,12 +91,12 @@ async function storeChunk(storage: DurableObjectStorage, input: {
     if (!sameBytes(existing, chunk)) throw new Error("Conflicting native writer proof chunk")
     return
   }
-  await storage.put(key, chunk.buffer)
+  await storage.put(key, base64(chunk))
   const stored = bytesValue(await storage.get(key))
   if (!stored || !sameBytes(stored, chunk)) throw new Error("Native writer proof chunk was not durably stored")
 }
 
-async function storeChunks(storage: DurableObjectStorage, requestID: string, sha256: string, bytes: Uint8Array): Promise<number> {
+async function storeChunks(storage: KeyValueStorage, requestID: string, sha256: string, bytes: Uint8Array): Promise<number> {
   const chunkCount = Math.ceil(bytes.byteLength / CHUNK_BYTES)
   const writes = Array.from({ length: chunkCount }, (_, index) => {
     const start = index * CHUNK_BYTES
@@ -93,7 +109,7 @@ async function storeChunks(storage: DurableObjectStorage, requestID: string, sha
 
 /** Save serialized verified proof bytes in immutable, content-addressed per-request chunks. */
 export async function saveNativeWriterProof(
-  storage: DurableObjectStorage,
+  storage: KeyValueStorage,
   requestID: string,
   proof: unknown,
 ): Promise<NativeWriterProofRef> {
@@ -104,7 +120,7 @@ export async function saveNativeWriterProof(
   return { schemaVersion: 1, requestID, sha256, byteLength: bytes.byteLength, chunkCount }
 }
 
-async function readChunks(storage: DurableObjectStorage, ref: NativeWriterProofRef): Promise<Uint8Array[]> {
+async function readChunks(storage: KeyValueStorage, ref: NativeWriterProofRef): Promise<Uint8Array[]> {
   const reads = Array.from({ length: ref.chunkCount }, (_, index) => storage.get(chunkKey(ref.requestID, ref.sha256, index)))
   const values = await Promise.all(reads)
   return values.map((value, index) => {
@@ -117,7 +133,7 @@ async function readChunks(storage: DurableObjectStorage, ref: NativeWriterProofR
 
 /** Read only complete content matching the exact request-scoped reference and digest. */
 export async function readNativeWriterProof(
-  storage: DurableObjectStorage,
+  storage: KeyValueStorage,
   requestID: string,
   value: unknown,
 ): Promise<unknown> {

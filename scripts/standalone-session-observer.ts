@@ -18,6 +18,7 @@ interface StandaloneSessionObserverOptions {
   event(event: ConversationEvent): Promise<void>
   count(name: string): Promise<void>
   waitUntil(promise: Promise<unknown>): void
+  terminalFence?(state: ConversationState, continueTerminal: () => Promise<boolean>): Promise<boolean>
 }
 
 /** Observe the same OpenCode event log, workspace fence and settlement policy as the Worker. */
@@ -32,6 +33,7 @@ export function createStandaloneSessionObserver(host: StandaloneSessionObserverO
     runtime: { withClient },
     usage,
     checkpoints: { verify: host.verifyWorkspace },
+    terminalFence: host.terminalFence,
     controlPlane: { pendingForms: async () => { throw new Error("Standalone HTTP sessions do not have Slack forms") } },
     guards: host.guards,
     delivery: {

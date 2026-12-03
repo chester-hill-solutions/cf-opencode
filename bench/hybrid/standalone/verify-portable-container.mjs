@@ -48,6 +48,9 @@ const PRODUCT_SOURCE_FILES = [
   "scripts/standalone-session-admission.ts", "scripts/standalone-session-jobs.ts",
   "scripts/standalone-session-observer.ts", "scripts/standalone-session-routes.ts",
   "scripts/standalone-conversation-storage.ts",
+  "scripts/standalone-native-lifecycle.ts", "scripts/standalone-native-collector.ts",
+  "scripts/native-writer-collection.ts", "scripts/native-workspace-writer.ts", "scripts/workspace-check-machine.ts", "scripts/workspace-check-docker.ts",
+  "bench/hybrid/harness/native-writer-runner.ts", "bench/hybrid/vm/run.ts",
 ]
 const hash = value => createHash("sha256").update(value).digest("hex")
 const compare = (left, right) => left < right ? -1 : left > right ? 1 : 0

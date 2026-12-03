@@ -1,6 +1,7 @@
 import { assert, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
+import { createStandaloneNativeLifecycle } from "../scripts/standalone-native-lifecycle"
 import { ConversationUsage } from "../src/conversation/usage"
 import { makeClient } from "../src/opencode"
 import { defaultSettings } from "../src/settings"
@@ -33,7 +34,8 @@ const step = () => executionRow(2, "session.step.ended", {
   tokens: { input: 12, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
 })
 
-async function setup(runtime: DurableObjectState, executionBaseline = 0, existingTurnID?: string) {
+async function setup(runtime: DurableObjectState, executionBaseline = 0, existingTurnID?: string,
+  terminalFence?: (state: import("../src/state").ConversationState, continueTerminal: () => Promise<boolean>) => Promise<boolean>) {
   const store = new ConversationStore(runtime.storage)
   const turnID = existingTurnID ?? await seedRunningTurn(store, executionBaseline)
 
@@ -81,6 +83,7 @@ async function setup(runtime: DurableObjectState, executionBaseline = 0, existin
     settings: async () => defaultSettings({}), waitUntil: (task) => { background.push(task) }, telemetry: () => {},
     releaseBudgetReservation: async (reservation) => releaseAllowed && reservation.date !== undefined
       && store.clearBudgetReservation(reservation.reservationID, reservation.date),
+    terminalFence,
   })
   return {
     store,
@@ -136,6 +139,32 @@ describe("durable turn stop observation", () => {
         state: "cancelled", cancellation: { requested: true, observedStop: true, settled: true },
       })
       expect((await stop.store.get()).budgetReservation).toBeUndefined()
+    })
+  })
+
+  it("keeps a terminal observation pending while a host terminal fence is closed", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("stop:native-terminal-fence"), async (_instance, runtime) => {
+      await runtime.storage.deleteAll()
+      let pending = true
+      const store = new ConversationStore(runtime.storage)
+      const lifecycle = createStandaloneNativeLifecycle({ store, pendingNativeJob: async owner => {
+        expect(owner).toEqual({ turnID: await store.get().then(state => state.turnID), sessionID, operationID: reservationID })
+        return pending
+      } })
+      const h = await setup(runtime, 0, undefined, lifecycle.terminalFence)
+      h.makeSettling()
+      expect(await h.pump()).toBe(false)
+      expect((await h.store.get()).phase).toBe("running")
+      expect((await h.store.get()).budgetReservation?.reservationID).toBe(reservationID)
+      expect((await h.turn())?.state).toBe("running")
+
+      // The same exact owner becomes eligible once its native proof is settled.
+      pending = false
+      h.allowRelease()
+      await h.pump()
+      expect((await h.store.get()).phase).toBe("idle")
+      expect((await h.store.get()).budgetReservation).toBeUndefined()
+      expect((await h.turn())?.state).toBe("cancelled")
     })
   })
 

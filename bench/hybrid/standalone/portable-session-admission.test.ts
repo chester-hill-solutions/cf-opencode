@@ -107,6 +107,10 @@ test("ordinary HTTP admission uses SQLite state, portable Settings accounting an
     await expect(host.observe()).rejects.toThrow("Standalone capability is unsupported: turn-observation")
     const rejected = await host.message({ text: "unsupported", delivery: "interrupt", nativeCheckGrant: "workspace-test-v1" })
     expect(rejected.status).toBe(400)
+    expect((await host.message({ text: "write grant without host", idempotencyKey: "no-writer",
+      nativeCheckGrant: { scope: "workspace-write-v1", paths: ["README.md"] } })).status).toBe(409)
+    expect((await host.message({ text: "read only native grant", idempotencyKey: "read-only",
+      nativeCheckGrant: "workspace-test-v1" })).status).toBe(409)
     expect(await host.status()).toEqual({ phase: "idle", queuedCount: 0 })
     expect(await inspector.storage.get(SESSION_OWNER_KEY)).toBeUndefined()
     expect(promptCalls).toHaveLength(0)

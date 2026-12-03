@@ -1,6 +1,12 @@
 import type { WorkspaceCheckTurnOwner } from "./workspace-checks"
+import type { ConversationTransactionStorage } from "./mutation"
 import { summarizeNativeExecution, type NativeExecutionSample, type NativeExecutionSummary } from "../native-execution"
 export type { NativeExecutionSample } from "../native-execution"
+
+export type NativeExecutionUsageStorage = Omit<ConversationTransactionStorage, "get"> & {
+  get<T>(key: string): Promise<T | undefined>
+  get<T>(keys: string[]): Promise<Map<string, T>>
+}
 
 interface StoredUsage {
   schemaVersion: 1
@@ -153,7 +159,7 @@ function mergeRecord(input: RecordInputs): { row: StoredUsage; changed: boolean;
 
 /** Durable per-turn execution evidence, independent of the public turn history. */
 export class NativeExecutionUsage {
-  constructor(private readonly storage: DurableObjectStorage) {}
+  constructor(private readonly storage: NativeExecutionUsageStorage) {}
 
   async record(ownerInput: WorkspaceCheckTurnOwner, requestIDInput: string, sampleInput: NativeExecutionSample): Promise<void> {
     const owner = parseOwner(ownerInput)

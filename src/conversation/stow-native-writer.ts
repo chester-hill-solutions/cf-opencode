@@ -5,6 +5,11 @@ import { inspectNativeWriterSettlement, nativeWriterUsageSample, settleNativeWri
 import { nativeWriterTools } from "./native-check-tools"
 import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "./native-writer-proof-store"
 import type { EmbeddedNativeWriter, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
+import type { ConversationTransactionStorage } from "./mutation"
+
+export interface StowNativeWriterStorage extends ConversationTransactionStorage {
+  list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>
+}
 
 type Decision = "publish" | "discard"
 type Post = (operation: string, input: Record<string, unknown>) => Promise<unknown>
@@ -28,7 +33,7 @@ interface JobRow {
 }
 
 export interface StowNativeWriterOptions {
-  storage: DurableObjectStorage
+  storage: StowNativeWriterStorage
   snapshot(revision: string, binding: NativeWriterJob["binding"]): Promise<WorkspaceCheckSnapshot>
   post: Post
   /** Authenticated private collector, configured by the host. */
@@ -89,7 +94,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     await this.options.storage.transaction(async tx => {
       const prior = await tx.get<JobRow>(key(job.requestID))
       if (prior && !sameJob(prior.job, job)) throw new Error("Native writer job identity changed")
-      if (!prior) await tx.put<JobRow>(key(job.requestID), { job, machineIdentityHash: this.options.machineIdentityHash, status: "queued" })
+      if (!prior) await tx.put(key(job.requestID), { job, machineIdentityHash: this.options.machineIdentityHash, status: "queued" })
     })
   }
 
@@ -125,7 +130,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
         throw new Error("Native writer claim is no longer available")
       }
       if (current.claimIdentity && !sameClaim(current.claimIdentity, claim)) throw new Error("Native writer claim belongs to another collector")
-      if (!current.claimIdentity) await tx.put<JobRow>(key(row.job.requestID), { ...current, claimIdentity: claim })
+      if (!current.claimIdentity) await tx.put(key(row.job.requestID), { ...current, claimIdentity: claim })
     })
   }
 
@@ -158,7 +163,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     const owner = parseOwner(slot, reservation)
     const bundle = { job, identity, claimIdentity: claim, reservation, owner }
     // One atomic row commits the handoff. A repeated nonce recovers these exact instructions.
-    await this.options.storage.put<JobRow>(key(job.requestID), { ...row, claimIdentity: claim, bundle, status: "claimed" })
+    await this.options.storage.put(key(job.requestID), { ...row, claimIdentity: claim, bundle, status: "claimed" })
   }
 
   async cancelUnissued(job: NativeWriterJob, handoff: NativeWriterHandoffIdentity): Promise<boolean> {
@@ -200,7 +205,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
       if (current.cancelled) return
       if (!this.canCancelPreparedRow(current, claim)) throw new Error("Native writer is no longer unissued")
       delete current.bundle
-      await tx.put<JobRow>(key(job.requestID), { ...current, cancelled: true, status: "settled", result: { status: "discarded" } })
+      await tx.put(key(job.requestID), { ...current, cancelled: true, status: "settled", result: { status: "discarded" } })
     })
     return true
   }
@@ -212,7 +217,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<JobRow>(key(row.job.requestID))
       if (current?.status === "queued" && !current.result) {
-        await tx.put<JobRow>(key(row.job.requestID), { ...current, status: "settled", result: { status: "discarded" } })
+        await tx.put(key(row.job.requestID), { ...current, status: "settled", result: { status: "discarded" } })
       }
     })
   }
@@ -237,7 +242,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
         if (JSON.stringify(current.proof) !== JSON.stringify(ref)) throw new Error("Native writer completion changed")
         return
       }
-      await tx.put<JobRow>(key(id), { ...current, proof: ref, outcome, status: "stopped" })
+      await tx.put(key(id), { ...current, proof: ref, outcome, status: "stopped" })
     })
     await this.coordinator().recordMachineUsage(id, proof, bundle.claimIdentity.identityHash)
   }
@@ -287,7 +292,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
   }
 
   private async finish(row: JobRow, result: NativeWriterObservation) {
-    await this.options.storage.put<JobRow>(key(row.job.requestID), { ...row, status: "settled", result })
+    await this.options.storage.put(key(row.job.requestID), { ...row, status: "settled", result })
     return result
   }
 

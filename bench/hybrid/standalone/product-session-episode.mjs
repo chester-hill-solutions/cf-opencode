@@ -9,13 +9,14 @@ import { openStandaloneSessionAdmission } from "../../../scripts/standalone-sess
 import { standaloneSessionRoutes } from "../../../scripts/standalone-session-routes.ts"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../scripts/standalone-conversation-storage.ts"
 import { standaloneSessionJobs } from "../../../scripts/standalone-session-jobs.ts"
+import { verifySessionOwner } from "../../../src/conversation/session-owner.ts"
 
 const conversationID = "portable-opencode-conversation"
 const text = "Use CodeMode to read README.md at the current revision, append the verification line, then read it back."
 const body = { text, idempotencyKey: "standalone-read-edit-restart" }
 
 /** Exercise the ordinary authenticated message path, using the pinned local model and server. */
-export async function productSessionEpisode(root, workspaceDirectory, client) {
+export async function productSessionEpisode(root, workspaceDirectory, client, native = undefined) {
   const stateDirectory = join(root, "conversation")
   const settingsDirectory = join(root, "settings")
   for (const directory of [stateDirectory, settingsDirectory]) {
@@ -25,10 +26,22 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
   let settings = await openStandaloneConversationStorage(settingsDirectory, "global")
   let readState = await openStandaloneConversationStorage(stateDirectory, conversationID)
   let store = new ConversationStore(readState.storage)
+  // Provision the normal embedded owner and repository binding through the
+  // same selection/receipt methods used by the product path.
+  if (native?.binding) {
+    await verifySessionOwner(readState, true)
+    const binding = native.binding
+    const selection = { repository: binding.repository, baseBranch: binding.baseBranch, workingBranch: binding.workingBranch }
+    const selected = await store.selectWorkspaceRepository(selection, binding.bindingID)
+    assert.ok(selected.kind === "selected" || selected.kind === "existing")
+    assert.equal(await store.acknowledgeWorkspaceRepository(binding), true)
+  }
+  const admissionBody = native?.grant ? { ...body, nativeCheckGrant: native.grant } : body
   const apiToken = randomBytes(32).toString("base64url")
   const toolPeer = randomBytes(32).toString("base64url")
   const toolCalls = []
   const promptIDs = []
+  let nativeRequestID
   let lostAck = false
   let verifyWorkspace
   const settingsPort = { async fetch(input, init) {
@@ -56,6 +69,14 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
     recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false,
       providerRepairPending: async () => false, workspacePending: async () => false, upgradePending: async () => false },
     delivery: { event: event => store.appendEvent(event), count: async () => {}, waitUntil: promise => { void promise } },
+    ...(native ? { nativeWriter: {
+      ...native.admission,
+      async afterWait(requestID, result) {
+        native.interrupted = { requestID, result, state: await store.get() }
+        native.onWait?.(native.interrupted)
+        await native.admission.afterWait?.(requestID, result)
+      },
+    } } : {}),
   })
   let host = await openHost()
   // The verifier choreographs the interruption, so only the reopening host
@@ -63,6 +84,17 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
   await host.suspendWakes()
   const route = standaloneSessionRoutes({
     conversationID, apiToken, toolPeer, message: input => host.message(input),
+    async startNativeWriter(input) {
+      try {
+        const result = await host.startNativeWriter(input)
+        nativeRequestID = result?.requestID
+        return result
+      } catch (error) {
+        native?.onNativeStartError?.(error)
+        throw error
+      }
+    },
+    waitNativeWriter: input => host.waitNativeWriter(input),
     async activeToolOwner(call) {
       const owner = await host.activeToolOwner(call)
       if (owner) toolCalls.push({ ...call, operationID: owner.operationID })
@@ -72,7 +104,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: route })
   const messageURL = new URL("/api/conversations/" + conversationID + "/messages", server.url)
   const post = () => fetch(messageURL, { method: "POST", headers: { authorization: "Bearer " + apiToken,
-    "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error" })
+    "content-type": "application/json" }, body: JSON.stringify(admissionBody), redirect: "error" })
   const reopen = async (startWakes = false) => {
     await Promise.all([host.close(), readState.close(), settings.close()])
     readState = await openStandaloneConversationStorage(stateDirectory, conversationID)
@@ -123,21 +155,44 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
       return { turnID: state.turnID, sessionID: state.sessionID, operationID: hold.reservationID,
         promptIDs, durableTurns: state.turns.length, replayed: replay.replayed }
     },
+    async reopenNativeCollector() { await reopen(true) },
+    releaseWaitRoute() { native?.releaseWaitRoute?.() },
+    async nativeRequestID() { return nativeRequestID },
+    proofReady: native?.proofReady,
+    recoveredProof: native?.recoveredProof,
+    waitReturned: native?.waitReturned,
+    collectorRoot: native?.collectorRoot,
+    interrupted: native?.interrupted,
     async settle(check) {
       // Quiesce the timer so the interrupted settlement is the only pump;
       // the next host must recover it automatically.
       await host.suspendWakes()
       verifyWorkspace = check
       const id = first.turn.id
-      await host.observe()
-      const paused = await store.get()
-      assert.ok(lostAck && paused.budgetReservation?.dispatched && paused.settlementError, "ambiguous usage acknowledgement retained its owner")
-      const original = await settings.transaction(tx => tx.list({ prefix: "usage-source:" }))
-      assert.equal(original.size, 1)
-      await reopen(true)
-      // No explicit observe: reopening the host must process the durable wake
-      // left by the interrupted settlement on its own.
-      const settled = await waitForAutomaticSettlement()
+      let settled = await store.get()
+      let original
+      if (native && settled.phase === "idle" && !settled.budgetReservation) {
+        // Native result recovery held the terminal observer until Stow proof
+        // was accepted. Its durable wake may then retry the lost usage ack
+        // before this verifier regains control.
+        assert.ok(lostAck, "the fixture exercised a lost usage acknowledgement")
+        original = await settings.transaction(tx => tx.list({ prefix: "usage-source:" }))
+      } else {
+        await host.observe()
+        settled = await store.get()
+        if (native && settled.phase === "idle" && !settled.budgetReservation) {
+          assert.ok(lostAck, "the fixture exercised a lost usage acknowledgement")
+          original = await settings.transaction(tx => tx.list({ prefix: "usage-source:" }))
+        } else {
+          assert.ok(lostAck && settled.budgetReservation?.dispatched && settled.settlementError, "ambiguous usage acknowledgement retained its owner")
+          original = await settings.transaction(tx => tx.list({ prefix: "usage-source:" }))
+          assert.equal(original.size, 1)
+          await reopen(true)
+          // No explicit observe: reopening the host must process the durable wake
+          // left by the interrupted settlement on its own.
+          settled = await waitForAutomaticSettlement()
+        }
+      }
       assert.equal(settled.budgetReservation, undefined, "budget hold released after terminal usage was confirmed")
       assert.equal(settled.phase, "idle")
       assert.equal(settled.turns.find(turn => turn.id === id)?.state, "completed")
@@ -154,9 +209,29 @@ export async function productSessionEpisode(root, workspaceDirectory, client) {
       const replay = await (await post()).json()
       assert.equal(replay.turn?.state, "completed")
       assert.equal(promptIDs.length, 1)
+      const nativeExecution = native ? await (async () => {
+        const context = await client().session.context({ sessionID: first.sessionID })
+        const assistant = [...context].reverse().find(message => message.type === "assistant")
+        const finalText = assistant?.content?.filter(part => part.type === "text").map(part => part.text).join("")
+        const output = JSON.parse(finalText)
+        const requestID = output.native.requestID
+        return readState.transaction(async tx => {
+        const rows = await tx.list({ prefix: "nativeExecutionUsage:v1:", limit: 3 })
+        assert.equal(rows.size, 2, "one turn sample and one request binding are retained")
+        const turnRow = rows.get(`nativeExecutionUsage:v1:turn:${encodeURIComponent(id)}`)
+        const requestRow = rows.get(`nativeExecutionUsage:v1:request:${encodeURIComponent(requestID)}`)
+        assert.equal(turnRow?.requestID, requestID)
+        assert.equal(turnRow?.sample?.state, "measured")
+        assert.equal(requestRow?.turnID, id)
+        assert.equal(requestRow?.requestID, requestID)
+        return { requestID, state: turnRow.sample.state, durableRows: rows.size,
+          activeMs: turnRow.sample.stoppedAt - turnRow.sample.startedAt }
+        })
+      })() : undefined
       return { turnID: id, lostUsageAcknowledgement: lostAck, automaticWakeProcessing: true,
         sourceRows: sources.size, retirements: retirements.size,
-        input: total.input, output: total.output, phase: settled.phase, replayState: replay.turn.state }
+        input: total.input, output: total.output, phase: settled.phase, replayState: replay.turn.state,
+        ...(nativeExecution ? { nativeExecution } : {}) }
     },
     async close() {
       await server.stop(true)
