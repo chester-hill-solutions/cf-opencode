@@ -11,6 +11,22 @@ import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { api, apiAck, apiBlob, ApiError } from "../shared/api"
 
+const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
+
+/** Retry three times; reset after a successful read or a user-triggered refresh. */
+export function createQuestionRetrySchedule() {
+  let failures = 0
+  return {
+    failed() {
+      failures += 1
+      return QUESTION_RETRY_DELAYS_MS[failures - 1] ?? null
+    },
+    reset() {
+      failures = 0
+    },
+  }
+}
+
 export type ListedTurn = ConversationTurnList["turns"][number]
 
 export function conversationPath(key: string) {
