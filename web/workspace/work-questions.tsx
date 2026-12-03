@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import type { PendingQuestion } from "../../src/questions"
 import { QuestionCard, type AnswerOutcome } from "./question-card"
-import { errorMessage, readQuestions } from "./work-data"
+import { createQuestionRetrySchedule, errorMessage, readQuestions } from "./work-data"
 
 function useQuestions(token: string, conversation: string, turnID: string | null) {
   const [{ items, error, checking }, setList] = useState({
@@ -24,10 +24,12 @@ function useQuestions(token: string, conversation: string, turnID: string | null
     const controller = new AbortController()
     read.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
+    const retries = createQuestionRetrySchedule()
     async function poll() {
       try {
         const data = await readQuestions(token, conversation, controller.signal)
         if (controller.signal.aborted) return
+        retries.reset()
         const items = data.questions.filter((question) =>
           (question.turnID ?? null) === turnID && !removed.current.has(question.id),
         )
@@ -35,6 +37,9 @@ function useQuestions(token: string, conversation: string, turnID: string | null
       } catch (cause) {
         if (controller.signal.aborted) return
         setList((current) => ({ ...current, checking: false, error: errorMessage(cause) }))
+        const retryDelay = retries.failed()
+        if (retryDelay !== null) timer = setTimeout(() => void poll(), retryDelay)
+        return
       }
       timer = setTimeout(() => void poll(), 5000)
     }

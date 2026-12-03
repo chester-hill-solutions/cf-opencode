@@ -3,7 +3,7 @@ import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
-import { sendAnswer, submitWork } from "../web/workspace/work-data"
+import { createQuestionRetrySchedule, sendAnswer, submitWork } from "../web/workspace/work-data"
 import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
@@ -51,6 +51,14 @@ test("Work links encode one conversation and one turn and refuse ambiguous or in
     "?conversation=..&turn=turn_1", "?conversation=work&turn=%2Fsecret", "?conversation=%ZZ&turn=turn_1"]) {
     expect(readWorkTurnLink(search)).toBeUndefined()
   }
+})
+
+test("pending question polling has a short bounded retry schedule", () => {
+  const retries = createQuestionRetrySchedule()
+  expect([retries.failed(), retries.failed(), retries.failed()]).toEqual([1500, 3000, 5000])
+  expect(retries.failed()).toBeNull()
+  retries.reset()
+  expect(retries.failed()).toBe(1500)
 })
 
 describe("workspace API boundary", () => {
