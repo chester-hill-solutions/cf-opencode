@@ -9,8 +9,18 @@ import { errorMessage, sendAnswer, type PermissionDecision, type QuestionAnswer 
 
 type Question = Extract<PendingQuestion, { kind: "question" }>
 type Approval = Extract<PendingQuestion, { kind: "permission" }>
-const decisions = { once: "Allow once", always: "Always allow", reject: "Reject" } satisfies Record<PermissionDecision, string>
+const decisions = {
+  once: "Allow once",
+  always: "Always allow",
+  reject: "Reject",
+  allow_repository_inspection: "Allow repository inspection",
+  use_repository_tools: "Use repository tools",
+} satisfies Record<PermissionDecision, string>
 const staleCodes = new Set(["stale", "not_pending", "foreign_turn"])
+
+function isDecision(option: string): option is PermissionDecision {
+  return Object.hasOwn(decisions, option)
+}
 
 interface AnswerFormProps<T> {
   request: T
@@ -66,22 +76,26 @@ function FormQuestion({ request, disabled, send }: AnswerFormProps<Question>) {
 function PermissionQuestion({ request, disabled, send }: AnswerFormProps<Approval>) {
   const [decision, select] = useState<PermissionDecision | null>(null)
   const id = useId()
+  const options = request.options.filter(isDecision)
+  const selected = decision && options.includes(decision) ? decision : null
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (decision && !disabled) send({ decision })
+    if (selected && !disabled) send({ decision: selected })
   }
   return (
     <form onSubmit={submit}>
       <fieldset disabled={disabled} className="question-form" aria-describedby={id}>
         <legend>Permission request</legend>
         <p id={id} className="permission-prompt">{request.prompt}</p>
-        {(Object.keys(decisions) as PermissionDecision[]).map((option) => (
+        {options.map((option) => (
           <label key={option} className="question-option">
-            <input type="radio" name={id} required checked={option === decision} onChange={() => select(option)} />
+            <input type="radio" name={id} required checked={option === selected} onChange={() => select(option)} />
             {decisions[option]}
           </label>
         ))}
-        <Button type="submit">Send decision</Button>
+        {options.length
+          ? <Button type="submit">Send decision</Button>
+          : <p className="connection-note">This request has no decision this panel can send.</p>}
       </fieldset>
     </form>
   )

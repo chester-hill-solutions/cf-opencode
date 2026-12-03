@@ -108,3 +108,32 @@ it("does not carry a current approval into another turn in the same session", as
   })
   expect(replies).toHaveLength(1)
 })
+
+it("does not reuse an inspection grant after the repository binding changes", async () => {
+  const changedKey = `${key}-changed-binding`
+  const changedStub = env.CONVERSATION.getByName(changedKey)
+  const turn = newTurn({ state: "running", digest: "binding", delivery: "queue" })
+  const request = inspect("per_binding", "README.md")
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(changedStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: { [request.id]: sessionID } })
+    inject(instance, [request], replies)
+  })
+  expect((await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(changedKey)}/questions/${request.id}`, {
+    method: "POST", headers, body: JSON.stringify({ turnID: turn.id, decision: "allow_repository_inspection" }),
+  })).status).toBe(204)
+
+  await runInDurableObject(changedStub, async (instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    if (!state.workspaceRepository) throw new Error("Missing bound repository fixture")
+    await runtime.storage.put("state", {
+      ...state,
+      workspaceRepository: { ...state.workspaceRepository, bindingID: crypto.randomUUID() },
+    })
+    const control = inject(instance, [request], replies)
+    expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, request)).toBe(false)
+  })
+  expect(replies).toHaveLength(1)
+})

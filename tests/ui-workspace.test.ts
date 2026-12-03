@@ -1,13 +1,44 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { createElement, type ReactNode } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
 import { sendAnswer, submitWork } from "../web/workspace/work-data"
 import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
+import { projectQuestions, type PendingQuestion } from "../src/questions"
+import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
+
+// tsconfig.ui.json checks the card as TSX. The bun test project cannot include
+// TSX, so the component is loaded by its runtime path rather than a static import.
+const { QuestionCard } = await import("../web/workspace/question-card" as string) as {
+  QuestionCard: (props: {
+    token: string
+    conversation: string
+    question: PendingQuestion
+    disabled: boolean
+    onOutcome(id: string, outcome: string): void
+  }) => ReactNode
+}
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
 afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
 let fetchMock: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined
+
+function permissionQuestion(options: string[], id = "permission/1"): PendingQuestion {
+  return { kind: "permission", id, prompt: "repository_inspection: README.md", options, turnID: "turn_2" }
+}
+
+function renderQuestion(question: PendingQuestion) {
+  return renderToStaticMarkup(createElement(QuestionCard, {
+    token: "test", conversation: "work:1", question, disabled: false, onOutcome: () => {},
+  }))
+}
+
+function optionLabels(markup: string) {
+  return [...markup.matchAll(/<label class="question-option">.*?<\/label>/g)]
+    .map(([label]) => label.replace(/<[^>]+>/g, ""))
+}
 
 test("Work links encode one conversation and one turn and refuse ambiguous or invalid IDs", () => {
   const path = workTurnPath("tenant:agent:_work.1", "turn_1-2")
@@ -81,6 +112,15 @@ describe("workspace API boundary", () => {
     })
   })
 
+  test("forwards a repository inspection decision with the blocked turn", async () => {
+    const question = permissionQuestion(["once", "allow_repository_inspection", "reject"], "permission/2")
+    fetchMock = spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }))
+    await expect(sendAnswer("test", "work:1", question, { decision: "allow_repository_inspection" })).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledWith("/api/conversations/work%3A1/questions/permission%2F2", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ decision: "allow_repository_inspection", turnID: "turn_2" }),
+    }))
+  })
+
   test("recovers a durable turn from an ambiguous dispatch response and preserves a receipt-less failure", async () => {
     const error = "prompt dispatch outcome is unknown; reservation retained"
     fetchMock = spyOn(globalThis, "fetch")
@@ -99,6 +139,33 @@ describe("workspace API boundary", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages", expect.objectContaining({
       method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
     }))
+  })
+})
+
+describe("permission question card", () => {
+  test("offers exactly the decisions each request advertises", () => {
+    const [inspection, shell] = projectQuestions({
+      turnID: "turn_2",
+      permissions: [
+        { id: "inspection/1", action: REPOSITORY_INSPECTION, resources: ["README.md"] },
+        { id: "shell/1", action: "shell", resources: ["grep marker"] },
+      ],
+    })
+    if (!inspection || !shell) throw new Error("Missing permission fixtures")
+    expect(optionLabels(renderQuestion(inspection))).toEqual(["Allow once", "Allow repository inspection", "Reject"])
+    expect(optionLabels(renderQuestion(shell))).toEqual(["Allow once", "Always allow", "Reject", "Use repository tools"])
+  })
+
+  test("renders every supported decision and hides unknown ones", () => {
+    const markup = renderQuestion(permissionQuestion(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools", "maybe"]))
+    expect(optionLabels(markup)).toEqual(["Allow once", "Always allow", "Reject", "Allow repository inspection", "Use repository tools"])
+  })
+
+  test("shows a note instead of a submit button when nothing is supported", () => {
+    const markup = renderQuestion(permissionQuestion(["maybe"]))
+    expect(optionLabels(markup)).toEqual([])
+    expect(markup).toContain("no decision this panel can send")
+    expect(markup).not.toContain("Send decision")
   })
 })
 
