@@ -241,7 +241,9 @@ describe("ConversationSlackAdapter delivery controls", () => {
   test("explicitly queues the mainline Slack prompt", async () => {
     const f = fixture()
     await f.adapter.onEvent(event("hello"))
-    expect(f.calls.find(([name]) => name === "prompt")?.[1]).toMatchObject({ delivery: "queue", sessionID: "session-1", text: "hello" })
+    const prompt = f.calls.find(([name]) => name === "prompt")?.[1]
+    expect(prompt).toMatchObject({ delivery: "queue", sessionID: "session-1", text: expect.stringContaining("hello") })
+    expect((prompt as { text: string }).text).toContain("<slack_access>")
     expect(f.calls.find(([name]) => name === "dispatch")?.[1]).toMatchObject({ id: expect.stringMatching(/^turn_/), state: "accepted", delivery: "queue" })
   })
 
@@ -256,7 +258,7 @@ describe("ConversationSlackAdapter delivery controls", () => {
     expect(await response.json()).toMatchObject({ queued: false, queueResult: { kind: "queue_full", depth: 5, limit: 5 } })
     expect(f.calls).toContainEqual(["releaseEvent", "event-1"])
     expect(f.replies[0]).toContain("queue is full (5/5)")
-    expect(enqueue).toHaveBeenCalledWith("hello", { channel: "C1" }, { turn: expect.objectContaining({ state: "queued" }) })
+    expect(enqueue).toHaveBeenCalledWith(expect.stringMatching(/<slack_access>[\s\S]*hello/), { channel: "C1" }, { turn: expect.objectContaining({ state: "queued" }) })
   })
 
   test("clears a failed startup admission before retrying through the FIFO queue", async () => {

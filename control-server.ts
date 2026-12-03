@@ -893,6 +893,7 @@ export function buildOpencodeEnv(
     ...opencodeFeedbackEnvironment(source),
     ...browserMcpEnvironment(source),
     ...opencodeAgentToolEnvironment(source),
+    ...opencodeWorkspaceStatusEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG
   if (source.TERM) env.TERM = source.TERM
@@ -904,6 +905,12 @@ function opencodeAgentToolEnvironment(source: Record<string, string | undefined>
   const { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN } = source
   if (!ABOITEAU_ORIGIN || !ABOITEAU_CONVERSATION || !ABOITEAU_TOOL_TOKEN) return {}
   return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN }
+}
+
+function opencodeWorkspaceStatusEnvironment(source: Record<string, string | undefined>): Record<string, string> {
+  const { ABOITEAU_WORKSPACE_STATUS_ORIGIN, ABOITEAU_WORKSPACE_STATUS_CONVERSATION, ABOITEAU_WORKSPACE_STATUS_TOKEN } = source
+  if (!ABOITEAU_WORKSPACE_STATUS_ORIGIN || !ABOITEAU_WORKSPACE_STATUS_CONVERSATION || !ABOITEAU_WORKSPACE_STATUS_TOKEN) return {}
+  return { ABOITEAU_WORKSPACE_STATUS_ORIGIN, ABOITEAU_WORKSPACE_STATUS_CONVERSATION, ABOITEAU_WORKSPACE_STATUS_TOKEN }
 }
 
 function opencodeFeedbackEnvironment(source: Record<string, string | undefined>): Record<string, string> {

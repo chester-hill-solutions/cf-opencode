@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
+import { workspaceStatusTool } from "./workspace-status.ts"
 import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
 import { credentialUseRequest, credentialUseSpec, type CredentialUseInput } from "./credential-use-spec.ts"
 
@@ -197,6 +198,12 @@ function credentialUseTool(target: Target) {
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
+    const { ABOITEAU_WORKSPACE_STATUS_ORIGIN: workspaceOrigin, ABOITEAU_WORKSPACE_STATUS_CONVERSATION: workspaceConversation,
+      ABOITEAU_WORKSPACE_STATUS_TOKEN: workspaceToken } = process.env
+    if (workspaceOrigin && workspaceConversation && workspaceToken) {
+      const workspaceTarget = { origin: workspaceOrigin, conversation: workspaceConversation, token: workspaceToken }
+      await ctx.tool.transform(tools => tools.add(workspaceStatusTool(body => post(workspaceTarget, "workspace-status", body, { timeout: 25_000, limit: 128 * 1024 }))))
+    }
     const { ABOITEAU_ORIGIN: origin, ABOITEAU_CONVERSATION: conversation, ABOITEAU_TOOL_TOKEN: token } = process.env
     if (!origin || !conversation || !token) return
     const root = ctx.location.directory

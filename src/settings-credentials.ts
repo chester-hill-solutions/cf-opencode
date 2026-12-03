@@ -3,6 +3,8 @@ import type { Vault } from "@chester-hill-solutions/vault/core"
 import { credentialUseResponse, type CredentialAudit, type CredentialAuditEvent } from "./credential-broker"
 import { recordCredentialAudit, type CredentialAuditStorage } from "./settings-credential-audit"
 import { credentialOperations } from "./credential-operations"
+import { decideSecretRead } from "./secret-read-policy"
+import { vaultSecretResponse } from "./vault-access"
 
 interface AuditSink {
   storage: CredentialAuditStorage
@@ -37,4 +39,14 @@ export async function credentialUse(
     fetch: (input, init) => fetch(input, init),
     ...(audit ? { audit } : {}),
   })
+}
+
+/** Decide before obtaining the vault so refused names cannot trigger decryption. */
+export async function readNamedSecret(request: Request, workspaceId: string, vaultOrError: () => Vault | Response): Promise<Response> {
+  const body = (await request.json()) as { key?: string }
+  const decision = decideSecretRead(body.key)
+  if (!decision.allowed) return Response.json({ error: "credential is not readable by name" }, { status: 404 })
+  const vault = vaultOrError()
+  if (vault instanceof Response) return vault
+  return vaultSecretResponse(vault, workspaceId, decision.key)
 }

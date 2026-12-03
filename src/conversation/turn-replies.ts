@@ -1,4 +1,5 @@
 import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
+import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
 import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
 import { WORK_REPLY_CURSOR_HEADER } from "../events"
@@ -181,19 +182,23 @@ export async function passiveReadRoute(
 }
 
 async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
+  const directRoutes: Record<string, () => Promise<Response>> = {
+    [SLACK_ENGAGEMENT_PATH]: async () => new Response(null, { status: (await store.get()).slackEngaged ? 204 : 404 }),
+    "/questions": () => control.questions(),
+  }
+  const directRoute = directRoutes[pathname]
+  if (directRoute) return directRoute()
   if (pathname === "/turns") {
     const list = turnList(await store.get())
     const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))
     for (const turn of list.turns) {
-      const sample = usage?.get(turn.id)
-      if (sample) turn.accounting.nativeExecution = sample
+      turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
     }
     return Response.json(list)
   }
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage)
-  if (pathname === "/questions") return control.questions()
   return undefined
 }
 
