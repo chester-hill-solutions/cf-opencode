@@ -3,7 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 
 const origin = "https://harness.test"
 const apiToken = "test-token"
-const botToken = "synthetic-slack-bot-token"
+const botToken = env.SLACK_BOT_TOKEN
 const botUserID = "UBOT"
 const configuredThread = {
   teamID: "TDESTINATIONTEST",
