@@ -97,6 +97,28 @@ function publicationFixture() {
   return { ...f, publish }
 }
 
+test("accepts Markdown with a rich-text acknowledgement and keeps legacy text delivery", async () => {
+  const { adapter } = fixture({ env: () => ({ SLACK_BOT_TOKEN: "test-bot-token" }) })
+  const fetchSlack = vi.fn(async () => Response.json({ ok: true }))
+  fetchSlack.mockImplementationOnce(async () => Response.json({
+    ok: true, message: { blocks: [{ type: "rich_text", elements: Array.from({ length: 1000 },
+      () => ({ type: "text", text: "fixture", style: { bold: true } })) }] },
+  }))
+  vi.stubGlobal("fetch", fetchSlack)
+  try {
+    const target = { channel: "C1", replyTs: "1.0" }
+    await adapter.postFinalReply(target, "**fixture**", "markdown")
+    await adapter.postFinalReply(target, "legacy")
+    expect(fetchSlack).toHaveBeenCalledTimes(2)
+    expect(fetchSlack).toHaveBeenLastCalledWith("https://slack.com/api/chat.postMessage", expect.objectContaining({
+      body: JSON.stringify({ channel: "C1", thread_ts: "1.0", text: "legacy", parse: "none",
+        unfurl_links: false, unfurl_media: false }),
+    }))
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 describe("ConversationSlackAdapter delivery controls", () => {
   test("workspace controls use channel gates, typed benign claims and stable event identity without prompt dispatch", async () => {
     const workspace: Array<unknown[]> = []

@@ -26,7 +26,7 @@ const THREAD = "1760000000.000001"
 const USER = "UREQUESTER"
 const TEAM = "TWORKSPACE"
 const ORIGIN = "https://harness.test"
-interface SlackMessage { channel: string; thread_ts?: string; user?: string; text: string; blocks?: Array<{ elements?: Array<{ action_id?: string; value: string }> }> }
+interface SlackMessage { channel: string; thread_ts?: string; user?: string; text?: string; markdown_text?: string; blocks?: Array<{ elements?: Array<{ action_id?: string; value: string }> }> }
 
 function serviceFixture(beforeCheck: (key: string) => Promise<void> = async () => {}) {
   const posted: SlackMessage[] = []
@@ -89,7 +89,7 @@ async function click(value: string, user = USER, secret = "test-secret") {
 }
 
 function privateLink(message?: SlackMessage) {
-  const href = message?.text.match(/<(https:\/\/[^|]+)\|/)?.[1]
+  const href = message?.text?.match(/<(https:\/\/[^|]+)\|/)?.[1]
   if (!href) throw new Error("Private Slack link missing")
   return new URL(href)
 }
@@ -302,7 +302,7 @@ describe("workspace status from a natural Slack message", () => {
       expect(state.turns).toMatchObject([{ id: turn, state: "completed" }])
     })
     expect(service.posted).toHaveLength(2)
-    expect(service.posted[1]).toMatchObject({ channel: CHANNEL, thread_ts: THREAD, text: summary })
+    expect(service.posted[1]).toMatchObject({ channel: CHANNEL, thread_ts: THREAD, markdown_text: summary })
     expect(service.checks).toEqual([BAD_KEY, API_KEY, API_KEY, API_KEY])
 
     const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${THREAD}`, { user: USER, team: TEAM })

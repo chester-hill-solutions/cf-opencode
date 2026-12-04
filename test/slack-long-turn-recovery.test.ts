@@ -17,6 +17,7 @@ const thread = "1710000000.000148"
 const key = `${channel}:${thread}`
 const api = { authorization: "Bearer test-token" }
 const slackToken = "xoxb-synthetic-long-turn"
+const finalReply = "**Tool finished after approval**"
 
 type RuntimeMessage = Record<string, unknown>
 
@@ -178,7 +179,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
   }
   const readContext = () => {
       if (permissionGranted && !terminal) {
-        history.push({ id: "a_long_turn_done", type: "assistant", content: [{ type: "text", text: "Tool finished after approval" }],
+        history.push({ id: "a_long_turn_done", type: "assistant", content: [{ type: "text", text: finalReply }],
           time: { created: Date.now() - 1, completed: Date.now() }, finish: "stop", cost: 0.2,
           tokens: { input: 20, output: 10 } })
         terminal = true
@@ -418,7 +419,11 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     }, { timeout: 5_000 })
     expect(prompts).toBe(2)
     expect(permissionReplies).toHaveLength(1)
-    expect(slackPosts.filter(post => String(post.text).includes("Tool finished after approval"))).toHaveLength(1)
+    const finalPosts = slackPosts.filter(post => post.markdown_text === finalReply)
+    expect(finalPosts).toHaveLength(1)
+    expect(finalPosts[0]).toMatchObject({ channel, thread_ts: thread, link_names: false, unfurl_links: false, unfurl_media: false })
+    expect(finalPosts[0]).not.toHaveProperty("text")
+    expect(finalPosts[0]).not.toHaveProperty("blocks")
     expect(usageReceipt?.reports()).toBe(2)
   } finally {
     vi.setSystemTime(originalNow())
