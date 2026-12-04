@@ -394,7 +394,7 @@ supporting receipts do not schedule separate work.
 | E14 | **Publication followed the current branch head.** A new request required a warm workspace and could fail after pushing without recording a receipt. Work exposed Review and patch export. | [Publication probes](evidence/code-assessment-2026-11-23.md#reproductions) · [Reviewed publication](../src/conversation/workspace-publish.ts) | **Implemented locally.** HTTP, Work and Slack use the same revision-bound operation. Cold restore, partial-effect recovery and hosted verification are tracked in the [repository handoff](#reviewed-repository-handoff). |
 | E15 | **Slack acknowledged before accepting work.** A signed event received 200 while dispatch returned 503, with no retry recorded. | [Slack ingress probe](evidence/code-assessment-2026-11-23.md#reproductions) · [Durable intake regressions](../test/slack-intake.test.ts) | **Intake verified locally.** Eligible events have a durable receipt and scheduled dispatch before acknowledgement. G0 hosted verification remains open. |
 | E16 | **The image exceeded the default smoke cap locally.** The Linux amd64 image measured 605,075,643 bytes under Docker emulation. Smoke passed with the diagnostic cap. | [Build and smoke receipt](evidence/code-assessment-2026-11-23.md#local-checks) · [Native candidate run](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/45496297223/job/138807598078) | **Verified on native amd64.** The E14 candidate passed full smoke. Docker reported 193,737,722 bytes against the default 600,000,000-byte cap. |
-| E17 | **An oversized Slack reply blocked settlement.** At 98,305 bytes the outbox refused terminal text before the reservation could clear. The 98,304-byte control settled. | [Worker probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G0 / R1-4b repaired locally.** The bounded fallback and saturated-outbox refusal passed Workers regressions. The [hosted rehearsal](#slack-delivery-settlement) remains open. |
+| E17 | **An oversized Slack reply blocked settlement.** At 98,305 bytes the outbox refused terminal text before the reservation could clear. The 98,304-byte control settled. | [Worker probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G0 / R1-4b.** Production Slack verified ordered Markdown segments, an above-limit Work notice, complete retained replies and queue advancement. Worker regressions cover refusal at outbox capacity. [Rollout and verification](#slack-delivery-settlement). |
 | E18 | **Work lost the pending submit key on reload.** A retry in the same panel reused the key. Reloading after a lost acknowledgement could create a second turn. | [Browser probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G1-C / R1-4a/c verified on isolated staging.** Work restored the pending identity and recovered the same settled turn after a controller restart. [Hosted receipt](#work-submit-recovery). |
 | E19 | **Workspace secret-file protection differs by tool.** The installed OpenCode shell parser/evaluator allows the default `cat`, `head` and `rg` probes targeting workspace `.env` files, while the direct `read` action denies the same file. No credential file was read. | [December 1 policy probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Rule construction](../src/permissions.ts) · [Defaults](../src/settings.ts) | **OPEN; extends E1 / R1-7a/R1-7.** Repair the local guardrail and test through the installed parser/evaluator. Arbitrary repository code still requires the OS/egress boundary; a glob repair cannot close G1. |
 | E20 | **Work renders fixed permission choices instead of the advertised options.** Both rendered fixtures omit `allow_repository_inspection` / `use_repository_tools`; the inspection card offers `always` even when it is not advertised. | [December 1 rendering probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Projection](../src/questions.ts) · [Card](../web/workspace/question-card.tsx) | **OPEN; R1-4b/c and #142.** Extend the existing Work answer types and render supported advertised choices. Reuse server-owned turn/session/binding checks, expiry and audited uses. No new preset route or approval engine. |
@@ -1231,7 +1231,7 @@ receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
 | **Now 2** | **Align permission behavior — E19/E20 / R1-7a/7, R1-4b/c, #142; security + caller maintainers** | Repair workspace secret-file shell guardrails and expose the existing scoped decisions in Work. Preserve the deny floor, server-owned grants and current public routes. Integrate with Now 1 before qualification. | Installed-parser/evaluator regressions plus rendered/browser and Worker conformance; exact expected choices, protected-file denial, ownership, expiry, audited use and reconnect. G1 stays open. |
 | **Now 3** | **Qualify the hybrid path before native-first expansion — PORT-5b/4a/7a; runtime + storage maintainers** | The authenticated edit, host restart, one dedicated VM check and return to Stow now pass locally. An operator-dispatched VM writer also passed against a concurrent public editor, and standalone Stow preserved the same Git tree across five forced process stops. The public repository selector leads to a verified private Git import and CodeMode edit with zero task VMs. A public message can now grant one native writer exact paths. Revocation before claim prevented launch, and revocation during execution discarded the guest changes and released a subsequent lightweight edit. Revocation after a lost Stow reservation reply now releases an unissued writer and lets editing continue. The importer provisions a private scope from the repository selection. Turn receipts now report confirmed VM starts and active milliseconds. The standalone installer now starts the pinned Stow service, pairs it with the selected workspace and serves file tools through the same private peer. Standalone OpenCode recovered the edit receipt on macOS and Linux. The macOS product route replayed one turn and settled a lost usage acknowledgement once. The product route and automatic wake processing now pass on standalone Linux and macOS. Next connect the native collector. Qualify interrupted machine ownership, pricing, whole-system installation, upgrade and rollback. Freeze matched run manifests before the comparative measurements. | No VM starts for supported light tasks; same session/turn and one authoritative workspace revision across restart/escalation/return; durable effect/job receipts and explicit interrupted-program recovery. Full interpreter resume follows under R0-24. [Hybrid handoffs](#hybrid-execution). |
 | **Next 1** | **Prepare one candidate and its native image — R0-1, SL-B, R0-15; platform maintainer** | Freeze source, lockfiles, Worker and image digests after local fixes. Qualify the updated dependency/image candidate, not only the earlier E14 artifact. | Native amd64 default 600,000,000-byte image gate and full smoke, paired artifact receipts and backout/recovery inventory. The November 28 non-OCI rehearsal does not supply this result. |
-| **Next 2** | **Finish targeted delivery and recovery scenarios — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Prepare local fixtures now; use the matching hosted candidate only within separately authorized resources/budgets. Rehearse oversized Slack settlement, missing usage acknowledgement, tool activity, approval after reconnect and real answer-card callbacks. | Same turn and held usage remain attributable; no prompt resend, premature hold release or duplicate final reply; successor progresses when settlement permits. [Scenario details](#dispatch-friction) · [E17](#slack-delivery-settlement). |
+| **Next 2** | **Verify targeted Slack delivery and recovery — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Production Slack Markdown delivery and approval checks passed. A separate hosted controller restart used signed Slack fixtures and real OpenCode. | Production evidence covers ordered formatted segments, the complete original reply in Work, one accounting retirement, successor progress and one above-limit notice. [Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md) · [E17](#slack-delivery-settlement). |
 | **Conditional** | **Complete repository handoff — E13–E16, R2-9; repository + connector maintainers** | **Hosted publication remains on hold.** Continue local signed-intake, Work and Slack fixtures. After the hold is explicitly lifted and the candidate/credentials are qualified, run cold reviewed publication and interrupted-write recovery. | One exact reviewed commit, preserved remote-head fence, one draft PR, recoverable receipt and revision-specific check evidence through both callers. [Handoff](#reviewed-repository-handoff). |
 | **Next 3** | **Finish portable caller and reply flows — R1-4a/c/e/f/g, G1-C; API + client maintainers** | Retain E18's staging pass. Qualify CLI issue-to-Work links, cross-client exact-turn recovery, scoped approval after restart, reply rollover and the dedicated hosted live-reply fixture. | Public HTTP/SSE/MCP only; original turn and pending request survive reconnect; reply availability/expiry is truthful; no extra dispatch or approval. [CLI](#cli-work-submission) · [Replies](#live-work-updates) · [Delegation](#codex-delegation). |
 | **Next 4** | **Complete useful actions and automation — R2-9.7/9.8; workflow maintainer** | Develop Slack summaries/actions, GitHub revision evidence and shared controls with existing adapters. Extend current rule ownership/delivery controls. Full conditional PR review needs scoped credentials and authorization; positive hosted feedback filing remains on hold with publication. | One saved-rule run and usage owner, clear blocked/skipped results, restart/redelivery conformance, attributable decisions and useful output in the team's tools. [Automations](#agent-automations) · [Team tools](#actions-in-team-tools). |
@@ -2624,18 +2624,48 @@ preflight tests passed.
 <a id="slack-delivery-settlement"></a>
 #### Slack final reply and settlement (E17, G0)
 
-**Status.** Implemented and verified locally on the working tree based on
-`28edaf3`. At 96 KiB the full Slack reply follows normal delivery. Above the
-limit, Slack receives a short notice and the full retained reply stays
-available through Work. If the outbox is full, settlement records a
-turn-attributed delivery refusal and preserves all pending rows.
+**Hosted baseline.** The December 3 deployment used the original 96 KiB limit.
+It delivered a short Work notice above that limit. A full outbox records a
+turn-attributed delivery refusal and preserves all pending rows. The initial
+local proof was based on `28edaf3`.
 
 The local Workers run passed 64 tests across eight files with synthetic Slack
 and runtime fixtures. It covered an exact-size answer, UTF-8 one byte over,
 outbox recreation and wake recovery after a refused release acknowledgement,
-successor dispatch, and one durable refusal at capacity. The hosted test
-thread rehearsal is still open.
-[Regressions](../test/turn-reply-delivery.test.ts).
+successor dispatch, and one durable refusal at capacity. In the December 3
+hosted smoke, Slack posted one oversized fallback and the queued successor
+completed in the same thread. The later production rollout independently
+verified Work retention and delivery on both sides of the new envelope.
+[Regressions](../test/turn-reply-delivery.test.ts) ·
+[Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md#oversized-final-reply-and-queued-successor).
+
+**Segmented delivery.** The implementation prepares and saves
+Slack-native Markdown segments before sending. The new envelope supports
+replies up to 256 KiB when they fit within the segment count and size limits.
+Replies exceeding the envelope still send a short notice. Work keeps the
+original answer. Delivery resumes from the first segment without a recorded
+acknowledgement. Existing outbox entries keep their saved position and format.
+The focused regressions verified complete delivery of a 98,305-byte UTF-8
+reply, code fences across segment boundaries, and retry of partially delivered
+replies. The isolated implementation `611f092` passed 50 focused Worker tests,
+eight renderer tests, full typecheck and the quality gate. The working-tree
+integration passed 49 focused Worker tests, 15 unit tests and TypeScript
+checks. The scoped production rollout rendered the 132,544-byte test answer
+in 35 Slack messages, retained the exact Work reply and delivered the queued
+successor. In a separate run the 278,418-byte reply exceeded the envelope.
+Slack sent one Work notice and the original turn settled with the exact reply
+retained. [Production receipt](evidence/workspace-slack-hosted-2026-12-03.md#production-markdown-rollout).
+[Segment preparation](https://github.com/chester-hill-solutions/cf-opencode/blob/ec1c14f8241e223ba0f17efec394402eae6c6d15/src/conversation/slack-reply-segments.ts).
+
+**Production rollout.** The Engineering Manager activated a compatible reader
+before enabling Markdown writes from
+[PR #216](https://github.com/chester-hill-solutions/cf-opencode/pull/216). The
+approved test channel passed with `markdown:<channel>`. Cloudflare then enabled
+`markdown` for all traffic on the existing deployment and returned a healthy
+Worker response. A fresh Slack reply rendered a native heading after global
+activation. To stop new Markdown writes, deploy the legacy flag value on the
+compatible code so prepared segments can still drain. The separate disposable
+Worker rehearsal covered the active-controller restart.
 
 **Owner** Conversation and Slack connector maintainers. Extend the durable
 outbox to retain a bounded reply or explicit delivery fallback when full text
@@ -2647,9 +2677,9 @@ No public API change is required.
 [Final reply outbox](../src/conversation/final-replies.ts) ·
 [Settlement](../src/conversation/turn-execution.ts).
 
-**Acceptance.** Extend the existing delivery fixture with terminal usage, a
-queued successor and replies at and above 96 KiB, including UTF-8. Restart
-between durable preparation and accounting release. Verify the original
+**Acceptance.** Exercise UTF-8 on both sides of the former 96 KiB limit, the
+current envelope boundary, and code blocks that cross segment boundaries.
+Restart between durable preparation and accounting release. Verify the original
 completion, original reservation release, next FIFO turn and an attributable
 Slack reply or fallback. Exercise outbox saturation separately. Keep the
 reservation held when terminal usage evidence is missing, and preserve
