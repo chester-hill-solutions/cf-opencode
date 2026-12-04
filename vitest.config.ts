@@ -18,6 +18,7 @@ export default defineConfig({
           SLACK_SIGNING_SECRET: "test-secret",
           SLACK_BOT_TOKEN: "xoxb-test",
           SLACK_BOT_USER_ID: "UBOT",
+          SLACK_FINAL_REPLY_FORMAT: "markdown",
           WORKSPACE_STATUS_CONNECTIONS: JSON.stringify([{ workspace: "outreach-team", label: "Outreach Team", url: "https://metrics.example.test/workspaces/outreach-team/status" }]),
           WORKSPACE_STATUS_PROVIDERS: JSON.stringify([{ id: "metrics", label: "Metrics", origin: "https://metrics.example.test", workspacePath: "/workspaces/", statusPath: "/workspaces/{workspace}/status" }]),
           VAULT_MASTER_KEY: "aa".repeat(32),

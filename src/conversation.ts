@@ -610,7 +610,7 @@ export class Conversation extends DurableObject<Env> {
       cleanupOwned: (operation, beforeCleanup, resume) => this.cleanupWorkspaceOwned(operation, beforeCleanup, resume),
     })
     this.finalReplies = new ConversationFinalReplies({
-      storage: ctx.storage, store: this.store,
+      storage: ctx.storage, store: this.store, replyFormat: env.SLACK_FINAL_REPLY_FORMAT,
       schedule: at => this.scheduler.schedule("reply:deliver", at),
       reportBacklog: event => this.deliver(event, { slack: false }),
       send: (target, text, format) => this.slackAdapter.postFinalReply(target, text, format),

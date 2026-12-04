@@ -28,12 +28,23 @@ interface PreparedFinalReply extends FinalReplyBase {
 }
 type FinalReply = LegacyFinalReply | PreparedFinalReply
 interface Options {
-  storage: DurableObjectStorage; store: ConversationStore
+  storage: DurableObjectStorage; store: ConversationStore; replyFormat?: string
   schedule(at: number): Promise<void>
   send(target: SlackTarget, text: string, format?: "markdown" | "text"): Promise<void>
   reportBacklog(event: Extract<ConversationEvent, { type: "error" }>): Promise<void>
 }
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength
+
+function legacyReplyText(text: string): string {
+  return utf8Bytes(text) > MAX_LEGACY_REPLY_BYTES ? SLACK_REPLY_TOO_LARGE_FALLBACK : text
+}
+
+function preparePayload(text: string, sourceDigest: string, replyFormat: string | undefined, channel: string) {
+  if (replyFormat === "markdown" || replyFormat === `markdown:${channel}`) {
+    return { schemaVersion: 2 as const, ...prepareSlackReplySegments(text), sourceDigest }
+  }
+  return { schemaVersion: 1 as const, text: legacyReplyText(text) }
+}
 function validTarget(row: FinalReply): boolean {
   return Boolean(row.target && typeof row.target.channel === "string" && row.target.channel.length > 0 &&
     (row.target.replyTs === undefined || typeof row.target.replyTs === "string"))
@@ -121,7 +132,7 @@ export class ConversationFinalReplies {
 
   private async resumePrepared(row: FinalReply, sourceText: string, target: SlackTarget, sourceDigest: string): Promise<void> {
     const textMatches = row.schemaVersion === 1
-      ? row.text === (utf8Bytes(sourceText) > MAX_LEGACY_REPLY_BYTES ? SLACK_REPLY_TOO_LARGE_FALLBACK : sourceText)
+      ? row.text === legacyReplyText(sourceText)
       : row.sourceDigest === sourceDigest
     if (!textMatches || JSON.stringify(row.target) !== JSON.stringify(target)) {
       throw new Error("Final reply identity changed")
@@ -170,10 +181,10 @@ export class ConversationFinalReplies {
       }
       // Keep bounded recent acknowledgements; never prune unacknowledged replies.
       for (const old of rows.filter(row => row.status === "delivered").sort((a, b) => b.createdAt - a.createdAt).slice(19)) await txn.delete(PREFIX + old.id)
-      const prepared = prepareSlackReplySegments(text)
-      const row: PreparedFinalReply = { schemaVersion: 2, id, ...owner, turnID: state.turnID,
+      const payload = preparePayload(text, sourceDigest, this.options.replyFormat, target.channel)
+      const row: FinalReply = { ...payload, id, ...owner, turnID: state.turnID,
         reservationID: state.budgetReservation?.reservationID ?? null, reservationDate: state.budgetReservation?.date ?? null,
-        target, text: prepared.text, segments: prepared.segments, sourceDigest, status: "pending", nextChunk: 0,
+        target, status: "pending", nextChunk: 0,
         attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
       await txn.put(PREFIX + id, row)
       // The wake is durable before releasing accounting ownership. It waits for

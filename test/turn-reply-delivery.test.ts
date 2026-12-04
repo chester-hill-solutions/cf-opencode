@@ -377,11 +377,13 @@ describe("final Slack response acknowledgement", () => {
         accepted.push(chunk)
         sentFormats.push(format)
       }
+      Reflect.set(instance, "finalReplies", new ConversationFinalReplies({ ...f.replyOptions, replyFormat: "markdown:CREPLYTEST" }))
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
       const [persisted] = [...(await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).values()]
       expect(persisted).toMatchObject({ schemaVersion: 2, nextChunk: 1, status: "pending" })
       const preparedSegments = persisted?.segments as string[]
+      Reflect.set(instance, "finalReplies", new ConversationFinalReplies({ ...f.replyOptions, replyFormat: undefined }))
       await f.delivery()
       expect(accepted).toEqual(preparedSegments)
       expect(accepted.join("")).toBe(text)
@@ -415,16 +417,13 @@ describe("final Slack response acknowledgement", () => {
       const source = "A".repeat(96 * 1024 + 1)
       const f = await fixture(instance, runtime, false)
       const state = await f.store.get()
-      await f.finalReplies.prepare(state, source, "legacy-fallback")
-      const entry = [...(await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).entries()][0]
-      const key = entry?.[0] ?? "missing"
-      const prepared = entry?.[1] ?? {}
-      const { segments: _segments, sourceDigest: _sourceDigest, ...legacyBase } = prepared
-      await runtime.storage.put(key, { ...legacyBase, schemaVersion: 1, text: "The full reply is too large for Slack. Open this turn in Work to read the retained reply.", nextChunk: 0 })
-
+      const legacyWriter = new ConversationFinalReplies({ ...f.replyOptions, replyFormat: "markdown:COTHER" })
+      await legacyWriter.prepare(state, source, "legacy-fallback")
       await f.finalReplies.prepare(state, source, "legacy-fallback")
 
-      expect(await runtime.storage.get<Record<string, unknown>>(key)).toMatchObject({
+      const rows = await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })
+      expect(rows.size).toBe(1)
+      expect([...rows.values()][0]).toMatchObject({
         schemaVersion: 1, status: "pending", nextChunk: 0, text: expect.stringMatching(/too large for Slack/i),
       })
     })
