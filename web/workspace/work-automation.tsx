@@ -5,6 +5,7 @@ import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
 import { dateTime, errorMessage, previewAutomation, readAutomation, runAutomation, saveAutomation } from "./work-data"
 import { WorkAutomationEditor } from "./work-automation-editor"
+import { WorkSlackDestination } from "./work-slack-destination"
 import { useWorkPoll } from "./work-poll"
 
 interface WorkAutomationProps {
@@ -239,7 +240,7 @@ function SavedSchedule({ status, actions }: { status: AutomationStatus; actions:
   )
 }
 
-function AutomationBody({ actions, onViewTurn }: { actions: AutomationActions; onViewTurn(turnID: string): void }) {
+function AutomationBody({ actions, token, conversation, onViewTurn }: Pick<WorkAutomationProps, "token" | "conversation" | "onViewTurn"> & { actions: AutomationActions }) {
   const { status, loadError, draft, preview, notice, error } = actions
   return (
     <div className="automation-body">
@@ -249,6 +250,7 @@ function AutomationBody({ actions, onViewTurn }: { actions: AutomationActions; o
         <Button size="sm" variant="outline" onPress={actions.refresh}>Refresh daily runs</Button>
       </div>}
       {status && <AutomationSettings actions={actions} status={status} />}
+      {status && <WorkSlackDestination token={token} conversation={conversation} status={status} />}
       <p role="status" className="connection-note">{preview ? <>Preview <ScheduleTime run={preview} timeZone={draft.timeZone} /></> : notice}</p>
       <p role="alert" className="field-error">{error}</p>
       {status?.rule && <RunHistory runs={status.runs} onViewTurn={onViewTurn} />}
@@ -274,7 +276,7 @@ export function WorkAutomation(props: WorkAutomationProps) {
   return (
     <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Daily runs</summary>
-      {open && <AutomationBody actions={actions} onViewTurn={props.onViewTurn} />}
+      {open && <AutomationBody actions={actions} token={props.token} conversation={props.conversation} onViewTurn={props.onViewTurn} />}
     </details>
   )
 }

@@ -407,7 +407,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.automations = new ConversationAutomations({
       storage: ctx.storage, withLock: (task) => this.admissions.withLock(task),
-      scope: () => this.automationScope(),
+      scope: () => this.automationScope(), slackDestination: () => ({ key: this.key, env }),
       review: { binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(env, GITHUB_TOKEN_KEY) },
       enqueueOwned: (text, turn, automation) => this.admissions.enqueueOwned(text, undefined, { turn, automation }),
       schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence),

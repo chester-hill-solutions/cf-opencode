@@ -8,6 +8,7 @@ import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
 import type { DailyOccurrence } from "../../src/automation-schedule"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
+import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { api, apiAck, apiBlob, ApiError } from "../shared/api"
 
@@ -60,6 +61,10 @@ export function saveAutomation(token: string, key: string, body: AutomationUpdat
 
 export function previewAutomation(token: string, key: string, body: Pick<AutomationDraft, "localTime" | "timeZone">) {
   return api<{ nextRun: DailyOccurrence | null }>(token, `${automationPath(key)}/preview`, { body })
+}
+
+export function verifySlackDestination(token: string, key: string, body: SlackDestinationExpectation, signal: AbortSignal) {
+  return api<{ destination: SlackAutomationDestination }>(token, `${conversationPath(key)}${SLACK_DESTINATION_VERIFY_PATH}`, { body, signal })
 }
 
 export function runAutomation(token: string, key: string, requestID: string) {
