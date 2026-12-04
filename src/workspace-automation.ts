@@ -1,5 +1,6 @@
 import type { DailyOccurrence, DailyScheduleRule } from "./automation-schedule"
 import type { AutomationScope } from "./conversation-state"
+import type { SlackAutomationDestination } from "./slack-automation-destination-contract"
 
 export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy">
 
@@ -28,4 +29,5 @@ export interface AutomationStatus {
   scope: AutomationScope | null
   nextRun: (DailyOccurrence & { disposition: "scheduled" | "due" | "catch-up" | "missed" }) | null
   runs: AutomationRun[]
+  slackDestination?: SlackAutomationDestination
 }

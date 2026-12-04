@@ -9,6 +9,9 @@ import { githubReviewPreview } from "../github-review-preview"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"
 import type { WorkspaceProfile } from "../workspace-profile"
+import { resolveSlackDestination, verifySlackRoot, type SlackDestinationBindings } from "../slack-automation-destination"
+import { SLACK_DESTINATION_VERIFY_PATH, slackDestinationExpectation, type SlackAutomationDestination, type SlackDestinationExpectation } from "../slack-automation-destination-contract"
+import { readBoundedJsonResponse } from "../http-json"
 
 const STORAGE_KEY = "conversationAutomation"
 const RECEIPT_LIMIT = 200
@@ -41,6 +44,7 @@ interface AutomationOptions {
     binding: () => Promise<WorkspaceRepositoryBinding | undefined>
     token: () => Promise<string | undefined>
   }
+  slackDestination?: () => SlackDestinationBindings
   enqueueOwned: (text: string, turn: TurnRecord, automation: AutomationQueueOwner) => Promise<QueueAdmissionOutcome>
   queuedRunIDs?: () => Promise<readonly string[]>
   schedule: (at: number, fence: AutomationWakeFence) => Promise<void>
@@ -64,7 +68,7 @@ const previewSchema = z.strictObject({ localTime: saveSchema.shape.localTime, ti
 
 export function isAutomationRead(method: string, path: string): boolean {
   return (method === "GET" && path === "/workspace/automation") ||
-    path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH
+    path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
 }
 
 function response(value: unknown, status = 200): Response {
@@ -185,6 +189,14 @@ function receiptForAdmission(input: {
   }
 }
 
+function matchesDestinationFence(
+  input: SlackDestinationExpectation, scope: AutomationScope | null, stored: StoredAutomation | undefined, url: string,
+) {
+  return sameAutomationScope(scope, { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }) &&
+    (!stored || sameAutomationScope(scope, stored.scope)) && (stored?.rule.ruleID ?? null) === input.expectedRuleID &&
+    (stored?.rule.revision ?? null) === input.expectedRevision && url === input.expectedDestinationURL
+}
+
 export class ConversationAutomations {
   constructor(private readonly options: AutomationOptions) {}
 
@@ -192,12 +204,8 @@ export class ConversationAutomations {
     const path = new URL(request.url).pathname
     if (path === "/workspace/automation/preview") return this.preview(request)
     if (path === GITHUB_REVIEW_PREVIEW_PATH) return this.previewReview(request)
-    if (path === "/workspace/automation/run") {
-      if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-      const input = runSchema.safeParse(await request.json().catch(() => null))
-      if (!input.success) return response({ error: "A UUID requestID is required." }, 400)
-      return this.options.withLock(() => this.runNow(input.data.requestID))
-    }
+    if (path === SLACK_DESTINATION_VERIFY_PATH) return this.verifyDestination(request)
+    if (path === "/workspace/automation/run") return this.manualRunRequest(request)
     if (path !== "/workspace/automation") return new Response("not found", { status: 404 })
     if (request.method === "GET") return this.read()
     if (request.method === "PUT") {
@@ -206,6 +214,13 @@ export class ConversationAutomations {
       return this.options.withLock(() => this.save(input.data))
     }
     return new Response("method not allowed", { status: 405, headers: { allow: "GET, PUT" } })
+  }
+
+  private async manualRunRequest(request: Request): Promise<Response> {
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+    const input = runSchema.safeParse(await request.json().catch(() => null))
+    if (!input.success) return response({ error: "A UUID requestID is required." }, 400)
+    return this.options.withLock(() => this.runNow(input.data.requestID))
   }
 
   private previewReview(request: Request): Promise<Response> {
@@ -268,19 +283,60 @@ export class ConversationAutomations {
     await this.options.storage.put(STORAGE_KEY, stored)
   }
 
-  private async read(): Promise<Response> {
-    const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
-    if (!stored) return response({ rule: null, scope: await this.options.scope(), nextRun: null, runs: [] })
-    return this.view(stored)
+  private destinationView(scope: AutomationScope | null) {
+    return resolveSlackDestination(this.options.slackDestination?.(), scope)?.view
   }
 
-  private view(stored: StoredAutomation): Response {
+  private async read(): Promise<Response> {
+    const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+    if (!stored) {
+      const scope = await this.options.scope()
+      const destination = this.destinationView(scope)
+      return response({ rule: null, scope, nextRun: null, runs: [], ...(destination ? { slackDestination: destination } : {}) })
+    }
+    const target = this.destinationView(stored.scope)
+    const destination = target && sameAutomationScope(stored.scope, await this.options.scope()) ? target : undefined
+    return this.view(stored, destination)
+  }
+
+  private async destinationCheck(input: SlackDestinationExpectation) {
+    const scope = await this.options.scope()
+    const configured = resolveSlackDestination(this.options.slackDestination?.(), scope)
+    if (!configured) return response({ error: "Slack destination verification is not configured for this workspace." }, 404)
+    const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+    if (!matchesDestinationFence(input, scope, stored, configured.view.url)) {
+      return response({ error: "The schedule or Slack destination changed. Refresh and try again." }, 409)
+    }
+    return configured
+  }
+
+  private async verifyDestination(request: Request): Promise<Response> {
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+    const input = slackDestinationExpectation.safeParse(await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null))
+    if (!input.success) return response({ error: "Invalid Slack destination verification request." }, 400)
+
+    const before = await this.destinationCheck(input.data)
+    if (before instanceof Response) return before
+    const probe = verifySlackRoot(before.target, before.token, before.botUserID, request.signal).catch(() => false)
+    return probe.then(async (verified) => {
+      const after = await this.destinationCheck(input.data)
+      if (after instanceof Response || after.target.teamID !== before.target.teamID ||
+          after.token !== before.token || after.botUserID !== before.botUserID) {
+        return response({ error: "The schedule or Slack destination changed. Refresh and try again." }, 409)
+      }
+      if (!verified) return response({ error: "Slack couldn’t verify this thread. Try again or keep delivery in Work." }, 503)
+      return response({ destination: before.view })
+    })
+  }
+
+  private view(stored: StoredAutomation, destination?: SlackAutomationDestination): Response {
     const plan = stored.rule.enabled
       ? planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough }) : null
     const status: AutomationStatus = {
       rule: stored.rule,
       scope: stored.scope,
       nextRun: plan?.due ?? (plan?.next ? { ...plan.next, disposition: "scheduled" } : null),
+      ...(destination ? { slackDestination: destination } : {}),
       runs: [...stored.runs].sort((left, right) => right.at - left.at).map(publicRun),
     }
     return response(status)
@@ -295,7 +351,7 @@ export class ConversationAutomations {
       if (rule.enabled) await this.arm(stored)
       else await this.options.cancel()
     })
-    return this.view(stored)
+    return this.view(stored, this.destinationView(stored.scope))
   }
 
   private async prepareSave(input: z.infer<typeof saveSchema>): Promise<Response | { rule: DailyScheduleRule; stored: StoredAutomation }> {

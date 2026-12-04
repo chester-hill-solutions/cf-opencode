@@ -47,6 +47,36 @@ cf builds list --external-script-id <script-tag>
 cf builds logs get <build-uuid>
 ```
 
+### Verify a Slack destination for daily Work runs
+
+An operator can configure a read-only metadata check for one existing Slack
+thread. Set the optional Worker binding `SLACK_AUTOMATION_DESTINATION` only
+after authorizing the exact destination for the active, persistent Work
+conversation and its current repository binding. Use the Work conversation
+key and profile ID, and a repository binding ID or JSON `null` when no
+repository is bound.
+
+```json
+{
+  "conversationKey": "work-example",
+  "profileID": "your-work-profile-id",
+  "bindingID": null,
+  "teamID": "TEXAMPLE",
+  "workspaceHost": "your-team.slack.com",
+  "channelID": "CEXAMPLE",
+  "rootTs": "1700000000.000001"
+}
+```
+
+Use the timestamp of the thread's first message in a Slack channel with a
+`C` ID. The target must satisfy any configured Slack team and channel
+allowlists. In Work, reopen **Daily runs** in that conversation and choose
+**Verify thread**. The check uses the installed bot to confirm the configured
+workspace and exact root permalink. The result applies to the current Work
+scope and rule revision. It verifies metadata only, and all scheduled output
+continues to be retained in Work. [Slack installation identity](https://docs.slack.dev/reference/methods/auth.test/) ·
+[Exact message permalink](https://docs.slack.dev/reference/methods/chat.getPermalink/).
+
 ### Why the deploy command is still wrangler
 
 `cf migrate` cannot move this project yet. It reports `containers: Containers require manual

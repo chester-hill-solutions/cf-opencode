@@ -12,6 +12,7 @@ export interface Env extends BrowserContainerSource {
   /** Slack adapter is optional; without these the Slack routes return 503. */
   SLACK_SIGNING_SECRET?: string
   SLACK_BOT_TOKEN?: string
+  SLACK_AUTOMATION_DESTINATION?: string
   /** "markdown" enables prepared replies globally. "markdown:<channel>" opts in one channel. */
   SLACK_FINAL_REPLY_FORMAT?: string
   /** Operator-defined read-only JSON status connections for named workspaces. */
