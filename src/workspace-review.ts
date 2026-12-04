@@ -1,5 +1,7 @@
 import type { WorkspaceCheckLocalReceipt } from "./workspace-check"
 import type { WorkspaceRepositoryBinding } from "./workspace-repository"
+import type { PublicationReceipt } from "./workspace-publication-contract"
+import type { WorkspaceRevisionSelection } from "./workspace-revision"
 
 export interface WorkspaceReviewHead {
   commit: string
@@ -29,4 +31,20 @@ export interface WorkspaceReview {
     testOrConfigChanges: "not_evaluated"
     acceptanceCriteria: "not_recorded"
   }
+}
+
+interface ReviewPublicationRequest {
+  requestID: string
+  revision: WorkspaceRevisionSelection
+}
+
+export interface WorkspacePublicationReview {
+  pending: ReviewPublicationRequest | null
+  publication: PublicationReceipt | null
+  stale: ReviewPublicationRequest | null
+}
+
+export interface SlackWorkspaceReview {
+  review: WorkspaceReview
+  publication: WorkspacePublicationReview | null
 }

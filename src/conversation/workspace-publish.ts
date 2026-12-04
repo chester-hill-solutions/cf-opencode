@@ -1,6 +1,7 @@
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { WorkspaceRevisionSelection } from "../workspace-revision"
+import type { WorkspacePublicationReview } from "../workspace-review"
 import type { ConversationRuntimeAccess } from "./runtime-access"
 import type { ContainerPort } from "../opencode"
 import {
@@ -103,7 +104,7 @@ function lookupActive(history: Entry[], binding: WorkspaceRepositoryReceipt) {
   return history.find(entry => running(entry) && sameBinding(entry, binding))
 }
 
-async function legacyReceipt(storage: PublicationStorage): Promise<PublicationReceipt | null> {
+async function legacyReceipt(storage: Pick<PublicationStorage, "get">): Promise<PublicationReceipt | null> {
   const raw = await storage.get<unknown>(PUBLICATION_KEY)
   try { return parsePublicationReceipt(raw) } catch { return null }
 }
@@ -113,15 +114,27 @@ function legacyMatches(legacy: PublicationReceipt, binding: WorkspaceRepositoryR
 }
 
 async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
-  const [binding, saved, legacy] = await Promise.all([currentBinding(deps), deps.storage.get<Entry[]>(JOURNAL), legacyReceipt(deps.storage)])
+  const binding = await currentBinding(deps)
   if (!binding) return reply({ selection: null, pending: null, publication: null })
-  const history = saved ?? []
-  const active = lookupActive(history, binding)
-  const completed = history.find(entry => entry.stage === "completed" && sameBinding(entry, binding))
-  const publication = completed?.stage === "completed" ? completed.receipt : legacy && legacyMatches(legacy, binding) ? legacy : null
-  const pending = active ? { requestID: active.input.requestID, revision: active.input.revision } : null
-  const selection = active ? null : await readSelection(deps, binding)
+  const { pending, publication } = await readWorkspacePublicationReview(deps.storage, binding)
+  const selection = pending ? null : await readSelection(deps, binding)
   return reply({ selection, pending, publication })
+}
+
+/** Read binding-scoped receipts without sampling the runtime or remote branch. */
+export async function readWorkspacePublicationReview(
+  storage: Pick<PublicationStorage, "get">, binding: WorkspaceRepositoryReceipt,
+): Promise<WorkspacePublicationReview> {
+  const [saved, legacy] = await Promise.all([storage.get<Entry[]>(JOURNAL), legacyReceipt(storage)])
+  const history = (saved ?? []).filter(entry => sameBinding(entry, binding))
+  const active = history.find(running)
+  const completed = history.find(entry => entry.stage === "completed")
+  const latest = history[0]
+  return {
+    pending: active ? { requestID: active.input.requestID, revision: active.input.revision } : null,
+    publication: completed?.stage === "completed" ? completed.receipt : legacy && legacyMatches(legacy, binding) ? legacy : null,
+    stale: latest?.stage === "stale" ? { requestID: latest.input.requestID, revision: latest.input.revision } : null,
+  }
 }
 
 async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt): Promise<WorkspaceRevisionSelection | null> {

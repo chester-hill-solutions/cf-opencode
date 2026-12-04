@@ -4,6 +4,7 @@ import { parseWorkspaceCheckArgv } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
 import { parseWorkspaceRevision } from "./workspace-revision"
+import type { SlackWorkspaceReview } from "./workspace-review"
 
 /** Callbacks delegate to the same guarded services as the authenticated HTTP API. */
 export interface SlackWorkspaceCommandServices {
@@ -13,6 +14,7 @@ export interface SlackWorkspaceCommandServices {
   publish?(input: PublicationRequest): Promise<Response>
   publishStatus?(): Promise<Response>
   publishRequestID?(): Promise<string>
+  review?(): Promise<SlackWorkspaceReview>
   check(argv: string[]): Promise<string>
   checks(): Promise<string>
 }

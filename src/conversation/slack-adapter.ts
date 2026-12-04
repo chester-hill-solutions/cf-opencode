@@ -65,6 +65,7 @@ export interface ConversationSlackAdapterOptions {
     enabled?(target: SlackTarget): boolean
     workspace?: SlackWorkspaceCommandServices["workspace"]
     repository: SlackWorkspaceCommandServices["repository"]
+    review?: SlackWorkspaceCommandServices["review"]
     publish?: SlackWorkspaceCommandServices["publish"]
     publishStatus?: SlackWorkspaceCommandServices["publishStatus"]
     check(argv: string[], target: SlackTarget, eventID: string | undefined): Promise<string>
@@ -128,6 +129,7 @@ export class ConversationSlackAdapter {
         ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
         discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
         repository: workspace.repository,
+        review: workspace.review,
         publish: workspace.publish,
         publishStatus: workspace.publishStatus,
         publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),

@@ -1,11 +1,12 @@
 import type { ConversationStore } from "../state"
-import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt } from "../workspace-repository"
+import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
-import type { WorkspaceReview, WorkspaceReviewCheck, WorkspaceReviewHead } from "../workspace-review"
+import type { SlackWorkspaceReview, WorkspaceReview, WorkspaceReviewCheck, WorkspaceReviewHead } from "../workspace-review"
 import { WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
+import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 
 const reviewPath = "/workspace/review"
 const patchPath = `${reviewPath}/patch`
@@ -99,17 +100,20 @@ async function reviewRequest(
   if (url.pathname !== reviewPath && url.pathname !== patchPath) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
   if (url.pathname === patchPath) return patchRequest(url, store, checks)
-  try { return Response.json(await readReview(store, checks, dispatcher), { headers: noStore }) }
+  try { return Response.json(await readReview(await reviewBinding(store), checks, dispatcher), { headers: noStore }) }
   catch { return patchError(503, "Workspace review is unavailable.") }
 }
 
+async function reviewBinding(store: Pick<ConversationStore, "get">) {
+  const value = (await store.get()).workspaceRepository
+  return value === undefined ? null : parseWorkspaceRepositoryBinding(value)
+}
+
 async function readReview(
-  store: Pick<ConversationStore, "get">,
+  binding: WorkspaceRepositoryBinding | null,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
 ): Promise<WorkspaceReview> {
-  const value = (await store.get()).workspaceRepository
-  const binding = value === undefined ? null : parseWorkspaceRepositoryBinding(value)
   const review: WorkspaceReview = {
     repository: binding ? reviewRepository(binding) : null,
     head: null,
@@ -128,6 +132,36 @@ async function readReview(
   const results = await Promise.all(matching.map(async (intent) =>
     reviewCheck(intent, head, await dispatcher.get(intent.requestID))))
   return { ...review, head, checks: results }
+}
+
+/** Share Work's head and check projection while reading only retained publication receipts. */
+async function readSlackWorkspaceReview(
+  store: Pick<ConversationStore, "get">,
+  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
+  dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
+  storage: Pick<PublicationStorage, "get">,
+): Promise<SlackWorkspaceReview> {
+  const binding = await reviewBinding(store)
+  const [review, publication] = await Promise.all([
+    readReview(binding, checks, dispatcher),
+    binding?.status === "bound" && binding.baseCommit !== null
+      ? readWorkspacePublicationReview(storage, { ...binding, status: "bound", baseCommit: binding.baseCommit })
+      : null,
+  ])
+  if (JSON.stringify(await reviewBinding(store)) !== JSON.stringify(binding)) throw new Error("The review binding changed while reading")
+  return { review, publication }
+}
+
+export function slackWorkspaceReviewCommands(
+  store: Pick<ConversationStore, "get">,
+  checks: () => Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
+  dispatcher: () => Pick<ConversationWorkspaceCheckDispatcher, "get" | "status">,
+  storage: Pick<PublicationStorage, "get">,
+) {
+  return {
+    checks: () => dispatcher().status(),
+    review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), storage),
+  }
 }
 
 /** Public check and review routes. Collector authority remains on its own route. */
