@@ -42,7 +42,7 @@ import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
 import { workspaceCheckDispatcherServices } from "./conversation/workspace-check-registration"
-import { isWorkspaceCheckPath, workspaceCheckRequest } from "./conversation/workspace-review"
+import { isWorkspaceCheckPath, slackWorkspaceReviewCommands, workspaceCheckRequest } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
 import type { Env } from "./env"
@@ -500,7 +500,7 @@ export class Conversation extends DurableObject<Env> {
             return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
           }
         },
-        checks: () => this.checkDispatcher.status(),
+        ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, ctx.storage),
       },
       observation: () => this.turnObservation(),
       controls: {

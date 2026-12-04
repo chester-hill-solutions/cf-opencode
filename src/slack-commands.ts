@@ -24,6 +24,7 @@ import type { TurnObservation } from "./turn-observation"
 import { workAttentionLabel, workProgressLabel, type SettlementStatus, type TurnRetryStatus, type WorkAttention, type WorkProgress } from "./work-progress"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
+import { slackWorkspaceReview } from "./slack-workspace-review"
 
 export interface SlackCommandServices {
   getState(): Promise<{
@@ -105,6 +106,7 @@ const HELP = [
   "• `!repo [GitHub URL base working]` — inspect this workspace, or register an optional root repository before work starts",
   "• `!check` / `!check [\"bun\",\"test\",...]` — request isolated checks on a registered root's committed snapshot; nested agent checkouts are not eligible",
   "• `!checks` — inspect this thread's check requests and results",
+  "• `!review` — summarize the exact repository revision, checks and retained publication in this thread",
   "• `!publish` — see how to publish a reviewed revision as a draft pull request or resume a pending request",
   "• `!setup` / `!connect` — open account setup",
   "• Images — one PNG or JPEG up to 5 MiB; the selected model must support images. If the bot is busy, resend when it is ready.",
@@ -601,6 +603,7 @@ const COMMANDS: Record<string, CommandHandler> = {
   repo: replyWorkspace,
   check: replyWorkspace,
   checks: replyWorkspace,
+  review: async (_name, args, services, reply) => { await reply(await slackWorkspaceReview(args, services.workspace?.review)) },
   publish: replyWorkspace,
 }
 

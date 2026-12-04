@@ -279,7 +279,7 @@ export interface ConversationState {
   permissionNotifications?: Record<string, PermissionNotification>
 }
 
-const benignSlackControls = ["help", "status", "usage", "setup", "connect", "repo", "check", "checks", "workspace"] as const
+const benignSlackControls = ["help", "status", "usage", "setup", "connect", "repo", "check", "checks", "review", "workspace"] as const
 export type BenignSlackControlCommand = typeof benignSlackControls[number]
 export function benignSlackControlCommand(name: string): BenignSlackControlCommand | undefined {
   return benignSlackControls.find(command => command === name)
