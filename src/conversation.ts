@@ -613,7 +613,7 @@ export class Conversation extends DurableObject<Env> {
       storage: ctx.storage, store: this.store,
       schedule: at => this.scheduler.schedule("reply:deliver", at),
       reportBacklog: event => this.deliver(event, { slack: false }),
-      send: (target, text) => this.slackAdapter.postFinalReply(target, text),
+      send: (target, text, format) => this.slackAdapter.postFinalReply(target, text, format),
     })
   }
 

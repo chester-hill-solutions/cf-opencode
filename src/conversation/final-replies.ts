@@ -1,36 +1,89 @@
 import { chunkText } from "../adapters/slack"
+import { sha256Hex } from "../control-auth"
 import type { ConversationEvent } from "../events"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"
 import { hasVerifiedStop, isTerminalTurn, turnByID, type TurnRecord } from "../turns"
+import {
+  MAX_SLACK_REPLY_BYTES, MAX_SLACK_REPLY_SEGMENT_BYTES, MAX_SLACK_REPLY_SEGMENT_CHARS, MAX_SLACK_REPLY_SEGMENTS,
+  SLACK_REPLY_TOO_LARGE_FALLBACK,
+  prepareSlackReplySegments,
+} from "./slack-reply-segments"
 
 const PREFIX = "finalReply:"
 const BACKLOG_REFUSAL = "finalReplyBacklog"
-const MAX_REPLY_BYTES = 96 * 1024
+const MAX_LEGACY_REPLY_BYTES = 96 * 1024
+const MAX_PREPARED_REPLY_BYTES = MAX_SLACK_REPLY_BYTES
 const MAX_PENDING_REPLIES = 20
-const OVERSIZED_REPLY = "The full reply is too large for Slack. Open this turn in Work to read the retained reply."
-interface FinalReply {
-  schemaVersion: 1; id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
+interface FinalReplyBase {
+  id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
   turnID?: string
   reservationID: string | null; reservationDate: string | null; target: SlackTarget; text: string
   status: "pending" | "delivered"; nextChunk: number; attempts: number; nextAttemptAt: number; createdAt: number
 }
+interface LegacyFinalReply extends FinalReplyBase {
+  schemaVersion: 1
+}
+interface PreparedFinalReply extends FinalReplyBase {
+  schemaVersion: 2; segments: string[]; sourceDigest: string
+}
+type FinalReply = LegacyFinalReply | PreparedFinalReply
 interface Options {
   storage: DurableObjectStorage; store: ConversationStore
   schedule(at: number): Promise<void>
-  send(target: SlackTarget, text: string): Promise<void>
+  send(target: SlackTarget, text: string, format?: "markdown" | "text"): Promise<void>
   reportBacklog(event: Extract<ConversationEvent, { type: "error" }>): Promise<void>
+}
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength
+function validTarget(row: FinalReply): boolean {
+  return Boolean(row.target && typeof row.target.channel === "string" && row.target.channel.length > 0 &&
+    (row.target.replyTs === undefined || typeof row.target.replyTs === "string"))
+}
+function validOwnership(row: FinalReply): boolean {
+  return /^[a-f0-9]{64}$/.test(row.id) && typeof row.sessionID === "string" && row.sessionID.length > 0 &&
+    validTurnOwner(row) && validReservation(row)
+}
+function validTurnOwner(row: FinalReply): boolean {
+  return (row.runStartedAt === null || Number.isFinite(row.runStartedAt)) &&
+    (row.turnBaseline === null || typeof row.turnBaseline === "string")
+}
+function validReservation(row: FinalReply): boolean {
+  return (row.reservationID === null || typeof row.reservationID === "string") &&
+    (row.reservationDate === null || typeof row.reservationDate === "string")
+}
+function validDelivery(row: FinalReply): boolean {
+  return typeof row.text === "string" && ["pending", "delivered"].includes(row.status) &&
+    Number.isSafeInteger(row.attempts) && row.attempts >= 0 && Number.isSafeInteger(row.nextAttemptAt) &&
+    Number.isSafeInteger(row.createdAt)
+}
+function parseLegacy(row: FinalReply): LegacyFinalReply {
+  if (utf8Bytes(row.text) > MAX_LEGACY_REPLY_BYTES) throw new Error("Final reply state is unavailable")
+  const chunkCount = chunkText(row.text).length
+  if (!Number.isSafeInteger(row.nextChunk) || row.nextChunk < 0 || row.nextChunk > chunkCount ||
+    (row.status === "pending" && row.nextChunk >= chunkCount)) throw new Error("Final reply state is unavailable")
+  return row as LegacyFinalReply
+}
+function parsePrepared(row: FinalReply): PreparedFinalReply {
+  const prepared = row as PreparedFinalReply
+  if (utf8Bytes(row.text) > MAX_PREPARED_REPLY_BYTES || !validSegments(prepared.segments) ||
+    !/^[a-f0-9]{64}$/.test(prepared.sourceDigest) || !validCursor(row, prepared.segments.length)) throw new Error("Final reply state is unavailable")
+  return row as PreparedFinalReply
+}
+function validSegments(segments: unknown): segments is string[] {
+  return Array.isArray(segments) && segments.length > 0 && segments.length <= MAX_SLACK_REPLY_SEGMENTS &&
+    segments.every((segment: unknown) => typeof segment === "string" && segment.length > 0 && segment.length <= MAX_SLACK_REPLY_SEGMENT_CHARS) &&
+    segments.reduce((total: number, segment: string) => total + utf8Bytes(segment), 0) <= MAX_SLACK_REPLY_SEGMENT_BYTES
+}
+function validCursor(row: FinalReply, segmentCount: number): boolean {
+  return Number.isSafeInteger(row.nextChunk) && row.nextChunk >= 0 && row.nextChunk <= segmentCount &&
+    (row.status !== "pending" || row.nextChunk < segmentCount)
 }
 function parse(value: unknown): FinalReply {
   const row = value as FinalReply
-  if (!row || row.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(row.id) || typeof row.sessionID !== "string" ||
-    !row.target || typeof row.target.channel !== "string" || (row.target.replyTs !== undefined && typeof row.target.replyTs !== "string") ||
-    typeof row.text !== "string" || new TextEncoder().encode(row.text).byteLength > MAX_REPLY_BYTES || !["pending", "delivered"].includes(row.status) ||
-    !Number.isSafeInteger(row.nextChunk) || row.nextChunk < 0 || !Number.isSafeInteger(row.attempts) || row.attempts < 0 ||
-    !Number.isSafeInteger(row.nextAttemptAt) || !Number.isSafeInteger(row.createdAt) ||
-    (row.runStartedAt !== null && !Number.isFinite(row.runStartedAt)) || (row.turnBaseline !== null && typeof row.turnBaseline !== "string") ||
-    (row.reservationID !== null && typeof row.reservationID !== "string") || (row.reservationDate !== null && typeof row.reservationDate !== "string")) throw new Error("Final reply state is unavailable")
+  if (!row || !validTarget(row) || !validOwnership(row) || !validDelivery(row)) throw new Error("Final reply state is unavailable")
   validateTurnID(row.turnID)
-  return row
+  if (row.schemaVersion === 1) return parseLegacy(row)
+  if (row.schemaVersion === 2) return parsePrepared(row)
+  throw new Error("Final reply state is unavailable")
 }
 function validateTurnID(value: unknown): void {
   if (value !== undefined && typeof value !== "string") throw new Error("Final reply turn identity is unavailable")
@@ -50,6 +103,12 @@ function stopStillPending(turn: TurnRecord | undefined): boolean {
   return turn?.cancellation?.requested === true && !isTerminalTurn(turn.state)
 }
 
+function segmentsFor(row: FinalReply): { segments: string[]; format: "markdown" | "text" } {
+  return row.schemaVersion === 1
+    ? { segments: chunkText(row.text), format: "text" }
+    : { segments: row.segments, format: "markdown" }
+}
+
 /** Final public text only. Delivery owns no provider execution or accounting work. */
 export class ConversationFinalReplies {
   constructor(private readonly options: Options) {}
@@ -60,23 +119,44 @@ export class ConversationFinalReplies {
     return times.length ? Math.min(...times) : undefined
   }
 
-  private async resumePrepared(row: FinalReply, text: string, target: SlackTarget): Promise<void> {
-    if (row.text !== text || JSON.stringify(row.target) !== JSON.stringify(target)) {
+  private async resumePrepared(row: FinalReply, sourceText: string, target: SlackTarget, sourceDigest: string): Promise<void> {
+    const textMatches = row.schemaVersion === 1
+      ? row.text === (utf8Bytes(sourceText) > MAX_LEGACY_REPLY_BYTES ? SLACK_REPLY_TOO_LARGE_FALLBACK : sourceText)
+      : row.sourceDigest === sourceDigest
+    if (!textMatches || JSON.stringify(row.target) !== JSON.stringify(target)) {
       throw new Error("Final reply identity changed")
     }
     if (row.status === "pending") await this.options.schedule(row.nextAttemptAt)
   }
 
+  private async acknowledge(row: FinalReply, index: number, segmentCount: number): Promise<FinalReply | undefined> {
+    return this.options.storage.transaction(async txn => {
+      const raw = await txn.get(PREFIX + row.id)
+      if (!raw) return undefined // Never resurrect state after authorized cleanup.
+      const current = parse(raw)
+      if (current.status !== "pending" || current.nextChunk !== index) return current
+      const next: FinalReply = { ...current, nextChunk: current.nextChunk + 1, attempts: 0, nextAttemptAt: Date.now(),
+        status: current.nextChunk + 1 === segmentCount ? "delivered" : "pending" }
+      await txn.put(PREFIX + next.id, next)
+      if (next.status === "delivered" && sameOwner(await this.options.store.get(), next)) await this.options.store.patch({ lastSlackReply: next.text })
+      return next
+    })
+  }
+
   async prepare(state: ConversationState, text: string, assistantID?: string): Promise<void> {
     if (!text || !state.slack || !state.sessionID) return
     const target = { ...state.slack }
-    const deliveryText = new TextEncoder().encode(text).byteLength > MAX_REPLY_BYTES ? OVERSIZED_REPLY : text
     const owner = { sessionID: state.sessionID, runStartedAt: state.runStartedAt ?? null, turnBaseline: state.turnBaseline ?? null }
-    const id = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([owner, assistantID ?? null]))))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+    const [sourceDigest, id] = await Promise.all([
+      sha256Hex(text), sha256Hex(JSON.stringify([owner, assistantID ?? null])),
+    ])
     await this.options.storage.transaction(async txn => {
       if (!sameOwner(await this.options.store.get(), owner)) throw new Error("Final reply belongs to a stale turn")
       const prior = await txn.get(PREFIX + id)
-      if (prior) return this.resumePrepared(parse(prior), deliveryText, target)
+      if (prior) {
+        const row = parse(prior)
+        return this.resumePrepared(row, text, target, sourceDigest)
+      }
       // Only the active settlement can retry this refusal. Older outcomes remain in the event log.
       if (await txn.get<string>(BACKLOG_REFUSAL) === id) return
       const rows = await this.rows()
@@ -90,9 +170,11 @@ export class ConversationFinalReplies {
       }
       // Keep bounded recent acknowledgements; never prune unacknowledged replies.
       for (const old of rows.filter(row => row.status === "delivered").sort((a, b) => b.createdAt - a.createdAt).slice(19)) await txn.delete(PREFIX + old.id)
-      const row: FinalReply = { schemaVersion: 1, id, ...owner, turnID: state.turnID,
+      const prepared = prepareSlackReplySegments(text)
+      const row: PreparedFinalReply = { schemaVersion: 2, id, ...owner, turnID: state.turnID,
         reservationID: state.budgetReservation?.reservationID ?? null, reservationDate: state.budgetReservation?.date ?? null,
-        target, text: deliveryText, status: "pending", nextChunk: 0, attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
+        target, text: prepared.text, segments: prepared.segments, sourceDigest, status: "pending", nextChunk: 0,
+        attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
       await txn.put(PREFIX + id, row)
       // The wake is durable before releasing accounting ownership. It waits for
       // the matching hold to clear, including a crash immediately after release.
@@ -114,22 +196,13 @@ export class ConversationFinalReplies {
         stopStillPending(turn) || row.nextAttemptAt > Date.now() || sent >= 4) {
         earliest = Math.min(earliest, Math.max(Date.now() + 1000, row.nextAttemptAt)); continue
       }
-      const chunks = chunkText(row.text)
+      const { segments, format } = segmentsFor(row)
       try {
-        while (row.nextChunk < chunks.length && sent < 4) {
+        while (row.nextChunk < segments.length && sent < 4) {
+          const index = row.nextChunk
           sent++
-          await this.options.send(row.target, chunks[row.nextChunk]!)
-          const updated = await this.options.storage.transaction(async txn => {
-            const raw = await txn.get(PREFIX + row.id)
-            if (!raw) return undefined // Never resurrect state after authorized cleanup.
-            const current = parse(raw)
-            if (current.status !== "pending" || current.nextChunk !== row.nextChunk) return current
-            const next: FinalReply = { ...current, nextChunk: current.nextChunk + 1, attempts: 0, nextAttemptAt: Date.now(),
-              status: current.nextChunk + 1 === chunks.length ? "delivered" : "pending" }
-            await txn.put(PREFIX + next.id, next)
-            if (next.status === "delivered" && sameOwner(await this.options.store.get(), next)) await this.options.store.patch({ lastSlackReply: next.text })
-            return next
-          })
+          await this.options.send(row.target, segments[index]!, format)
+          const updated = await this.acknowledge(row, index, segments.length)
           if (!updated) break
           row = updated
         }

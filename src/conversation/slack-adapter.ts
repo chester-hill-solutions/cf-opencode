@@ -409,7 +409,7 @@ export class ConversationSlackAdapter {
     for (const chunk of chunkText(text)) await this.slack("chat.postMessage", { channel, text: chunk, ...(threadTs ? { thread_ts: threadTs } : {}) })
   }
 
-  async postFinalReply(target: SlackTarget, text: string): Promise<void> {
+  async postFinalReply(target: SlackTarget, text: string, format: "text" | "markdown" = "text"): Promise<void> {
     const token = this.options.env().SLACK_BOT_TOKEN
     if (!token) throw new Error("Slack delivery is unavailable")
     const response = await fetch("https://slack.com/api/chat.postMessage", {
@@ -417,7 +417,8 @@ export class ConversationSlackAdapter {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({
         channel: target.channel, ...(target.replyTs ? { thread_ts: target.replyTs } : {}),
-        text, parse: "none", unfurl_links: false, unfurl_media: false,
+        ...(format === "markdown" ? { markdown_text: text, link_names: false } : { text, parse: "none" }),
+        unfurl_links: false, unfurl_media: false,
       }),
       signal: AbortSignal.timeout(10000),
       redirect: "manual",
@@ -426,7 +427,9 @@ export class ConversationSlackAdapter {
       void response.body?.cancel().catch(() => {})
       throw new Error("Slack delivery was not acknowledged")
     }
-    const body = JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, 32 * 1024, 10000))) as { ok?: boolean }
+    // Slack can echo Markdown as a larger rich-text message in its acknowledgement.
+    const responseLimit = (format === "markdown" ? 256 : 32) * 1024
+    const body = JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, responseLimit, 10000))) as { ok?: boolean }
     if (body.ok !== true) throw new Error("Slack delivery was not acknowledged")
   }
 

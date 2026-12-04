@@ -23,7 +23,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
       tokens: { input: 1, output: 1 }, time: { created: now - 5, completed: now } },
   ]
   let contextReads = 0, attempts = 0, checkpointCaptures = 0, prompts = 0
-  const delivered: { text: string; channel: string; thread: string }[] = []
+  const delivered: { text: string; channel: string; thread: string }[] = [], formats: ("markdown" | "text" | undefined)[] = []
   const sessionPath = `/api/session/${sessionID}`
   const runtimeResponses = new Map([
     ["/api/config", () => Response.json(accountingPolicyConfig)],
@@ -60,9 +60,10 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
   const finalReplies = Reflect.get(instance, "finalReplies"), replyOptions = Reflect.get(finalReplies, "options")
   const realSchedule = replyOptions.schedule
   replyOptions.schedule = (at: number) => realSchedule(at + 60000) // Test clock owns physical wakes.
-  replyOptions.send = async (target: { channel: string; replyTs?: string }, text: string) => {
+  replyOptions.send = async (target: { channel: string; replyTs?: string }, text: string, format?: "markdown" | "text") => {
     attempts++
     if (failFirst && attempts === 1) throw new Error("Synthetic transient Slack response failure")
+    formats.push(format)
     delivered.push({ text, channel: target.channel, thread: target.replyTs! })
   }
   const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
@@ -73,7 +74,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
     }
   }
   async function delivery() { await dueReplies(); await driveConversationJobs(instance, runtime.storage, ["reply:deliver"]) }
-  return { store, scheduler, finalReplies, replyOptions, delivered, delivery, dueReplies, attempts: () => attempts, contextReads: () => contextReads, checkpoints: () => checkpointCaptures, prompts: () => prompts }
+  return { store, scheduler, finalReplies, replyOptions, delivered, formats, delivery, dueReplies, attempts: () => attempts, contextReads: () => contextReads, checkpoints: () => checkpointCaptures, prompts: () => prompts }
 }
 
 async function trackRequestedStop(store: ConversationStore): Promise<string> {
@@ -111,25 +112,38 @@ describe("final Slack response acknowledgement", () => {
     })
   })
 
-  it("retains the full Slack reply at the durable byte limit", async () => {
+  it("persists bounded Markdown segments for a UTF-8 reply above the legacy limit", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:byte-limit"), async (instance, runtime) => {
-      const text = "A".repeat(96 * 1024)
+      const text = "é".repeat(49_152) + "!"
+      expect(new TextEncoder().encode(text).byteLength).toBe(98_305)
       const f = await fixture(instance, runtime, false, { text })
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
 
       const rows = await runtime.storage.list({ prefix: "finalReply:" })
-      expect([...rows.values()]).toEqual([expect.objectContaining({ text, status: "pending" })])
+      const [row] = [...rows.values()] as [{ schemaVersion: number; text: string; segments: string[]; nextChunk: number; status: string }]
+      expect(rows.size).toBe(1)
+      expect(row).toMatchObject({ schemaVersion: 2, text, nextChunk: 0, status: "pending" })
+      expect(row.segments.length).toBeGreaterThan(1)
+      expect(row.segments.every(segment => segment.length <= 3900)).toBe(true)
       expect(await f.store.get()).toMatchObject({ phase: "idle" })
       expect((await f.store.get()).budgetReservation).toBeUndefined()
-      await f.delivery()
-      expect(f.delivered.map((reply) => reply.text)).toEqual(chunkText(text).slice(0, 4))
+      for (let wake = 0; wake < 30; wake++) {
+        await f.delivery()
+        const current = (await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).values().next().value
+        if (current?.status === "delivered") break
+      }
+      const finalRows = await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })
+      expect(finalRows.values().next().value).toMatchObject({ schemaVersion: 2, text, status: "delivered", nextChunk: row.segments.length })
+      expect(f.delivered.map((reply) => reply.text)).toEqual(row.segments)
+      expect(f.delivered.map((reply) => reply.text).join("")).toBe(text)
+      expect(f.formats).toEqual(Array(f.delivered.length).fill("markdown"))
     })
   })
 
   it("replays an oversized Slack fallback across release retry and admits the queued successor", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:oversized-reply"), async (instance, runtime) => {
-      const text = "👌".repeat(24 * 1024) + "!"
-      expect(new TextEncoder().encode(text)).toHaveLength(96 * 1024 + 1)
+      const text = "👌".repeat(65_537) + "!"
+      expect(new TextEncoder().encode(text).byteLength).toBeGreaterThan(256 * 1024)
       const f = await fixture(instance, runtime, false, { text })
       const initial = await f.store.get()
       const turn = newTurn({ delivery: "queue", digest: "oversized", state: "running" })
@@ -153,7 +167,7 @@ describe("final Slack response acknowledgement", () => {
       const rows = await runtime.storage.list({ prefix: "finalReply:" })
       const [entry] = [...rows]
       expect(rows.size).toBe(1)
-      expect(entry?.[1]).toMatchObject({ turnID: turn.id, status: "pending", text: expect.stringMatching(/too large for Slack/i) })
+      expect(entry?.[1]).toMatchObject({ schemaVersion: 2, turnID: turn.id, status: "pending", text: expect.stringMatching(/too large for Slack/i), segments: [expect.stringMatching(/too large for Slack/i)] })
 
       Reflect.set(instance, "finalReplies", new ConversationFinalReplies(f.replyOptions))
       await f.scheduler.capability.cancel("reply:deliver")
@@ -170,7 +184,7 @@ describe("final Slack response acknowledgement", () => {
       expect(await f.store.getTurn(turn.id)).toMatchObject({ state: "completed" })
       const afterRetry = await runtime.storage.list({ prefix: "finalReply:" })
       expect([...afterRetry.keys()]).toEqual([...rows.keys()])
-      expect(afterRetry.get(entry?.[0] ?? "")).toMatchObject({ turnID: turn.id, status: "pending" })
+      expect(afterRetry.get(entry?.[0] ?? "")).toMatchObject({ schemaVersion: 2, turnID: turn.id, status: "pending" })
       const original = await instance.fetch(new Request(`https://conversation/turns/${turn.id}/reply`))
       expect(await original.json()).toMatchObject({ reply: text, replay: "retained" })
 
@@ -274,8 +288,8 @@ describe("final Slack response acknowledgement", () => {
       const turnID = await trackRequestedStop(f.store)
       await f.finalReplies.prepare(await f.store.get(), "Draft from interrupted turn.", "assistant-before-stop")
       for (const [key, value] of await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })) {
-        const { turnID: _removed, ...legacy } = value
-        await runtime.storage.put(key, legacy)
+        const { turnID: _removed, segments: _segments, sourceDigest: _sourceDigest, ...legacy } = value
+        await runtime.storage.put(key, { ...legacy, schemaVersion: 1 })
       }
       await f.store.patch({ budgetReservation: undefined })
       await f.delivery()
@@ -355,18 +369,64 @@ describe("final Slack response acknowledgement", () => {
   it("does not repeat acknowledged chunks when a later Slack chunk fails", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:chunk-progress"), async (instance, runtime) => {
       const text = "A".repeat(3900) + "\n" + "B".repeat(3000)
-      const f = await fixture(instance, runtime, false, { text }), accepted: string[] = []
+      const f = await fixture(instance, runtime, false, { text }), accepted: string[] = [], sentFormats: ("markdown" | "text" | undefined)[] = []
       let attempts = 0
-      f.replyOptions.send = async (_target: unknown, chunk: string) => {
+      f.replyOptions.send = async (_target: unknown, chunk: string, format?: "markdown" | "text") => {
         attempts++
         if (attempts === 2) throw new Error("Synthetic later chunk refusal")
         accepted.push(chunk)
+        sentFormats.push(format)
       }
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
-      await f.delivery(); await f.delivery()
-      expect(accepted).toEqual(chunkText(text))
-      expect(attempts).toBe(chunkText(text).length + 1)
+      await f.delivery()
+      const [persisted] = [...(await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).values()]
+      expect(persisted).toMatchObject({ schemaVersion: 2, nextChunk: 1, status: "pending" })
+      const preparedSegments = persisted?.segments as string[]
+      await f.delivery()
+      expect(accepted).toEqual(preparedSegments)
+      expect(accepted.join("")).toBe(text)
+      expect(attempts).toBe(preparedSegments.length + 1)
+      expect(sentFormats).toEqual(Array(attempts - 1).fill("markdown"))
       expect((await f.store.get()).lastSlackReply).toBe(text)
+    })
+  })
+
+  it("resumes a partially acknowledged schema 1 row with its original plain-text chunk cursor", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:legacy-partial-cursor"), async (instance, runtime) => {
+      const text = "A".repeat(3900) + "\n" + "B".repeat(3100)
+      const f = await fixture(instance, runtime, false, { text })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const entry = [...(await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).entries()][0]
+      const key = entry?.[0] ?? "missing"
+      const prepared = entry?.[1] ?? {}
+      const { segments: _segments, sourceDigest: _sourceDigest, nextChunk: _cursor, ...legacyBase } = prepared
+      await runtime.storage.put(key, { ...legacyBase, schemaVersion: 1, text, status: "pending", nextChunk: 1 })
+
+      await f.delivery()
+
+      expect(f.delivered.map(reply => reply.text)).toEqual(chunkText(text).slice(1))
+      expect(f.formats).toEqual(Array(f.delivered.length).fill("text"))
+      expect((await runtime.storage.get<Record<string, unknown>>(key))).toMatchObject({ schemaVersion: 1, status: "delivered" })
+    })
+  })
+
+  it("keeps schema 1's original oversized fallback choice when replaying preparation", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:legacy-fallback-choice"), async (instance, runtime) => {
+      const source = "A".repeat(96 * 1024 + 1)
+      const f = await fixture(instance, runtime, false)
+      const state = await f.store.get()
+      await f.finalReplies.prepare(state, source, "legacy-fallback")
+      const entry = [...(await runtime.storage.list<Record<string, unknown>>({ prefix: "finalReply:" })).entries()][0]
+      const key = entry?.[0] ?? "missing"
+      const prepared = entry?.[1] ?? {}
+      const { segments: _segments, sourceDigest: _sourceDigest, ...legacyBase } = prepared
+      await runtime.storage.put(key, { ...legacyBase, schemaVersion: 1, text: "The full reply is too large for Slack. Open this turn in Work to read the retained reply.", nextChunk: 0 })
+
+      await f.finalReplies.prepare(state, source, "legacy-fallback")
+
+      expect(await runtime.storage.get<Record<string, unknown>>(key)).toMatchObject({
+        schemaVersion: 1, status: "pending", nextChunk: 0, text: expect.stringMatching(/too large for Slack/i),
+      })
     })
   })
 
