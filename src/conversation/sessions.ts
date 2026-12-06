@@ -53,10 +53,24 @@ export class ConversationSessions {
     await this.options.prepare()
   }
 
-  private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget, requestedModel?: string): Promise<string> {
+  private async reuse(sessionID: string, state: ConversationState, slack?: SlackTarget, requestedModel?: string): Promise<string | undefined> {
     // Drain durable events before admission. Foreground policy disables
     // title generation and background compaction after the terminal fence.
-    await this.options.usage.refresh(sessionID)
+    try {
+      await this.options.usage.refresh(sessionID)
+    } catch (error) {
+      // A session whose durable log can no longer replay (its sync marker
+      // fell behind the acknowledged cursor, for example) can never be
+      // reused: every retry fails identically and wedges the queue behind
+      // it. Treat it as stale so ensure() creates a replacement session.
+      // Rows already reported stay reported; the replacement patch clears
+      // the usage cursor with the rest of the dead session's state.
+      logEvent("session.unreplayable", {
+        sessionID,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    }
     await this.applyModel(sessionID, state, requestedModel)
     if (slack && (state.slack?.channel !== slack.channel || state.slack?.replyTs !== slack.replyTs)) {
       await this.options.store.patch({ slack })
@@ -70,14 +84,17 @@ export class ConversationSessions {
     const state = await this.options.store.get()
     if (state.sessionID !== sessionID) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_CHANGED")
     if (!await this.usable(sessionID)) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_UNAVAILABLE")
-    return this.reuse(sessionID, state)
+    const reused = await this.reuse(sessionID, state)
+    if (reused === undefined) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_SESSION_UNAVAILABLE")
+    return reused
   }
 
   async ensure(text: string, transport: Transport, slack?: SlackTarget, requestedModel?: string): Promise<string> {
     await this.prepareRuntime()
     const state = await this.options.store.get()
     if (state.sessionID && await this.usable(state.sessionID)) {
-      return this.reuse(state.sessionID, state, slack, requestedModel)
+      const reused = await this.reuse(state.sessionID, state, slack, requestedModel)
+      if (reused !== undefined) return reused
     }
     if (state.sessionID) {
       // Keep the old mapping until its replacement exists, so a transient
