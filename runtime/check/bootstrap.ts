@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, symlink, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../../src/workspace-check-snapshot"
 
 // No service/collector code executes here. This root-read-only bootstrap stages
@@ -28,20 +29,24 @@ function parseBootstrapInput(input: unknown) {
   return { argv, snapshot: record.snapshot }
 }
 
-async function stageWorkspace() {
-  const input = parseBootstrapInput(await readInput())
-  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot)
+export async function stageWorkspace(workspace: string, value: unknown) {
+  const input = parseBootstrapInput(value)
+  // The checker stages links itself, so it is one of the few consumers that may accept them.
+  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: false })
   for (const file of snapshot.files) {
-    const target = "/workspace/" + file.path
-    await mkdir(target.slice(0, target.lastIndexOf("/")), { recursive: true, mode: 0o700 })
+    const target = join(workspace, file.path)
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 })
     await writeFile(target, Buffer.from(file.contentBase64, "base64"), { flag: "wx", mode: file.mode === "100755" ? 0o755 : 0o644 })
   }
+  // Create every link parent before placing any links in the workspace.
+  for (const link of snapshot.symlinks) await mkdir(dirname(join(workspace, link.path)), { recursive: true, mode: 0o700 })
+  for (const link of snapshot.symlinks) await symlink(link.target, join(workspace, link.path))
   return input.argv
 }
 
 if (import.meta.main) {
   try {
-    const argv = await stageWorkspace()
+    const argv = await stageWorkspace("/workspace", await readInput())
     // Release the staged snapshot heap before starting the bounded test process.
     Bun.gc(true)
     const child = Bun.spawn(argv, { cwd: "/workspace", stdin: "ignore", stdout: "inherit", stderr: "inherit", env: {

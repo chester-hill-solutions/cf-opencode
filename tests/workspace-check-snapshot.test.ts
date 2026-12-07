@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
+  verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WorkspaceCheckSnapshotError, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
   type WorkspaceCheckSnapshot, type WorkspaceCheckGitObject,
 } from "../src/workspace-check-snapshot"
+import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import { invokeWorkspaceCheckSnapshot, readWorkspaceCheckHead, readWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "../workspace-check-snapshot"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream } from "../src/workspace-check-stream"
@@ -105,8 +106,35 @@ describe("cryptographic committed snapshot graph", () => {
     await expect(verifyWorkspaceCheckSnapshot(await graph([{ name, content: "x" }]))).rejects.toThrow()
   })
 
-  test.each(["120000", "160000", "100664"])("rejects unsupported tree mode %s", async mode => {
+  test.each(["160000", "100664"])("rejects unsupported tree mode %s", async mode => {
     await expect(verifyWorkspaceCheckSnapshot(await graph([{ name: "entry", mode, content: "target" }]))).rejects.toThrow()
+  })
+
+  test.each(["/target", "../target", "missing", ".git/config", "other-link", "other-link/../target"])("rejects unsupported link target %s", async target => {
+    const input = await graph([
+      { name: "target", content: "tracked" }, { name: "other-link", mode: "120000", content: "target" },
+      { name: "entry", mode: "120000", content: target },
+    ])
+    await expect(verifyWorkspaceCheckSnapshot(input, { regularFilesOnly: false })).rejects.toThrow()
+  })
+
+  test("rejects a link snapshot by default and accepts it only with an explicit opt-in", async () => {
+    const input = await graph([{ name: "target", content: "tracked" }, { name: "link", mode: "120000", content: "target" }])
+    await expect(verifyWorkspaceCheckSnapshot(input)).rejects.toThrow(WorkspaceCheckSnapshotError)
+    expect((await verifyWorkspaceCheckSnapshot(input, { regularFilesOnly: false })).symlinks).toEqual([{ path: "link", target: "target" }])
+  })
+
+  test("a Stow-facing source refuses a link snapshot", async () => {
+    const snapshot = await verifyWorkspaceCheckSnapshot(
+      await graph([{ name: "target", content: "tracked" }, { name: "link", mode: "120000", content: "target" }]),
+      { regularFilesOnly: false },
+    )
+    const source = new StowWorkspaceCheckSource({
+      head: async () => "rev-base",
+      read: async () => ({ revisionID: "rev-base", parentRevision: null, files: [] }),
+      base: async () => ({ revisionID: "rev-base", snapshot }),
+    })
+    await expect(source.snapshot("rev-base", snapshot.workspaceRepository)).rejects.toThrow(WorkspaceCheckSnapshotError)
   })
 
   test("rejects duplicate paths and expanded bytes beyond the cap even when blobs deduplicate", async () => {
@@ -126,6 +154,23 @@ describe("cryptographic committed snapshot graph", () => {
 })
 
 describe("bounded agent Git reader", () => {
+  test("exports a committed relative symlink and verifies the streamed snapshot identity", async () => {
+    const f = repository()
+    symlinkSync("../hidden.txt", join(f.root, "nested", "link"))
+    f.run(["add", "nested/link"])
+    f.run(["commit", "-m", "track a relative link"])
+    const commit = f.run(["rev-parse", "HEAD"])
+    const tree = f.run(["rev-parse", "HEAD^{tree}"])
+    const source = await readWorkspaceCheckSnapshot(f.root, f.receipt, commit)
+    const snapshot = await verifyWorkspaceCheckSnapshot(source, { regularFilesOnly: false })
+    expect(snapshot).toMatchObject({ commit, tree, symlinks: [{ path: "nested/link", target: "../hidden.txt" }] })
+    await expect(verifyWorkspaceCheckSnapshot(source, { regularFilesOnly: true })).rejects.toThrow()
+    const { body, bytes } = streamWorkspaceCheckSnapshot(snapshot)
+    const accepted = spyOn({ record: () => {} }, "record")
+    await body.pipeThrough(verifyWorkspaceCheckStream(bytes, accepted)).pipeTo(new WritableStream())
+    expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ commit, tree, snapshotSHA256: snapshot.snapshotSHA256 }))
+  })
+
   test("includes export-ignore/subst bytes and never invokes injected worktree filters or scripts", async () => {
     const f = repository()
     const marker = join(f.root, "FILTER-RAN")

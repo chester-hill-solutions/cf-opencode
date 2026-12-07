@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { DurableLogUnreplayable } from "../src/conversation/usage"
 
 type UsageLedgerClient = {
   experimental: {
@@ -91,7 +92,9 @@ describe("durable usage ledger", () => {
           borrowed = false
         }
       }
-      await expect(target.usage.refresh("ses_1")).rejects.toThrow("sync marker is invalid")
+      const failure = await target.usage.refresh("ses_1").then(() => undefined, (error: unknown) => error)
+      expect(failure).toBeInstanceOf(DurableLogUnreplayable)
+      expect((failure as Error).message).toContain("sync marker is invalid")
       expect(consumed).toBe(true)
       expect(borrowed).toBe(false)
       expect(recoveryFlag).toBe(false)

@@ -34,6 +34,7 @@ export function sourceCheckpointStatus(state: ConversationState): SourceCheckpoi
     checkpointPending: state.checkpointPending === true,
     activityAfterCapture: stored ? Boolean(after) : null,
     sourceFailure: state.sourceCheckpointFailure ?? null,
+    sourceRestoreFailure: state.sourceRestoreFailure ?? null,
     workspaceFailure: state.workspaceCheckpointFailure ?? null,
   }
 }
@@ -141,6 +142,17 @@ export class ConversationSourceCheckpoint {
       return new Response(bytes, { headers: { ...noStore, "content-type": "application/octet-stream", "x-content-type-options": "nosniff",
         "x-aboiteau-source-sha256": source.sha256, "content-disposition": `attachment; filename="${workspacePatchFilename(source.commit)}"` } })
     } catch { return Response.json({ error: "source_checkpoint_unavailable" }, { status: 503, headers: noStore }) }
+  }
+
+  /**
+   * Verified plaintext bytes of the current matching source checkpoint, or
+   * null. The caller reconciles Git-owned entries from this patch after the
+   * Stow (regular-file) side of a restore has been laid down.
+   */
+  async restorable(): Promise<{ source: SourceCheckpointReceipt; bytes: Uint8Array<ArrayBuffer> } | null> {
+    const source = matchingSource(await this.ports.store.get())
+    if (!source) return null
+    return { source: publicSource(source), bytes: await this.verifiedBytes(source) }
   }
 
   private async verifiedBytes(source: StoredSourceCheckpoint): Promise<Uint8Array<ArrayBuffer>> {

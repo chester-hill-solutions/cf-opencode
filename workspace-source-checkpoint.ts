@@ -6,11 +6,13 @@ import { readWorkspaceCheckHead } from "./workspace-check-snapshot"
 import { patchGit, readPatchBytes, verifyWorkspacePatchTree, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { parseWorkspacePatchRevision, WORKSPACE_PATCH_MAX_BYTES, workspacePatchHeader } from "./src/workspace-patch"
-import { SOURCE_PATCH_LIMIT } from "./src/workspace-source-checkpoint"
+import { parseSourceRestore, SOURCE_PATCH_LIMIT, type SourceRestoreResult } from "./src/workspace-source-checkpoint"
+import { reconcileGitOwnedEntries, WorkspaceCompositeError } from "./workspace-composite"
 
 type Capture = { workspace: string; workspaceRepository: WorkspaceRepositoryReceipt }
 export class WorkspaceSourceCaptureTimeout extends Error {}
 const text = new TextDecoder()
+const SOURCE_RESTORE_CONFLICT_EXIT = 2
 const identity = {
   GIT_AUTHOR_NAME: "Aboiteau Source Checkpoint", GIT_COMMITTER_NAME: "Aboiteau Source Checkpoint",
   GIT_AUTHOR_EMAIL: "checkpoint@aboiteau.invalid", GIT_COMMITTER_EMAIL: "checkpoint@aboiteau.invalid",
@@ -93,6 +95,29 @@ export async function invokeWorkspaceSourceCapture(input: Capture, agentCommand:
   }
 }
 
+/** Reconcile Git-owned entries after the Stow side of a restore, as the agent user. */
+export async function invokeWorkspaceSourceRestore(input: { workspace: string }, patch: Uint8Array<ArrayBuffer>,
+  agentCommand: (argv: string[]) => string[]): Promise<SourceRestoreResult> {
+  const deadline = AbortSignal.timeout(28_000)
+  const child = Bun.spawn(agentCommand([process.execPath, "--no-env-file", "--no-install", import.meta.path, "--agent-restore", input.workspace]), {
+    cwd: import.meta.dir, env: { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C" }, stdin: new Blob([patch]),
+    stdout: "pipe", stderr: "ignore", detached: true, signal: deadline,
+  })
+  try {
+    const bytes = await readPatchBytes(child.stdout, 4096)
+    const code = await child.exited
+    if (code === SOURCE_RESTORE_CONFLICT_EXIT) throw new WorkspaceCompositeError("Workspace source restore conflicts with the checkout.")
+    if (code !== 0) throw new Error("Workspace source restore failed.")
+    return parseSourceRestore(JSON.parse(text.decode(bytes)))
+  } catch (error) {
+    if (deadline.aborted) throw new WorkspaceSourceCaptureTimeout()
+    throw error
+  } finally {
+    try { process.kill(-child.pid, "SIGKILL") } catch { if (child.exitCode === null) child.kill("SIGKILL") }
+    await child.exited
+  }
+}
+
 if (import.meta.main && process.argv[2] === "--agent-capture") {
   try {
     const input = JSON.parse(text.decode(await readPatchBytes(Bun.stdin.stream(), 4096))) as Capture
@@ -100,5 +125,16 @@ if (import.meta.main && process.argv[2] === "--agent-capture") {
     await Bun.write(Bun.stdout, await captureWorkspaceSource({ workspace: input.workspace, workspaceRepository }))
   } catch (error) {
     process.exitCode = error instanceof WorkspacePatchStale ? 2 : error instanceof WorkspacePatchSizeLimit ? 3 : 1
+  }
+}
+
+if (import.meta.main && process.argv[2] === "--agent-restore") {
+  try {
+    const workspace = process.argv[3]
+    if (!workspace) throw new Error("A workspace is required.")
+    const patch = await readPatchBytes(Bun.stdin.stream(), SOURCE_PATCH_LIMIT)
+    await Bun.write(Bun.stdout, JSON.stringify(await reconcileGitOwnedEntries({ workspace, patch })))
+  } catch (error) {
+    process.exitCode = error instanceof WorkspaceCompositeError ? SOURCE_RESTORE_CONFLICT_EXIT : 1
   }
 }
