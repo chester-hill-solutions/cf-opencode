@@ -100,25 +100,35 @@ describe("assertAccountingPolicy with a server version", () => {
 
 describe("verifyAccountingPolicy", () => {
   const ok = [document({ compaction: { background: false }, agents: { title: { disabled: true } } })]
+  const bad = [document({ compaction: { background: true } })]
 
-  test("reads the effective config and reports a matching runtime", async () => {
+  test("passes a healthy policy without asking for the runtime version", async () => {
+    let infoCalls = 0
     await expect(verifyAccountingPolicy({
       config: { get: async () => ok },
-      server: { info: async () => ({ version: EXPECTED_OPENCODE_VERSION }) },
+      server: { info: async () => { infoCalls += 1; return { version: EXPECTED_OPENCODE_VERSION } } },
     })).resolves.toBeUndefined()
+    expect(infoCalls).toBe(0)
   })
 
   test("fails closed on an older image", async () => {
     await expect(verifyAccountingPolicy({
-      config: { get: async () => ok },
+      config: { get: async () => bad },
       server: { info: async () => ({ version: "2.2.5" }) },
     })).rejects.toThrow("runs OpenCode 2.2.5")
   })
 
-  test("still verifies the policy when server info is unavailable", async () => {
+  test("names a matching runtime when the policy itself is wrong", async () => {
     await expect(verifyAccountingPolicy({
-      config: { get: async () => ok },
+      config: { get: async () => bad },
+      server: { info: async () => ({ version: EXPECTED_OPENCODE_VERSION }) },
+    })).rejects.toThrow(`the runtime reports OpenCode ${EXPECTED_OPENCODE_VERSION}`)
+  })
+
+  test("still rejects a bad policy when server info is unavailable", async () => {
+    await expect(verifyAccountingPolicy({
+      config: { get: async () => bad },
       server: { info: async () => { throw new Error("info unavailable") } },
-    })).resolves.toBeUndefined()
+    })).rejects.toThrow("compaction.background is enabled")
   })
 })

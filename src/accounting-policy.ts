@@ -120,13 +120,19 @@ export interface AccountingConfigClient {
 }
 
 /**
- * Verify the effective policy and, when the runtime reports a version, that the
- * image and this Worker are the same OpenCode generation.
+ * Verify the effective policy. Only a failed gate asks the runtime for its
+ * version, so a healthy dispatch makes no extra request; a failure names the
+ * skew and refuses an image built from another OpenCode generation.
  */
 export async function verifyAccountingPolicy(client: AccountingConfigClient): Promise<void> {
-  const info = client.server ? client.server.info().catch(() => undefined) : Promise.resolve(undefined)
-  const [entries, serverInfo] = await Promise.all([client.config.get(), info])
-  const version = record(serverInfo) && typeof serverInfo.version === "string" ? serverInfo.version : undefined
-  assertOpenCodeVersion(version)
-  assertAccountingPolicy(entries, version)
+  const entries = await client.config.get()
+  try {
+    assertAccountingPolicy(entries)
+  } catch (error) {
+    const info = client.server ? await client.server.info().catch(() => undefined) : undefined
+    const version = record(info) && typeof info.version === "string" ? info.version : undefined
+    assertOpenCodeVersion(version)
+    if (version) assertAccountingPolicy(entries, version)
+    throw error
+  }
 }
