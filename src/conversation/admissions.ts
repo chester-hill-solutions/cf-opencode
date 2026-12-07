@@ -1,5 +1,5 @@
 import { ConversationStore, type KeyValueStorage, type BudgetReservation, type ConversationPhase, type ConversationState, type QueueEnqueueResult, type QueuedMessage, type SlackTarget } from "../state"
-import type { ConversationBudgetReservations } from "./budget-reservations"
+import type { ConversationBudgetReservations, BudgetReservationResult } from "./budget-reservations"
 import type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
 import { mutateConversation, type ConversationMutation, type ConversationTransactionStorage } from "./mutation"
 import type { HarnessSettings } from "../settings"
@@ -38,6 +38,15 @@ interface EnqueueOptions {
 }
 
 type QueuedSession = { sessionID: string; baseline: string | undefined; revision?: WorkspaceRevisionTurn; model?: string }
+
+/** What durable authority proves about one persisted budget hold attempt. */
+interface BudgetAttempt {
+  disposition: "committed" | "not-started" | "failed" | "unknown"
+  /** Local hold still owned when the attempt is committed or unresolved. */
+  retained?: BudgetReservation
+  /** Operator-facing recovery boundary; never a promise that the attempt can be replayed. */
+  detail: string
+}
 
 export function isBusyPhase(phase: ConversationPhase | undefined): boolean {
   return phase === "admitting" || phase === "running" || phase === "settling" || phase === "queued"
@@ -357,8 +366,17 @@ export class ConversationAdmissions {
   private async blockQueuedAutomation(queued: QueuedMessage, reason: AutomationBlock): Promise<false> {
     const owner = queued.automation
     if (!owner) return false
-    if (!await this.releaseAutomationHold()) {
-      await this.scheduleQueuedRetry(queued, Date.now() + 30_000, { lastError: "waiting for budget ownership to clear" }, "automation-release-retry")
+    const attempt = await this.reconcileAutomationHold()
+    if (attempt.disposition === "committed" || attempt.disposition === "unknown") {
+      // The attempt is not provably finished. Keep the queue head, the turn and
+      // the workspace untouched, and leave the persisted hold for a later lookup.
+      const retained = attempt.retained ? `hold ${attempt.retained.reservationID} retained` : "no local hold"
+      await this.scheduleQueuedRetry(
+        queued,
+        Date.now() + 30_000,
+        { lastError: `budget attempt ${attempt.disposition}: ${attempt.detail}; ${retained}` },
+        attempt.disposition === "committed" ? "automation-hold-committed" : "automation-release-retry",
+      )
       return false
     }
     await this.withLock(() => mutateConversation(this.options, async scope => {
@@ -371,15 +389,59 @@ export class ConversationAdmissions {
     return false
   }
 
-  private async releaseAutomationHold(): Promise<boolean> {
-    const { budgetReservation: hold } = await this.options.store.get()
-    if (!hold) return true
-    if (hold.dispatched) return false
-    if (hold.date) return this.options.budgetReservations.release(hold)
-    // Reconcile an earlier reserve call whose grant acknowledgement was lost.
-    const result = await this.options.budgetReservations.acquire()
-    if (result.kind === "denied") return !(await this.options.store.get()).budgetReservation
-    return result.kind === "granted" && this.options.budgetReservations.release(result.reservation)
+  /** Read the one persisted budget attempt; Settings owns the hold itself. */
+  private async reservation(): Promise<BudgetReservation | undefined> {
+    return (await this.options.store.get()).budgetReservation
+  }
+
+  /**
+   * Reconcile the one persisted budget attempt before abandoning queued work.
+   * Settings owns the hold; the local record is only a pointer to it. A missing
+   * date means a grant may have been acknowledged centrally but not locally, so
+   * the same reservation identity is looked up again. That is a lookup, not a
+   * replay: no second ID is proposed and no prompt is resubmitted.
+   */
+  private async reconcileAutomationHold(): Promise<BudgetAttempt> {
+    const hold = await this.reservation()
+    if (!hold) return { disposition: "not-started", detail: "no budget attempt is persisted" }
+    if (hold.dispatched) {
+      return { disposition: "committed", retained: hold, detail: "the provider request may have been sent" }
+    }
+    const released = hold.date ? await this.options.budgetReservations.release(hold) : false
+    if (released) return { disposition: "not-started", detail: "the durable hold was retired" }
+    // The release was not acknowledged, or the grant date was never persisted.
+    // Never look up a different attempt that replaced this one in the meantime.
+    const beforeLookup = await this.reservation()
+    if (!beforeLookup) return { disposition: "not-started", detail: "the local hold was cleared" }
+    if (beforeLookup.reservationID !== hold.reservationID) {
+      return { disposition: "unknown", retained: beforeLookup, detail: "local hold ownership changed during reconciliation" }
+    }
+    return this.classifyAcquiredAttempt(await this.options.budgetReservations.acquire())
+  }
+
+  /** Map Settings' answer about the held attempt to a durable disposition. */
+  private async classifyAcquiredAttempt(result: BudgetReservationResult): Promise<BudgetAttempt> {
+    const current = await this.reservation()
+    if (result.kind === "already-dispatched") {
+      return { disposition: "committed", retained: current, detail: "Settings reports the attempt already dispatched" }
+    }
+    if (result.kind === "granted") {
+      const released = await this.options.budgetReservations.release(result.reservation)
+      if (released) return { disposition: "not-started", detail: "the durable hold was retired" }
+      const retained = await this.reservation()
+      return { disposition: "unknown", retained, detail: "the durable hold exists but its release was not acknowledged" }
+    }
+    if (result.kind === "denied") {
+      return current
+        ? { disposition: "unknown", retained: current, detail: "Settings denied the hold but local ownership changed" }
+        : { disposition: "failed", detail: "Settings denied the hold" }
+    }
+    if (result.kind === "conflict") {
+      return current
+        ? { disposition: "unknown", retained: current, detail: "Settings reported an ownership conflict" }
+        : { disposition: "not-started", detail: "Settings retired the attempt" }
+    }
+    return { disposition: "unknown", retained: current, detail: "budget authority is unavailable" }
   }
 
   private claimQueueHead(): Promise<QueuedMessage | undefined> {
