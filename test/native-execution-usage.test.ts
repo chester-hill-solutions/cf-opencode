@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
-import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
+import { NativeExecutionUsage, nativeExecutionCharge } from "../src/conversation/native-execution-usage"
 import type { NativeExecutionSample } from "../src/conversation/native-execution-usage"
 
 interface TestStorage {
@@ -144,5 +144,50 @@ describe("native execution usage journal", () => {
     await usage.record(turn, "req_good", { state: "pending" })
     await expect(usage.record({ ...turn, revisionID: "rev_changed" }, "req_good", { state: "pending" }))
       .rejects.toThrow(/another native request|another turn grant|disagree/)
+  })
+
+  it("prices recorded active time only from a supplied rate", async () => {
+    const fixture = memoryStorage()
+    const usage = new NativeExecutionUsage(fixture.storage)
+    const turn = owner("turn_usage_charge")
+    await usage.record(turn, "req_charge", measured)
+    const writes = fixture.writes()
+
+    expect(await usage.charge(turn.turnID)).toEqual({
+      turnID: turn.turnID,
+      charge: { kind: "unknown", reason: "rate_unavailable" },
+    })
+    const rate = { activeUSDPerHour: 0.72 }
+    const priced = await usage.charge(turn.turnID, rate)
+    expect(priced).toEqual({
+      turnID: turn.turnID,
+      charge: { kind: "priced", costUSD: 275 / 3_600_000 * 0.72 },
+    })
+    expect(nativeExecutionCharge({ state: "measured", starts: 1, activeMs: 100, costUSD: 0.02 }))
+      .toEqual({ kind: "priced", costUSD: 0.02 })
+    // A replay reads the same immutable sample and writes nothing.
+    expect(await usage.charge(turn.turnID, rate)).toEqual(priced)
+    expect(fixture.writes()).toBe(writes)
+    expect(await usage.charge("turn_usage_missing")).toBeUndefined()
+    await expect(usage.charge(turn.turnID, { activeUSDPerHour: Number.NaN })).rejects.toThrow(/rate/)
+    // Rate validation is lazy: summaries that need no rate never consult it.
+    expect([
+      nativeExecutionCharge({ state: "not_started", starts: 0, activeMs: 0, costUSD: 0 }, { activeUSDPerHour: Number.NaN }),
+      nativeExecutionCharge({ state: "measured", starts: 1, activeMs: 100, costUSD: 0.02 }, { activeUSDPerHour: Number.NaN }),
+    ]).toEqual([{ kind: "priced", costUSD: 0 }, { kind: "priced", costUSD: 0.02 }])
+  })
+
+  it("keeps pending machine time unknown and a confirmed no-start at zero", async () => {
+    const fixture = memoryStorage()
+    const usage = new NativeExecutionUsage(fixture.storage)
+    const pending = owner("turn_usage_pending")
+    const skipped = owner("turn_usage_skipped")
+    await usage.record(pending, "req_pending", { state: "pending" })
+    await usage.record(skipped, "req_skipped", { state: "not_started" })
+
+    expect(await usage.charge(pending.turnID))
+      .toMatchObject({ charge: { kind: "unknown", reason: "machine_pending" } })
+    expect(await usage.charge(skipped.turnID))
+      .toMatchObject({ charge: { kind: "priced", costUSD: 0 } })
   })
 })

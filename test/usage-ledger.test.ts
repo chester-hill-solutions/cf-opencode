@@ -68,6 +68,44 @@ describe("durable usage ledger", () => {
     })
   })
 
+  it("pauses on a billable step whose price is unknown instead of skipping it", async () => {
+    const stub = env.CONVERSATION.getByName("C1:usage-unpriced-step")
+    const result = await runInDurableObject(stub, async (instance, state) => {
+      await state.storage.put("state", { sessionID: "ses_1", seen: [], pending: {} })
+      const rows = [
+        durableEvent("execution-start", 1, "session.execution.started", {}),
+        durableEvent("step-unknown-price", 2, "session.step.ended", {
+          assistantMessageID: "assistant-unknown", tokens: { input: 10, output: 2 },
+        }),
+        durableEvent("execution-succeeded", 3, "session.execution.succeeded", {}),
+      ]
+      const target = instance as unknown as {
+        withClient: UsageLedgerClientPort["withClient"]
+        usage: { refresh(sessionID: string): Promise<void> }
+      }
+      target.withClient = async (fn) => fn({ experimental: { session: {
+        log: async function* ({ after }: { after: number }) {
+          yield* rows.filter((row) => row.durable.seq > after)
+          yield { type: "log.synced", aggregateID: "ses_1", seq: 3 }
+        },
+      } } })
+      let error = ""
+      try {
+        await target.usage.refresh("ses_1")
+      } catch (caught) {
+        error = String(caught)
+      }
+      return {
+        error,
+        saved: await state.storage.get<{ usageCursor?: { seq: number }; usageError?: string }>("state"),
+      }
+    })
+    expect(result.error).toContain("no price")
+    // Nothing is acknowledged past the unknown step, so a retry cannot skip it.
+    expect(result.saved?.usageCursor).toBeUndefined()
+    expect(result.saved?.usageError).toContain("unknown, not zero")
+  })
+
   it("retains client ownership through log iteration and rejects invalid evidence without recycling", async () => {
     const stub = env.CONVERSATION.getByName("C1:usage-log-borrow")
     await runInDurableObject(stub, async (instance, state) => {

@@ -268,4 +268,22 @@ describe("usage ledger cutover", () => {
       historicalUsageUnreconciled: true,
     })
   })
+
+  it("settles continuation calls as their exact sum once", async () => {
+    const conversationID = "cutover-continuation"
+    const key = `usage:${today()}:${conversationID}`
+    const reports = [
+      sourceReport(conversationID, "step-1", { costUSD: 0.11, input: 11, output: 1 }),
+      sourceReport(conversationID, "step-2", { costUSD: 0.22, input: 22, output: 2 }),
+      sourceReport(conversationID, "step-3", { costUSD: 0.33, input: 33, output: 3 }),
+    ]
+    for (const report of reports) expect((await post("/usage", report)).ok).toBe(true)
+    expect((await stored(key)).costUSD).toBeCloseTo(0.66)
+    expect(await stored(key)).toMatchObject({ input: 66, output: 6 })
+
+    // A lost acknowledgement replays every call in any order; source identity charges it once.
+    for (const report of [...reports].reverse()) expect((await post("/usage", report)).ok).toBe(true)
+    expect((await stored(key)).costUSD).toBeCloseTo(0.66)
+    expect(await stored(key)).toMatchObject({ input: 66, output: 6 })
+  })
 })
