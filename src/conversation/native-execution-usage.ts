@@ -125,6 +125,34 @@ function readSummary(value: unknown, turnID: string): NativeExecutionSummary | u
   return summarizeNativeExecution(parseStored(value, turnID).sample)
 }
 
+/** Deployment rate for recorded machine time. Rates are supplied, never assumed. */
+export interface NativeExecutionRate {
+  /** USD per machine-active hour from the recorded rate card. */
+  activeUSDPerHour: number
+}
+
+/** A charge is either priced or explicitly unknown; it is never an assumed zero. */
+export type NativeExecutionCharge =
+  | { kind: "priced"; costUSD: number }
+  | { kind: "unknown"; reason: "machine_pending" | "rate_unavailable" }
+
+/**
+ * Price recorded machine active time. Without a rate a measured machine stays
+ * unknown rather than free, and the recorded sample is never rewritten.
+ */
+export function nativeExecutionCharge(summary: NativeExecutionSummary, rate?: NativeExecutionRate): NativeExecutionCharge {
+  if (summary.state === "not_started") return { kind: "priced", costUSD: 0 }
+  if (summary.costUSD !== null) return { kind: "priced", costUSD: summary.costUSD }
+  if (summary.state === "pending" || summary.activeMs === null) return { kind: "unknown", reason: "machine_pending" }
+  if (!rate) return { kind: "unknown", reason: "rate_unavailable" }
+  // The rate is only consulted to price an unmeasured charge: a recorded price or a
+  // confirmed no-start returned above, so an invalid rate is rejected lazily.
+  if (typeof rate.activeUSDPerHour !== "number" || !Number.isFinite(rate.activeUSDPerHour) || rate.activeUSDPerHour < 0) {
+    throw new Error("Invalid native execution rate")
+  }
+  return { kind: "priced", costUSD: summary.activeMs / 3_600_000 * rate.activeUSDPerHour }
+}
+
 interface RecordInputs {
   owner: WorkspaceCheckTurnOwner
   requestID: string
@@ -197,6 +225,17 @@ export class NativeExecutionUsage {
       }
     }))
     return result
+  }
+
+  /**
+   * Attribute recorded machine time to its owning turn without changing the
+   * turn or writing a second charge. Missing rates stay explicitly unknown.
+   */
+  async charge(turnIDInput: string, rate?: NativeExecutionRate):
+    Promise<{ turnID: string; charge: NativeExecutionCharge } | undefined> {
+    const turnID = identity(turnIDInput, "turn ID")
+    const summary = await this.get(turnID)
+    return summary ? { turnID, charge: nativeExecutionCharge(summary, rate) } : undefined
   }
 }
 
