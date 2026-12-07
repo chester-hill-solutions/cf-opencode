@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { env as bindings, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import { createExecutionContext, env as bindings, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import worker from "../src/index"
 import type { Conversation, SlackEventRequest } from "../src/conversation"
 import type { Env } from "../src/env"
@@ -120,12 +120,39 @@ async function attemptFirstDelivery(key: string, eventID: string) {
   }))
 }
 
+/** Answer the receipt reaction locally; the acknowledgement is a waitUntil task, not the request. */
+function stubSlackReceipts() {
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(request.url)
+    if (url.hostname !== "slack.com") throw new Error(`unexpected external request ${url.href}`)
+    return Response.json({ ok: true })
+  })
+}
+
 async function sendToWorker(event: Record<string, unknown>, eventID: string, retry = false) {
   const request = await signedSlackEvent(event, { eventID, teamID: "TINTAKE" })
   if (retry) request.headers.set("x-slack-retry-num", "1")
-  const response = await SELF.fetch(request)
-  await response.text()
-  return response.status
+  stubSlackReceipts()
+  try {
+    // Own the context so the background receipt acknowledgement is drained before returning.
+    const context = createExecutionContext()
+    const response = await worker.fetch(request, bindings as unknown as Env, context)
+    await response.text()
+    await waitOnExecutionContext(context)
+    return response.status
+  } finally {
+    vi.unstubAllGlobals()
+  }
+}
+
+/** Drop the synthetic busy conversation's queued admission retry so no job runs after the test. */
+async function settleConversation(key: string) {
+  await runInDurableObject(bindings.CONVERSATION.getByName(key), async (instance, runtime) => {
+    await (Reflect.get(instance, "scheduler") as { reset(): Promise<void> }).reset()
+    await runtime.storage.deleteAlarm()
+    expect(await runtime.storage.getAlarm()).toBeNull()
+  })
 }
 
 describe("signed Slack intake", () => {
@@ -193,6 +220,7 @@ describe("signed Slack intake", () => {
     expect(await status(key)).toEqual(delivered)
 
     await expectOneQueuedTurn(key)
+    await settleConversation(key)
   })
 
   it("preserves one turn and records uncertainty when the dispatch acknowledgement is lost", async () => {
@@ -210,6 +238,7 @@ describe("signed Slack intake", () => {
       eventID, state: "unconfirmed", attempts: 2, reason: "dispatch-outcome-unknown",
     }])
     await expectOneQueuedTurn(key)
+    await settleConversation(key)
   })
 
   it("keeps a terminal dispatch failure visible after eviction and redelivery", async () => {
@@ -218,7 +247,10 @@ describe("signed Slack intake", () => {
     const eventID = "Ev-terminal"
     await readyBusyConversation(key, 422)
     expect(await sendToWorker(event, eventID)).toBe(200)
-    await runMailboxAlarm(key, eventID)
+    // Acceptance arms the mailbox alarm, and the first dispatch is the rejected one.
+    await vi.waitFor(async () => {
+      expect(await status(key)).toMatchObject([{ eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }])
+    })
     const failed = await status(key)
     expect(failed).toMatchObject([{ eventID, state: "failed", attempts: 1, reason: "dispatch-http-422" }])
     expect(JSON.stringify(failed)).not.toContain("synthetic private diagnostic")
@@ -227,6 +259,7 @@ describe("signed Slack intake", () => {
     expect(await sendToWorker(event, eventID, true)).toBe(200)
     await runMailboxAlarm(key, eventID)
     expect(await status(key)).toEqual(failed)
+    await settleConversation(key)
   })
 
   it("keeps the frozen receipt and blocks dispatch when the Slack channel moves to another tenant", async () => {
