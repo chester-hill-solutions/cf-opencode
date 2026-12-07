@@ -14,8 +14,11 @@ async function controlFixture(inspector?: string) {
   const workspace = join(root, "workspace")
   const state = join(root, "state")
   mkdirSync(join(app, "src"), { recursive: true })
+  mkdirSync(join(app, "runtime/opencode"), { recursive: true })
   mkdirSync(workspace)
   mkdirSync(state)
+  // src/accounting-policy.ts reads the OpenCode pin this Worker was built for.
+  copyFileSync(join(sourceRoot, "runtime/opencode/package.json"), join(app, "runtime/opencode/package.json"))
   for (const file of [
     "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
     "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
