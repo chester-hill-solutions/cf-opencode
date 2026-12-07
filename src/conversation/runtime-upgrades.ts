@@ -7,7 +7,7 @@ import type { ConversationRuntime } from "./runtime"
 import type { ConversationImages } from "./images"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationLease } from "./lease"
-import { ACCOUNTING_POLICY_ID, assertAccountingPolicy } from "../accounting-policy"
+import { ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
 import { recoveryQueueSummary } from "../recovery"
 import { type ArchivePolicyEnv } from "../archive-policy"
 import { proveRuntimeQuiescence } from "../runtime-quiescence"
@@ -151,7 +151,7 @@ export class ConversationRuntimeUpgrades {
         const generation = this.options.runtime.generation
         if (!port || !generation) throw new Error("runtime generation unavailable")
         const client = makeClient(portFetch(port))
-        assertAccountingPolicy(await client.config.get())
+        await verifyAccountingPolicy(client)
         const quiescent = await this.proveSession(client, sessionID!)
         if (quiescent.proof.sessionID !== sessionID || quiescent.proof.runtimeGeneration !== generation) {
           throw new Error("runtime changed during quiescence proof")

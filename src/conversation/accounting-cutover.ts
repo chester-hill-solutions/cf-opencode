@@ -2,7 +2,7 @@ import type { makeClient, ContainerPort } from "../opencode"
 import { ConversationStore } from "../state"
 import type { ConversationUsage, UsageCutoverLedger } from "./usage"
 import type { ConversationRuntime } from "./runtime"
-import { ACCOUNTING_POLICY_ID, assertAccountingPolicy } from "../accounting-policy"
+import { ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
 import { recoveryQueueSummary } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
@@ -74,7 +74,7 @@ export class ConversationAccountingCutover {
           runtimeGeneration = proof.opencodeGeneration
           this.options.runtime.recordProof(runtimeGeneration, proof.eventPersistence === true)
 
-          assertAccountingPolicy(await client.config.get())
+          await verifyAccountingPolicy(client)
           const session = await client.session.get({ sessionID })
           let latestSeq = 0
           let latestStartedSeq = 0

@@ -6,7 +6,7 @@ import type { ConversationRecoveryActions } from "./recovery-actions"
 import type { MessageInfo } from "../messages"
 import { isSettled, turnMessages, toMillis } from "../messages"
 import { classifyRecovery, recoverySnapshotID, type RecoveryAuthority, type RecoveryRetirement } from "../recovery"
-import { ACCOUNTING_POLICY_ID, assertAccountingPolicy } from "../accounting-policy"
+import { ACCOUNTING_POLICY_ID } from "../accounting-policy"
 import { proveRuntimeQuiescence } from "../runtime-quiescence"
 import {
   hashOperatorQuiescence,
