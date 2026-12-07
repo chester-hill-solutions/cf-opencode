@@ -39,6 +39,7 @@ import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
 import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
+import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
 import { decideContainerLease } from "./leases"
 import type { Env } from "./env"
 import { parseCheckCollectorOwner, sameCheckCollectorOwner, type CheckCollectorOwner } from "./workspace-check-collector"
@@ -65,6 +66,14 @@ const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
+  async readSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string) {
+    return new WorkspaceCredentialVault(this.env, this.ctx).read(owner, workspace)
+  }
+
+  async rememberSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string, key: string, verifiedAt: number) {
+    return new WorkspaceCredentialVault(this.env, this.ctx).remember(owner, workspace, key, verifiedAt)
+  }
+
   /**
    * Serializes request handling. Several routes read the settings record,
    * validate it, and write it back; without a queue two concurrent saves can

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { ConversationSessions } from "../src/conversation/sessions"
+import type { ConversationSessionsOptions } from "../src/conversation/sessions"
 import type { ConversationState } from "../src/state"
+
+type WithClient = ConversationSessionsOptions["withClient"]
+type Client = Parameters<Parameters<WithClient>[0]>[0]
 
 /**
  * A session that still exists (lookup succeeds) but whose durable log can no
@@ -26,7 +30,7 @@ describe("ConversationSessions.ensure with an unreplayable session", () => {
         context: async () => [],
       },
       model: { list: async () => ({ data: [] }) },
-    }
+    } as unknown as Client
     const sessions = new ConversationSessions({
       store: {
         get: async () => state,
@@ -41,7 +45,7 @@ describe("ConversationSessions.ensure with an unreplayable session", () => {
         refresh: async () => { throw new Error("durable session log sync marker is invalid") },
       },
       settings: async () => ({} as never),
-      withClient: async (fn: (client: typeof client) => unknown) => fn(client),
+      withClient: async <T,>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
     })
 
     const sessionID = await sessions.ensure("daily run", "http")
@@ -69,7 +73,7 @@ describe("ConversationSessions.ensure with an unreplayable session", () => {
         context: async () => [],
       },
       model: { list: async () => ({ data: [] }) },
-    }
+    } as unknown as Client
     const sessions = new ConversationSessions({
       store: {
         get: async () => state,
@@ -79,7 +83,7 @@ describe("ConversationSessions.ensure with an unreplayable session", () => {
       prepare: async () => undefined,
       usage: { refresh: async () => undefined },
       settings: async () => ({} as never),
-      withClient: async (fn: (client: typeof client) => unknown) => fn(client),
+      withClient: async <T,>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
     })
 
     expect(await sessions.ensure("daily run", "http")).toBe("ses_old")

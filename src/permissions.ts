@@ -141,6 +141,16 @@ export function buildPermissionRules(
     ...stateShellDenies.map((resource) => ({ action: "shell", resource, effect: "deny" as const })),
     { action: "shell", resource: "*169.254.169.254*", effect: "deny" },
     { action: "shell", resource: "*.state*", effect: "deny" },
+    // Dotenv files hold deployment secrets and read/edit already deny
+    // `**/.env*`. A shell command is one whole string rather than a path, so the
+    // closest fail-closed approximation is to deny any command mentioning
+    // `.env`: that covers `cat .env`, `head -n 5 .env.local`,
+    // `rg marker pkg/.env`, quoted forms and compounds like
+    // `cat .env && echo leaked`. False positives: commands that only discuss a
+    // dotenv name (`git commit -m "document .env"`, `rg '\.env' docs`) and
+    // files whose names merely contain it (`README.env.md`); rephrase those
+    // commands instead of relaxing the denial.
+    { action: "shell", resource: "*.env*", effect: "deny" },
     { action: "webfetch", resource: "*169.254.169.254*", effect: "deny" },
     { action: "read", resource: "**/.ssh/**", effect: "deny" },
     { action: "edit", resource: "**/.ssh/**", effect: "deny" },

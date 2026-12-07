@@ -1,4 +1,5 @@
 import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
+import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
 import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
 import { WORK_REPLY_CURSOR_HEADER } from "../events"
@@ -181,6 +182,9 @@ export async function passiveReadRoute(
 }
 
 async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
+  if (pathname === SLACK_ENGAGEMENT_PATH) {
+    return new Response(null, { status: (await store.get()).slackEngaged ? 204 : 404 })
+  }
   if (pathname === "/turns") {
     const list = turnList(await store.get())
     const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))

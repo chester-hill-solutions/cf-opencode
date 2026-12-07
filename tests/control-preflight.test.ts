@@ -1,32 +1,38 @@
 import { describe, expect, test } from "bun:test"
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { parseWorkspacePreflight } from "../src/workspace-preflight"
-import { WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
+import { WORKSPACE_SOURCE_CHECKPOINT, WORKSPACE_SOURCE_RESTORE } from "../src/workspace-source-checkpoint"
 
 const sourceRoot = join(import.meta.dir, "..")
 const token = "synthetic-control-preflight-token"
+
+function stageControlApplication(app: string) {
+  // Mirror the Dockerfile's /app layout so a missing COPY fails at startup.
+  const dockerfile = readFileSync(join(sourceRoot, "Dockerfile"), "utf8")
+  for (const line of dockerfile.split("\n")) {
+    if (!line.startsWith("COPY ")) continue
+    const sources = line.trim().split(/\s+/).slice(1)
+    const destination = sources.pop()
+    if (!destination?.startsWith("./")) continue
+    for (const source of sources) {
+      const target = join(app, destination, destination.endsWith("/") ? basename(source) : "")
+      mkdirSync(dirname(target), { recursive: true })
+      cpSync(join(sourceRoot, source), target, { recursive: true })
+    }
+  }
+}
 
 async function controlFixture(inspector?: string) {
   const root = mkdtempSync(join(tmpdir(), "aboiteau-control-preflight-"))
   const app = join(root, "app")
   const workspace = join(root, "workspace")
   const state = join(root, "state")
-  mkdirSync(join(app, "src"), { recursive: true })
+  stageControlApplication(app)
   mkdirSync(workspace)
   mkdirSync(state)
-  for (const file of [
-    "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
-    "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
-    "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts",
-    "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts",
-    "src/repository-inspection.ts",
-  ]) {
-    copyFileSync(join(sourceRoot, file), join(app, file))
-  }
-  if (inspector === undefined) copyFileSync(join(sourceRoot, "workspace-preflight.ts"), join(app, "workspace-preflight.ts"))
-  else writeFileSync(join(app, "workspace-preflight.ts"), `await Bun.write(${JSON.stringify(join(root, "inspector.pid"))}, String(process.pid));\n${inspector}`)
+  if (inspector !== undefined) writeFileSync(join(app, "workspace-preflight.ts"), `await Bun.write(${JSON.stringify(join(root, "inspector.pid"))}, String(process.pid));\n${inspector}`)
   // Execute the actual main entrypoint and fetch handler over stdio. This
   // substitutes only the listening transport; no TCP permission is required.
   const preload = join(root, "capture-server.ts")
@@ -66,8 +72,9 @@ async function controlFixture(inspector?: string) {
     },
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
   })
+  const stderr = new Response(child.stderr).text()
   let ready = false
   let sequence = 0
   const replies = new Map<number, (response: Response) => void>()
@@ -104,7 +111,7 @@ async function controlFixture(inspector?: string) {
   try {
     const deadline = performance.now() + 5_000
     for (;;) {
-      if (child.exitCode !== null) throw new Error("control fixture exited")
+      if (child.exitCode !== null) throw new Error(`control fixture exited (${child.exitCode}): ${await stderr}`)
       if (ready) break
       if (performance.now() > deadline) throw new Error("control fixture readiness timed out")
       await Bun.sleep(20)
@@ -162,6 +169,9 @@ describe("control workspace preflight", () => {
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT, "POST", false)).status).toBe(401)
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT)).status).toBe(405)
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT, "POST", true, { workspaceRepository })).status).toBe(409)
+      expect((await fixture.request(WORKSPACE_SOURCE_RESTORE, "POST", false)).status).toBe(401)
+      expect((await fixture.request(WORKSPACE_SOURCE_RESTORE)).status).toBe(405)
+      expect((await fixture.request(WORKSPACE_SOURCE_RESTORE, "POST", true)).status).toBe(400)
       expect(readdirSync(fixture.workspace)).toEqual([])
       expect(readdirSync(fixture.state)).toEqual([])
       expect(existsSync(join(fixture.root, "run"))).toBe(false)

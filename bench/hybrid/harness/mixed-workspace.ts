@@ -142,7 +142,7 @@ export class MixedWorkspace {
   async configure(request: Request) {
     const body: unknown = await request.json()
     if (!record(body)) throw new Error("Missing Git base")
-    const verified = await verifyWorkspaceCheckSnapshot(body.baseSnapshot)
+    const verified = await verifyWorkspaceCheckSnapshot(body.baseSnapshot, { regularFilesOnly: true })
     if (verified.commit !== verified.workspaceRepository.baseCommit) throw new Error("Git base is not bound")
     const existing = await this.storage.get<Root>("mixed:root")
     if (existing) throw new Error("Mixed fixture already initialized")

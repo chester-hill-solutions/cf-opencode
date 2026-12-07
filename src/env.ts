@@ -10,6 +10,13 @@ export interface Env {
   /** Slack adapter is optional; without these the Slack routes return 503. */
   SLACK_SIGNING_SECRET?: string
   SLACK_BOT_TOKEN?: string
+  /** "markdown" enables prepared replies globally. "markdown:<channel>" opts in one channel. */
+  SLACK_FINAL_REPLY_FORMAT?: string
+  /** Operator-defined read-only JSON status connections for named workspaces. */
+  WORKSPACE_STATUS_CONNECTIONS?: string
+  /** Trusted provider URL templates used to resolve links supplied in Slack. */
+  WORKSPACE_STATUS_PROVIDERS?: string
+  WORKSPACE_STATUS_ORIGIN?: string
   /** Bot user id, used to strip mentions and skip our own messages. */
   SLACK_BOT_USER_ID?: string
   /** Opt-in allow-lists for who may start or steer a turn; unset allows. */

@@ -1,4 +1,4 @@
-import { constantTimeEqual } from "./control-auth"
+import { bytesToHex, constantTimeEqual, sha256Hex } from "./control-auth"
 
 export const PROVIDER_PROXY_HOST = "provider.aboiteau"
 export const PROVIDER_PROXY_PATH = "/v1/chat/completions"
@@ -23,15 +23,6 @@ export interface ProviderProxyPorts {
   now?(): number
 }
 
-function hex(bytes: Uint8Array): string {
-  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")
-}
-
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))
-  return hex(new Uint8Array(digest))
-}
-
 export async function createProviderProxyGrant(
   conversationID: string,
   model: string,
@@ -39,14 +30,14 @@ export async function createProviderProxyGrant(
 ): Promise<{ scope: ProviderProxyScope; token: string }> {
   if (!conversationID || !model || !Number.isFinite(now)) throw new Error("invalid provider proxy grant scope")
   const random = crypto.getRandomValues(new Uint8Array(32))
-  const token = TOKEN_PREFIX + hex(random)
+  const token = TOKEN_PREFIX + bytesToHex(random)
   return {
     token,
     scope: {
       version: 1,
       conversationID,
       model,
-      tokenSHA256: await sha256(token),
+      tokenSHA256: await sha256Hex(token),
       expiresAt: now + PROVIDER_PROXY_TTL_MS,
     },
   }
@@ -139,7 +130,7 @@ export async function proxyProviderRequest(
   }
 
   const token = authorizedToken(request.headers.get("authorization"))
-  if (!token || !constantTimeEqual(await sha256(token), scope.tokenSHA256)) {
+  if (!token || !constantTimeEqual(await sha256Hex(token), scope.tokenSHA256)) {
     return jsonError(401, "invalid provider proxy authorization")
   }
 

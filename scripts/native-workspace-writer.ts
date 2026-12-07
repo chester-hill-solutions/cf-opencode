@@ -94,7 +94,7 @@ function assertPinnedRequest(request: WorkspaceCheckRequest, identity: OfflineQe
 export async function prepareNativeWorkspaceWriterReservation(input: NativeWorkspaceWriterReservationInput) {
   const request = parseWorkspaceCheckRequest(input.request)
   assertPinnedRequest(request, input.identity)
-  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot)
+  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: true })
   const paths = validateGrant(input.grant)
   if (!uuid.test(request.requestID) || !uuid.test(input.expectedRevision) || !uuid.test(input.candidateRevisionID) ||
     input.expectedRevision === input.candidateRevisionID || snapshot.workspaceRepository.bindingID !== request.expectedBindingID ||
@@ -130,7 +130,7 @@ function assertWriterOwner(input: NativeWorkspaceWriterInput, request: Workspace
 export async function assertNativeWorkspaceWriterIntent(input: NativeWorkspaceWriterInput): Promise<NativeWorkspaceWriterVerifiedInput> {
   const request = parseWorkspaceCheckRequest(input.request)
   assertPinnedRequest(request, input.identity)
-  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot)
+  const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: true })
   const paths = validateGrant(input.grant)
   const intentSHA256 = nativeWriterIntentSHA256({ expectedRevision: input.reservation.expectedRevision,
     candidateRevisionID: input.reservation.candidateRevisionID, request, machine: input.identity.identityHash,

@@ -33,6 +33,7 @@ oauth_config:
     bot:
       - app_mentions:read # receive @mentions
       - chat:write # post replies, queue notices, approval buttons
+      - reactions:write # acknowledge received messages with an eyes reaction
       - channels:history # read thread context for a follow-up
       - channels:read # conversations.members for approval checks
       - groups:history # same, private channels
@@ -40,7 +41,7 @@ oauth_config:
       - im:history # DM messages
       - im:read # conversations.members in a DM
       - files:read # download images users attach to accepted messages
-      # Not needed by the Worker: reactions:write, files:write, users:read.
+      # Not needed by the Worker: files:write, users:read.
       # The container-side plugin handles uploads; the Worker only reads images.
 
 settings:

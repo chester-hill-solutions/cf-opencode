@@ -138,7 +138,7 @@ export class TurnNativeWriter {
   }
 
   private async prepare(requestID: string, owner: WorkspaceCheckTurnOwner, binding: WorkspaceRepositoryReceipt, paths: readonly string[]) {
-    const verified = await verifyWorkspaceCheckSnapshot(await this.options.source.snapshot(owner.revisionID, binding))
+    const verified = await verifyWorkspaceCheckSnapshot(await this.options.source.snapshot(owner.revisionID, binding), { regularFilesOnly: true })
     if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(binding)) throw new Error("Native writer snapshot belongs to another repository")
     const request = parseWorkspaceCheckRequest({ requestID, expectedBindingID: binding.bindingID, commitOID: verified.commit,
       ...this.machineConfig(), argv: ["bun", "test"] })

@@ -97,6 +97,28 @@ function publicationFixture() {
   return { ...f, publish }
 }
 
+test("accepts Markdown with a rich-text acknowledgement and keeps legacy text delivery", async () => {
+  const { adapter } = fixture({ env: () => ({ SLACK_BOT_TOKEN: "test-bot-token" }) })
+  const fetchSlack = vi.fn(async () => Response.json({ ok: true }))
+  fetchSlack.mockImplementationOnce(async () => Response.json({
+    ok: true, message: { blocks: [{ type: "rich_text", elements: Array.from({ length: 1000 },
+      () => ({ type: "text", text: "fixture", style: { bold: true } })) }] },
+  }))
+  vi.stubGlobal("fetch", fetchSlack)
+  try {
+    const target = { channel: "C1", replyTs: "1.0" }
+    await adapter.postFinalReply(target, "**fixture**", "markdown")
+    await adapter.postFinalReply(target, "legacy")
+    expect(fetchSlack).toHaveBeenCalledTimes(2)
+    expect(fetchSlack).toHaveBeenLastCalledWith("https://slack.com/api/chat.postMessage", expect.objectContaining({
+      body: JSON.stringify({ channel: "C1", thread_ts: "1.0", text: "legacy", parse: "none",
+        unfurl_links: false, unfurl_media: false }),
+    }))
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 describe("ConversationSlackAdapter delivery controls", () => {
   test("workspace controls use channel gates, typed benign claims and stable event identity without prompt dispatch", async () => {
     const workspace: Array<unknown[]> = []
@@ -241,7 +263,7 @@ describe("ConversationSlackAdapter delivery controls", () => {
   test("explicitly queues the mainline Slack prompt", async () => {
     const f = fixture()
     await f.adapter.onEvent(event("hello"))
-    expect(f.calls.find(([name]) => name === "prompt")?.[1]).toMatchObject({ delivery: "queue", sessionID: "session-1", text: "hello" })
+    expect(f.calls.find(([name]) => name === "prompt")?.[1]).toMatchObject({ delivery: "queue", sessionID: "session-1", text: expect.stringMatching(/(?:^|\n\n)hello$/) })
     expect(f.calls.find(([name]) => name === "dispatch")?.[1]).toMatchObject({ id: expect.stringMatching(/^turn_/), state: "accepted", delivery: "queue" })
   })
 
@@ -256,7 +278,7 @@ describe("ConversationSlackAdapter delivery controls", () => {
     expect(await response.json()).toMatchObject({ queued: false, queueResult: { kind: "queue_full", depth: 5, limit: 5 } })
     expect(f.calls).toContainEqual(["releaseEvent", "event-1"])
     expect(f.replies[0]).toContain("queue is full (5/5)")
-    expect(enqueue).toHaveBeenCalledWith("hello", { channel: "C1" }, { turn: expect.objectContaining({ state: "queued" }) })
+    expect(enqueue).toHaveBeenCalledWith(expect.stringMatching(/(?:^|\n\n)hello$/), { channel: "C1" }, { turn: expect.objectContaining({ state: "queued" }) })
   })
 
   test("clears a failed startup admission before retrying through the FIFO queue", async () => {

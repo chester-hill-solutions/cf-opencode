@@ -5,16 +5,14 @@
 The layers below verify different boundaries. Simulated container/model tests do
 not establish live provider accuracy, availability, latency, cost or task success.
 
-## Current assessment — 2026-12-01
+## Current status
 
-The [working-tree receipt](evidence/code-assessment-2026-12-01.md) records 820
-core/tooling, 16 runtime and 695 Worker/DO test passes, plus passing type/config/UI
-and bundle checks. **The current quality aggregate fails its lint identity
-ratchet.** Ordinary lint's zero-error exit does not make the candidate green.
-The master plan tracks repair as E21/R0-1 and the policy/UI probes as E19/E20.
-Earlier snapshots below retain their dated scope. Use the
-[master plan's verification list](roadmap.md#7-verification-and-measurement)
-and checked-in `ci:local` aggregate for a new candidate.
+Status and gate ownership live in the [canonical plan](roadmap.md). See the
+[latest local baseline](roadmap.md#41-what-is-verified) and the
+[December 3 assessment](evidence/code-assessment-2026-12-03.md) for the packaged
+startup, cold-restore and exact-commit check probes. Use the
+[verification list](roadmap.md#7-verification-and-measurement) and `ci:local`
+for a new candidate.
 
 ## Local aggregate gate — 2026-11-16
 
@@ -216,6 +214,53 @@ The Nov 7 container results in `docs/design/r1-agent-boundary.md` are historical
 evidence. The Nov 11 assessment could not rerun this layer because the Docker
 daemon was unavailable. The existence of the CI job is not evidence of its latest
 run status; that status was not checked.
+
+<a id="candidate-image-and-composite-workspace-regressions"></a>
+### Container and composite workspace regressions
+
+In pre-alpha, build from the current checkout when changes touch the image,
+runtime or workspace recovery. Run the cases affected by the change. For a
+full round trip, use one synthetic bound Git repository and the same test image
+for capture and restore. The recorded revision, image identity, Git commit,
+tree and receipts make that run reproducible.
+
+1. **E22 — packaged startup.** Start the installed entrypoint from the built
+   image and wait for the authenticated control service. The control preflight
+   fixture stages `/app` from the Dockerfile's `COPY` entries and starts the
+   control server. Run it before the native amd64 smoke.
+2. **E23 — cold restore.** Checkpoint a workspace containing binary bytes, an
+   executable, a deleted path and a tracked relative symlink. Restore into a
+   fresh container and compare bytes, mode, deletion and link target to the
+   original. Inject unavailable and conflicting source reconciliation results
+   after the regular-file restore. Verify Work shows the recovery failure and
+   readiness stays blocked while required entries are unverified. Retry after
+   recovery and verify the workspace before admitting work.
+3. **E24 — exact-commit check.** Export the restored commit through the
+   committed-source check route and run a check that reads through the link.
+   Verify the runner receives that commit and tree, the link remains a link,
+   and the result attaches to the same revision. Use a relative link to a
+   tracked regular file and exercise explicit refusals for missing targets,
+   escapes, link chains and gitlinks.
+
+The native Linux x86_64 CI smoke checks the Docker host architecture and the
+default 600,000,000-byte conversation image limit. It uses that same image
+for the composite round trip and builds the checker from the same checkout.
+The `composite-workspace-smoke` artifact records source revision, image IDs,
+archive and snapshot digests, and the exact-commit check receipt. The Workers
+fixtures exercise unavailable source, a conflicting response and Work's
+recovery status. The image smoke exercises a real path conflict and retries
+against a clean restore.
+
+For the frozen December 3 candidate, use `DOCKER_API_VERSION=1.51` for the
+checker invocation when Docker negotiates API 1.52 or later. Those versions
+omit empty `Config.Cmd` and the frozen collector expects the field. The
+conversation image build and standard smoke use the runner's default API.
+[Native qualification result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result).
+
+[Assessment receipt](evidence/code-assessment-2026-12-03.md) ·
+[Control preflight fixture](../tests/control-preflight.test.ts) ·
+[Composite restore fixture](../tests/workspace-composite.test.ts) ·
+[Image smoke](../scripts/smoke-composite-workspace.ts).
 
 ## 4. Live end-to-end — deployed Worker + provider + Slack
 

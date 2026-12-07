@@ -25,6 +25,12 @@ function workerContext() {
   }
 }
 
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>(done => { resolve = done })
+  return { promise, resolve }
+}
+
 function offlineFixture() {
   const fetch = vi.fn(async () => new Response("unavailable", { status: 503 }))
   const namespace = { getByName: () => ({ fetch }) }
@@ -123,6 +129,32 @@ async function sendToWorker(event: Record<string, unknown>, eventID: string, ret
 }
 
 describe("signed Slack intake", () => {
+  it("reacts after durable acceptance without waiting for Slack or the runtime", async () => {
+    const thread = `${CHANNEL}:${EVENT_TS}`
+    const persisted = deferredResponse()
+    const reaction = deferredResponse()
+    const namespace = { getByName: () => ({ fetch: (url: string) => url === "https://settings/slack/intake"
+      ? persisted.promise : Promise.resolve(new Response(null, { status: 204 })) }) }
+    const env = { SLACK_SIGNING_SECRET: SECRET, SLACK_BOT_TOKEN: "synthetic", SETTINGS: namespace } as unknown as Env
+    const f = workerContext()
+    const request = await signedEvent()
+    const react = vi.fn((_url: string, _init: RequestInit) => reaction.promise)
+    vi.stubGlobal("fetch", react)
+    try {
+      const ingress = worker.fetch(request, env, f.context)
+      expect(react).not.toHaveBeenCalled()
+      persisted.resolve(Response.json({ key: thread }, { status: 202 }))
+      expect((await ingress).status).toBe(200)
+      expect(react).toHaveBeenCalledOnce()
+      expect(react.mock.calls[0]?.[0]).toBe("https://slack.com/api/reactions.add")
+      expect(JSON.parse(String(react.mock.calls[0]?.[1].body))).toEqual({ channel: CHANNEL, timestamp: EVENT_TS, name: "eyes" })
+    } finally {
+      reaction.resolve(Response.json({ ok: false, error: "already_reacted" }))
+      await f.drain()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("returns a retryable failure when the durable receipt cannot be written", async () => {
     const f = offlineFixture()
     const response = await worker.fetch(await signedEvent(), f.env, f.context)

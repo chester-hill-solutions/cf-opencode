@@ -35,7 +35,7 @@ export class StowWorkspaceCheckSource {
   }
 
   private async verifiedBase(snapshot: WorkspaceCheckSnapshot, binding: WorkspaceRepositoryReceipt) {
-    const root = await verifyWorkspaceCheckSnapshot(snapshot)
+    const root = await verifyWorkspaceCheckSnapshot(snapshot, { regularFilesOnly: true })
     if (JSON.stringify(root.workspaceRepository) !== JSON.stringify(binding) || root.commit !== binding.baseCommit) {
       throw new Error("Workspace import does not match the bound Git commit")
     }

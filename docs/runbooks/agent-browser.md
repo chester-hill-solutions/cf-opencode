@@ -140,3 +140,43 @@ curl -s -H "Authorization: Bearer $CONTROL_TOKEN" \
 
 The upstream contract and local receipt are in
 [`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/480efa31/rust/crab-headless/INTEGRATION.md).
+
+## Qualification status
+
+**PARKED (2026-12-07).** The committed slice is locally test-qualified; it is not
+end-to-end qualified. No browser container was started for this disposition, and
+no private image, registry token or deploy was used.
+
+| Check | Command | Result |
+|---|---|---|
+| Attachment and host units | `bun test tests/browser-attachment.test.ts tests/browser-host.test.ts` | 16 pass, 0 fail |
+| Plugin units | `bun test crab-browser/server.test.ts` in `runtime/opencode` | 6 pass, 0 fail |
+| Host CLI spec (no Docker) | `bun scripts/browser-host.ts up conv_qual --image <pinned> --root <tmp> --dry-run --allow-sensitive https://example.com --locale en-CA --timezone America/Toronto --user-agent Aboiteau/1.0 --proxy socks5://127.0.0.1:1080` | exit 0; spec and `docker run` argv as designed |
+
+**Qualified locally.** `CRAB_BROWSER_*` validation, transport exclusivity, token
+file mode, discovery parsing and wait (late, missing, outside socket, wrong
+protocol); the plugin attaches and removes the MCP entry and forwards the token
+path, not the token; the host spec and `up|down|status` Docker argv, including
+read-only container flags, limits, sensitive origins and identity options.
+
+**Unqualified or missing.**
+
+- End-to-end attach: a real `crab-headless` container, discovery,
+  `tools/list`, the 28-tool gate and a driven action. Needs Docker and the
+  private image.
+- Cloudflare transport: no tunnel or sidecar. Containers have no shared host
+  filesystem and no inbound port.
+- Installer wiring: the standalone install does not provision a browser.
+- Artifact return: copy of downloads/uploads into `/workspace` is not exercised.
+- Clean SIGTERM: the macOS receipt left one Chrome helper. Container removal is
+  the supported cleanup; in-container teardown is not re-qualified here.
+- Headed mode on Xvfb.
+
+**Resume trigger.** A host with Docker and registry access to a digest-pinned
+`crab-headless` image (or a published image), or the start of the Cloudflare
+tunnel/sidecar slice. Then run `bun scripts/browser-host.ts up <conversation>
+--image <pinned> --print-env`, attach the harness, and record discovery, the
+tool gate, screenshot/download, and teardown.
+
+origin/main already carries the browser tunnel and a newer browser-mcp; do not
+resume this slice from this branch.

@@ -44,10 +44,31 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - name: Build the image and smoke-test the control plane
         env:
           STOW_HANDOFF_EXPORT: ${{ inputs.native_handoff && format('{0}/native-stow-handoff', runner.temp) || '' }}
-        run: bash scripts/smoke-container.sh
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(docker info --format '{{.OSType}} {{.Architecture}}')" = "linux x86_64"
+          bash scripts/smoke-container.sh
+      - name: Verify a restored commit with the offline checker
+        env:
+          AGENT_IMAGE: cf-opencode:smoke
+          CHECK_IMAGE: cf-opencode:smoke-checker
+          COMPOSITE_SMOKE_OUT: ${{ runner.temp }}/composite-smoke
+        run: |
+          docker build --platform linux/amd64 -f runtime/check/Dockerfile -t "$CHECK_IMAGE" .
+          bun --no-env-file scripts/smoke-composite-workspace.ts
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: composite-workspace-smoke
+          path: ${{ runner.temp }}/composite-smoke/
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: inputs.native_handoff
         with:

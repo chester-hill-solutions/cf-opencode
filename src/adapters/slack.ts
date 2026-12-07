@@ -5,6 +5,8 @@
  * eventually a package. Kept dependency-free so they run in workerd.
  */
 
+export const SLACK_ENGAGEMENT_PATH = "/slack/engagement"
+
 export interface SlackEventEnvelope {
   type: "event_callback" | "url_verification"
   /** Slack workspace id on event callbacks. */

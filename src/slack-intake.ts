@@ -214,7 +214,7 @@ async function forward(env: Env, row: Pending, signal: AbortSignal): Promise<Dis
   if (!await dispatchAllowed(env, row.input)) return { state: "failed", reason: "authorization-changed" }
   signal.throwIfAborted()
   const response = await conversationStub(env, row.key).fetch("https://conversation/slack", {
-    method: "POST", body: JSON.stringify(row.input.dispatch), signal,
+    method: "POST", body: JSON.stringify({ ...row.input.dispatch, teamID: row.input.teamID }), signal,
   })
   return forwardingResult(response)
 }

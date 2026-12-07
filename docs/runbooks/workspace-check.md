@@ -73,9 +73,13 @@ tracked source; both are retained in local evidence and given to the checker.
 Before execution the collector verifies Git object hashes and the complete
 reachable tree, binding, requested commit and canonical snapshot digest. The
 export includes all supported committed files regardless of Git export
-attributes. It excludes `.git`, native workspace metadata, uncommitted files,
-untracked files and harness state. Unsupported symlinks, gitlinks, reserved or
-unsafe paths and snapshots beyond fixed object/file/byte limits are refused.
+attributes. A relative symlink is staged as a link when its target is a
+committed regular file and every directory component resolves within the
+selected tree. The checker refuses absolute and dangling links, directory
+links, link chains, gitlinks, unsafe paths and snapshots beyond the fixed
+limits. The export excludes `.git`, native workspace metadata, uncommitted
+files, untracked files and harness state. Pin a checker image built with link
+support before running checks on these snapshots.
 
 The Docker profile uses nonroot UID/GID 65532, no network, ports, host mounts,
 Docker socket, passed service environment, added capabilities or privilege

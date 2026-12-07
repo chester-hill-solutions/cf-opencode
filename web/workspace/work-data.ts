@@ -134,7 +134,7 @@ export function cancelWork(token: string, key: string, turnID: string) {
   return api<{ cancellation: ListedTurn["cancellation"] & { queuedCleared: boolean } }>(token, path, { body: {} })
 }
 
-export type PermissionDecision = "once" | "always" | "reject"
+export type PermissionDecision = "once" | "always" | "reject" | "allow_repository_inspection" | "use_repository_tools"
 export type QuestionAnswer = { decision: PermissionDecision } | { answer: FormAnswer }
 
 export function readQuestions(token: string, key: string, signal: AbortSignal) {

@@ -180,7 +180,7 @@ function run(file: string, args: string[], timeout = 30000) {
 function validatePair(input: OfflineQemuInput) {
   const request = parseWorkspaceCheckRequest(input.request)
   if (request.imageID !== PINNED_CHECKER_IMAGE || JSON.stringify(request.argv) !== JSON.stringify(["bun", "test"])) throw new Error("Only the pinned offline checker request is allowed")
-  const snapshotPromise = verifyWorkspaceCheckSnapshot(input.snapshot)
+  const snapshotPromise = verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: true })
   return { request, snapshotPromise }
 }
 
@@ -562,7 +562,7 @@ function editsDigestPayload(value: Omit<OfflineQemuWorkspaceEdits, "changesSHA25
 
 /** Revalidate an exported edit result after a process restart using the exact pinned input snapshot. */
 export async function verifyOfflineQemuWorkspaceEdits(requestValue: unknown, snapshotValue: unknown, editsValue: unknown): Promise<OfflineQemuWorkspaceEdits> {
-  const request = parseWorkspaceCheckRequest(requestValue), snapshot = await verifyWorkspaceCheckSnapshot(snapshotValue)
+  const request = parseWorkspaceCheckRequest(requestValue), snapshot = await verifyWorkspaceCheckSnapshot(snapshotValue, { regularFilesOnly: true })
   const raw = parseEditEnvelope(editsValue, request, snapshot)
   const finalFiles = parsedFinalFiles(raw.finalFiles), finalFilesSHA256 = digestFinalFiles(raw.finalFilesSHA256, finalFiles)
   const changes = parsedChanges(raw.changes)

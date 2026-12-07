@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
-import type { SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
+import type { CheckpointFailure, SourceCheckpointReceipt, SourceRestoreFailure } from "../../src/workspace-source-checkpoint"
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"
@@ -131,27 +131,100 @@ function DownloadSource({ source, token, conversation }: RecoverySource & { sour
   )
 }
 
-function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
-  if (!recovery) return null
-  const { source, sourceFailure, workspaceFailure, activityAfterCapture } = recovery
-  if (!source && !sourceFailure && !workspaceFailure) return null
+const checkpointPhaseLabel: Record<CheckpointFailure["phase"], string> = {
+  source: "Source capture",
+  prepare: "Workspace preparation",
+  workspace: "Workspace capture",
+  state: "Conversation state",
+  publish: "Publication",
+}
+
+const checkpointReasonLabel: Record<CheckpointFailure["reason"], string> = {
+  timeout: "timed out",
+  unavailable: "unavailable",
+  size_limit: "exceeded the size limit",
+}
+
+function checkpointFailureText(failure: CheckpointFailure) {
+  return `${checkpointPhaseLabel[failure.phase]} ${checkpointReasonLabel[failure.reason]} · ${dateTime(failure.at)}`
+}
+
+const sourceRestoreFailureLabel = {
+  unavailable: "Source checkpoint or reconciliation is unavailable.",
+  conflict: "The runtime refused to reconcile the restored workspace.",
+  head_mismatch: "The restored checkout and source checkpoint are at different commits.",
+} satisfies Record<SourceRestoreFailure, string>
+
+const sourceRestoreFailureNextStep = {
+  unavailable: "Retry the recovery.",
+  conflict: "Recover the workspace manually or start a new conversation.",
+  head_mismatch: "Recover the workspace manually or start a new conversation.",
+} satisfies Record<SourceRestoreFailure, string>
+
+function BaseCommit({ base }: { base: string }) {
+  const [copied, setCopied] = useState(false)
+  const short = base.slice(0, 7)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(base)
+      setCopied(true)
+    } catch {
+      // Clipboard access can be denied; the hash stays selectable.
+    }
+  }
+  return (
+    <span className="work-actions">
+      <code title={base}>{short}</code>
+      <Button size="xs" variant="ghost" onPress={copy}
+        aria-label={copied ? "Base commit copied" : `Copy base commit ${short}`}>
+        {copied ? "Copied" : "Copy"}
+      </Button>
+    </span>
+  )
+}
+
+function RestoreFailure({ failure, download }: { failure: SourceRestoreFailure | null; download: ReactNode }) {
+  if (!failure) return <>{download}</>
   return (
     <>
-      <dl className="inspection-grid">
-        {source ? <>
-          <div><dt>Verified source checkpoint</dt><dd>{dateTime(source.capturedAt)}</dd></div>
-          <div><dt>Required base commit</dt><dd><code>{source.base}</code></dd></div>
-        </> : <div><dt>Verified source checkpoint</dt><dd>Unavailable</dd></div>}
-        {activityAfterCapture && <div><dt>Source coverage</dt><dd>Turn activity was recorded after this checkpoint.</dd></div>}
-        {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureLabel[sourceFailure.reason]}</dd></div>}
-        {workspaceFailure && <div><dt>Full checkpoint failure phase</dt><dd>{workspaceFailure.phase} · {checkpointFailureLabel[workspaceFailure.reason]}</dd></div>}
-      </dl>
-      {source && <DownloadSource key={`${conversation}:${source.sha256}`} token={token} conversation={conversation} source={source} />}
+      <div className="work-actions">
+        <Status tone="error">Recovery blocked</Status>
+        <p role="status">{sourceRestoreFailureLabel[failure]}</p>
+      </div>
+      <p className="connection-note">{sourceRestoreFailureNextStep[failure]}</p>
+      {download}
     </>
   )
 }
 
-const checkpointFailureLabel = { timeout: "Timed out", unavailable: "Unavailable", size_limit: "Size limit exceeded" }
+function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
+  if (!recovery) return null
+  const { source, sourceFailure, sourceRestoreFailure, workspaceFailure, activityAfterCapture, checkpointPending } = recovery
+  if (![source, sourceFailure, sourceRestoreFailure, workspaceFailure, activityAfterCapture, checkpointPending].some(Boolean)) return null
+  const download = source && (
+    <DownloadSource key={`${conversation}:${source.sha256}`} token={token} conversation={conversation} source={source} />
+  )
+  return (
+    <section aria-labelledby="recovery-heading">
+      <h3 id="recovery-heading">Workspace recovery</h3>
+      <dl className="inspection-grid">
+        <div>
+          <dt>Verified source checkpoint</dt>
+          <dd>
+            {source ? <time dateTime={new Date(source.capturedAt).toISOString()}>{dateTime(source.capturedAt)}</time>
+              : checkpointPending ? <Status tone="busy">Capturing checkpoint…</Status>
+              : "Unavailable"}
+          </dd>
+        </div>
+        {source && <div><dt>Required base commit</dt><dd><BaseCommit base={source.base} /></dd></div>}
+        {activityAfterCapture && <div><dt>Source coverage</dt><dd>Turn activity was recorded after this checkpoint.</dd></div>}
+        {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureText(sourceFailure)}</dd></div>}
+        {workspaceFailure && <div><dt>Full checkpoint failure</dt><dd>{checkpointFailureText(workspaceFailure)}</dd></div>}
+      </dl>
+      <RestoreFailure failure={sourceRestoreFailure} download={download} />
+    </section>
+  )
+}
 
 interface WorkPanelProps {
   token: string

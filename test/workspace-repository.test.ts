@@ -10,6 +10,8 @@ import { encryptBytes } from "../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { sourceCheckpointSHA256, WORKSPACE_SOURCE_RESTORE } from "../src/workspace-source-checkpoint"
+import { workspacePatchHeader } from "../src/workspace-patch"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 const PATH = "/workspace/repository"
@@ -36,6 +38,10 @@ function internal(instance: Conversation) {
 
 function put(instance: Conversation, value: unknown = selection) {
   return instance.fetch(new Request(`https://conversation${PATH}`, { method: "PUT", body: JSON.stringify(value) }))
+}
+
+function restoreFinalized(params: URLSearchParams): boolean {
+  return !params.has("part") || params.get("part") === "state" || params.get("final") === "1"
 }
 
 function installRuntime(instance: Conversation, options: { configureStatus?: number; receipt?: "missing" | "wrong-id" | "wrong-base"; initialized?: boolean; unexpectedReceipt?: WorkspaceRepositoryReceipt } = {}) {
@@ -80,7 +86,7 @@ function installRuntime(instance: Conversation, options: { configureStatus?: num
         if (url.pathname === "/checkpoint") return new Response(null, { status: 204 })
         if (url.pathname === "/restore") {
           restores.push(`${url.searchParams.get("part")}:${await request.text()}`)
-          initialized = true
+          initialized = restoreFinalized(url.searchParams)
           return Response.json({ ok: true })
         }
         if (url.pathname === "/seed-state") return Response.json({ ok: true })
@@ -290,6 +296,60 @@ describe("opt-in workspace repository API", () => {
       expect((await store.get()).workspaceRepository).toEqual(receipt)
       expect(runtime.materializations()).toBe(0)
       expect(runtime.prompts()).toBe(0)
+    })
+  })
+
+  it.each(["workspace-only", "split"])("keeps a %s restore cold until the required Git entries are reconciled", async archive => {
+    await runInDurableObject(env.CONVERSATION.getByName(`repository-source-restore-${archive}`), async (instance, state) => {
+      const { parts, receipt, store } = await seedBoundArchives(instance, state)
+      const manifest = (await store.get()).checkpointManifest
+      if (!manifest) throw new Error("Missing fixture checkpoint manifest")
+      const revision = { base: receipt.baseCommit, commit: "b".repeat(40), tree: "c".repeat(40) }
+      const bytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(receipt.repository, revision)))
+      const key = `workspaces/${state.id.toString()}/source-fixture`
+      await store.patch({ checkpointManifest: archive === "split" ? manifest : { ...manifest, state: undefined }, sourceCheckpoint: {
+        ...revision, key, bindingID: receipt.bindingID, capturedAt: Date.now(), bytes: bytes.length,
+        sha256: await sourceCheckpointSHA256(bytes), encrypted: true,
+      } })
+      const runtime = installRuntime(instance)
+      const counts = { created: 0, updated: 0, removed: 0, unchanged: 1 }
+      const responses = [
+        new Response(null, { status: 404 }), new Response(null, { status: 409 }),
+        Response.json({ status: "skipped", reason: "head_mismatch", ...counts }),
+        Response.json({ status: "reconciled" }), Response.json({ status: "reconciled", ...counts }),
+      ]
+      const getTcpPort = runtime.container.getTcpPort.bind(runtime.container)
+      runtime.container.getTcpPort = port => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        if (port !== 4001 || new URL(request.url).pathname !== WORKSPACE_SOURCE_RESTORE) return getTcpPort(port).fetch(request)
+        expect(new Uint8Array(await request.arrayBuffer())).toEqual(bytes)
+        const response = responses.shift()
+        if (!response) throw new Error("Unexpected source restore")
+        return response
+      } })
+
+      const expectBlocked = async (sourceRestoreFailure: string) => {
+        await expect(internal(instance).ensureReady()).rejects.toThrow("Workspace source recovery is blocked")
+        expect(runtimeCache(instance).ready).toBe(false)
+        expect(runtime.calls).not.toContain("4001 POST /start")
+        expect(runtime.configured).toHaveLength(0)
+        const turns = await instance.fetch(new Request("https://conversation/turns"))
+        expect(await turns.json()).toMatchObject({ sourceRecovery: { sourceRestoreFailure } })
+      }
+      await expectBlocked("unavailable")
+      expect(runtime.restores).toHaveLength(0)
+      const cryptoKey = await deriveWorkspaceKey(env.VAULT_MASTER_KEY ?? "", workspaceID(env))
+      await env.CHECKPOINTS.put(key, await encryptBytes(bytes, cryptoKey), { customMetadata: { encrypted: "1" } })
+      for (const failure of ["unavailable", "conflict", "head_mismatch", "unavailable"]) await expectBlocked(failure)
+      const expected = Array<string>(4).fill(`workspace:${parts.workspace}`)
+      expect(runtime.restores).toEqual(expected)
+      await internal(instance).ensureReady()
+      expected.push(`workspace:${parts.workspace}`)
+      if (archive === "split") expected.push(`state:${parts.state}`)
+      expect(runtime.restores).toEqual(expected)
+      expect(runtimeCache(instance).ready).toBe(true)
+      expect(responses).toHaveLength(0)
+      expect((await store.get()).sourceRestoreFailure).toBeUndefined()
     })
   })
 

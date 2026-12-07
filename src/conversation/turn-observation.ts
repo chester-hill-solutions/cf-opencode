@@ -183,3 +183,12 @@ function expectsProviderOutcome(state: ConversationState): boolean {
   if (state.closedTurn) return false
   return state.budgetReservation?.dispatched === true || OBSERVED_PHASES.has(state.phase ?? "idle")
 }
+
+export async function readStopObservation(storage: DurableObjectStorage, store: ConversationStore) {
+  const intent = await storage.get<{ sessionID: string; runStartedAt?: number; reservationID?: string; status: string; requestedAt: number }>("interruptIntent")
+  if (!intent) return null
+  const state = await store.get()
+  const current = intent.sessionID === state.sessionID && intent.runStartedAt === (state.runStartedAt ?? null)
+  return { ...intent, current, requested: true, observedStop: null,
+    settled: current && !state.budgetReservation && (state.phase === "idle" || state.phase === "queued") ? true : null }
+}

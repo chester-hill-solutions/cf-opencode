@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
+import { workspaceStatusTool } from "./workspace-status.ts"
 
 const TRIAGE_FILE = ".issue-triage/triage.json"
 const ISSUE_FILE = ".issue-triage/issue.json"
@@ -23,7 +24,7 @@ async function post(target: Target, path: string, body: unknown, timeout: number
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
   })
-  const value = await readBoundedJsonResponse(response, SHORT, 5_000).catch(() => undefined)
+  const value = await readBoundedJsonResponse(response, path === "workspace-status" ? 128 * 1024 : SHORT, 5_000).catch(() => undefined)
   return { status: response.status, body: value }
 }
 
@@ -99,6 +100,12 @@ async function publishAction(target: Target, input: { title?: string; body?: str
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
+    const { ABOITEAU_WORKSPACE_STATUS_ORIGIN: workspaceOrigin, ABOITEAU_WORKSPACE_STATUS_CONVERSATION: workspaceConversation,
+      ABOITEAU_WORKSPACE_STATUS_TOKEN: workspaceToken } = process.env
+    if (workspaceOrigin && workspaceConversation && workspaceToken) {
+      const workspaceTarget = { origin: workspaceOrigin, conversation: workspaceConversation, token: workspaceToken }
+      await ctx.tool.transform(tools => tools.add(workspaceStatusTool(body => post(workspaceTarget, "workspace-status", body, 25_000))))
+    }
     const { ABOITEAU_ORIGIN: origin, ABOITEAU_CONVERSATION: conversation, ABOITEAU_TOOL_TOKEN: token } = process.env
     if (!origin || !conversation || !token) return
     const root = ctx.location.directory

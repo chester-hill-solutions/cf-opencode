@@ -101,6 +101,9 @@ describe("ConversationCheckpoints publication fence", () => {
         expect(manual.status).toBe(200)
         const latest = (await store.get()).sourceCheckpoint
         if (!latest) throw new Error("Missing manual capture")
+        const restorable = await checkpoints.source.restorable()
+        expect(restorable?.source.sha256).toBe(sha256)
+        expect(restorable?.bytes).toEqual(bytes)
         const later = newTurn({ delivery: "queue", digest: "later-edit", state: "completed" })
         await store.beginTurn({ ...later, finishedAt: latest.capturedAt + 1 })
         captureStatus = 413

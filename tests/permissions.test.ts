@@ -1,5 +1,27 @@
 import { describe, expect, test } from "bun:test"
-import { buildPermissionRules, DENY_COMMANDS } from "../src/permissions"
+import {
+  buildPermissionRules,
+  DENY_COMMANDS,
+  type PermissionEffect,
+  type PermissionRule,
+} from "../src/permissions"
+// The installed runtime ships plain JS without declarations; using its own
+// whole-value glob keeps these tests honest instead of reimplementing it.
+// @ts-expect-error -- runtime dist has no type declarations
+import { match } from "../runtime/opencode/node_modules/@opencode/core/dist/util/wildcard.js"
+
+/** Evaluate rules exactly like OpenCode: last matching rule wins. */
+const verdict = (
+  rules: PermissionRule[],
+  action: string,
+  resource: string,
+): PermissionEffect | undefined => {
+  let effect: PermissionEffect | undefined
+  for (const rule of rules) {
+    if (rule.action === action && match(resource, rule.resource)) effect = rule.effect
+  }
+  return effect
+}
 
 describe("buildPermissionRules", () => {
   test("allows workspace edits and web access", () => {
@@ -118,46 +140,77 @@ describe("buildPermissionRules", () => {
   })
 
   test("resolves sample commands to the intended effect under last-match-wins", () => {
-    // Mirrors the upstream whole-value glob (`*` matches any characters,
-    // including `/`); the last matching rule for an action decides.
     const rules = buildPermissionRules(
       { allow: ["cat *", "git status *", "bun test *"], ask: ["git push *"], deny: ["sudo *"] },
       "/workspace",
       "/var/lib/aboiteau/state",
     )
-    const verdict = (action: string, resource: string): string | undefined => {
-      const glob = (pattern: string) =>
-        new RegExp(
-          `^${pattern
-            .split("*")
-            .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-            .join(".*")}$`,
-        )
-      const matches = (pattern: string) => {
-        if (glob(pattern).test(resource)) return true
-        // A shell pattern ending in " *" also matches the bare command.
-        if (pattern.endsWith(" *") && glob(pattern.slice(0, -2)).test(resource)) return true
-        return false
-      }
-      let effect: string | undefined
-      for (const rule of rules) {
-        if (rule.action === action && matches(rule.resource)) effect = rule.effect
-      }
-      return effect
+    expect(verdict(rules, "shell", "cat /workspace/foo.txt")).toBe("allow")
+    expect(verdict(rules, "shell", "git status --short")).toBe("allow")
+    expect(verdict(rules, "shell", "bun test tests")).toBe("allow")
+    expect(verdict(rules, "shell", "git push origin main")).toBe("ask")
+    expect(verdict(rules, "shell", "rm -rf /tmp/x")).toBe("deny")
+    expect(verdict(rules, "shell", "sudo ls")).toBe("deny")
+    expect(verdict(rules, "shell", "cat /var/lib/aboiteau/state/config/opencode.json")).toBe("deny")
+    expect(verdict(rules, "edit", "/workspace/a.txt")).toBe("allow")
+    expect(verdict(rules, "edit", "/etc/passwd")).toBe("ask")
+    expect(verdict(rules, "read", "/workspace/a.txt")).toBe("allow")
+    expect(verdict(rules, "read", "/etc/passwd")).toBe("ask")
+    expect(verdict(rules, "read", "/var/lib/aboiteau/state/config/opencode.json")).toBe("deny")
+    expect(verdict(rules, "webfetch", "https://example.com")).toBe("allow")
+    expect(verdict(rules, "webfetch", "http://169.254.169.254/latest")).toBe("deny")
+  })
+})
+
+describe("shell dotenv guardrail", () => {
+  const rules = buildPermissionRules(
+    {
+      allow: ["cat *", "head *", "tail *", "rg *", "bun test *"],
+      ask: ["git push *"],
+      deny: ["sudo *"],
+    },
+    "/workspace",
+    "/var/lib/aboiteau/state",
+  )
+
+  test("denies dotenv variants through allowlisted readers", () => {
+    for (const command of [
+      "cat .env",
+      "cat .env.local",
+      "head -n 5 .env.production",
+      "tail .env",
+      "rg marker .env",
+      "rg marker pkg/.env",
+    ]) {
+      expect(verdict(rules, "shell", command)).toBe("deny")
     }
-    expect(verdict("shell", "cat /workspace/foo.txt")).toBe("allow")
-    expect(verdict("shell", "git status --short")).toBe("allow")
-    expect(verdict("shell", "bun test tests")).toBe("allow")
-    expect(verdict("shell", "git push origin main")).toBe("ask")
-    expect(verdict("shell", "rm -rf /tmp/x")).toBe("deny")
-    expect(verdict("shell", "sudo ls")).toBe("deny")
-    expect(verdict("shell", "cat /var/lib/aboiteau/state/config/opencode.json")).toBe("deny")
-    expect(verdict("edit", "/workspace/a.txt")).toBe("allow")
-    expect(verdict("edit", "/etc/passwd")).toBe("ask")
-    expect(verdict("read", "/workspace/a.txt")).toBe("allow")
-    expect(verdict("read", "/etc/passwd")).toBe("ask")
-    expect(verdict("read", "/var/lib/aboiteau/state/config/opencode.json")).toBe("deny")
-    expect(verdict("webfetch", "https://example.com")).toBe("allow")
-    expect(verdict("webfetch", "http://169.254.169.254/latest")).toBe("deny")
+  })
+
+  test("denies dotenv in a compound command", () => {
+    expect(verdict(rules, "shell", "cat .env && echo leaked")).toBe("deny")
+  })
+
+  test("agrees with the read/edit dotenv denial", () => {
+    expect(verdict(rules, "read", "/workspace/.env")).toBe("deny")
+    expect(verdict(rules, "edit", "/workspace/pkg/.env.local")).toBe("deny")
+  })
+
+  test("keeps ordinary text files allowed", () => {
+    for (const command of ["cat README.md", "head -n 5 file", "rg marker src"]) {
+      expect(verdict(rules, "shell", command)).toBe("allow")
+    }
+  })
+
+  test("keeps the other hard denials ahead of allows", () => {
+    expect(verdict(rules, "shell", "cat /var/lib/aboiteau/state/config/opencode.json")).toBe("deny")
+    expect(verdict(rules, "shell", "curl http://169.254.169.254/latest")).toBe("deny")
+    expect(verdict(rules, "shell", "sudo ls")).toBe("deny")
+    expect(verdict(rules, "shell", "rm -rf /tmp/x")).toBe("deny")
+    expect(verdict(rules, "shell", "bun test tests")).toBe("allow")
+  })
+
+  test("a settings save cannot remove the dotenv denial", () => {
+    const withoutSettings = buildPermissionRules({ allow: ["cat *"], deny: [] })
+    expect(verdict(withoutSettings, "shell", "cat .env")).toBe("deny")
   })
 })

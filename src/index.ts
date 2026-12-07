@@ -31,6 +31,8 @@ import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
+import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
+import { workspaceConnectPage } from "./workspace-access-ingress"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -72,11 +74,16 @@ export default {
       return apiRoute(request, env, url, ctx)
     }
 
-    return handleSlackIngress(request, env, ctx, url)
+    return publicIngress(request, env, ctx, url)
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
+}
+
+function publicIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  return url.pathname.startsWith(`${WORKSPACE_CONNECT_PATH}/`)
+    ? workspaceConnectPage(request, env, url) : handleSlackIngress(request, env, ctx, url)
 }
 
 /** One configured conversation owns triage; an invalid override falls back rather than 500s. */
@@ -360,6 +367,10 @@ async function handleApi(
       return new Response(response.body, { status: response.status, headers: response.headers })
     }
     return Response.json({ error: "method not allowed" }, { status: 405 })
+  }
+
+  if (request.method === "POST" && `/${suffix.join("/")}` === WORKSPACE_ACCESS_MIGRATE_PATH) {
+    return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
   }
 
   if (suffix.length === 2 && suffix[0] === "runtime" && suffix[1] === "upgrade") {

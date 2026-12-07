@@ -68,7 +68,18 @@ export interface MessageRequest {
 
 export interface SlackEventRequest {
   eventID?: string
+  teamID?: string
   replyTs?: string
   appUrl?: string
   event: NonNullable<SlackEventEnvelope["event"]>
+}
+
+export interface SlackAccessRequester {
+  user: string
+  team: string
+  channel: string
+  origin: string
+  thread: string
+  workspaceURL?: string
+  retryWorkspace?: true
 }

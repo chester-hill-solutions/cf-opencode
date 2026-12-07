@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { durableUsageEvent } from "../src/usage"
+import { durableUsageEvent, reconcileUsageCost, UnknownUsagePriceError } from "../src/usage"
 
 const event = (overrides: Record<string, unknown> = {}) => ({
   id: "evt-1",
@@ -56,5 +56,40 @@ describe("durable usage events", () => {
     expect(() => durableUsageEvent(event({ durable: { seq: 0 } }), "ses_1")).toThrow()
     expect(() => durableUsageEvent(event({ data: { ...event().data, cost: Number.NaN } }), "ses_1")).toThrow()
     expect(() => durableUsageEvent(event(), "ses_other")).toThrow()
+  })
+
+  test("escalates a billable event without a price instead of dropping it", () => {
+    const data = { sessionID: "ses_1", assistantMessageID: "msg_1", tokens: { input: 10, output: 2 } }
+    const failed = event({ type: "session.step.failed", data })
+    expect(() => durableUsageEvent(failed, "ses_1")).toThrow(UnknownUsagePriceError)
+    const ended = event({ data: { ...event().data, cost: undefined } })
+    expect(() => durableUsageEvent(ended, "ses_1")).toThrow(UnknownUsagePriceError)
+  })
+
+  test("reconciles continuation calls as one exact cost and replay changes nothing", () => {
+    const parts = [0.25, 0.5, 0.125].map((cost, index) => {
+      const report = durableUsageEvent(
+        event({ id: "step-" + (index + 1), data: { ...event().data, cost } }), "ses_1")
+      if (!report) throw new Error("expected a durable usage report")
+      return { sourceID: report.sourceID, costUSD: report.costUSD }
+    })
+    expect(reconcileUsageCost(parts)).toEqual({ costUSD: 0.875, knownUSD: 0.875, unknownSourceIDs: [] })
+    expect(reconcileUsageCost([...parts, ...parts]))
+      .toEqual({ costUSD: 0.875, knownUSD: 0.875, unknownSourceIDs: [] })
+    // Replaying a lower amount for one durable call cannot lower the recorded cost.
+    expect(reconcileUsageCost([...parts, { sourceID: "step-2", costUSD: 0.4 }]).costUSD).toBe(0.875)
+  })
+
+  test("keeps an unpriced call unknown rather than treating it as zero", () => {
+    const parts = [
+      { sourceID: "step-1", costUSD: 0.25 },
+      { sourceID: "native:turn_1", costUSD: null },
+    ]
+    expect(reconcileUsageCost(parts))
+      .toEqual({ costUSD: null, knownUSD: 0.25, unknownSourceIDs: ["native:turn_1"] })
+    // Replay does not duplicate the unknown call; a later price fills it in.
+    expect(reconcileUsageCost([...parts, ...parts]).unknownSourceIDs).toEqual(["native:turn_1"])
+    expect(reconcileUsageCost([...parts, { sourceID: "native:turn_1", costUSD: 0.05 }]))
+      .toEqual({ costUSD: 0.3, knownUSD: 0.3, unknownSourceIDs: [] })
   })
 })
