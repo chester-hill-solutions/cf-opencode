@@ -245,12 +245,7 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
   const initial = await received.json<{ deliveries: IntakeDelivery[] }>()
   expect(initial.deliveries).toMatchObject([{ eventID, state: "pending" }])
 
-  if (initial.deliveries[0]?.attempts === 0) await runInDurableObject(mailbox, async (instance, state) => {
-    const pendingKey = `slack-intake:pending:${eventID}`
-    const pending = await state.storage.get<PendingIntake>(pendingKey)
-    if (pending) await state.storage.put(pendingKey, { ...pending, nextAt: 0 })
-    await instance.alarm()
-  })
+  if (initial.deliveries[0]?.attempts === 0) await runInDurableObject(mailbox, instance => instance.alarm())
   await vi.waitFor(() => {
     const received = diagnostics() as { dispatchReceipts?: string[] }
     expect(received.dispatchReceipts).toHaveLength(1)
@@ -280,9 +275,10 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
     expect(current.turnID).toBe(turnID)
     expect(current.turns).toContainEqual(expect.objectContaining({ id: turnID, state: "running" }))
   })
+  await settleMailbox(mailbox)
   await evictDurableObject(mailbox)
   expect(await sendOrdinary(eventID, true)).toBe(200)
-  await runInDurableObject(mailbox, instance => instance.alarm())
+  await settleMailbox(mailbox)
   const status = await mailbox.fetch(`https://settings/slack/intake?key=${encodeURIComponent(key)}`)
   expect(await status.json()).toMatchObject({ deliveries: [{ eventID, state: "unconfirmed", attempts: 2, reason: "dispatch-outcome-unknown" }] })
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
@@ -293,6 +289,29 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
     expect(current.turns).toContainEqual(expect.objectContaining({ id: turnID, state: "running" }))
   })
   return { mailbox, turnID }
+}
+
+/**
+ * Let the intake mailbox finish any delivery it armed for itself.
+ *
+ * A lost acknowledgement leaves the row pending with a backoff alarm, so an
+ * assertion right after a manual alarm can still read `attempts: 1, pending`.
+ * Poll the durable alarm instead: sleep while it is scheduled in the future,
+ * run it once it is due, and return when it is gone - which only happens after
+ * the row reached a terminal receipt. A claimed dispatch reserves the alarm far
+ * into the future, so it is allowed to finish before we touch anything.
+ */
+async function settleMailbox(mailbox: ReturnType<typeof env.SETTINGS.getByName>): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const alarm = await runInDurableObject(mailbox, (_instance, state) => state.storage.getAlarm())
+    if (alarm === null) return
+    if (alarm > Date.now()) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(50, alarm - Date.now())))
+      continue
+    }
+    await runInDurableObject(mailbox, instance => instance.alarm())
+  }
+  throw new Error("mailbox alarm did not settle")
 }
 
 async function deliverMailbox(mailbox: ReturnType<typeof env.SETTINGS.getByName>, eventID: string) {
