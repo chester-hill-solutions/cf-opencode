@@ -7,7 +7,7 @@ import type { ConversationImages } from "./images"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationLease } from "./lease"
 import type { HarnessSettings } from "../settings"
-import { AccountingPolicyError, ACCOUNTING_POLICY_ID, assertAccountingPolicy } from "../accounting-policy"
+import { AccountingPolicyError, ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
 import { accountStateKey, parseConversationKey } from "../tenancy"
 import { parseRuntimeUpgradePending, verifyRestoredRuntimeUpgrade, type RuntimeUpgradePending } from "../runtime-upgrade"
 import { logEvent } from "../log"
@@ -298,7 +298,7 @@ export class ConversationReadiness {
     // Verify effective OpenCode config before allowing any provider request.
     const port = await this.options.runtime.port(OPENCODE_PORT)
     const opencode = makeClient(portFetch(port))
-    assertAccountingPolicy(await opencode.config.get())
+    await verifyAccountingPolicy(opencode)
     if (upgradePending) {
       const targetImage = this.options.platform.container()?.images?.evented
       if (!targetImage || targetImage !== upgradePending.targetImage || this.options.runtime.imageVariant !== "evented") {

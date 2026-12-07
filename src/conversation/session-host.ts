@@ -1,4 +1,4 @@
-import { assertAccountingPolicy } from "../accounting-policy"
+import { verifyAccountingPolicy } from "../accounting-policy"
 import type { makeClient } from "../opencode"
 import type { ConversationState } from "../state"
 import type { EmbeddedNativeChecks } from "./turn-native-check"
@@ -40,7 +40,7 @@ export function sessionOperations(embedded: EmbeddedSessionHost | undefined, nat
   }
   const { harness } = embedded
   const use: UseSession = fn => harness.use(fn)
-  const verify = () => use(async client => assertAccountingPolicy(await client.config.get()))
+  const verify = () => use(async client => verifyAccountingPolicy(client))
   const prepare = async () => {
     await native.prepareWorkspaceRepository?.()
     await verify()
