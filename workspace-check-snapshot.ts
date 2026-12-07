@@ -150,7 +150,7 @@ export async function readWorkspaceCheckSnapshot(workspace: string, value: unkno
       const after = await readWorkspaceCheckHead(workspace, value)
       if (after.commit !== before.commit || after.tree !== before.tree) throw failure()
       const graph: WorkspaceCheckSnapshot = { schemaVersion: 1, ...before, objects }
-      const verified = await verifyWorkspaceCheckSnapshot(graph)
+      const verified = await verifyWorkspaceCheckSnapshot(graph, { regularFilesOnly: false })
       return { schemaVersion: 1 as const, mode: verified.mode, worktreeChanges: verified.worktreeChanges, workspaceRepository: verified.workspaceRepository, commit: verified.commit, tree: verified.tree, objects: verified.objects }
     }
     return await Promise.race([collect(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(failure()), 60_000) })])
@@ -183,7 +183,7 @@ export async function invokeWorkspaceCheckSnapshot(input: Input, agentCommand: (
     if (code !== 0) throw failure()
     const raw: unknown = JSON.parse(text)
     if (input.mode === "snapshot") {
-      const result = await verifyWorkspaceCheckSnapshot(raw)
+      const result = await verifyWorkspaceCheckSnapshot(raw, { regularFilesOnly: false })
       if (!sameReceipt(result.workspaceRepository, receipt) || result.commit !== input.commit) throw failure()
       return result
     }

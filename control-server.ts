@@ -75,9 +75,10 @@ import { parseWorkspaceRevision } from "./src/workspace-revision"
 import { parseCommitRequest } from "./src/workspace-commit"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
-import { invokeWorkspacePatch, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
-import { invokeWorkspaceSourceCapture, WorkspaceSourceCaptureTimeout } from "./workspace-source-checkpoint"
-import { WORKSPACE_SOURCE_CHECKPOINT } from "./src/workspace-source-checkpoint"
+import { invokeWorkspacePatch, readPatchBytes, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
+import { invokeWorkspaceSourceCapture, invokeWorkspaceSourceRestore, WorkspaceSourceCaptureTimeout } from "./workspace-source-checkpoint"
+import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, WORKSPACE_SOURCE_RESTORE } from "./src/workspace-source-checkpoint"
+import { WorkspaceCompositeError } from "./workspace-composite"
 import { parseWorkspacePatchRevision } from "./src/workspace-patch"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
 import { createLifecycleGate, stopChild } from "./control-lifecycle"
@@ -275,6 +276,7 @@ const workspaceDeliveryRoutes = new Map([
   ["/workspace/review/patch", workspacePatchRoute],
   ["/workspace/sync", workspaceSyncRoute],
   [WORKSPACE_SOURCE_CHECKPOINT, workspaceSourceCheckpointRoute],
+  [WORKSPACE_SOURCE_RESTORE, workspaceSourceRestoreRoute],
 ])
 
 async function workspaceSourceCheckpointRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {
@@ -294,6 +296,29 @@ async function workspaceSourceCheckpointRoute(request: Request, host: WorkspaceR
     if (error instanceof WorkspacePatchStale || error instanceof WorkspaceRepositoryConflictError) return new Response(null, { status: 409, headers })
     return new Response(null, { status: 503, headers })
   }
+}
+
+/**
+ * Reconcile Git-owned entries after the Stow (regular-file) side of a restore.
+ * The body is the verified source patch; Stow never receives a symlink.
+ */
+function workspaceSourceRestoreRoute(request: Request): Promise<Response> {
+  const headers = { "cache-control": "no-store" }
+  if (request.method !== "POST") return Promise.resolve(new Response(null, { status: 405, headers: { ...headers, allow: "POST" } }))
+  return enqueueLifecycle(async () => {
+    try {
+      request.signal.throwIfAborted()
+      if (!request.body) return new Response(null, { status: 400, headers })
+      const patch = await readPatchBytes(request.body, SOURCE_PATCH_LIMIT)
+      if (patch.byteLength === 0) return new Response(null, { status: 400, headers })
+      return Response.json(await invokeWorkspaceSourceRestore({ workspace: WORKSPACE }, patch, asAgentCommand), { headers })
+    } catch (error) {
+      if (error instanceof WorkspaceCompositeError) return new Response(null, { status: 409, headers })
+      if (error instanceof WorkspacePatchSizeLimit) return new Response(null, { status: 413, headers })
+      if (error instanceof WorkspaceSourceCaptureTimeout) return new Response(null, { status: 504, headers })
+      return new Response(null, { status: 503, headers })
+    }
+  })
 }
 
 function workspaceSyncRoute(request: Request, host: WorkspaceRepositoryHost): Promise<Response> {

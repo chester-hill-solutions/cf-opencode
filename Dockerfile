@@ -80,6 +80,7 @@ COPY workspace-sync.ts ./workspace-sync.ts
 COPY workspace-check-snapshot.ts ./workspace-check-snapshot.ts
 COPY workspace-patch.ts ./workspace-patch.ts
 COPY workspace-source-checkpoint.ts ./workspace-source-checkpoint.ts
+COPY workspace-composite.ts ./workspace-composite.ts
 COPY runtime/opencode/package.json runtime/opencode/bun.lock ./runtime/opencode/
 # Install and prune in one layer: a later RUN cannot shrink an earlier layer, and
 # Bun hardlinks node_modules to its install cache. Removing the cache here leaves

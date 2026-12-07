@@ -261,7 +261,7 @@ export class ConversationWorkspaceChecks {
   }
 
   private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string) {
-    const source = await verifyWorkspaceCheckSnapshot(await readJSON(body, LEGACY_SOURCE_BYTES))
+    const source = await verifyWorkspaceCheckSnapshot(await readJSON(body, LEGACY_SOURCE_BYTES), { regularFilesOnly: false })
     this.matchSource(intent, source)
     if (digest !== source.snapshotSHA256) throw new Error("source digest mismatch")
     return source
@@ -391,7 +391,7 @@ export class ConversationWorkspaceChecks {
     const before = await this.embeddedHead(intent.binding)
     this.assertOwnerHead(before, owner, intent)
     const snapshot = await within(source.snapshot(owner.revisionID, intent.binding), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
-    const verified = await verifyWorkspaceCheckSnapshot(snapshot)
+    const verified = await verifyWorkspaceCheckSnapshot(snapshot, { regularFilesOnly: false })
     if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(intent.binding) || verified.commit !== intent.commitOID || verified.tree !== before.tree) {
       throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
     }
@@ -418,7 +418,7 @@ export class ConversationWorkspaceChecks {
     await this.assertActiveTurn(owner, binding)
     const [initialHead, snapshot] = await Promise.all([this.embeddedHead(binding), within(source.snapshot(owner.revisionID, binding), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
     this.checkEmbeddedHead(initialHead, owner, request)
-    const verified = await verifyWorkspaceCheckSnapshot(snapshot)
+    const verified = await verifyWorkspaceCheckSnapshot(snapshot, { regularFilesOnly: false })
     if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(binding) || verified.commit !== request.commitOID || verified.tree !== initialHead.tree) {
       throw new CheckError(409, "WORKSPACE_CHECK_SOURCE_CONFLICT")
     }
@@ -480,7 +480,7 @@ export class ConversationWorkspaceChecks {
 
   private async storeLegacy(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey) {
     let source: VerifiedWorkspaceCheckSnapshot
-    try { source = await verifyWorkspaceCheckSnapshot(await readJSON(response.body, LEGACY_SOURCE_BYTES)) }
+    try { source = await verifyWorkspaceCheckSnapshot(await readJSON(response.body, LEGACY_SOURCE_BYTES), { regularFilesOnly: false }) }
     catch (error) {
       if (error instanceof CheckError) throw error
       throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
