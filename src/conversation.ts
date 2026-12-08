@@ -42,7 +42,7 @@ import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
 import { workspaceCheckDispatcherServices } from "./conversation/workspace-check-registration"
-import { isWorkspaceCheckPath, slackWorkspaceReviewCommands, workspaceCheckRequest } from "./conversation/workspace-review"
+import { isWorkspaceCheckPath, slackWorkspaceReviewCommands, workspaceCheckRequest, workspaceReviewChecks } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
 import type { Env } from "./env"
@@ -860,11 +860,11 @@ export class Conversation extends DurableObject<Env> {
   /** Push the bound branch and open a draft pull request; never during a turn. */
   private async workspacePublish(request: Request): Promise<Response> {
     return workspacePublishRoute(request, {
-      state: () => this.store.get(), storage: this.ctx.storage,
-      withLock: (task) => this.admissions.withLock(task),
+      state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task),
       idle: async () => request.headers.get("x-aboiteau-agent-publish") === "1" || !await this.workspaceSyncBlocked(),
       useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init),
       reviewHead: (binding) => this.workspaceChecks.reviewHead(binding),
+      reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher),
       token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now(),
     })
   }

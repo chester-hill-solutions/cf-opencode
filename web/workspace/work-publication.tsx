@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react"
-import { Button, Field, FieldLabel, Input, LinkButton } from "@aboiteau/ui"
+import { Button, Field, FieldLabel, Input, LinkButton, Status } from "@aboiteau/ui"
 import type { PublicationReceipt } from "../../src/workspace-publication-contract"
 import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
@@ -17,7 +17,7 @@ interface PublicationSource {
 
 type Observation = Awaited<ReturnType<typeof readPublicationStatus>>
 type PublishMode = "new" | "local" | "server"
-const unavailable: Observation = { selection: null, pending: null, publication: null }
+const unavailable: Observation = { selection: null, pending: null, publication: null, evidence: null }
 
 function savedPublication({ scope, conversation }: PublicationSource) {
   try { return { attempt: readPublicationAttempt(scope, conversation), error: "" } }
@@ -56,7 +56,7 @@ function usePublicationStatus(token: string, conversation: string, version: numb
   }
 }
 
-function PublicationResult({ publication }: { publication: PublicationReceipt }) {
+function PublicationResult({ publication, evidence }: { publication: PublicationReceipt; evidence: Observation["evidence"] }) {
   const label = publication.pullRequest.draft ? "Draft pull request" : "Pull request"
   return (
     <div className="work-summary-status" role="status">
@@ -64,6 +64,12 @@ function PublicationResult({ publication }: { publication: PublicationReceipt })
       <LinkButton size="sm" variant="outline" href={publication.pullRequest.url}>
         {label} #{publication.pullRequest.number}
       </LinkButton>
+      {evidence?.state === "delivered" && evidence.commentURL && (
+        <LinkButton size="sm" variant="outline" href={evidence.commentURL}>Review evidence</LinkButton>
+      )}
+      {evidence && evidence.state !== "delivered" && (
+        <Status>{evidence.state === "failed" ? "Review evidence not delivered" : "Review evidence pending"}</Status>
+      )}
     </div>
   )
 }
@@ -118,8 +124,8 @@ function usePublish(source: PublicationSource, version: number) {
 
   async function send(attempt: PublicationAttempt, mode: PublishMode) {
     try {
-      const publication = await publishWork(token, conversation, attempt, mode === "server")
-      update((current) => ({ ...current, selection: null, pending: null, publication }))
+      const { publication, evidence } = await publishWork(token, conversation, attempt, mode === "server")
+      update((current) => ({ ...current, selection: null, pending: null, publication, evidence }))
       finishLocal(publication)
     } catch (cause) {
       if (definitivePublicationRefusal(cause)) {
@@ -227,7 +233,7 @@ export function WorkPublication({ review, version, slackConnected, ...source }: 
   return (
     <div className="review-sync work-publication">
       <h3 ref={heading} tabIndex={-1}>Publication</h3>
-      {current.publication && <PublicationResult publication={current.publication} />}
+      {current.publication && <PublicationResult publication={current.publication} evidence={current.evidence} />}
       <PublicationControls review={review} current={current} state={state} slackConnected={slackConnected} onFinished={() => heading.current?.focus()} />
       <PublicationFeedback review={review} state={state} />
     </div>

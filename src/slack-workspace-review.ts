@@ -2,6 +2,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import { PUBLICATION_COMMIT, type PublicationReceipt } from "./workspace-publication-contract"
 import { WORKSPACE_UUID } from "./workspace-profile"
 import type { SlackWorkspaceReview, WorkspaceReview, WorkspaceReviewCheck } from "./workspace-review"
+import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 
 const MAX_CHECK_DETAILS = 6
 const RUN_IN_WORK = "Open Review in Work for details. Publication requires a separate `!publish` request."
@@ -42,7 +43,19 @@ function frozenPublication(status: "Pending" | "Stale", request: ReviewRequest, 
   return `${status} publication ${code(requestID, 36)} · frozen commit ${code(commit, 64)}, tree ${code(tree, 64)}. ${next}`
 }
 
-function retainedPublication(receipt: PublicationReceipt, repository: string): string {
+function evidenceSuffix(evidence: ReviewEvidenceSummary | null | undefined, repository: string, number: number): string {
+  if (!evidence) return ""
+  if (evidence.state === "failed") return " Review evidence for this commit was not delivered; retry publication to deliver it."
+  if (evidence.state === "pending") return " Review evidence for this commit is pending."
+  const prefix = `${repository}/issues/${number}#issuecomment-`
+  const url = evidence.commentURL
+  if (url && url.toLowerCase().startsWith(prefix.toLowerCase()) && /^\d+$/.test(url.slice(prefix.length))) {
+    return ` Review evidence for this commit: <${url}|GitHub evidence>.`
+  }
+  return " Review evidence is recorded for this commit."
+}
+
+function retainedPublication(receipt: PublicationReceipt, repository: string, evidence?: ReviewEvidenceSummary | null): string {
   const { draft, number, url } = receipt.pullRequest
   const expected = `${repository}/pull/${number}`
   if (!repository.startsWith("https://github.com/") || receipt.repository !== repository || !Number.isSafeInteger(number) || number < 1 ||
@@ -50,7 +63,7 @@ function retainedPublication(receipt: PublicationReceipt, repository: string): s
     return "The retained publication could not be verified against this bound repository."
   }
   const label = draft ? "Draft PR" : "PR"
-  return `Retained publication for commit ${code(receipt.commit, 64)} · <${expected}|${label} #${number}>.`
+  return `Retained publication for commit ${code(receipt.commit, 64)} · <${expected}|${label} #${number}>.${evidenceSuffix(evidence, repository, number)}`
 }
 
 function publicationLines(publication: PublicationReview | null, repository: BoundRepository): string[] {
@@ -58,8 +71,15 @@ function publicationLines(publication: PublicationReview | null, repository: Bou
   const lines: string[] = []
   if (publication.pending) lines.push(frozenPublication("Pending", publication.pending, repository))
   if (publication.stale) lines.push(frozenPublication("Stale", publication.stale, repository))
-  if (publication.publication) lines.push(retainedPublication(publication.publication, repository.repository))
+  if (publication.publication) lines.push(retainedPublication(publication.publication, repository.repository, publication.evidence))
   return lines.length ? lines : ["No retained publication for this binding."]
+}
+
+function unpublishedHeadLine(head: WorkspaceReview["head"], publication: PublicationReview | null): string[] {
+  if (!head || !publication?.publication) return []
+  return head.commit === publication.publication.commit
+    ? []
+    : ["Observed head differs from the published commit; no evidence is attached to the observed head yet."]
 }
 
 export function formatSlackWorkspaceReview({ review, publication }: SlackWorkspaceReview): string {
@@ -78,6 +98,7 @@ export function formatSlackWorkspaceReview({ review, publication }: SlackWorkspa
   } else lines.push("Warm checkout or committed head is unavailable. Current revision checks are unverified.")
 
   lines.push(...checkLines(review), ...publicationLines(publication, repository))
+  lines.push(...unpublishedHeadLine(head, publication))
   lines.push("Coverage · working-tree edits are unverified, baseline checks were not run, and test/config impact and acceptance criteria were not evaluated.")
   lines.push(RUN_IN_WORK)
   const text = lines.join("\n")

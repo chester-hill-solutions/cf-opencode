@@ -1,6 +1,7 @@
 import type { WorkspaceCheckLocalReceipt } from "./workspace-check"
 import type { WorkspaceRepositoryBinding } from "./workspace-repository"
 import type { PublicationReceipt } from "./workspace-publication-contract"
+import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
 
 export interface WorkspaceReviewHead {
@@ -41,6 +42,7 @@ interface ReviewPublicationRequest {
 export interface WorkspacePublicationReview {
   pending: ReviewPublicationRequest | null
   publication: PublicationReceipt | null
+  evidence?: ReviewEvidenceSummary | null
   stale: ReviewPublicationRequest | null
 }
 

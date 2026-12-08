@@ -1,0 +1,285 @@
+import { describe, expect, test } from "bun:test"
+import {
+  composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord,
+  reviewEvidenceMarker, summarizeReviewEvidence, type ReviewEvidenceCheck,
+} from "../src/workspace-review-evidence"
+import { upsertPullRequestComment, WorkspacePublicationError } from "../src/workspace-publication"
+
+const originalFetch = globalThis.fetch
+const requestID = "11111111-1111-4111-8111-111111111111"
+const checkRequestID = "22222222-2222-4222-8222-222222222222"
+const base = "a".repeat(40)
+const commit = "b".repeat(40)
+const tree = "c".repeat(40)
+const repository = "https://github.com/chester-hill-solutions/callcaster"
+const token = `gho_${"a".repeat(36)}`
+const marker = reviewEvidenceMarker(requestID, commit)
+
+function evidenceCheck(overrides: Partial<ReviewEvidenceCheck> = {}): ReviewEvidenceCheck {
+  return {
+    requestID: checkRequestID,
+    argv: ["bun", "test", "test/example.test.ts"],
+    status: "completed",
+    outcome: "passed",
+    exitCode: 0,
+    finishedAt: 1700000001000,
+    provenance: "local_operator",
+    cleanup: "confirmed",
+    ...overrides,
+  }
+}
+
+function composed(overrides: Partial<Parameters<typeof composeReviewEvidence>[0]> = {}) {
+  return composeReviewEvidence({
+    requestID, repository, branch: "aboiteau/task", baseBranch: "master", base, commit, tree,
+    pullRequest: { number: 5, url: `${repository}/pull/5`, draft: true },
+    publishedAt: 1700000000000, checksState: "available", checks: [evidenceCheck()], now: 1700000000000,
+    ...overrides,
+  })
+}
+
+async function failure(promise: Promise<unknown>): Promise<WorkspacePublicationError> {
+  try { await promise } catch (error) {
+    if (error instanceof WorkspacePublicationError) return error
+    throw error
+  }
+  throw new Error("Expected the operation to fail.")
+}
+
+describe("review evidence marker and record", () => {
+  test("binds the marker to the publication request and exact commit", () => {
+    expect(marker).toBe(`<!-- aboiteau-review-evidence:${requestID}:${commit} -->`)
+    expect(() => reviewEvidenceMarker("not-a-uuid", commit)).toThrow(WorkspacePublicationError)
+    expect(() => reviewEvidenceMarker(requestID, "short")).toThrow(WorkspacePublicationError)
+  })
+
+  test("round-trips a composed record and refuses malformed retained records", () => {
+    const record = composed()
+    expect(parseReviewEvidenceRecord(JSON.parse(JSON.stringify(record)))).toEqual(record)
+    const missing = { ...record } as unknown as Record<string, unknown>
+    delete missing.tree
+    const bad: unknown[] = [
+      missing,
+      { ...record, extra: true },
+      { ...record, delivery: "done" },
+      { ...record, checksState: "partial" },
+      { ...record, commentURL: "http://example.com/comment" },
+      { ...record, attempts: 10001 },
+      { ...record, checks: Array.from({ length: 65 }, () => evidenceCheck()) },
+      { ...record, checks: [evidenceCheck({ argv: [] })] },
+      { ...record, checks: [evidenceCheck({ outcome: "green" as never })] },
+      { ...record, checks: [{ ...evidenceCheck(), commit }] },
+    ]
+    for (const value of bad) {
+      expect(() => parseReviewEvidenceRecord(value)).toThrow(WorkspacePublicationError)
+    }
+  })
+
+  test("summarizes delivery without exposing an undelivered comment URL", () => {
+    const delivered = parseReviewEvidenceRecord({
+      ...composed(), delivery: "delivered", commentID: 41,
+      commentURL: `${repository}/issues/5#issuecomment-41`, attempts: 1,
+    })
+    expect(summarizeReviewEvidence(delivered)).toEqual({
+      state: "delivered", commit, tree, commentURL: `${repository}/issues/5#issuecomment-41`,
+    })
+    const failed = parseReviewEvidenceRecord({ ...delivered, delivery: "failed" })
+    expect(summarizeReviewEvidence(failed).commentURL).toBeNull()
+  })
+})
+
+describe("review evidence comment formatting", () => {
+  test("binds base, commit, tree and pull request links at the exact revision", () => {
+    const body = formatReviewEvidenceComment(composed())
+    expect(body.split("\n")[0]).toBe(marker)
+    for (const value of [base, commit, tree, requestID, `[#5](${repository}/pull/5)`,
+      `[Files changed](${repository}/pull/5/files)`, "2023-11-14T22:13:20.000Z"]) {
+      expect(body).toContain(value)
+    }
+  })
+
+  test("reports matched checks with provenance and escapes table-breaking argv", () => {
+    const body = formatReviewEvidenceComment(composed({
+      checks: [evidenceCheck({ argv: ["bun", "test", "a|b", "x`y"], outcome: "failed", exitCode: 1 })],
+    }))
+    expect(body).toContain("a\\|b")
+    expect(body).toContain("x'y")
+    expect(body).toContain("| passed |".replace("passed", "failed"))
+    expect(body).toContain("local checker")
+    expect(body).toContain("confirmed")
+  })
+
+  test("reports a check without a result as its recorded status", () => {
+    const body = formatReviewEvidenceComment(composed({
+      checks: [evidenceCheck({ status: "queued", outcome: null, exitCode: null, finishedAt: null,
+        provenance: null, cleanup: null })],
+    }))
+    expect(body).toContain("| queued | — | not recorded | unknown | unrecorded |")
+  })
+
+  test("states unverified revisions plainly instead of implying a pass", () => {
+    const none = formatReviewEvidenceComment(composed({ checks: [] }))
+    expect(none).toContain("No retained check matches this commit and tree.")
+    const unavailable = formatReviewEvidenceComment(composed({ checksState: "unavailable" }))
+    expect(unavailable).toContain("Retained check records were unavailable")
+    expect(unavailable).not.toContain("test/example.test.ts")
+  })
+
+  test("bounds long check lists in the rendered body", () => {
+    const many = Array.from({ length: 25 }, (_, index) => evidenceCheck({
+      argv: ["bun", "test", `${"x".repeat(200)}-${index}`],
+    }))
+    const body = formatReviewEvidenceComment(composed({ checks: many }))
+    expect(body).toContain("5 more retained checks are listed in Work.")
+    expect(body.length).toBeLessThanOrEqual(12000)
+  })
+})
+
+interface FakeComment { id: number; body: string }
+
+interface CommentFixtureOptions {
+  linkNextPages?: boolean
+  failListStatus?: number
+  failWriteStatus?: number
+  badListUrl?: boolean
+}
+
+interface CommentFixtureState {
+  comments: FakeComment[]
+  options: CommentFixtureOptions
+  nextID: number
+}
+
+function renderFixtureComment(state: CommentFixtureState, comment: FakeComment) {
+  return {
+    id: comment.id,
+    html_url: state.options.badListUrl
+      ? `https://github.com/other/repo/issues/5#issuecomment-${comment.id}`
+      : `${repository}/issues/5#issuecomment-${comment.id}`,
+    body: comment.body,
+  }
+}
+
+async function serveCommentList(state: CommentFixtureState, url: URL): Promise<Response> {
+  if (state.options.failListStatus) return Response.json({ message: "down" }, { status: state.options.failListStatus })
+  const page = Number(url.searchParams.get("page") ?? "1")
+  const items = state.options.linkNextPages
+    ? (page === 1 ? state.comments.slice(0, 1) : state.comments.slice(1))
+    : state.comments
+  const headers = state.options.linkNextPages && page < 2
+    ? { link: `<https://api.github.com/next>; rel="next"` }
+    : undefined
+  return Response.json(items.map((comment) => renderFixtureComment(state, comment)), { headers })
+}
+
+async function serveCommentCreate(state: CommentFixtureState, payload: { body: string } | undefined): Promise<Response> {
+  if (state.options.failWriteStatus) return Response.json({ message: "no" }, { status: state.options.failWriteStatus })
+  if (!payload) throw new Error("Missing comment body")
+  const created = { id: ++state.nextID, body: payload.body }
+  state.comments.push(created)
+  return Response.json({
+    id: created.id, html_url: `${repository}/issues/5#issuecomment-${created.id}`, body: created.body,
+  }, { status: 201 })
+}
+
+async function serveCommentPatch(state: CommentFixtureState, id: string, payload: { body: string } | undefined): Promise<Response> {
+  if (state.options.failWriteStatus) return Response.json({ message: "no" }, { status: state.options.failWriteStatus })
+  const found = state.comments.find((comment) => comment.id === Number(id))
+  if (!found || !payload) throw new Error("Missing comment to patch")
+  found.body = payload.body
+  return Response.json({
+    id: found.id, html_url: `${repository}/issues/5#issuecomment-${found.id}`, body: found.body,
+  })
+}
+
+async function serveFixtureRequest(state: CommentFixtureState, request: Request, url: URL, payload: { body: string } | undefined): Promise<Response> {
+  if (request.method === "GET" && url.pathname.endsWith("/issues/5/comments")) return serveCommentList(state, url)
+  if (request.method === "POST" && url.pathname.endsWith("/issues/5/comments")) return serveCommentCreate(state, payload)
+  const patch = /\/issues\/comments\/(\d+)$/.exec(url.pathname)
+  if (request.method === "PATCH" && patch?.[1]) return serveCommentPatch(state, patch[1], payload)
+  return Response.json({ message: "unexpected" }, { status: 404 })
+}
+
+function commentFixture(existing: FakeComment[] = [], options: CommentFixtureOptions = {}) {
+  const state: CommentFixtureState = { comments: existing.map((comment) => ({ ...comment })), options, nextID: 900 }
+  const calls: { method: string; path: string }[] = []
+  const fetcher = async (target: Request | string | URL, init?: RequestInit): Promise<Response> => {
+    const request = target instanceof Request ? target : new Request(String(target), init)
+    const url = new URL(request.url)
+    expect(url.origin).toBe("https://api.github.com")
+    expect(request.headers.get("authorization")).toBe(`Bearer ${token}`)
+    calls.push({ method: request.method, path: `${url.pathname}${url.search}` })
+    const payload = init?.body ? JSON.parse(String(init.body)) as { body: string } : undefined
+    return serveFixtureRequest(state, request, url, payload)
+  }
+  return { comments: state.comments, calls, fetcher: Object.assign(fetcher, { preconnect: originalFetch.preconnect }) }
+}
+function upsert(fetcher: (target: Request | string | URL, init?: RequestInit) => Promise<Response>, body = `${marker}\nnew evidence`) {
+  return upsertPullRequestComment({ repository, pullNumber: 5, token, marker, body, fetcher: fetcher as typeof fetch })
+}
+
+describe("pull request evidence upsert", () => {
+  test("creates one marked comment when none exists", async () => {
+    const fixture = commentFixture()
+    const result = await upsert(fixture.fetcher)
+    expect(result).toEqual({ id: 901, url: `${repository}/issues/5#issuecomment-901` })
+    expect(fixture.comments).toHaveLength(1)
+    expect(fixture.calls.map((call) => call.method)).toEqual(["GET", "POST"])
+  })
+
+  test("updates the marked comment in place and leaves other comments alone", async () => {
+    const fixture = commentFixture([
+      { id: 41, body: `${marker}\nold evidence` },
+      { id: 42, body: "a human note" },
+    ])
+    const result = await upsert(fixture.fetcher)
+    expect(result.id).toBe(41)
+    expect(fixture.comments).toEqual([
+      { id: 41, body: `${marker}\nnew evidence` },
+      { id: 42, body: "a human note" },
+    ])
+    expect(fixture.calls.map((call) => call.method)).toEqual(["GET", "PATCH"])
+  })
+
+  test("appends a new comment when only unmarked comments exist", async () => {
+    const fixture = commentFixture([{ id: 7, body: "a human note" }])
+    await upsert(fixture.fetcher)
+    expect(fixture.comments.map((comment) => comment.id)).toEqual([7, 901])
+  })
+
+  test("finds the marked comment across listing pages", async () => {
+    const fixture = commentFixture([
+      { id: 7, body: "a human note" },
+      { id: 41, body: `${marker}\nold evidence` },
+    ], { linkNextPages: true })
+    const result = await upsert(fixture.fetcher)
+    expect(result.id).toBe(41)
+    expect(fixture.calls.some((call) => call.path.includes("page=2"))).toBe(true)
+  })
+
+  test("fails closed on page overflow, listing and write failures, and foreign URLs", async () => {
+    const overflow = async (): Promise<Response> => Response.json([], {
+      headers: { link: `<https://api.github.com/next>; rel="next"` },
+    })
+    expect((await failure(upsert(overflow))).message).toContain("page limit")
+    expect((await failure(upsert(commentFixture([], { failListStatus: 502 }).fetcher))).message)
+      .toContain("comment lookup failed (502)")
+    expect((await failure(upsert(commentFixture([], { failWriteStatus: 422 }).fetcher))).message)
+      .toContain("comment write failed (422)")
+    const foreign = commentFixture([{ id: 41, body: marker }], { badListUrl: true })
+    expect((await failure(upsert(foreign.fetcher))).message).toContain("unexpected comment")
+  })
+
+  test("rejects invalid references before calling GitHub", async () => {
+    const fixture = commentFixture()
+    for (const input of [
+      { pullNumber: 0, marker, body: "evidence" },
+      { pullNumber: 5, marker: "", body: "evidence" },
+      { pullNumber: 5, marker, body: "" },
+    ]) {
+      const error = await failure(upsertPullRequestComment({ repository, token, fetcher: fixture.fetcher, ...input }))
+      expect(error.code).toBe("INVALID_PUBLICATION")
+    }
+    expect(fixture.calls).toEqual([])
+  })
+})

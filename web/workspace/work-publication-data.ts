@@ -1,4 +1,5 @@
-import { parsePublicationReceipt, PUBLICATION_UUID, type PublicationReceipt } from "../../src/workspace-publication-contract"
+import { parsePublicationReceipt, PUBLICATION_COMMIT, PUBLICATION_UUID, type PublicationReceipt } from "../../src/workspace-publication-contract"
+import type { ReviewEvidenceSummary } from "../../src/workspace-review-evidence"
 import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import { api, ApiError } from "../shared/api"
@@ -13,6 +14,26 @@ interface PublicationStatus {
   selection: WorkspaceRevisionSelection | null
   pending: PublicationAttempt | null
   publication: PublicationReceipt | null
+  evidence: ReviewEvidenceSummary | null
+}
+
+function evidenceUrl(value: unknown): string | null {
+  return typeof value === "string" && /^https:\/\/github\.com\/\S+$/.test(value) ? value : null
+}
+
+function evidenceRevision(commit: unknown, tree: unknown): { commit: string; tree: string } {
+  if (typeof commit !== "string" || !PUBLICATION_COMMIT.test(commit) ||
+      typeof tree !== "string" || !PUBLICATION_COMMIT.test(tree)) {
+    throw new Error("Publication evidence revision could not be read.")
+  }
+  return { commit, tree }
+}
+
+function parseEvidenceSummary(value: unknown): ReviewEvidenceSummary {
+  const { state, commit, tree, commentURL } = record(value)
+  if (state !== "pending" && state !== "delivered" && state !== "failed") throw new Error("Publication evidence could not be read.")
+  const revision = evidenceRevision(commit, tree)
+  return { state, ...revision, commentURL: state === "delivered" ? evidenceUrl(commentURL) : null }
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -32,11 +53,12 @@ function publicationPath(key: string): string {
 
 export async function readPublicationStatus(token: string, key: string, controller: AbortSignal): Promise<PublicationStatus> {
   const signal = AbortSignal.any([controller, AbortSignal.timeout(35_000)])
-  const { selection, pending, publication } = record(await api<unknown>(token, publicationPath(key), { signal }))
+  const { selection, pending, publication, evidence } = record(await api<unknown>(token, publicationPath(key), { signal }))
   return {
     selection: selection === null ? null : parseWorkspaceRevision(selection),
     pending: pending === null ? null : parseAttempt(pending),
     publication: publication === null ? null : parsePublicationReceipt(publication),
+    evidence: evidence === undefined || evidence === null ? null : parseEvidenceSummary(evidence),
   }
 }
 
@@ -47,7 +69,11 @@ export async function publishWork(token: string, key: string, attempt: Publicati
   if (publication.requestID !== attempt.requestID || publication.commit !== attempt.revision.commit) {
     throw new Error("The publication receipt does not match this request.")
   }
-  return publication
+  const evidence = response.evidence === undefined || response.evidence === null ? null : parseEvidenceSummary(response.evidence)
+  if (evidence && (evidence.commit !== attempt.revision.commit || evidence.tree !== attempt.revision.tree)) {
+    throw new Error("The publication evidence does not match this request.")
+  }
+  return { publication, evidence }
 }
 
 export function reviewedPublicationSelection(review: WorkspaceReview, selection: WorkspaceRevisionSelection | null | undefined) {
