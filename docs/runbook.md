@@ -73,8 +73,16 @@ Use the timestamp of the thread's first message in a Slack channel with a
 allowlists. In Work, reopen **Daily runs** in that conversation and choose
 **Verify thread**. The check uses the installed bot to confirm the configured
 workspace and exact root permalink. The result applies to the current Work
-scope and rule revision. It verifies metadata only, and all scheduled output
-continues to be retained in Work. [Slack installation identity](https://docs.slack.dev/reference/methods/auth.test/) ·
+scope and rule revision. It verifies metadata only, creates no posts, runs or
+holds, and all output continues to be retained in Work. To deliver results,
+tick **Deliver run results in Slack** when saving the schedule: the save
+re-resolves the configured destination behind the same scope and URL fence,
+and each delivery re-verifies the thread before posting one notice (result,
+or the blocked/skipped reason with its next step). A delivery that cannot
+be verified or posted is recorded on the run receipt in Work; the Work
+result is retained either way. Read-only `!review` in Slack threads is
+active in channels named by `SLACK_ALLOWED_CHANNELS`; `!publish`, `!repo`
+and `!check` remain limited to the configured check channel. [Slack installation identity](https://docs.slack.dev/reference/methods/auth.test/) ·
 [Exact message permalink](https://docs.slack.dev/reference/methods/chat.getPermalink/).
 
 ### Why the deploy command is still wrangler

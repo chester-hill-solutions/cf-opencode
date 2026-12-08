@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { newTurn, turnDigest, type TurnRecord } from "../turns"
+import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
 import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
@@ -12,6 +12,7 @@ import type { WorkspaceProfile } from "../workspace-profile"
 import { resolveSlackDestination, verifySlackRoot, type SlackDestinationBindings } from "../slack-automation-destination"
 import { SLACK_DESTINATION_VERIFY_PATH, slackDestinationExpectation, type SlackAutomationDestination, type SlackDestinationExpectation } from "../slack-automation-destination-contract"
 import { readBoundedJsonResponse } from "../http-json"
+import { formatAutomationSlackDelivery } from "../automation-delivery"
 
 const STORAGE_KEY = "conversationAutomation"
 const RECEIPT_LIMIT = 200
@@ -27,12 +28,15 @@ export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_un
 
 interface RunReceipt extends AutomationRun {
   requestID?: string
+  deliveryText?: string
+  deliveryAttempts?: number
 }
 
 interface StoredAutomation {
   rule: DailyScheduleRule
   scope: AutomationScope
   processedThrough?: string
+  slackDestination?: SlackAutomationDestination
   runs: RunReceipt[]
 }
 
@@ -45,6 +49,9 @@ interface AutomationOptions {
     token: () => Promise<string | undefined>
   }
   slackDestination?: () => SlackDestinationBindings
+  postSlack?: (channelID: string, rootTs: string, text: string) => Promise<void>
+  scheduleDelivery?: (at: number) => Promise<void>
+  turnOutcome?: (turnID: string) => Promise<"terminal" | "active" | "missing">
   enqueueOwned: (text: string, turn: TurnRecord, automation: AutomationQueueOwner) => Promise<QueueAdmissionOutcome>
   queuedRunIDs?: () => Promise<readonly string[]>
   schedule: (at: number, fence: AutomationWakeFence) => Promise<void>
@@ -62,6 +69,8 @@ const saveSchema = z.strictObject({
   timeZone: z.string().min(1),
   enabled: z.boolean(),
   missedRunPolicy: z.enum(["skip", "catch-up-once"]).optional(),
+  slackDelivery: z.boolean().optional(),
+  expectedSlackDestinationURL: z.string().max(512).nullable().optional(),
 })
 const runSchema = z.strictObject({ requestID: uuidSchema })
 const previewSchema = z.strictObject({ localTime: saveSchema.shape.localTime, timeZone: saveSchema.shape.timeZone })
@@ -108,10 +117,10 @@ function bounded(runs: RunReceipt[], queuedRunIDs: readonly string[] = []): RunR
   return [...runs.filter((run) => !liveIDs.has(run.runID)).slice(-RECEIPT_LIMIT), ...live]
 }
 
-function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | undefined, now: number): DailyScheduleRule {
-  const unchanged = prior !== undefined && savedSettings(input) === JSON.stringify([
+function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | undefined, now: number, destinationURL: string | null): DailyScheduleRule {
+  const unchanged = prior !== undefined && savedSettings(input, destinationURL) === JSON.stringify([
     prior.scope.profileID, prior.scope.bindingID, prior.rule.task, prior.rule.localTime, prior.rule.timeZone,
-    prior.rule.enabled, prior.rule.missedRunPolicy,
+    prior.rule.enabled, prior.rule.missedRunPolicy, prior.slackDestination?.url ?? null,
   ])
   return parseDailyScheduleRule({
     schemaVersion: 1,
@@ -126,9 +135,9 @@ function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | 
   })
 }
 
-function savedSettings(input: z.infer<typeof saveSchema>): string {
+function savedSettings(input: z.infer<typeof saveSchema>, destinationURL: string | null): string {
   return JSON.stringify([input.expectedProfileID, input.expectedBindingID, input.task, input.localTime,
-    input.timeZone, input.enabled, input.missedRunPolicy ?? "skip"])
+    input.timeZone, input.enabled, input.missedRunPolicy ?? "skip", destinationURL])
 }
 
 function publicRun(run: RunReceipt): AutomationRun {
@@ -143,7 +152,13 @@ function publicRun(run: RunReceipt): AutomationRun {
     status: run.status,
     ...(run.turnID ? { turnID: run.turnID } : {}),
     ...(run.reason ? { reason: run.reason } : {}),
+    ...(run.slackDelivery ? { slackDelivery: run.slackDelivery } : {}),
+    ...(run.slackDeliveryReason ? { slackDeliveryReason: run.slackDeliveryReason } : {}),
   }
+}
+
+function pendingDelivery(run: RunReceipt, stored: StoredAutomation): RunReceipt {
+  return stored.slackDestination ? { ...run, slackDelivery: "pending" } : run
 }
 
 function fence(rule: DailyScheduleRule): AutomationWakeFence {
@@ -198,6 +213,7 @@ function matchesDestinationFence(
 }
 
 export class ConversationAutomations {
+  private delivering = false
   constructor(private readonly options: AutomationOptions) {}
 
   async fetch(request: Request): Promise<Response> {
@@ -279,10 +295,126 @@ export class ConversationAutomations {
     const current = stored.runs[index]
     if (!current) return
     if (current.status !== "queued") return
-    stored.runs[index] = { ...current, status: "blocked", reason }
+    stored.runs[index] = { ...current, status: "blocked", reason,
+      ...(stored.slackDestination ? { slackDelivery: "pending" as const } : {}) }
     await this.options.storage.put(STORAGE_KEY, stored)
+    if (stored.slackDestination) await this.options.scheduleDelivery?.(this.now())
   }
 
+  /** Settlement hook: retain the public reply for the receipt's one Slack notice. */
+  async noteTurnSettled(turnID: string | undefined, text: string): Promise<void> {
+    if (!turnID || !text) return
+    const updated = await this.updateRunWhere(
+      (run) => run.turnID === turnID && run.slackDelivery === "pending" && !run.deliveryText,
+      (run) => ({ ...run, deliveryText: text.slice(0, 12000) }),
+    )
+    if (updated) await this.options.scheduleDelivery?.(this.now())
+  }
+
+  /** One serialized receipt update; the mutate callback returning undefined leaves the receipt unchanged. */
+  private async updateRunWhere(
+    matches: (run: RunReceipt) => boolean,
+    mutate: (run: RunReceipt) => RunReceipt | undefined,
+  ): Promise<boolean> {
+    let updated = false
+    await this.options.storage.transaction(async (txn) => {
+      const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
+      const index = stored?.runs.findIndex(matches) ?? -1
+      if (!stored || index < 0) return
+      const current = stored.runs[index]
+      if (!current) return
+      const next = mutate(current)
+      if (!next) return
+      stored.runs[index] = next
+      await txn.put(STORAGE_KEY, stored)
+      updated = true
+    })
+    return updated
+  }
+
+  async nextDeliveryAt(): Promise<number | undefined> {
+    const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+    return stored?.runs.some((run) => run.slackDelivery === "pending") ? this.now() : undefined
+  }
+
+  /** Post each pending receipt once; re-verifies the destination before posting. */
+  async deliverPending(): Promise<void> {
+    if (this.delivering || !this.options.postSlack) return
+    this.delivering = true
+    try {
+      const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+      if (!stored?.slackDestination) return
+      const verified = new Map<string, boolean>()
+      let chain = Promise.resolve()
+      for (const run of stored.runs.filter((item) => item.slackDelivery === "pending")) {
+        chain = chain.then(() => this.deliverRun(stored, run, verified))
+      }
+      await chain
+    } finally { this.delivering = false }
+  }
+
+  private async deliverRun(stored: StoredAutomation, run: RunReceipt, verified: Map<string, boolean>): Promise<void> {
+    const ready = await this.deliveryTextIfReady(run)
+    const post = this.options.postSlack
+    const destination = stored.slackDestination
+    if (!ready.ready || !post || !destination) return
+    const verdict = await this.destinationVerdict(stored, destination, verified)
+    if (verdict !== "ok") { await this.markDelivery(run.runID, "blocked", verdict); return }
+    try {
+      await post(destination.channelID, destination.rootTs, formatAutomationSlackDelivery(run, ready.text))
+      await this.markDelivery(run.runID, "delivered")
+    } catch {
+      await this.recordDeliveryFailure(run.runID)
+    }
+  }
+
+  private async deliveryTextIfReady(run: RunReceipt): Promise<{ ready: true; text?: string } | { ready: false }> {
+    if (run.status !== "queued" || run.deliveryText) return { ready: true, text: run.deliveryText }
+    const outcome = run.turnID ? await this.options.turnOutcome?.(run.turnID) : "missing"
+    if (outcome === "active" || (outcome === undefined && run.turnID)) {
+      await this.options.scheduleDelivery?.(this.now() + 30000)
+      return { ready: false }
+    }
+    return { ready: true }
+  }
+
+  private async destinationVerdict(
+    stored: StoredAutomation, destination: SlackAutomationDestination, verified: Map<string, boolean>,
+  ): Promise<"ok" | "scope_changed" | "slack_unverified"> {
+    const current = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+    if (current?.slackDestination?.url !== destination.url) return "scope_changed"
+    const scope = await this.options.scope()
+    const configured = resolveSlackDestination(this.options.slackDestination?.(), scope)
+    if (!configured || configured.view.url !== destination.url || !sameAutomationScope(scope, stored.scope)) return "scope_changed"
+    let ok = verified.get(destination.url)
+    if (ok === undefined) {
+      ok = await verifySlackRoot(configured.target, configured.token, configured.botUserID, new AbortController().signal).catch(() => false)
+      verified.set(destination.url, ok)
+    }
+    return ok ? "ok" : "slack_unverified"
+  }
+
+  private async markDelivery(runID: string, slackDelivery: "delivered" | "blocked", reason?: string): Promise<void> {
+    await this.updateRunWhere(
+      (run) => run.runID === runID && run.slackDelivery === "pending",
+      (run) => ({ ...run, slackDelivery, ...(reason ? { slackDeliveryReason: reason } : {}) }),
+    )
+  }
+
+  private async recordDeliveryFailure(runID: string): Promise<void> {
+    let exhausted = false
+    const updated = await this.updateRunWhere(
+      (run) => run.runID === runID && run.slackDelivery === "pending",
+      (run) => {
+        const attempts = (run.deliveryAttempts ?? 0) + 1
+        exhausted = attempts >= 10
+        return exhausted
+          ? { ...run, deliveryAttempts: attempts, slackDelivery: "blocked", slackDeliveryReason: "delivery_failed" }
+          : { ...run, deliveryAttempts: attempts }
+      },
+    )
+    if (updated && !exhausted) await this.options.scheduleDelivery?.(this.now() + 60000)
+  }
   private destinationView(scope: AutomationScope | null) {
     return resolveSlackDestination(this.options.slackDestination?.(), scope)?.view
   }
@@ -292,7 +424,7 @@ export class ConversationAutomations {
     if (!stored) {
       const scope = await this.options.scope()
       const destination = this.destinationView(scope)
-      return response({ rule: null, scope, nextRun: null, runs: [], ...(destination ? { slackDestination: destination } : {}) })
+      return response({ rule: null, scope, nextRun: null, runs: [], slackDelivery: false, ...(destination ? { slackDestination: destination } : {}) })
     }
     const target = this.destinationView(stored.scope)
     const destination = target && sameAutomationScope(stored.scope, await this.options.scope()) ? target : undefined
@@ -337,6 +469,7 @@ export class ConversationAutomations {
       scope: stored.scope,
       nextRun: plan?.due ?? (plan?.next ? { ...plan.next, disposition: "scheduled" } : null),
       ...(destination ? { slackDestination: destination } : {}),
+      slackDelivery: Boolean(stored.slackDestination),
       runs: [...stored.runs].sort((left, right) => right.at - left.at).map(publicRun),
     }
     return response(status)
@@ -357,29 +490,47 @@ export class ConversationAutomations {
   private async prepareSave(input: z.infer<typeof saveSchema>): Promise<Response | { rule: DailyScheduleRule; stored: StoredAutomation }> {
     const prepared = await this.prepareRule(input)
     if (prepared instanceof Response) return prepared
-    const { currentScope, prior, rule } = prepared
+    const { currentScope, prior, rule, slackDestination } = prepared
     const stored: StoredAutomation = { rule, scope: currentScope, ...(prior?.processedThrough ? { processedThrough: prior.processedThrough } : {}),
+      ...(slackDestination ? { slackDestination } : {}),
       runs: bounded(prior?.runs ?? [], await this.options.queuedRunIDs?.() ?? []) }
     return { rule, stored }
   }
 
+  private saveFenceError(input: z.infer<typeof saveSchema>, currentScope: AutomationScope, prior: StoredAutomation | undefined): Response | undefined {
+    const expected: AutomationScope = { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }
+    if (!sameAutomationScope(expected, currentScope)) return response({ error: "The active workspace scope changed." }, 409)
+    if ((prior?.rule.revision ?? null) !== input.expectedRevision) return response({ error: "The automation revision is stale." }, 409)
+    return undefined
+  }
+
+  private savedSlackDestination(input: z.infer<typeof saveSchema>, scope: AutomationScope): SlackAutomationDestination | Response | undefined {
+    if (!input.slackDelivery) return undefined
+    const configured = resolveSlackDestination(this.options.slackDestination?.(), scope)
+    if (!configured) return response({ error: "Slack delivery is not configured for this workspace." }, 404)
+    if (input.expectedSlackDestinationURL !== configured.view.url) return response({ error: "The Slack destination changed. Refresh and try again." }, 409)
+    return configured.view
+  }
   private async prepareRule(input: z.infer<typeof saveSchema>): Promise<Response | {
     currentScope: AutomationScope
     prior: StoredAutomation | undefined
     rule: DailyScheduleRule
+    slackDestination?: SlackAutomationDestination
   }> {
     const currentScope = await this.options.scope()
-    const expected: AutomationScope = { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }
-    if (!currentScope || !sameAutomationScope(expected, currentScope)) return response({ error: "The active workspace scope changed." }, 409)
+    if (!currentScope) return response({ error: "The active workspace scope changed." }, 409)
     const prior = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
-    if ((prior?.rule.revision ?? null) !== input.expectedRevision) return response({ error: "The automation revision is stale." }, 409)
+    const fenceError = this.saveFenceError(input, currentScope, prior)
+    if (fenceError) return fenceError
+    const slackDestination = this.savedSlackDestination(input, currentScope)
+    if (slackDestination instanceof Response) return slackDestination
     let rule: DailyScheduleRule
     try {
-      rule = savedRule(input, prior, this.now())
+      rule = savedRule(input, prior, this.now(), slackDestination?.url ?? null)
     } catch {
       return response({ error: "Invalid automation schedule or time zone." }, 400)
     }
-    return { currentScope, prior, rule }
+    return { currentScope, prior, rule, slackDestination }
   }
 
   private async runNow(requestID: string): Promise<Response> {
@@ -399,13 +550,17 @@ export class ConversationAutomations {
     const at = this.now()
     const runID = crypto.randomUUID()
     if (!sameAutomationScope(stored.scope, await this.options.scope())) {
-      return { runID, requestID, at, trigger: "manual", ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
-        localDate: null, dueAt: null, status: "blocked", reason: "scope_changed" }
+      const blocked = pendingDelivery({ runID, requestID, at, trigger: "manual", ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
+        localDate: null, dueAt: null, status: "blocked", reason: "scope_changed" }, stored)
+      if (blocked.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)
+      return blocked
     }
     const turn = await this.queuedTurn(stored.rule.task, at)
     const outcome = await this.options.enqueueOwned(stored.rule.task, turn, { runID, scope: stored.scope })
-    return receiptForAdmission({ outcome, turn, runID, requestID, trigger: "manual", rule: stored.rule,
-      localDate: null, dueAt: null, at })
+    const receipt = pendingDelivery(receiptForAdmission({ outcome, turn, runID, requestID, trigger: "manual", rule: stored.rule,
+      localDate: null, dueAt: null, at }), stored)
+    if (receipt.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)
+    return receipt
   }
 
   private async queuedTurn(task: string, acceptedAt: number): Promise<TurnRecord> {
@@ -415,16 +570,23 @@ export class ConversationAutomations {
 
   private scheduledReceipt(input: { stored: StoredAutomation; localDate: string; dueAt: number; at: number;
     status: RunReceipt["status"]; reason: string }): RunReceipt {
-    return { runID: crypto.randomUUID(), trigger: "scheduled", ruleID: input.stored.rule.ruleID,
+    return pendingDelivery({ runID: crypto.randomUUID(), trigger: "scheduled", ruleID: input.stored.rule.ruleID,
       ruleRevision: input.stored.rule.revision, localDate: input.localDate, dueAt: input.dueAt,
-      status: input.status, reason: input.reason, at: input.at }
+      status: input.status, reason: input.reason, at: input.at }, input.stored)
   }
 
+  private wakeCurrent(stored: StoredAutomation, wake: Partial<AutomationWakeFence>): boolean {
+    const current = fence(stored.rule)
+    return wake.automationRuleID === current.automationRuleID && wake.automationRevision === current.automationRevision
+  }
+
+  private async scheduleReceiptDelivery(receipt: RunReceipt, at: number): Promise<void> {
+    if (receipt.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)
+  }
   private async processWake(txn: DurableObjectTransaction, wake: Partial<AutomationWakeFence>): Promise<void> {
     const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
     if (!stored) return
-    const currentFence = fence(stored.rule)
-    if (wake.automationRuleID !== currentFence.automationRuleID || wake.automationRevision !== currentFence.automationRevision) {
+    if (!this.wakeCurrent(stored, wake)) {
       await this.arm(stored)
       return
     }
@@ -437,6 +599,7 @@ export class ConversationAutomations {
     stored.processedThrough = occurrence.localDate
     stored.runs = bounded([...stored.runs, receipt], await this.options.queuedRunIDs?.() ?? [])
     await txn.put(STORAGE_KEY, stored)
+    await this.scheduleReceiptDelivery(receipt, now)
     const after = planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough })
     await this.arm(stored, after.next?.dueAt)
   }
@@ -457,8 +620,8 @@ export class ConversationAutomations {
     const runID = crypto.randomUUID()
     const turn = await this.queuedTurn(stored.rule.task, now)
     const outcome = await this.options.enqueueOwned(stored.rule.task, turn, { runID, scope: stored.scope })
-    return receiptForAdmission({ outcome, turn, runID, trigger: "scheduled", rule: stored.rule,
-      localDate: occurrence.localDate, dueAt: occurrence.dueAt, at: now })
+    return pendingDelivery(receiptForAdmission({ outcome, turn, runID, trigger: "scheduled", rule: stored.rule,
+      localDate: occurrence.localDate, dueAt: occurrence.dueAt, at: now }), stored)
   }
 
   private async arm(stored: StoredAutomation, at?: number): Promise<void> {
@@ -470,4 +633,35 @@ export class ConversationAutomations {
   }
 
   private now(): number { return (this.options.now ?? Date.now)() }
+}
+
+export interface AutomationWiringDeps {
+  storage: DurableObjectStorage
+  env: SlackDestinationBindings["env"]
+  key: string | undefined
+  withLock: AutomationOptions["withLock"]
+  scope: AutomationOptions["scope"]
+  binding: AutomationOptions["review"]["binding"]
+  token: AutomationOptions["review"]["token"]
+  enqueueOwned: AutomationOptions["enqueueOwned"]
+  schedule: AutomationOptions["schedule"]
+  cancel: AutomationOptions["cancel"]
+  queuedRunIDs: NonNullable<AutomationOptions["queuedRunIDs"]>
+  scheduleDelivery: NonNullable<AutomationOptions["scheduleDelivery"]>
+  postSlack: NonNullable<AutomationOptions["postSlack"]>
+  turns: () => Promise<readonly TurnRecord[]>
+}
+
+export function createConversationAutomations(deps: AutomationWiringDeps): ConversationAutomations {
+  return new ConversationAutomations({
+    storage: deps.storage, withLock: deps.withLock, scope: deps.scope,
+    slackDestination: () => ({ key: deps.key, env: deps.env }),
+    review: { binding: deps.binding, token: deps.token },
+    enqueueOwned: deps.enqueueOwned, schedule: deps.schedule, cancel: deps.cancel,
+    queuedRunIDs: deps.queuedRunIDs, scheduleDelivery: deps.scheduleDelivery, postSlack: deps.postSlack,
+    turnOutcome: async (turnID) => {
+      const turn = (await deps.turns()).find((item) => item.id === turnID)
+      return turn ? (isTerminalTurn(turn.state) ? "terminal" : "active") : "missing"
+    },
+  })
 }

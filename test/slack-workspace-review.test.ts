@@ -27,9 +27,9 @@ const binding: WorkspaceRepositoryReceipt = {
 type PostedReview = { channel: string; thread: string | undefined; text: string }
 type SlackTarget = { channel: string; ts: string; user: string }
 
-async function send(eventID: string, target: Partial<SlackTarget> = {}, retry = false) {
+async function send(eventID: string, target: Partial<SlackTarget> = {}, retry = false, text = "<@UBOT> !review") {
   const request = await signedSlackEvent({
-    type: "app_mention", channel_type: "channel", channel, ts: thread, user, ...target, text: "<@UBOT> !review",
+    type: "app_mention", channel_type: "channel", channel, ts: thread, user, ...target, text,
   }, { eventID })
   if (retry) request.headers.set("x-slack-retry-num", "1")
   const context = createExecutionContext()
@@ -177,4 +177,32 @@ it("keeps the bound review private to the authorized channel and thread", async 
   expect(replies).toHaveLength(2)
   expect(replies.every(reply => !reply.text.includes(repository) && !reply.text.includes(commit))).toBe(true)
   expect(headReads).toEqual([])
+})
+
+it("activates read-only review on an allowlisted channel without the check channel, while publish stays unavailable", async () => {
+  const replies = captureReplies()
+  const { conversation, headReads } = await bindThread()
+  await runInDurableObject(conversation, instance => {
+    const bindings = Reflect.get(instance, "env")
+    Reflect.set(bindings, "CHECK_SLACK_CHANNEL_ID", undefined)
+    Reflect.set(bindings, "SLACK_ALLOWED_CHANNELS", channel)
+  })
+  await send("Ev-review-allowlisted")
+  await deliver("Ev-review-allowlisted")
+  const review = await observedReply(replies, channel, thread)
+  expect(review).toContain(repository)
+  expect(review).toContain(commit)
+  await send("Ev-publish-allowlisted", {}, false, "<@UBOT> !publish status")
+  await deliver("Ev-publish-allowlisted")
+  await vi.waitFor(() => expect(replies).toHaveLength(2), { timeout: 2_000 })
+  expect(replies[1]?.text).toContain("Publishing is unavailable here")
+  expect(headReads).toEqual(["/workspace/checks/head"])
+  await runInDurableObject(conversation, instance => {
+    Reflect.set(Reflect.get(instance, "env"), "SLACK_ALLOWED_CHANNELS", undefined)
+  })
+  await send("Ev-review-not-allowlisted")
+  await deliver("Ev-review-not-allowlisted")
+  await vi.waitFor(() => expect(replies).toHaveLength(3), { timeout: 2_000 })
+  expect(replies[2]?.text).toContain("Workspace review is unavailable here")
+  expect(replies[2]?.text).not.toContain(repository)
 })

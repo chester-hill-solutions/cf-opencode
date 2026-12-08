@@ -9,6 +9,8 @@ export interface AutomationUpdate extends AutomationDraft {
   expectedProfileID: string
   expectedBindingID: string | null
   enabled: boolean
+  slackDelivery?: boolean
+  expectedSlackDestinationURL?: string | null
 }
 
 export interface AutomationRun {
@@ -22,6 +24,8 @@ export interface AutomationRun {
   status: "queued" | "skipped" | "blocked"
   turnID?: string
   reason?: string
+  slackDelivery?: "pending" | "delivered" | "blocked"
+  slackDeliveryReason?: string
 }
 
 export interface AutomationStatus {
@@ -30,4 +34,5 @@ export interface AutomationStatus {
   nextRun: (DailyOccurrence & { disposition: "scheduled" | "due" | "catch-up" | "missed" }) | null
   runs: AutomationRun[]
   slackDestination?: SlackAutomationDestination
+  slackDelivery: boolean
 }

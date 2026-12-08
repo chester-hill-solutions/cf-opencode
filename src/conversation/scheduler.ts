@@ -35,6 +35,7 @@ export interface ConversationSchedulerOptions {
   }
   replyWake?(): Promise<number | undefined>
   automationWake?(): Promise<{ at: number; automationRuleID: string; automationRevision: number } | undefined>
+  automationDeliveryWake?(): Promise<number | undefined>
   githubReviewWake?(): Promise<number | undefined>
 }
 
@@ -123,12 +124,17 @@ export class ConversationScheduler {
     })
   }
 
+  private async restoreReplyWakes(): Promise<void> {
+    const replyAt = await this.options.replyWake?.()
+    if (replyAt !== undefined && !await this.options.storage.get<boolean>("lifecycleJobsSealed") && !this.capability.has("reply:deliver")) await this.schedule("reply:deliver", Math.max(Date.now(), replyAt))
+    const deliveryAt = await this.options.automationDeliveryWake?.()
+    if (deliveryAt !== undefined && !await this.options.storage.get<boolean>("lifecycleJobsSealed") && !this.capability.has("reply:deliver")) await this.schedule("reply:deliver", Math.max(Date.now(), deliveryAt))
+  }
   private async installLegacyAlarmBootstrap(): Promise<void> {
     await this.epoch()
     if (!await this.options.storage.get<boolean>("lifecycleJobsSealed")) await this.restoreAutomationWake(await this.epoch(), "automation-startup-recovery")
     if (!await this.options.storage.get<boolean>("lifecycleJobsSealed")) await this.restoreGithubReviewWake(await this.epoch(), "github-review-startup-recovery")
-    const replyAt = await this.options.replyWake?.()
-    if (replyAt !== undefined && !await this.options.storage.get<boolean>("lifecycleJobsSealed") && !this.capability.has("reply:deliver")) await this.schedule("reply:deliver", Math.max(Date.now(), replyAt))
+    await this.restoreReplyWakes()
     await this.options.storage.transaction(async (txn) => {
       const migration = await txn.get<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY)
       if (!migration || migration.version !== 1 || migration.dueAt === null ||

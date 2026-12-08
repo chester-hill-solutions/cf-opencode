@@ -91,6 +91,12 @@ function listed(csv: string | undefined, value: string | undefined): boolean {
   return value !== undefined && entries.includes(value)
 }
 
+/** Explicit channel allowlist membership; an unset list activates nothing. */
+export function slackChannelAllowlisted(allowedChannels: string | undefined, channelId: string | undefined): boolean {
+  if (allowedChannels === undefined) return false
+  return listed(allowedChannels, channelId)
+}
+
 export function slackActorVerdict(check: SlackActorCheck): SlackActorVerdict {
   if (!listed(check.allowedTeams, check.teamId)) return "deny_team"
   if (!listed(check.allowedUsers, check.userId)) return "deny_user"

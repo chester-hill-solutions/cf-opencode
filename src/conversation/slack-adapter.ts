@@ -64,6 +64,7 @@ export interface ConversationSlackAdapterOptions {
   controls: { steer(text: string): Promise<string>; stop(followUp?: string, target?: SlackTarget): Promise<DeliveryControlResult> }
   workspaceCommands?: {
     enabled?(target: SlackTarget): boolean
+    reviewEnabled?(target: SlackTarget): boolean
     workspace?: SlackWorkspaceCommandServices["workspace"]
     repository: SlackWorkspaceCommandServices["repository"]
     review?: SlackWorkspaceCommandServices["review"]
@@ -96,9 +97,8 @@ export class ConversationSlackAdapter {
   constructor(private readonly options: ConversationSlackAdapterOptions) {}
 
   async handleControl(text: string, input: SlackEventRequest, target: SlackTarget): Promise<void> {
-    const workspace = this.options.workspaceCommands
-    const workspaceEnabled = workspace && (!workspace.enabled || workspace.enabled(target))
     const eventID = input.eventID ?? `slack:${target.channel}:${input.event.ts}`
+    const workspaceServices = this.workspaceServices(target, eventID, input.eventID)
     const memory = this.options.memory
     await handleSlackCommand(text, {
       getState: async () => {
@@ -126,17 +126,7 @@ export class ConversationSlackAdapter {
       usageText: () => this.usageText(),
       reply: (message) => this.postChunked(target.channel, message, target.replyTs),
       setupUrl: input.appUrl ? `${new URL(input.appUrl).origin}/onboarding/` : "the web app's /onboarding/ page",
-      ...(workspaceEnabled ? { workspace: {
-        ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
-        discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
-        repository: workspace.repository,
-        review: workspace.review,
-        publish: workspace.publish,
-        publishStatus: workspace.publishStatus,
-        publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
-        check: (argv: string[]) => workspace.check(argv, target, input.eventID),
-        checks: () => workspace.checks(target),
-      } } : {}),
+      ...(workspaceServices ? { workspace: workspaceServices } : {}),
       ...(memory ? { memory: {
         context: () => memory.context(input.event.user),
         remember: (scope, text) => memory.remember(scope, text, input.event.user),
@@ -145,6 +135,42 @@ export class ConversationSlackAdapter {
     })
   }
 
+  /** Full workspace controls stay on the check channel; read-only review also activates on allowlisted channels. */
+  private workspaceServices(target: SlackTarget, eventID: string, rawEventID: string | undefined): SlackWorkspaceCommandServices | undefined {
+    const workspace = this.options.workspaceCommands
+    if (!workspace) return undefined
+    const full = !workspace.enabled || workspace.enabled(target)
+    if (full) return this.fullWorkspaceServices(workspace, target, eventID, rawEventID)
+    if (workspace.reviewEnabled?.(target) && workspace.review) return this.reviewOnlyWorkspaceServices(workspace)
+    return undefined
+  }
+
+  private fullWorkspaceServices(
+    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>, target: SlackTarget, eventID: string, rawEventID: string | undefined,
+  ): SlackWorkspaceCommandServices {
+    return {
+      ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
+      discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
+      repository: workspace.repository,
+      review: workspace.review,
+      ...(workspace.publish ? { publish: workspace.publish } : {}),
+      ...(workspace.publishStatus ? { publishStatus: workspace.publishStatus } : {}),
+      publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
+      check: (argv: string[]) => workspace.check(argv, target, rawEventID),
+      checks: () => workspace.checks(target),
+    }
+  }
+
+  private reviewOnlyWorkspaceServices(
+    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>,
+  ): SlackWorkspaceCommandServices {
+    return {
+      repository: async () => new Response("Workspace controls are limited here.", { status: 501 }),
+      review: workspace.review,
+      check: async () => "Checks run in the configured check channel. No check was requested.",
+      checks: async () => "Checks are listed in the configured check channel.",
+    }
+  }
   async checkImageModel(sessionID: string): Promise<ImageModelCheck> {
     const models = (await this.options.withClient(
       (client) => client.model.list({ location: { directory: "/workspace" } }), false,

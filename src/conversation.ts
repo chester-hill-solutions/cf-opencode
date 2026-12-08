@@ -77,7 +77,8 @@ import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
-import { ConversationAutomations, isAutomationRead, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope } from "./conversation/automations"
+import { createConversationAutomations, isAutomationRead, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
+import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
 import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
@@ -405,15 +406,14 @@ export class Conversation extends DurableObject<Env> {
       startStream: sessionID => this.turnExecution.startStream(sessionID),
       waitUntil: (promise) => ctx.waitUntil(promise),
     })
-    this.automations = new ConversationAutomations({
-      storage: ctx.storage, withLock: (task) => this.admissions.withLock(task),
-      scope: () => this.automationScope(), slackDestination: () => ({ key: this.key, env }),
-      review: { binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(env, GITHUB_TOKEN_KEY) },
+    this.automations = createConversationAutomations({ storage: ctx.storage, env, key: this.key,
+      withLock: (task) => this.admissions.withLock(task), scope: () => this.automationScope(),
+      binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(env, GITHUB_TOKEN_KEY),
       enqueueOwned: (text, turn, automation) => this.admissions.enqueueOwned(text, undefined, { turn, automation }),
-      schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence),
-      cancel: () => this.scheduler.cancel("automation:run"),
+      schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence), cancel: () => this.scheduler.cancel("automation:run"),
       queuedRunIDs: async () => (await this.store.get()).queue?.flatMap((entry) => entry.automation ? [entry.automation.runID] : []) ?? [],
-    })
+      scheduleDelivery: (at) => this.scheduler.schedule("reply:deliver", at), postSlack: (channelID, rootTs, text) => this.slackAdapter.postChunked(channelID, text, rootTs),
+      turns: async () => (await this.store.get()).turns ?? [] })
     this.githubReviews = this.createGitHubReviewAutomation()
     this.workspaceSync = new ConversationWorkspaceSync({
       storage: ctx.storage, state: () => this.store.get(), withLock: (task) => this.admissions.withLock(task),
@@ -486,7 +486,7 @@ export class Conversation extends DurableObject<Env> {
     this.memoryShadow = memoryShadowFor(ctx.storage, env)
     this.slackAdapter = new ConversationSlackAdapter({
       workspaceCommands: {
-        enabled: target => Boolean(env.CHECK_SLACK_CHANNEL_ID && target.channel === env.CHECK_SLACK_CHANNEL_ID),
+        enabled: target => Boolean(env.CHECK_SLACK_CHANNEL_ID && target.channel === env.CHECK_SLACK_CHANNEL_ID), reviewEnabled: target => slackChannelAllowlisted(env.SLACK_ALLOWED_CHANNELS, target.channel),
         repository: request => this.workspaceRepository(request),
         publish: (input) => this.workspacePublish(new Request("https://conversation/workspace/publish", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })),
         publishStatus: () => this.workspacePublish(new Request("https://conversation/workspace/publish")),
@@ -613,7 +613,7 @@ export class Conversation extends DurableObject<Env> {
       storage: ctx.storage, store: this.store, replyFormat: env.SLACK_FINAL_REPLY_FORMAT,
       schedule: at => this.scheduler.schedule("reply:deliver", at),
       reportBacklog: event => this.deliver(event, { slack: false }),
-      send: (target, text, format) => this.slackAdapter.postFinalReply(target, text, format),
+      send: (target, text, format) => this.slackAdapter.postFinalReply(target, text, format), noteAutomationSettled: (turnID, text) => this.automations.noteTurnSettled(turnID, text),
     })
   }
 
@@ -891,14 +891,14 @@ export class Conversation extends DurableObject<Env> {
         leaseRenew: (payload) => this.processLeaseRenew(payload),
         idleClose: (payload) => this.idleClose.run(payload),
         checkNotify: () => this.checkDispatcher.notify(),
-        replyDeliver: () => this.finalReplies.deliver(),
+        replyDeliver: async () => { const outcome = await this.finalReplies.deliver(); await this.automations.deliverPending(); return outcome },
         workspaceSync: () => this.workspaceSync.automatic(),
         automationRun: (payload) => this.automations.automatic(payload),
         githubReviewRun: () => this.githubReviews.wake(),
         harnessFeedbackVerify: () => verifyDeferredHarnessFeedback(this.feedbackPorts()),
       },
       replyWake: () => this.finalReplies.nextAt(),
-      automationWake: () => this.automations.nextWake(),
+      automationWake: () => this.automations.nextWake(), automationDeliveryWake: () => this.automations.nextDeliveryAt(),
       githubReviewWake: () => this.githubReviews.nextWake(),
     })
   }

@@ -3,6 +3,7 @@ import { Button, Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
 import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
+import { automationReasonAdvice } from "../../src/automation-delivery"
 import { dateTime, errorMessage, previewAutomation, readAutomation, runAutomation, saveAutomation } from "./work-data"
 import { WorkAutomationEditor } from "./work-automation-editor"
 import { WorkSlackDestination } from "./work-slack-destination"
@@ -32,19 +33,19 @@ const nextRunLabel: Record<NonNullable<AutomationStatus["nextRun"]>["disposition
   scheduled: "Next run", due: "Due now", "catch-up": "Catch-up due", missed: "Missed occurrence",
 }
 
-const reasons: Record<string, string> = {
-  missed: "The scheduled time was missed and this rule skips missed runs.",
-  budget_denied: "The daily budget cannot admit another turn.",
-  scope_changed: "The workspace or repository scope changed.",
-  repository_unavailable: "The repository could not be verified with the current access.",
-  session_unavailable: "The agent session could not start.",
-  queue_full: "The work queue is full.",
-  admission_in_progress: "Another request is being admitted.",
-  unavailable: "The workspace is temporarily unavailable.",
+function reasonText(run: AutomationRun): string {
+  const advice = automationReasonAdvice[run.reason ?? ""]
+  return advice ? advice.reason + " " + advice.next : "This run could not start. Open this run in Work for details."
 }
 
-function reasonText(run: AutomationRun): string {
-  return reasons[run.reason ?? ""] ?? "This run could not start."
+function deliveryText(run: AutomationRun): string | null {
+  if (run.slackDelivery === "pending") return "Slack delivery pending."
+  if (run.slackDelivery === "delivered") return "Delivered to Slack."
+  if (run.slackDelivery === "blocked") {
+    const advice = automationReasonAdvice[run.slackDeliveryReason ?? ""]
+    return "Slack delivery blocked. " + (advice?.next ?? "Open this run in Work for details.")
+  }
+  return null
 }
 
 function defaults(): AutomationDraft {
@@ -121,6 +122,7 @@ function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(tu
                 {run.turnID && <Button size="sm" variant="outline" onPress={() => onViewTurn(run.turnID ?? "")}>View turn</Button>}
               </div>
               {run.status !== "queued" && <p className="connection-note">{reasonText(run)}</p>}
+              {deliveryText(run) && <p className="connection-note">{deliveryText(run)}</p>}
             </li>
           ))}
         </ul>
@@ -161,6 +163,8 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   const generation = useRef(0)
   const read = useAutomationRead(props, open, pending !== null, generation)
   const { status, acceptStatus } = read
+  const [slackEdit, setSlackEdit] = useState<boolean | null>(null)
+  const slackDelivery = slackEdit ?? status?.slackDelivery ?? false
   const schedule = useScheduleDraft(status)
 
   async function perform(action: Action, operation: () => Promise<void>) {
@@ -177,8 +181,9 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
 
   const save = () => perform("save", async () => {
     if (!schedule.input) return
-    const next = await saveAutomation(token, conversation, scheduleUpdate(schedule.input, status?.rule?.enabled ?? true))
+    const next = await saveAutomation(token, conversation, scheduleUpdate(schedule.input, status?.rule?.enabled ?? true, slackDelivery, status?.slackDestination?.url))
     acceptStatus(next)
+    setSlackEdit(null)
     schedule.reset()
     setPreview(null)
     setNotice("Schedule saved.")
@@ -188,7 +193,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   const toggle = () => perform("toggle", async () => {
     if (!status?.rule || !status.scope) return
     const { rule, scope } = status
-    const next = await saveAutomation(token, conversation, scheduleUpdate({ draft: settings(rule), revision: rule.revision, scope }, !rule.enabled))
+    const next = await saveAutomation(token, conversation, scheduleUpdate({ draft: settings(rule), revision: rule.revision, scope }, !rule.enabled, slackDelivery, status.slackDestination?.url))
     acceptStatus(next)
     schedule.rebase(rule.revision, next.rule)
     setNotice(next.rule?.enabled ? "Schedule enabled." : "Schedule paused.")
@@ -212,14 +217,16 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
 
   function clearDraftFeedback() { setPreview(null); setError("") }
 
-  return { ...read, draft: schedule.draft, hasEdits: schedule.hasEdits, pending, notice, error, preview, save, toggle, showPreview, runNow,
+  return { ...read, draft: schedule.draft, hasEdits: schedule.hasEdits, pending, notice, error, preview, save, toggle, showPreview, runNow, slackDelivery,
+    setSlackDelivery: (value: boolean) => setSlackEdit(value),
     change: (next: AutomationDraft) => { schedule.change(next); clearDraftFeedback() },
     reset: () => { schedule.reset(); clearDraftFeedback() },
   }
 }
 
-function scheduleUpdate({ draft, revision, scope }: Edit, enabled: boolean) {
-  return { ...draft, enabled, expectedRevision: revision, expectedProfileID: scope.profileID, expectedBindingID: scope.bindingID }
+function scheduleUpdate({ draft, revision, scope }: Edit, enabled: boolean, slackDelivery: boolean, slackURL: string | undefined) {
+  return { ...draft, enabled, expectedRevision: revision, expectedProfileID: scope.profileID, expectedBindingID: scope.bindingID,
+    slackDelivery, expectedSlackDestinationURL: slackDelivery ? slackURL ?? null : null }
 }
 
 type AutomationActions = ReturnType<typeof useAutomationActions>
@@ -263,6 +270,12 @@ function AutomationSettings({ actions, status }: { actions: AutomationActions; s
   return (
     <>
       <SavedSchedule status={status} actions={actions} />
+      {status.slackDestination && <div className="review-sync-option">
+        <input id="automation-slack-delivery" type="checkbox" checked={actions.slackDelivery} disabled={actions.pending !== null}
+          onChange={(event) => actions.setSlackDelivery(event.currentTarget.checked)} />
+        <label htmlFor="automation-slack-delivery">Deliver run results in Slack</label>
+      </div>}
+      {status.slackDestination && <p className="connection-note">Saved with the schedule: posts each result, or its blocked/skipped reason, to the verified thread.</p>}
       <WorkAutomationEditor draft={actions.draft} onChange={actions.change} onSave={() => void actions.save()}
         onPreview={() => void actions.showPreview()} disabled={actions.pending !== null} saving={actions.pending === "save"}
         previewing={actions.pending === "preview"} isNew={!status.rule} onReset={actions.hasEdits ? actions.reset : undefined} />
