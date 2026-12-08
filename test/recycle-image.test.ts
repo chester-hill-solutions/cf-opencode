@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import type { ConversationState } from "../src/state"
+import { waitForQuietAlarm } from "./helpers/alarms"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { usageLogResponse } from "./helpers/usage-log"
 
@@ -17,30 +18,6 @@ function installContainer(instance: unknown, calls: { destroy: number; snapshot:
 
 async function recycle(instance: { fetch(request: Request): Promise<Response> }) {
   return instance.fetch(new Request("https://conversation/recycle", { method: "POST" }))
-}
-
-/**
- * Let a conversation left in a running phase finish the lifecycle alarm it
- * queued for itself.
- *
- * The alarm runs after the test's last await. If the worker tears down first,
- * the handler logs during teardown and its console RPC can still be pending
- * when the worker closes - the intermittent
- * `Closing rpc while "onUserConsoleLog" was pending` failure.
- */
-async function settleLifecycle(stub: ReturnType<typeof env.CONVERSATION.getByName>): Promise<void> {
-  let quiet = 0
-  for (let attempt = 0; attempt < 40 && quiet < 2; attempt++) {
-    const due = await runInDurableObject(stub, async (_instance, state) => {
-      const at = await state.storage.getAlarm()
-      return at !== null && at <= Date.now()
-    })
-    quiet = due ? 0 : quiet + 1
-    // A due alarm needs a turn to run; a quiet one needs time for the
-    // continuations it queued through waitUntil to settle too.
-    await new Promise((resolve) => setTimeout(resolve, due ? 10 : 50))
-  }
-  if (quiet < 2) throw new Error("lifecycle alarm did not settle")
 }
 
 async function restart(instance: { fetch(request: Request): Promise<Response> }) {
@@ -112,7 +89,7 @@ describe("image upgrade recycle", () => {
     expect(result.status).toBe(409)
     expect(result.calls).toEqual({ checkpoint: 0, capture: 0, destroy: 0, snapshot: 0 })
     expect(result.snapshot).toEqual({ id: "old-image-snapshot", size: 10 })
-    await settleLifecycle(stub)
+    await waitForQuietAlarm(stub)
   })
 
   it("leaves the old snapshot and container untouched when checkpointing fails", async () => {
@@ -168,6 +145,6 @@ describe("image upgrade recycle", () => {
       return response.status
     })
     expect(status).toBe(409)
-    await settleLifecycle(stub)
+    await waitForQuietAlarm(stub)
   })
 })
