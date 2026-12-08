@@ -5,6 +5,7 @@ import type { Conversation, SlackEventRequest } from "../src/conversation"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
 import { drainSlackIntake } from "../src/slack-intake"
+import { clearAlarm } from "./helpers/alarms"
 import { signedSlackEvent } from "./helpers/slack-events"
 
 const SECRET = "slack-intake-test-secret"
@@ -147,11 +148,9 @@ async function sendToWorker(event: Record<string, unknown>, eventID: string, ret
 }
 
 /** Drop the synthetic busy conversation's queued admission retry so no job runs after the test. */
-async function settleConversation(key: string) {
-  await runInDurableObject(bindings.CONVERSATION.getByName(key), async (instance, runtime) => {
-    await (Reflect.get(instance, "scheduler") as { reset(): Promise<void> }).reset()
-    await runtime.storage.deleteAlarm()
-    expect(await runtime.storage.getAlarm()).toBeNull()
+function settleConversation(key: string) {
+  return clearAlarm(bindings.CONVERSATION.getByName(key), {
+    beforeClear: instance => (Reflect.get(instance, "scheduler") as { reset(): Promise<void> }).reset(),
   })
 }
 
