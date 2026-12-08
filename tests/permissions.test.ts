@@ -17,6 +17,10 @@ test("installed OpenCode shell policy denies dotenv reads under default settings
     ["cat /workspace/ordinary.txt", "allow"],
     ["cat /var/lib/aboiteau/state/auth.json", "deny"],
     ["cat /workspace/ordinary.txt && rm -rf /workspace/disposable", "deny"],
+    // Quote-concatenation around the dotenv name must not slip the deny floor.
+    ["cat /workspace/.e''nv", "deny"],
+    ["cat /workspace/.en''v", "deny"],
+    ["tail -n 5 .env", "deny"],
   ] as const
 
   for (const [command, expected] of cases) {
