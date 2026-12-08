@@ -20,6 +20,8 @@ export { isSourceCheckpointPath } from "./source-checkpoint"
 const CHECKPOINT_RETRY_MS = 30_000
 const CHECKPOINT_RETRY_LIMIT = 3
 const CHECKPOINT_KEEP = 5
+/** Archiving a large bound workspace legitimately takes minutes. */
+const CHECKPOINT_ARCHIVE_TIMEOUT_MS = 600_000
 
 export interface CheckpointRetryPort {
   schedule(at: number, reason: string): Promise<void>
@@ -443,7 +445,7 @@ export class ConversationCheckpoints {
 
 function requestArchive(control: ContainerPort, part: "workspace" | "state", since?: string): Promise<Response> {
   return control.fetch(`http://container/checkpoint?part=${part}&since=${encodeURIComponent(since ?? "")}`, {
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(CHECKPOINT_ARCHIVE_TIMEOUT_MS),
   })
 }
 

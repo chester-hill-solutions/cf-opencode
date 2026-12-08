@@ -17,6 +17,10 @@ import { parseSourceRestore, WORKSPACE_SOURCE_RESTORE, type SourceRestoreFailure
 const OPENCODE_PORT = 4000
 const CONTROL_PORT = 4001
 const ONBOARDING_KEY = "onboarding"
+/** Bound-repo start/restore includes clone/copy/extract of the base tree;
+ * large repositories legitimately take minutes. Ceilings only. */
+const CONTAINER_START_TIMEOUT_MS = 1_500_000
+const WORKSPACE_RESTORE_TIMEOUT_MS = 600_000
 
 /**
  * Every control-server build that can return `accountingPolicy` also reports
@@ -125,7 +129,7 @@ export class ConversationReadiness {
     const workspace = await this.options.checkpoints.decryptBody(archive.body, archive.customMetadata?.encrypted === "1", archive.customMetadata)
     const startedAt = Date.now()
     const restored = await control.fetch("http://container/restore" + query, {
-      method: "POST", body: workspace, signal: AbortSignal.timeout(60_000),
+      method: "POST", body: workspace, signal: AbortSignal.timeout(WORKSPACE_RESTORE_TIMEOUT_MS),
     })
     const durationMs = Date.now() - startedAt
     if (!restored.ok) {
@@ -296,7 +300,7 @@ export class ConversationReadiness {
     }
 
     const startedAt = Date.now()
-    const started = await control.fetch("http://container/start", { method: "POST", signal: AbortSignal.timeout(120_000) })
+    const started = await control.fetch("http://container/start", { method: "POST", signal: AbortSignal.timeout(CONTAINER_START_TIMEOUT_MS) })
     if (!started.ok) {
       if (repository) throw await repositoryConflictFrom(started)
       throw new Error("container start failed: " + await started.text())

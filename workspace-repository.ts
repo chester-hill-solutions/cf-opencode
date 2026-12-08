@@ -29,6 +29,13 @@ export type RepositoryCloneEnvironment = Readonly<{
 }>
 export type RepositoryGitRunner = (args: string[], cwd: string, environment?: RepositoryCloneEnvironment) => Promise<string>
 
+/** Large-repository import ceilings. Cloning/copying a big base tree (hundreds
+ * of MiB, tens of thousands of files) legitimately takes minutes; these bound
+ * failure detection only, they are not waits in the common case. */
+export const REPOSITORY_CLONE_TIMEOUT_MS = 900_000
+export const REPOSITORY_ACTION_TIMEOUT_MS = 1_200_000
+export const REPOSITORY_COPY_TIMEOUT_MS = 600_000
+
 /** The trusted controller reached no network push for this refusal. */
 export class WorkspacePublishStale extends Error {}
 
@@ -76,7 +83,7 @@ const gitCommand = [
   "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 ]
 
-const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedCommand([...gitCommand, ...args], cwd, 90_000, {
+const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedCommand([...gitCommand, ...args], cwd, gitSubcommand(args) === "clone" ? REPOSITORY_CLONE_TIMEOUT_MS : 90_000, {
   ...environment, GIT_ALLOW_PROTOCOL: gitSubcommand(args) === "clone" ? "https" : "",
   ...(commandEnvironment ?? {}),
 })
@@ -292,7 +299,7 @@ export async function executeRepositoryAction(input: Action, run: RepositoryGitR
   if (input.action === "sync") return syncRepository(input, binding, root, run)
   if (input.action === "copy") {
     await emptyWorkspace(root)
-    await boundedCommand(["cp", "-a", `${staging}/.`, root], dirname(root), 30_000)
+    await boundedCommand(["cp", "-a", `${staging}/.`, root], dirname(root), REPOSITORY_COPY_TIMEOUT_MS)
     return {}
   }
   if (input.action === "verify") { await verifyCheckout(root, parseWorkspaceRepositoryReceipt(binding), run); return {} }
@@ -315,7 +322,7 @@ export async function invokeRepositoryAction(input: Action, agentCommand: (args:
     }
     const [code, text] = await Promise.race([
       Promise.all([child.exited, output()]),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(conflict()), 120_000) }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(conflict()), REPOSITORY_ACTION_TIMEOUT_MS) }),
     ])
     if (code !== 0) throw new WorkspaceRepositoryConflictError(boundedDetail(await errors))
     const result: unknown = JSON.parse(text)
