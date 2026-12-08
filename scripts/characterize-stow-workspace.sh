@@ -117,7 +117,17 @@ overlay_control_server() {
     chmod 600 "$LOG_DIR/control-server-overlay.ts"
   fi
   expected_hash="$(shasum -a 256 "$LOG_DIR/control-server-overlay.ts" | awk '{print $1}')"
-  for dependency in workspace-patch.ts src/workspace-patch.ts; do
+  # Every root-level module in control-server.ts's transitive import closure.
+  for dependency in \
+    control-lifecycle.ts \
+    stow-workspace.ts \
+    workspace-check-snapshot.ts \
+    workspace-composite.ts \
+    workspace-patch.ts \
+    workspace-repository.ts \
+    workspace-source-checkpoint.ts \
+    workspace-sync.ts \
+    src/workspace-patch.ts; do
     bounded docker cp "$ROOT/$dependency" "$CONTAINER_ID:/app/$dependency" \
       || fail "could not copy controller dependency $dependency to the stopped test container"
   done
