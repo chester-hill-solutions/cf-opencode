@@ -69,7 +69,9 @@ flagged complexity 11>10).
    `ConversationRepositoryInspection` with the same fences; Worker test +
    slack-adapter test. Blocked on: event-shape decision (Slot 3 owns Slack
    delivery surface — not staffed in Slot 2 beyond the executed omission).
-2. **Browser/hosted conformance case** (owner: caller + UX). One disposable
+2. **Browser/hosted conformance case** (owner: caller + UX). Browser-local
+   grade executed 2026-12-07 — see "Browser conformance fixture" below;
+   hosted full-stack grade remains open under G1-C. One disposable
    fixture: pending inspection -> browser disconnect/reconnect -> exact scoped
    choice sent -> grant receipt audited -> second structured request auto-applied
    -> expiry refusal after clock advance. Acceptance: recorded run on frozen
@@ -79,14 +81,40 @@ flagged complexity 11>10).
    platform). Acceptance: synthetic-marker probes for `rg`/`find`/repo-code
    reads of state-root and `.env` files as agent UID, recorded allow/deny per
    vector; G1 stays OPEN regardless of outcome until egress/tenant proof.
-4. **DEFAULT_ALLOW decision** (owner: CoS). Options: (a) keep `rg *`/`find *`
-   allowlisted, accept guardrail residual under R1-7; (b) move `find *` (and
-   unscoped `rg *`) to ask, steering routine inspection to
-   `repository_inspect`. Recommendation: (b) for `find *` immediately in a
-   security-owned change (E1 vector verbatim), (a) hold for `rg` until
-   `repository_inspect` search limits (80 results/256 entries) are proven
-   sufficient. Effect of waiting: E1/`find` vector remains evaluator-allowed;
-   no gate impact (G1 already OPEN on this proof).
+4. **DEFAULT_ALLOW `find *` — DECIDED 2026-12-07 (user, via CoS): leave
+   `find *` in DEFAULT_ALLOW.** Slot 2 recommendation (move to ask) was not
+   adopted; PR #234 contains no find-policy change (verified in diff). Rationale
+   on record: user call; rg/find posture revisited only with native R1-7 matrix
+   evidence (planned item 3). Effect accepted: E1/`find` vector remains
+   evaluator-allowed at guardrail level; no gate impact (G1 already OPEN).
+
+## Browser conformance fixture — executed 2026-12-07 (authorized scope)
+
+One disposable, synthetic-only, non-publication fixture
+(`scripts/smoke-work-inspection.ts`, repo intercept pattern after
+`smoke-work-submit.ts`): real Chromium (system Chrome via
+`SMOKE_CHROMIUM_PATH`; Playwright-managed browser not downloaded in this
+worktree) + real built Work bundle, all API traffic intercepted with canned
+synthetic responses. No deployment, no network, no real credentials.
+
+- PASS "exact scoped choices survive reconnect and send turn-checked answer":
+  inspection card offers exactly [Allow once, Allow repository inspection,
+  Reject]; full reload + reopen conversation re-presents identical choices
+  with no answer sent; selecting the scoped choice sends
+  `{decision:"allow_repository_inspection", turnID}` once.
+- PASS "stale (expired) answer surfaces notice and reconciles": 409
+  `not_pending` answer shows the no-longer-pending notice.
+
+Owners: UX (reconnect/choice-surfacing evidence) — Slot 2 EM direct;
+caller maintainer (grant/audit/auto-apply/expiry enforcement) — Worker
+evidence in `test/repository-inspection.test.ts` (restart survival, audited
+uses, expiry, binding/session fences), unchanged by this fixture.
+
+Grade: **browser-local** (real browser + real bundle, mocked transport).
+This closes evidence-map items 3/8/9 at that grade. Hosted full-stack
+(deployed Worker + runtime issuing real `repository_inspection` requests)
+remains owed under G1-C and was not part of this authorization. G1 stays
+OPEN regardless of outcome.
 
 ## Parallel credential track R1-7a/R1-7 remainders (scoping only)
 
