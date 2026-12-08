@@ -669,7 +669,10 @@ function withStowDetail(error: unknown, detail: string): Error {
 function waitForWorkspaceReadiness(
   processHandle: ReturnType<typeof spawn>,
   identity: WorkspaceIdentity,
-  timeoutMs = 30_000,
+  // First serve indexes the whole workspace tree before writing readiness;
+  // a large bound checkout (tens of thousands of files) legitimately takes
+  // minutes on a single-vCPU container. Ceiling only, not a wait.
+  timeoutMs = 600_000,
 ): Promise<WorkspaceReadiness> {
   const deadline = performance.now() + timeoutMs
   return new Promise((resolve, reject) => {
@@ -880,7 +883,9 @@ async function startOpencode(): Promise<void> {
   // A surviving process still needs a fresh health proof after a previous
   // readiness timeout before readiness is advertised again.
   opencodeEventPersistence = false
-  await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 300, basicAuth(opencodePassword))
+  // 900 attempts x 200ms: first boot in a large bound workspace legitimately
+  // takes longer than the old 60s window to answer /api/info.
+  await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 900, basicAuth(opencodePassword))
   if (!nativeWorkspaceAvailable()) throw new Error("native workspace exited during OpenCode readiness")
   opencodeEventPersistence = true
 }
