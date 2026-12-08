@@ -83,7 +83,7 @@ const gitCommand = [
   "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 ]
 
-const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedCommand([...gitCommand, ...args], cwd, gitSubcommand(args) === "clone" ? REPOSITORY_CLONE_TIMEOUT_MS : 90_000, {
+const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedCommand([...gitCommand, ...args], cwd, gitSubcommand(args) === "clone" || gitSubcommand(args) === "checkout" ? REPOSITORY_CLONE_TIMEOUT_MS : 90_000, {
   ...environment, GIT_ALLOW_PROTOCOL: gitSubcommand(args) === "clone" ? "https" : "",
   ...(commandEnvironment ?? {}),
 })
