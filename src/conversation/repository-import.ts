@@ -4,6 +4,9 @@ import type { ConversationStore } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
 
 const IMPORT_PATH = "https://workspace-importer/workspace/repository/import"
+/** Clone + snapshot of a large base tree legitimately takes minutes on the
+ * importer; the snapshot is cached per binding, so retries reuse it. */
+const IMPORT_FETCH_TIMEOUT_MS = 1_200_000
 const MAX_RESPONSE_BYTES = 4096
 const gitObjectID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const sha256 = /^[0-9a-f]{64}$/
@@ -98,7 +101,7 @@ async function requestImport(options: { importer: Importer; peerToken: string; t
       method: "POST",
       headers: { authorization: `Bearer ${options.peerToken}`, "content-type": "application/json" },
       body: JSON.stringify({ schemaVersion: 1, tenantID: options.tenantID, conversationID: options.conversationID, binding: options.binding }),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(IMPORT_FETCH_TIMEOUT_MS),
       redirect: "manual",
     })
   } catch {
