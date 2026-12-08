@@ -144,6 +144,11 @@ export function buildPermissionRules(
     // Shell rules match command strings, so this covers dotenv arguments and
     // also denies commands that merely mention a dotenv file.
     { action: "shell", resource: "*.env*", effect: "deny" },
+    // Quote-concatenation splits the literal name ("cat .e''nv" reaches the
+    // same file) while keeping ".env" out of the command string. Deny the
+    // split forms at each intra-name position; general shell normalization
+    // and indirection stay with the native R1-7 matrix, not this guardrail.
+    ...["*''env*", "*.e''nv*", "*.en''v*", '*""env*', '*.e""nv*', '*.en""v*'].map((resource) => ({ action: "shell", resource, effect: "deny" as const })),
     { action: "webfetch", resource: "*169.254.169.254*", effect: "deny" },
     { action: "read", resource: "**/.ssh/**", effect: "deny" },
     { action: "edit", resource: "**/.ssh/**", effect: "deny" },

@@ -137,3 +137,51 @@ it("does not reuse an inspection grant after the repository binding changes", as
   })
   expect(replies).toHaveLength(1)
 })
+
+it("refuses a persistent always decision, records grant bounds, and stops at the audited-use limit", async () => {
+  const fenceKey = `${key}-always-fence`
+  const fenceStub = env.CONVERSATION.getByName(fenceKey)
+  const fenceApi = `https://harness.test/api/conversations/${encodeURIComponent(fenceKey)}`
+  const turn = newTurn({ state: "running", digest: "fence", delivery: "queue" })
+  const first = inspect("per_fence_first", "README.md")
+  const second = inspect("per_fence_second", "docs", "search")
+  const third = inspect("per_fence_third", "src/index.ts")
+  const requests = [first, second, third]
+  const replies: Record<string, unknown>[] = []
+  const fenceAnswer = (requestID: string, decision: string) => SELF.fetch(`${fenceApi}/questions/${requestID}`, {
+    method: "POST", headers, body: JSON.stringify({ turnID: turn.id, decision }),
+  })
+  await runInDurableObject(fenceStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: { [first.id]: sessionID } })
+    inject(instance, requests, replies)
+  })
+  // A generic persistent approval must not bypass the turn-scoped grant.
+  expect((await fenceAnswer(first.id, "always")).status).toBe(409)
+  expect(replies).toHaveLength(0)
+  expect((await fenceAnswer(first.id, "allow_repository_inspection")).status).toBe(204)
+  expect(replies).toHaveLength(1)
+
+  await runInDurableObject(fenceStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    const state = await store.get()
+    const receipt = (await store.getTurn(turn.id))?.repositoryInspection
+    if (!receipt || !state.workspaceRepository) throw new Error("Missing grant receipt or binding")
+    expect(receipt.expiresAt - receipt.grantedAt).toBe(30 * 60_000)
+    expect(receipt.sessionID).toBe(sessionID)
+    expect(receipt.bindingID).toBe(state.workspaceRepository.bindingID)
+    const control = inject(instance, requests, replies)
+    await store.patch({ pending: { [second.id]: sessionID, [third.id]: sessionID } })
+    // A foreign session cannot spend the grant.
+    expect(await control.applyRepositoryInspectionGrant("ses_other", turn.id, second)).toBe(false)
+    // The 200-use audit bound refuses further automatic approvals.
+    const seeded = Array.from({ length: 200 }, (_, index) => ({
+      requestID: `per_seed_${index}`, path: "seed.md", operation: "read" as const, authorizedAt: 1, acknowledgedAt: 1,
+    }))
+    await store.transitionTurn(turn.id, { repositoryInspection: { ...receipt, uses: seeded } })
+    expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, second)).toBe(false)
+    expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, third)).toBe(false)
+  })
+  expect(replies).toHaveLength(1)
+})
