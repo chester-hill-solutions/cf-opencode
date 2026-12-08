@@ -114,7 +114,7 @@ describe("workspace automation Worker API", () => {
 
     const current = await profile(key)
     const initial = await api(key, "automation")
-    expect(await initial.json()).toEqual({ rule: null, scope: { profileID: current.profileID, bindingID: null }, nextRun: null, runs: [] })
+    expect(await initial.json()).toEqual({ rule: null, scope: { profileID: current.profileID, bindingID: null }, nextRun: null, runs: [], slackDelivery: false })
 
     const created = await save(key, current, {})
     expect(created.status).toBe(200)

@@ -31,6 +31,7 @@ interface Options {
   storage: DurableObjectStorage; store: ConversationStore; replyFormat?: string
   schedule(at: number): Promise<void>
   send(target: SlackTarget, text: string, format?: "markdown" | "text"): Promise<void>
+  noteAutomationSettled?(turnID: string | undefined, text: string): Promise<void>
   reportBacklog(event: Extract<ConversationEvent, { type: "error" }>): Promise<void>
 }
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength
@@ -155,6 +156,7 @@ export class ConversationFinalReplies {
   }
 
   async prepare(state: ConversationState, text: string, assistantID?: string): Promise<void> {
+    await this.options.noteAutomationSettled?.(state.turnID, text)
     if (!text || !state.slack || !state.sessionID) return
     const target = { ...state.slack }
     const owner = { sessionID: state.sessionID, runStartedAt: state.runStartedAt ?? null, turnBaseline: state.turnBaseline ?? null }

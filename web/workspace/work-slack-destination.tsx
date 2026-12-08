@@ -59,7 +59,7 @@ function DestinationCheck({ token, conversation, destination, expected }: Connec
       {result.state === "verified" && <a href={destination.url} target="_blank" rel="noopener noreferrer">Open verified thread</a>}
     </div>
     <p role="status" aria-atomic="true" className={result.state === "error" ? "field-error" : "connection-note"}>
-      {result.state === "verified" ? "Thread verified. No Slack message was sent. Daily runs still deliver in Work." :
+      {result.state === "verified" ? "Thread verified. No Slack message was sent. Choose Slack delivery when saving the schedule to post run results here." :
         result.state === "error" ? result.message : result.state === "checking" ? "Checking Slack…" : "Check the configured Slack thread link."}
     </p>
   </section>
