@@ -33,6 +33,7 @@ import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 import { SLACK_ACTOR_ID, workspaceURLFromSlack } from "../workspace-access"
 import { isWorkspaceRetry } from "./slack-workspace-context"
+import { REPOSITORY_INSPECTION } from "../repository-inspection"
 
 /** The two halves of the general-workspace brief, kept beside its rendering. */
 const GENERAL_WORKSPACE = "/workspace is this conversation's general workspace. No repository is configured; existing files or checkouts may still be present. Durable projects, scripts, analysis, documents, prototypes and new projects may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote. A project name alone does not identify a checkout. Inspect relevant /workspace contents, consult available project context, or ask for the repository/location when needed. Do not blindly search other filesystem roots for a named project."
@@ -472,7 +473,9 @@ export class ConversationSlackAdapter {
         type: "actions",
         elements: [
           button("Approve once", "primary", "oc_perm_once", key, event.requestID, target.channel),
-          button("Always allow", undefined, "oc_perm_always", key, event.requestID, target.channel),
+          // Inspection approvals persist only as the audited turn-scoped grant;
+          // the server refuses a generic "always" for that action.
+          ...(event.action === REPOSITORY_INSPECTION ? [] : [button("Always allow", undefined, "oc_perm_always", key, event.requestID, target.channel)]),
           button("Deny", "danger", "oc_perm_reject", key, event.requestID, target.channel),
         ],
       }],

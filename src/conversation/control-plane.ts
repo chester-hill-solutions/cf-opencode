@@ -5,7 +5,7 @@ import { ConversationStore, type ConversationState } from "../state"
 import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
 import { projectQuestions, type PendingQuestion } from "../questions"
-import { ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
+import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
 import {
   emitConversationTelemetry,
@@ -379,6 +379,15 @@ export class ConversationControlPlane {
     return pending
   }
 
+  /** A persistent OpenCode rule would bypass the audited, expiring turn-scoped
+   * inspection grant (#142); inspection approvals must use
+   * allow_repository_inspection through ConversationRepositoryInspection. */
+  private async alwaysInspectionRefused(requestID: string, sessionID: string, owner?: QuestionOwner): Promise<boolean> {
+    const request = await this.options.withClient((client) =>
+      client.permission.get({ sessionID, requestID }), owner === undefined).catch(() => undefined)
+    return request?.action === REPOSITORY_INSPECTION
+  }
+
   async onPermission(input: PermissionRequest, owner?: QuestionOwner): Promise<Response> {
     return this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
@@ -389,6 +398,10 @@ export class ConversationControlPlane {
       if (!sessionID) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "unknown_request")
         return Response.json({ ok: false, error: "unknown request" }, { status: 404 })
+      }
+      if (input.decision === "always" && await this.alwaysInspectionRefused(input.requestID, sessionID, owner)) {
+        this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
+        return Response.json({ error: "repository_inspection_requires_turn_grant" }, { status: 409 })
       }
       try {
         // Every denial carries feedback so the runtime reports a denied tool
