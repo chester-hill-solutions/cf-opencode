@@ -1,5 +1,5 @@
 import type { ConversationStore } from "../state"
-import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding } from "../workspace-repository"
+import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import type { SlackWorkspaceReview, WorkspaceReview, WorkspaceReviewCheck, WorkspaceReviewHead } from "../workspace-review"
@@ -161,6 +161,21 @@ export function slackWorkspaceReviewCommands(
   return {
     checks: () => dispatcher().status(),
     review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), storage),
+  }
+}
+
+/** Server-retained checks for evidence composition, fenced to the publication binding. */
+export function workspaceReviewChecks(
+  store: Pick<ConversationStore, "get">,
+  checks: () => Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
+  dispatcher: () => Pick<ConversationWorkspaceCheckDispatcher, "get">,
+) {
+  return async (binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewCheck[]> => {
+    const current = await reviewBinding(store)
+    if (!current || current.status !== "bound" || current.baseCommit === null) return []
+    const expected: WorkspaceRepositoryReceipt = { ...current, status: "bound", baseCommit: current.baseCommit }
+    if (JSON.stringify(expected) !== JSON.stringify(binding)) return []
+    return (await readReview(current, checks(), dispatcher())).checks
   }
 }
 

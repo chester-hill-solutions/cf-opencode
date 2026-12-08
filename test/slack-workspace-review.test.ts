@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
-import { PUBLICATION_KEY } from "../src/conversation/workspace-publish"
+import { EVIDENCE_KEY, PUBLICATION_KEY } from "../src/conversation/workspace-publish"
 import worker from "../src/index"
 import { ConversationStore } from "../src/state"
 import type { WorkspaceCheckIntent, WorkspaceCheckLocalReceipt, WorkspaceCheckRequest } from "../src/workspace-check"
@@ -108,9 +108,15 @@ async function bindThread() {
     runtimeCache(instance).markVerified(instance.transport(4000), "slack-review-fixture", true)
     await seedCheck(state.storage, "22222222-2222-4222-8222-222222222222", commit, tree)
     await seedCheck(state.storage, "33333333-3333-4333-8333-333333333333", "d".repeat(40), "e".repeat(40))
-    await state.storage.put(PUBLICATION_KEY, { schemaVersion: 1, requestID: crypto.randomUUID(), repository,
+    const publicationRequestID = crypto.randomUUID()
+    await state.storage.put(PUBLICATION_KEY, { schemaVersion: 1, requestID: publicationRequestID, repository,
       branch: workingBranch, baseBranch, commit: "d".repeat(40), publishedAt: 3,
       pullRequest: { draft: true, number: 12, url: `${repository}/pull/12` } })
+    await state.storage.put(EVIDENCE_KEY, [{ schemaVersion: 1, requestID: publicationRequestID, repository,
+      branch: workingBranch, baseBranch, base: binding.baseCommit, commit: "d".repeat(40), tree: "e".repeat(40),
+      pullRequest: { number: 12, url: `${repository}/pull/12`, draft: true }, publishedAt: 3,
+      checksState: "available", checks: [], delivery: "delivered", commentID: 99,
+      commentURL: `${repository}/issues/12#issuecomment-99`, attempts: 1, updatedAt: 4 }])
   })
   return { conversation, headReads }
 }
@@ -124,7 +130,9 @@ it("summarizes the exact current and historical evidence and deduplicates signed
   await send(eventID)
   await deliver(eventID)
   const reply = await observedReply(replies, channel, thread)
-  for (const value of [repository, binding.baseCommit, commit, tree, "1 current, 1 historical, 0 unverified", "passed; local checker", "Draft PR #12"]) {
+  for (const value of [repository, binding.baseCommit, commit, tree, "1 current, 1 historical, 0 unverified", "passed; local checker", "Draft PR #12",
+    `Review evidence for this commit: <${repository}/issues/12#issuecomment-99|GitHub evidence>.`,
+    "no evidence is attached to the observed head yet"]) {
     expect(reply).toContain(value)
   }
   expect(headReads).toEqual(["/workspace/checks/head"])

@@ -33,7 +33,11 @@ afterEach(() => { globalThis.fetch = originalFetch })
 function fixture() {
   const store = new Map<string, unknown>()
   const actions: string[] = []
-  const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean } = { head: null, offline: false }
+  const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean; comments: { id: number; body: string }[]; nextCommentID: number } =
+    { head: null, offline: false, comments: [], nextCommentID: 40 }
+  function renderComment(comment: { id: number; body: string }) {
+    return { id: comment.id, html_url: `${repository}/issues/5#issuecomment-${comment.id}`, body: comment.body }
+  }
   const controlBodies: unknown[] = []
   const push = async (init: RequestInit) => {
     actions.push("push")
@@ -56,18 +60,55 @@ function fixture() {
     ...overrides,
   })
 
-  function github(options: { loseDraftResponse?: boolean; moveAfterDraft?: boolean } = {}) {
+  function remoteHeadResponse(url: URL): Response | undefined {
+    if (!url.pathname.includes("/git/matching-refs/heads/")) return undefined
+    expect(url.pathname).toEndWith(encodeURIComponent(binding.workingBranch))
+    actions.push("read remote")
+    return Response.json(remote.head ? [{ ref: `refs/heads/${binding.workingBranch}`, object: { type: "commit", sha: remote.head } }] : [])
+  }
+
+  type EvidenceOptions = { failEvidenceWrite?: boolean; loseEvidenceResponse?: boolean }
+
+  async function evidenceWrite(request: Request, options: EvidenceOptions): Promise<Response> {
+    if (request.method === "GET") {
+      actions.push("list evidence")
+      return Response.json(remote.comments.map(renderComment))
+    }
+    actions.push("write evidence")
+    if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
+    const created = { id: ++remote.nextCommentID, body: String((await request.json() as { body: string }).body) }
+    remote.comments.push(created)
+    if (options.loseEvidenceResponse) throw new Error("evidence reply lost")
+    return Response.json(renderComment(created), { status: 201 })
+  }
+
+  async function patchEvidence(request: Request, id: string, options: EvidenceOptions): Promise<Response> {
+    actions.push("write evidence")
+    if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
+    const found = remote.comments.find((comment) => comment.id === Number(id))
+    if (!found) return Response.json({ message: "missing" }, { status: 404 })
+    found.body = String((await request.json() as { body: string }).body)
+    if (options.loseEvidenceResponse) throw new Error("evidence reply lost")
+    return Response.json(renderComment(found))
+  }
+
+  async function evidenceResponse(request: Request, url: URL, options: EvidenceOptions): Promise<Response | undefined> {
+    if (url.pathname === `/repos/${owner}/callcaster/issues/5/comments`) return evidenceWrite(request, options)
+    const patch = /\/issues\/comments\/(\d+)$/.exec(url.pathname)
+    return patch?.[1] && request.method === "PATCH" ? patchEvidence(request, patch[1], options) : undefined
+  }
+
+  function github(options: { loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
     globalThis.fetch = Object.assign(async (target: Request | string | URL, init?: RequestInit) => {
       const request = target instanceof Request ? target : new Request(String(target), init)
       const url = new URL(request.url)
       expect(url.origin).toBe("https://api.github.com")
       expect(request.headers.get("authorization")).toBe(`Bearer ${token}`)
       if (remote.offline) throw new Error("GitHub reply lost")
-      if (url.pathname.includes("/git/matching-refs/heads/")) {
-        expect(url.pathname).toEndWith(encodeURIComponent(binding.workingBranch))
-        actions.push("read remote")
-        return Response.json(remote.head ? [{ ref: `refs/heads/${binding.workingBranch}`, object: { type: "commit", sha: remote.head } }] : [])
-      }
+      const remoteResponse = remoteHeadResponse(url)
+      if (remoteResponse) return remoteResponse
+      const evidence = await evidenceResponse(request, url, options)
+      if (evidence) return evidence
       expect(url.pathname).toBe(`/repos/${owner}/callcaster/pulls`)
       if (request.method === "GET") {
         actions.push("find draft")
@@ -86,7 +127,7 @@ function fixture() {
       return Response.json(remote.pull, { status: 201 })
     }, { preconnect: originalFetch.preconnect })
   }
-  return { actions, controlBodies, deps, github, push, remote, store }
+  return { actions, controlBodies, deps, github, push, remote, store, comments: remote.comments }
 }
 
 function pull(commit: string, base = binding.baseBranch) {
@@ -285,5 +326,153 @@ describe("reviewed workspace publish route", () => {
     f.github()
     await expectCode(await publish(f.deps(), { requestID: "nope" }), 400, "INVALID_PUBLICATION")
     expect(f.actions).toEqual([])
+  })
+})
+describe("reviewed publication evidence (R2-9.8b)", () => {
+  type PublishBody = {
+    publication: { requestID: string; commit: string }
+    evidence?: { state: string; commit: string; tree: string; commentURL: string | null }
+  }
+
+  async function bodyOf(response: Response): Promise<PublishBody> {
+    return await response.json() as PublishBody
+  }
+  function retainedCheck(input: { argv: string[]; commit?: string; tree?: string | null }) {
+    return {
+      requestID: "44444444-4444-4444-8444-444444444444",
+      argv: input.argv,
+      commit: input.commit ?? headCommit,
+      tree: input.tree === undefined ? tree : input.tree,
+      status: "completed" as const,
+      comparison: "matches" as const,
+      result: {
+        outcome: "passed" as const, exitCode: 0, finishedAt: 1700000001000,
+        provenance: "local_operator" as const, cleanup: "confirmed" as const,
+      },
+    }
+  }
+
+  test("delivers evidence bound to the exact publication revision", async () => {
+    const f = fixture()
+    f.github()
+    const deps = f.deps({
+      reviewChecks: async () => [
+        retainedCheck({ argv: ["bun", "test", "matched"] }),
+        retainedCheck({ argv: ["bun", "test", "other-tree"], tree: moved }),
+        retainedCheck({ argv: ["bun", "test", "other-commit"], commit: moved }),
+      ],
+    })
+    const response = await publish(deps)
+    expect(response.status).toBe(200)
+    const body = await bodyOf(response)
+    expect(body.publication).toMatchObject({ requestID, commit: headCommit })
+    expect(body.evidence).toEqual({
+      state: "delivered", commit: headCommit, tree,
+      commentURL: `${repository}/issues/5#issuecomment-41`,
+    })
+    expect(f.comments).toHaveLength(1)
+    const evidenceBody = f.comments[0]?.body ?? ""
+    expect(evidenceBody).toContain(`aboiteau-review-evidence:${requestID}:${headCommit}`)
+    expect(evidenceBody).toContain("matched")
+    expect(evidenceBody).not.toContain("other-tree")
+    expect(evidenceBody).not.toContain("other-commit")
+    expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+    expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+  })
+
+  test("delivers an explicit unverified record when no retained check matches", async () => {
+    const f = fixture()
+    f.github()
+    const response = await publish(f.deps({ reviewChecks: async () => [] }))
+    expect((await bodyOf(response)).evidence?.state).toBe("delivered")
+    expect(f.comments[0]?.body).toContain("No retained check matches this commit and tree.")
+  })
+
+  test("keeps the draft receipt when delivery fails and retries the same record", async () => {
+    const f = fixture()
+    f.github({ loseEvidenceResponse: true })
+    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
+    const first = await publish(deps)
+    expect(first.status).toBe(200)
+    const firstBody = await bodyOf(first)
+    expect(firstBody.publication).toMatchObject({ requestID, commit: headCommit })
+    expect(firstBody.evidence?.state).toBe("failed")
+    expect(f.comments).toHaveLength(1)
+    f.github()
+    const retry = await publish(deps, { requestID })
+    expect(retry.status).toBe(200)
+    const retryBody = await bodyOf(retry)
+    expect(retryBody.evidence?.state).toBe("delivered")
+    expect(f.comments).toHaveLength(1)
+    expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+    expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+    expect(await readPublication(deps.storage)).toMatchObject({ requestID, commit: headCommit })
+  })
+
+  test("replays a delivered publication without new push, draft, or evidence calls", async () => {
+    const f = fixture()
+    f.github()
+    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
+    expect((await bodyOf(await publish(deps))).evidence?.state).toBe("delivered")
+    const calls = [...f.actions]
+    const replay = await publish(deps, { requestID })
+    expect(replay.status).toBe(200)
+    expect((await bodyOf(replay)).evidence?.state).toBe("delivered")
+    expect(f.actions).toEqual(calls)
+    expect(f.comments).toHaveLength(1)
+  })
+
+  test("preserves historical evidence across a revised-head publication", async () => {
+    const f = fixture()
+    f.github()
+    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test", "first"] })] })
+    expect((await bodyOf(await publish(deps))).evidence?.state).toBe("delivered")
+    const historicalBody = f.comments[0]?.body ?? ""
+    const revisedTree = "e".repeat(40)
+    const revised = {
+      requestID: otherID, title: "Reviewed draft",
+      revision: { bindingID: binding.bindingID, base: baseCommit, commit: moved, tree: revisedTree, remoteHead: headCommit },
+    }
+    delete f.remote.pull
+    const revisedDeps = f.deps({
+      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test", "revised"], commit: moved, tree: revisedTree })],
+      useReadyControl: async () => { f.remote.head = moved; return Response.json({ commit: moved, pushed: true }) },
+    })
+    const second = await publish(revisedDeps, revised)
+    expect(second.status).toBe(200)
+    const secondBody = await bodyOf(second)
+    expect(secondBody.evidence).toMatchObject({ state: "delivered", commit: moved, tree: revisedTree })
+    expect(f.comments).toHaveLength(2)
+    expect(f.comments[0]?.body).toBe(historicalBody)
+    expect(f.comments[0]?.body).toContain(`aboiteau-review-evidence:${requestID}:${headCommit}`)
+    expect(f.comments[1]?.body).toContain(`aboiteau-review-evidence:${otherID}:${moved}`)
+    const statusBody = await bodyOf(await status(revisedDeps))
+    expect(statusBody.evidence).toMatchObject({ state: "delivered", commit: moved, tree: revisedTree })
+  })
+
+  test("reports failed evidence on resume when no token is available", async () => {
+    const f = fixture()
+    f.github({ failEvidenceWrite: true })
+    const checks = async () => [retainedCheck({ argv: ["bun", "test"] })]
+    expect((await bodyOf(await publish(f.deps({ reviewChecks: checks })))).evidence?.state).toBe("failed")
+    f.github()
+    const calls = [...f.actions]
+    const resume = await publish(f.deps({ token: async () => undefined, reviewChecks: checks }), { requestID })
+    expect(resume.status).toBe(200)
+    const body = await bodyOf(resume)
+    expect(body.publication).toMatchObject({ requestID })
+    expect(body.evidence?.state).toBe("failed")
+    expect(f.actions).toEqual(calls)
+    expect(f.comments).toHaveLength(0)
+  })
+
+  test("omits evidence without the retained-checks port", async () => {
+    const f = fixture()
+    f.github()
+    const body = await bodyOf(await publish(f.deps()))
+    expect(body.publication).toMatchObject({ requestID, commit: headCommit })
+    expect("evidence" in body).toBe(false)
+    expect(f.comments).toHaveLength(0)
+    expect(f.actions).not.toContain("list evidence")
   })
 })

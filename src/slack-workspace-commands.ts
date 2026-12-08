@@ -123,9 +123,36 @@ function publicationField(value: unknown): string {
   return typeof value === "string" ? mrkdwnEscape(value) : ""
 }
 
+function safeGithubUrl(value: unknown): string | undefined {
+  return typeof value === "string" && /^https:\/\/github\.com\/[^\s|<>]+$/.test(value) ? value : undefined
+}
+
+function deliveredEvidenceLine(pullUrl: unknown, commentURL: unknown): string {
+  const url = safeGithubUrl(commentURL)
+  if (!url) return ""
+  const diff = safeGithubUrl(pullUrl)
+  const diffText = diff ? ` Diff: <${mrkdwnEscape(diff)}/files|Files changed>.` : ""
+  return `\nReview evidence: <${mrkdwnEscape(url)}|GitHub evidence>.${diffText}`
+}
+
+function failedEvidenceLine(requestID: unknown): string {
+  const retry = typeof requestID === "string" && WORKSPACE_UUID.test(requestID)
+    ? ` Use \`!publish retry ${requestID}\` to deliver it.`
+    : ""
+  return `\nReview evidence was not delivered.${retry}`
+}
+
+function publicationEvidenceLine(pullUrl: unknown, requestID: unknown, evidence: unknown): string {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return ""
+  const { state, commentURL } = evidence as { state?: unknown; commentURL?: unknown }
+  if (state === "delivered") return deliveredEvidenceLine(pullUrl, commentURL)
+  if (state === "failed") return failedEvidenceLine(requestID)
+  return state === "pending" ? "\nReview evidence is pending delivery." : ""
+}
+
 /** The Slack reply for a publish response. */
 async function describePublication(response: Response): Promise<string> {
-  const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; requestID?: unknown; publication?: { branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown; draft?: unknown } } }
+  const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; requestID?: unknown; evidence?: unknown; publication?: { requestID?: unknown; branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown; draft?: unknown } } }
   if (!response.ok) return publicationRefusal(body)
   const pull = body.publication?.pullRequest
   if (!pull || typeof pull.url !== "string" || typeof pull.number !== "number") {
@@ -134,7 +161,8 @@ async function describePublication(response: Response): Promise<string> {
   const branch = publicationField(body.publication?.branch)
   const commit = publicationField(body.publication?.commit)
   const label = pull.draft === true ? "Draft pull request" : "Pull request"
-  return `${label} #${pull.number}: ${pull.url}\nBranch \`${branch}\`, commit \`${commit}\`. Check results are available separately.`
+  const evidence = publicationEvidenceLine(pull.url, body.publication?.requestID, body.evidence)
+  return `${label} #${pull.number}: ${pull.url}\nBranch \`${branch}\`, commit \`${commit}\`. Check results are available separately.${evidence}`
 }
 
 function publicationRefusal(body: { error?: unknown; code?: unknown; requestID?: unknown }): string {
