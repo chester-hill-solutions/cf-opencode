@@ -14,6 +14,9 @@ import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_CHECKPOINT_ERRORS
 
 // tsconfig.ui.json checks the card as TSX. The bun test project cannot include
 // TSX, so the component is loaded by its runtime path rather than a static import.
+const { WorkTurns } = await import("../web/workspace/work-turns" as string) as {
+  WorkTurns: (props: { token: string; conversation: string; work: unknown; readRevision: number; onRefresh(): number; selection: null }) => ReactNode
+}
 const { QuestionCard } = await import("../web/workspace/question-card" as string) as {
   QuestionCard: (props: {
     token: string
@@ -292,4 +295,23 @@ test("isolates pending submission metadata by credential and rejects a stale rep
     if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor)
     else Reflect.deleteProperty(globalThis, "sessionStorage")
   }
+})
+
+test("failed turns render admission next-step guidance in Work", () => {
+  const failedTurn = {
+    id: "turn_failed", state: "failed", acceptedAt: "2026-12-09T00:00:00.000Z", queuePosition: null,
+    accounting: { state: "settled" }, cancellation: { requested: false, observedStop: false, settled: false },
+    admissionFailure: "model_unavailable", nextAction: "choose_available_model_then_submit_with_new_key",
+    configuration: { settingsVersion: 1, fingerprint: null }, recovery: { available: false, fromTurnID: null, restored: false },
+  }
+  const work = { turns: [failedTurn], slackConnected: false, activeTurnID: null, phase: "idle" }
+  const markup = renderToStaticMarkup(createElement(WorkTurns, {
+    token: "test", conversation: "work:1", work, readRevision: 0, onRefresh: () => 0, selection: null,
+  }))
+  expect(markup).toContain("The selected model is unavailable. Choose an available model, then submit again with a new key.")
+  const clean = renderToStaticMarkup(createElement(WorkTurns, {
+    token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+    work: { ...work, turns: [{ ...failedTurn, admissionFailure: undefined }] },
+  }))
+  expect(clean).not.toContain("Choose an available model")
 })

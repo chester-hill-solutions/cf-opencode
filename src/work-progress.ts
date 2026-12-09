@@ -1,5 +1,5 @@
 import type { ConversationState } from "./conversation-state"
-import type { TurnRecord, TurnState } from "./turns"
+import type { AdmissionFailure, TurnRecord, TurnState } from "./turns"
 import { isTerminalTurn, reconcileLostQueueTurn } from "./turns"
 import { settlementStatus } from "./settlement"
 import { turnRetryStatus } from "./conversation/failure-policy"
@@ -37,6 +37,13 @@ export const workProgressLabel: Record<ProgressKind, string> = {
   failed: "Turn failed",
   cancelled: "Turn cancelled",
   unknown: "Turn outcome unknown",
+}
+
+/** Next authorized step after an admission failure, shared by Work and Slack (PublicTurn.nextAction wording). */
+export const admissionFailureGuidance: Record<AdmissionFailure, string> = {
+  session_start_retry_limit: "The session could not start after retries. Resolve the startup failure, then submit again with a new key.",
+  queue_entry_lost: "The queued request was lost before it started. Resolve the startup failure, then submit again with a new key.",
+  model_unavailable: "The selected model is unavailable. Choose an available model, then submit again with a new key.",
 }
 
 export const workAttentionLabel: Record<WorkAttention, string> = {

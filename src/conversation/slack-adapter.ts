@@ -8,7 +8,7 @@ import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
-import { conversationProgress } from "../work-progress"
+import { admissionFailureGuidance, conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import type { ConversationAdmissions } from "./admissions"
 import type { ConversationBudgetReservations } from "./budget-reservations"
@@ -429,7 +429,7 @@ export class ConversationSlackAdapter {
     if (!state.slack || !this.options.env().SLACK_BOT_TOKEN) return
     if (event.type === "assistant") await this.postChunked(state.slack.channel, event.text, state.slack.replyTs)
     if (event.type === "permission") await this.postPermission(state.slack, event)
-    if (event.type === "error") await this.postChunked(state.slack.channel, `⚠️ ${event.message}`, state.slack.replyTs)
+    if (event.type === "error") await this.postChunked(state.slack.channel, this.errorText(state, event), state.slack.replyTs)
   }
 
   async postChunked(channel: string, text: string, threadTs?: string, blocks?: SlackNoticeBlocks): Promise<void> {
@@ -566,6 +566,13 @@ export class ConversationSlackAdapter {
       return { kind: result.kind }
     }
     return { kind: result.kind, depth: result.depth, limit: result.limit }
+  }
+
+  /** Error reply text plus the failed turn's admission next step, when it has one. */
+  private errorText(state: { turns?: TurnRecord[] }, event: Extract<ConversationEvent, { type: "error" }>): string {
+    const turn = event.turnID ? state.turns?.find(candidate => candidate.id === event.turnID) : undefined
+    const guidance = turn?.admissionFailure ? `\n${admissionFailureGuidance[turn.admissionFailure]}` : ""
+    return `⚠️ ${event.message}${guidance}`
   }
 
   private queueFailureMessage(result: Awaited<ReturnType<ConversationAdmissions["enqueue"]>>, priorError?: unknown): string {

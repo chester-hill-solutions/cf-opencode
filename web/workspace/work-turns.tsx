@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { Status } from "@aboiteau/ui"
 import { ApiError } from "../shared/api"
 import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
+import { admissionFailureGuidance } from "../../src/work-progress"
 import { WorkTurnControls, type TurnControlContext } from "./work-turn-controls"
 import { WorkTurnReply } from "./work-turn-reply"
 
@@ -38,6 +39,7 @@ function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: Tur
         {turn.accounting.state === "held" && <span>Usage hold active</span>}
       </div>
       <div className="conversation-key">{turn.id}</div>
+      {turn.admissionFailure && <p className="connection-note" role="status">{admissionFailureGuidance[turn.admissionFailure]}</p>}
       <WorkTurnControls turn={turn} context={context} />
       {turn.state !== "queued" && (
         <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
