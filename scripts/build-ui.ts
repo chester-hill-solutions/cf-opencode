@@ -63,7 +63,7 @@ await Promise.all([
       renderToStaticMarkup(createElement(MarketingPage))
     )
   ),
-  copyFile(resolve(root, "web/index.html"), resolve(output, "settings/index.html")),
+  copyFile(resolve(root, "web/settings.html"), resolve(output, "settings/index.html")),
   copyFile(resolve(root, "web/workspace.html"), resolve(output, "workspace/index.html")),
   copyFile(resolve(root, "web/ui-kit.html"), resolve(output, "ui-kit/index.html")),
   copyFile(resolve(root, "web/onboarding.html"), resolve(output, "onboarding/index.html")),
@@ -85,5 +85,5 @@ for (const file of await readdir(resolve(root, "packages/ui/assets"))) {
 }
 await Bun.write(resolve(output, "brand/logo.svg"), logoSvgMarkup())
 console.log(
-  "Built Aboiteau marketing, workspace, settings, onboarding, UI kit and brand assets in public/."
+  "Built Aboiteau marketing, workspace, settings, onboarding, design system and brand assets in public/."
 )

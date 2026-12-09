@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { ArrowDown, ArrowRight, GitBranch, MessageSquare, Monitor, Terminal } from "lucide-react"
+import { ArrowDown, GitBranch, MessageSquare, Monitor, Terminal } from "lucide-react"
 import { LinkButton, Logo, Status } from "@aboiteau/ui"
 import { SiteFooter, SiteHeader } from "./shared/site-header"
 
@@ -27,23 +27,23 @@ function MarketingHero() {
         </h1>
         <div className="hero-lead space-y-3">
           <p>
-            When a coding session ends, you may have to piece together what changed, which
-            checks passed, and what to do next.
+            Aboiteau is an operator-owned coding-agent execution service. Ask from Slack or the
+            workspace, and the agent runs in your own account.
           </p>
           <p>
-            Aboiteau gives OpenCode a persistent workspace. Come back to the same conversation
-            and files, follow the work, and review the result.
+            Come back to the same conversation and files, follow the work, and review before
+            publishing.
           </p>
         </div>
         <div className="hero-actions">
-          <LinkButton href="/workspace/" size="touch">
-            Open Workspace <ArrowRight aria-hidden="true" />
+          <LinkButton href="/onboarding/" size="touch">
+            Get started <span aria-hidden="true">→</span>
           </LinkButton>
           <a className="text-link" href="#how-it-works">
             See the workflow <ArrowDown size={16} aria-hidden="true" />
           </a>
         </div>
-        <p className="hero-note">Runs in your Cloudflare account.</p>
+        <p className="hero-note">Slack is the first connector.</p>
       </div>
       <figure className="hero-story">
         <figcaption className="story-caption">
@@ -124,7 +124,8 @@ function TaskWorkflow() {
             <h3>Review the result</h3>
             <p>
               For a repository task, open Review to see the observed commit and which recorded
-              checks match it. Export a patch when the reviewed revision is available.
+              checks match it. Export a patch or publish a draft pull request when the reviewed
+              revision is ready.
             </p>
           </div>
         </li>
@@ -142,14 +143,17 @@ export function MarketingPage() {
 
         <section className="marketing-principles" aria-label="Ways to work with Aboiteau">
           <p>
-            <Monitor aria-hidden="true" />
-            <strong>Workspace</strong>
-            <span>Send a task, follow progress, and open Review.</span>
-          </p>
-          <p>
             <MessageSquare aria-hidden="true" />
             <strong>Slack</strong>
-            <span>Message Aboiteau in a thread or DM when Slack is configured.</span>
+            <span>
+              Message Aboiteau in a thread or DM. Follow turns and approve requests without
+              leaving the conversation.
+            </span>
+          </p>
+          <p>
+            <Monitor aria-hidden="true" />
+            <strong>Work</strong>
+            <span>Start a conversation, follow progress, and open Review.</span>
           </p>
           <p>
             <Terminal aria-hidden="true" />
@@ -167,7 +171,7 @@ export function MarketingPage() {
               Decide how much independence the agent should have before you hand off a task.
             </p>
             <LinkButton href="/settings/" variant="outline">
-              Explore settings <ArrowRight aria-hidden="true" />
+              Explore settings <span aria-hidden="true">→</span>
             </LinkButton>
           </div>
           <dl className="control-list">
@@ -193,11 +197,11 @@ export function MarketingPage() {
         <section className="marketing-section marketing-start" aria-labelledby="start-title">
           <h2 id="start-title" className="text-balance">Set up your deployment</h2>
           <p>
-            Already deployed? Connect a model provider, then open Workspace. Connect GitHub to work
-            with private repositories.
+            Already deployed? Connect a model provider, then open Work. Connect GitHub to work with
+            private repositories.
           </p>
           <LinkButton href="/onboarding/" size="touch">
-            Set up Aboiteau <ArrowRight aria-hidden="true" />
+            Get started <span aria-hidden="true">→</span>
           </LinkButton>
           <a
             className="text-link"
