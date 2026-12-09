@@ -6,13 +6,25 @@ import type { ConversationState, ConversationStore } from "../state"
 import { parseWorkspacePatch, workspacePatchFilename } from "../workspace-patch"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, parseSourceRestoreFailure, sourceCheckpointSHA256,
-  type CheckpointFailure, type SourceCheckpointReceipt, type SourceCheckpointStatus, type SourceRestoreFailureCode,
-  type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
+  type CheckpointFailure, type SourceCheckpointError, type SourceCheckpointReceipt, type SourceCheckpointStatus,
+  type SourceRestoreFailureCode, type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
 
 const noStore = { "cache-control": "no-store" }
 const downloadPath = `${WORKSPACE_SOURCE_CHECKPOINT}/patch`
 
+function sourceCheckpointError(error: SourceCheckpointError, status: number, extra: object = {}): Response {
+  return Response.json({ error, ...extra }, { status, headers: noStore })
+}
+
 export type SourceCheckpointReadCode = Extract<SourceRestoreFailureCode, `checkpoint_${string}`>
+
+/** A read failure keeps its own cause instead of collapsing into "unavailable". */
+const DOWNLOAD_ERROR = {
+  checkpoint_invalid: "source_checkpoint_corrupt",
+  checkpoint_corrupt: "source_checkpoint_corrupt",
+  checkpoint_missing: "source_checkpoint_missing",
+  checkpoint_unavailable: "source_checkpoint_unavailable",
+} satisfies Record<SourceCheckpointReadCode, SourceCheckpointError>
 
 /** A bounded reason the saved source checkpoint cannot be handed to a restore. */
 export class SourceCheckpointReadError extends Error {
@@ -141,7 +153,7 @@ export class ConversationSourceCheckpoint {
     const url = new URL(request.url)
     if (request.method === "GET" && url.pathname === downloadPath) return this.download(url.searchParams.get("sha256"))
     if (request.method === "POST" && url.pathname === WORKSPACE_SOURCE_CHECKPOINT && !await captureWarm().catch(() => false)) {
-      return Response.json({ error: "source_checkpoint_unavailable", ...sourceCheckpointStatus(await this.ports.store.get()) }, { status: 409, headers: noStore })
+      return sourceCheckpointError("source_checkpoint_unavailable", 409, sourceCheckpointStatus(await this.ports.store.get()))
     }
     if ((request.method !== "GET" && request.method !== "POST") || url.pathname !== WORKSPACE_SOURCE_CHECKPOINT) {
       return new Response(null, { status: 405, headers: { ...noStore, allow: url.pathname === downloadPath ? "GET" : "GET, POST" } })
@@ -151,14 +163,17 @@ export class ConversationSourceCheckpoint {
 
   private async download(sha256: string | null): Promise<Response> {
     const source = matchingSource(await this.ports.store.get())
-    if (!source) return Response.json({ error: "source_checkpoint_missing" }, { status: 404, headers: noStore })
-    if (sha256 && sha256 !== source.sha256) return Response.json({ error: "source_checkpoint_changed" }, { status: 409, headers: noStore })
+    if (!source) return sourceCheckpointError("source_checkpoint_missing", 404)
+    if (sha256 && sha256 !== source.sha256) return sourceCheckpointError("source_checkpoint_changed", 409)
     try {
       const bytes = await this.verifiedBytes(source)
-      if (matchingSource(await this.ports.store.get())?.key !== source.key) return new Response(null, { status: 409, headers: noStore })
+      if (matchingSource(await this.ports.store.get())?.key !== source.key) return sourceCheckpointError("source_checkpoint_changed", 409)
       return new Response(bytes, { headers: { ...noStore, "content-type": "application/octet-stream", "x-content-type-options": "nosniff",
         "x-aboiteau-source-sha256": source.sha256, "content-disposition": `attachment; filename="${workspacePatchFilename(source.commit)}"` } })
-    } catch { return Response.json({ error: "source_checkpoint_unavailable" }, { status: 503, headers: noStore }) }
+    } catch (error) {
+      const code = error instanceof SourceCheckpointReadError ? DOWNLOAD_ERROR[error.code] : "source_checkpoint_unavailable"
+      return sourceCheckpointError(code, code === "source_checkpoint_missing" ? 404 : 503)
+    }
   }
 
   /**

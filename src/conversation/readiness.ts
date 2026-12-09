@@ -12,9 +12,8 @@ import { accountStateKey, parseConversationKey } from "../tenancy"
 import { parseRuntimeUpgradePending, verifyRestoredRuntimeUpgrade, type RuntimeUpgradePending } from "../runtime-upgrade"
 import { logEvent } from "../log"
 import { parseWorkspaceRepositoryBinding, repositoryConflictFrom, parseWorkspaceRepositoryReceipt, WorkspaceRepositoryConflictError } from "../workspace-repository"
-import { parseSourceRestore, SOURCE_RECOVERY_TERM, SOURCE_RESTORE_FAILURE_LABEL, SOURCE_RESTORE_FAILURE_NEXT_STEP,
-  SOURCE_RESTORE_FAILURE_VERSION, WORKSPACE_SOURCE_RESTORE, type SourceRestoreFailure,
-  type SourceRestoreFailureRecord, type SourceRestoreResult } from "../workspace-source-checkpoint"
+import { parseSourceRestore, sourceRestoreFailureMessage, sourceRestoreFailureRecord, WORKSPACE_SOURCE_RESTORE,
+  type SourceRestoreFailure, type SourceRestoreFailureRecord, type SourceRestoreResult } from "../workspace-source-checkpoint"
 import { SourceCheckpointReadError } from "./source-checkpoint"
 
 const OPENCODE_PORT = 4000
@@ -120,10 +119,9 @@ export class ConversationReadiness {
   private async blockSourceRestore(reason: SourceRestoreFailure,
     detail: Pick<SourceRestoreFailureRecord, "code" | "base" | "head"> = {}): Promise<never> {
     this.options.runtime.pauseServer()
-    await this.options.store.patch({
-      sourceRestoreFailure: { schemaVersion: SOURCE_RESTORE_FAILURE_VERSION, reason, at: Date.now(), ...detail },
-    })
-    throw new Error(`${SOURCE_RECOVERY_TERM} is blocked. ${SOURCE_RESTORE_FAILURE_LABEL[reason]} ${SOURCE_RESTORE_FAILURE_NEXT_STEP[reason]}`)
+    const failure = sourceRestoreFailureRecord(reason, detail)
+    await this.options.store.patch({ sourceRestoreFailure: failure })
+    throw new Error(sourceRestoreFailureMessage(failure))
   }
 
   private async requestSourceRestore(control: ContainerPort, bytes: Uint8Array<ArrayBuffer>, startedAt: number): Promise<Response> {

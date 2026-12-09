@@ -26,7 +26,7 @@ import { client, CliError, type AnswerBody, type CliClient, type Delivery } from
 import { issueAsText } from "./github-issue"
 import { waitCanReturn, type WorkAttention } from "../../src/work-progress"
 import { workTurnURL } from "../../src/work-turn-link"
-import { checkpointFailureDisplay, sourceRestoreFailureDisplay,
+import { checkpointFailureDisplay, sourceCheckpointErrorLabel, sourceRestoreFailureDisplay,
   type SourceCheckpointStatus } from "../../src/workspace-source-checkpoint"
 
 type Options = Record<string, string | true>
@@ -120,10 +120,27 @@ function sourceCheckpointOutput(value: unknown): unknown {
   }
 }
 
+/** A bounded source route error becomes its label; anything else keeps its detail. */
+function sourceRecoveryError(cause: unknown): unknown {
+  if (cause instanceof CliError) {
+    const label = sourceCheckpointErrorLabel(cause.code)
+    if (label) return new Error(`${label} (HTTP ${cause.status})`)
+  }
+  return cause
+}
+
+async function sourceRecoveryOutput<T>(work: Promise<T>, project: (value: T) => unknown = value => value): Promise<unknown> {
+  try {
+    return project(await work)
+  } catch (cause) {
+    throw sourceRecoveryError(cause)
+  }
+}
+
 function workspaceCommand(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
   if (command === "review") return api.review(conversation)
-  if (command === "source-checkpoint") return api.sourceCheckpoint(conversation).then(sourceCheckpointOutput)
-  if (command === "capture-source") return api.captureSource(conversation).then(sourceCheckpointOutput)
+  if (command === "source-checkpoint") return sourceRecoveryOutput(api.sourceCheckpoint(conversation), sourceCheckpointOutput)
+  if (command === "capture-source") return sourceRecoveryOutput(api.captureSource(conversation), sourceCheckpointOutput)
   if (command === "recover-source") return recoverSourceCommand(api, conversation, flags)
   if (command !== "revise") throw new Error(`unknown command: ${command}`)
   const remoteHead = required(flags, "remote-head")
@@ -138,9 +155,13 @@ function workspaceCommand(api: CliClient, command: string, conversation: string,
 
 async function recoverSourceCommand(api: CliClient, conversation: string, flags: Options) {
   const output = required(flags, "output")
-  const { bytes, sha256, revision } = await api.recoverSource(conversation, optional(flags, "sha256"))
-  await writeFile(output, bytes, { flag: "wx", mode: 0o600 })
-  return { output, sha256, bytes: bytes.byteLength, ...revision }
+  try {
+    const { bytes, sha256, revision } = await api.recoverSource(conversation, optional(flags, "sha256"))
+    await writeFile(output, bytes, { flag: "wx", mode: 0o600 })
+    return { output, sha256, bytes: bytes.byteLength, ...revision }
+  } catch (cause) {
+    throw sourceRecoveryError(cause)
+  }
 }
 
 function answerCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {

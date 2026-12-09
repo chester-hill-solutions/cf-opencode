@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button, Status } from "@aboiteau/ui"
+import { ApiError } from "../shared/api"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
 import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, shortCommit,
-  sourceRestoreFailureDisplay, type CheckpointFailure, type SourceCheckpointReceipt,
+  sourceCheckpointErrorLabel, sourceRestoreFailureDisplay, type CheckpointFailure, type SourceCheckpointReceipt,
   type SourceRestoreFailureRecord } from "../../src/workspace-source-checkpoint"
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
@@ -112,6 +113,15 @@ function WorkSummary({ work }: { work: ConversationTurnList }) {
 
 type RecoverySource = { token: string; conversation: string }
 
+/** The download route's bounded codes, never the raw code, with its status. */
+function downloadError(cause: unknown): string {
+  if (cause instanceof ApiError && typeof cause.details === "object" && cause.details !== null && "error" in cause.details) {
+    const label = sourceCheckpointErrorLabel(cause.details.error)
+    if (label) return `${label} (HTTP ${cause.status})`
+  }
+  return errorMessage(cause)
+}
+
 function DownloadSource({ source, token, conversation }: RecoverySource & { source: SourceCheckpointReceipt }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
@@ -122,7 +132,7 @@ function DownloadSource({ source, token, conversation }: RecoverySource & { sour
     try {
       savePatch(await readCheckpointPatch(token, conversation, source), source.commit)
     } catch (cause) {
-      setError(errorMessage(cause))
+      setError(downloadError(cause))
     } finally { setPending(false) }
   }
   return (
