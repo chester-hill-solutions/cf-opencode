@@ -7,6 +7,8 @@
  *   cf-opencode source-checkpoint --conversation <key>
  *   cf-opencode capture-source --conversation <key>
  *   cf-opencode recover-source --conversation <key> --output <new-file> [--sha256 <digest>]
+ *   Source recovery: source-checkpoint reports the saved checkpoint and any blocked
+ *   reconcile, capture-source refreshes it, and recover-source downloads it.
  *   cf-opencode revise --conversation <key> --key <idempotency> --text <feedback> --binding <id> --base <sha> --commit <sha> --tree <sha> --remote-head <sha|absent>
  *   cf-opencode turns --conversation <key>
  *   cf-opencode status  --conversation <key> --turn <id>
@@ -24,6 +26,8 @@ import { client, CliError, type AnswerBody, type CliClient, type Delivery } from
 import { issueAsText } from "./github-issue"
 import { waitCanReturn, type WorkAttention } from "../../src/work-progress"
 import { workTurnURL } from "../../src/work-turn-link"
+import { checkpointFailureDisplay, sourceRestoreFailureDisplay,
+  type SourceCheckpointStatus } from "../../src/workspace-source-checkpoint"
 
 type Options = Record<string, string | true>
 
@@ -103,10 +107,23 @@ async function submitText(flags: Options): Promise<string> {
   return text
 }
 
+/** Replace raw failure enums with the same labels Work shows, keeping the rest of the status. */
+function sourceCheckpointOutput(value: unknown): unknown {
+  const status = value as SourceCheckpointStatus
+  const { sourceRestoreFailure: reason, sourceRestoreFailureRecord: record, sourceFailure, workspaceFailure, ...rest } = status
+  const recovery = sourceRestoreFailureDisplay(record ?? reason)
+  return {
+    ...rest,
+    sourceRecovery: recovery ? { status: "blocked", ...recovery } : null,
+    sourceFailure: checkpointFailureDisplay(sourceFailure),
+    workspaceFailure: checkpointFailureDisplay(workspaceFailure),
+  }
+}
+
 function workspaceCommand(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
   if (command === "review") return api.review(conversation)
-  if (command === "source-checkpoint") return api.sourceCheckpoint(conversation)
-  if (command === "capture-source") return api.captureSource(conversation)
+  if (command === "source-checkpoint") return api.sourceCheckpoint(conversation).then(sourceCheckpointOutput)
+  if (command === "capture-source") return api.captureSource(conversation).then(sourceCheckpointOutput)
   if (command === "recover-source") return recoverSourceCommand(api, conversation, flags)
   if (command !== "revise") throw new Error(`unknown command: ${command}`)
   const remoteHead = required(flags, "remote-head")

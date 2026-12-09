@@ -12,7 +12,10 @@ import { accountStateKey, parseConversationKey } from "../tenancy"
 import { parseRuntimeUpgradePending, verifyRestoredRuntimeUpgrade, type RuntimeUpgradePending } from "../runtime-upgrade"
 import { logEvent } from "../log"
 import { parseWorkspaceRepositoryBinding, repositoryConflictFrom, parseWorkspaceRepositoryReceipt, WorkspaceRepositoryConflictError } from "../workspace-repository"
-import { parseSourceRestore, WORKSPACE_SOURCE_RESTORE, type SourceRestoreFailure } from "../workspace-source-checkpoint"
+import { parseSourceRestore, SOURCE_RECOVERY_TERM, SOURCE_RESTORE_FAILURE_LABEL, SOURCE_RESTORE_FAILURE_NEXT_STEP,
+  SOURCE_RESTORE_FAILURE_VERSION, WORKSPACE_SOURCE_RESTORE, type SourceRestoreFailure,
+  type SourceRestoreFailureRecord, type SourceRestoreResult } from "../workspace-source-checkpoint"
+import { SourceCheckpointReadError } from "./source-checkpoint"
 
 const OPENCODE_PORT = 4000
 const CONTROL_PORT = 4001
@@ -87,6 +90,18 @@ function workspaceRestoreQuery(checkpoint: { split?: boolean; state?: unknown },
   return "?part=workspace" + (checkpoint.state ? "" : "&final=1")
 }
 
+function sourceRestoreTransportCode(error: unknown): "timeout" | "network" {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ? "timeout" : "network"
+}
+
+function sourceRestoreFailureDetail(proof: SourceRestoreResult): Pick<SourceRestoreFailureRecord, "code" | "base" | "head"> {
+  return {
+    ...(proof.base === undefined ? {} : { base: proof.base }),
+    ...(proof.head === undefined ? {} : { head: proof.head }),
+    ...(proof.code === undefined ? {} : { code: proof.code }),
+  }
+}
+
 /** Container configuration, archive restore, accounting proof, and onboarding sync. */
 export class ConversationReadiness {
   private providerSyncAt?: number
@@ -102,27 +117,46 @@ export class ConversationReadiness {
    * entries from the source checkpoint after the Stow side is restored; a newer
    * or older checkout HEAD is reported, never overwritten.
    */
-  private async blockSourceRestore(reason: SourceRestoreFailure): Promise<never> {
+  private async blockSourceRestore(reason: SourceRestoreFailure,
+    detail: Pick<SourceRestoreFailureRecord, "code" | "base" | "head"> = {}): Promise<never> {
     this.options.runtime.pauseServer()
-    await this.options.store.patch({ sourceRestoreFailure: reason })
-    throw new Error("Workspace source recovery is blocked: " + reason)
+    await this.options.store.patch({
+      sourceRestoreFailure: { schemaVersion: SOURCE_RESTORE_FAILURE_VERSION, reason, at: Date.now(), ...detail },
+    })
+    throw new Error(`${SOURCE_RECOVERY_TERM} is blocked. ${SOURCE_RESTORE_FAILURE_LABEL[reason]} ${SOURCE_RESTORE_FAILURE_NEXT_STEP[reason]}`)
+  }
+
+  private async requestSourceRestore(control: ContainerPort, bytes: Uint8Array<ArrayBuffer>, startedAt: number): Promise<Response> {
+    try {
+      return await control.fetch("http://container" + WORKSPACE_SOURCE_RESTORE, {
+        method: "POST", body: bytes, headers: { "content-type": "application/octet-stream" },
+        signal: AbortSignal.timeout(30_000),
+      })
+    } catch (error) {
+      const code = sourceRestoreTransportCode(error)
+      logEvent("checkpoint.source.restore", { durationMs: Date.now() - startedAt, status: "unavailable", code })
+      return this.blockSourceRestore("unavailable", { code })
+    }
   }
 
   private async reconcileSourceEntries(control: ContainerPort, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     const startedAt = Date.now()
-    const reconciled = await control.fetch("http://container" + WORKSPACE_SOURCE_RESTORE, {
-      method: "POST", body: bytes, headers: { "content-type": "application/octet-stream" },
-      signal: AbortSignal.timeout(30_000),
-    }).catch(() => undefined)
-    if (!reconciled?.ok) {
-      await reconciled?.body?.cancel().catch(() => {})
-      logEvent("checkpoint.source.restore", { durationMs: Date.now() - startedAt, status: "unavailable", code: reconciled?.status })
-      return this.blockSourceRestore(reconciled?.status === 409 ? "conflict" : "unavailable")
+    const reconciled = await this.requestSourceRestore(control, bytes, startedAt)
+    if (!reconciled.ok) {
+      await reconciled.body?.cancel().catch(() => {})
+      logEvent("checkpoint.source.restore", {
+        durationMs: Date.now() - startedAt, status: reconciled.status === 409 ? "conflict" : "unavailable", code: reconciled.status,
+      })
+      return this.blockSourceRestore(reconciled.status === 409 ? "conflict" : "unavailable", { code: reconciled.status })
     }
     const proof = await reconciled.json().then(parseSourceRestore).catch(() => undefined)
-    logEvent("checkpoint.source.restore", { status: "unavailable", ...proof, durationMs: Date.now() - startedAt, code: reconciled.status })
-    if (!proof) return this.blockSourceRestore("unavailable")
-    if (proof.status === "skipped") return this.blockSourceRestore("head_mismatch")
+    if (!proof) {
+      logEvent("checkpoint.source.restore", { durationMs: Date.now() - startedAt, status: "unavailable", code: "invalid_proof" })
+      return this.blockSourceRestore("unavailable", { code: "invalid_proof" })
+    }
+    logEvent("checkpoint.source.restore", { ...proof, durationMs: Date.now() - startedAt, code: reconciled.status })
+    if (proof.status === "skipped") return this.blockSourceRestore("head_mismatch", sourceRestoreFailureDetail(proof))
+    await this.options.store.patch({ sourceRestoreFailure: undefined })
   }
 
   private async restoreWorkspaceArchive(control: ContainerPort, archive: R2ObjectBody, query: string): Promise<number> {
@@ -229,7 +263,7 @@ export class ConversationReadiness {
         ? await this.options.upgrade.checkpoint(upgradePending)
         : await this.options.checkpoints.latest()
       if (checkpoint) {
-        const source = await this.options.checkpoints.source.restorable().catch(() => this.blockSourceRestore("unavailable"))
+        const source = await this.options.checkpoints.source.restorable().catch((error: unknown) => this.blockSourceRestore("unavailable", { code: error instanceof SourceCheckpointReadError ? error.code : "checkpoint_unavailable" }))
         const workspaceQuery = workspaceRestoreQuery(checkpoint, source !== null)
         restoreWorkspaceMs = await this.restoreWorkspaceArchive(control, checkpoint.workspace, workspaceQuery)
         if (source) await this.reconcileSourceEntries(control, source.bytes)
@@ -256,7 +290,7 @@ export class ConversationReadiness {
             ...(stateProof?.timings ? { timings: stateProof.timings } : {}),
           })
         }
-        await this.options.store.patch({ checkpointFingerprint: undefined, checkpointStateFingerprint: undefined, sourceRestoreFailure: undefined })
+        await this.options.store.patch({ checkpointFingerprint: undefined, checkpointStateFingerprint: undefined })
       } else if (!upgradePending) {
         // A fresh conversation inherits the account provider credentials. A
         // namespaced agent never falls back to the legacy global account seed.

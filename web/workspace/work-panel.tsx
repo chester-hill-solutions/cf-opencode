@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
-import type { CheckpointFailure, SourceCheckpointReceipt, SourceRestoreFailure } from "../../src/workspace-source-checkpoint"
+import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, shortCommit,
+  sourceRestoreFailureDisplay, type CheckpointFailure, type SourceCheckpointReceipt,
+  type SourceRestoreFailureRecord } from "../../src/workspace-source-checkpoint"
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"
@@ -131,39 +133,13 @@ function DownloadSource({ source, token, conversation }: RecoverySource & { sour
   )
 }
 
-const checkpointPhaseLabel: Record<CheckpointFailure["phase"], string> = {
-  source: "Source capture",
-  prepare: "Workspace preparation",
-  workspace: "Workspace capture",
-  state: "Conversation state",
-  publish: "Publication",
-}
-
-const checkpointReasonLabel: Record<CheckpointFailure["reason"], string> = {
-  timeout: "timed out",
-  unavailable: "unavailable",
-  size_limit: "exceeded the size limit",
-}
-
 function checkpointFailureText(failure: CheckpointFailure) {
-  return `${checkpointPhaseLabel[failure.phase]} ${checkpointReasonLabel[failure.reason]} · ${dateTime(failure.at)}`
+  return `${CHECKPOINT_PHASE_LABEL[failure.phase]} ${CHECKPOINT_REASON_LABEL[failure.reason]} · ${dateTime(failure.at)}`
 }
-
-const sourceRestoreFailureLabel = {
-  unavailable: "Source checkpoint or reconciliation is unavailable.",
-  conflict: "The runtime refused to reconcile the restored workspace.",
-  head_mismatch: "The restored checkout and source checkpoint are at different commits.",
-} satisfies Record<SourceRestoreFailure, string>
-
-const sourceRestoreFailureNextStep = {
-  unavailable: "Retry the recovery.",
-  conflict: "Recover the workspace manually or start a new conversation.",
-  head_mismatch: "Recover the workspace manually or start a new conversation.",
-} satisfies Record<SourceRestoreFailure, string>
 
 function BaseCommit({ base }: { base: string }) {
   const [copied, setCopied] = useState(false)
-  const short = base.slice(0, 7)
+  const short = shortCommit(base) ?? base.slice(0, 7)
   async function copy() {
     try {
       await navigator.clipboard.writeText(base)
@@ -183,15 +159,18 @@ function BaseCommit({ base }: { base: string }) {
   )
 }
 
-function RestoreFailure({ failure, download }: { failure: SourceRestoreFailure | null; download: ReactNode }) {
-  if (!failure) return <>{download}</>
+function RestoreFailure({ failure, download }: { failure: SourceRestoreFailureRecord | null; download: ReactNode }) {
+  const display = sourceRestoreFailureDisplay(failure)
+  if (!display) return <>{download}</>
   return (
     <>
       <div className="work-actions">
-        <Status tone="error">Recovery blocked</Status>
-        <p role="status">{sourceRestoreFailureLabel[failure]}</p>
+        <Status tone="error">{SOURCE_RECOVERY_TERM} blocked</Status>
+        <p role="status">{display.label}</p>
       </div>
-      <p className="connection-note">{sourceRestoreFailureNextStep[failure]}</p>
+      <p className="connection-note">{display.nextStep}</p>
+      {display.detail && <p className="connection-note">{display.detail}</p>}
+      {display.at > 0 && <p className="connection-note">Recorded {dateTime(display.at)}</p>}
       {download}
     </>
   )
@@ -199,8 +178,8 @@ function RestoreFailure({ failure, download }: { failure: SourceRestoreFailure |
 
 function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
   if (!recovery) return null
-  const { source, sourceFailure, sourceRestoreFailure, workspaceFailure, activityAfterCapture, checkpointPending } = recovery
-  if (![source, sourceFailure, sourceRestoreFailure, workspaceFailure, activityAfterCapture, checkpointPending].some(Boolean)) return null
+  const { source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending } = recovery
+  if (![source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending].some(Boolean)) return null
   const download = source && (
     <DownloadSource key={`${conversation}:${source.sha256}`} token={token} conversation={conversation} source={source} />
   )
@@ -221,7 +200,7 @@ function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & 
         {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureText(sourceFailure)}</dd></div>}
         {workspaceFailure && <div><dt>Full checkpoint failure</dt><dd>{checkpointFailureText(workspaceFailure)}</dd></div>}
       </dl>
-      <RestoreFailure failure={sourceRestoreFailure} download={download} />
+      <RestoreFailure failure={sourceRestoreFailureRecord} download={download} />
     </section>
   )
 }
