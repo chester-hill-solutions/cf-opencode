@@ -12,6 +12,8 @@
  * unknown, invalid or unavailable binding fails closed instead of falling back.
  */
 
+import { logEvent } from "./log"
+
 export interface AgentRef {
   tenantID: string
   agentID: string
@@ -160,4 +162,66 @@ export async function resolveAgentForChannel(
     throw resolution.cause instanceof Error ? resolution.cause : new Error("tenancy database unavailable")
   }
   return undefined
+}
+
+/** The registry the alert fan-out reads; D1 is absent in legacy mode. */
+export interface AgentRegistryEnv {
+  TENANCY?: TenancyDatabase
+}
+
+/** Validated agents plus the rows that could not be used. */
+export interface AgentSelection {
+  agents: AgentRef[]
+  /** Rows dropped because they cannot address a Settings DO. */
+  rejected: number
+}
+
+/** Deduplication identity: tenant and agent ids cannot contain `:`. */
+function agentIdentity(agent: AgentRef): string {
+  return `${agent.tenantID}:${agent.agentID}`
+}
+
+/**
+ * Validate and deduplicate agent refs, keeping first-seen order. Invalid refs
+ * are counted in `rejected`, never dropped silently.
+ */
+export function selectAgents(agents: Iterable<AgentRef>): AgentSelection {
+  const seen = new Set<string>()
+  const selected: AgentRef[] = []
+  let rejected = 0
+  for (const agent of agents) {
+    if (!validAgentRef(agent)) {
+      rejected++
+      continue
+    }
+    const identity = agentIdentity(agent)
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    selected.push({ tenantID: agent.tenantID, agentID: agent.agentID })
+  }
+  return { agents: selected, rejected }
+}
+
+/**
+ * Every agent registered in D1, validated and deduplicated, with the
+ * malformed rows counted. A D1 failure is thrown, never flattened to an empty
+ * list: "no agents" would silently turn the alert fan-out off. No binding
+ * means legacy mode, where the registry does not exist yet.
+ */
+export async function enumerateAgents(env: Pick<TenancyEnv, "TENANCY">): Promise<AgentSelection> {
+  if (!env.TENANCY) return { agents: [], rejected: 0 }
+  const { results } = await env.TENANCY.prepare(
+    "SELECT id, tenant_id FROM agents ORDER BY created_at, id",
+  ).bind().all<{ id: string; tenant_id: string }>()
+  return selectAgents(results.map(row => ({ tenantID: row.tenant_id, agentID: row.id })))
+}
+
+/**
+ * The validated, deduplicated agent list. Malformed rows are logged with their
+ * count before being left out; {@link enumerateAgents} returns the count.
+ */
+export async function listAgents(env: Pick<TenancyEnv, "TENANCY">): Promise<AgentRef[]> {
+  const { agents, rejected } = await enumerateAgents(env)
+  if (rejected > 0) logEvent("tenancy.agents.rejected", { rejected })
+  return agents
 }
