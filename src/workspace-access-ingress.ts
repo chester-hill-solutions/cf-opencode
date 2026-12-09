@@ -6,7 +6,7 @@ import type { Env } from "./env"
 import { readBoundedResponseBytes } from "./http-json"
 import { logEvent } from "./log"
 import { admitSlackActor } from "./slack-actor"
-import { agentKeyPrefix, parseConversationKey, resolveAgentForChannel } from "./tenancy"
+import { agentKeyPrefix, parseConversationKey, resolveChannelAgent, tenancyMode } from "./tenancy"
 import { conversationStub, KEY_PATTERN, safeDecode } from "./worker-routes"
 import { privateSlackReply } from "./workspace-access-slack"
 
@@ -42,10 +42,32 @@ function signedActor(payload: SlackInteractionPayload) {
   return parsed.success ? parsed.data : undefined
 }
 
-async function channelStillAssigned(env: Env, actor: SlackActor, key: string) {
-  const assigned = await resolveAgentForChannel(env, actor.team, actor.channel)
+/**
+ * Whether the channel currently routes to the agent that owns `key`.
+ *
+ * Strict tenancy denies an unbound channel even for a legacy key: two
+ * `undefined`s are not proof of ownership. The explicit legacy mode keeps the
+ * pre-tenancy projection, and a namespaced key never matches an unbound channel.
+ */
+export async function channelOwnsConversation(
+  env: Pick<Env, "TENANCY" | "TENANCY_MODE">,
+  team: string | undefined,
+  channel: string | undefined,
+  key: string | undefined,
+): Promise<boolean> {
   const owner = parseConversationKey(key)
-  return (assigned ? agentKeyPrefix(assigned) : undefined) === (owner ? agentKeyPrefix(owner) : undefined)
+  const resolution = await resolveChannelAgent(env, team, channel)
+  switch (resolution.state) {
+    case "resolved":
+      return Boolean(owner && agentKeyPrefix(owner) === agentKeyPrefix(resolution.agent))
+    case "unbound":
+      return tenancyMode(env) === "legacy" && !owner
+    case "legacy":
+      return !owner
+    case "invalid":
+    case "unavailable":
+      return false
+  }
 }
 
 /** Called only after the Slack signature and canary routing have been checked. */
@@ -72,7 +94,7 @@ export async function handleWorkspaceAccessAction(payload: SlackInteractionPaylo
 
 async function canConnect(env: Env, actor: SlackActor, target: ConnectTarget): Promise<boolean> {
   if (!admitSlackActor(env, actor, actor.team)) return false
-  return channelStillAssigned(env, actor, target.key)
+  return channelOwnsConversation(env, actor.team, actor.channel, target.key)
 }
 
 function linkRefusal(status: number): string {

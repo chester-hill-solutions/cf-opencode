@@ -17,7 +17,7 @@ export type SavedWorkspaceStatus = WorkspaceStatusResult | { kind: "missing" }
 export function workspaceCredentialOwner(env: Env, conversation: string | undefined, actor: { team: string; user: string }): WorkspaceCredentialOwner {
   const agent = parseConversationKey(conversation)
   return {
-    namespace: agent ? `agent/${agent.tenantID}:${agent.agentID}` : `legacy/${workspaceID(env)}`,
+    namespace: agent ? `${agent.tenantID}:${agent.agentID}` : `legacy/${workspaceID(env)}`,
     team: actor.team, user: actor.user,
   }
 }

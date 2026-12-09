@@ -6,7 +6,7 @@ import {
   type HarnessSettings,
   type OnboardingState,
 } from "./settings"
-import { workspaceID } from "./vault"
+import { settingsVaultWorkspace } from "./vault"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
 import { credentialUse, readNamedSecret } from "./settings-credentials"
@@ -92,7 +92,7 @@ export class Settings extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
     if (new URL(request.url).pathname === "/credentials/use" && request.method === "POST") {
-      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), workspaceID(this.env), this.ctx))
+      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx))
       this.tail = run.then(() => undefined, () => undefined)
       return run
     }
@@ -391,7 +391,7 @@ export class Settings extends DurableObject<Env> {
     if (url.pathname === "/secrets" && request.method === "GET") {
       const vault = this.vaultOrError()
       if (vault instanceof Response) return vault
-      return vaultKeysResponse(vault, workspaceID(this.env))
+      return vaultKeysResponse(vault, settingsVaultWorkspace(this.ctx.id.name))
     }
 
     if (url.pathname === "/secrets/put" && request.method === "POST") {
@@ -401,12 +401,12 @@ export class Settings extends DurableObject<Env> {
       if (!body.key || typeof body.value !== "string") {
         return Response.json({ error: "key and value are required" }, { status: 400 })
       }
-      await vault.setSecret(workspaceID(this.env), body.key, body.value)
+      await vault.setSecret(settingsVaultWorkspace(this.ctx.id.name), body.key, body.value)
       return Response.json({ ok: true })
     }
 
     if (url.pathname === "/secrets/get" && request.method === "POST") {
-      return readNamedSecret(request, workspaceID(this.env), () => this.vaultOrError())
+      return readNamedSecret(request, settingsVaultWorkspace(this.ctx.id.name), () => this.vaultOrError())
     }
 
     if (url.pathname === "/secrets/delete" && request.method === "POST") {
@@ -414,7 +414,7 @@ export class Settings extends DurableObject<Env> {
       if (vault instanceof Response) return vault
       const body = (await request.json()) as { key?: string }
       if (!body.key) return Response.json({ error: "key is required" }, { status: 400 })
-      await vault.deleteSecret(workspaceID(this.env), body.key)
+      await vault.deleteSecret(settingsVaultWorkspace(this.ctx.id.name), body.key)
       return Response.json({ ok: true })
     }
 

@@ -3,7 +3,7 @@ import type { Env } from "../env"
 import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
 import { readCredential } from "../credential-read"
-import { GITHUB_TOKEN_KEY } from "../vault"
+import { GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
 import { readGitHubReviewRepository } from "../github-review-source"
 import { deriveGitHubReviewWebhookSecret, GITHUB_REVIEW_DELIVERY_PATH, githubReviewWebhookPath } from "../github-review-webhook"
 import { githubReviewPreviewInput } from "../github-review-preview-contract"
@@ -57,7 +57,7 @@ export class GitHubReviewAutomation {
     this.journal = new GitHubReviewJournal({ storage: options.storage, store: options.store, schedule: options.schedule, now: () => Date.now() })
     this.runner = new GitHubReviewRunner({
       conversationID: id, journal: this.journal,
-      accounting: new GitHubReviewAccounting(id, { fetch: (input, init) => env.SETTINGS.getByName("global").fetch(input, init) }),
+      accounting: new GitHubReviewAccounting(id, { fetch: (input, init) => this.settings().fetch(input, init) }),
       lock: options.lock, scope: () => this.scope(), token: () => this.token(),
       configuration: () => this.providerConfig(), providerCredential: async () => env.PROVIDER_PROXY_API_KEY,
       fetchProvider: (request) => fetch(request), now: () => Date.now(),
@@ -68,7 +68,9 @@ export class GitHubReviewAutomation {
     return parseGitHubReviewProviderConfig(this.options.env.GITHUB_REVIEW_PROVIDER)
   }
 
-  private token() { return readCredential(this.options.env, GITHUB_TOKEN_KEY) }
+  private settings() { return conversationSettings(this.options.env, this.options.key()) }
+
+  private token() { return readCredential(this.settings(), GITHUB_TOKEN_KEY) }
 
   private async scope(): Promise<ReviewScope | undefined> {
     const scope = await this.options.scope()

@@ -4,14 +4,15 @@ import { workspaceStatusToken } from "../agent-tool-token"
 import { bearerAuthorized, constantTimeEqual, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { logEvent } from "../log"
-import { agentKeyPrefix, parseConversationKey, resolveAgentForChannel } from "../tenancy"
+import { parseConversationKey } from "../tenancy"
 import { isSettled, latestAssistantReply, turnFailure, type MessageInfo, type TurnFailure } from "../messages"
 import type { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { isTerminalTurn, turnByID } from "../turns"
-import { accountVault, workspaceID } from "../vault"
+import { accountVault, agentVaultWorkspace, workspaceID } from "../vault"
 import { privateSlackReply } from "../workspace-access-slack"
 import { workspaceCredentialOwner, workspaceCredentialStub, type SavedWorkspaceStatus } from "../workspace-credential-vault"
+import { channelOwnsConversation } from "../workspace-access-ingress"
 import type { SlackAccessRequester } from "./requests"
 import { previousSlackWorkspace } from "./slack-workspace-context"
 import { randomWorkspaceAccessCapability, readWorkspaceStatus, resolveWorkspaceStatus, SLACK_ACTOR_ID, validWorkspaceKey, WORKSPACE_ACCESS_ACTION,
@@ -82,7 +83,11 @@ function scopeFor(state: ConversationState, sessionID: string) {
 export class ConversationWorkspaceAccess {
   constructor(private readonly options: Options) {}
   private get storage() { return this.options.storage }
-  private get namespace() { return `workspace-access/${workspaceID(this.options.env)}` }
+  /** Vault namespace: the conversation's agent, or the legacy single tenant. */
+  private get namespace() {
+    const agent = parseConversationKey(this.options.key())
+    return `workspace-access/${agent ? agentVaultWorkspace(agent) : workspaceID(this.options.env)}`
+  }
 
   route(request: Request): Promise<Response> | undefined {
     const path = new URL(request.url).pathname
@@ -277,9 +282,7 @@ export class ConversationWorkspaceAccess {
   }
 
   private async stillAssigned({ team, channel }: SlackAccessRequester): Promise<boolean> {
-    const assigned = await resolveAgentForChannel(this.options.env, team, channel)
-    const original = parseConversationKey(this.options.key())
-    return (assigned && agentKeyPrefix(assigned)) === (original && agentKeyPrefix(original))
+    return channelOwnsConversation(this.options.env, team, channel, this.options.key())
   }
 
   /** Preserve the original turn before the receipt and observe only work after it. */
