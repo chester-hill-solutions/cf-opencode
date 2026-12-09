@@ -1,21 +1,21 @@
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import {
   Button,
   Checkbox,
   Field,
   FieldDescription,
+  FieldError,
   FieldLabel,
   Input,
   NativeSelect,
   Status,
   Textarea,
-  Alert,
-  AlertTitle,
-  AlertDescription,
   type BrandAccent,
 } from "@aboiteau/ui"
 import { useSettings, ruleLines, type PermissionKind } from "./use-settings"
 import { SiteHeader } from "../shared/site-header"
+
+type SettingsState = ReturnType<typeof useSettings>
 
 const sections: ReadonlyArray<{
   id: string
@@ -26,10 +26,10 @@ const sections: ReadonlyArray<{
   {
     id: "connection",
     number: "01",
-    title: "Connection",
+    title: "Account & agent",
     accent: "ultramarine",
   },
-  { id: "workspace", number: "02", title: "Workspace", accent: "vermilion" },
+  { id: "repository", number: "02", title: "Repository defaults", accent: "vermilion" },
   {
     id: "model-runtime",
     number: "03",
@@ -75,20 +75,165 @@ function Section({
   )
 }
 
+function AccountStrip({
+  state,
+  tokenFormOpen,
+  onToggleTokenForm,
+}: {
+  state: SettingsState
+  tokenFormOpen: boolean
+  onToggleTokenForm(): void
+}) {
+  const { label: status, tone } = state.presentation
+  return (
+    <>
+      <dl className="inspection-grid">
+        <div>
+          <dt>Account</dt>
+          <dd>{state.authenticated ? "Signed in with an API token" : "Not signed in"}</dd>
+        </div>
+        <div>
+          <dt>Agent</dt>
+          <dd>{state.saved ? state.saved.model : "Load settings to see the active model"}</dd>
+        </div>
+      </dl>
+      <div className="setup-actions">
+        <Status tone={tone}>{status}</Status>
+        <Button
+          variant="outline"
+          aria-expanded={tokenFormOpen}
+          aria-controls="token-form"
+          onPress={onToggleTokenForm}
+        >
+          {tokenFormOpen ? "Hide token form" : "Use an API token"}
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function TokenFallback({ state }: { state: SettingsState }) {
+  const { pending } = state
+  const loadError = state.error?.scope === "load" ? state.error.message : undefined
+  return (
+    <div id="token-form">
+      <form
+        className="connect-row"
+        aria-busy={pending}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void state.load()
+        }}
+      >
+        <Field>
+          <FieldLabel htmlFor="token">API token</FieldLabel>
+          <Input
+            id="token"
+            name="token"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            value={state.token}
+            onChange={(event) => state.setToken(event.target.value)}
+            disabled={pending || state.dirty}
+            aria-invalid={!!loadError}
+            aria-describedby={loadError ? "token-description token-error" : "token-description"}
+          />
+          {loadError && (
+            <FieldError id="token-error" role="alert">
+              {loadError}
+            </FieldError>
+          )}
+        </Field>
+        <Button
+          id="load"
+          type="submit"
+          variant="outline"
+          pending={state.status === "loading"}
+          pendingLabel="Loading…"
+          isDisabled={pending || state.dirty || !state.token.trim()}
+        >
+          Load settings
+        </Button>
+      </form>
+      <p className="connection-note" id="token-description">
+        Your token is remembered in this browser after a successful connection. Use a trusted
+        device.
+        {state.dirty ? " Save your changes before loading settings again." : ""}
+      </p>
+      {!state.storageAvailable && (
+        <p className="connection-note">
+          Browser storage is unavailable. You’ll need to enter your token again next time.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function SaveFooter({ state }: { state: SettingsState }) {
+  const { label: status, tone } = state.presentation
+  const disabled = !state.authenticated || state.pending || state.tokenChanged
+  return (
+    <footer className="save-footer">
+      <div className="save-footer-inner">
+        <div className="save-feedback" role="status" aria-live="polite" aria-atomic="true">
+          <Status id="status" tone={tone}>
+            {status}
+          </Status>
+          <span className="save-hint">
+            Saved settings apply to new turns. Running conversations restart to use them.
+          </span>
+        </div>
+        <Button
+          id="save"
+          type="submit"
+          form="settings"
+          pending={state.status === "saving"}
+          pendingLabel="Saving…"
+          isDisabled={disabled || !state.dirty}
+        >
+          Save settings
+        </Button>
+      </div>
+      {state.error?.scope === "save" && (
+        <p id="errorDetail" className="save-error" role="alert">
+          {state.error.message}
+        </p>
+      )}
+    </footer>
+  )
+}
+
 export function SettingsApp() {
   const state = useSettings()
   const { draft, update, pending } = state
-  const { label: status, tone } = state.presentation
   const [customSelected, setCustomSelected] = useState(false)
+  const [tokenFormRequested, setTokenFormRequested] = useState<boolean | null>(null)
   const knownModel = state.models.some((model) => model.ref === draft.model)
   const custom = customSelected || !knownModel
   const disabled = !state.authenticated || pending || state.tokenChanged
   const groups = [...new Set(state.models.map((model) => model.providerID))]
   const recommended = state.models.find((model) => model.ref === state.recommended)
+  const repositorySet = draft.workspaceRepo.trim().length > 0
+  const loadError = state.error?.scope === "load" ? state.error.message : undefined
+  const tokenFormOpen = tokenFormRequested ?? (!state.loaded || !!loadError)
   const fieldError = (name: string) =>
     state.error?.scope === "save" && state.error.message.startsWith(name)
       ? state.error.message
       : undefined
+
+  /**
+   * @effect Keep the fallback token form in step with the connection: open it when a
+   *   load fails, close it once settings have loaded.
+   * @effect-deps state.loaded, state.error
+   * @effect-side-effects None; it only toggles the fallback form's visibility.
+   * @effect-why-not-loader The loaded and error flags arrive asynchronously from the
+   *   settings request, after the click that started it.
+   */
+  useEffect(() => {
+    if (state.error?.scope === "load") setTokenFormRequested(true)
+    else if (state.loaded) setTokenFormRequested(false)
+  }, [state.loaded, state.error])
 
   return (
     <>
@@ -113,10 +258,13 @@ export function SettingsApp() {
         </nav>
         <main className="settings-main" id="main">
           <div className="page-heading">
-            <p className="eyebrow">Your workspace. Your rules.</p>
+            <p className="eyebrow">Your agent. Your rules.</p>
             <h1>Settings</h1>
-            <p className="lead">Choose how your coding agent works.</p>
-            <nav className="heading-spectrum" aria-label="Jump to a settings section">
+            <p className="lead">Choose how your agent works.</p>
+            <nav
+              className="heading-spectrum min-[52rem]:hidden!"
+              aria-label="Jump to a settings section"
+            >
               {sections.map((section) => (
                 <a key={section.id} href={"#" + section.id} data-accent={section.accent}>
                   <span className="heading-spectrum-chip" aria-hidden="true">
@@ -131,57 +279,15 @@ export function SettingsApp() {
             id="connection"
             accent="ultramarine"
             number="01"
-            title="Connection"
-            description="Load the current settings for your deployment."
+            title="Account & agent"
+            description="Your deployment sign-in and the agent these settings configure."
           >
-            <form
-              className="connect-row"
-              onSubmit={(event) => {
-                event.preventDefault()
-                void state.load()
-              }}
-            >
-              <Field>
-                <FieldLabel htmlFor="token">API token</FieldLabel>
-                <Input
-                  id="token"
-                  name="token"
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={state.token}
-                  onChange={(event) => state.setToken(event.target.value)}
-                  disabled={pending || state.dirty}
-                  aria-describedby="token-description"
-                />
-              </Field>
-              <Button
-                id="load"
-                type="submit"
-                variant="outline"
-                pending={state.status === "loading"}
-                pendingLabel="Loading…"
-                isDisabled={pending || state.dirty || !state.token.trim()}
-              >
-                Load settings
-              </Button>
-            </form>
-            <p className="connection-note" id="token-description">
-              Your token is remembered in this browser after a successful connection. Use a trusted
-              device.
-              {state.dirty ? " Save your changes before loading settings again." : ""}
-            </p>
-            {!state.storageAvailable && (
-              <p className="connection-note">
-                Browser storage is unavailable. You’ll need to enter your token again next time.
-              </p>
-            )}
-            {state.error?.scope === "load" && (
-              <Alert variant="destructive" className="connection-feedback">
-                <AlertTitle>Couldn’t load settings</AlertTitle>
-                <AlertDescription>{state.error.message}</AlertDescription>
-              </Alert>
-            )}
+            <AccountStrip
+              state={state}
+              tokenFormOpen={tokenFormOpen}
+              onToggleTokenForm={() => setTokenFormRequested(!tokenFormOpen)}
+            />
+            {tokenFormOpen && <TokenFallback state={state} />}
           </Section>
           <form
             id="settings"
@@ -198,10 +304,10 @@ export function SettingsApp() {
             >
               <legend className="sr-only">Agent settings</legend>
               <Section
-                id="workspace"
+                id="repository"
                 accent="vermilion"
                 number="02"
-                title="Workspace"
+                title="Repository defaults"
                 description="An optional repository and branch for new conversations; leave blank for general work."
               >
                 <div className="fields-grid">
@@ -216,31 +322,42 @@ export function SettingsApp() {
                       value={draft.workspaceRepo}
                       onChange={(event) => update("workspaceRepo", event.target.value)}
                       aria-invalid={!!fieldError("workspaceRepo")}
-                      aria-describedby={fieldError("workspaceRepo") ? "repo-error" : undefined}
+                      aria-describedby={
+                        fieldError("workspaceRepo") ? "repo-hint repo-error" : "repo-hint"
+                      }
                     />
+                    <FieldDescription id="repo-hint">
+                      The checkout new conversations start from. Leave blank for general work.
+                    </FieldDescription>
                     {fieldError("workspaceRepo") && (
-                      <p className="field-error" id="repo-error">
-                        {fieldError("workspaceRepo")}
-                      </p>
+                      <FieldError id="repo-error">{fieldError("workspaceRepo")}</FieldError>
                     )}
                   </Field>
                   <Field>
                     <FieldLabel htmlFor="workspaceBranch">Branch</FieldLabel>
                     <Input
                       id="workspaceBranch"
-                      placeholder="main"
+                      placeholder={repositorySet ? "main" : "Set a repository first"}
                       autoComplete="off"
                       spellCheck={false}
                       value={draft.workspaceBranch}
                       onChange={(event) => update("workspaceBranch", event.target.value)}
-                      required
+                      required={repositorySet}
+                      disabled={!repositorySet}
                       aria-invalid={!!fieldError("workspaceBranch")}
-                      aria-describedby={fieldError("workspaceBranch") ? "branch-error" : undefined}
+                      aria-describedby={
+                        fieldError("workspaceBranch")
+                          ? "branch-hint branch-error"
+                          : "branch-hint"
+                      }
                     />
+                    <FieldDescription id="branch-hint">
+                      {repositorySet
+                        ? "The branch checked out for new conversations."
+                        : "Available once a repository is set."}
+                    </FieldDescription>
                     {fieldError("workspaceBranch") && (
-                      <p className="field-error" id="branch-error">
-                        {fieldError("workspaceBranch")}
-                      </p>
+                      <FieldError id="branch-error">{fieldError("workspaceBranch")}</FieldError>
                     )}
                   </Field>
                 </div>
@@ -300,7 +417,9 @@ export function SettingsApp() {
                         autoComplete="off"
                         spellCheck={false}
                         required
-                        aria-describedby="custom-model-hint"
+                        aria-describedby={
+                          fieldError("model") ? "custom-model-hint model-error" : "custom-model-hint"
+                        }
                         aria-invalid={!!fieldError("model")}
                       />
                       <FieldDescription id="custom-model-hint">
@@ -308,7 +427,9 @@ export function SettingsApp() {
                           ? "Model catalogue unavailable. Enter provider/model or provider/model#variant."
                           : "Use provider/model or provider/model#variant."}
                       </FieldDescription>
-                      {fieldError("model") && <p className="field-error">{fieldError("model")}</p>}
+                      {fieldError("model") && (
+                        <FieldError id="model-error">{fieldError("model")}</FieldError>
+                      )}
                     </Field>
                   )}
                 </div>
@@ -332,9 +453,7 @@ export function SettingsApp() {
                     />
                     <FieldDescription id="poll-hint">2–60 seconds</FieldDescription>
                     {fieldError("pollSeconds") && (
-                      <p className="field-error" id="poll-error">
-                        {fieldError("pollSeconds")}
-                      </p>
+                      <FieldError id="poll-error">{fieldError("pollSeconds")}</FieldError>
                     )}
                   </Field>
                   <Field>
@@ -439,35 +558,7 @@ export function SettingsApp() {
           </form>
         </main>
       </div>
-      <footer className="save-footer">
-        <div className="save-footer-inner">
-          <div className="save-feedback" role="status" aria-live="polite" aria-atomic="true">
-            <Status id="status" tone={tone} className={tone === "error" ? "error" : undefined}>
-              {status}
-            </Status>
-            <span className="save-hint">
-              {state.loaded
-                ? "Changes apply on the next turn. Your workspace is restored."
-                : "Connect with your API token to get started."}
-            </span>
-          </div>
-          <Button
-            id="save"
-            type="submit"
-            form="settings"
-            pending={state.status === "saving"}
-            pendingLabel="Saving…"
-            isDisabled={disabled || state.tokenChanged || !state.dirty}
-          >
-            Save settings
-          </Button>
-        </div>
-        {state.error?.scope === "save" && (
-          <p id="errorDetail" className="save-error" role="alert">
-            {state.error.message}
-          </p>
-        )}
-      </footer>
+      {state.loaded && <SaveFooter state={state} />}
     </>
   )
 }

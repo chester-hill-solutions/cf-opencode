@@ -21,7 +21,7 @@ import { useOnboarding } from "./use-onboarding"
 const steps = [
   { number: "01", title: "Provider", accent: "ultramarine" },
   { number: "02", title: "GitHub", accent: "vermilion" },
-  { number: "03", title: "Workspace", accent: "yellow" },
+  { number: "03", title: "Repository & model", accent: "yellow" },
   { number: "04", title: "Finish", accent: "pink" },
 ] as const
 
@@ -62,22 +62,74 @@ function Step({
   )
 }
 
+function OAuthPanel({ s }: { s: ReturnType<typeof useOnboarding> }) {
+  const attempt = s.attempt
+  if (!attempt) return null
+  return (
+    <div className="oauth-panel" aria-busy={s.pending}>
+      <Status tone="busy" role="status" aria-live="polite">
+        Waiting for provider connection
+      </Status>
+      <p>
+        {attempt.instructions || "Finish connecting with your provider, then return here."}
+      </p>
+      <a href={attempt.url} target="_blank" rel="noopener noreferrer">
+        Open provider connection ↗
+      </a>
+      {attempt.paste && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            void s.completeOAuth()
+          }}
+        >
+          <Field>
+            <FieldLabel htmlFor="auth-code">Authorization code (required)</FieldLabel>
+            <Input
+              id="auth-code"
+              name="code"
+              required
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={s.code}
+              onChange={(event) => s.setCode(event.target.value)}
+            />
+          </Field>
+          <Button type="submit" pending={s.phase === "complete-oauth"} pendingLabel="Completing…">
+            Complete connection
+          </Button>
+        </form>
+      )}
+      <div className="setup-actions">
+        <Button variant="outline" onPress={() => void s.checkSignIn()} isDisabled={s.pending}>
+          Check connection status
+        </Button>
+        <Button variant="ghost" onPress={s.cancelAttempt} isDisabled={s.pending}>
+          Stop checking
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 export function OnboardingApp() {
   const s = useOnboarding()
   const canOAuth = s.integration?.methods?.some((method) => method.type === "oauth")
   const canKey = s.integration?.methods?.some((method) => method.type === "key")
   const githubConnected = !!s.status?.secrets.github
+  const repositorySet = s.draft.repo.trim().length > 0
   const currentModel = s.models.some((item) => `${item.providerID}/${item.id}` === s.draft.model)
 
   return (
     <>
       <SiteHeader page="onboarding" />
-      <main id="main" className="content-layout setup-layout">
+      <main id="main" className="content-layout">
         <div className="page-heading">
-          <p className="eyebrow">Your workspace / First run</p>
-          <h1>Make yourself at home.</h1>
+          <p className="eyebrow">First run</p>
+          <h1>Get started</h1>
           <p className="lead">
-            Connect a model provider, choose a repository, and give your agent a place to work.
+            Connect a model provider, set repository defaults, and give your agent a place to work.
           </p>
         </div>
         <div className="setup-feedback">
@@ -101,7 +153,7 @@ export function OnboardingApp() {
         </div>
         {!s.authenticated ? (
           <section className="settings-section token-section" aria-labelledby="connect-heading">
-            <h2 id="connect-heading">Connect your deployment</h2>
+            <h2 id="connect-heading">Sign in to your deployment</h2>
             <p className="section-description">
               Enter your deployment’s API token to load its existing connections and settings.
             </p>
@@ -126,7 +178,7 @@ export function OnboardingApp() {
               ))}
             </nav>
             {s.status && !s.status.configured.vault && (
-              <Alert className="setup-notice">
+              <Alert className="setup-notice" role="status">
                 <AlertTitle>Credential vault not configured</AlertTitle>
                 <AlertDescription>
                   Set the deployment’s <code>VAULT_MASTER_KEY</code> before connecting accounts.
@@ -188,64 +240,12 @@ export function OnboardingApp() {
                       onPress={() => void s.beginOAuth()}
                       isDisabled={s.pending || !!s.attempt}
                     >
-                      Sign in with {s.integration?.name}
+                      Connect {s.integration?.name}
                     </Button>
                     <span className="connection-note">Opens the provider in a new tab.</span>
                   </div>
                 )}
-                {s.attempt && (
-                  <div className="oauth-panel">
-                    <Status tone="busy">Waiting for provider sign-in</Status>
-                    <p>
-                      {s.attempt.instructions ||
-                        "Complete sign-in with your provider, then return here."}
-                    </p>
-                    <a href={s.attempt.url} target="_blank" rel="noopener noreferrer">
-                      Open provider sign-in ↗
-                    </a>
-                    {s.attempt.paste && (
-                      <form
-                        onSubmit={(event) => {
-                          event.preventDefault()
-                          void s.completeOAuth()
-                        }}
-                      >
-                        <Field>
-                          <FieldLabel htmlFor="auth-code">Authorization code (required)</FieldLabel>
-                          <Input
-                            id="auth-code"
-                            name="code"
-                            required
-                            autoComplete="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={s.code}
-                            onChange={(event) => s.setCode(event.target.value)}
-                          />
-                        </Field>
-                        <Button
-                          type="submit"
-                          pending={s.phase === "complete-oauth"}
-                          pendingLabel="Completing…"
-                        >
-                          Complete sign-in
-                        </Button>
-                      </form>
-                    )}
-                    <div className="setup-actions">
-                      <Button
-                        variant="outline"
-                        onPress={() => void s.checkSignIn()}
-                        isDisabled={s.pending}
-                      >
-                        Check sign-in status
-                      </Button>
-                      <Button variant="ghost" onPress={s.cancelAttempt} isDisabled={s.pending}>
-                        Stop checking
-                      </Button>
-                    </div>
-                  </div>
-                )}
+                <OAuthPanel s={s} />
                 {canKey && !s.attempt && (
                   <form
                     className="setup-form"
@@ -316,15 +316,15 @@ export function OnboardingApp() {
                 </div>
                 <p className="connection-note">
                   {s.status?.configured.github
-                    ? "GitHub authorizes repository access. Your workspace draft is kept in this browser while you sign in."
-                    : "GitHub sign-in is not configured on this deployment. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to enable it."}
+                    ? "GitHub authorizes repository access. Your repository draft is kept in this browser while you connect."
+                    : "GitHub connection is not configured on this deployment. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to enable it."}
                 </p>
               </Step>
               <Step
                 number="03"
                 accent="yellow"
-                title="Choose the workspace"
-                description="Optionally pin a repository for every new conversation; otherwise bind one per conversation."
+                title="Repository & model"
+                description="Optionally set a repository, branch and model for every new conversation; otherwise choose them per conversation."
                 status={
                   s.workspaceSaved
                     ? { label: "Saved", tone: "success" }
@@ -350,19 +350,30 @@ export function OnboardingApp() {
                         placeholder="https://github.com/your-team/your-repo"
                         value={s.draft.repo}
                         onChange={(event) => s.update("repo", event.target.value)}
+                        aria-describedby="setup-repo-hint"
                       />
+                      <FieldDescription id="setup-repo-hint">
+                        Leave blank for general work without a checkout.
+                      </FieldDescription>
                     </Field>
                     <Field>
-                      <FieldLabel htmlFor="setup-branch">Branch (required)</FieldLabel>
+                      <FieldLabel htmlFor="setup-branch">Branch</FieldLabel>
                       <Input
                         id="setup-branch"
                         name="branch"
-                        required
+                        required={repositorySet}
+                        disabled={!repositorySet}
                         autoComplete="off"
                         spellCheck={false}
+                        placeholder={repositorySet ? "main" : "Set a repository first"}
                         value={s.draft.branch}
                         onChange={(event) => s.update("branch", event.target.value)}
+                        aria-describedby="setup-branch-hint"
                       />
+                      <FieldDescription id="setup-branch-hint">
+                        Required when a repository is set: the branch checked out for new
+                        conversations.
+                      </FieldDescription>
                     </Field>
                     <Field>
                       <FieldLabel htmlFor="setup-model">Model (required)</FieldLabel>
@@ -405,10 +416,10 @@ export function OnboardingApp() {
                   <Button
                     type="submit"
                     pending={s.phase === "save-workspace"}
-                    pendingLabel="Saving workspace…"
+                    pendingLabel="Saving…"
                     isDisabled={s.pending}
                   >
-                    Save workspace
+                    Save repository & model
                   </Button>
                 </form>
               </Step>
@@ -427,11 +438,15 @@ export function OnboardingApp() {
                   {!s.providerConnected
                     ? "Connect a provider before finishing."
                     : !s.workspaceSaved
-                      ? "Save your workspace before finishing."
-                      : "Your provider is connected and your workspace settings are saved."}
+                      ? "Save your repository defaults before finishing."
+                      : "Your provider is connected and your repository defaults are saved."}
                 </p>
                 <div className="setup-actions">
+                  {s.status?.onboarding.completedAt && (
+                    <LinkButton href="/workspace/">Open workspace →</LinkButton>
+                  )}
                   <Button
+                    variant={s.status?.onboarding.completedAt ? "outline" : "default"}
                     onPress={() => void s.finish()}
                     pending={s.phase === "finish"}
                     pendingLabel="Finishing setup…"
@@ -439,11 +454,6 @@ export function OnboardingApp() {
                   >
                     Finish setup
                   </Button>
-                  {s.status?.onboarding.completedAt && (
-                    <LinkButton href="/workspace/" variant="outline">
-                      Open workspace →
-                    </LinkButton>
-                  )}
                 </div>
               </Step>
             </fieldset>

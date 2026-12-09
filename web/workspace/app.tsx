@@ -12,7 +12,7 @@ import {
 } from "@aboiteau/ui"
 import { SiteHeader } from "../shared/site-header"
 import { TokenForm } from "../shared/token-form"
-import { readToken, rememberToken } from "../shared/api"
+import { TOKEN_KEY, readToken, rememberToken } from "../shared/api"
 import { readWorkTurnLink } from "../../src/work-turn-link"
 import { loadOverview, type Overview } from "./data"
 import { dateTime } from "./work-data"
@@ -41,18 +41,187 @@ function restoredSelection(entries: WorkSubmission[]): Selection | null {
   return entry ? { key: entry.conversation, fresh: true } : null
 }
 
+/**
+ * react-aria's PressEvent has no currentTarget: its `target` is the control that
+ * received the press (the DOM event's currentTarget), never one of its children,
+ * so it is the element to restore focus to.
+ */
+function pressTarget(event: { target: Element }): Element {
+  return event.target
+}
+
+function storageNoteFor(credential: string): string {
+  return rememberToken(credential)
+    ? ""
+    : "Browser storage is unavailable. Enter your token again next time."
+}
+
+function rejectedToken(message: string): boolean {
+  return /token (?:was )?rejected|unauthori[sz]ed|401/i.test(message)
+}
+
+function connectionMessage(message: string): string {
+  return rejectedToken(message)
+    ? "Your session expired or the API token was rejected. Paste a valid token and reconnect."
+    : message
+}
+
 function RecoverRequests({
   entries, selected, open,
 }: { entries: WorkSubmission[]; selected: string | undefined; open(key: string, fresh: boolean, target: Element): void }) {
   return entries.filter(entry => entry.kind !== "receipt" && entry.conversation !== selected).map(entry => (
-    <Button key={entry.conversation} variant="outline" onPress={event => open(entry.conversation, true, event.target)}>
+    <Button key={entry.conversation} variant="outline" onPress={event => open(entry.conversation, true, pressTarget(event))}>
       Recover request in {entry.conversation}
     </Button>
   ))
 }
 
+function ConnectedRow({
+  data, pending, checkedAt, storageNote, onRefresh, onDisconnect,
+}: {
+  data: Overview
+  pending: boolean
+  checkedAt: number | null
+  storageNote: string
+  onRefresh(): void
+  onDisconnect(): void
+}) {
+  return (
+    <section className="settings-section token-section" aria-labelledby="workspace-connect">
+      <div className="section-heading">
+        <div>
+          <h2 id="workspace-connect">Account</h2>
+          <p>Signed in with the API token saved in this browser.</p>
+        </div>
+      </div>
+      <div className="overview-status" role="status">
+        <OverviewStatus pending={pending} data={data} />
+        {checkedAt !== null && (
+          <span>Last checked {dateTime(checkedAt)}. Refresh for updates.</span>
+        )}
+      </div>
+      <div className="setup-actions">
+        <Button variant="outline" onPress={onRefresh} isDisabled={pending}>
+          Refresh
+        </Button>
+        <Button variant="ghost" onPress={onDisconnect}>
+          Disconnect
+        </Button>
+      </div>
+      {storageNote && (
+        <p role="status" className="connection-note">
+          {storageNote}
+        </p>
+      )}
+    </section>
+  )
+}
+
+function SignInForm({
+  token, setToken, pending, authFailed, storageNote, onConnect,
+}: {
+  token: string
+  setToken(value: string): void
+  pending: boolean
+  authFailed: boolean
+  storageNote: string
+  onConnect(): void
+}) {
+  return (
+    <section className="settings-section token-section" aria-labelledby="workspace-connect">
+      <div className="section-heading">
+        <div>
+          <h2 id="workspace-connect">Sign in</h2>
+          <p>Use the same API token as setup and settings.</p>
+        </div>
+      </div>
+      {authFailed && (
+        <Alert variant="destructive" role="alert" className="connection-feedback">
+          <AlertTitle>Session expired</AlertTitle>
+          <AlertDescription>
+            Your session expired or the API token was rejected. Paste a valid token and reconnect.
+          </AlertDescription>
+        </Alert>
+      )}
+      <TokenForm
+        token={token}
+        setToken={setToken}
+        pending={pending}
+        connect={onConnect}
+        label={authFailed ? "Reconnect" : "Connect"}
+      />
+      {storageNote && (
+        <p role="status" className="connection-note">
+          {storageNote}
+        </p>
+      )}
+    </section>
+  )
+}
+
+function UsageSection({ data }: { data: Overview }) {
+  const usage = data.usage.kind === "ready" ? data.usage.data : null
+  return (
+    <section className="overview-section" aria-labelledby="usage-heading">
+      <div className="overview-section-heading">
+        <div>
+          <h2 id="usage-heading">Today’s reported usage</h2>
+        </div>
+        <LinkButton href="/settings/#model-runtime" variant="outline">
+          Manage limits
+        </LinkButton>
+      </div>
+      {data.usage.kind === "error" ? (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>Usage unavailable</AlertTitle>
+          <AlertDescription>{connectionMessage(data.usage.message)}</AlertDescription>
+        </Alert>
+      ) : (
+        usage && (
+          <>
+            <p className="section-description">{usage.date} · UTC day · All amounts in USD</p>
+            <dl className="usage-grid">
+              <div>
+                <dt>Reported spend</dt>
+                <dd>{money(usage.costUSD)}</dd>
+              </div>
+              <div>
+                <dt>Reserved for turns</dt>
+                <dd>{money(usage.reservedUSD)}</dd>
+              </div>
+              <div>
+                <dt>Admitted total</dt>
+                <dd>{money(usage.admittedUSD)}</dd>
+              </div>
+              <div>
+                <dt>Daily admission budget</dt>
+                <dd>{usage.budgetUSD === 0 ? "No limit" : money(usage.budgetUSD)}</dd>
+              </div>
+            </dl>
+            <p className="connection-note">
+              Reported spend and reservations are separate. The daily budget gates new turns; an
+              admitted turn can exceed it.
+            </p>
+            {usage.historicalUsageUnreconciled && (
+              <Alert className="setup-notice" role="status">
+                <AlertTitle>Some usage remains unreconciled</AlertTitle>
+                <AlertDescription>
+                  Reported totals may be incomplete. Unknown costs are not zero.
+                  {usage.unknownReconciliationCount
+                    ? ` ${usage.unknownReconciliationCount} unknown reconciliation receipt(s) recorded.`
+                    : ""}
+                </AlertDescription>
+              </Alert>
+            )}
+          </>
+        )
+      )}
+    </section>
+  )
+}
+
 function OverviewStatus({ pending, data }: { pending: boolean; data: Overview | null }) {
-  if (pending) return <Status tone="busy">Loading workspace…</Status>
+  if (pending) return <Status tone="busy">Loading conversations and usage…</Status>
   if (!data) return <Status tone="neutral">Not connected</Status>
   const available = [data.usage, data.conversations].filter(resource => resource.kind === "ready").length
   if (available === 2) return <Status tone="success">Connected</Status>
@@ -63,6 +232,7 @@ function OverviewStatus({ pending, data }: { pending: boolean; data: Overview | 
 export function WorkspaceApp() {
   const [token, setToken] = useState(readToken)
   const [state, setState] = useState<LoadState>({ kind: "empty" })
+  const [refreshing, setRefreshing] = useState(false)
   const [selection, select] = useState<Selection | null>(null)
   const [recovery, setRecovery] = useState<Recovery>(emptyRecovery)
   const [filter, setFilter] = useState("")
@@ -70,11 +240,21 @@ export function WorkspaceApp() {
   const request = useRef<AbortController | null>(null)
   const opener = useRef<HTMLElement | null>(null)
   const restoredScope = useRef<string | null>(null)
-  const pending = state.kind === "loading"
-  const data = state.kind === "loaded" && state.token === token.trim() ? state.data : null
+  // The last successful overview survives a refresh so the connection row does
+  // not collapse back into the token form while the next request is in flight.
+  const lastLoaded = useRef<{ token: string; data: Overview; at: number } | null>(null)
+  // An aborted load can leave the last state at "loading"; without a token
+  // there is nothing pending, and the next token edit resets the state.
+  const pending = token.trim() !== "" && (state.kind === "loading" || refreshing)
+  const latest = state.kind === "loaded" ? { token: state.token, data: state.data, at: state.at } : lastLoaded.current
+  const data = latest && latest.token === token.trim() ? latest.data : null
+  const checkedAt = latest && latest.token === token.trim() ? latest.at : null
   const conversations = data?.conversations.kind === "ready" ? data.conversations.data : null
-  const usage = data?.usage.kind === "ready" ? data.usage.data : null
-  const bothFailed = data?.conversations.kind === "error" && data.usage.kind === "error"
+  const bothFailed = data?.conversations.kind === "error" && data?.usage.kind === "error"
+  const authFailed = !!data && [data.conversations, data.usage].some(
+    resource => resource.kind === "error" && rejectedToken(resource.message)
+  )
+  const connected = !!data && !authFailed
 
   const load = useCallback(async (value: string) => {
     const credential = value.trim()
@@ -82,24 +262,31 @@ export function WorkspaceApp() {
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
-    setState({ kind: "loading" })
+    if (lastLoaded.current?.token === credential) setRefreshing(true)
+    else setState({ kind: "loading" })
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-    const [next, scope] = await Promise.all([loadOverview(credential, signal), workSubmissionScope(credential)])
-    if (controller.signal.aborted) return
-    setState({
-      kind: "loaded",
-      token: credential,
-      data: next,
-      at: Date.now(),
-    })
-    if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
-    const entries = readWorkSubmissions(scope)
-    setRecovery({ scope, entries })
-    if (restoredScope.current !== scope) {
-      restoredScope.current = scope
-      select(current => current ?? restoredSelection(entries))
+    try {
+      const [next, scope] = await Promise.all([loadOverview(credential, signal), workSubmissionScope(credential)])
+      if (controller.signal.aborted) return
+      const at = Date.now()
+      lastLoaded.current = { token: credential, data: next, at }
+      setState({
+        kind: "loaded",
+        token: credential,
+        data: next,
+        at,
+      })
+      if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
+      const entries = readWorkSubmissions(scope)
+      setRecovery({ scope, entries })
+      if (restoredScope.current !== scope) {
+        restoredScope.current = scope
+        select(current => current ?? restoredSelection(entries))
+      }
+      setStorageNote(storageNoteFor(credential))
+    } finally {
+      if (request.current === controller) setRefreshing(false)
     }
-    if (!rememberToken(credential)) setStorageNote("Browser storage is unavailable. Enter your token again next time.")
   }, [])
 
   function recordAccepted(key: string) {
@@ -123,13 +310,29 @@ export function WorkspaceApp() {
     opener.current?.focus()
   }
 
+  function disconnect() {
+    request.current?.abort()
+    lastLoaded.current = null
+    setRefreshing(false)
+    setToken("")
+    restoredScope.current = null
+    setRecovery(emptyRecovery)
+    select(null)
+    try {
+      localStorage.removeItem(TOKEN_KEY)
+    } catch {
+      /* Browser storage is optional. */
+    }
+    setStorageNote("Disconnected. The saved API token was removed from this browser.")
+  }
+
   const recoveryScope = recovery.scope
   function recordSubmissions(entries: WorkSubmission[]) {
     setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
   }
 
   /**
-   * @effect Reconnect the workspace with a token already stored in this browser.
+   * @effect Reconnect with a token already stored in this browser.
    * @effect-deps load
    * @effect-side-effects Read browser storage and abort the overview request on unmount.
    * @effect-why-not-loader The saved token is available only in the browser.
@@ -143,24 +346,29 @@ export function WorkspaceApp() {
   return (
     <>
       <SiteHeader page="workspace" />
-      <main id="main" className="content-layout workspace-layout">
+      <main id="main" className="content-layout">
         <div className="page-heading">
           <h1>Workspace</h1>
           <p className="lead">
             Start agent work, return to a conversation, and review its replies.
           </p>
         </div>
-        <section className="settings-section token-section" aria-labelledby="workspace-connect">
-          <div className="section-heading">
-            <div>
-              <h2 id="workspace-connect">Connect your workspace</h2>
-              <p>Use the same API token as setup and settings.</p>
-            </div>
-          </div>
-          <TokenForm
+        {connected && data ? (
+          <ConnectedRow
+            data={data}
+            pending={pending}
+            checkedAt={checkedAt}
+            storageNote={storageNote}
+            onRefresh={() => void load(token)}
+            onDisconnect={disconnect}
+          />
+        ) : (
+          <SignInForm
             token={token}
             setToken={(value) => {
               request.current?.abort()
+              lastLoaded.current = null
+              setRefreshing(false)
               setToken(value)
               setState({ kind: "empty" })
               restoredScope.current = null
@@ -168,24 +376,14 @@ export function WorkspaceApp() {
               select(null)
             }}
             pending={pending}
-            connect={() => void load(token)}
-            label={data ? "Refresh workspace" : "Connect workspace"}
+            authFailed={authFailed}
+            storageNote={storageNote}
+            onConnect={() => void load(token)}
           />
-          {storageNote && (
-            <p role="status" className="connection-note">
-              {storageNote}
-            </p>
-          )}
-        </section>
-        <div className="overview-status" role="status">
-          <OverviewStatus pending={pending} data={data} />
-          {state.kind === "loaded" && data && (
-            <span>Last checked {dateTime(state.at)}. Refresh for updates.</span>
-          )}
-        </div>
-        {data && !bothFailed && (
+        )}
+        {connected && data && !bothFailed && (
           <div className="work-actions">
-            <Button onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, event.target)}>
+            <Button onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, pressTarget(event))}>
               New conversation
             </Button>
             <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
@@ -204,8 +402,7 @@ export function WorkspaceApp() {
             onClose={closeConversation}
           />
         )}
-        {pending && <p className="loading-panel">Loading usage and conversations…</p>}
-        {data && (
+        {connected && data && (
           <>
             <section className="overview-section" aria-labelledby="conversations-heading">
               <div className="overview-section-heading">
@@ -215,9 +412,9 @@ export function WorkspaceApp() {
                 {conversations && <Status>{conversations.length} known</Status>}
               </div>
               {data.conversations.kind === "error" ? (
-                <Alert variant="destructive">
+                <Alert variant="destructive" role="alert">
                   <AlertTitle>Conversations unavailable</AlertTitle>
-                  <AlertDescription>{data.conversations.message}</AlertDescription>
+                  <AlertDescription>{connectionMessage(data.conversations.message)}</AlertDescription>
                 </Alert>
               ) : (
                 conversations && (
@@ -228,9 +425,9 @@ export function WorkspaceApp() {
                         <p>
                           Start a conversation here. Slack and API conversations also appear here.
                         </p>
-                        <LinkButton href="/onboarding/" variant="outline">
-                          Review setup
-                        </LinkButton>
+                        <Button variant="outline" onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, pressTarget(event))}>
+                          Start a conversation
+                        </Button>
                       </div>
                     ) : (
                       <>
@@ -255,7 +452,7 @@ export function WorkspaceApp() {
                                 </div>
                                 <Button
                                   variant="outline"
-                                  onPress={(event) => openConversation(item.key, false, event.target)}
+                                  onPress={(event) => openConversation(item.key, false, pressTarget(event))}
                                   aria-label={`Open conversation ${item.key}`}
                                 >
                                   Open
@@ -280,66 +477,10 @@ export function WorkspaceApp() {
                 )
               )}
             </section>
-            <section className="overview-section" aria-labelledby="usage-heading">
-              <div className="overview-section-heading">
-                <div>
-                  <h2 id="usage-heading">Today’s reported usage</h2>
-                </div>
-                <LinkButton href="/settings/#model-runtime" variant="outline">
-                  Manage limits
-                </LinkButton>
-              </div>
-              {data.usage.kind === "error" ? (
-                <Alert variant="destructive">
-                  <AlertTitle>Usage unavailable</AlertTitle>
-                  <AlertDescription>{data.usage.message}</AlertDescription>
-                </Alert>
-              ) : (
-                usage && (
-                  <>
-                    <p className="section-description">
-                      {usage.date} · UTC day · All amounts in USD
-                    </p>
-                    <dl className="usage-grid">
-                      <div>
-                        <dt>Reported spend</dt>
-                        <dd>{money(usage.costUSD)}</dd>
-                      </div>
-                      <div>
-                        <dt>Reserved for turns</dt>
-                        <dd>{money(usage.reservedUSD)}</dd>
-                      </div>
-                      <div>
-                        <dt>Admitted total</dt>
-                        <dd>{money(usage.admittedUSD)}</dd>
-                      </div>
-                      <div>
-                        <dt>Daily admission budget</dt>
-                        <dd>{usage.budgetUSD === 0 ? "No limit" : money(usage.budgetUSD)}</dd>
-                      </div>
-                    </dl>
-                    <p className="connection-note">
-                      Reported spend and reservations are separate. The daily budget gates new
-                      turns; an admitted turn can exceed it.
-                    </p>
-                    {usage.historicalUsageUnreconciled && (
-                      <Alert className="setup-notice">
-                        <AlertTitle>Some usage remains unreconciled</AlertTitle>
-                        <AlertDescription>
-                          Reported totals may be incomplete. Unknown costs are not zero.
-                          {usage.unknownReconciliationCount
-                            ? ` ${usage.unknownReconciliationCount} unknown reconciliation receipt(s) recorded.`
-                            : ""}
-                        </AlertDescription>
-                      </Alert>
-                    )}
-                  </>
-                )
-              )}
-            </section>
+            <UsageSection data={data} />
           </>
         )}
-        {!data && !pending && (
+        {!connected && !pending && (
           <p className="connection-note">
             New here? <a href="/onboarding/">Connect a provider →</a>
           </p>
