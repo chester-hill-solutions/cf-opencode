@@ -135,11 +135,11 @@ async function publishNow(services: SlackWorkspaceCommandServices): Promise<stri
 
 /** Preview or publish the reviewed revision, push an explicit one, or resume a frozen publication. */
 async function publishControl(rawArgs: string, services: SlackWorkspaceCommandServices): Promise<string> {
+  if (!services.publish || !services.publishRequestID) return "Publishing is unavailable here. No push or pull request was attempted."
   const args = decodeSlackCommandEntities(rawArgs).trim()
   if (args === "status") return publishStatus(services)
   if (args === "") return publishPreview(services)
   if (args === "now") return publishNow(services)
-  if (!services.publish || !services.publishRequestID) return "Publishing is unavailable here. No push or pull request was attempted."
   let response: Response
   try {
     const selected = parseSlackPublication(args)
