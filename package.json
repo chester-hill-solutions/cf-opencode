@@ -39,7 +39,8 @@
     "check:strict-types": "node scripts/check-strict-types.mjs",
     "tools:strict-types:baseline": "node scripts/check-strict-types.mjs --update",
     "check:client-bundle": "node scripts/check-client-bundle.mjs",
-    "check:quality": "bun run check:lint-ratchet && bun run check:strict-types && bun run check:dry && bun run check:telemetry && bun run check:file-size",
+    "check:tenancy-boundaries": "bun scripts/check-tenancy-boundaries.ts",
+    "check:quality": "bun run check:tenancy-boundaries && bun run check:lint-ratchet && bun run check:strict-types && bun run check:dry && bun run check:telemetry && bun run check:file-size",
     "ci:local": "bun run check:config && bun run typecheck && bun scripts/provider-egress-qualification/preflight.ts && bun run build:ui && bun run check:quality && bun run check:client-bundle && bun run test && bun run test:workers"
   },
   "dependencies": {
