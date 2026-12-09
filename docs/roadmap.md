@@ -6,7 +6,7 @@ reference; none of them schedules work. If another document disagrees with this
 one, this one wins. The reconciliation record in §8 says what each former plan
 became.
 
-Last reconciled 2026-12-02. Previous planning authorities folded in here include
+Last reconciled 2026-12-03. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -19,12 +19,14 @@ workflow and locally verified GitHub issue input. [Live updates in Work](#live-w
 tracks hosted reply-stream qualification and in-progress change evidence.
 [Actions in existing team tools](#actions-in-team-tools) defines the Slack and
 GitHub handoff and the follow-on caller and automation work. The
-[agent browser](#agent-browser) records the optional headless and headed browser
+[Slack workspace access](#slack-workspace-access) is the primary pre-alpha
+Slack workflow.
+The [agent browser](#agent-browser) records the optional headless and headed browser
 attachment for tasks that need one. The
 [browser handover](#browser-handover) records the demand-gated human takeover
 path over RFB; it is planning only.
-The [December 1 reconciliation](evidence/code-assessment-2026-12-01.md) maps the
-latest local findings to existing work; it does not create a second backlog.
+The [December 3 assessment](evidence/code-assessment-2026-12-03.md) records
+the current image startup blocker and two workspace recovery and check findings.
 The [hybrid execution target](#hybrid-execution) makes the OpenCode/CodeMode
 non-VM path and independent Stow lifetime required delivery work before a
 full-machine-first cutover.
@@ -222,7 +224,20 @@ For November 23 workspace and Review qualification, see §5.7 and the
 
 ### 4.1 What is verified
 
-- **Current local baseline, December 2 (reconciled candidate `ec47550`).** The
+- **December 3 working-tree assessment (based on `b843e4a`).** Independent local
+  checks passed 987 Bun core/tooling/qualification tests, 37 OpenCode runtime
+  tests and 777 Worker/DO tests. Seven additional Stow writer-release fixtures
+  passed. Typecheck, config parity, UI build, client bundle scan, quality
+  ratchets and offline provider-egress preflight passed. A four-worker run had
+  one Slack lost-ack assertion failure and two teardown errors. The affected
+  files passed in isolation and the full suite passed with two workers.
+  These checks ran individually, and the Dockerfile's packaged file set failed
+  control-server startup (E22). The follow-up fixes passed the combined local
+  gate, the native arm64 restore-to-check run, and the native amd64 size,
+  smoke and composite restore-to-check gates on `d47364ef`. Staged and hosted
+  qualification remain open. [Native qualification result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result).
+
+- **December 2 combined gate (reconciled candidate `ec47550`).** The
   combined `bun run ci:local` passed 952 core and tooling tests, 18 OpenCode
   runtime tests and 767 Worker tests. The lint and strict-type checks found no
   new debt, and the file-size check found no growth. This closes E21 for the
@@ -371,7 +386,8 @@ For November 23 workspace and Review qualification, see §5.7 and the
 
 ### 4.2 Assessment findings and dispositions
 
-Code-first evaluations on 2026-11-14, 2026-11-23, 2026-11-24 and 2026-12-01 found these. Product documentation was
+Code-first evaluations on 2026-11-14, 2026-11-23, 2026-11-24, 2026-12-01 and
+2026-12-03 found these. Product documentation was
 excluded from the assessments; the follow-up encountered a manifest description
 but did not use it for judgment. The findings and their dispositions live here;
 supporting receipts do not schedule separate work.
@@ -394,27 +410,30 @@ supporting receipts do not schedule separate work.
 | E14 | **Publication followed the current branch head.** A new request required a warm workspace and could fail after pushing without recording a receipt. Work exposed Review and patch export. | [Publication probes](evidence/code-assessment-2026-11-23.md#reproductions) · [Reviewed publication](../src/conversation/workspace-publish.ts) | **Implemented locally.** HTTP, Work and Slack use the same revision-bound operation. Cold restore, partial-effect recovery and hosted verification are tracked in the [repository handoff](#reviewed-repository-handoff). |
 | E15 | **Slack acknowledged before accepting work.** A signed event received 200 while dispatch returned 503, with no retry recorded. | [Slack ingress probe](evidence/code-assessment-2026-11-23.md#reproductions) · [Durable intake regressions](../test/slack-intake.test.ts) | **Intake verified locally.** Eligible events have a durable receipt and scheduled dispatch before acknowledgement. G0 hosted verification remains open. |
 | E16 | **The image exceeded the default smoke cap locally.** The Linux amd64 image measured 605,075,643 bytes under Docker emulation. Smoke passed with the diagnostic cap. | [Build and smoke receipt](evidence/code-assessment-2026-11-23.md#local-checks) · [Native candidate run](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/45496297223/job/138807598078) | **Verified on native amd64.** The E14 candidate passed full smoke. Docker reported 193,737,722 bytes against the default 600,000,000-byte cap. |
-| E17 | **An oversized Slack reply blocked settlement.** At 98,305 bytes the outbox refused terminal text before the reservation could clear. The 98,304-byte control settled. | [Worker probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G0 / R1-4b repaired locally.** The bounded fallback and saturated-outbox refusal passed Workers regressions. The [hosted rehearsal](#slack-delivery-settlement) remains open. |
+| E17 | **An oversized Slack reply blocked settlement.** At 98,305 bytes the outbox refused terminal text before the reservation could clear. The 98,304-byte control settled. | [Worker probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G0 / R1-4b.** Production Slack verified ordered Markdown segments, an above-limit Work notice, complete retained replies and queue advancement. Worker regressions cover refusal at outbox capacity. [Rollout and verification](#slack-delivery-settlement). |
 | E18 | **Work lost the pending submit key on reload.** A retry in the same panel reused the key. Reloading after a lost acknowledgement could create a second turn. | [Browser probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G1-C / R1-4a/c verified on isolated staging.** Work restored the pending identity and recovered the same settled turn after a controller restart. [Hosted receipt](#work-submit-recovery). |
-| E19 | **Workspace secret-file protection differs by tool.** The installed OpenCode shell parser/evaluator allows the default `cat`, `head` and `rg` probes targeting workspace `.env` files, while the direct `read` action denies the same file. No credential file was read. | [December 1 policy probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Rule construction](../src/permissions.ts) · [Defaults](../src/settings.ts) | **OPEN; extends E1 / R1-7a/R1-7.** Repair the local guardrail and test through the installed parser/evaluator. Arbitrary repository code still requires the OS/egress boundary; a glob repair cannot close G1. |
-| E20 | **Work renders fixed permission choices instead of the advertised options.** Both rendered fixtures omit `allow_repository_inspection` / `use_repository_tools`; the inspection card offers `always` even when it is not advertised. | [December 1 rendering probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Projection](../src/questions.ts) · [Card](../web/workspace/question-card.tsx) | **OPEN; R1-4b/c and #142.** Extend the existing Work answer types and render supported advertised choices. Reuse server-owned turn/session/binding checks, expiry and audited uses. No new preset route or approval engine. |
+| E19 | **Workspace secret-file protection differs by tool.** The installed OpenCode shell parser/evaluator allows the default `cat`, `head` and `rg` probes targeting workspace `.env` files, while the direct `read` action denies the same file. No credential file was read. | [December 1 policy probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Rule construction](../src/permissions.ts) · [Defaults](../src/settings.ts) | Guardrail repaired locally (#204 + #234 quote-split floor); installed-evaluator regressions pass. Indirection/traversal vectors remain R1-7 native-matrix evidence; `find *` retention is a recorded user decision (2026-12-07). G1 stays OPEN. |
+| E20 | **Work renders fixed permission choices instead of the advertised options.** Both rendered fixtures omit `allow_repository_inspection` / `use_repository_tools`; the inspection card offers `always` even when it is not advertised. | [December 1 rendering probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Projection](../src/questions.ts) · [Card](../web/workspace/question-card.tsx) | Work rendering implemented locally (#203 exact advertised choices; #234 server fence refuses generic persistent approval for inspection requests; browser-local fixture verifies exact choices, reconnect survival, stale surfacing). Hosted full-stack and Slack parity evidence remains; G1-C stays OPEN. |
 | E21 | **The December 1 candidate passed ordinary lint and failed the required quality gate.** The failures included accounting-policy and usage parsing complexity, a test type escape and stale allowances. | [December 1 checks](evidence/code-assessment-2026-12-01.md#what-the-plan-already-covers-well) · [December 2 local gate](evidence/hybrid-local-gate-2026-12-02.json) | **Closed locally on the recorded December 2 candidate.** The full gate passed with tighter allowances. R0-1 still owns native image and staging qualification. |
+| E22 | **The assessed image omitted a control-server dependency.** The Dockerfile now packages `workspace-composite.ts`, and control tests start from its `/app` file list. | [Packaged file probe](evidence/code-assessment-2026-12-03.md#e22--image-startup) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef`.** Packaged startup and full control-plane smoke passed. R0-1 staged upgrade and rollback remain open. |
+| E23 | **Cold startup could mark an incomplete workspace ready.** Required source reconciliation now gates readiness and Work reports unavailable or conflicting recovery. | [Cold readiness probe](evidence/code-assessment-2026-12-03.md#e23--cold-restore-readiness) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified in Workers fixtures and on native amd64 for `d47364ef`.** Restoring both archives and retrying a real source conflict passed. The hosted recovery rehearsal and cutover remain open. |
+| E24 | **A tracked relative symlink blocked exact-commit workspace checks.** The committed-only export and offline checker now preserve relative links to tracked regular files. | [Git snapshot probe](evidence/code-assessment-2026-12-03.md#e24--exact-commit-check-export) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef` with Docker API 1.51.** The restored commit passed under the offline checker with matched freshness before and after. Targeted default-negotiation evidence at API 1.52 completed 2026-12-08 (PR #233, `8f25f61`); amd64 remains the private Actions job. |
 
 **November 28 dependency rehearsal — receipt not yet linked.** The existing
 working-tree note records a private native Linux amd64 frozen production install
 on Bun 1.4.5, Stow 0.4.4 npm binary startup and six OpenCode 2.4.2 durable events
 replayed after restart. Attach the exact source/artifact and command receipt
 before crediting this as qualification evidence. The note says the rehearsal
-host has no OCI engine and blocks user namespaces. The updated image still
-needs the default 600,000,000-byte gate and full container smoke on a native
-amd64 Docker runner; this note does not close that prerequisite.
+host has no OCI engine and blocks user namespaces. The December 3 native
+amd64 run supplies the default 600,000,000-byte gate and full container smoke
+for `d47364ef`. [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result).
 
 <a id="current-gate-ledger"></a>
 ### 4.3 Current gate ledger
 
 | Gate | Question | Status | Remaining evidence | Owner |
 |---|---|---|---|---|
-| **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staging rehearsal and current dependency-image native smoke; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout; hosted E15 durable Slack intake and E17 final-reply rehearsals (§5.7) | platform + operator |
+| **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staged upgrade and rollback; R0-15/R2-9 hosted recovery and repository handoff; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout; hosted E15 durable Slack intake and E17 final-reply rehearsals (§5.7) | platform + operator |
 | **G1** | Do credential, egress and strict tenant boundaries hold, including resolver outages and repository-controlled probes? | **OPEN** | R1-3 deployed lifecycle proof; R1-5/6/8 strict identity, scoped keys, quotas; R1-7a/7/9 real-container egress and cross-tenant enforcement; [R0-19 confirms current exposure](evidence/r0-19-2026-11-14.json); E19 extends the cross-tool guardrail regression inventory and does not replace native enforcement | security + platform |
 | **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | E20 browser parity for existing scoped decisions; R1-4a sign-off and broader deployed verification of neutral interactions, timeout, cancellation and reconnect. Isolated runs verified E18 lost-submit recovery, Work and CLI progress recovery, the first Slack stop after restart, and Work reply transport reconnect. See §5.3 and §5.7. | API + connector |
 | **G2** | Can five external teams install in their own accounts, integrate, repeat work, and upgrade/restore without builder intervention? | **NOT STARTED** | C0 investment decision before W5/pilot expansion; R2-2/3/4/6/7/8; R2-9, including Slack and Work handoff to a reviewed draft across cold recovery (§5.7); five pilots including one independent public-API repo-to-draft-PR integration | pilot owner |
@@ -433,7 +452,7 @@ colliding with G0–G3.
 | Gate | Status | Evidence |
 |---|---|---|
 | **SL-A** Cold path and shape | **OPEN** | Cold/warm no-inference A/B recorded; turn latency, memory and cost evidence still owed. Targets: cold first-token p50 ≤3.5 s / p95 ≤5 s, warm ≤300 ms, no cold start within 5 min, no cost increase per active hour. |
-| **SL-B** Image diet | **VERIFIED FOR E14 CANDIDATE** | Historical native CI `43614603372` at `7f33cd6` passed. After the image cleanup, native Linux amd64 CI qualified `ef4b1ce` at 193,737,722 Docker-reported bytes with the default 600,000,000-byte cap and full container smoke. [Native candidate run](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/45496297223/job/138807598078). |
+| **SL-B** Image diet | **VERIFIED FOR `d47364ef`** | Native amd64 Docker reported 203,836,001 bytes against the default 600,000,000-byte cap and the standard smoke passed. The previous E14 candidate `ef4b1ce` measured 193,737,722 bytes. [December 3 receipt](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) · [E14 native run](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/45496297223/job/138807598078). |
 | **SL-C** Computer workerd spike | **NOT STARTED** | Requires C0 comparison decision, SL-A evidence and the SL-6.1 authority ADR first. |
 | **SL-D** ContainerBackend | **NOT STARTED** | Only if SL-C passes; keep the current container path as fallback. |
 | **SL-E** Production canary | **NOT STARTED** | Canary shape/image, rollback drill, unchanged accounting/permissions/Slack/SSE/recovery, measured cost per accepted task. |
@@ -455,6 +474,7 @@ continue; benchmarking must not delay repair of a demonstrated defect.
 Use market research to identify practices for the workflows in §5.7.5. Product
 acceptance follows the team's own tasks in its existing tools. C0 retains its
 matched execution baseline for the internal runtime reuse decision.
+[December 3 buyer comparison](evidence/code-assessment-2026-12-03.md#market-context).
 
 ## 5. Delivery sequence
 
@@ -474,7 +494,7 @@ approved scope.
 | **W0** | **R0-19** | **RECORDED** — Isolation probe harness (evidence, not a fix) | S | — | Both allowed commands recovered a synthetic state credential as UID 1001 in the current image; exit 2 / **KNOWN_OPEN_G1**. [Raw result](evidence/r0-19-2026-11-14.json); enforcement remains R1-7a/R1-7 |
 | **W0** | **R0-21** | **DONE locally; deployed check owed** — Recover failed permission notifications | S | — | Pending authorization and delivery acknowledgement are distinct; transient/batch/restart failures retry durably with bounded backoff; acknowledged sends are not repeated; connector failure cannot stop usage observation or terminal settlement. See §5.2 |
 | **W1** | **R0-22** | **DONE locally; deployed verification owed** — Observe-and-alert timeout and explicit manual stop | S | R0-18 | Overdue-work observation and requested/observed stop are distinct in status and guidance; chosen policy has fault regressions; no hold release or stop claim on interrupt acknowledgement. See §5.2 |
-| **W1** | **R0-1** | **E21 passed locally on December 2.** Reproduce the Worker and image build, staging upgrade and backout. | S | — | Combined local gate on each candidate, native image smoke, Workers Builds rerun and a staged upgrade and rollback receipt. |
+| **W1** | **R0-1** | The combined local gate, packaged entrypoint and native amd64 smoke passed for `d47364ef`. During pre-alpha, rerun image or recovery smoke when changes touch those paths. | S | — | Before wider rollout, rerun Workers Builds and rehearse staged upgrade and rollback. [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result). |
 | **W1** | **R0-2** | Frozen representative task/fault matrix | M | R0-1, R0-15 cutover | ≥10 predeclared coding tasks over ≥2 repos; accepted changes/checks/restart survival reported with all attempts in the denominator |
 | **W1** | **R0-3** | Cost and latency baseline, including admission-budget exposure | M | R0-2 | Cold/warm p50/p95, checkpoint/restore, recovery, interventions, container/R2/model cost per accepted task; fixed-hold vs actual and concurrent admitted-turn exposure reported; low-budget boundary regression; unknowns stay unknown |
 | **W1** | **R0-23** | **OPEN, P1** — Four-cell smoke passed; native fault controls and full matrix next | M | Runtime: R0-1, R0-2; native fault controls and separate full-matrix budget | Reuse the R0-2 task/fault matrix and R0-3 cost record; [four-cell smoke](evidence/r0-23-smoke-2026-11-15.md) passes both arms. Finish fault controls and full-matrix measurement; no implicit backend cutover |
@@ -1193,7 +1213,7 @@ experiment behind C0, SL-A and SL-6.1, with the current container path retained 
 fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recovery.
 
 <a id="current-product-sequence"></a>
-### 5.3 Current product sequence — 2026-12-01
+### 5.3 Current product sequence — 2026-12-03
 
 This is the single execution queue for next steps. The work packets below use
 existing IDs; §5.1 retains foundation dependencies, §5.6 owns PORT acceptance,
@@ -1201,6 +1221,121 @@ and §5.7 retains the detailed workflow scenarios. Owners below are responsible
 roles, not new assignments to people. Independent local preparation can proceed
 while a hosted scenario is on hold. This reconciliation authorizes no deployment,
 credential loading, message, publication, paid run or resumption of held work.
+
+**Pre-alpha iteration.** Work from the current branch. Run focused checks for
+the change and use native smoke when work affects image startup, the runtime or
+workspace recovery. Record what ran so a failure can be reproduced. Reserve
+release freezes and staged upgrade and rollback rehearsals for wider rollout
+or changes that migrate retained user state.
+
+<a id="engineering-delivery-checkpoint"></a>
+**Engineering delivery checkpoint, December 3.** The Chief of Staff owns
+product decisions. The standing Engineering Manager owns the queue, reviews
+the integrated changes and verifies delivery. Resume the manager from this
+checkpoint if the current session is unavailable.
+
+| Work packet | Owner and current work | Verification |
+|---|---|---|
+| Now 1, Slack workspace access | Engineering Manager, connector worker. The authorized patch [merged in #207](https://github.com/chester-hill-solutions/cf-opencode/pull/207) at `8123dc83`. | 1,007 Bun, 47 runtime and 776 Worker tests passed locally, along with config, typechecks and quality gates. [Exact-head Linux CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47164997210) passed. [Recorded rollout](#slack-workspace-access). |
+| Now 4, E24 checker compatibility | Engineering Manager, checker worker. [PR #202](https://github.com/chester-hill-solutions/cf-opencode/pull/202) merged at `96663120`. | 7 focused tests cover omitted, null, empty and nonempty Docker command fields. [Exact-head CI and native amd64 container smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47158154078) passed. **DONE (evidence):** targeted native run at negotiated API 1.52 (Engine 29.10.1): `Config.Cmd` omitted at 1.52/1.57, checker receipt passed/exit 0/matched freshness/cleanup confirmed; no code change. [Evidence](evidence/now4-docker-api-152.md) · PR #233 at `8f25f61`. Limits: arm64 dind-in-VM; amd64 remains private Actions job. [Docker API change](https://docs.docker.com/reference/api/engine/version-history/#v152-api-changes). |
+| Now 2, E19 and E20 | Engineering Manager, permissions workers. Work approval choices [merged in #203](https://github.com/chester-hill-solutions/cf-opencode/pull/203) at `bab1a9c9`. The shell guardrail [merged in #204](https://github.com/chester-hill-solutions/cf-opencode/pull/204) at `2bf5751b`. | E20 passed 13 UI tests, 19 Worker tests, synthetic Chromium and [exact-head CI and smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47158350435). E19 passed 12 pinned-parser tests, local gates and [exact-head CI and smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47159080172). [#142](https://github.com/chester-hill-solutions/cf-opencode/issues/142) still owns the remaining recovery evidence. Guardrail and Work-rendering implementations landed (#203/#204) with installed-evaluator and SSR regressions at `bbefb56`; #234 (`9f7289f`) added the quote-split deny floor, server-side persistent-approval fence, and grant-bound/limit Worker regressions; browser-local conformance fixture passes exact-choice/reconnect/stale cases (PR #236 at `3bfc515`). Remaining exit evidence: hosted full-stack browser conformance, Slack scoped-choice parity, native R1-7 traversal matrix. `find *` remains in DEFAULT_ALLOW per user decision 2026-12-07 (revisit only with native R1-7 evidence). G1 stays open. |
+| Now 3, native collector | Engineering Manager, native worker. [PR #210](https://github.com/chester-hill-solutions/cf-opencode/pull/210) merged at `c5d0aa65`. Standalone admission accepts an explicit path-scoped writer grant when the trusted host configures the collector. | The macOS ARM64 product episode recovered the same job after a lost proof acknowledgement, verified one QEMU launch and stop, published the result to Stow, and kept the final reply and usage retirement on the original turn. The final Linux control started zero task VMs. All 252 receipt source hashes matched the PR tree. [Exact-head CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47186709791) passed. |
+| Next 1, repo-to-draft fixture | Engineering Manager, Slack workflow worker. [PR #209](https://github.com/chester-hill-solutions/cf-opencode/pull/209) merged at `d8e2867a` and covers signed intake, recovery, the settlement guard, one draft and one revised head. | The synthetic Slack and GitHub episode recovers the original turn after a lost acknowledgement, checks both exact commits and trees, and marks the first check historical. Signed redelivery preserves the draft and the two expected branch pushes. 58 focused tests passed locally. [Exact-head CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47183761535) passed. |
+| Next 2, delivery and recovery | Engineering Manager, recovery and connector workers. Question retries [merged in #205](https://github.com/chester-hill-solutions/cf-opencode/pull/205). Slack Markdown delivery [merged in #216](https://github.com/chester-hill-solutions/cf-opencode/pull/216) and passed the production checks. | Chromium verified question recovery and queue visibility. Hosted Work verified #148. Production Slack verified approval in place, 35 ordered Markdown segments, queued successor progress and one above-limit Work notice. A separate hosted controller restart verified approval replay with signed fixtures. [Hosted #148 verification](#hosted-148-verification) · [Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md) · [E17](#slack-delivery-settlement). |
+| Next 3, portable caller recovery | Engineering Manager, CLI and hosted Work maintainers. The isolated hosted CLI-to-Work run passed using a synthetic issue and real OpenCode. | A controller restart and stale cursor preserved the exact turn and approval. One browser refresh restored the approval controls. Chrome, HTTP and MCP read the same settled reply. [Hosted receipt](evidence/workspace-cli-work-recovery-2026-12-03.md). |
+| Next 4, actions in Slack | Engineering Manager, Slack and Review maintainers. The first `!review` slice merged at `39baeeb8`. It reads the existing Work Review and retained publication status in authorized workspace threads. [PR #218](https://github.com/chester-hill-solutions/cf-opencode/pull/218). | The signed fixture verified exact revision and check status, a cold read with no runtime wake, authorization fences and one reply after intake mailbox eviction and redelivery. CI and native smoke passed on the PR and `main`. Saved-rule Slack delivery and shared `!review` activation have landed (PR #237 at `81c516a`): opt-in at save behind the destination fence, one notice per queued/blocked/skipped receipt over the reply-delivery job after re-verification, delivery state on the Work receipt; `!review` active on `SLACK_ALLOWED_CHANNELS`, publish/repo/check canary-only. GitHub revision evidence (R2-9.8b) and hosted delivery remain open. [Main checks](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47262470622) · [Slack review](#actions-in-team-tools). |
+
+This delivery pass prioritized the long-turn recovery rehearsal in
+[#148](https://github.com/chester-hill-solutions/cf-opencode/issues/148),
+along with portable Work recovery and standalone native interruption before
+the machine result is durable.
+
+A signed local [#148](https://github.com/chester-hill-solutions/cf-opencode/issues/148)
+rehearsal reproduced a false settlement pause on an overdue turn with recent
+tool activity. The fix keeps the overdue indicator and treats the turn as
+active while owned tool activity is fresh. The same rehearsal recovered the
+pending approval after a runtime outage and applied a signed Slack callback.
+After a committed usage response was lost, retry preserved one usage source,
+retired the original reservation once and admitted the queued successor.
+Slack received a single final reply.
+
+[PR #212](https://github.com/chester-hill-solutions/cf-opencode/pull/212)
+merged the #148 fix and portable Work fixture at `3287547d`. The combined
+checkout passed 53 Worker tests, typecheck, the quality gate and the CLI/MCP
+smoke. [Exact-head CI and amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47205251057)
+passed. The Engineering Manager completed the [#148 hosted rehearsal](#hosted-148-verification)
+on a dedicated Cloudflare Worker with the matching OpenCode image.
+
+The December 3 [E17 oversized Slack reply](#slack-delivery-settlement)
+and [Slack approval click](#dispatch-friction) ran in Team Nate's private
+`#code-chat`. The local preflight
+passed 31 focused Worker tests on `eb43dfac`. A separate local run drained all
+26 ordered chunks of the exact-size synthetic reply and verified one fallback
+for the oversized UTF-8 reply. On the live bot, Slack posted one oversized
+fallback and then delivered the queued successor. The live approval click
+cleared the pending request, updated the original card and settled the same
+Work turn. The card stayed updated when the Slack thread reopened. The
+synthetic callback replay check passed locally.
+[Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md).
+
+The portable fixture at `7d975882` passed two local runs against a bundled
+Worker with persisted SQLite and a synthetic GitHub issue. The CLI produced a
+Work link for the exact turn. After Worker restart, a separately authenticated
+MCP client recovered the same session, answered its pending approval once and
+read the retained, settled reply. CLI replay returned the original turn with
+one prompt dispatch. The browser smoke also passed eight local cases.
+
+[PR #214](https://github.com/chester-hill-solutions/cf-opencode/pull/214)
+merged native interruption handling at `eb43dfac`. The macOS ARM64 fixture
+stopped the collector runner and reopened standalone admission while its one
+QEMU VM was still running. Reopen attempted recovery for the same request.
+With no verified result, the outcome stayed `unknown`, the Stow head stayed
+fixed and the original reservation remained held. The fixture cleaned up its
+own VM. A focused test verifies that a later authentic proof can resume
+publication for that same claim. The ordinary standalone control started zero
+task VMs on the same source tree. [Exact-head CI and amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47207224275)
+passed.
+
+The combined `eb43dfac` tree passed [main CI and amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47208408960/attempts/2)
+after retrying an existing Slack intake test race. The [image workflow](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47208409006)
+passed and opened [digest PR #215](https://github.com/chester-hill-solutions/cf-opencode/pull/215),
+which has since closed, superseded by later image repins. The two test-only fixture guards were verified locally
+and kept in `6dda319f`.
+
+Routine merges require checks on the current pull request head and the
+repository's review and branch rules. The Engineering Manager checks the
+resulting default-branch run. Hosted rehearsals, production changes and
+wider access require their own authorization.
+
+[Checker main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47159472122)
+and [Work approval main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47159759251)
+passed. The shell guardrail passed [main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47161593221)
+and [image CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47161593361).
+The bounded Work retry also passed [main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47162455221).
+Slack workspace access passed [main CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47166386947)
+and [image CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47166386697).
+The generated [image digest PR #208](https://github.com/chester-hill-solutions/cf-opencode/pull/208)
+has since closed, superseded by later image repins.
+
+The revised Slack workflow passed [main CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47184969267/attempts/3)
+after retries for two existing Worker test failures. The combined `c5d0aa65`
+tree passed [main CI and native amd64 smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47187886572)
+on its first attempt. The matching [image workflow](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47187886571)
+passed and opened [image digest PR #211](https://github.com/chester-hill-solutions/cf-opencode/pull/211),
+which has since closed, superseded by later image repins.
+
+The native fixture uses the existing scoped grant, same-session coordinator
+and private collector. It reopens the host after the machine result is durable
+and before the host accepts the proof. Recovery verifies the same launch and
+result files before publishing to Stow. The `8123dc83` control passed on macOS
+and in an isolated Linux ARM64 container. Both control runs retained one turn
+and recovered one usage settlement after losing its acknowledgement, with
+zero task VM starts.
+
+The user scoped this pass to Aboiteau. Delegated CallCaster exports remain
+eligible for local recovery fixtures. The provider grant and any live
+export are deferred. [CallCaster #3870](https://github.com/chester-hill-solutions/callcaster/issues/3870)
+tracks the provider work.
 
 **Recorded baseline.** Isolated hosted runs verified Work and CLI progress
 after restart, the first Slack stop while reconnecting, queue and hold
@@ -1215,27 +1350,30 @@ returned the original turn on replay. [Actionable Status](evidence/workspace-act
 [Daily run](evidence/workspace-daily-run-codex-live-2026-11-23.md) ·
 [CLI submission](#cli-work-submission) · [Automation evidence](#agent-automations).
 
-**Current local candidate.** On December 2 the reconciled candidate
+**Last combined local gate.** On December 2 the reconciled candidate
 (`ec47550`, merge of current main) passed the combined gate with all 1,737
 tests, including per-turn VM usage accounting, revoked writer recovery,
 importer setup, native write grants, private Git import, scoped file access
 and automatic standalone wake processing. The four public native-writer
-workflows have a separate machine-start record below. Rerun the combined gate
-when the candidate changes.
-The native image and staged upgrade and rollback require their own
-receipts. [Current evidence](evidence/hybrid-local-gate-2026-12-02.json).
+workflows have a separate machine-start record below. On December 3,
+`d47364ef` passed the combined local gate and native amd64 image and
+composite-workspace checks.
+[December 2 combined gate](evidence/hybrid-local-gate-2026-12-02.json) ·
+[December 3 assessment](evidence/code-assessment-2026-12-03.md).
 
 | Order | Work packet and existing owner | Deliverable and dependency | Exit evidence |
 |---|---|---|---|
-| **Now 1** | **Keep the candidate gate green — E21 / R0-1, core maintainer** | December 2's local repair passed. Verify the combined candidate again as additional changes land. | A passing `ci:local` receipt for the source used in native and hosted qualification. |
-| **Now 2** | **Align permission behavior — E19/E20 / R1-7a/7, R1-4b/c, #142; security + caller maintainers** | Repair workspace secret-file shell guardrails and expose the existing scoped decisions in Work. Preserve the deny floor, server-owned grants and current public routes. Integrate with Now 1 before qualification. | Installed-parser/evaluator regressions plus rendered/browser and Worker conformance; exact expected choices, protected-file denial, ownership, expiry, audited use and reconnect. G1 stays open. |
-| **Now 3** | **Qualify the hybrid path before native-first expansion — PORT-5b/4a/7a; runtime + storage maintainers** | The authenticated edit, host restart, one dedicated VM check and return to Stow now pass locally. An operator-dispatched VM writer also passed against a concurrent public editor, and standalone Stow preserved the same Git tree across five forced process stops. The public repository selector leads to a verified private Git import and CodeMode edit with zero task VMs. A public message can now grant one native writer exact paths. Revocation before claim prevented launch, and revocation during execution discarded the guest changes and released a subsequent lightweight edit. Revocation after a lost Stow reservation reply now releases an unissued writer and lets editing continue. The importer provisions a private scope from the repository selection. Turn receipts now report confirmed VM starts and active milliseconds. The standalone installer now starts the pinned Stow service, pairs it with the selected workspace and serves file tools through the same private peer. Standalone OpenCode recovered the edit receipt on macOS and Linux. The macOS product route replayed one turn and settled a lost usage acknowledgement once. The product route and automatic wake processing now pass on standalone Linux and macOS. Next connect the native collector. Qualify interrupted machine ownership, pricing, whole-system installation, upgrade and rollback. Freeze matched run manifests before the comparative measurements. | No VM starts for supported light tasks; same session/turn and one authoritative workspace revision across restart/escalation/return; durable effect/job receipts and explicit interrupted-program recovery. Full interpreter resume follows under R0-24. [Hybrid handoffs](#hybrid-execution). |
-| **Next 1** | **Prepare one candidate and its native image — R0-1, SL-B, R0-15; platform maintainer** | Freeze source, lockfiles, Worker and image digests after local fixes. Qualify the updated dependency/image candidate, not only the earlier E14 artifact. | Native amd64 default 600,000,000-byte image gate and full smoke, paired artifact receipts and backout/recovery inventory. The November 28 non-OCI rehearsal does not supply this result. |
-| **Next 2** | **Finish targeted delivery and recovery scenarios — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Prepare local fixtures now; use the matching hosted candidate only within separately authorized resources/budgets. Rehearse oversized Slack settlement, missing usage acknowledgement, tool activity, approval after reconnect and real answer-card callbacks. | Same turn and held usage remain attributable; no prompt resend, premature hold release or duplicate final reply; successor progresses when settlement permits. [Scenario details](#dispatch-friction) · [E17](#slack-delivery-settlement). |
+| **Now 1** | **Continue Slack work after granting workspace access — R1-4b/c, R1-7, R2-9.8; connector + runtime maintainers** | Accept an ordinary Slack request about a named workspace. Ask for access in the originating thread as needed, collect the key in the browser, verify it and continue the same turn. Add delegated sign-in for operations that require a user session. | Synthetic Slack, OpenCode and workspace fixtures cover the original turn across credential submission and eviction. [Slack workspace access](#slack-workspace-access). |
+| **Now 2** | **Align permission behavior — E19/E20 / R1-7a/7, R1-4b/c, #142; security + caller maintainers** | Repair workspace secret-file shell guardrails and expose the existing scoped decisions in Work. Preserve the deny floor, server-owned grants and current public routes. | Installed-parser/evaluator regressions plus rendered/browser and Worker conformance; exact expected choices, protected-file denial, ownership, expiry, audited use and reconnect. G1 stays open. |
+| **Now 3** | **Qualify the hybrid path before native-first expansion — PORT-5b/4a/7a; runtime + storage maintainers** | The authenticated edit, host restart, one dedicated VM check and return to Stow now pass locally. An operator-dispatched VM writer also passed against a concurrent public editor, and standalone Stow preserved the same Git tree across five forced process stops. The public repository selector leads to a verified private Git import and CodeMode edit with zero task VMs. A public message can now grant one native writer exact paths. Revocation before claim prevented launch, and revocation during execution discarded the guest changes and released a subsequent lightweight edit. Revocation after a lost Stow reservation reply now releases an unissued writer and lets editing continue. The importer provisions a private scope from the repository selection. Turn receipts now report confirmed VM starts and active milliseconds. The standalone installer now starts the pinned Stow service, pairs it with the selected workspace and serves file tools through the same private peer. Standalone OpenCode recovered the edit receipt on macOS and Linux. The macOS product route replayed one turn and settled a lost usage acknowledgement once. The product route and automatic wake processing now pass on standalone Linux and macOS. The standalone native collector now passes local recovery after a lost proof acknowledgement. Qualify interrupted machine ownership, pricing, whole-system installation, upgrade and rollback. Freeze matched run manifests before the comparative measurements. | No VM starts for supported light tasks; same session/turn and one authoritative workspace revision across restart/escalation/return; durable effect/job receipts and explicit interrupted-program recovery. Full interpreter resume follows under R0-24. [Hybrid handoffs](#hybrid-execution). |
+| **Now 4** | **Exact-commit checker compatibility — E24 / R2-9.2; repository maintainers** | Workers recovery fixtures and the native amd64 smoke passed on `d47364ef`. The checker used Docker API 1.51. | Fix checker compatibility with omitted `Config.Cmd` under Docker API 1.52 and later. [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result). |
+| **Next 1** | **Exercise one repo-to-draft-PR workflow locally — R2-9; repository + connector maintainers** | Completed in [PR #209](https://github.com/chester-hill-solutions/cf-opencode/pull/209) with synthetic Slack and GitHub fixtures. | Signed retry retains the original turn. One revision updates the same draft, preserves the historical check and produces a current check for the revised commit and tree. [Repository handoff](#reviewed-repository-handoff). |
+| **Next 2** | **Verify targeted Slack delivery and recovery — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Hosted #148 and the production Slack Markdown delivery checks passed. The live Slack approval click and isolated hosted controller restart used separate runs. | Production evidence covers ordered formatted segments, the complete original reply in Work, one accounting retirement, successor progress and one above-limit notice. The restart used signed Slack fixtures and real OpenCode. [Hosted #148 verification](#hosted-148-verification) · [Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md) · [E17](#slack-delivery-settlement). |
 | **Conditional** | **Complete repository handoff — E13–E16, R2-9; repository + connector maintainers** | **Hosted publication remains on hold.** Continue local signed-intake, Work and Slack fixtures. After the hold is explicitly lifted and the candidate/credentials are qualified, run cold reviewed publication and interrupted-write recovery. | One exact reviewed commit, preserved remote-head fence, one draft PR, recoverable receipt and revision-specific check evidence through both callers. [Handoff](#reviewed-repository-handoff). |
-| **Next 3** | **Finish portable caller and reply flows — R1-4a/c/e/f/g, G1-C; API + client maintainers** | Retain E18's staging pass. Qualify CLI issue-to-Work links, cross-client exact-turn recovery, scoped approval after restart, reply rollover and the dedicated hosted live-reply fixture. | Public HTTP/SSE/MCP only; original turn and pending request survive reconnect; reply availability/expiry is truthful; no extra dispatch or approval. [CLI](#cli-work-submission) · [Replies](#live-work-updates) · [Delegation](#codex-delegation). |
-| **Next 4** | **Complete useful actions and automation — R2-9.7/9.8; workflow maintainer** | Develop Slack summaries/actions, GitHub revision evidence and shared controls with existing adapters. Extend current rule ownership/delivery controls. Full conditional PR review needs scoped credentials and authorization; positive hosted feedback filing remains on hold with publication. | One saved-rule run and usage owner, clear blocked/skipped results, restart/redelivery conformance, attributable decisions and useful output in the team's tools. [Automations](#agent-automations) · [Team tools](#actions-in-team-tools). |
+| **Next 3** | **Verify portable caller and reply flows — R1-4a/c/e/f/g, G1-C; API + client maintainers** | Isolated hosted qualification passed with an exact CLI link, active controller restart, expired replay cursor and one scoped Chrome approval after refreshing its questions panel. | Original turn and request survived reconnect. SSE resumed and settled once. Browser, HTTP and MCP agreed on the retained reply. Keep the wider G1-C requirements in the gate ledger. [Hosted receipt](evidence/workspace-cli-work-recovery-2026-12-03.md) · [Delegation](#codex-delegation). |
+| **Next 4** | **Complete useful actions and automation — R2-9.7/9.8; workflow maintainer** | **R2-9.8b landed locally (PR #240):** durable review evidence attaches to the exact GitHub revision — commit+tree-bound record from retained checks, one updated PR comment per revision, historical evidence preserved on head change, draft/evidence outcomes independent, linked from Slack receipts and shown in Work. Remaining: Slack-native publish selection (R2-9.8a), shared turn/recovery controls (R2-9.8c), attributable approval (R2-9.8d), rule ownership/delivery extensions. Full conditional PR review needs scoped credentials and authorization; positive hosted feedback filing remains on hold with publication. | One saved-rule run and usage owner, clear blocked/skipped results, restart/redelivery conformance, attributable decisions and useful output in the team's tools. R2-9.8b local episode: signed intake → exact checks at two revisions → two revision-bound evidence comments, retry updates one record, zero extra model turns. [Automations](#agent-automations) · [Team tools](#actions-in-team-tools). |
 | **Evidence checkpoint** | **Measure actual work and choose reuse — R0-2/3/23, G0/C0; evaluation + operator** | Reuse the frozen inventory, oracles, fault controls and cost record. Declare representative tasks separately from the authored diagnostic suite. Prepare workload, resource, budget and cleanup packets before requesting a live run. | All attempts/interventions/unknowns recorded; accepted-task cost, cold/warm and recovery measurements; qualified comparison or an explicit inconclusive result. Full-matrix spend is not authorized by this plan. |
+| **Before wider rollout** | **Rehearse staged upgrade and backout — R0-1, R0-15; platform maintainer** | Exercise upgrade, restore and backout before widening access or migrating retained user state. | A rehearsal result for the Worker and image used in that rollout. |
 | **Gated expansion** | **External access and own-account pilots — R1-5/6/8/9, R2-2/3/4/6/7/8, G2; identity + pilot owners** | Finish strict identity, scoped settings/seeds/keys, quotas and cross-tenant proof. W5/pilot expansion retains C0, G1 and G1-C prerequisites. Private use does not establish external distribution readiness. | Five independent teams complete installation, repeated useful work, revocation and upgrade/restore without builder intervention; one integration uses the public API independently of Slack. |
 
 **Parallel tracks with their own dependencies.**
@@ -1642,8 +1780,13 @@ Production receipt retention, larger archives and recovery during publication
 remain open.
 The existing Git source checkpoint separately reproduced executable mode, a
 relative symlink, binary bytes and deletion on its base without changing the
-source HEAD or index. Integrating those Git semantics with the Stow workspace
-is still required. [Storage recovery receipt](evidence/hybrid-storage-recovery-2026-12-02.json)
+source HEAD or index. On December 3 a local composite fixture restored the
+Stow regular-file subset and reconciled Git-owned links twice. The frozen
+candidate also passed packaged startup, conflict recovery and an exact-commit
+offline check after a native amd64 restore.
+[Composite fixture](../tests/workspace-composite.test.ts) ·
+[Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) ·
+[Storage recovery receipt](evidence/hybrid-storage-recovery-2026-12-02.json)
 · [Git materialization test](../tests/workspace-patch.test.ts).
 
 **Bounded workspace and CodeMode checks (December 2 UTC).** On both storage
@@ -1992,7 +2135,7 @@ changes and records which release criteria the checks cover.
 
 Ship Aboiteau as a provider-agnostic hybrid coding system. Let a developer inspect and edit a repo, run a native check and read its verified result in one OpenCode session. Run the harness, bounded CodeMode and supported file, API and WebAssembly operations with zero task VMs. Start a VM only for native work, release it and continue the session.
 
-Resume from docs/roadmap.md. Both product routes and automatic wake processing now pass on macOS and Linux at the same revision. Linux also passed the fixture edit/restart. Continue to the native collector, interrupted machine ownership, pricing, and whole-system installation, upgrade and rollback.
+Resume from docs/roadmap.md. Product routes and automatic wake processing passed on macOS and Linux. The macOS native collector fixture also passed durable proof recovery and same-turn settlement. Continue with interrupted machine ownership, pricing, and whole-system installation, upgrade and rollback.
 
 1. Run one OpenCode loop under Aboiteau’s authority. Reuse the message and budget paths, pinned dependencies and a deterministic test provider. Bind calls and jobs to the persisted turn and reservation. Preserve grants, credential isolation, network rules and usage ownership across the VM handoff. Replay an ordinary message key after restart. Verify one turn, prompt and settlement from durable events.
 
@@ -2456,7 +2599,12 @@ Do not start with a broad file move or a Cloudflare-shaped API emulation.
 [standalone host research](evidence/cloudflare-replacement-host-research-2026-11-15.md),
 [Rivet/agentOS layers and limits](evidence/rivet-agentos-replacement-fit-2026-11-15.md).
 
-### 5.7 Product usefulness — complete the coding job
+### 5.7 Product usefulness — complete work from Slack
+
+The primary pre-alpha workflow starts with a natural Slack request about a
+named workspace. Aboiteau asks the requester for access when required and
+continues the same task after the requester grants it. CallCaster campaign
+check-ins and data exports are examples of the API key and user sign-in paths.
 
 **Product status (2026-11-23).** R2-9 turns a work request into a checked change
 that a person can review and continue. Isolated hosted runs qualified revision,
@@ -2465,6 +2613,55 @@ Actionable Status verified progress recovery, stop during runtime reconnection,
 and live Slack delivery. The isolated daily run and CLI model selection are
 qualified. See §5.3 for live replies, hosted GitHub issue submission and
 automation work still due.
+
+<a id="callcaster-credential-handoff"></a>
+<a id="slack-workspace-access"></a>
+#### Grant workspace access during a Slack turn
+
+1. A person asks the agent to check on something in a named workspace. The
+   agent can look up configured read-only status connections.
+2. When the selected workspace requires authorization, the agent asks in
+   the original Slack thread. The requester clicks **Connect workspace**
+   and receives a private link.
+3. The Worker binds the request to the Slack requester, conversation,
+   turn and configured connection. It verifies the key by reading the
+   workspace status and stores the credential encrypted.
+4. The agent receives an access receipt in the same session. It confirms
+   access and answers the original request in Slack. A repeat request
+   can reuse valid access for the same requester and connection.
+
+**API-key slice, December 3.** The operator confirmed that the live CallCaster
+check-in completed after private key entry. Slack acknowledges message intake
+with an eyes reaction, and the secure form starts a private Slack receipt
+while it verifies the key. The pending request lives in the Conversation
+Durable Object. A synthetic message resumes the original turn. The deployed
+Worker version `9477ab68-4c4b-4ac9-81d2-84d3d301da4d` migrated the operator's
+verified connection into the encrypted Settings vault. Cross-thread reuse,
+requester and agent isolation, revoked-key reconnection, and migration were
+verified in local Worker tests. A new live thread has yet to verify reuse.
+[Usage and storage](secret-requests.md#workspace-access-from-slack) ·
+[Workspace access tests](../test/workspace-access.test.ts).
+
+**Follow-on.** Some operations, including CallCaster's campaign CSV exports,
+require delegated user sign-in. Keep authorization on the provider's site
+and preserve any export job ID across retry. The documented export endpoint
+accepts a user session or bearer token, and its start response supplies the
+job ID. A second start creates a separate export. If the first response is
+lost, inspect export history and preserve the uncertainty until the job can
+be identified. Before a live workflow, establish a provider-owned grant for
+one campaign export. Keep download access tied to the authorized viewer and
+apply the provider's workspace role checks. Aboiteau-local fixtures can
+exercise connection expiry, a lost start response, and resume from a saved
+job ID while the provider grant is pending.
+[CallCaster export recovery](https://callcaster.ca/docs#recover-a-campaign-csv-export) ·
+[CallCaster analytics and export contract](https://github.com/chester-hill-solutions/callcaster/blob/dev/docs/api-analytics-export.md).
+
+**Acceptance.** With simulated Slack, OpenCode and a workspace service, ask
+for a status report in a normal message, evict the conversation while it
+waits, and submit a workspace key from the requester's private link. Verify
+the encrypted write, one continuation under the original turn ID, and the
+status report in the originating thread. Exercise an expired or replaced
+link, another Slack user, a duplicate submission and insufficient access.
 
 <a id="reviewed-repository-handoff"></a>
 #### Reviewed repository handoff (E13–E16, R2-9)
@@ -2632,18 +2829,48 @@ preflight tests passed.
 <a id="slack-delivery-settlement"></a>
 #### Slack final reply and settlement (E17, G0)
 
-**Status.** Implemented and verified locally on the working tree based on
-`28edaf3`. At 96 KiB the full Slack reply follows normal delivery. Above the
-limit, Slack receives a short notice and the full retained reply stays
-available through Work. If the outbox is full, settlement records a
-turn-attributed delivery refusal and preserves all pending rows.
+**Hosted baseline.** The December 3 deployment used the original 96 KiB limit.
+It delivered a short Work notice above that limit. A full outbox records a
+turn-attributed delivery refusal and preserves all pending rows. The initial
+local proof was based on `28edaf3`.
 
 The local Workers run passed 64 tests across eight files with synthetic Slack
 and runtime fixtures. It covered an exact-size answer, UTF-8 one byte over,
 outbox recreation and wake recovery after a refused release acknowledgement,
-successor dispatch, and one durable refusal at capacity. The hosted test
-thread rehearsal is still open.
-[Regressions](../test/turn-reply-delivery.test.ts).
+successor dispatch, and one durable refusal at capacity. In the December 3
+hosted smoke, Slack posted one oversized fallback and the queued successor
+completed in the same thread. The later production rollout independently
+verified Work retention and delivery on both sides of the new envelope.
+[Regressions](../test/turn-reply-delivery.test.ts) ·
+[Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md#oversized-final-reply-and-queued-successor).
+
+**Segmented delivery.** The implementation prepares and saves
+Slack-native Markdown segments before sending. The new envelope supports
+replies up to 256 KiB when they fit within the segment count and size limits.
+Replies exceeding the envelope still send a short notice. Work keeps the
+original answer. Delivery resumes from the first segment without a recorded
+acknowledgement. Existing outbox entries keep their saved position and format.
+The focused regressions verified complete delivery of a 98,305-byte UTF-8
+reply, code fences across segment boundaries, and retry of partially delivered
+replies. The isolated implementation `611f092` passed 50 focused Worker tests,
+eight renderer tests, full typecheck and the quality gate. The working-tree
+integration passed 49 focused Worker tests, 15 unit tests and TypeScript
+checks. The scoped production rollout rendered the 132,544-byte test answer
+in 35 Slack messages, retained the exact Work reply and delivered the queued
+successor. In a separate run the 278,418-byte reply exceeded the envelope.
+Slack sent one Work notice and the original turn settled with the exact reply
+retained. [Production receipt](evidence/workspace-slack-hosted-2026-12-03.md#production-markdown-rollout).
+[Segment preparation](../src/conversation/slack-reply-segments.ts).
+
+**Production rollout.** The Engineering Manager activated a compatible reader
+before enabling Markdown writes from
+[PR #216](https://github.com/chester-hill-solutions/cf-opencode/pull/216). The
+approved test channel passed with `markdown:<channel>`. Cloudflare then enabled
+`markdown` for all traffic on the existing deployment and returned a healthy
+Worker response. A fresh Slack reply rendered a native heading after global
+activation. To stop new Markdown writes, deploy the legacy flag value on the
+compatible code so prepared segments can still drain. The separate disposable
+Worker rehearsal covered the active-controller restart.
 
 **Owner** Conversation and Slack connector maintainers. Extend the durable
 outbox to retain a bounded reply or explicit delivery fallback when full text
@@ -2655,9 +2882,9 @@ No public API change is required.
 [Final reply outbox](../src/conversation/final-replies.ts) ·
 [Settlement](../src/conversation/turn-execution.ts).
 
-**Acceptance.** Extend the existing delivery fixture with terminal usage, a
-queued successor and replies at and above 96 KiB, including UTF-8. Restart
-between durable preparation and accounting release. Verify the original
+**Acceptance.** Exercise UTF-8 on both sides of the former 96 KiB limit, the
+current envelope boundary, and code blocks that cross segment boundaries.
+Restart between durable preparation and accounting release. Verify the original
 completion, original reservation release, next FIFO turn and an attributable
 Slack reply or fallback. Exercise outbox saturation separately. Keep the
 reservation held when terminal usage evidence is missing, and preserve
@@ -2746,11 +2973,15 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 | **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable check intent, offline collector and authenticated completion are implemented. The private fixture has a passing hosted Review receipt. This repository's full-tree collector run passed locally against its live draft head, with hosted export verified independently. Stale and unknown input remain visible in Review. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
 | **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, recorded acceptance criteria, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
-| **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | **Hosted restart and first stop during reconnection verified on this repository.** Work and CLI retained progress. Slack preserved the waiting turn and hold, then delivered one follow-up reply. Current code also exposes turn-scoped approval and settlement attention in CLI and MCP. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted queue and stop receipt](evidence/workspace-stop-reconnect-live-2026-11-23.md) | Qualify approval after reconnect from a second authorized client, live Slack button-answer routing, and steering consumption. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
+| **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
 | **8 — Agent automations (R2-9.7)** | Daily rules passed isolated restart qualification. Both PR fixtures passed signed webhook ingress and replay checks. A signed feedback label delivery completed one Work turn, and GitHub redelivery returned its original receipt. | Qualify review execution on both fixtures, including exact-head accounting and restart. Complete the hosted feedback restart and authenticated manual issue intake cases. Add later trigger types through the same rule and admission path. See §5.7.1. |
 | **9 — Live updates in Work (R1-4b/c, R2-9)** | Isolated E14 verified browser reconnect, an injected reset followed by a real reply read, and a pending approval through the recycle refusal. Local fixtures cover a controller abort with seeded active state and production event-log eviction. | Verify active-controller restart and server-driven cursor expiry on a hosted candidate. Then add observed file changes and check results. [Live updates](#live-work-updates). |
 | **10 — Actions in existing tools (R2-9.8)** | Slack exposes status, questions and checks. The reviewed publish command currently takes a selection copied from Work. GitHub hosts the published draft. | Finish routine publish and recovery in Slack, attach the evidence to the GitHub revision, and carry the authorized actor and exact-turn state through existing caller contracts. [Actions in existing team tools](#actions-in-team-tools). |
+
+The current candidate's repository-readiness and exact-change slices include
+the E23/E24 cold recovery and symlink checks in the
+[current product sequence](#current-product-sequence).
 
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Add **R2-9.5 review package/local patch handoff** and
@@ -2836,6 +3067,40 @@ restart recovers the original result and one visible delivery. GitHub result
 delivery reuses §5.7.5. [Automation contract](../src/conversation/automations.ts) ·
 [OpenHands rule history](https://docs.openhands.dev/openhands/usage/agent-canvas/git-sync) ·
 [Claude trigger patterns](https://claude.com/resources/articles/introducing-routines-in-claude-code).
+
+<a id="slack-destination-verification"></a>
+**First Slack delivery increment.** In the daily rule editor, let the Work
+operator verify one preauthorized Slack destination before opting in. Use the
+existing authenticated Work route and active persistent profile and repository
+binding. Resolve an operator-authorized destination record to the installed
+Slack team, channel and root message timestamp. A channel match or a pasted
+link alone conveys no delivery authority. Work-only remains the default.
+
+Use the existing Slack installation identity and a read-only lookup of the
+authorized root message. Check the returned team, channel and root against the
+selected record. Treat inaccessible roots, transients and mismatches as
+unverified. Bind the result to the current Work scope, rule revision and exact
+target. An edit supersedes the in-flight result. The check creates zero posts,
+runs, holds or schedule writes. [Slack installation identity](https://docs.slack.dev/reference/methods/auth.test/) ·
+[Exact message permalink](https://docs.slack.dev/reference/methods/chat.getPermalink/).
+
+The local interactive prototype exercises same-channel root mismatch, revocation,
+retry, and a draft change during verification. For production, verify that the
+operator's authorization survives neither a scope change nor a revoked grant.
+The eventual save and delivery paths must independently recheck authorization.
+If Slack access is lost after work completes, retain the Work result and
+record why delivery was blocked.
+
+The Work implementation merged at `76f3b23e` and verifies one operator-configured
+destination. Signed-in Work opens **Verify thread** only for the matching
+configured scope. Local Worker tests cover exact bot identity and target,
+allowlists, redirects, and concurrent rule changes. A desktop and mobile
+browser fixture checked keyboard
+focus, retry, and removal of superseded results. The automatic production build
+deployed version `f1a07382` and passed the Worker health check. The optional
+destination binding is unset in production. Saving a Slack destination onto
+the rule and live Slack delivery are subsequent increments. [PR #220](https://github.com/chester-hill-solutions/cf-opencode/pull/220) ·
+[Main CI and native smoke](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/47271132204).
 
 **Harness feedback (R2-9.7c).** An opted-in coding agent reports harness friction
 through `report_harness_feedback`. A GitHub collaborator applies `feedback-ready`
@@ -2974,11 +3239,12 @@ review report. Operator recovery for an unknown charge remains a release gate.
 
 **Status.** File and model submission passed local CI and isolated hosted
 qualification. The fixture restored the prior Worker version after testing.
-GitHub issue input passed local CLI fixtures and hosted issue-to-Work
-qualification remains open. The portable Work link passed local CLI and Chrome
-tests.
+GitHub issue lookup passed with the real GitHub CLI and a local receiver.
+The hosted CLI-to-Work episode opened the exact turn from a synthetic issue
+and verified recovery in Chrome, HTTP and MCP.
 [CLI reference](../README.md#reference-cli) · [Repository binding](runbooks/workspace-repository.md) ·
-[Hosted qualification](evidence/cli-work-submission-live-2026-11-23.md).
+[Hosted model check](evidence/cli-work-submission-live-2026-11-23.md) ·
+[Hosted recovery](evidence/workspace-cli-work-recovery-2026-12-03.md).
 
 1. **File submission implemented.** `submit` accepts exactly one of `--text`,
    `--file <path>` and `--issue <url>`. It sends the contents through the
@@ -3000,7 +3266,7 @@ tests.
    canonical URL. Repository routing uses the explicit conversation binding.
    `bun test tests/cli.test.ts` covers the request fields and verifies that
    invalid sources or failed lookups send no work order. The hosted check
-   still needs an authorized fixture issue and exact-turn recovery.
+   completed with a synthetic issue lookup and the canonical CLI.
    [CLI regressions](../tests/cli.test.ts) · [Worker conformance](../test/cli-conformance.test.ts).
 5. **Portable Work links verified locally (2026-11-25).** `link --conversation
    <key> --turn <id>` verifies the turn through the authenticated status route
@@ -3010,8 +3276,18 @@ tests.
    the expiry message for a missing receipt. The link caused no submission.
    MCP `submit` also returns the link in `workURL`. An idempotent replay points
    to the original turn, using the current MCP endpoint's origin. Hosted
-   cross-client verification remains open.
+   recovery confirmed the same turn and reply across callers.
    [Browser smoke](../scripts/smoke-work-submit.ts) · [MCP regression](../test/mcp.test.ts).
+
+**December 3 preflight.** The CLI resolved an existing public synthetic
+issue with GitHub CLI, preserved the title, body, source and submission key
+at a local receiver, and generated the link after reading its exact receipt.
+[Issue #147](https://github.com/chester-hill-solutions/cf-opencode/issues/147).
+
+A local Worker run with synthetic GitHub and OpenCode inputs replayed the same
+turn through a durable restart, read it from both clients, applied one
+approval and settled accounting. The hosted run uses a deterministic issue
+fixture that pauses real OpenCode for one bounded approval.
 
 HTTP and MCP use the shared submission contract for work-order contents and
 model selection. Signed PR events and scheduled runs are covered in §5.7.1.
@@ -3032,12 +3308,12 @@ result by turn ID. [Daily run qualification](evidence/workspace-daily-run-codex-
 |---|---|
 | **Starting and finding work.** Aboiteau Work was installed in CivicSignal, but the chat lacked a callable `submit` tool. The operator had to supply the conversation key, the CLI needed the deployment credential loader, and the turn status check relied on the exact ID retained in chat. | **R1-4c/e/f.** The checkout exposes turn listing over HTTP and CLI. Verify connector capability and the target deployment before dispatch. Use the CLI when MCP is unavailable. Resolve an authorized repository binding or create one with explicit operator intent, then return a reusable conversation and turn handle. Qualify discovery and exact-turn recovery on the same hosted candidate. |
 | **Blocked work looked like running work.** The CivicSignal chat reported `running` while approval was pending. The chat polled `questions` separately and relayed requests by hand. | **R1-4b/c/e.** Turn `status` now returns approval or settlement attention when applicable, and bounded CLI/MCP `wait` returns on those blockers. Keep the existing question and answer contract. Prove that an authorized second client can identify the pending request and answer once after reconnect. Qualify opt-in notifications after the reconnect flow. |
-| **Completed work looked active while usage was unresolved.** A supervisor verified the delivered Git tree while the exact turn still showed `running` and the successor remained queued. Retrying settlement did not resolve the missing usage acknowledgment. [Issue #148](https://github.com/chester-hill-solutions/cf-opencode/issues/148). | **R1-4b/c/e.** The checkout records completion before accounting, projects settlement progress and keeps the held reservation and queued successor visible. The local tool-activity fix reads timestamped tool parts from the existing context poll and retains the newest timestamp on the active turn. Hosted verification of that fix and the missing-acknowledgement case remain open. [Settlement design](plans/settlement-visibility.md) · [Settlement regression](../test/turn-settlement.test.ts) · [Progress regression](../test/turn-stop-observation.test.ts). |
+| **Completed work looked active while usage was unresolved.** A supervisor verified the delivered Git tree while the exact turn still showed `running` and the successor remained queued. Retrying settlement did not resolve the missing usage acknowledgment. [Issue #148](https://github.com/chester-hill-solutions/cf-opencode/issues/148). | **R1-4b/c/e.** Work records completion before accounting and keeps the held reservation and queued successor visible. The observer retains timestamped tool activity on the active turn. The hosted rehearsal passed for fresh overdue activity, approval recovery, delayed terminal usage evidence and lost Settings acknowledgement. [Hosted verification](#hosted-148-verification) · [Settlement design](plans/settlement-visibility.md) · [Regression](../test/slack-long-turn-recovery.test.ts). |
 | **Denying one tool request interrupted the turn.** The hosted API accepted narrower instructions and a one-time denial, then ended the turn with `Step interrupted`. [Issue #149](https://github.com/chester-hill-solutions/cf-opencode/issues/149). | **R1-4b/c/e.** An isolated hosted rehearsal verified that an optional tool denial with feedback reached OpenCode and the original turn completed after steering. A bare denial carries a default note and an explicit operator note can contain up to 500 characters. The runtime-interruption continuation and approval after controller reconnect remain separate acceptance cases. [Denial regression](../test/questions.test.ts) · [Hosted receipt](#hosted-dispatch-rehearsal). |
 | **Feedback capability was unknown at dispatch.** Two bound workspaces lacked the reporting tool, and a supervisor filed their feedback. [Issue #150](https://github.com/chester-hill-solutions/cf-opencode/issues/150). | **R1-4f and harness feedback.** #150 closed after [PR #154](https://github.com/chester-hill-solutions/cf-opencode/pull/154) shipped the bounded `feedback` field and a bound live preflight reported the unavailable state with the exact opt-in variable and four missing configuration names. Local fixtures verify a positive issue receipt and approval replay. A positive hosted filing receipt needs a dedicated configured destination and remains on hold with publication. [Preflight evidence](evidence/runtime-plugin-paths-2026-11-24.md#feedback-capability-in-the-preflight) · [Positive fixture](../test/harness-feedback.test.ts). |
 | **Routine steps kept interrupting CivicSignal.** Checking archive headers, downloading official sources, extracting into task scratch, and profiling local data each required separate decisions. The operator asked to reuse approval for routine work. A request to save a persistent search provider remained a separate decision. | **R1-4b with R1-4f authority.** Let an operator grant repeatable actions for a single task by action, destination or path, and expiry. Verify approved checkout reads, bounded fetches from declared sources and inspection in task scratch continue without another prompt. Surface out-of-scope and persistent changes for a separate decision. Retain an audit of the grant and its uses. Keep sandbox and credential enforcement under G1. |
 | **The monitor had to reconcile a timed-out submit.** Its HTTP caller already uses a stable idempotency key and keeps the primary Slack alert independent of agent triage. | **R1-4a/c, R2-9.7.** Return a durable admission receipt on cold start within the monitor's 12-second client deadline. After a lost response or restart, replay the same key and verify one accepted turn, one prompt dispatch and one settled usage record. Keep budget denial and unknown outcomes distinguishable. [Monitor integration](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/apps/cloudflare-monitor). |
-| **Slack controls could look active after a click.** Isolated readback verified the stop card update, queue survival and a single final reply. The earlier answer-card test required a separate edit after the question stayed pending. | **R1-4b, Actionable Status.** Use the real Slack click callback to prove that an accepted answer clears the pending request and removes the action buttons in place. Recheck across controller restart and on repeated clicks. [Slack answer-card evidence](evidence/workspace-actionable-status-live-2026-11-23.md#slack-delivery-and-answer-card). |
+| **Slack controls could look active after a click.** Isolated readback verified the stop card update, queue survival and a single final reply. The earlier answer-card test required a separate edit after the question stayed pending. | **R1-4b, Actionable Status.** A live Slack **Approve once** click cleared the request, removed the original card's action buttons and settled the turn. A separate disposable Worker restarted during a real OpenCode approval, then processed the signed test callback once and refused its replay. [Live Slack click](evidence/workspace-slack-hosted-2026-12-03.md#approval-via-slack) · [Hosted controller restart](evidence/workspace-slack-hosted-2026-12-03.md#hosted-controller-restart-and-signed-callback-replay). |
 
 <a id="hosted-dispatch-rehearsal"></a>
 **Hosted dispatch rehearsal (2026-11-24).** On isolated Worker version
@@ -3057,6 +3333,32 @@ observation grounded the local #148 tool-activity fix. [Issue #149](https://gith
 The focused local checks passed 54 Worker tests and 49 Bun tests. They
 covered retained tool progress, the held settlement and queued successor,
 denial feedback, and synthetic feedback capability and receipts.
+
+<a id="hosted-148-verification"></a>
+**Hosted #148 verification (2026-12-03).** The disposable Cloudflare Worker
+ran source `eb43dfac` with the qualification wrapper at `b7ae0bd`, version
+`4e3f1b4b-46cd-4bd5-a329-64ebac2f3400` and deployment
+`b550aec7-3ff6-4c68-a280-b24fdb39c9fc`. The OpenCode image matched
+`sha256:dfb49125624924e7e819de6a2ed610ec2d2cf73841173b0b147588a1b6248473`.
+
+The fixture aged only the synthetic turn's start time by 31 minutes and let
+the live observer run for 35 seconds. Work showed the turn as overdue and
+active with fresh tool activity, a pending approval and one queued successor.
+A separately authenticated MCP client recovered that same approval. An
+authenticated Work request answered it once on the original turn.
+
+The fixture withheld a real terminal OpenCode log row. Work showed the first
+turn completed with usage held and kept the successor queued. After releasing
+the same durable row, the fixture dropped the Settings acknowledgement after
+the native usage source committed. Retry preserved one matching source and
+retired the original reservation once. Both turns completed in the same
+session. Independent Work API and event replay readback verified one retained
+reply and one durable settlement event per turn. The runner restored the
+original budget and measured zero held usage and $0.00 model spend.
+Product cleanup stopped the runtime and left the checkpoint bucket empty.
+Cloudflare readback confirmed removal of the temporary Worker, container app
+and checkpoint bucket. [Sanitized receipt](evidence/workspace-settlement-hosted-148-2026-12-03.json) ·
+[Issue #148](https://github.com/chester-hill-solutions/cf-opencode/issues/148).
 
 A separate hosted Work dispatch exposed repeated approval prompts for routine
 reads and searches within a checkout. [Issue #142](https://github.com/chester-hill-solutions/cf-opencode/issues/142) adds a regression case for a turn-scoped inspection grant.
@@ -3099,7 +3401,8 @@ and compare the same dispatch before and after the fix.
 turn status separately. Local reply reads retain the latest assistant text for
 as long as the turn receipt is retained. Isolated staging verified browser
 reconnect, saved-cursor replay, a pending approval and the retained final reply.
-The active-controller restart and expired hosted cursor checks remain open.
+The December 3 hosted run also verified active-controller restart, replay
+cursor expiry and a scoped decision from Chrome after refreshing questions.
 [Event stream](../src/conversation/event-stream.ts) ·
 [Work reply view](../web/workspace/work-turn-reply.tsx) ·
 [Stream tests](../tests/work-reply-stream.test.ts) ·
@@ -3154,10 +3457,14 @@ strict-type fixes and the stale lint baseline cleanup passed `check:quality`.
 The focused run passed 27 Bun tests, 14 Worker tests and eight Work browser
 scenarios, including opening an authenticated exact-turn link.
 
-**Remaining hosted evidence.** The active turn guard prevents the hosted
-recycle call from reaching the controller abort. Qualification still requires
-a controlled active-controller restart that preserves the runtime session and
-a server-generated reset from an expired cursor. Publishing remains on hold.
+**Hosted recovery result (2026-12-03).** The dedicated fixture restarted the
+controller while a native approval was pending and expired the saved cursor
+on that same turn. Work resumed from an exact-turn snapshot. Its approval
+controls became available after **Refresh questions** cleared the transient
+restart error. Work then sent one scoped decision, and the retained reply
+matched the public HTTP and MCP reads. The recycle guard remains in effect for
+ordinary hosted traffic. Publishing remains on hold.
+[Hosted recovery receipt](evidence/workspace-cli-work-recovery-2026-12-03.md) ·
 [Recycle guard](../src/conversation.ts) · [Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 
 **Dedicated rehearsal fixture ready locally (2026-11-24).** A separate Worker
@@ -3176,32 +3483,25 @@ and pending approval, then expired cursor 2 and read 200 retained events from
 [Isolated configuration template](../scripts/work-reply-qualification/wrangler.template.jsonc) ·
 [Route tests](../tests/work-reply-qualification.test.ts).
 
-Once hosted fixture deployment is authorized, add the fixture directory to
-the frozen E14 checkout and fill a private copy of the template with the
-matching Work assets and pinned images. Use fresh staging `API_TOKEN`,
-`WORK_REPLY_FIXTURE_TOKEN` and `VAULT_MASTER_KEY` secrets and dedicated
-Settings, conversation and checkpoint resources. Load the API bearer into
-`WORK_REPLY_API_TOKEN` and the separate fixture bearer into
-`WORK_REPLY_FIXTURE_TOKEN`. Run `bun scripts/work-reply-qualification/rehearse.ts`
-with Chrome available. The runner verifies the E14 bundle digest, drives two
-approval-held turns through the restart and expiry controls, captures real HTTP
-and SSE cursors, checks the original turns' final replies, and restores the
-initial budget. The restart check requires an unchanged OpenCode generation and
-permission after the controller boot ID changes. The expiry check requires a
-server reset for the stale cursor and a fresh snapshot before proceeding.
+The original runner used the E14 Work bundle and two approval-held turns for
+restart and expiry. The December 3 isolated rehearsal adapted the runner to
+the current Work bundle and exercised both faults on one CLI turn. Future
+rehearsals use dedicated Settings, conversation and checkpoint resources,
+fresh stage credentials and pinned assets and images. Verify the original
+permission and OpenCode generation after the controller boot changes, then
+verify the server reset and fresh snapshot on the stale cursor.
 
 **Hosted availability check (2026-11-25).** The isolated E14 Worker served
 Work with HTTP 200 and challenged a request to `/api/health` without a bearer
 with HTTP 401. The dedicated qualification origin returned HTTP 404 at its
-health route. Both qualification cases remain open.
+health route, so neither case was verified on November 25.
 
 **Runner verification (2026-11-24).** Chrome ran the frozen E14 Work assets
 against a localhost stage simulation. Both cases reached their exact-turn final
 reply. A separate prevented-expiry run exercised failure cleanup and restored
 the original budget with no active synthetic turn. A filled private stage
 configuration passed Wrangler dry-run with the matching Work assets and both
-pinned E14 images. Hosted verification still requires the isolated deployment
-and its two bearers.
+pinned E14 images. The December 3 hosted receipt covers both cases.
 [Rehearsal runner](../scripts/work-reply-qualification/rehearse.ts) ·
 [HTTP client tests](../tests/work-reply-qualification-client.test.ts).
 
@@ -3244,8 +3544,8 @@ operator recovery. Hosted E14 qualification and publishing stay on hold.
 [Slack workspace commands](../src/slack-workspace-commands.ts) ·
 [E14 contract and rehearsal](#reviewed-repository-handoff).
 
-**R2-9.8a — Slack publication summary and action.** Start here. In the originating
-thread, show the bound repository, base and exact candidate commit, check
+**R2-9.8a — Slack publication summary and action.** Show the bound repository,
+base and exact candidate commit in the originating thread, along with check
 results for that commit, gaps in verification, and the action an authorized
 maintainer can take. Resolve the reviewed selection on the server and bind the
 action to it. Use the existing E14 request ID for status, retry and receipt
@@ -3253,6 +3553,21 @@ replay. Display whether it is pending, stale, blocked or already published,
 with the appropriate next action and the confirmed PR link when available.
 If the checkout cannot be verified, show that state and offer an explicit
 refresh when available. Preserve the separate authorization for a remote write.
+
+The first slice adds `!review` to existing authorized Slack workspace threads.
+It reads the shared Work Review and publication status, attributes check results
+to the exact committed revision and tells the user when the checkout or checks
+are unverified. It uses the existing signed-event receipt to suppress duplicate
+event delivery. A signed local Worker fixture verified one reply after intake
+mailbox eviction and redelivery, a cold read that kept the runtime stopped, and
+refusals for an unauthorized actor, a disabled channel and a different thread.
+The command created zero new turns, usage holds, checks or remote writes. The
+shared bot has no configured workspace-command channel. Activation there and
+scheduled result delivery are still open.
+
+The normal build deployed the merged Worker at version `57145042`. The
+production health check returned HTTP 200 and the existing Slack Markdown
+binding remained present. [PR #218](https://github.com/chester-hill-solutions/cf-opencode/pull/218).
 
 **Acceptance.** Using Slack and a disposable GitHub fixture, submit a change,
 request a revision in the originating thread, and publish the reviewed candidate
@@ -3486,6 +3801,20 @@ adds one. The existing `crab-browser` attachment contract and the harness image
 boundary are unchanged: Chromium, Xvfb and the VNC server stay in the browser
 image.
 
+**Research (2026-12-02).** A three-pass review of RFC 6143, x11vnc/noVNC,
+Cloudflare Containers, the local `crab-browser` checkout and the browser-live-view
+market is recorded in
+[browser handover research](evidence/browser-handover-research-2026-12-02.md).
+It changes four things in the plan: RFB is justified because the human needs
+browser chrome and native dialogs that CDP cannot show; the WebSocket must
+terminate at the relay so the DO only forwards the upgrade; a single-use ticket
+conflicts with RFB's lack of resumption, so the lease token must be
+reconnectable; and the VNC socket must not live in the shared support directory
+because the harness `agent` runs as the same UID 1001. It also recommends a real
+lease with an epoch, since no surveyed product ships one, and rejects KasmVNC
+because it breaks RFB and requires its own client. noVNC has no IME, which is
+recorded as a handover limit rather than solved.
+
 **User outcome.** The agent reaches a step it must not decide alone — a sensitive
 origin that returns `confirmation_required`, a captcha, a 2FA prompt, a payment
 sheet, or a download whose destination matters. The operator is offered the live
@@ -3502,48 +3831,57 @@ read-only side effect of the same feed; approval is the priority path.
 - **Handover implies headed.** RFB needs an X display, so a handover-capable
   conversation launches `--headed`. This is the existing ~1 GiB and 512 MiB
   `/tmp` headed budget and the `Chrome/...` user agent, not a new size.
-- **View-only is free.** One display feed; `browser:view` and `browser:control`
-  are separate ticket scopes, not separate transports.
+- **View-only is free.** One display, two listeners; `view` and `control` are
+  ticket scopes and separate server-side sockets, not separate feeds.
 
-**Transport.** `x11vnc` runs beside Xvfb in the `crab-headless` image, bound to
-loopback on two ports: a view-only listener and a control listener. The control
-listener starts only while a lease is armed. The host publishes each port on a
-per-conversation loopback port; a local relay terminates TLS and `noVNC` renders
-it in Work. The RFB stream never enters the Conversation DO, SSE or the
-workspace. The upstream change (`--vnc` or `CRAB_HEADLESS_VNC=1`, port, loopback
-bind, teardown) is a prerequisite owned by `crab-browser`; Aboiteau does not put
-a VNC server in the harness image.
+**Transport.** Two `x11vnc` instances run beside Xvfb in the `crab-headless`
+image on Unix sockets in a browser-private `0700` directory: a view-only listener
+and a control listener that starts only while a lease is armed. The socket is not
+in the shared support directory, because the harness `agent` runs as the same
+numeric UID 1001 and could reach it; the volume is mounted only into the browser
+and the host/product relay. The relay terminates TLS, validates the ticket and
+serves `noVNC`; the RFB stream never enters the Conversation DO, SSE or the
+workspace. The hosted path reuses the tunnel or a browser DO, and the DO forwards
+the WebSocket upgrade rather than parsing frames. `x11vnc` (or TigerVNC
+`x0vncserver`) and a cooperation/lease projection are upstream prerequisites
+owned by `crab-browser`; Aboiteau does not put a VNC server in the harness image.
 
-**Control lease.** At most one control viewer. While held, mutating MCP verbs
-(`navigate`, `click`, `type`) return `busy: human`; read verbs still work.
-Release is an explicit action and emits
-`browser.handover { operator, duration, finalUrl, screenshot }`; the agent
-re-snapshots before its next action. The default is auto-resume on release. An
-operator may instead **hold**, which keeps the agent paused. A viewer that
-disconnects without releasing is auto-released after five minutes
-(`handover.timeout`); a hold is capped at thirty minutes and then force-released
-with an alert. No viewer can strand a turn.
+**Control lease.** At most one control viewer. The lease is a durable record with
+`owner`, `epoch`, `expiresAt` and `reason`, not socket state; reconnecting does
+not reset it. While held, mutating MCP verbs (`navigate`, `click`, `type`) return
+`person_takeover` (`can_write: false`), and the next action requires a fresh
+read; read verbs may complete with `stale_authority`. Release is explicit and
+emits `browser.handover { leaseId, operator, duration, finalUrl, screenshot }`.
+The default is auto-resume on release. An operator may instead **hold**, which
+keeps the agent paused. A viewer that disconnects without releasing is
+auto-released after two minutes; a hold is capped at two hours and then
+force-released with an alert. No viewer can strand a turn. Tickets are signed,
+short-lived and scoped; a redeem ticket exchanges for a lease-scoped token that
+survives a reconnect, and a second control redeem closes the first.
 
 **Handover is not approval.** A human acting in the browser resolves the site's
 block; it does not answer a harness permission. A pending
 `confirmation_required` still needs its normal answer, and the agent re-plans
 after a handover rather than treating the human's action as a grant.
 
-**Security boundary.** No public VNC port. Loopback only; the listener is off
-unless armed, and the control port exists only for the lease. Authentication is
-a single-use, short-TTL, conversation-bound ticket with `view` or `control`
-scope — not the shared bearer and not the RFB password. Audit records operator,
-start, end, duration and final URL, not keystrokes. The security review extends
-G1 with interactive remote input; it does not close it.
+**Security boundary.** No public VNC port. Unix socket or loopback only; the
+listener is off unless armed, and the control socket exists only for the lease.
+Authentication is a short-lived, scoped redeem ticket exchanged for a
+lease-scoped token — not the shared bearer and not the RFB password. Audit
+records operator, start, end, duration and final URL, not keystrokes. The
+security review extends G1 with interactive remote input; it does not close it.
 
 **Slices.**
 
 | # | Slice | Exit evidence |
 |---|---|---|
-| P0 | Upstream `--vnc` contract and a local x11vnc/`noVNC` receipt | Flag, ports, loopback bind and teardown recorded; measured fps and latency on the host |
-| P1 | View-only on standalone | Operator watches a live task through a `browser:view` ticket; no input path |
-| P2 | Control lease | `browser:control` ticket, `busy: human`, `browser.handover`, timeout/hold behaviour, audit row |
-| P3 | Inspection polish (demand-led) | Persistent view ticket, takeover link in Slack/Work, last-frame replay |
+| P0 | x11vnc two-socket + relay + `noVNC` spike on a Linux host | Measured fps, latency and bytes; `-viewonly` and control exclusivity proven; clean teardown |
+| P1 | View-only on standalone | Browser-private VNC volume and host relay; operator watches through a `view` ticket; the agent cannot reach the socket |
+| P2 | Control lease | Durable lease with epoch; `person_takeover`, `browser.handover`, reconnect/hold/timeout, audit row, sensitive-origin recheck |
+| P3 | Hosted transport (demand-led) | Tunnel relay or browser DO; no public port; Access hostname application |
+
+P0 is tracked as
+[#194](https://github.com/chester-hill-solutions/cf-opencode/issues/194).
 
 **Acceptance.**
 
@@ -3553,8 +3891,11 @@ G1 with interactive remote input; it does not close it.
    handover and no change to approval state.
 3. Only one viewer can control; a second is view-only or refused.
 4. A disconnected viewer cannot strand a turn past the timeout.
-5. No VNC port is reachable except through the authenticated relay.
+5. No VNC port is reachable except through the authenticated relay, and the
+   agent's shell cannot reach the RFB socket directly.
 6. Teardown removes the VNC processes with the browser container.
+7. A viewer reconnect preserves the lease; a disconnect past the grace period
+   releases it.
 
 **Open items, deliberately unsolved.** Keystroke redaction, session recording
 (as opposed to audit metadata), and whether a view-only ticket persists across
@@ -3752,8 +4093,9 @@ These APIs and host availability must be checked again during implementation.
 - Slack acknowledges accepted events only after durable intake. A transient
   dispatch failure followed by restart or a duplicate delivery yields one
   admitted turn and a visible outcome.
-- A completed Slack turn with an oversized reply releases its hold after
-  terminal usage proof, records bounded delivery and advances the FIFO (E17).
+- A completed Slack turn releases its hold after terminal usage proof and
+  advances the FIFO. A long reply persists ordered Slack Markdown segments or
+  one Work notice when it exceeds the delivery envelope. [E17](#slack-delivery-settlement).
 - A frozen set of ≥10 representative coding tasks meets observable outcomes (files
   changed as requested, relevant checks pass, changes survive restart). Report
   successes/total, runtime/model versions, cold/warm conditions, latency, provider
@@ -3878,6 +4220,9 @@ application test or deployment result.
 amd64 runner. Record the image size, artifact digests, platform and any environment
 limitation. A host-side observer timeout is not a product assertion; re-run on
 native CI before claiming the revision.
+For E22–E24, use the
+[candidate image and composite workspace cases](testing.md#candidate-image-and-composite-workspace-regressions)
+to verify startup, cold recovery and exact-commit checking on that artifact.
 
 **Live/deployed evidence** is required for G0/G1/G1-C/G2 and for any claim about
 Cloudflare Containers, R2, Slack or model behavior. Local mocks never substitute.
@@ -3916,8 +4261,9 @@ status field.
 | `docs/plans/stow-workspace-integration.md` | **Storage evidence** for R0-15 | Native Workspace startup, split recovery, recovery inventory, cutover rule, artifact provenance |
 | `docs/plans/r1-4a-caller-contract.md` | **Contract proposal awaiting sign-off** (design input) | Turn record, status, questions, cancellation, event framing, six decisions, acceptance matrix |
 | `docs/plans/conversation-lifecycle-adoption.md` | **Implementation evidence** for the Lifecycle kernel | Job contracts, idle-close gate, sealing, backout constraints |
-| [Settlement visibility](plans/settlement-visibility.md) | **Design and local verification** for #148 | Completion and accounting projections, hosted acknowledgement case and outstanding activity work (§5.7.3) |
+| [Settlement visibility](plans/settlement-visibility.md) | **Design and verification** for #148 | Completion and accounting projections, local regressions and [hosted verification](#hosted-148-verification) |
 | [Harness feedback triage](plans/harness-feedback-triage.md) | **Design proposal** for R2-9.7c | Deterministic intake, triage, explicit approval and retained feedback receipt (§5.7.1) |
+| [Ticket intake and backlog](plans/ticket-intake-and-backlog.md) | **Implementation evidence** for R2-9.7c | Signed `issues.opened` intake, scoped triage publisher and draft-PR path; the pasted CallCaster sweep prompt is an external example and `ISSUE_BOARD.md` belongs to that repository, not this one |
 | [Agent permissions and transcripts](plans/agent-permissions-and-transcripts.md) | **Historical requirements and design input** | R1-4 owns neutral permissions and retained replies. Any wider transcript or unattended permit scope remains subject to product and credential decisions. |
 | [Workspace agents and tenancy](plans/workspace-agents-and-tenancy.md) | **Identity design proposal** | R1-5/6/8/9 own strict isolation and tenant migration under G1. |
 | `docs/design/r1-agent-boundary.md` | **Design input** for G1 | Credential/egress boundary, residuals, required probes |
@@ -3935,7 +4281,7 @@ status field.
 | `bench/comparison/README.md`, frozen protocol manifests, `docs/evidence/r0-23-smoke-2026-11-15.md`, raw live receipts and source archives | **Shared diagnostic inventory, code and live evidence** | R0-2/R0-3/R0-23 protocol, native tool/lifecycle qualification, retained failures/repairs and v11 4/4 model smoke; matched equivalence, full matrix, billing/infra/operator measurement and G0/C0 closure remain open |
 | `docs/testing.md` | **Verification reference** | Layer separation and required regressions |
 | `docs/runbook.md` | **Operational reference** | Deploy, recovery, rollback, onboarding procedure |
-| `docs/secret-requests.md` | **Local credential intake** | One-time tunnel page, vault write and redacted command use; local-host scope only |
+| `docs/secret-requests.md` | **Credential intake** | Slack workspace access with same-turn continuation, plus standalone tunnel intake and redacted command use |
 
 ### 8.2 Conflicts resolved
 
@@ -3994,6 +4340,24 @@ status field.
     replies; broader presets/transcripts remain design input to scoped authority
     and owned traces. The tenancy proposal's default legacy backfill is subject
     to the canonical hard-cut rule and a named retained-data requirement.
+19. **December 2 independent assessment.** A fresh code-first pass at `b843e4a`
+    ran `bun test tests` (932 pass), the OpenCode runtime (37), `test:workers`
+    (767), typecheck, config drift, ordinary lint (0 errors, 955 warnings), every
+    quality ratchet and the UI build; it did not run the two qualification suites,
+    native image smoke, the client-bundle scan or any hosted workflow. The counts
+    differ from §4.1's aggregate (952 + 18 + 767) because direct `bun test tests`
+    omits the qualification suites and runtime counts drift by revision; they are
+    regression evidence, not quality evidence. E21 stays closed locally: the 955
+    warnings are ratcheted baseline debt, not a gate failure. E19/E20 remain the
+    only open policy/UI findings. The telemetry check's 817 new/49 stale advisory
+    identities are baseline maintenance for PORT-9's owned traces, not a gate.
+    `wrangler` remains only where the runbook documents that `cf migrate` cannot
+    move containers. The `cf-opencode`/Aboiteau naming gap is R1-10/R1-11,
+    deployment friction is G2, and market position is R0-23/C0; none is a new
+    item. Contributor concentration and the Worker suite's form-body and
+    connection-lost console noise are delivery hygiene, not scheduled product
+    work. `docs/testing.md` now points here instead of repeating a stale gate
+    status.
 
 ## 9. Deliberately not building
 
@@ -4080,6 +4444,40 @@ status field.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-03 (Slack workspace access)** — made Slack-initiated access and
+  same-turn continuation the first pre-alpha workflow, starting with campaign
+  check-ins and following with signed-in exports.
+  [Slack workspace access](#slack-workspace-access).
+
+- **2026-12-03 (pre-alpha priorities)** — switched routine work to current-branch
+  verification, prioritized the local repository handoff, and deferred release
+  freezes and staged rollout rehearsals until they are needed for rollout or
+  retained-state migration.
+
+- **2026-12-03 (native amd64 qualification)** — the private runner passed the
+  default image size gate, full container smoke, and composite restore and
+  exact-commit check for `d47364ef`. The checker used Docker API 1.51. Staged
+  Worker/image verification and rollback remain open.
+  [Receipt](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result).
+
+- **2026-12-03 (release repairs)** — fixed E22–E24 locally and ran a synthetic
+  checkpoint-to-check round trip on native arm64.
+  [Verification](evidence/code-assessment-2026-12-03.md#remediation-verification).
+
+- **2026-12-03 (assessment reconciliation)** — recorded the December 3
+  working-tree checks and assigned E22–E24 to existing image, storage and
+  repository work. Added acceptance for packaged startup, visible cold-restore
+  failure and the exact restored commit reaching the check runner.
+  [Assessment receipt](evidence/code-assessment-2026-12-03.md).
+
+- **2026-12-02 (browser handover research)** — added
+  [browser handover research](evidence/browser-handover-research-2026-12-02.md)
+  and reconciled §5.7.7: two x11vnc Unix sockets in a browser-private volume
+  (not the shared support dir, which the UID-1001 agent can reach), host/product
+  relay for standalone, DO forwards the WebSocket upgrade, durable lease with
+  epoch fencing, reconnectable tickets, two-minute disconnect grace. No
+  implementation, image or deployment change.
 
 - **2026-12-02 (browser handover plan)** — added R2-12 and §5.7.7 as planning
   only: RFB (not CDP), standalone host first, headed/Xvfb implied, separate

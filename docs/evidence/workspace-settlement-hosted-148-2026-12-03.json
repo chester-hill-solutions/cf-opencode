@@ -1,0 +1,97 @@
+{
+  "issue": "chester-hill-solutions/cf-opencode#148",
+  "recordedAt": "2026-12-03T22:48:31.267988+00:00",
+  "productSourceCommit": "eb43dfac3775e034cdd20150b628c0c08bfe30ef",
+  "localPrivateFixtureCommit": "b7ae0bd2274560570459245af7de12dd5458bff3",
+  "hostedDeployment": {
+    "worker": "aboiteau-hosted-148-eb43dfac",
+    "versionId": "4e3f1b4b-46cd-4bd5-a329-64ebac2f3400",
+    "deploymentId": "b550aec7-3ff6-4c68-a280-b24fdb39c9fc",
+    "runtimeImage": "sha256:dfb49125624924e7e819de6a2ed610ec2d2cf73841173b0b147588a1b6248473"
+  },
+  "scope": "Synthetic Work HTTP and separate read-only MCP client. Hosted Cloudflare Worker and real OpenCode container. The fixture aged only the original owned turn run-start clock, then waited a real 35 seconds before approval. No live Slack or real provider credential.",
+  "rehearsal": {
+    "scenario": "hosted-148",
+    "result": "passed",
+    "firstTurnDigest": "e61bb396771fdbfc",
+    "queuedSuccessorDigest": "f85e49d1bf0fb161",
+    "sessionDigest": "6240866a04a5239c",
+    "freshToolActivity": true,
+    "agedFixtureClockExceededThirtyMinutes": true,
+    "observerWindowMs": 35000,
+    "overdueObservationRemainedActive": true,
+    "sameApprovalSeenByMcp": true,
+    "terminalUsageWithheldWhileHeld": true,
+    "committedSettingsAckWasLostThenRetried": true,
+    "uniqueUsageSourceCount": 1,
+    "uniqueReservationRetirementCount": 1,
+    "firstReplyRetainedOnce": true,
+    "successorProgressed": true,
+    "zeroHoldsAfter": true,
+    "budgetRestored": true,
+    "finalReservedUSD": 0
+  },
+  "terminalEvidenceWithheldBeforeReplay": {
+    "at": "2026-12-03T22:43:32.824017+00:00",
+    "identity": {
+      "turn": "e61bb396771f",
+      "session": "6240866a04a5"
+    },
+    "phase": "settling",
+    "turnState": "completed",
+    "turnAccounting": "held",
+    "queueDepth": 1,
+    "fault": {
+      "phase": "released",
+      "boundaryAfter": 25,
+      "held": {
+        "seq": 35,
+        "type": "session.step.ended"
+      },
+      "observed": null,
+      "ackDropped": false
+    },
+    "usage": {
+      "sourceCount": 2,
+      "sourceMatchCount": 0,
+      "holdPresent": true,
+      "retirementCount": 0
+    }
+  },
+  "publicTerminalReadback": {
+    "turnsCompletedAndSettled": 2,
+    "sameSession": true,
+    "reservedUSD": 0,
+    "costUSD": 0,
+    "replies": [
+      {
+        "turn": "e61bb396771f",
+        "replyDigest": "f74efffcf981",
+        "cursor": 7,
+        "settlements": 1
+      },
+      {
+        "turn": "f85e49d1bf0f",
+        "replyDigest": "347b9f1e23e2",
+        "cursor": 7,
+        "settlements": 1
+      }
+    ]
+  },
+  "applicationCleanup": {
+    "ownedConversationDeleted": true,
+    "runtimeStopped": true,
+    "checkpointsEmpty": true,
+    "zeroUsageHolds": true,
+    "fixtureFaultAbsent": true
+  },
+  "cloudResourceAbsence": {
+    "workerHttp": 404,
+    "workerErrorCode": 10007,
+    "namedAppResults": 0,
+    "bucketHttp": 404,
+    "bucketErrorCode": 10006
+  },
+  "providerCostUSD": 0,
+  "infrastructureCostMetered": false
+}

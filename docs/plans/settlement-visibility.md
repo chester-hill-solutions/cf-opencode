@@ -2,9 +2,16 @@
 
 > **Design and local verification.** The [master plan](../roadmap.md#dispatch-friction) owns current status, sequencing and acceptance.
 
-The completion and settlement projections are in the checkout. The check record
-below describes the working tree based on `14a4229`. Hosted reproduction of the
-missing usage acknowledgement and the stale tool-activity follow-up remain open.
+The check record below describes the historical working tree based on
+`14a4229`. The December 3 hosted rehearsal verified fresh tool activity past
+the observation threshold and recovery from withheld terminal usage evidence
+and a lost Settings acknowledgement. [Hosted verification](../roadmap.md#hosted-148-verification).
+
+The hosted Slack follow-up observed the oversized fallback and the successor
+settling in the same session. The later Markdown delivery change persists
+segments before hold release and tracks acknowledgements in the delivery job.
+[Hosted Slack receipt](../evidence/workspace-slack-hosted-2026-12-03.md#oversized-final-reply-and-queued-successor) ·
+[Delivery contract and rollout](../roadmap.md#slack-delivery-settlement).
 
 An operator saw a delivered, verified Git tree while the exact turn still reported `running`, the successor stayed queued, and the service repeated “terminal assistant usage is not acknowledged in the durable log”. The conversation alternated between idle and settling, and a snapshot-guarded retry returned `202` but the condition recurred.
 
@@ -192,4 +199,6 @@ Run on 2026-11-24 against the working tree based on `14a4229`.
 | `bun run check:quality` | Lint ratchet, strict types, DRY and file size pass; telemetry stays advisory. |
 | `bun run typecheck` | Root, tests, worker tests and UI projects pass. |
 
-Not verified: the hosted runtime, the deployed image, and the real OpenCode log shape that produced the missing execution terminal. The acknowledgment condition itself is unchanged, so a hosted reproduction is still required before claiming that #148 is resolved end to end.
+These November 24 checks were local. The later [hosted rehearsal](../roadmap.md#hosted-148-verification)
+used the matching deployed image and withheld a real OpenCode log row before
+separately dropping a committed Settings acknowledgement.
