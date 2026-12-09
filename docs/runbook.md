@@ -521,7 +521,8 @@ curl -s -H "authorization: Bearer $TOKEN" \
   https://<worker>/api/conversations/<key>/debug
 ```
 
-Set `dailyBudgetUSD` in settings (0 disables). Admission atomically considers actual
+Set `dailyBudgetUSD` in settings (0 means unlimited: no daily admission cap —
+active-turn holds still bound concurrent exposure). Admission atomically considers actual
 spend and active holds; a budget denial returns `429` with spent/reserved/budget
 figures. Capacity-queued work owns no budget hold until readiness and admission.
 Reset or delete returns `409` while dispatched work or its usage remains unresolved;
