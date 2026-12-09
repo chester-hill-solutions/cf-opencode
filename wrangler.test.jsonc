@@ -24,6 +24,7 @@
     ]
   },
   "r2_buckets": [{ "binding": "CHECKPOINTS", "bucket_name": "cf-opencode-test" }],
+  "d1_databases": [{ "binding": "TENANCY", "database_name": "cf-opencode-test-tenancy", "database_id": "00000000-0000-4000-8000-000000000001" }],
   "ratelimits": [
     {
       "name": "API_RATE_LIMIT",
