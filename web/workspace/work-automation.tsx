@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from "react"
-import { Button, Status } from "@aboiteau/ui"
+import { Button, FieldError, Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
 import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
@@ -109,7 +109,7 @@ function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(tu
   const [limit, setLimit] = useState(10)
   return (
     <section className="automation-history" aria-label="Run history">
-      <h4>Run history</h4>
+      <h3 className="m-0 text-sm font-semibold">Run history</h3>
       {!runs.length && <p className="connection-note">No runs recorded yet.</p>}
       {runs.length > 0 && (
         <ul className="work-turns">
@@ -247,19 +247,34 @@ function SavedSchedule({ status, actions }: { status: AutomationStatus; actions:
   )
 }
 
+function AutomationLoadError({ message, onRefresh }: { message: string; onRefresh(): void }) {
+  return (
+    <div className="work-actions">
+      <p role="alert" className="field-error">{message}</p>
+      <Button size="sm" variant="outline" onPress={onRefresh}>Refresh daily runs</Button>
+    </div>
+  )
+}
+
+function AutomationNotice({ preview, notice, timeZone }: { preview: DailyOccurrence | null; notice: string; timeZone: string }) {
+  if (!preview && !notice) return null
+  return (
+    <p role="status" className="connection-note">
+      {preview ? <>Preview <ScheduleTime run={preview} timeZone={timeZone} /></> : notice}
+    </p>
+  )
+}
+
 function AutomationBody({ actions, token, conversation, onViewTurn }: Pick<WorkAutomationProps, "token" | "conversation" | "onViewTurn"> & { actions: AutomationActions }) {
   const { status, loadError, draft, preview, notice, error } = actions
   return (
     <div className="automation-body">
       {!status && !loadError && <p role="status">Reading daily runs…</p>}
-      {loadError && <div className="work-actions">
-        <p role="alert" className="field-error">{loadError}</p>
-        <Button size="sm" variant="outline" onPress={actions.refresh}>Refresh daily runs</Button>
-      </div>}
+      {loadError && <AutomationLoadError message={loadError} onRefresh={actions.refresh} />}
       {status && <AutomationSettings actions={actions} status={status} />}
       {status && <WorkSlackDestination token={token} conversation={conversation} status={status} />}
-      <p role="status" className="connection-note">{preview ? <>Preview <ScheduleTime run={preview} timeZone={draft.timeZone} /></> : notice}</p>
-      <p role="alert" className="field-error">{error}</p>
+      <AutomationNotice preview={preview} notice={notice} timeZone={draft.timeZone} />
+      <FieldError className="field-error">{error}</FieldError>
       {status?.rule && <RunHistory runs={status.runs} onViewTurn={onViewTurn} />}
     </div>
   )
@@ -288,7 +303,7 @@ export function WorkAutomation(props: WorkAutomationProps) {
   const actions = useAutomationActions(props, open)
   return (
     <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>Daily runs</summary>
+      <summary><h3 className="m-0 text-sm font-semibold">Daily runs</h3></summary>
       {open && <AutomationBody actions={actions} token={props.token} conversation={props.conversation} onViewTurn={props.onViewTurn} />}
     </details>
   )

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import { ApiError } from "../shared/api"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
@@ -245,7 +245,7 @@ function WorkAttention({ work, token, conversation, refresh }: WorkAttentionProp
   const session = questionSession(work)
   return (
     <>
-      <p className="connection-note work-answer-notice" role="status">{notice}</p>
+      {notice && <p className="connection-note work-answer-notice" role="status">{notice}</p>}
       {session && (
         <WorkQuestions key={`${session}:${work.activeTurnID ?? ""}`} token={token} conversation={conversation}
           turnID={work.activeTurnID} onNotice={setNotice} onRefresh={refresh} />
@@ -264,6 +264,68 @@ function FreshWorkRepository({ work, submission, ...source }: Parameters<typeof 
 }) {
   if (work?.phase !== "idle" || work.sessionID || work.turns.length > 0 || work.queueDepth > 0 || submission) return null
   return <WorkRepositoryBinding {...source} />
+}
+
+function WorkAttentionSection({ work, ...source }: Omit<WorkAttentionProps, "work"> & { work: ConversationTurnList | undefined }) {
+  if (!work) return null
+  return <WorkAttention work={work} {...source} />
+}
+
+function RecentTurns({ snapshot, error, token, conversation, refresh, prompt, selection, submission }: {
+  snapshot: { work: ConversationTurnList; revision: number } | null
+  error: string
+  token: string
+  conversation: string
+  refresh(): number
+  prompt: RefObject<HTMLTextAreaElement | null>
+  selection: WorkTurnSelection | null
+  submission: WorkSubmission | undefined
+}) {
+  if (!snapshot) return error ? null : <p>Reading turns…</p>
+  return (
+    <WorkTurns work={snapshot.work} readRevision={snapshot.revision} token={token} conversation={conversation}
+      onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selectedWorkTurn(selection, submission)} />
+  )
+}
+
+interface WorkspaceToolsProps {
+  token: string
+  conversation: string
+  recoveryScope: string | null
+  work: ConversationTurnList | undefined
+  canSend: boolean
+  submission: WorkSubmission | undefined
+  slackConnected: boolean
+  onSaving(saving: boolean): void
+  onSaved(): void
+  onWorkChanged(): void
+  onViewTurn(turnID: string): void
+}
+
+function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, submission, slackConnected,
+  onSaving, onSaved, onWorkChanged, onViewTurn }: WorkspaceToolsProps) {
+  return (
+    <section aria-labelledby="workspace-tools-heading">
+      <h3 id="workspace-tools-heading">Workspace tools</h3>
+      {canSend && <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation} onSaving={onSaving} />}
+      {work && <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />}
+      <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected} />
+      {canSend && <WorkGitHubReviewPreview token={token} conversation={conversation} />}
+      {canSend && <WorkAutomation token={token} conversation={conversation} onSaved={onSaved}
+        onWorkChanged={onWorkChanged} onViewTurn={onViewTurn} />}
+    </section>
+  )
+}
+
+function WorkDiagnostics({ work, error }: { work: ConversationTurnList | undefined; error: string }) {
+  if (!work && !error) return null
+  return (
+    <section aria-labelledby="workspace-diagnostics-heading">
+      <h3 id="workspace-diagnostics-heading">Diagnostics</h3>
+      {error && <p role="alert" className="field-error">Status unavailable. {error}</p>}
+      {work && <WorkSummary work={work} />}
+    </section>
+  )
 }
 
 export function WorkPanel({
@@ -299,33 +361,31 @@ export function WorkPanel({
         <Button variant="ghost" onPress={onClose}>Close conversation</Button>
       </div>
       <p className="conversation-key">{conversation}</p>
-      <p role="alert" className="field-error">{error && `Status unavailable. ${error}`}</p>
-      {work && (
-        <>
-          <WorkSummary work={work} />
-          <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />
-          <WorkAttention work={work} token={token} conversation={conversation} refresh={refresh} />
-        </>
-      )}
-      {canSend && <>
-        <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation} onSaving={setBindingSaving} />
-        <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
-          submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
-          onAccepted(conversation)
-          refresh()
-          viewTurn(turnID)
-        }} />
-        <WorkAutomation token={token} conversation={conversation} onSaved={() => onAccepted(conversation)}
-          onWorkChanged={refresh} onViewTurn={viewTurn} />
-        <WorkGitHubReviewPreview token={token} conversation={conversation} />
-      </>}
+
+      {/* Anything waiting on the user comes before anything they can start. */}
+      <WorkAttentionSection work={work} token={token} conversation={conversation} refresh={refresh} />
+
+      {/* The request the user is most likely here to send. */}
+      {canSend && <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
+        submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
+        onAccepted(conversation)
+        refresh()
+        viewTurn(turnID)
+      }} />}
       {slackConnected && <p className="connection-note">Send follow-up requests in the connected Slack conversation.</p>}
-      <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected} />
+
+      {/* What just happened, newest first. */}
       <h3>Recent turns</h3>
-      {snapshot ? (
-        <WorkTurns work={snapshot.work} readRevision={snapshot.revision} token={token} conversation={conversation}
-          onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selectedWorkTurn(selection, submission)} />
-      ) : !error && <p>Reading turns…</p>}
+      <RecentTurns snapshot={snapshot} error={error} token={token} conversation={conversation} refresh={refresh}
+        prompt={prompt} selection={selection} submission={submission} />
+
+      {/* Everything that acts on the durable workspace rather than a single turn. */}
+      <WorkspaceTools token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
+        canSend={canSend} submission={submission} slackConnected={slackConnected}
+        onSaving={setBindingSaving} onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
+
+      {/* Read-only state and failures come last. */}
+      <WorkDiagnostics work={work} error={error} />
     </section>
   )
 }

@@ -70,11 +70,15 @@ const fieldVariants = cva(
 function Field({
   className,
   orientation = "vertical",
+  role,
   ...props
 }: ComponentProps<"div"> & VariantProps<typeof fieldVariants>) {
+  // An unnamed group is noise: screen readers announce "group" with nothing to
+  // identify it. Only expose the role when the caller supplies a group name.
+  const named = Boolean(props["aria-label"]?.trim() || props["aria-labelledby"]?.trim())
   return (
     <div
-      role="group"
+      role={role ?? (named ? "group" : undefined)}
       data-slot="field"
       data-orientation={orientation}
       className={cn(fieldVariants({ orientation }), className)}

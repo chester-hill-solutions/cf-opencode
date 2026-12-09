@@ -77,15 +77,15 @@ export function WorkGitHubReviewPreview({ token, conversation }: { token: string
         </Field>
         <div className="work-actions"><Button type="submit" pending={pending} pendingLabel="Checking…">Preview review</Button></div>
       </form>
-      <div className="work-summary-status" role="status">
+      {(pending || result) && <div className="work-summary-status" role="status">
         {pending && <p>Checking the pull request…</p>}
         {result && <>
           <p>{reasons[result.reason]}</p>
           {result.missingLabels?.length ? <p>Missing labels {result.missingLabels.join(", ")}</p> : null}
           <p>Head commit <code>{result.headSHA}</code></p>
         </>}
-      </div>
-      <p role="alert" className="field-error">{error}</p>
+      </div>}
+      {error && <p role="alert" className="field-error">{error}</p>}
     </details>
   )
 }

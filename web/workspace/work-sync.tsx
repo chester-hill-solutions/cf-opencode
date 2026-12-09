@@ -88,7 +88,7 @@ export function WorkSync({ token, conversation, warm, onSync }: WorkSyncProps) {
       <Button size="sm" variant="outline" isDisabled={!warm || pending === "save"} pending={pending === "sync"}
         pendingLabel="Syncing…" onPress={() => { void apply("sync", () => syncBranch(token, conversation)) }}>Sync branch</Button>
       {!warm && <p className="connection-note">Branch sync resumes when this workspace is running.</p>}
-      <p role="status" className="connection-note">{status.result && results[status.result.outcome]}</p>
+      {status.result && <p role="status" className="connection-note">{results[status.result.outcome]}</p>}
       {error && <p role="alert" className="field-error">{error}</p>}
     </div>
   )

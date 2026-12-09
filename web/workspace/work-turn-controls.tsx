@@ -93,7 +93,7 @@ export function WorkTurnControls({ turn, context }: { turn: ListedTurn; context:
           {actionLabel[action]}
         </Button>
       )}
-      <p className="text-xs text-muted-foreground" ref={status} role="status" tabIndex={-1}>
+      <p className="text-xs text-muted-foreground" ref={status} role={notice ? "status" : undefined} tabIndex={-1}>
         {notice}
       </p>
       {canResume(turn, work) && <Button type="button" size="sm" variant="outline" onPress={onResume}>Resume work</Button>}

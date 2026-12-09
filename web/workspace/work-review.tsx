@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Button, Status } from "@aboiteau/ui"
+import { Button, FieldError, Status } from "@aboiteau/ui"
 import type { WorkspaceReview, WorkspaceReviewCheck } from "../../src/workspace-review"
 import { dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
@@ -172,7 +172,7 @@ function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource
         <Button size="sm" variant="outline" pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
         {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
       </div>
-      <p role="alert" className="field-error">{error}</p>
+      <FieldError className="field-error">{error}</FieldError>
       <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision}
         slackConnected={slackConnected} onSync={reviewSyncedHead} />
     </div>

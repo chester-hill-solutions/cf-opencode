@@ -50,7 +50,7 @@ function DestinationCheck({ token, conversation, destination, expected }: Connec
   }
 
   return <section className="automation-history" aria-label="Slack destination">
-    <h4>Slack destination</h4>
+    <h3 className="m-0 text-sm font-semibold">Slack destination</h3>
     <p className="connection-note">{destination.workspaceHost} · Channel {destination.channelID} · Thread {destination.rootTs}</p>
     <div className="work-actions">
       <Button variant="outline" isPending={result.state === "checking"} onPress={() => void verify()}>

@@ -140,7 +140,7 @@ export function WorkAutomationEditor({
           onChange={(value) => update("missedRunPolicy", value)}
         />
       </fieldset>
-      <p id={`${id}-error`} className="field-error" role="alert">{invalid && fieldErrors[invalid]}</p>
+      {invalid && <p id={`${id}-error`} className="field-error" role="alert">{fieldErrors[invalid]}</p>}
       <div className="work-actions">
         <Button type="submit" pending={saving} pendingLabel="Saving…" isDisabled={locked}>
           {isNew ? "Save and enable" : "Save schedule"}

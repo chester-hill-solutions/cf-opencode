@@ -24,19 +24,23 @@ const alertVariants = cva(
   }
 )
 
+/**
+ * An alert is only a live region when the caller says so: pass role="alert"
+ * for errors and role="status" for notices. Without a role it is a plain
+ * styled box, so an empty Alert never announces anything.
+ */
 function Alert({
   className,
   variant,
+  role,
   ...props
 }: React.ComponentProps<"div"> & VariantProps<typeof alertVariants>) {
-  const hasRoleProp = Object.prototype.hasOwnProperty.call(props, "role")
-  const { role, ...rest } = props
   return (
     <div
       data-slot="alert"
-      role={hasRoleProp ? role : "alert"}
+      role={role}
       className={cn(alertVariants({ variant }), className)}
-      {...rest}
+      {...props}
     />
   )
 }
