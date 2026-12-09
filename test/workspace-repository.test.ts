@@ -10,7 +10,7 @@ import { encryptBytes } from "../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
-import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, WORKSPACE_SOURCE_RESTORE,
+import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, sourceRestoreFailureDetail, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
 
@@ -349,11 +349,20 @@ describe("opt-in workspace repository API", () => {
         expect(sourceRecovery.sourceRestoreFailureRecord?.code).toBe(expected.code)
         expect(sourceRecovery.sourceRestoreFailureRecord?.base).toBe(expected.base)
         expect(sourceRecovery.sourceRestoreFailureRecord?.head).toBe(expected.head)
+        const detail = sourceRecovery.sourceRestoreFailureRecord &&
+          sourceRestoreFailureDetail(sourceRecovery.sourceRestoreFailureRecord)
+        if (detail) expect((error as Error).message).toContain(detail)
       }
       await expectBlocked({ reason: "unavailable", code: "checkpoint_missing" })
       expect(runtime.restores).toHaveLength(0)
       const cryptoKey = await deriveWorkspaceKey(env.VAULT_MASTER_KEY ?? "", workspaceID(env))
       await env.CHECKPOINTS.put(key, await encryptBytes(bytes, cryptoKey), { customMetadata: { encrypted: "1" } })
+      const saved = (await store.get()).sourceCheckpoint
+      if (!saved) throw new Error("Missing source checkpoint fixture")
+      await store.patch({ sourceCheckpoint: { ...saved, sha256: "0".repeat(64) } })
+      await expectBlocked({ reason: "unavailable", code: "checkpoint_corrupt" })
+      expect(runtime.restores).toHaveLength(0)
+      await store.patch({ sourceCheckpoint: saved })
       for (const failure of [
         { reason: "unavailable", code: 404 },
         { reason: "conflict", code: 409 },

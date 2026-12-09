@@ -48,6 +48,28 @@ export const SOURCE_RESTORE_FAILURE_CODE_LABEL = {
   checkpoint_corrupt: "The saved source checkpoint failed verification.",
 } satisfies Record<SourceRestoreFailureCode, string>
 
+/** Bounded errors the source-checkpoint capture and download routes can return. */
+export const SOURCE_CHECKPOINT_ERRORS = [
+  "source_checkpoint_missing", "source_checkpoint_changed", "source_checkpoint_corrupt", "source_checkpoint_unavailable",
+] as const
+export type SourceCheckpointError = (typeof SOURCE_CHECKPOINT_ERRORS)[number]
+
+export const SOURCE_CHECKPOINT_ERROR_LABEL = {
+  source_checkpoint_missing: "The saved source checkpoint is missing. Capture a new checkpoint or start a new conversation.",
+  source_checkpoint_changed: "The saved source checkpoint changed. Refresh Work and download it again.",
+  source_checkpoint_corrupt: "The saved source checkpoint failed verification. Capture a new checkpoint or start a new conversation.",
+  source_checkpoint_unavailable: "The saved source checkpoint could not be read. Retry; if it keeps failing, start a new conversation.",
+} satisfies Record<SourceCheckpointError, string>
+
+export function isSourceCheckpointError(value: unknown): value is SourceCheckpointError {
+  return typeof value === "string" && (SOURCE_CHECKPOINT_ERRORS as readonly string[]).includes(value)
+}
+
+/** Human explanation for a bounded source-checkpoint route error, or undefined. */
+export function sourceCheckpointErrorLabel(value: unknown): string | undefined {
+  return isSourceCheckpointError(value) ? SOURCE_CHECKPOINT_ERROR_LABEL[value] : undefined
+}
+
 export const SOURCE_RESTORE_FAILURE_VERSION = 1
 
 /**
@@ -112,16 +134,23 @@ function failureHeader(input: Record<string, unknown>): Pick<SourceRestoreFailur
   return { reason: input.reason, at: input.at }
 }
 
+/** Durable record for one blocked reconcile, with the bounded cause that produced it. */
+export function sourceRestoreFailureRecord(reason: SourceRestoreFailure,
+  detail: Pick<SourceRestoreFailureRecord, "code" | "base" | "head"> = {},
+  at = Date.now()): SourceRestoreFailureRecord {
+  return { schemaVersion: SOURCE_RESTORE_FAILURE_VERSION, reason, at, ...detail }
+}
+
 /** Parse persisted state; a legacy enum becomes a record with no timestamp. */
 export function parseSourceRestoreFailure(value: unknown): SourceRestoreFailureRecord | undefined {
-  if (isSourceRestoreFailure(value)) return { schemaVersion: SOURCE_RESTORE_FAILURE_VERSION, reason: value, at: 0 }
+  if (isSourceRestoreFailure(value)) return sourceRestoreFailureRecord(value, {}, 0)
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   const input = value as Record<string, unknown>
   const header = failureHeader(input)
   if (!header) return undefined
   const detail = recordDetail(input)
   if (!detail) return undefined
-  return { schemaVersion: SOURCE_RESTORE_FAILURE_VERSION, ...header, ...detail }
+  return sourceRestoreFailureRecord(header.reason, detail, header.at)
 }
 
 /** A short commit for display; the full ID stays in the record. */
@@ -141,6 +170,18 @@ export function sourceRestoreFailureDetail(failure: SourceRestoreFailureRecord):
       : `Expected commit ${base}; the checkout is at ${head}.`
   }
   return code
+}
+
+/**
+ * Operator-facing error for a blocked reconcile: the canonical condition, the
+ * human reason, its next step, and the bounded detail when one is known. The
+ * stored enum is never interpolated.
+ */
+export function sourceRestoreFailureMessage(value: SourceRestoreFailureValue): string {
+  const failure = parseSourceRestoreFailure(value)
+  if (!failure) return `${SOURCE_RECOVERY_TERM} is blocked.`
+  const detail = sourceRestoreFailureDetail(failure)
+  return `${SOURCE_RECOVERY_TERM} is blocked. ${SOURCE_RESTORE_FAILURE_LABEL[failure.reason]} ${SOURCE_RESTORE_FAILURE_NEXT_STEP[failure.reason]}${detail ? ` ${detail}` : ""}`
 }
 
 export interface SourceRestoreFailureDisplay {
@@ -168,16 +209,22 @@ export function sourceRestoreFailureDisplay(value: unknown): SourceRestoreFailur
   }
 }
 
+/** Non-clean reconcile outcomes and the checks that produce them. */
+export const SOURCE_RESTORE_SKIP_REASONS = ["head_mismatch"] as const
+export type SourceRestoreSkipReason = (typeof SOURCE_RESTORE_SKIP_REASONS)[number]
+export const SOURCE_RESTORE_SKIP_CODES = ["tree_mismatch"] as const satisfies readonly SourceRestoreFailureCode[]
+export type SourceRestoreSkipCode = (typeof SOURCE_RESTORE_SKIP_CODES)[number]
+
 /** Outcome of reconciling Git-owned entries after the Stow side is restored. */
 export interface SourceRestoreResult {
   status: "reconciled" | "skipped"
-  reason?: "head_mismatch"
+  reason?: SourceRestoreSkipReason
   /** Skipped: the checkout commit the source patch expects. */
   base?: string
   /** Skipped: the checkout HEAD that was observed. */
   head?: string
   /** Skipped: which check failed when both commits are the same. */
-  code?: "tree_mismatch"
+  code?: SourceRestoreSkipCode
   created: number
   updated: number
   removed: number
@@ -210,8 +257,9 @@ function optionalCommit(value: unknown): string | undefined | false {
   return failureCommit(value) ?? false
 }
 
-function treeCode(value: unknown): "tree_mismatch" | undefined {
-  if (value === undefined || value === "tree_mismatch") return value
+function treeCode(value: unknown): SourceRestoreSkipCode | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === "string" && (SOURCE_RESTORE_SKIP_CODES as readonly string[]).includes(value)) return value as SourceRestoreSkipCode
   throw invalidSourceRestore()
 }
 
@@ -259,7 +307,12 @@ export interface StoredSourceCheckpoint extends SourceCheckpointReceipt {
   encrypted: boolean
 }
 
-export type CheckpointFailure = { at: number; phase: "source" | "prepare" | "workspace" | "state" | "publish"; reason: "timeout" | "unavailable" | "size_limit" }
+export const CHECKPOINT_FAILURE_PHASES = ["source", "prepare", "workspace", "state", "publish"] as const
+export type CheckpointFailurePhase = (typeof CHECKPOINT_FAILURE_PHASES)[number]
+export const CHECKPOINT_FAILURE_REASONS = ["timeout", "unavailable", "size_limit"] as const
+export type CheckpointFailureReason = (typeof CHECKPOINT_FAILURE_REASONS)[number]
+
+export type CheckpointFailure = { at: number; phase: CheckpointFailurePhase; reason: CheckpointFailureReason }
 
 export interface SourceCheckpointStatus {
   source: SourceCheckpointReceipt | null
@@ -281,13 +334,13 @@ export const CHECKPOINT_PHASE_LABEL = {
   workspace: "Workspace capture",
   state: "Conversation state",
   publish: "Publication",
-} satisfies Record<CheckpointFailure["phase"], string>
+} satisfies Record<CheckpointFailurePhase, string>
 
 export const CHECKPOINT_REASON_LABEL = {
   timeout: "timed out",
   unavailable: "unavailable",
   size_limit: "exceeded the size limit",
-} satisfies Record<CheckpointFailure["reason"], string>
+} satisfies Record<CheckpointFailureReason, string>
 
 export interface CheckpointFailureDisplay {
   phase: string

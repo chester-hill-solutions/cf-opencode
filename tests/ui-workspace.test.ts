@@ -8,9 +8,9 @@ import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, work
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
 import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
-import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_RECOVERY_TERM, SOURCE_RESTORE_FAILURES,
-  SOURCE_RESTORE_FAILURE_LABEL, SOURCE_RESTORE_FAILURE_NEXT_STEP,
-  sourceRestoreFailureDisplay } from "../src/workspace-source-checkpoint"
+import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_CHECKPOINT_ERRORS, SOURCE_CHECKPOINT_ERROR_LABEL,
+  SOURCE_RECOVERY_TERM, SOURCE_RESTORE_FAILURES, SOURCE_RESTORE_FAILURE_LABEL, SOURCE_RESTORE_FAILURE_NEXT_STEP,
+  sourceCheckpointErrorLabel, sourceRestoreFailureDisplay, sourceRestoreFailureMessage } from "../src/workspace-source-checkpoint"
 
 // tsconfig.ui.json checks the card as TSX. The bun test project cannot include
 // TSX, so the component is loaded by its runtime path rather than a static import.
@@ -178,6 +178,32 @@ describe("source recovery surface", () => {
       { schemaVersion: 1, reason: "unavailable", at: 1, head: 5 }]) {
       expect(parseSourceRestoreFailure(invalid)).toBeUndefined()
     }
+  })
+
+  test("names every source checkpoint route error instead of showing its code", () => {
+    for (const code of SOURCE_CHECKPOINT_ERRORS) {
+      const label = SOURCE_CHECKPOINT_ERROR_LABEL[code]
+      expect(label).toBeTruthy()
+      expect(label).not.toContain(code)
+      expect(sourceCheckpointErrorLabel(code)).toBe(label)
+    }
+    expect(sourceCheckpointErrorLabel("raw_enum")).toBeUndefined()
+    expect(sourceCheckpointErrorLabel(503)).toBeUndefined()
+  })
+
+  test("explains a blocked reconcile with its bounded detail and never the stored enum", () => {
+    for (const reason of SOURCE_RESTORE_FAILURES) {
+      const message = sourceRestoreFailureMessage({ schemaVersion: 1, reason, at: 1 })
+      expect(message).toBe(`Source recovery is blocked. ${SOURCE_RESTORE_FAILURE_LABEL[reason]} ${SOURCE_RESTORE_FAILURE_NEXT_STEP[reason]}`)
+      expect(message).not.toMatch(/_/)
+    }
+    expect(sourceRestoreFailureMessage({ schemaVersion: 1, reason: "head_mismatch", at: 1,
+      base: "a".repeat(40), head: "b".repeat(40) }))
+      .toContain("Expected commit aaaaaaa; the checkout is at bbbbbbb.")
+    expect(sourceRestoreFailureMessage({ schemaVersion: 1, reason: "unavailable", at: 1, code: 503 }))
+      .toContain("The runtime answered HTTP 503.")
+    expect(sourceRestoreFailureMessage("conflict"))
+      .toBe(`Source recovery is blocked. ${SOURCE_RESTORE_FAILURE_LABEL.conflict} ${SOURCE_RESTORE_FAILURE_NEXT_STEP.conflict}`)
   })
 
   test("shows short expected and actual commits plus a bounded cause", () => {
