@@ -11,6 +11,7 @@ import type { MessageInfo } from "../src/messages"
 import { ConversationStore } from "../src/state"
 import { accountVault, workspaceID } from "../src/vault"
 import { workspaceCredentialOwner, workspaceCredentialStub } from "../src/workspace-credential-vault"
+import { runAlarmToRest } from "./helpers/alarms"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
 
@@ -69,10 +70,13 @@ async function sendSlack(eventID: string, { ts, thread, text, type, user = USER,
   const response = await workerFetch(await signedSlackEvent(event, { eventID, teamID: team, origin: ORIGIN }))
   expect(response.status).toBe(200)
   const mailbox = env.SETTINGS.getByName(`slack-intake:${CHANNEL}:${thread}`)
-  await runInDurableObject(mailbox, instance => instance.alarm())
-  await vi.waitFor(() => runInDurableObject(mailbox, async (_instance, runtime) => {
+  // Shared bounded settling (#245): a manual alarm plus the default 1s
+  // vi.waitFor window flaked under full-suite load while the receipt was
+  // still pending after a lost acknowledgement.
+  await runAlarmToRest(mailbox)
+  await runInDurableObject(mailbox, async (_instance, runtime) => {
     expect(await runtime.storage.get(`slack-intake:receipt:${eventID}`)).toMatchObject({ state: "delivered" })
-  }))
+  })
 }
 
 async function click(value: string, user = USER, secret = "test-secret") {
