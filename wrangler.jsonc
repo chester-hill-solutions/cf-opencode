@@ -23,7 +23,11 @@
     // Strict once TENANCY is bound; the switch documents the cutover state.
     "TENANCY_MODE": "strict",
     // #code-chat in teamnatelib; automation comments and sweep reports land here.
-    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG"
+    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG",
+    // Auth origin and email identity. BETTER_AUTH_SECRET is a secret, not a var.
+    "APP_ORIGIN": "https://cf-opencode.chester-hill-solutions.workers.dev",
+    "EMAIL_FROM": "no-reply@chester-hill.solutions",
+    "EMAIL_FROM_NAME": "Aboiteau"
   },
   "containers": [
     {

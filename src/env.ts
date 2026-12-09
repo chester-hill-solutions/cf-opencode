@@ -57,6 +57,18 @@ export interface Env extends BrowserContainerSource {
   MCP_ENABLED?: string
   /** MCP bearer token; falls back to API_TOKEN so it can be revoked alone. */
   MCP_TOKEN?: string
+  /** Better Auth signing secret, at least 32 characters. Never commit a value. */
+  BETTER_AUTH_SECRET?: string
+  /** Public origin of the app: the auth base URL and the first trusted origin. */
+  APP_ORIGIN?: string
+  /** Extra trusted origins (comma separated) for auth and CSRF checks. */
+  APP_TRUSTED_ORIGINS?: string
+  /** Cloudflare Email Service send binding; the sender is stubbed until AUTH-2b. */
+  EMAIL?: SendEmail
+  /** Verified sender address for transactional email. */
+  EMAIL_FROM?: string
+  /** Display name on transactional email. */
+  EMAIL_FROM_NAME?: string
   /** Separate host-only capability. Never forwarded into an agent or checker. */
   CHECK_COLLECTOR_TOKEN?: string
   CHECK_COLLECTOR_ID?: string
