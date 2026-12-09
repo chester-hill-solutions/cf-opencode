@@ -6,17 +6,20 @@
  * a missing credential means. A read that fails silently is expensive: the
  * workspace clone simply runs unauthenticated and the only symptom is Git
  * asking for a username.
+ *
+ * The caller supplies the Settings DO: an agent conversation passes its own
+ * agent-scoped one, never the legacy global DO.
  */
-import type { Env } from "./env"
 import { logEvent } from "./log"
+import type { SettingsHandle } from "./vault"
 
-/** Decrypt one stored credential through the Settings DO. */
+/** Decrypt one stored credential through a Settings DO. */
 export async function readCredential(
-  env: Pick<Env, "SETTINGS">,
+  settings: SettingsHandle,
   key: string,
 ): Promise<string | undefined> {
   try {
-    const res = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/get", {
+    const res = await settings.fetch("https://settings/secrets/get", {
       method: "POST",
       body: JSON.stringify({ key }),
     })
@@ -41,17 +44,17 @@ export async function readCredential(
 }
 
 /**
- * Write one credential into the Settings vault.
+ * Write one credential into a Settings vault.
  *
  * The value is sent in the request body to the Durable Object and is never
  * logged here. A failed write says which key and status, never the value.
  */
 export async function writeCredential(
-  env: Pick<Env, "SETTINGS">,
+  settings: SettingsHandle,
   key: string,
   value: string,
 ): Promise<void> {
-  const response = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+  const response = await settings.fetch("https://settings/secrets/put", {
     method: "POST",
     body: JSON.stringify({ key, value }),
   })

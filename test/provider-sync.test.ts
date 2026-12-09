@@ -3,6 +3,8 @@ import { env, runInDurableObject } from "cloudflare:test"
 import type { CredentialEntry } from "@opencode/client"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { agentSettingsName } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 
 type CredentialPayload = {
   id: string
@@ -166,6 +168,33 @@ describe("legacy provider credential synchronization", () => {
       headers: { "x-conversation-key": "provider-sync-guard" },
     })
     expect(response.status).toBe(403)
+  })
+
+  it("syncs into a namespaced conversation once its own agent records the connection", async () => {
+    const agent = { tenantID: "tenant-sync", agentID: "agent-sync" }
+    const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+    await settings.fetch("https://settings/onboarding", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ opencodeConnectedAt: Date.now() }),
+    })
+    const source = env.CONVERSATION.getByName("onboarding")
+    const targetKey = conversationKey(agent, "C1:12.0")
+    const target = env.CONVERSATION.getByName(targetKey)
+    const sourceListCalls: number[] = []
+    const created: CredentialPayload[] = []
+    await runInDurableObject(source, async (instance) => {
+      installTransport(instance, fakeContainer({
+        credentials: [{ id: "cred_agent", integrationID: "openai", label: "API key", active: true, value: { type: "key", key: "synthetic-agent-marker" } }],
+        listCalls: sourceListCalls,
+      }))
+    })
+    await runInDurableObject(target, async (instance) => installTransport(instance, fakeContainer({ created })))
+
+    const response = await openModels(target, targetKey)
+    expect(response.status).toBe(200)
+    expect(sourceListCalls).toHaveLength(1)
+    expect(created).toHaveLength(1)
+    await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   })
 
   it("does not sync global onboarding credentials into namespaced agent conversations", async () => {

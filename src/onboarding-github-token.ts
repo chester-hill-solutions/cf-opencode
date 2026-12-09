@@ -7,7 +7,7 @@
  * stored, written through the vault (so it replaces any pre-v2 record), and
  * never logged or returned.
  */
-import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY } from "./vault"
+import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, legacySettings } from "./vault"
 
 /** Only the Settings Durable Object is needed; no Worker-wide coupling. */
 export interface CredentialSettings {
@@ -39,7 +39,8 @@ async function verifiedLogin(token: string, fetcher: typeof fetch): Promise<stri
 }
 
 async function storeCredential(env: CredentialSettings, token: string, login: string): Promise<Response> {
-  const settings = env.SETTINGS.getByName("global")
+  // Pre-tenant onboarding: there is no agent to scope the vault to yet.
+  const settings = legacySettings(env)
   const put = (path: string, body: unknown) => settings.fetch(`https://settings${path}`, { method: "POST", body: JSON.stringify(body) })
   const stored = await put("/secrets/put", { key: GITHUB_TOKEN_KEY, value: token })
   if (!stored.ok) {

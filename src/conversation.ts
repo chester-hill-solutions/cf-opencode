@@ -51,7 +51,7 @@ import type { HarnessSettings } from "./settings"
 import { staleAction } from "./lifecycle"
 import { recoveryRequest } from "./recovery"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
-import { GITHUB_TOKEN_KEY, workspaceID } from "./vault"
+import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
 import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
@@ -165,7 +165,7 @@ export class Conversation extends DurableObject<Env> {
     this.usage = new ConversationUsage({
       conversationID: ctx.id.toString(),
       store: this.store,
-      settings: { fetch: (input, init) => this.env.SETTINGS.getByName("global").fetch(input, init) },
+      settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) },
       withClient: this.host.use,
     })
     this.runtime = new ConversationRuntime({
@@ -229,7 +229,7 @@ export class Conversation extends DurableObject<Env> {
       withWarmClient: this.host.warm,
       withAdmissionLock: (task) => this.admissions.withLock(task),
       hasPendingRuntimeUpgrade: () => this.runtimeUpgrades.hasPending(),
-      scheduleObservation: (at, payload) => this.scheduler.schedule("turn:observe", at, payload), writeSecret: (key, value) => writeCredential(this.env, key, value),
+      scheduleObservation: (at, payload) => this.scheduler.schedule("turn:observe", at, payload), writeSecret: (key, value) => writeCredential(this.settingsDO, key, value),
     })
     this.images = new ConversationImages({
       storage: ctx.storage,
@@ -247,7 +247,7 @@ export class Conversation extends DurableObject<Env> {
     this.leases = new ConversationLease({
       storage: ctx.storage,
       count: (name) => this.count(name),
-      settings: () => this.env.SETTINGS.getByName("global"),
+      settings: () => this.settingsDO,
       identity: {
         id: ctx.id.toString(),
         enabled: () => this.nativeLeaseEnabled(),
@@ -262,7 +262,7 @@ export class Conversation extends DurableObject<Env> {
       conversationID: ctx.id.toString(),
       storage: ctx.storage,
       store: this.store,
-      settings: () => this.env.SETTINGS.getByName("global"),
+      settings: () => this.settingsDO,
       jobs: () => ({
         cancelQueuedAdmission: () => this.scheduler.cancel("admission:retry"),
         observe: (at, payload) => this.scheduler.schedule("turn:observe", at, payload),
@@ -331,7 +331,7 @@ export class Conversation extends DurableObject<Env> {
       env: () => this.env,
       configuration: {
         settings: () => this.settings(),
-        githubToken: () => readCredential(this.env, GITHUB_TOKEN_KEY),
+        githubToken: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
       },
       activity: {
         pumping: () => this.turnExecution.isPumping,
@@ -381,10 +381,10 @@ export class Conversation extends DurableObject<Env> {
       budgetReservations: this.budgetReservations,
       session: this.sessions,
       verifyRevision: (revision) => verifyWorkspaceRevision(revision, this.store, this.workspaceChecks,
-        () => readCredential(this.env, GITHUB_TOKEN_KEY)),
+        () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY)),
       automation: {
         verify: (owner) => verifyDailyAutomation(owner, {
-          scope: () => this.automationScope(), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(env, GITHUB_TOKEN_KEY),
+          scope: () => this.automationScope(), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
         }),
         scopeMatches: async (owner) => sameAutomationScope(await this.automationScope(), owner.scope),
         blockOwned: (runID, reason) => this.automations.markBlockedOwned(runID, reason),
@@ -408,7 +408,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.automations = createConversationAutomations({ storage: ctx.storage, env, key: this.key,
       withLock: (task) => this.admissions.withLock(task), scope: () => this.automationScope(),
-      binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(env, GITHUB_TOKEN_KEY),
+      binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
       enqueueOwned: (text, turn, automation) => this.admissions.enqueueOwned(text, undefined, { turn, automation }),
       schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence), cancel: () => this.scheduler.cancel("automation:run"),
       queuedRunIDs: async () => (await this.store.get()).queue?.flatMap((entry) => entry.automation ? [entry.automation.runID] : []) ?? [],
@@ -420,7 +420,7 @@ export class Conversation extends DurableObject<Env> {
       busy: () => this.workspaceSyncBlocked(),
       warm: () => this.runtimeAccess.warm && Boolean(this.controlPlane.cachedToken), head: (binding) => this.workspaceChecks.reviewHead(binding),
       control: (init) => this.runtimeAccess.useWarm(() => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "").fetch("http://container/workspace/sync", init)),
-      token: () => readCredential(this.env, GITHUB_TOKEN_KEY),
+      token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
       schedule: (at) => this.scheduler.schedule("workspace:sync", at), cancel: () => this.scheduler.cancel("workspace:sync"),
     })
     this.turnObserver = new ConversationTurnObservation({
@@ -530,9 +530,9 @@ export class Conversation extends DurableObject<Env> {
       withClient: this.host.use,
       withUsageLifecycle: (cleanup) => this.withUsageLifecycle(cleanup),
       settings: () => this.settings(),
-      memory: memoryServices(() => this.env.SETTINGS.getByName("global")),
+      memory: memoryServices(() => this.settingsDO),
       usageToday: async () => {
-        const response = await this.env.SETTINGS.getByName("global").fetch("https://settings/usage/today")
+        const response = await this.settingsDO.fetch("https://settings/usage/today")
         if (!response.ok) throw new Error("Usage is temporarily unavailable")
         return await response.json() as { date: string; costUSD: number; reservedUSD: number; input: number; output: number; historicalUsageUnreconciled?: boolean; unknownReconciliationCount?: number }
       },
@@ -550,7 +550,7 @@ export class Conversation extends DurableObject<Env> {
       runtime: this.runtime,
       conversationID: ctx.id.toString(),
       settings: () => ({
-        fetch: (input, init) => this.env.SETTINGS.getByName("global").fetch(input, init),
+        fetch: (input, init) => this.settingsDO.fetch(input, init),
       }),
       withAdmissionLock: (task) => this.admissions.withLock(task),
       live: () => ({ admitting: this.admissions.active, pumping: this.turnExecution.isPumping }),
@@ -564,7 +564,7 @@ export class Conversation extends DurableObject<Env> {
       runtime: this.runtime,
       conversationID: ctx.id.toString(),
       dynamicSettings: {
-        fetch: (input, init) => this.env.SETTINGS.getByName("global").fetch(input, init),
+        fetch: (input, init) => this.settingsDO.fetch(input, init),
       },
       withAdmissionLock: (task) => this.admissions.withLock(task),
       withClient: (fn, recoverOnRejection) => this.withClient(fn, recoverOnRejection),
@@ -624,7 +624,7 @@ export class Conversation extends DurableObject<Env> {
       storage: this.ctx.storage,
       store: this.store,
       usage: this.usage,
-      settings: { fetch: (input, init) => this.env.SETTINGS.getByName("global").fetch(input, init) },
+      settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) },
       forceStop: async () => ({ stopped: await this.runtime.stop(), released: await this.leases.releaseAfterStop() }),
       abandonReservation: (reservation) => this.budgetReservations.release(reservation),
       withAdmissionLock: (task) => this.admissions.withLock(task),
@@ -864,7 +864,7 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private publishDeps(agentPublish: boolean): WorkspacePublishDeps {
-    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now() }
+    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), now: () => Date.now() }
   }
   /** Server-resolved reviewed publish for Slack `!publish now` (R2-9.8a). */
   private async workspacePublishReviewed(requestID: string): Promise<Response> { return workspacePublishReviewedSelection(this.publishDeps(false), requestID) }
@@ -905,7 +905,7 @@ export class Conversation extends DurableObject<Env> {
 
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.env, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.env.SETTINGS.getByName("global").fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
@@ -973,9 +973,9 @@ export class Conversation extends DurableObject<Env> {
   private async turnObservation() {
     return projectTurnObservation(await this.store.get(), Date.now(), await this.ctx.storage.get<PersistedTurnTimeout>("turnTimeout"))
   }
-
+  private get settingsDO() { return conversationSettings(this.env, this.key ?? this.ctx.id.name) }
   private async settings(): Promise<HarnessSettings> {
-    const res = await this.env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const res = await this.settingsDO.fetch("https://settings/get")
     return (await res.json()) as HarnessSettings
   }
 
@@ -1065,7 +1065,7 @@ export class Conversation extends DurableObject<Env> {
   /** Increment a harness counter; counting must never fail a turn. */
   protected async count(name: string): Promise<void> {
     try {
-      await this.env.SETTINGS.getByName("global").fetch("https://settings/metrics", {
+      await this.settingsDO.fetch("https://settings/metrics", {
         method: "POST",
         body: JSON.stringify({ name }),
       })

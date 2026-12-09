@@ -2,6 +2,7 @@ import type { Env } from "./env"
 import { bearerAuthorized } from "./control-auth"
 import { CHECK_UUID, parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
+import { legacySettings } from "./vault"
 
 export interface CheckCollectorOwner { conversationKey: string; collectorID: string; claimRequestID: string; imageID: string; claimedAt: number }
 const KEY = /^[A-Za-z0-9:.\\_-]{1,256}$/
@@ -39,7 +40,7 @@ export async function handleCheckCollector(request: Request, env: Env): Promise<
   try {
     const config = checkCollectorConfig(env)
     if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.CHECK_COLLECTOR_TOKEN!)) return json({ error: "unauthorized" }, 401)
-    const url = new URL(request.url), settings = env.SETTINGS.getByName("global")
+    const url = new URL(request.url), settings = legacySettings(env)
     const actor = (key: string, path: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers); headers.set("x-conversation-key", key)
       return env.CONVERSATION.getByName(key).fetch(`https://conversation/workspace/check-collector${path}`, { ...init, headers })

@@ -8,7 +8,8 @@ import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationLease } from "./lease"
 import type { HarnessSettings } from "../settings"
 import { AccountingPolicyError, ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
-import { accountStateKey, parseConversationKey } from "../tenancy"
+import { accountStateKey } from "../tenancy"
+import { seedAgent } from "../vault"
 import { parseRuntimeUpgradePending, verifyRestoredRuntimeUpgrade, type RuntimeUpgradePending } from "../runtime-upgrade"
 import { logEvent } from "../log"
 import { parseWorkspaceRepositoryBinding, repositoryConflictFrom, parseWorkspaceRepositoryReceipt, WorkspaceRepositoryConflictError } from "../workspace-repository"
@@ -48,7 +49,7 @@ type RuntimeContainer = NonNullable<DurableObjectState["container"]>
 type OpenCodeClient = ReturnType<typeof makeClient>
 type ReadinessEnv = Pick<Env,
   "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
-  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID">
+  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY" | "TENANCY_MODE">
 
 export interface ConversationReadinessOptions {
   storage: DurableObjectStorage
@@ -214,7 +215,7 @@ export class ConversationReadiness {
       state.phase === "running" ||
       state.phase === "settling"
     const providerSyncAt = settings.onboarding.opencodeConnectedAt
-    const providerSyncEligible = Boolean(providerSyncAt && key && key !== ONBOARDING_KEY && !parseConversationKey(key))
+    const providerSyncEligible = Boolean(providerSyncAt && key && key !== ONBOARDING_KEY)
     if (!providerSyncEligible) this.providerSyncAt = undefined
     const providerSyncNeeded = providerSyncEligible && this.providerSyncAt !== providerSyncAt
     let deferSettingsRestart = false
@@ -293,7 +294,7 @@ export class ConversationReadiness {
         // A fresh conversation inherits the account provider credentials. A
         // namespaced agent never falls back to the legacy global account seed.
         const env = this.options.env()
-        const seed = await env.CHECKPOINTS.get(accountStateKey(parseConversationKey(key)))
+        const seed = await env.CHECKPOINTS.get(accountStateKey(seedAgent(this.options.env(), key)))
         if (seed?.body) {
           const body = seed.customMetadata?.encrypted === "1"
             ? await this.options.checkpoints.decryptBody(seed.body, true, seed.customMetadata)

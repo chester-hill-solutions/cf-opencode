@@ -1,13 +1,14 @@
 import type { Env } from "../env"
 import type { SlackTarget } from "../state"
 import { checkCollectorConfig } from "../workspace-check-collector"
+import { legacySettings } from "../vault"
 
 export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>) {
   return { config: () => checkCollectorConfig(env), schedule, register: () => registerCheckConversation(env, key), notify: (target: SlackTarget, text: string) => notifyCheck(env, target, text) }
 }
 
 async function registerCheckConversation(env: Env, key: () => string): Promise<void> {
-  const result = await env.SETTINGS.getByName("global").fetch("https://settings/conversations", {
+  const result = await legacySettings(env).fetch("https://settings/conversations", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: key() }),
   })
   if (!result.ok) throw new Error("check registry unavailable")

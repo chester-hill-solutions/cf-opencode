@@ -3,11 +3,11 @@ import { mrkdwnEscape } from "./adapters/slack"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import { approvalVerdict, fetchChannelMembers } from "./slack-auth"
-import { parseConversationKey, resolveAgentForChannel } from "./tenancy"
+import { channelOwnsConversation } from "./workspace-access-ingress"
 
 const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject", oc_perm_inspect: "allow_repository_inspection", oc_perm_tools: "use_repository_tools" } as const
 type Options = {
-  env: Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY">
+  env: Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY" | "TENANCY_MODE">
   dispatch(key: string, path: "/form" | "/permission", body: Record<string, unknown>): Promise<Response>
 }
 
@@ -44,14 +44,10 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
   }
 
   try {
-    const sourceAgent = parseConversationKey(parsed.key)
-    if (sourceAgent) {
-      const bound = await resolveAgentForChannel(options.env, payload?.team?.id, channel)
-      if (!bound || bound.tenantID !== sourceAgent.tenantID || bound.agentID !== sourceAgent.agentID) {
-        logEvent("permission.tenant_mismatch", { channel })
-        await notify("This response belongs to another agent.")
-        return
-      }
+    if (!await channelOwnsConversation(options.env, payload?.team?.id, channel, parsed.key)) {
+      logEvent("permission.tenant_mismatch", { channel })
+      await notify("This response belongs to another agent.")
+      return
     }
     const membershipSignal = AbortSignal.timeout(5000)
     const members = await fetchChannelMembers(channel ?? "", token ?? "", (input, init) =>

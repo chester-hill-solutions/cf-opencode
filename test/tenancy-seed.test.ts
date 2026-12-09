@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import { conversationKey } from "../src/tenancy"
+import { accountStateKey, conversationKey } from "../src/tenancy"
+import { handleOnboarding } from "../src/index"
+import type { Env } from "../src/env"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
 /**
@@ -63,6 +65,54 @@ describe("tenancy account seeds", () => {
     })
 
     expect(seen.body).toBe("agent-credentials")
+  })
+
+  it("never restores another agent's seed", async () => {
+    const other = { tenantID: "tenant-b", agentID: "agent-b" }
+    expect(accountStateKey(other)).not.toBe(accountStateKey(agent))
+    // Agent A's seed exists, but B's restore must look only under B's key.
+    await env.CHECKPOINTS.put(accountStateKey(agent), "agent-a-credentials")
+
+    const stub = env.CONVERSATION.getByName(conversationKey(other, "C2:1"))
+    const seen = { body: "" }
+    await runInDurableObject(stub, async (instance) => {
+      instance.transport = fakeContainer(seen).transport
+      await (instance as unknown as { ensureReady(): Promise<unknown> }).ensureReady()
+    })
+
+    expect(seen.body).toBe("")
+  })
+
+  it("writes the onboarding seed under the default agent in strict mode", async () => {
+    const legacySeed = "account/state.tar.gz"
+    const agentSeed = "tenants/default/agents/default/account/state.tar.gz"
+    await env.CHECKPOINTS.delete(agentSeed)
+    // A decoy at the old key proves the agent reads the namespaced seed.
+    await env.CHECKPOINTS.put(legacySeed, "legacy-decoy")
+    await env.SETTINGS.getByName("global").fetch("https://settings/onboarding", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ opencodeConnectedAt: Date.now() }),
+    })
+    const conversation = {
+      getByName: () => ({
+        fetch: async () => new Response(new Uint8Array([7, 8, 9]), { headers: { "content-type": "application/gzip" } }),
+      }),
+    }
+    const strictEnv = { ...env, TENANCY_MODE: "strict", CONVERSATION: conversation } as unknown as Env
+    const url = new URL("https://harness.test/api/onboarding/finish")
+    const response = await handleOnboarding(new Request(url, { method: "POST" }), strictEnv, url,
+      ["api", "onboarding", "finish"])
+    expect(response.status).toBe(200)
+    expect(await env.CHECKPOINTS.head(agentSeed)).not.toBeNull()
+
+    const stub = env.CONVERSATION.getByName("tenant:default:agent:default:C1:99")
+    const seen = { body: "" }
+    await runInDurableObject(stub, async (instance) => {
+      instance.transport = fakeContainer(seen).transport
+      await (instance as unknown as { ensureReady(): Promise<unknown> }).ensureReady()
+    })
+    expect(seen.body).not.toBe("legacy-decoy")
+    expect(seen.body.length).toBeGreaterThan(0)
   })
 
   it("does not let a forwarded key replace the canonical DO tenant", async () => {

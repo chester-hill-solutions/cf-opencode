@@ -1,7 +1,6 @@
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { ACCOUNT_STATE_KEY } from "./conversation"
 import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import type { Alert } from "./alerts"
 import { annotate, traceId } from "./telemetry"
@@ -9,7 +8,7 @@ import { postAlert } from "./alert-delivery"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
-import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, workspaceID } from "./vault"
+import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, legacySettings, seedAgent, workspaceID } from "./vault"
 import { encryptBytes } from "./archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { isOnboardingProxyPath } from "./onboarding"
@@ -33,6 +32,8 @@ import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./h
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
 import { workspaceConnectPage } from "./workspace-access-ingress"
+import { tenancyAdminRoute } from "./tenancy-admin"
+import { accountStateKey } from "./tenancy"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -105,6 +106,8 @@ function isManualAdmission(parts: string[]): boolean {
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
+  const tenancy = await tenancyAdminRoute(request, env, url)
+  if (tenancy) return tenancy
   const parts = url.pathname.split("/")
   const key = parts[3] ?? ""
   const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
@@ -235,7 +238,7 @@ async function handleApi(
   }
 
   if (parts[1] === "settings") {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = legacySettings(env)
     if (request.method === "GET") return settings.fetch("https://settings/get")
     if (request.method === "PUT" || request.method === "POST") {
       const parsed = await parseObjectJson(request)
@@ -610,7 +613,7 @@ export async function handleOnboarding(
             const stored = key
               ? await encryptBytes(new Uint8Array(bytes), key)
               : new Uint8Array(bytes)
-            await env.CHECKPOINTS.put(ACCOUNT_STATE_KEY, stored, {
+            await env.CHECKPOINTS.put(accountStateKey(seedAgent(env, ONBOARDING_KEY)), stored, {
               httpMetadata: { contentType: "application/gzip" },
               ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
             })
@@ -757,7 +760,7 @@ async function healthCheck(env: Env): Promise<Response> {
   }
 
   try {
-    const response = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const response = await legacySettings(env).fetch("https://settings/get")
     checks.settings = response.ok
       ? { ok: true }
       : { ok: false, detail: `status ${response.status}` }

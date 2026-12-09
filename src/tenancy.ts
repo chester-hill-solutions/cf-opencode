@@ -7,22 +7,30 @@
  * storage by name, so namespacing the conversation key isolates state,
  * checkpoints and account seeds without changing the container model.
  *
- * Dormant by default: without `TENANCY` bound, or without a channel binding,
- * keys stay in the legacy single-tenant form and existing installs keep
- * working during the R1 migration.
+ * Without `TENANCY` bound, keys stay in the legacy single-tenant form and the
+ * caller logs that mode explicitly. With it bound, resolution is strict: an
+ * unknown, invalid or unavailable binding fails closed instead of falling back.
  */
 
-export interface AgentRef {  tenantID: string
+export interface AgentRef {
+  tenantID: string
   agentID: string
 }
 
+/** The bound half of a D1 statement: what the resolver and provisioning need. */
+export interface TenancyBoundStatement {
+  first<T = unknown>(): Promise<T | null>
+  run(): Promise<unknown>
+  all<T = unknown>(): Promise<{ results: T[] }>
+}
+
 /** The subset of D1 the resolver needs; keeps tests free of Workers globals. */
+export interface TenancyStatement {
+  bind(...values: unknown[]): TenancyBoundStatement
+}
+
 export interface TenancyDatabase {
-  prepare(query: string): {
-    bind(...values: unknown[]): {
-      first<T = unknown>(): Promise<T | null>
-    }
-  }
+  prepare(query: string): TenancyStatement
 }
 
 const TENANT_PREFIX = "tenant:"
@@ -75,29 +83,81 @@ export function accountStateKey(agent: AgentRef | undefined): string {
     : LEGACY_ACCOUNT_STATE_KEY
 }
 
-/**
- * Resolve a Slack channel to its agent. Returns undefined when D1 is not bound
- * or the channel has no binding, which the caller treats as legacy mode.
- */
 /** The subset of the Worker environment the resolver needs. */
 export interface TenancyEnv {
   TENANCY?: TenancyDatabase
+  /** Explicit migration switch: "legacy" keeps unbound channels on legacy keys. */
+  TENANCY_MODE?: string
 }
 
-export async function resolveAgentForChannel(
-  env: TenancyEnv,
+export type TenancyMode = "legacy" | "strict"
+
+/**
+ * Presence of D1 means strict tenancy. The explicit "legacy" value is the
+ * bounded backfill window: an operator setting, never an error fallback, and it
+ * only affects channels with no binding. A D1 failure still fails closed.
+ */
+export function tenancyMode(env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">): TenancyMode {
+  if (!env.TENANCY) return "legacy"
+  return env.TENANCY_MODE === "legacy" ? "legacy" : "strict"
+}
+
+/** Explicit outcome of resolving one Slack channel; callers must handle each. */
+export type TenancyResolution =
+  | { state: "legacy" }
+  | { state: "resolved"; agent: AgentRef }
+  | { state: "unbound" }
+  | { state: "invalid"; reason: string }
+  | { state: "unavailable"; cause?: unknown }
+
+/**
+ * Resolve a Slack channel to its agent without hiding failures. Unlike the
+ * compatibility projection below, an unknown channel is `unbound`, never
+ * `undefined` that a caller could mistake for "tenancy off".
+ */
+export async function resolveChannelAgent(
+  env: Pick<TenancyEnv, "TENANCY">,
   teamId: string | undefined,
   channelId: string | undefined,
-): Promise<AgentRef | undefined> {  if (!env.TENANCY || !teamId || !channelId) return undefined
-  const row = await env.TENANCY.prepare(
-    `SELECT a.tenant_id AS tenant_id, a.id AS agent_id
-       FROM channel_bindings b
-       JOIN agents a ON a.id = b.agent_id
-      WHERE b.slack_team_id = ?1 AND b.channel_id = ?2`,
-  )
-    .bind(teamId, channelId)
-    .first<{ tenant_id: string; agent_id: string }>()
-  if (!row) return undefined
-  const agent: AgentRef = { tenantID: row.tenant_id, agentID: row.agent_id }
-  return validAgentRef(agent) ? agent : undefined
+): Promise<TenancyResolution> {
+  if (!env.TENANCY) return { state: "legacy" }
+  if (!teamId || !channelId) return { state: "unbound" }
+  try {
+    const row = await env.TENANCY.prepare(
+      `SELECT b.agent_id AS agent_id, a.tenant_id AS tenant_id
+         FROM channel_bindings b
+         LEFT JOIN agents a ON a.id = b.agent_id
+        WHERE b.slack_team_id = ?1 AND b.channel_id = ?2`,
+    )
+      .bind(teamId, channelId)
+      .first<{ agent_id: string | null; tenant_id: string | null }>()
+    if (!row) return { state: "unbound" }
+    if (!row.agent_id || !row.tenant_id) {
+      return { state: "invalid", reason: "binding references a missing agent or tenant" }
+    }
+    const agent: AgentRef = { tenantID: row.tenant_id, agentID: row.agent_id }
+    return validAgentRef(agent)
+      ? { state: "resolved", agent }
+      : { state: "invalid", reason: "unsafe tenant or agent id" }
+  } catch (cause) {
+    return { state: "unavailable", cause }
+  }
+}
+
+/**
+ * Compatibility projection for callers that still expect `AgentRef | undefined`
+ * (B2/B4 move them to the explicit states). It preserves the old contract:
+ * unknown or invalid is undefined, and a D1 failure is rethrown.
+ */
+export async function resolveAgentForChannel(
+  env: Pick<TenancyEnv, "TENANCY">,
+  teamId: string | undefined,
+  channelId: string | undefined,
+): Promise<AgentRef | undefined> {
+  const resolution = await resolveChannelAgent(env, teamId, channelId)
+  if (resolution.state === "resolved") return resolution.agent
+  if (resolution.state === "unavailable") {
+    throw resolution.cause instanceof Error ? resolution.cause : new Error("tenancy database unavailable")
+  }
+  return undefined
 }

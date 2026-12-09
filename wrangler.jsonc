@@ -20,6 +20,8 @@
     "EVENTED_CANARY_KEY": "event-retention-canary-20261111-02",
     "EVENTED_FRESH_CONVERSATIONS": "true",
     "IDLE_CLOSE_SECONDS": "300",
+    // Strict once TENANCY is bound; the switch documents the cutover state.
+    "TENANCY_MODE": "strict",
     // #code-chat in teamnatelib; automation comments and sweep reports land here.
     "CODE_CHAT_CHANNEL": "C0CFT4X2NQG"
   },
@@ -48,6 +50,9 @@
     "code_update_strategy": { "mode": "immediate" }
   },
   "r2_buckets": [{ "binding": "CHECKPOINTS", "bucket_name": "cf-opencode-checkpoints" }],
+  "d1_databases": [
+    { "binding": "TENANCY", "database_name": "cf-opencode-tenancy", "database_id": "7023d3e6-4a0d-4329-9bf9-c406f8d84fd2" }
+  ],
   "ratelimits": [
     {
       "name": "API_RATE_LIMIT",

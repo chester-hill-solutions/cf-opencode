@@ -11,7 +11,7 @@ async function signature(body: string, timestamp = String(Math.floor(Date.now() 
   return `v0=${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("")}`
 }
 
-function harness(options: { binding?: { tenant_id: string; agent_id: string } | null } = {}) {
+function harness(options: { binding?: { tenant_id: string; agent_id: string } | null; strict?: "legacy" } = {}) {
   const calls: Array<{ key: string; path: string; body: Record<string, unknown> }> = []
   const pending: Promise<unknown>[] = []
   const env = {
@@ -19,6 +19,7 @@ function harness(options: { binding?: { tenant_id: string; agent_id: string } | 
     SLACK_BOT_TOKEN: "xoxb-test",
     SLACK_BOT_USER_ID: "UBOT",
     SETTINGS: captureSlackIntake(calls),
+    ...(options.strict ? { TENANCY_MODE: options.strict } : {}),
     ...(options.binding !== undefined ? {
       TENANCY: {
         prepare: () => ({ bind: () => ({ first: async () => options.binding }) }),
@@ -134,6 +135,58 @@ describe("signed Slack event routing", () => {
 
     const followup = await sendEvent({ type: "message", channel: "C1", ts: "12", thread_ts: "10", text: "follow up" }, "thread")
     expect(followup.calls).toMatchObject([{ key: "slack-intake:C1:10", path: "/slack/intake" }])
+  })
+
+  it("namespaces the conversation when the channel is bound", async () => {
+    const state = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
+    const response = await worker.fetch(
+      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", text: "bound" }, { eventID: "bound" }),
+      state.env, state.ctx,
+    )
+    await state.settle()
+    expect(response.status).toBe(200)
+    expect(state.calls).toMatchObject([{
+      key: "slack-intake:C1:20",
+      path: "/slack/intake",
+      body: { key: "tenant:tenant-a:agent:agent-a:C1:20" },
+    }])
+  })
+
+  it("refuses an unbound channel in strict mode without creating a legacy conversation", async () => {
+    const state = harness({ binding: null })
+    const response = await worker.fetch(
+      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "21", text: "unbound" }, { eventID: "unbound" }),
+      state.env, state.ctx,
+    )
+    await state.settle()
+    expect(response.status).toBe(503)
+    expect(state.calls).toEqual([])
+  })
+
+  it("keeps an unbound channel on the legacy key only in the explicit backfill mode", async () => {
+    const state = harness({ binding: null, strict: "legacy" })
+    const response = await worker.fetch(
+      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "22", text: "legacy" }, { eventID: "legacy" }),
+      state.env, state.ctx,
+    )
+    await state.settle()
+    expect(response.status).toBe(200)
+    expect(state.calls).toMatchObject([{
+      key: "slack-intake:C1:22",
+      path: "/slack/intake",
+      body: { key: "C1:22" },
+    }])
+  })
+
+  it("refuses an invalid binding row instead of routing it", async () => {
+    const state = harness({ binding: { tenant_id: "../evil", agent_id: "agent-a" } })
+    const response = await worker.fetch(
+      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "23", text: "invalid" }, { eventID: "invalid" }),
+      state.env, state.ctx,
+    )
+    await state.settle()
+    expect(response.status).toBe(503)
+    expect(state.calls).toEqual([])
   })
 
   it("keeps tenant lookup failures retryable without writing a legacy receipt", async () => {
