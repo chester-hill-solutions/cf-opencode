@@ -350,8 +350,8 @@ export function SettingsApp() {
                       aria-describedby="budget-hint"
                     />
                     <FieldDescription id="budget-hint">
-                      USD per day. 0 disables the admission limit. Running turns can exceed this
-                      budget.
+                      USD per day for new work. Enter 0 for unlimited — no daily admission cap.
+                      Running turns can exceed any budget; this only gates admission.
                     </FieldDescription>
                   </Field>
                   <Field>
