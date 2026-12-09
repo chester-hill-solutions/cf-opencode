@@ -2,6 +2,13 @@
 
 > **Not a planning authority.** The single canonical plan is [docs/roadmap.md](../roadmap.md). This document is retained as live Slack evidence and adapter limits; the roadmap wins on any disagreement.
 
+The December 3 production rollout verified approval clicks, ordered Markdown
+segments, above-limit fallback and queued successor delivery. A separate
+hosted rehearsal verified controller restart and signed callback replay.
+[Slack receipt](../evidence/workspace-slack-hosted-2026-12-03.md) ·
+[Final reply delivery](../roadmap.md#slack-delivery-settlement) ·
+[Approval recovery](../roadmap.md#dispatch-friction).
+
 ## Mission and results
 
 Make the existing Team Nate OpenCode bot usable through Slack: commands must work

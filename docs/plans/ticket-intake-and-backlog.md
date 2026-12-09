@@ -1,5 +1,7 @@
 # Ticket intake and backlog sweep
 
+> **Not a planning authority.** The single canonical plan is [docs/roadmap.md](../roadmap.md). This document is retained as implementation evidence for R2-9.7c (§5.7.1); the roadmap wins on any disagreement.
+
 Two owner-facing automations on the existing rule and admission paths
 (roadmap §5.7.1, R2-9.7c). Neither adds a second scheduler.
 
