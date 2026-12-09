@@ -10,7 +10,8 @@ import { encryptBytes } from "../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
-import { sourceCheckpointSHA256, WORKSPACE_SOURCE_RESTORE } from "../src/workspace-source-checkpoint"
+import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, WORKSPACE_SOURCE_RESTORE,
+  type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -315,7 +316,7 @@ describe("opt-in workspace repository API", () => {
       const counts = { created: 0, updated: 0, removed: 0, unchanged: 1 }
       const responses = [
         new Response(null, { status: 404 }), new Response(null, { status: 409 }),
-        Response.json({ status: "skipped", reason: "head_mismatch", ...counts }),
+        Response.json({ status: "skipped", reason: "head_mismatch", base: revision.commit, head: "d".repeat(40), ...counts }),
         Response.json({ status: "reconciled" }), Response.json({ status: "reconciled", ...counts }),
       ]
       const getTcpPort = runtime.container.getTcpPort.bind(runtime.container)
@@ -328,19 +329,37 @@ describe("opt-in workspace repository API", () => {
         return response
       } })
 
-      const expectBlocked = async (sourceRestoreFailure: string) => {
-        await expect(internal(instance).ensureReady()).rejects.toThrow("Workspace source recovery is blocked")
+      const expectBlocked = async (expected: { reason: SourceRestoreFailure; code?: number | string; base?: string; head?: string }) => {
+        const error: unknown = await internal(instance).ensureReady().then(() => undefined, (cause: unknown) => cause)
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toMatch(/^Source recovery is blocked\. /)
+        expect((error as Error).message).toContain(SOURCE_RESTORE_FAILURE_LABEL[expected.reason])
         expect(runtimeCache(instance).ready).toBe(false)
         expect(runtime.calls).not.toContain("4001 POST /start")
         expect(runtime.configured).toHaveLength(0)
         const turns = await instance.fetch(new Request("https://conversation/turns"))
-        expect(await turns.json()).toMatchObject({ sourceRecovery: { sourceRestoreFailure } })
+        const { sourceRecovery } = await turns.json() as { sourceRecovery: {
+          sourceRestoreFailure: SourceRestoreFailure | null
+          sourceRestoreFailureRecord: SourceRestoreFailureRecord | null
+        } }
+        expect(sourceRecovery.sourceRestoreFailure).toBe(expected.reason)
+        expect(sourceRecovery.sourceRestoreFailureRecord).toMatchObject({
+          schemaVersion: 1, reason: expected.reason, at: expect.any(Number),
+        })
+        expect(sourceRecovery.sourceRestoreFailureRecord?.code).toBe(expected.code)
+        expect(sourceRecovery.sourceRestoreFailureRecord?.base).toBe(expected.base)
+        expect(sourceRecovery.sourceRestoreFailureRecord?.head).toBe(expected.head)
       }
-      await expectBlocked("unavailable")
+      await expectBlocked({ reason: "unavailable", code: "checkpoint_missing" })
       expect(runtime.restores).toHaveLength(0)
       const cryptoKey = await deriveWorkspaceKey(env.VAULT_MASTER_KEY ?? "", workspaceID(env))
       await env.CHECKPOINTS.put(key, await encryptBytes(bytes, cryptoKey), { customMetadata: { encrypted: "1" } })
-      for (const failure of ["unavailable", "conflict", "head_mismatch", "unavailable"]) await expectBlocked(failure)
+      for (const failure of [
+        { reason: "unavailable", code: 404 },
+        { reason: "conflict", code: 409 },
+        { reason: "head_mismatch", base: revision.commit, head: "d".repeat(40) },
+        { reason: "unavailable", code: "invalid_proof" },
+      ] satisfies Array<{ reason: SourceRestoreFailure; code?: number | string; base?: string; head?: string }>) await expectBlocked(failure)
       const expected = Array<string>(4).fill(`workspace:${parts.workspace}`)
       expect(runtime.restores).toEqual(expected)
       await internal(instance).ensureReady()

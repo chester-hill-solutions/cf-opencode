@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { patchGit } from "./workspace-patch"
 import { parseWorkspacePatch, type WorkspacePatchRevision } from "./src/workspace-patch"
+import type { SourceRestoreResult } from "./src/workspace-source-checkpoint"
 
 /**
  * Entry-class ownership for the composite workspace checkpoint.
@@ -61,17 +62,16 @@ export function splitWorkspaceEntries<T extends { path: string; mode: number }>(
   return { stow, git }
 }
 
-export interface GitOwnedReconcileResult {
-  status: "reconciled" | "skipped"
-  reason?: "head_mismatch"
-  created: number
-  updated: number
-  removed: number
-  unchanged: number
-}
+export type GitOwnedReconcileResult = SourceRestoreResult
 
-function skipped(reason: GitOwnedReconcileResult["reason"]): GitOwnedReconcileResult {
-  return { status: "skipped", reason, created: 0, updated: 0, removed: 0, unchanged: 0 }
+function skipped(reason: NonNullable<SourceRestoreResult["reason"]>,
+  detail: Pick<SourceRestoreResult, "base" | "head" | "code"> = {}): SourceRestoreResult {
+  return {
+    status: "skipped", reason, created: 0, updated: 0, removed: 0, unchanged: 0,
+    ...(detail.base === undefined ? {} : { base: detail.base }),
+    ...(detail.head === undefined ? {} : { head: detail.head }),
+    ...(detail.code === undefined ? {} : { code: detail.code }),
+  }
 }
 
 function hasControl(value: string): boolean {
@@ -323,9 +323,9 @@ export async function reconcileGitOwnedEntries(input: { workspace: string; patch
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new WorkspaceCompositeError("workspace root is not a real directory")
   const head = text(await patchGit(root, ["rev-parse", "--verify", "HEAD"]))
   const { revision, diff } = parseWorkspacePatch(input.patch, input.repository)
-  if (head !== revision.commit) return skipped("head_mismatch")
+  if (head !== revision.commit) return skipped("head_mismatch", { base: revision.commit, head })
   if (text(await patchGit(root, ["rev-parse", "--verify", revision.commit + "^{tree}"])) !== revision.tree) {
-    return skipped("head_mismatch")
+    return skipped("head_mismatch", { base: revision.commit, head, code: "tree_mismatch" })
   }
   const gitDir = text(await patchGit(root, ["rev-parse", "--absolute-git-dir"]))
   const before = indexState(join(gitDir, "index"))

@@ -8,6 +8,9 @@ import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, work
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
 import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
+import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_RECOVERY_TERM, SOURCE_RESTORE_FAILURES,
+  SOURCE_RESTORE_FAILURE_LABEL, SOURCE_RESTORE_FAILURE_NEXT_STEP,
+  sourceRestoreFailureDisplay } from "../src/workspace-source-checkpoint"
 
 // tsconfig.ui.json checks the card as TSX. The bun test project cannot include
 // TSX, so the component is loaded by its runtime path rather than a static import.
@@ -147,6 +150,62 @@ describe("workspace API boundary", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages", expect.objectContaining({
       method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
     }))
+  })
+})
+
+describe("source recovery surface", () => {
+  test("names every restore failure once and gives each its own next step", () => {
+    expect(SOURCE_RECOVERY_TERM).toBe("Source recovery")
+    for (const reason of SOURCE_RESTORE_FAILURES) {
+      expect(SOURCE_RESTORE_FAILURE_LABEL[reason]).toBeTruthy()
+      expect(SOURCE_RESTORE_FAILURE_LABEL[reason]).not.toBe(reason)
+      expect(SOURCE_RESTORE_FAILURE_NEXT_STEP[reason]).toBeTruthy()
+    }
+    expect(new Set(SOURCE_RESTORE_FAILURES.map(reason => SOURCE_RESTORE_FAILURE_NEXT_STEP[reason])).size)
+      .toBe(SOURCE_RESTORE_FAILURES.length)
+  })
+
+  test("reads a legacy bare reason but rejects an unbounded or unknown record", () => {
+    expect(parseSourceRestoreFailure("conflict")).toEqual({ schemaVersion: 1, reason: "conflict", at: 0 })
+    const valid = { schemaVersion: 1, reason: "head_mismatch", at: 5, code: 409,
+      base: "a".repeat(40), head: "b".repeat(40) } as const
+    expect(parseSourceRestoreFailure(valid)).toEqual(valid)
+    for (const invalid of [undefined, null, {}, { schemaVersion: 2, reason: "unavailable", at: 1 },
+      { schemaVersion: 1, reason: "gone", at: 1 }, { schemaVersion: 1, reason: "unavailable", at: -1 },
+      { schemaVersion: 1, reason: "unavailable", at: 1, code: 99 },
+      { schemaVersion: 1, reason: "unavailable", at: 1, code: "raw_enum" },
+      { schemaVersion: 1, reason: "unavailable", at: 1, base: "nope" },
+      { schemaVersion: 1, reason: "unavailable", at: 1, head: 5 }]) {
+      expect(parseSourceRestoreFailure(invalid)).toBeUndefined()
+    }
+  })
+
+  test("shows short expected and actual commits plus a bounded cause", () => {
+    const mismatch = sourceRestoreFailureDisplay({ schemaVersion: 1, reason: "head_mismatch", at: 1,
+      base: "a".repeat(40), head: "b".repeat(40) })
+    expect(mismatch?.label).toBe(SOURCE_RESTORE_FAILURE_LABEL.head_mismatch)
+    expect(mismatch?.detail).toContain("aaaaaaa")
+    expect(mismatch?.detail).toContain("bbbbbbb")
+    expect(mismatch?.detail).not.toContain("a".repeat(40))
+    expect(sourceRestoreFailureDisplay({ schemaVersion: 1, reason: "unavailable", at: 1, code: 503 })?.detail)
+      .toBe("The runtime answered HTTP 503.")
+    expect(sourceRestoreFailureDisplay({ schemaVersion: 1, reason: "unavailable", at: 1, code: "checkpoint_corrupt" })?.detail)
+      .toBe("The saved source checkpoint failed verification.")
+  })
+
+  test("accepts only the documented reconcile proof shape", () => {
+    const counts = { created: 0, updated: 0, removed: 0, unchanged: 1 }
+    expect(parseSourceRestore({ status: "reconciled", ...counts })).toEqual({ status: "reconciled", ...counts })
+    expect(parseSourceRestore({ status: "skipped", reason: "head_mismatch", base: "a".repeat(40), head: "b".repeat(40), ...counts }))
+      .toEqual({ status: "skipped", reason: "head_mismatch", base: "a".repeat(40), head: "b".repeat(40), ...counts })
+    for (const invalid of [
+      { status: "reconciled" },
+      { status: "reconciled", base: "a".repeat(40), ...counts },
+      { status: "skipped", reason: "other", ...counts },
+      { status: "skipped", reason: "head_mismatch", code: "other", ...counts },
+      { status: "skipped", reason: "head_mismatch", base: "nope", ...counts },
+      { status: "skipped", reason: "head_mismatch", ...counts, created: -1 },
+    ]) expect(() => parseSourceRestore(invalid)).toThrow("Invalid source restore result.")
   })
 })
 

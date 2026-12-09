@@ -5,11 +5,22 @@ import type { ContainerPort } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { parseWorkspacePatch, workspacePatchFilename } from "../workspace-patch"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type CheckpointFailure,
-  type SourceCheckpointReceipt, type SourceCheckpointStatus, type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
+import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, parseSourceRestoreFailure, sourceCheckpointSHA256,
+  type CheckpointFailure, type SourceCheckpointReceipt, type SourceCheckpointStatus, type SourceRestoreFailureCode,
+  type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
 
 const noStore = { "cache-control": "no-store" }
 const downloadPath = `${WORKSPACE_SOURCE_CHECKPOINT}/patch`
+
+export type SourceCheckpointReadCode = Extract<SourceRestoreFailureCode, `checkpoint_${string}`>
+
+/** A bounded reason the saved source checkpoint cannot be handed to a restore. */
+export class SourceCheckpointReadError extends Error {
+  constructor(readonly code: SourceCheckpointReadCode) {
+    super(code)
+    this.name = "SourceCheckpointReadError"
+  }
+}
 
 export function isSourceCheckpointPath(path: string): boolean {
   return path === WORKSPACE_SOURCE_CHECKPOINT || path === downloadPath
@@ -25,16 +36,22 @@ function publicSource({ key: _key, encrypted: _encrypted, ...receipt }: StoredSo
   return receipt
 }
 
+function activityAfterCapture(stored: StoredSourceCheckpoint | undefined, turns: ConversationState["turns"]): boolean | null {
+  if (!stored) return null
+  return Boolean(turns?.some(turn => (turn.startedAt ?? 0) > stored.capturedAt || (turn.finishedAt ?? 0) > stored.capturedAt))
+}
+
 export function sourceCheckpointStatus(state: ConversationState): SourceCheckpointStatus {
   const stored = matchingSource(state)
-  const after = stored ? state.turns?.some(turn => (turn.startedAt ?? 0) > stored.capturedAt || (turn.finishedAt ?? 0) > stored.capturedAt) : undefined
+  const restore = parseSourceRestoreFailure(state.sourceRestoreFailure)
   return {
     source: stored ? publicSource(stored) : null,
     workspaceCheckpointAt: state.checkpointManifest?.createdAt ?? null,
     checkpointPending: state.checkpointPending === true,
-    activityAfterCapture: stored ? Boolean(after) : null,
+    activityAfterCapture: activityAfterCapture(stored, state.turns),
     sourceFailure: state.sourceCheckpointFailure ?? null,
-    sourceRestoreFailure: state.sourceRestoreFailure ?? null,
+    sourceRestoreFailure: restore?.reason ?? null,
+    sourceRestoreFailureRecord: restore ?? null,
     workspaceFailure: state.workspaceCheckpointFailure ?? null,
   }
 }
@@ -155,13 +172,33 @@ export class ConversationSourceCheckpoint {
     return { source: publicSource(source), bytes: await this.verifiedBytes(source) }
   }
 
+  private assertSourceKey(source: StoredSourceCheckpoint): void {
+    if (!source.key.startsWith(`${this.ports.prefix()}source-`) || (!source.encrypted && !this.ports.allowsPlaintext())) {
+      throw new SourceCheckpointReadError("checkpoint_invalid")
+    }
+  }
+
+  private async readPlaintext(source: StoredSourceCheckpoint, body: ReadableStream,
+    metadata?: Record<string, string>): Promise<Uint8Array<ArrayBuffer>> {
+    try {
+      const clear = await this.ports.decrypt(body, source.encrypted, metadata)
+      return new Uint8Array(await readBoundedResponseBytes(new Response(clear), SOURCE_PATCH_LIMIT, 5_000))
+    } catch {
+      throw new SourceCheckpointReadError("checkpoint_unavailable")
+    }
+  }
+
   private async verifiedBytes(source: StoredSourceCheckpoint): Promise<Uint8Array<ArrayBuffer>> {
-    if (!source.key.startsWith(`${this.ports.prefix()}source-`) || (!source.encrypted && !this.ports.allowsPlaintext())) throw new Error("Invalid source checkpoint.")
+    this.assertSourceKey(source)
     const object = await this.ports.bucket.get(source.key)
-    if (!object || object.customMetadata?.encrypted !== (source.encrypted ? "1" : "0")) throw new Error("The checkpoint is unavailable.")
-    const clear = await this.ports.decrypt(object.body, source.encrypted, object.customMetadata)
-    const bytes = new Uint8Array(await readBoundedResponseBytes(new Response(clear), SOURCE_PATCH_LIMIT, 5_000))
-    if (bytes.byteLength !== source.bytes || await sourceCheckpointSHA256(bytes) !== source.sha256) throw new Error("The source checkpoint is corrupt.")
+    if (!object) throw new SourceCheckpointReadError("checkpoint_missing")
+    if (object.customMetadata?.encrypted !== (source.encrypted ? "1" : "0")) {
+      throw new SourceCheckpointReadError("checkpoint_corrupt")
+    }
+    const bytes = await this.readPlaintext(source, object.body, object.customMetadata)
+    if (bytes.byteLength !== source.bytes || await sourceCheckpointSHA256(bytes) !== source.sha256) {
+      throw new SourceCheckpointReadError("checkpoint_corrupt")
+    }
     return bytes
   }
 }

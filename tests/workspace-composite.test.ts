@@ -257,15 +257,32 @@ describe("Git-owned entries in the composite workspace checkpoint", () => {
       .toEqual({ status: "reconciled", created: 0, updated: 0, removed: 0, unchanged: 2 })
   })
 
-  test("skips a checkout whose head is not the checkpointed commit", async () => {
-    const { repo, base, patch } = fixture()
+  test("skips a checkout whose head is not the checkpointed commit and reports both commits", async () => {
+    const { repo, base, commit, patch } = fixture()
     const checkout = join(temporary("aboiteau-composite-stale-"), "workspace")
     cpSync(repo, checkout, { recursive: true })
     git(checkout, ["reset", "-q", "--hard", base])
     const result = await reconcileGitOwnedEntries({ workspace: checkout, patch })
-    expect(result).toEqual({ status: "skipped", reason: "head_mismatch", created: 0, updated: 0, removed: 0, unchanged: 0 })
+    expect(result).toEqual({
+      status: "skipped", reason: "head_mismatch", base: commit, head: base,
+      created: 0, updated: 0, removed: 0, unchanged: 0,
+    })
     expect(readlinkSync(join(checkout, "kept"))).toBe("note.txt")
     expect(existsSync(join(checkout, "shortcut"))).toBe(false)
+  })
+
+  test("names the tree check when the checkpoint commit exists but its tree does not", async () => {
+    const { repo, base, commit } = fixture()
+    const checkout = join(temporary("aboiteau-composite-tree-"), "workspace")
+    cpSync(repo, checkout, { recursive: true })
+    git(checkout, ["reset", "-q", "--hard", commit])
+    const patch = new Uint8Array(new TextEncoder().encode(
+      workspacePatchHeader("https://github.com/example/composite", { base, commit, tree: "0".repeat(40) }),
+    ))
+    expect(await reconcileGitOwnedEntries({ workspace: checkout, patch })).toEqual({
+      status: "skipped", reason: "head_mismatch", base: commit, head: commit, code: "tree_mismatch",
+      created: 0, updated: 0, removed: 0, unchanged: 0,
+    })
   })
 
   test("refuses to convert a regular file and writes nothing when any entry conflicts", async () => {

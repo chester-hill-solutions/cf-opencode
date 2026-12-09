@@ -8,7 +8,7 @@
 
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
-import type { CheckpointFailure, SourceRestoreFailure, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
+import type { CheckpointFailure, SourceRestoreFailureValue, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
 
 export type Transport = "slack" | "http"
 
@@ -209,7 +209,8 @@ export interface ConversationState {
   checkpointRetryAt?: number
   sourceCheckpoint?: StoredSourceCheckpoint
   sourceCheckpointFailure?: CheckpointFailure
-  sourceRestoreFailure?: SourceRestoreFailure
+  /** Versioned source recovery failure; older records hold only the bare reason. */
+  sourceRestoreFailure?: SourceRestoreFailureValue
   workspaceCheckpointFailure?: CheckpointFailure
   /** Last bounded lifecycle callback failure, retained for operator visibility. */
   lifecycleJobError?: { kind: string; message: string; at: number }
