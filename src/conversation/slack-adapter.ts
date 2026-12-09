@@ -70,6 +70,7 @@ export interface ConversationSlackAdapterOptions {
     review?: SlackWorkspaceCommandServices["review"]
     publish?: SlackWorkspaceCommandServices["publish"]
     publishStatus?: SlackWorkspaceCommandServices["publishStatus"]
+    publishReviewed?: SlackWorkspaceCommandServices["publishReviewed"]
     check(argv: string[], target: SlackTarget, eventID: string | undefined): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
@@ -155,6 +156,7 @@ export class ConversationSlackAdapter {
       review: workspace.review,
       ...(workspace.publish ? { publish: workspace.publish } : {}),
       ...(workspace.publishStatus ? { publishStatus: workspace.publishStatus } : {}),
+      ...(workspace.publishReviewed ? { publishReviewed: workspace.publishReviewed } : {}),
       publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
       check: (argv: string[]) => workspace.check(argv, target, rawEventID),
       checks: () => workspace.checks(target),

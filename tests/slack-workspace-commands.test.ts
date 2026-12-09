@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { handleSlackWorkspaceCommand, slackWorkspaceDiscardRequestID } from "../src/slack-workspace-commands"
 import { handleSlackCommand, type SlackCommandServices } from "../src/slack-commands"
 import type { PublicationRequest } from "../src/workspace-publication"
+import type { SlackWorkspaceReview } from "../src/workspace-review"
 
 const binding = { schemaVersion: 1, bindingID: "11111111-1111-4111-8111-111111111111", status: "pending", baseCommit: null, repository: "https://github.com/owner/repo", baseBranch: "main", workingBranch: "aboiteau/task" }
 function fixture() {
@@ -301,4 +302,48 @@ test("Slack publication requires an explicit revision and retries only the froze
   const reply = await handleSlackWorkspaceCommand("publish", `retry ${requestID}`, service)
   expect(calls).toEqual([{ requestID }])
   expect(reply).toContain(requestID)
+})
+
+test("publish preview shows the server-reviewed revision and now publishes that selection", async () => {
+  const f = fixture()
+  const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const baseCommit = "a".repeat(40), headCommit = "b".repeat(40), tree = "c".repeat(40)
+  const checks: SlackWorkspaceReview["review"]["checks"] = [
+    { requestID: "check-head", argv: ["bun", "test"], commit: headCommit, tree, status: "completed", comparison: "matches", result: { outcome: "passed", exitCode: 0, finishedAt: 1, provenance: "local_operator", cleanup: "confirmed" } },
+    { requestID: "check-old", argv: ["bun", "test", "old"], commit: baseCommit, tree, status: "completed", comparison: "different", result: null },
+  ]
+  const reviewed = (repository: SlackWorkspaceReview["review"]["repository"], head: SlackWorkspaceReview["review"]["head"]): SlackWorkspaceReview => ({
+    review: { repository, head, checks, coverage: { worktree: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", acceptanceCriteria: "not_recorded" } },
+    publication: null,
+  })
+  const bound = { bindingID: requestID, repository: "https://github.com/o/r", baseBranch: "main", workingBranch: "aboiteau/task", baseCommit, status: "bound" as const }
+  const publishedIDs: string[] = []
+  const service = {
+    ...f.service,
+    publishRequestID: async () => requestID,
+    publish: async () => { throw new Error("explicit publish must not run for preview/now") },
+    publishReviewed: async (id: string) => {
+      publishedIDs.push(id)
+      return Response.json({ publication: { branch: "aboiteau/task", commit: headCommit, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12", draft: true } } })
+    },
+    review: async () => reviewed(bound, { commit: headCommit, tree, observedAt: 1 }),
+  }
+  const preview = await handleSlackWorkspaceCommand("publish", "", service)
+  expect(preview).toContain("Reviewed revision in this thread:")
+  expect(preview).toContain("Repository: https://github.com/o/r")
+  expect(preview).toContain("candidate `bbbbbbb`")
+  expect(preview).toContain("bun test: passed")
+  expect(preview).toContain("Verification gaps: worktree: unverified")
+  expect(preview).toContain("!publish now")
+  expect(publishedIDs).toEqual([])
+  const now = await handleSlackWorkspaceCommand("publish", "now", service)
+  expect(publishedIDs).toEqual([requestID])
+  expect(now).toContain("Draft pull request #12: https://github.com/o/r/pull/12")
+  const unbound = { ...service, review: async () => reviewed(null, null) }
+  expect(await handleSlackWorkspaceCommand("publish", "", unbound)).toContain("No repository is bound")
+  const unverified = { ...service, review: async () => reviewed(bound, null) }
+  expect(await handleSlackWorkspaceCommand("publish", "", unverified)).toContain("could not be verified")
+  const unavailable = { ...service, publishReviewed: undefined }
+  expect(await handleSlackWorkspaceCommand("publish", "now", unavailable)).toContain("No push or pull request was attempted")
+  expect(publishedIDs).toEqual([requestID])
 })
