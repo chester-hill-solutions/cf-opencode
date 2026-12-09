@@ -98,19 +98,22 @@ function resolveToken(values: Map<string, string>, name: string, seen = new Set<
   if (raw === undefined) throw new Error(`Token ${name} is not declared in this scope`)
   const reference = /^var\(\s*(--[A-Za-z0-9-]+)\s*(?:,\s*(.+))?\)$/.exec(raw.trim())
   if (!reference) return raw.trim()
-  if (values.has(reference[1])) return resolveToken(values, reference[1], seen)
-  if (reference[2] !== undefined) return reference[2].trim()
-  throw new Error(`Token ${reference[1]} is not declared`)
+  const referenced = reference[1]
+  if (referenced === undefined) throw new Error(`Malformed token reference: ${raw}`)
+  if (values.has(referenced)) return resolveToken(values, referenced, seen)
+  const fallback = reference[2]
+  if (fallback !== undefined) return fallback.trim()
+  throw new Error(`Token ${referenced} is not declared`)
 }
 
 interface Rgb { r: number; g: number; b: number }
 
 function color(value: string, label: string): Rgb {
-  const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value)
-  if (!match) {
+  const digits = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value)?.[1]
+  if (!digits) {
     throw new Error(`${label} is not a hex colour: ${value}. Extend the parser before changing the token format.`)
   }
-  const hex = match[1].length === 3 ? [...match[1]].map((digit) => digit + digit).join("") : match[1]
+  const hex = digits.length === 3 ? [...digits].map((digit) => digit + digit).join("") : digits
   return { r: parseInt(hex.slice(0, 2), 16), g: parseInt(hex.slice(2, 4), 16), b: parseInt(hex.slice(4, 6), 16) }
 }
 
@@ -123,8 +126,9 @@ function luminance({ r, g, b }: Rgb): number {
 }
 
 function contrastRatio(first: Rgb, second: Rgb): number {
-  const [light, dark] = [luminance(first), luminance(second)].sort((a, b) => b - a)
-  return (light + 0.05) / (dark + 0.05)
+  const a = luminance(first)
+  const b = luminance(second)
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
 type ScopeName = "root" | `accent:${string}`
@@ -216,11 +220,11 @@ function accentScopes(): Map<string, Map<string, string>> {
   ])
   for (const rule of rules) {
     for (const selector of rule.selectors) {
-      const match = /^\[data-accent="([^"]+)"\]$/.exec(selector)
-      if (!match) continue
+      const accent = /^\[data-accent="([^"]+)"\]$/.exec(selector)?.[1]
+      if (!accent) continue
       const values = new Map(root)
       for (const [name, value] of rule.declarations) values.set(name, value)
-      scopes.set(`accent:${match[1]}`, values)
+      scopes.set(`accent:${accent}`, values)
     }
   }
   return scopes
