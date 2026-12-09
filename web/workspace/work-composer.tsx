@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent, type Ref } from "react"
-import { Button, Field, FieldLabel, Textarea } from "@aboiteau/ui"
+import { Button, Field, FieldError, FieldLabel, Textarea } from "@aboiteau/ui"
 import { ApiError } from "../shared/api"
 import { errorMessage, submitWork } from "./work-data"
 import {
@@ -73,7 +73,7 @@ function WorkSubmitActions({
         <Button type="submit" isDisabled={bindingSaving} pending={pending} pendingLabel="Sending…">{recovering ? "Retry request" : "Send request"}</Button>
       )}
       {recovering && <Button type="button" variant="outline" isDisabled={pending || bindingSaving} onPress={sendNew}>Send as new request</Button>}
-      <span role="status">{notice}</span>
+      {notice && <span role="status">{notice}</span>}
     </div>
   </>
 }
@@ -159,7 +159,7 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
         />
       </Field>
       <WorkSubmitActions recovering={recovering} pending={pending} bindingSaving={bindingSaving} notice={notice} sendNew={() => void send(true)} />
-      <p role="alert" className="field-error">{error}</p>
+      <FieldError className="field-error">{error}</FieldError>
     </form>
   )
 }

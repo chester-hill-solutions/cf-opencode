@@ -92,9 +92,11 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
   return (
     <section className="work-questions" aria-labelledby="questions-heading">
       <h3 id="questions-heading" ref={heading} tabIndex={-1}>Questions and approvals</h3>
-      <p className="connection-note question-count" role="status">
-        {items.length > 0 && `${items.length} ${items.length === 1 ? "request needs" : "requests need"} an answer.`}
-      </p>
+      {items.length > 0 && (
+        <p className="connection-note question-count" role="status">
+          {items.length} {items.length === 1 ? "request needs" : "requests need"} an answer.
+        </p>
+      )}
       {error && (
         <div className="work-actions">
           <p role="alert" className="field-error">
