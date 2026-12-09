@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { PUBLICATION_KEY, readPublication, workspacePublishRoute, type WorkspacePublishDeps } from "../src/conversation/workspace-publish"
+import { PUBLICATION_KEY, readPublication, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "../src/conversation/workspace-publish"
 import type { ConversationState } from "../src/state"
 
 const owner = "chester-hill-solutions"
@@ -180,6 +180,28 @@ describe("reviewed workspace publish route", () => {
     expect(f.actions.indexOf("prepare cold checkout")).toBeLessThan(f.actions.indexOf("push"))
     expect(f.actions.indexOf("push")).toBeLessThan(f.actions.indexOf("create draft"))
     expect(await readPublication(f.deps().storage)).toMatchObject({ requestID, commit: headCommit })
+  })
+
+  test("publishes the server-resolved reviewed selection without copied revision arguments", async () => {
+    const f = fixture()
+    f.github()
+    // Reviewed publish uses the default draft title; pre-seed the fake draft so
+    // ensureDraftPullRequest finds it instead of asserting the explicit title.
+    f.remote.pull = pull(headCommit)
+    const response = await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) }), otherID)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ publication: { requestID: otherID, commit: headCommit, pullRequest: legacy.pullRequest } })
+    expect(f.controlBodies).toEqual([{ revision, token }])
+  })
+
+  test("refuses reviewed publish when no head is verified or GitHub is unreachable, without pushing", async () => {
+    const f = fixture()
+    f.github()
+    await expectCode(await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => null }), otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
+    const warm = f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) })
+    f.remote.offline = true
+    await expectCode(await workspacePublishReviewedSelection(warm, otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
+    expect(f.actions).not.toContain("push")
   })
 
   test("replays a completed request without touching GitHub or the runtime and rejects altered input", async () => {

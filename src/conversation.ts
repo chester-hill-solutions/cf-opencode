@@ -75,7 +75,7 @@ import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./work
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
-import { publishFromReadyRuntime, workspacePublishRoute } from "./conversation/workspace-publish"
+import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
 import { createConversationAutomations, isAutomationRead, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
@@ -490,6 +490,7 @@ export class Conversation extends DurableObject<Env> {
         repository: request => this.workspaceRepository(request),
         publish: (input) => this.workspacePublish(new Request("https://conversation/workspace/publish", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })),
         publishStatus: () => this.workspacePublish(new Request("https://conversation/workspace/publish")),
+        publishReviewed: (requestID) => this.workspacePublishReviewed(requestID),
         workspace: request => this.workspaceLifecycle.fetch(request),
         check: async (argv, target, eventID) => {
           try { return await this.checkDispatcher.queue(argv, target, eventID) }
@@ -859,15 +860,14 @@ export class Conversation extends DurableObject<Env> {
 
   /** Push the bound branch and open a draft pull request; never during a turn. */
   private async workspacePublish(request: Request): Promise<Response> {
-    return workspacePublishRoute(request, {
-      state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task),
-      idle: async () => request.headers.get("x-aboiteau-agent-publish") === "1" || !await this.workspaceSyncBlocked(),
-      useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init),
-      reviewHead: (binding) => this.workspaceChecks.reviewHead(binding),
-      reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher),
-      token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now(),
-    })
+    return workspacePublishRoute(request, this.publishDeps(request.headers.get("x-aboiteau-agent-publish") === "1"))
   }
+
+  private publishDeps(agentPublish: boolean): WorkspacePublishDeps {
+    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.env, GITHUB_TOKEN_KEY), now: () => Date.now() }
+  }
+  /** Server-resolved reviewed publish for Slack `!publish now` (R2-9.8a). */
+  private async workspacePublishReviewed(requestID: string): Promise<Response> { return workspacePublishReviewedSelection(this.publishDeps(false), requestID) }
 
   private createGitHubReviewAutomation(): GitHubReviewAutomation {
     return new GitHubReviewAutomation({

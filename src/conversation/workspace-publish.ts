@@ -97,6 +97,24 @@ export async function workspacePublishRoute(request: Request, deps: WorkspacePub
   return deps.withLock(() => publish(deps, input))
 }
 
+/**
+ * Publish the currently reviewed selection resolved server-side (R2-9.8a):
+ * the bound head and remote head are read at action time and publish()
+ * re-fences binding, remote head and request identity, so a moved head or
+ * remote surfaces as stale instead of publishing the wrong revision.
+ */
+export async function workspacePublishReviewedSelection(deps: WorkspacePublishDeps, requestID: string): Promise<Response> {
+  return deps.withLock(async () => {
+    const binding = await currentBinding(deps)
+    if (!binding) return reply({ error: "Publish a reviewed revision from a materialized repository binding.", code: "WORKSPACE_NOT_BOUND" }, 409)
+    const token = await readyToken(deps)
+    if (token instanceof Response) return token
+    const selection = await readSelection(deps, binding)
+    if (!selection) return reviewRequired()
+    return publish(deps, { requestID, revision: selection })
+  })
+}
+
 async function currentBinding(deps: WorkspacePublishDeps): Promise<WorkspaceRepositoryReceipt | null> {
   const stored = (await deps.state()).workspaceRepository
   if (stored?.status !== "bound") return null
