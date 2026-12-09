@@ -1,16 +1,15 @@
 import { BrandLockup } from "@aboiteau/ui"
-import type { ReactNode } from "react"
 
 export type Page = "home" | "workspace" | "onboarding" | "settings" | "ui-kit"
 
 const pages = [
   { id: "home", href: "/", label: "Overview" },
-  { id: "workspace", href: "/workspace/", label: "Workspace" },
+  { id: "workspace", href: "/workspace/", label: "Work" },
   { id: "onboarding", href: "/onboarding/", label: "Get started" },
   { id: "settings", href: "/settings/", label: "Settings" },
 ] as const
 
-export function SiteHeader({ page, children }: { page: Page; children?: ReactNode }) {
+export function SiteHeader({ page }: { page: Page }) {
   return (
     <>
       <a className="skip-link" href="#main">
@@ -28,7 +27,6 @@ export function SiteHeader({ page, children }: { page: Page; children?: ReactNod
               </a>
             ))}
           </nav>
-          {children ? <div className="header-context">{children}</div> : null}
         </div>
       </header>
     </>
@@ -41,7 +39,7 @@ export function SiteFooter() {
       <a href="/" className="brand-link">
         <BrandLockup />
       </a>
-      <p>A persistent workspace for the work ahead.</p>
+      <p>Coding work that outlasts the session.</p>
       <nav aria-label="Resources">
         <a href="/onboarding/">Get started</a>
         <a href="/ui-kit/">Design system</a>
