@@ -244,9 +244,10 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
   expect(await sendOrdinary(eventID)).toBe(200)
   const received = await mailbox.fetch(`https://settings/slack/intake?key=${encodeURIComponent(key)}`)
   const initial = await received.json<{ deliveries: IntakeDelivery[] }>()
-  expect(initial.deliveries).toMatchObject([{ eventID, state: "pending" }])
+  const mine = initial.deliveries.filter(delivery => delivery.eventID === eventID)
+  expect(mine).toMatchObject([{ eventID, state: "pending" }])
 
-  if (initial.deliveries[0]?.attempts === 0) await runInDurableObject(mailbox, instance => instance.alarm())
+  if (mine[0]?.attempts === 0) await runInDurableObject(mailbox, instance => instance.alarm())
   await vi.waitFor(() => {
     const received = diagnostics() as { dispatchReceipts?: string[] }
     expect(received.dispatchReceipts).toHaveLength(1)
@@ -254,9 +255,10 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
   await vi.waitFor(async () => {
     const response = await mailbox.fetch(`https://settings/slack/intake?key=${encodeURIComponent(key)}`)
     const deliveries = await response.json<{ deliveries: IntakeDelivery[] }>()
-    expect(deliveries.deliveries[0]).toMatchObject({ eventID })
-    expect(deliveries.deliveries[0]?.state === "unconfirmed" ||
-      (deliveries.deliveries[0]?.state === "pending" && (deliveries.deliveries[0]?.attempts ?? 0) >= 1)).toBe(true)
+    const mine = deliveries.deliveries.find(delivery => delivery.eventID === eventID)
+    expect(mine).toMatchObject({ eventID })
+    expect(mine?.state === "unconfirmed" ||
+      (mine?.state === "pending" && (mine?.attempts ?? 0) >= 1)).toBe(true)
   })
 
   const turnID = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
@@ -281,7 +283,8 @@ async function loseAcknowledgement(eventID: string, attach: (instance: Conversat
   expect(await sendOrdinary(eventID, true)).toBe(200)
   await runAlarmToRest(mailbox)
   const status = await mailbox.fetch(`https://settings/slack/intake?key=${encodeURIComponent(key)}`)
-  expect(await status.json()).toMatchObject({ deliveries: [{ eventID, state: "unconfirmed", attempts: 2, reason: "dispatch-outcome-unknown" }] })
+  const statusBody = await status.json() as { deliveries: IntakeDelivery[] }
+  expect(statusBody.deliveries.filter(delivery => delivery.eventID === eventID)).toMatchObject([{ eventID, state: "unconfirmed", attempts: 2, reason: "dispatch-outcome-unknown" }])
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
     const current = await new ConversationStore(state.storage).get()
     expect(current.phase).toBe("running")
@@ -457,4 +460,65 @@ it("carries one signed Slack conversation through exact checks and a revised dra
   expect(secondEvidence).not.toContain(firstSnapshot.commit)
   expect(firstEvidence).not.toContain(secondCheckID.slice(0, 8))
   expect(replies.join("\n")).toContain(`${selection.repository}/issues/12#issuecomment-42`)
+}, 45_000)
+
+/**
+ * PE-3 (R2-9.8c local grade): one signed Slack conversation composed through
+ * intake, an exact check, !publish preview, server-resolved !publish now,
+ * and a connected-client recovery read of the same turn. Scoped approvals
+ * and competing answers are covered by the P-A/PE-2 tests; the hosted
+ * grade remains publication-HOLD blocked.
+ */
+it("composes intake, preview, server-resolved publish and client recovery (PE-3)", async () => {
+  const { github, replies, promptCount, attach, calls, dispatchReceipts, pushedCommits, setStagedContent, snapshot } = await setup()
+  const content = "# Reviewed workspace\n\nPE-3 composed episode content.\n"
+  setStagedContent(content, event.text)
+  const conversation = env.CONVERSATION.getByName(key)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const intakeID = `Ev-pe3-intake-${runID}`
+  const { turnID } = await loseAcknowledgement(intakeID, attach, () => ({ calls, replies, prompts: promptCount(), dispatchReceipts }))
+  expect(await settleActiveTurn(conversation)).toBe(turnID)
+  expect(promptCount()).toBe(1)
+  // The two scenarios share one conversation DO; the first scenario's fake
+  // runtime leaves stale pending-permission ids that trip the check gate.
+  await runInDurableObject(conversation, async (instance, state) => {
+    await driveConversationJobs(instance, state.storage, ["turn:observe"])
+    const store = new ConversationStore(state.storage)
+    const current = await store.get()
+    if (Object.keys(current.pending ?? {}).length) await store.patch({ pending: {} })
+  })
+  const snap = await snapshot(revision.base)
+  const checkID = await completeSlackCheck(`Ev-pe3-check-${runID}`, snap, content, replies)
+  const promptsBefore = promptCount()
+  const previewID = `Ev-pe3-preview-${runID}`
+  expect(await sendWorkspaceEvent(previewID, "<@UBOT> !publish")).toBe(200)
+  await deliverMailbox(mailbox, previewID)
+  const threadText = () => replies.join("\n")
+  expect(promptCount()).toBe(promptsBefore)
+  expect(threadText()).toContain(`candidate \`${snap.commit.slice(0, 7)}\``)
+  expect(threadText()).toContain(checkID.slice(0, 8))
+  expect(threadText()).toContain("passed")
+  expect(threadText()).toContain("Verification gaps:")
+  expect(threadText()).toContain("!publish now")
+  expect(threadText()).toContain("exact reviewed revision")
+  expect(pushedCommits).toEqual([])
+  const nowID = `Ev-pe3-now-${runID}`
+  expect(await sendWorkspaceEvent(nowID, "<@UBOT> !publish now")).toBe(200)
+  await deliverMailbox(mailbox, nowID)
+  await vi.waitFor(async () => {
+    const publication = await runInDurableObject(conversation, (_instance, state) => readPublication(state.storage))
+    expect(publication).toMatchObject({ commit: snap.commit, pullRequest: { number: 12, draft: true } })
+  }, { timeout: 5_000 })
+  expect(pushedCommits).toEqual([snap.commit])
+  expect(github.draft()).toMatchObject({ number: 12, draft: true, head: { sha: snap.commit } })
+  expect(promptCount()).toBe(promptsBefore)
+  expect(threadText()).toContain(`${selection.repository}/pull/12`)
+  const read = await SELF.fetch(`https://harness.test/api/conversations/${key}/turns/${turnID}`, {
+    headers: { authorization: "Bearer test-token" },
+  })
+  expect(read.status).toBe(200)
+  const body = await read.json() as { turn: { id: string; state: string; accounting: { state: string }; cancellation: { requested: boolean; observedStop: boolean; settled: boolean }; recovery: { available: boolean } } }
+  expect(body.turn).toMatchObject({ id: turnID, state: "completed", accounting: { state: "settled" } })
+  expect(body.turn.cancellation).toEqual({ requested: false, observedStop: false, settled: false })
+  expect(typeof body.turn.recovery.available).toBe("boolean")
 }, 45_000)
