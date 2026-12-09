@@ -413,7 +413,7 @@ supporting receipts do not schedule separate work.
 | E17 | **An oversized Slack reply blocked settlement.** At 98,305 bytes the outbox refused terminal text before the reservation could clear. The 98,304-byte control settled. | [Worker probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G0 / R1-4b.** Production Slack verified ordered Markdown segments, an above-limit Work notice, complete retained replies and queue advancement. Worker regressions cover refusal at outbox capacity. [Rollout and verification](#slack-delivery-settlement). |
 | E18 | **Work lost the pending submit key on reload.** A retry in the same panel reused the key. Reloading after a lost acknowledgement could create a second turn. | [Browser probe](evidence/code-assessment-2026-11-24.md#reproductions) | **G1-C / R1-4a/c verified on isolated staging.** Work restored the pending identity and recovered the same settled turn after a controller restart. [Hosted receipt](#work-submit-recovery). |
 | E19 | **Workspace secret-file protection differs by tool.** The installed OpenCode shell parser/evaluator allows the default `cat`, `head` and `rg` probes targeting workspace `.env` files, while the direct `read` action denies the same file. No credential file was read. | [December 1 policy probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Rule construction](../src/permissions.ts) · [Defaults](../src/settings.ts) | Guardrail repaired locally (#204 + #234 quote-split floor); installed-evaluator regressions pass. Indirection/traversal vectors remain R1-7 native-matrix evidence; `find *` retention is a recorded user decision (2026-12-07). G1 stays OPEN. |
-| E20 | **Work renders fixed permission choices instead of the advertised options.** Both rendered fixtures omit `allow_repository_inspection` / `use_repository_tools`; the inspection card offers `always` even when it is not advertised. | [December 1 rendering probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Projection](../src/questions.ts) · [Card](../web/workspace/question-card.tsx) | Work rendering implemented locally (#203 exact advertised choices; #234 server fence refuses generic persistent approval for inspection requests; browser-local fixture verifies exact choices, reconnect survival, stale surfacing). Hosted full-stack and Slack parity evidence remains; G1-C stays OPEN. |
+| E20 | **Work renders fixed permission choices instead of the advertised options.** Both rendered fixtures omit `allow_repository_inspection` / `use_repository_tools`; the inspection card offers `always` even when it is not advertised. | [December 1 rendering probe](evidence/code-assessment-2026-12-01.md#gaps-conflicts-or-redundancies-to-fix) · [Projection](../src/questions.ts) · [Card](../web/workspace/question-card.tsx) | Work rendering implemented locally (#203 exact advertised choices; #234 server fence refuses generic persistent approval for inspection requests; browser-local fixture verifies exact choices, reconnect survival, stale surfacing; Slack scoped-choice parity implemented locally (#253)). Hosted full-stack conformance remains; G1-C stays OPEN. |
 | E21 | **The December 1 candidate passed ordinary lint and failed the required quality gate.** The failures included accounting-policy and usage parsing complexity, a test type escape and stale allowances. | [December 1 checks](evidence/code-assessment-2026-12-01.md#what-the-plan-already-covers-well) · [December 2 local gate](evidence/hybrid-local-gate-2026-12-02.json) | **Closed locally on the recorded December 2 candidate.** The full gate passed with tighter allowances. R0-1 still owns native image and staging qualification. |
 | E22 | **The assessed image omitted a control-server dependency.** The Dockerfile now packages `workspace-composite.ts`, and control tests start from its `/app` file list. | [Packaged file probe](evidence/code-assessment-2026-12-03.md#e22--image-startup) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef`.** Packaged startup and full control-plane smoke passed. R0-1 staged upgrade and rollback remain open. |
 | E23 | **Cold startup could mark an incomplete workspace ready.** Required source reconciliation now gates readiness and Work reports unavailable or conflicting recovery. | [Cold readiness probe](evidence/code-assessment-2026-12-03.md#e23--cold-restore-readiness) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified in Workers fixtures and on native amd64 for `d47364ef`.** Restoring both archives and retrying a real source conflict passed. The hosted recovery rehearsal and cutover remain open. |
@@ -435,7 +435,7 @@ for `d47364ef`. [Native result](evidence/code-assessment-2026-12-03.md#native-am
 |---|---|---|---|---|
 | **G0** | Do representative coding tasks complete and survive defined failures with correct admission/accounting and measured cost per accepted task? | **OPEN** | R0-21 deployed approval-delivery check; R0-22 deployed timeout/stop verification; R0-1 staged upgrade and rollback; R0-15/R2-9 hosted recovery and repository handoff; R0-2 frozen task/fault matrix; R0-3 cost/latency and admitted-turn budget exposure; R0-23 comparative results linked to that matrix (C0 is a separate decision); R0-11 deployed container checks and legacy/manual ledger; R0-15 live account-seed rehearsal and production cutover ([corrected fixed matrix passed](evidence/storage-metadata-live-2026-11-14.json)); R0-16 production replay rollout; hosted E15 durable Slack intake and E17 final-reply rehearsals (§5.7) | platform + operator |
 | **G1** | Do credential, egress and strict tenant boundaries hold, including resolver outages and repository-controlled probes? | **OPEN** | R1-3 deployed lifecycle proof; R1-5/6/8 strict identity, scoped keys, quotas; R1-7a/7/9 real-container egress and cross-tenant enforcement; [R0-19 confirms current exposure](evidence/r0-19-2026-11-14.json); E19 extends the cross-tool guardrail regression inventory and does not replace native enforcement | security + platform |
-| **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | E20 browser parity for existing scoped decisions; R1-4a sign-off and broader deployed verification of neutral interactions, timeout, cancellation and reconnect. Isolated runs verified E18 lost-submit recovery, Work and CLI progress recovery, the first Slack stop after restart, and Work reply transport reconnect. See §5.3 and §5.7. | API + connector |
+| **G1-C** | Can a non-Slack client use stable turns, questions, permissions, cancellation, reconnect and recovery solely through the public API? | **OPEN** | E20 browser parity for existing scoped decisions; broader deployed verification of neutral interactions, timeout, cancellation and reconnect. R1-4a sign-off recorded 2026-12-09 ([decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock), §10); sign-off alone does not close G1-C. Isolated runs verified E18 lost-submit recovery, Work and CLI progress recovery, the first Slack stop after restart, and Work reply transport reconnect. See §5.3 and §5.7. | API + connector |
 | **G2** | Can five external teams install in their own accounts, integrate, repeat work, and upgrade/restore without builder intervention? | **NOT STARTED** | C0 investment decision before W5/pilot expansion; R2-2/3/4/6/7/8; R2-9, including Slack and Work handoff to a reviewed draft across cold recovery (§5.7); five pilots including one independent public-API repo-to-draft-PR integration | pilot owner |
 | **G3** | Before broad R3 investment, do pilot workloads demonstrate a need for specific image, size, workspace or network changes? | **NO DEMAND EVIDENCE** | Recorded blocked workloads from pilots or controlled observations | product owner |
 
@@ -1503,8 +1503,9 @@ from the batch below.
    budget. Matched-stratum equivalence and C0/G0 remain open; no backend cutover.
    Keep completed R0-20/R0-21 parity evidence. Complete C0 before optional backend
    or broad W5/R3 expansion.
-9. **R1-4a**: API/product sign-off on the seven decisions remains open in the
-   G1-C ledger. [Decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock).
+9. **R1-4a**: API/product sign-off on the seven decisions recorded 2026-12-09 in
+   the G1-C ledger (§4.3, §10); G1-C remains OPEN until its §6 exit criteria are met.
+   [Decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock).
 
 ### 5.4 Correctness and workflow batch — 2026-11-14
 
@@ -4151,7 +4152,9 @@ These APIs and host availability must be checked again during implementation.
   and browser reload. An explicit retry within the server replay bounds
   resolves to the original turn (E18).
 - Applied configuration identity is recorded per turn (credential-free), with
-  `null` rather than a fabricated digest.
+  `null` rather than a fabricated digest. R1-4a D1–D7 sign-off was recorded
+  2026-12-09 (contract packet §6, §10); it locks the contract wording as amended
+  there and does not by itself close this gate.
 
 ### G2 — own-account operation
 
@@ -4393,7 +4396,11 @@ status field.
    gap as evidence, not a fix. R0-22 keeps the confirmed observe-and-alert/manual
    stop policy; observability is not cancellation.
 3. **G1 order**: R1-7a before R1-7; R1-5/6/8 before R1-9; R1-3 before R1-4a.
-4. **Caller contract.** G1-C requires sign-off on all seven R1-4a decisions.
+4. **Caller contract (signed off 2026-12-09).** All seven R1-4a decisions are
+   locked as amended in the [decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock):
+   D3/D4/D6 wording amended to match implementation, D5 accepted as a pre-alpha
+   exception until R1-5/6/G1, D1/D7 carry recorded nuances. Sign-off ratifies the
+   contract wording only; G1-C remains OPEN until its §6 exit criteria are met.
    The caller receives bounded status and snapshot output.
 5. **Storage**: one supported native path; re-qualify on the current pin and shape;
    name retained/reset data at cutover.
@@ -4444,6 +4451,11 @@ status field.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-09 (R1-4a sign-off)** — recorded user sign-off on decisions D1–D7 as
+  amended/noted in §10 and the [decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock),
+  based on the EM read-only implementation map (board blob `db2-r1-4a-map-dec9`).
+  G1-C remains OPEN pending its §6 exit criteria.
 
 - **2026-12-03 (Slack workspace access)** — made Slack-initiated access and
   same-turn continuation the first pre-alpha workflow, starting with campaign
