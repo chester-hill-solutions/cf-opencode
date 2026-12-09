@@ -62,10 +62,22 @@ export interface RecoverySchedulerEvidence {
   pendingUpgrade: boolean
 }
 
+/**
+ * When the dispatch marker is missing, the active turn's own start is the last
+ * evidence that work began. Without it a wedged turn is never overdue and the
+ * operator is offered retry forever.
+ */
+function dispatchedStart(state: ConversationState): number | undefined {
+  if (typeof state.runStartedAt === "number" && state.runStartedAt > 0) return state.runStartedAt
+  const active = state.turnID ? state.turns?.find((turn) => turn.id === state.turnID) : undefined
+  return active?.startedAt
+}
+
 /** A dispatched turn past its deadline may be force-stopped by an operator. */
 function dispatchedClassification(state: ConversationState, blockers: string[]): RecoveryClassification {
-  const overdue = typeof state.runStartedAt === "number" && state.runStartedAt > 0 &&
-    Date.now() - state.runStartedAt >= TURN_TIMEOUT_MS
+  const startedAt = dispatchedStart(state)
+  const overdue = typeof startedAt === "number" && startedAt > 0 &&
+    Date.now() - startedAt >= TURN_TIMEOUT_MS
   return { kind: "dispatched", blockers, actions: overdue ? ["retry", "force_stop", "abandon"] : ["retry"] }
 }
 
