@@ -471,13 +471,7 @@ export class ConversationSlackAdapter {
       text: `🔐 Approval needed — ${event.action ?? "unknown action"}`,
       blocks: [{ type: "section", text: { type: "mrkdwn", text: `🔐 *Approval needed* — \`${mrkdwnEscape(event.action ?? "unknown action")}\`\n${resources || "• _(no resources)_"}` } }, {
         type: "actions",
-        elements: [
-          button("Approve once", "primary", "oc_perm_once", key, event.requestID, target.channel),
-          // Inspection approvals persist only as the audited turn-scoped grant;
-          // the server refuses a generic "always" for that action.
-          ...(event.action === REPOSITORY_INSPECTION ? [] : [button("Always allow", undefined, "oc_perm_always", key, event.requestID, target.channel)]),
-          button("Deny", "danger", "oc_perm_reject", key, event.requestID, target.channel),
-        ],
+        elements: permissionButtons(event, key, target.channel),
       }],
     })
   }
@@ -663,6 +657,22 @@ export class ConversationSlackAdapter {
     if (error instanceof Error) return error.message
     try { return JSON.stringify(error) } catch { return String(error) }
   }
+}
+
+/**
+ * Permission card buttons, mirroring Work's advertised options (questions.ts).
+ * Inspection approvals persist only as the audited turn-scoped grant; the
+ * server refuses a generic "always" for that action. Scoped choices are
+ * fenced server-side by turn/session/binding in the grant answer.
+ */
+function permissionButtons(event: Extract<ConversationEvent, { type: "permission" }>, key: string, channel: string): Array<Record<string, unknown>> {
+  return [
+    button("Approve once", "primary", "oc_perm_once", key, event.requestID, channel),
+    ...(event.action === REPOSITORY_INSPECTION ? [] : [button("Always allow", undefined, "oc_perm_always", key, event.requestID, channel)]),
+    ...(event.action === REPOSITORY_INSPECTION && event.turnID ? [button("Allow repository inspection", undefined, "oc_perm_inspect", key, event.requestID, channel)] : []),
+    ...(event.action === "shell" && event.turnID ? [button("Use repository tools", undefined, "oc_perm_tools", key, event.requestID, channel)] : []),
+    button("Deny", "danger", "oc_perm_reject", key, event.requestID, channel),
+  ]
 }
 
 function button(label: string, style: "primary" | "danger" | undefined, actionID: string, key: string, requestID: string, channel: string): Record<string, unknown> {

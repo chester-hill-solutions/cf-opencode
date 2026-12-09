@@ -684,9 +684,7 @@ export class ConversationTurnExecution {
         if (!await this.options.store.updatePermissionNotification(request.id, sessionID, {
           attempts, nextAttemptAt: Date.now() + delay,
         })) continue
-        await this.options.delivery.event({
-          type: "permission", requestID: request.id, action: request.action, resources: request.resources,
-        })
+        await this.options.delivery.event(permissionEvent(request, turnID))
         await this.options.store.updatePermissionNotification(request.id, sessionID, { delivered: true, nextAttemptAt: 0 })
       } catch {
         await this.reportPermissionFailure()
@@ -767,6 +765,14 @@ export class ConversationTurnExecution {
     await this.options.delivery.event({
       type: "error", message: `Slack question delivery failed; retrying with backoff: ${errorMessage(error)}`,
     }, { slack: false }).catch(() => {})
+  }
+}
+
+/** The Slack permission card mirrors Work's advertised options, which need the turn. */
+function permissionEvent(request: PermissionSummary, turnID: string | undefined): ConversationEvent {
+  return {
+    type: "permission", requestID: request.id, action: request.action, resources: request.resources,
+    ...(turnID ? { turnID } : {}),
   }
 }
 

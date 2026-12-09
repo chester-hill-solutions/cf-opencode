@@ -340,4 +340,27 @@ describe("Slack workspace retention controls", () => {
     expect(f.calls.find(([name]) => name === "prompt")?.[1]).toMatchObject({ text: expect.stringContaining("words such as temporary do not authorize disposal") })
     expect(methods).toEqual(["GET"])
   })
+
+  test("permission cards render scoped inspection choices only for the active turn", async () => {
+    const posted: Array<{ blocks?: Array<{ elements?: Array<{ action_id?: string }> }> }> = []
+    vi.stubGlobal("fetch", async (_input: unknown, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body)) as (typeof posted)[number])
+      return Response.json({ ok: true })
+    })
+    try {
+      const f = fixture({ env: () => ({ SLACK_BOT_TOKEN: "xoxb-test", SLACK_BOT_USER_ID: "UBOT" }) })
+      const post = Reflect.get(f.adapter, "postPermission") as (target: unknown, event: unknown) => Promise<void>
+      const actions = async (event: Record<string, unknown>) => {
+        posted.length = 0
+        await post.call(f.adapter, { channel: "C1" }, event)
+        return (posted[0]?.blocks?.[1]?.elements ?? []).map((element) => element.action_id)
+      }
+      const cases: Array<[Record<string, unknown>, string[]]> = [
+        [{ type: "permission", requestID: "r1", action: "repository_inspection", resources: ["docs"], turnID: "turn_1" }, ["oc_perm_once", "oc_perm_inspect", "oc_perm_reject"]],
+        [{ type: "permission", requestID: "r2", action: "shell", resources: ["grep x"], turnID: "turn_1" }, ["oc_perm_once", "oc_perm_always", "oc_perm_tools", "oc_perm_reject"]],
+        [{ type: "permission", requestID: "r3", action: "repository_inspection", resources: ["docs"] }, ["oc_perm_once", "oc_perm_reject"]],
+      ]
+      for (const [event, expected] of cases) expect(await actions(event)).toEqual(expected)
+    } finally { vi.unstubAllGlobals() }
+  })
 })

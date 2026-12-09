@@ -5,7 +5,7 @@ import { logEvent } from "./log"
 import { approvalVerdict, fetchChannelMembers } from "./slack-auth"
 import { parseConversationKey, resolveAgentForChannel } from "./tenancy"
 
-const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject" } as const
+const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject", oc_perm_inspect: "allow_repository_inspection", oc_perm_tools: "use_repository_tools" } as const
 type Options = {
   env: Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY">
   dispatch(key: string, path: "/form" | "/permission", body: Record<string, unknown>): Promise<Response>
