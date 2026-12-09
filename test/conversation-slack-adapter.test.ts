@@ -363,4 +363,15 @@ describe("Slack workspace retention controls", () => {
       for (const [event, expected] of cases) expect(await actions(event)).toEqual(expected)
     } finally { vi.unstubAllGlobals() }
   })
+
+  test("error replies append the admission next step for the failed turn", async () => {
+    // The fixture replaces postChunked with a replies capture.
+    const f = fixture({ env: () => ({ SLACK_BOT_TOKEN: "xoxb-test", SLACK_BOT_USER_ID: "UBOT" }) })
+    f.setState({ phase: "idle", queue: [], slack: { channel: "C1", replyTs: "1.2" }, turns: [{ id: "turn_1", admissionFailure: "session_start_retry_limit" }] })
+    await f.adapter.deliverToSlack({ type: "error", turnID: "turn_1", message: "session start failed" })
+    expect(f.replies[0]).toContain("Resolve the startup failure, then submit again with a new key.")
+    f.replies.length = 0
+    await f.adapter.deliverToSlack({ type: "error", turnID: "turn_other", message: "boom" })
+    expect(f.replies).toEqual(["⚠️ boom"])
+  })
 })
