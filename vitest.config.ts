@@ -28,5 +28,6 @@ export default defineConfig({
   ],
   test: {
     include: ["test/**/*.test.ts"],
+    setupFiles: ["./test/helpers/tenancy-setup.ts"],
   },
 })
