@@ -2,9 +2,8 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
-import type { Alert } from "./alerts"
 import { annotate, traceId } from "./telemetry"
-import { postAlert } from "./alert-delivery"
+import { checkAlerts } from "./alert-scheduling"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -682,40 +681,6 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
     ...(login ? { githubLogin: login } : {}),
   })
   return back("connected")
-}
-
-// ---------------------------------------------------------------------- alerts
-
-/** Compare today's counters and spend against the last reported values. */
-async function checkAlerts(env: Env): Promise<Response> {
-  const [metricsRes, usageRes, leasesRes, settingsRes] = await Promise.all([
-    settingsDo(env, "/metrics"),
-    settingsDo(env, "/usage/today"),
-    settingsDo(env, "/leases"),
-    settingsDo(env, "/get"),
-  ])
-  const metricsBody = (await metricsRes.json().catch(() => ({}))) as {
-    metrics?: Record<string, number>
-  }
-  const usageBody = (await usageRes.json().catch(() => ({}))) as { costUSD?: number }
-  const leasesBody = (await leasesRes.json().catch(() => ({}))) as {
-    cap?: number
-    active?: unknown[]
-  }
-  const settingsBody = (await settingsRes.json().catch(() => ({}))) as { dailyBudgetUSD?: number }
-
-  const checked = await settingsDo(env, "/alerts/check", {
-    metrics: metricsBody.metrics ?? {},
-    spendUSD: usageBody.costUSD ?? 0,
-    budgetUSD: settingsBody.dailyBudgetUSD ?? 0,
-    leases: {
-      cap: leasesBody.cap ?? 0,
-      active: Array.isArray(leasesBody.active) ? leasesBody.active.length : 0,
-    },
-  })
-  const body = (await checked.json()) as { date: string; alerts: Alert[] }
-  for (const alert of body.alerts) await postAlert(env, alert)
-  return Response.json(body)
 }
 
 // ---------------------------------------------------------------------- health
