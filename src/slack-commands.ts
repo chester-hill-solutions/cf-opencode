@@ -25,6 +25,7 @@ import { workAttentionLabel, workProgressLabel, type SettlementStatus, type Turn
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 import { slackWorkspaceReview } from "./slack-workspace-review"
+import { checkpointFailureDisplay, SOURCE_RECOVERY_TERM, shortCommit, sourceRestoreFailureDisplay, type CheckpointFailure, type SourceRestoreFailureValue } from "./workspace-source-checkpoint"
 
 export interface SlackCommandServices {
   getState(): Promise<{
@@ -40,6 +41,11 @@ export interface SlackCommandServices {
     attention?: WorkAttention | null
     settlement?: SettlementStatus | null
     retry?: TurnRetryStatus | null
+    sourceCheckpoint?: { capturedAt: number; base: string; bytes?: number } | null
+    sourceRestoreFailure?: SourceRestoreFailureValue
+    sourceCheckpointFailure?: CheckpointFailure | null
+    workspaceCheckpointFailure?: CheckpointFailure | null
+    checkpointPending?: boolean
   }>
   /**
    * Whether a code runtime is already warm. Commands must read this rather than
@@ -428,6 +434,7 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
     ...workStatusLines(state),
     runtimeLine(warm),
     workspaceLines(state),
+    ...sourceContextLines(state),
     ...await retentionLines(services),
     ...(model ? [`Model: \`${model}\``] : []),
     ...queueLines(state.queue ?? []),
@@ -449,6 +456,29 @@ async function replyStatus(_name: string, _args: string, services: SlackCommandS
   }
   describeSession(lines, state.sessionID, session, forms)
   await reply(lines.join("\n"))
+}
+
+/**
+ * Source-recovery summary for !status, mirroring the Work recovery panel
+ * (verified checkpoint, capture failures, blocked reconcile + next step).
+ * Lines render only when the corresponding state exists.
+ */
+function sourceContextLines(state: Awaited<ReturnType<SlackCommandServices["getState"]>>): string[] {
+  const lines: string[] = []
+  const slackDate = (at: number) => `<!date^${Math.floor(at / 1000)}^{date_short} {time}|${new Date(at).toISOString()}>`
+  const blocked = state.sourceRestoreFailure ? sourceRestoreFailureDisplay(state.sourceRestoreFailure) : null
+  if (blocked) {
+    lines.push(`${SOURCE_RECOVERY_TERM} blocked: ${blocked.label} Next: ${blocked.nextStep}${blocked.detail ? ` (${blocked.detail})` : ""}`)
+  } else if (state.sourceCheckpoint) {
+    lines.push(`Verified source checkpoint: ${slackDate(state.sourceCheckpoint.capturedAt)} \u00b7 base ${shortCommit(state.sourceCheckpoint.base) ?? "unknown"}`)
+  } else if (state.checkpointPending) {
+    lines.push("Source checkpoint: capturing\u2026")
+  }
+  const sourceFailure = checkpointFailureDisplay(state.sourceCheckpointFailure)
+  if (sourceFailure) lines.push(`Latest source capture: ${sourceFailure.phase} ${sourceFailure.reason} \u00b7 ${slackDate(sourceFailure.at)}`)
+  const workspaceFailure = checkpointFailureDisplay(state.workspaceCheckpointFailure)
+  if (workspaceFailure) lines.push(`Full checkpoint failure: ${workspaceFailure.phase} ${workspaceFailure.reason} \u00b7 ${slackDate(workspaceFailure.at)}`)
+  return lines
 }
 
 function workStatusLines({ lastProgress, attention, settlement, retry }: Awaited<ReturnType<SlackCommandServices["getState"]>>) {
