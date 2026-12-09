@@ -234,28 +234,32 @@ added by R0-20; the earlier "one queued follow-up" wording is superseded.
 
 | # | Decision | Current behaviour | Recommendation |
 |---|---|---|---|
-| D1 | Turn identity and retention | No turn reference; `sessionID` spans turns, `turnBaseline` disappears at the next turn, `idempotencyKey` is client-owned and expires | `turn_<uuid>`; retain 50 turns or 72 h, whichever ends last; never prune a turn named by the queue, a hold, an interrupt intent or the active manifest; key and turn windows are independent (`410` on a pruned replay, new turn on an expired key) |
+| D1 | Turn identity and retention | No turn reference; `sessionID` spans turns, `turnBaseline` disappears at the next turn, `idempotencyKey` is client-owned and expires | `turn_<uuid>`; retain 50 turns or 72 h, whichever ends last; never prune a turn named by the queue, a hold, an interrupt intent or the active manifest; key and turn windows are independent (`410` on a pruned replay, new turn on an expired key). Recorded nuance (2026-12-09): the referenced set is the active turn plus queued entries (plus pending GitHub-review turns); hold/interrupt/manifest references ride on the active turn. |
 | D2 | Queued state | Durable FIFO queue, bound by `QUEUE_LIMIT` (default 10); `202 {ok:true,queued:true}`; full is `429 queue_full` | A distinct `queued` state with `queuePosition`; multiple entries within the bound; the bound is configuration, reported in `429 depth`/`limit`; `replaceQueue` is the only bypass; no budget hold while queued. Supersedes the one-follow-up proposal |
-| D3 | Configuration fingerprint | `settingsVersion` exists; runtime identity is not recorded per turn | Settings version + selected image digest + applied flags, captured once at dispatch and immutable for the turn; a later upgrade or recycle shows as `runtimeGeneration`, never as a rewritten fingerprint; `null` when unknown |
-| D4 | Questions transport | Slack-only pending forms; an HTTP caller stalls until timeout | Both: an SSE `question` frame is the fast path, `GET /questions` is the recovery path; first answer wins, later answers are `409 not_pending`; unreadable state is `503`, never `[]`; stale/foreign answers are rejected |
-| D5 | Raw GET during migration | `GET /api/conversations/:key` returns raw `ConversationState`; `DELETE` on the same key removes checkpoints | Keep GET operator-facing and documented unstable; `/turns/:id` is the caller API; move `DELETE` to operator-only in the same change; remove the raw GET once no bundled caller reads it |
-| D6 | Recovery visibility | `/recovery` is privileged and exposes snapshot IDs | Turn status carries `{available, fromTurnID, verifiedAt, ageSeconds, restored}` and never an R2 key or snapshot digest; `/recovery` stays operator-only |
-| D7 | Delivery modes | `delivery: queue \| steer \| interrupt` and `replaceQueue` are implemented in R0-20 | Lock as implemented: queue is the default FIFO (no hold); steer joins the active turn and creates no turn (`409 no_active_turn` otherwise); interrupt with a follow-up creates a new turn, without one reports the interrupted turn; a replayed interrupt returns its original outcome, not `409 interrupt_pending`; ambiguous is `502` + `unknown`, never a duplicate; Slack and HTTP agree |
+| D3 | Configuration fingerprint | `settingsVersion` exists; runtime identity is not recorded per turn | As amended 2026-12-09: settings version + runtime generation recorded per turn; a later upgrade or recycle shows as a changed `runtimeGeneration`, never as rewritten history; `settingsVersion` is `null` when unknown. The fingerprint/image-digest claim is removed: the `fingerprint` field exists on the turn configuration but is not populated, and no per-turn image digest is captured |
+| D4 | Questions transport | Slack-only pending forms; an HTTP caller stalls until timeout | As amended 2026-12-09: both transports as implemented — a permission SSE frame is the fast path and `GET /questions` is the recovery path (Work also receives questions through the turn snapshot stream; there is no separate `question` frame); first answer wins, later answers are `409 not_pending`; unreadable state is `503`, never `[]`; stale/foreign answers are rejected |
+| D5 | Raw GET during migration | `GET /api/conversations/:key` returns raw `ConversationState`; `DELETE` on the same key removes checkpoints | Accepted exception for pre-alpha, recorded 2026-12-09: the raw GET stays operator-facing and `DELETE` on the same key remains available behind the shared bearer; `/turns/:id` is the caller API. Raw GET removal is deferred until R1-5/6 tenant boundaries land under G1; no removal is scheduled before then |
+| D6 | Recovery visibility | `/recovery` is privileged and exposes snapshot IDs | As amended 2026-12-09: turn status carries `{available, fromTurnID, verifiedAt, restored}` and never an R2 key or snapshot digest; `/recovery` stays operator-facing behind the shared bearer. `ageSeconds` is dropped: the verified-at ISO timestamp is carried instead |
+| D7 | Delivery modes | `delivery: queue \| steer \| interrupt` and `replaceQueue` are implemented in R0-20 | Lock as implemented: queue is the default FIFO (no hold); steer joins the active turn and creates no turn (`409 no_active_turn` otherwise); interrupt with a follow-up creates a new turn, without one reports the interrupted turn; a replayed interrupt returns its original outcome, not `409 interrupt_pending`; ambiguous is `502` + `unknown`, never a duplicate; Slack and HTTP agree. Recorded nuance (2026-12-09): a replayed interrupt with the same idempotency key returns its original outcome; `interrupt_pending` (409) remains the fence for a second, non-replay interrupt attempt on the same turn. |
 
-### Sign-off
+### Sign-off (recorded 2026-12-09)
 
-- [ ] D1 turn identity and retention
-- [ ] D2 queued state
-- [ ] D3 configuration fingerprint
-- [ ] D4 questions transport
-- [ ] D5 raw GET migration
-- [ ] D6 recovery visibility
-- [ ] D7 delivery modes
+- [x] D1 turn identity and retention — signed as implemented, referenced-set nuance recorded above
+- [x] D2 queued state — signed as implemented
+- [x] D3 configuration fingerprint — signed as amended (settingsVersion + runtimeGeneration only)
+- [x] D4 questions transport — signed as amended (permission frame + snapshot wording)
+- [x] D5 raw GET migration — accepted pre-alpha exception recorded above; removal deferred to R1-5/6/G1
+- [x] D6 recovery visibility — signed as amended (`ageSeconds` dropped)
+- [x] D7 delivery modes — signed as implemented, `interrupt_pending` nuance recorded above
 
-Signed by: ____________________  Date: ____________
+Signed by: project owner (via Chief of Staff relay)  Date: 2026-12-09
 
-No implementation starts until all seven are locked. The §7 acceptance matrix is
-the review target; the record is bounded status, not an exactly-once receipt.
+Basis: EM read-only implementation map of record, board blob `db2-r1-4a-map-dec9`
+(2026-12-09). Implementation landed piecemeal ahead of this sign-off and is ratified
+here as amended/noted. This sign-off locks the contract wording; it does not close
+G1-C, whose roadmap §6 exit criteria (deployed verification of neutral interactions,
+timeout, cancellation and reconnect) still govern the gate. The §7 acceptance matrix
+remains the review target; the record is bounded status, not an exactly-once receipt.
 
 ### 6.1 Invariants the decisions rely on
 
