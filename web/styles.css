@@ -986,7 +986,6 @@
   padding: 1rem;
   background: var(--card);
 }
-.work-answer-notice:empty,
 .question-count:empty {
   margin: 0;
 }
@@ -1117,9 +1116,6 @@ textarea.question-input {
 .automation-summary {
   padding-block-start: 0.75rem;
   border-block-start: 1px solid var(--border);
-}
-.automation-history h4 {
-  font-weight: 650;
 }
 .automation-history .work-turn-meta > button {
   margin-inline-start: auto;
