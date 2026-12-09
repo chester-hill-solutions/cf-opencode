@@ -45,8 +45,10 @@ export interface Env extends BrowserContainerSource {
   /** Optional container size profile; defaults to custom-1cpu-2gib. */
   CONTAINER_INSTANCE_PROFILE?: string
   CHECKPOINTS: R2Bucket
-  /** Optional D1 database holding tenants, agents and channel bindings. */
+  /** Optional D1 database holding tenants, agents and channel bindings. Bound means strict. */
   TENANCY?: import("./tenancy").TenancyDatabase
+  /** Explicit migration switch: "legacy" keeps unbound Slack channels on legacy keys. */
+  TENANCY_MODE?: string
   /** Test seam: route container calls to an HTTP origin instead of ctx.container. */
   CONTAINER_URL?: string
   /** Bearer token for the HTTP/SSE adapter. */

@@ -33,6 +33,7 @@ import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./h
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
 import { workspaceConnectPage } from "./workspace-access-ingress"
+import { tenancyAdminRoute } from "./tenancy-admin"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -105,6 +106,8 @@ function isManualAdmission(parts: string[]): boolean {
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
+  const tenancy = await tenancyAdminRoute(request, env, url)
+  if (tenancy) return tenancy
   const parts = url.pathname.split("/")
   const key = parts[3] ?? ""
   const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))

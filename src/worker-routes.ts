@@ -57,7 +57,7 @@ export function alertsRoute(
 }
 
 /** Shared bearer policy for the API routes served before the main table. */
-function authorizeToken(request: Request, env: Pick<Env, "API_TOKEN">): Response | undefined {
+export function authorizeApiToken(request: Request, env: Pick<Env, "API_TOKEN">): Response | undefined {
   if (!env.API_TOKEN) return Response.json({ error: "API_TOKEN is not configured" }, { status: 503 })
   if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.API_TOKEN)) {
     return Response.json({ error: "unauthorized" }, { status: 401 })
@@ -92,7 +92,7 @@ export async function questionsRoute(
   record: () => void,
 ): Promise<Response | undefined> {
   if (!isQuestionsRead(parts)) return undefined
-  const denied = authorizeToken(request, env)
+  const denied = authorizeApiToken(request, env)
   if (denied) return denied
   const key = safeDecode(parts[3] ?? "")
   if (!key || !KEY_PATTERN.test(key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
@@ -136,7 +136,7 @@ export async function postRoute(
 ): Promise<Response | undefined> {
   const target = postTarget(parts)
   if (!target) return undefined
-  const denied = authorizeToken(request, env)
+  const denied = authorizeApiToken(request, env)
   if (denied) return denied
   if (!KEY_PATTERN.test(target.key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
   record()
