@@ -209,6 +209,33 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("Settlement error")
   })
 
+  test("status summarizes source recovery state for the thread", async () => {
+    const blocked = fake({ getState: async () => ({
+      phase: "idle",
+      sourceRestoreFailure: { schemaVersion: 1, reason: "head_mismatch", at: 1_700_000_000_000, base: "a".repeat(40), head: "b".repeat(40) },
+    }) })
+    await handleSlackCommand("!status", blocked.service)
+    expect(blocked.replies[0]).toContain("Source recovery blocked:")
+    expect(blocked.replies[0]).toContain("not at the source checkpoint commit")
+    expect(blocked.replies[0]).toContain("Next: Reset the checkout to the expected commit")
+    expect(blocked.replies[0]).toContain("Expected commit aaaaaaa; the checkout is at bbbbbbb")
+
+    const verified = fake({ getState: async () => ({
+      phase: "idle",
+      sourceCheckpoint: { capturedAt: 1_700_000_000_000, base: "a".repeat(40), bytes: 123 },
+      sourceCheckpointFailure: { phase: "source", reason: "timeout", at: 1_700_000_000_000 },
+    }) })
+    await handleSlackCommand("!status", verified.service)
+    expect(verified.replies[0]).toContain("Verified source checkpoint:")
+    expect(verified.replies[0]).toContain("base aaaaaaa")
+    expect(verified.replies[0]).toContain("Latest source capture: Source capture timed out")
+
+    const clean = fake({ getState: async () => ({ phase: "idle" }) })
+    await handleSlackCommand("!status", clean.service)
+    expect(clean.replies[0]).not.toContain("Source recovery")
+    expect(clean.replies[0]).not.toContain("Verified source checkpoint")
+  })
+
   test("steer requires text and delegates the trimmed guidance", async () => {
     const { service, replies, calls } = fake()
     await handleSlackCommand("!steer", service)
