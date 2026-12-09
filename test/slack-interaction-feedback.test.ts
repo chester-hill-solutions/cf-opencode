@@ -85,6 +85,15 @@ describe("Slack interaction feedback", () => {
     })
   }
 
+  it("dispatches scoped inspection decisions from Slack buttons", async () => {
+    for (const [action, decision] of [["oc_perm_inspect", "allow_repository_inspection"], ["oc_perm_tools", "use_repository_tools"]] as const) {
+      const h = await setup(action)
+      expect((await h.send()).status).toBe(200)
+      await h.settle()
+      expect(h.dispatches).toEqual([{ requestID: "perm1", decision }])
+    }
+  })
+
   it("reports an ambiguous transport failure without retrying the answer or exposing upstream details", async () => {
     const h = await setup("form_answer", { result: async () => { throw new Error("synthetic-provider-secret") } })
     await h.send()

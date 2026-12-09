@@ -185,3 +185,30 @@ it("refuses a persistent always decision, records grant bounds, and stops at the
   })
   expect(replies).toHaveLength(1)
 })
+
+it("routes Slack-dispatched scoped decisions through the internal permission route", async () => {
+  const turn = newTurn({ state: "running", digest: "fixture", delivery: "queue" })
+  const first = inspect("per_slack_first", "README.md")
+  const requests = [first, shell]
+  const replies: Record<string, unknown>[] = []
+  const slackStub = env.CONVERSATION.getByName(`${key}-slack-route`)
+  await runInDurableObject(slackStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: Object.fromEntries(requests.map(r => [r.id, sessionID])) })
+    inject(instance, requests, replies)
+  })
+  const internal = (body: unknown) => runInDurableObject(slackStub, instance => instance.fetch(new Request("https://conversation/permission", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })))
+  const granted = await internal({ requestID: first.id, decision: "allow_repository_inspection" })
+  expect(granted.status).toBe(200)
+  expect(await granted.json()).toEqual({ ok: true })
+  expect(replies).toEqual([{ sessionID, requestID: first.id, decision: "once" }])
+  const redirected = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+  expect(redirected.status).toBe(200)
+  expect(replies.at(-1)).toMatchObject({ requestID: shell.id, decision: "reject", message: expect.stringContaining("read, grep, or glob") })
+  const replayed = await internal({ requestID: first.id, decision: "allow_repository_inspection" })
+  expect(replayed.status).toBe(404)
+  expect(replies).toHaveLength(2)
+})

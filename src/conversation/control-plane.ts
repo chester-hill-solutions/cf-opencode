@@ -17,7 +17,8 @@ type OpenCodeClient = ReturnType<typeof makeClient>
 
 export interface PermissionRequest {
   requestID: string
-  decision: "once" | "always" | "reject"
+  /** Scoped inspection decisions arrive only from Slack buttons fenced server-side below. */
+  decision: "once" | "always" | "reject" | RepositoryInspectionDecision
   sessionID?: string
   /**
    * Operator feedback delivered with a rejection. The runtime turns it into a
@@ -369,6 +370,13 @@ export class ConversationControlPlane {
     return Response.json({ ok: true })
   }
 
+  private async permissionSessionOrRefusal(input: PermissionRequest, owner?: QuestionOwner): Promise<{ sessionID: string } | { response: Response }> {
+    const sessionID = await this.permissionSession(input, owner)
+    if (sessionID) return { sessionID }
+    this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "unknown_request")
+    return { response: Response.json({ ok: false, error: "unknown request" }, { status: 404 }) }
+  }
+
   private async permissionSession(input: PermissionRequest, owner?: QuestionOwner): Promise<string | undefined> {
     if (!owner) return (await this.options.store.peekPermission(input.requestID)) ?? input.sessionID
     const state = await this.options.store.get()
@@ -389,31 +397,47 @@ export class ConversationControlPlane {
   }
 
   async onPermission(input: PermissionRequest, owner?: QuestionOwner): Promise<Response> {
+    const scopedDecision = input.decision === ALLOW_REPOSITORY_INSPECTION || input.decision === USE_REPOSITORY_TOOLS ? input.decision : undefined
+    if (scopedDecision) {
+      // Slack carries no client turnID; derive the owner from current state
+      // and let the grant answer re-fence phase, session, turn, binding and
+      // pending-request ownership under its own admission lock. (Taking the
+      // lock here first would deadlock: the grant answer acquires it too.)
+      // HTTP callers use answerQuestion, which routes here equivalently.
+      const resolved = await this.permissionSessionOrRefusal(input, owner)
+      if ("response" in resolved) return resolved.response
+      const current = await this.options.store.get()
+      const response = await this.repositoryInspection.answer(
+        { sessionID: resolved.sessionID, turnID: current.turnID ?? "" }, input.requestID, scopedDecision)
+      this.emitPermissionTelemetry("permission.resolved", response.ok ? "approved" : "blocked",
+        response.ok ? undefined : "scoped_inspection_refused")
+      return response.ok ? Response.json({ ok: true }) : response
+    }
     return this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "runtime_upgrade_pending")
         return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
       }
-      const sessionID = await this.permissionSession(input, owner)
-      if (!sessionID) {
-        this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "unknown_request")
-        return Response.json({ ok: false, error: "unknown request" }, { status: 404 })
-      }
+      const resolved = await this.permissionSessionOrRefusal(input, owner)
+      if ("response" in resolved) return resolved.response
+      const sessionID = resolved.sessionID
       if (input.decision === "always" && await this.alwaysInspectionRefused(input.requestID, sessionID, owner)) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
         return Response.json({ error: "repository_inspection_requires_turn_grant" }, { status: 409 })
       }
+      // Scoped inspection decisions returned above, before this locked path.
+      const decision = input.decision as "once" | "always" | "reject"
       try {
         // Every denial carries feedback so the runtime reports a denied tool
         // result and continues the step. A bare reject ends the turn.
-        const feedback = input.decision === "reject"
+        const feedback = decision === "reject"
           ? denialFeedback(input.message) ?? DENIED_FEEDBACK
           : undefined
         await this.options.withClient((client) =>
           client.permission.reply({
             sessionID,
             requestID: input.requestID,
-            decision: input.decision,
+            decision,
             ...(feedback ? { message: feedback } : {}),
           }),
           owner === undefined,
@@ -430,7 +454,7 @@ export class ConversationControlPlane {
       }
       this.emitPermissionTelemetry(
         "permission.resolved",
-        input.decision === "reject" ? "denied" : "approved",
+        decision === "reject" ? "denied" : "approved",
       )
       return Response.json({ ok: true })
     })
