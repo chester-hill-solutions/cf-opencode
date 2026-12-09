@@ -212,3 +212,68 @@ it("routes Slack-dispatched scoped decisions through the internal permission rou
   expect(replayed.status).toBe(404)
   expect(replies).toHaveLength(2)
 })
+
+/** PE-2: the same pending request answered from two clients — first answer wins, the loser is refused without a second runtime reply. */
+async function setupPendingRace(suffix: string, requests: RepositoryPermissionSummary[], replies: Record<string, unknown>[]) {
+  const turn = newTurn({ state: "running", digest: "fixture", delivery: "queue" })
+  const raceStub = env.CONVERSATION.getByName(`${key}-${suffix}`)
+  await runInDurableObject(raceStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: Object.fromEntries(requests.map(r => [r.id, sessionID])) })
+    inject(instance, requests, replies)
+  })
+  const internal = (body: unknown) => runInDurableObject(raceStub, instance => instance.fetch(new Request("https://conversation/permission", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })))
+  const raceApi = `https://harness.test/api/conversations/${encodeURIComponent(`${key}-${suffix}`)}`
+  const answerFor = (requestID: string, decision: string) => SELF.fetch(`${raceApi}/questions/${requestID}`, {
+    method: "POST", headers, body: JSON.stringify({ turnID: turn.id, decision }),
+  })
+  return { turn, internal, answerFor }
+}
+
+const genericRequest = (id: string): RepositoryPermissionSummary => ({ id, sessionID, action: "external_directory", resources: ["/tmp"] })
+
+it("competing generic permission answers across HTTP and Slack: first wins in both orders", async () => {
+  const httpFirst = genericRequest("per_race_http_first")
+  const repliesA: Record<string, unknown>[] = []
+  const a = await setupPendingRace("race-http-first", [httpFirst], repliesA)
+  expect((await a.answerFor(httpFirst.id, "once")).status).toBe(204)
+  expect(repliesA).toEqual([{ sessionID, requestID: httpFirst.id, decision: "once" }])
+  expect((await a.internal({ requestID: httpFirst.id, decision: "once" })).status).toBe(404)
+  expect(repliesA).toHaveLength(1)
+
+  const slackFirst = genericRequest("per_race_slack_first")
+  const repliesB: Record<string, unknown>[] = []
+  const b = await setupPendingRace("race-slack-first", [slackFirst], repliesB)
+  const slackWin = await b.internal({ requestID: slackFirst.id, decision: "once" })
+  expect(slackWin.status).toBe(200)
+  expect(await slackWin.json()).toEqual({ ok: true })
+  expect(repliesB).toEqual([{ sessionID, requestID: slackFirst.id, decision: "once" }])
+  const httpSecond = await b.answerFor(slackFirst.id, "once")
+  expect(httpSecond.status).toBe(409)
+  expect(await httpSecond.json()).toMatchObject({ error: "not_pending" })
+  expect(repliesB).toHaveLength(1)
+})
+
+it("competing scoped inspection answers across HTTP and Slack: first wins in both orders", async () => {
+  const httpFirst = inspect("per_race_scoped_http", "README.md")
+  const repliesA: Record<string, unknown>[] = []
+  const a = await setupPendingRace("race-scoped-http-first", [httpFirst], repliesA)
+  expect((await a.answerFor(httpFirst.id, "allow_repository_inspection")).status).toBe(204)
+  expect(repliesA).toEqual([{ sessionID, requestID: httpFirst.id, decision: "once" }])
+  expect((await a.internal({ requestID: httpFirst.id, decision: "allow_repository_inspection" })).status).toBe(404)
+  expect(repliesA).toHaveLength(1)
+
+  const slackFirst = inspect("per_race_scoped_slack", "README.md")
+  const repliesB: Record<string, unknown>[] = []
+  const b = await setupPendingRace("race-scoped-slack-first", [slackFirst], repliesB)
+  const slackWin = await b.internal({ requestID: slackFirst.id, decision: "allow_repository_inspection" })
+  expect(slackWin.status).toBe(200)
+  expect(repliesB).toEqual([{ sessionID, requestID: slackFirst.id, decision: "once" }])
+  const httpSecond = await b.answerFor(slackFirst.id, "allow_repository_inspection")
+  expect(httpSecond.status).toBe(409)
+  expect(await httpSecond.json()).toMatchObject({ error: "not_pending" })
+  expect(repliesB).toHaveLength(1)
+})
