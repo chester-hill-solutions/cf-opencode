@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { api, readToken, rememberToken } from "../shared/api"
+import { ApiError, api, readToken, rememberToken } from "../shared/api"
 import { hasConnectedProvider } from "../../src/onboarding"
 
 type Method = {
@@ -63,6 +63,55 @@ function storedDraft(): Partial<WorkspaceDraft> {
   return {}
 }
 
+function setupErrorMessage(cause: unknown, fallback = "The request failed. Try again."): string {
+  if (cause instanceof ApiError && cause.status === 401)
+    return "Your session expired or the API token was rejected. Enter a valid deployment token and try again."
+  return cause instanceof Error ? cause.message : fallback
+}
+
+function openConnectionWindow(onError: (message: string) => void): Window | null {
+  const popup = window.open("about:blank", "_blank")
+  if (!popup) {
+    onError("The connection window was blocked. Allow pop-ups for this site and try again.")
+    return null
+  }
+  popup.opener = null
+  return popup
+}
+
+type PollRefs = {
+  generation: { current: number }
+  timer: { current: ReturnType<typeof setTimeout> | undefined }
+}
+
+/** Re-check a pending OAuth attempt every three seconds, bounded to five minutes. */
+function scheduleConnectionPoll({
+  current, epoch, started, generation, timer, check, onError,
+}: PollRefs & {
+  current: Attempt
+  epoch: number
+  started: number
+  check(current: Attempt, epoch: number): Promise<boolean>
+  onError(message: string): void
+}) {
+  timer.current = setTimeout(async () => {
+    if (epoch !== generation.current) return
+    if (Date.now() - started > 5 * 60_000) {
+      onError(
+        "Automatic connection checks paused after five minutes. Check the connection status or start again."
+      )
+      return
+    }
+    try {
+      if (!(await check(current, epoch)) && epoch === generation.current)
+        scheduleConnectionPoll({ current, epoch, started, generation, timer, check, onError })
+    } catch (cause) {
+      if (epoch === generation.current)
+        onError(setupErrorMessage(cause, "Connection status unavailable. Check again."))
+    }
+  }, 3000)
+}
+
 export function useOnboarding() {
   const [token, setToken] = useState(readToken)
   const [activeToken, setActiveToken] = useState("")
@@ -104,7 +153,7 @@ export function useOnboarding() {
     try {
       await task()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The request failed. Try again.")
+      setError(setupErrorMessage(cause))
     } finally {
       lock.current = false
       setPhase("idle")
@@ -167,7 +216,7 @@ export function useOnboarding() {
       await Promise.all([loadProviders(value.trim()), loadModels(value.trim())])
       const params = new URLSearchParams(window.location.search)
       const outcome = params.get("step") === "github" ? params.get("status") : null
-      if (outcome === "connected") setMessage("GitHub connected. Continue with your workspace.")
+      if (outcome === "connected") setMessage("GitHub connected. Continue with your repository defaults.")
       else if (outcome)
         setError(`GitHub connection ${outcome.replace(/_/g, " ")}. Try connecting again.`)
       else if (next.onboarding.completedAt)
@@ -185,7 +234,7 @@ export function useOnboarding() {
       sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
     } catch {
       setStorageNote(
-        "Browser storage is unavailable. Keep this page open to retain your workspace draft."
+        "Browser storage is unavailable. Keep this page open to retain your repository draft."
       )
     }
   }, [draft, activeToken])
@@ -197,7 +246,7 @@ export function useOnboarding() {
     stopPolling()
     setAttempt(null)
     setCode("")
-    setMessage("Sign-in check stopped. You can start a new sign-in.")
+    setMessage("Connection check stopped. You can start a new connection.")
   }
   function selectProvider(value: string) {
     stopPolling()
@@ -218,53 +267,49 @@ export function useOnboarding() {
     if (epoch !== generation.current) return true
     const outcome = result.data?.status
     if (!outcome)
-      throw new Error("The sign-in status could not be read. Check again or restart sign-in.")
+      throw new Error("The connection status could not be read. Check again or restart the connection.")
     if (outcome === "pending") return false
     stopPolling()
     setAttempt(null)
     if (outcome !== "complete" && outcome !== "completed")
-      throw new Error(result.data?.error?.message ?? `Sign-in ${outcome}. Try again.`)
+      throw new Error(result.data?.error?.message ?? `Connection ${outcome}. Try again.`)
     await Promise.all([loadProviders(), loadModels(), refresh()])
     setMessage(`${integration.name} connected.`)
     return true
   }
 
-  function schedulePoll(current: Attempt, epoch: number, started: number) {
-    timer.current = setTimeout(async () => {
-      if (epoch !== generation.current) return
-      if (Date.now() - started > 5 * 60_000) {
-        setError(
-          "Automatic sign-in checks paused after five minutes. Check sign-in status or start again."
-        )
-        return
-      }
-      try {
-        if (!(await checkAttempt(current, epoch)) && epoch === generation.current)
-          schedulePoll(current, epoch, started)
-      } catch (cause) {
-        if (epoch === generation.current)
-          setError(
-            cause instanceof Error ? cause.message : "Sign-in status unavailable. Check again."
-          )
-      }
-    }, 3000)
-  }
-
   async function beginOAuth() {
     const method = integration?.methods?.find((item) => item.type === "oauth")
     if (!integration || !method) return
+    // Open the window synchronously in the click handler: browsers block popups
+    // opened after an await, and the provider URL is only known once the API answers.
+    const popup = openConnectionWindow(setError)
+    if (!popup) return
     await run("begin-oauth", async () => {
       stopPolling()
-      const result = await api<{ data: Attempt }>(
-        activeToken,
-        `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/oauth`,
-        { body: { methodID: method.id } }
-      )
-      if (!result.data?.attemptID || !/^https?:\/\//.test(result.data.url))
-        throw new Error("The provider returned an invalid sign-in link. Try again.")
-      setAttempt(result.data)
-      window.open(result.data.url, "_blank", "noopener,noreferrer")
-      schedulePoll(result.data, generation.current, Date.now())
+      try {
+        const result = await api<{ data: Attempt }>(
+          activeToken,
+          `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/oauth`,
+          { body: { methodID: method.id } }
+        )
+        if (!result.data?.attemptID || !/^https?:\/\//.test(result.data.url))
+          throw new Error("The provider returned an invalid connection link. Try again.")
+        setAttempt(result.data)
+        if (!popup.closed) popup.location.href = result.data.url
+        scheduleConnectionPoll({
+          current: result.data,
+          epoch: generation.current,
+          started: Date.now(),
+          generation,
+          timer,
+          check: checkAttempt,
+          onError: setError,
+        })
+      } catch (cause) {
+        popup.close()
+        throw cause
+      }
     })
   }
 
@@ -303,12 +348,15 @@ export function useOnboarding() {
   }
 
   async function saveWorkspace() {
+    const repository = draft.repo.trim()
     await run("save-workspace", async () => {
       await api(activeToken, "/api/settings", {
         method: "PUT",
         body: {
-          workspaceRepo: draft.repo.trim(),
-          workspaceBranch: draft.branch.trim(),
+          workspaceRepo: repository,
+          // The branch field is disabled while no repository is set; keep the
+          // stored branch instead of submitting an empty (invalid) branch name.
+          workspaceBranch: repository ? draft.branch.trim() : (status?.workspace.branch ?? ""),
           model: draft.model.trim(),
         },
       })
@@ -318,13 +366,13 @@ export function useOnboarding() {
         branch: next.workspace.branch,
         model: next.model,
       })
-      setMessage("Workspace saved. You can finish setup.")
+      setMessage("Repository defaults saved. You can finish setup.")
     })
   }
 
   async function finish() {
     if (!workspaceSaved) {
-      setError("Save your workspace settings before finishing setup.")
+      setError("Save your repository defaults before finishing setup.")
       return
     }
     await run("finish", async () => {
@@ -386,7 +434,7 @@ export function useOnboarding() {
     checkSignIn: () =>
       run("check-oauth", async () => {
         if (!(await checkAttempt()))
-          setMessage("Sign-in is still waiting. Complete it with your provider, then check again.")
+          setMessage("The connection is still waiting. Finish it with your provider, then check again.")
       }),
     retryProviders: () =>
       run("loading-status", async () => {

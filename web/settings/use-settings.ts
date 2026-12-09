@@ -79,7 +79,7 @@ async function request<T>(token: string, path: string, body?: unknown): Promise<
   if (!response.ok) {
     if (response.status === 401)
       throw new SettingsRequestError(
-        "The API token was rejected. Check the token and load settings again."
+        "Your session expired or the API token was rejected. Paste a valid token and load settings again."
       )
     throw new SettingsRequestError(
       payload?.error ?? "The request failed (" + response.status + "). Try again."
@@ -88,6 +88,15 @@ async function request<T>(token: string, path: string, body?: unknown): Promise<
   if (!payload)
     throw new SettingsRequestError("The server returned an unreadable response. Try again.")
   return payload as T
+}
+
+/**
+ * The branch field is disabled while no repository is set; keep the stored branch
+ * instead of submitting an empty (invalid) branch name.
+ */
+function branchForDraft(draft: SettingsDraft, saved: HarnessSettings | null): string {
+  if (!draft.workspaceRepo.trim()) return saved?.workspaceBranch ?? ""
+  return draft.workspaceBranch.trim()
 }
 
 export function useSettings() {
@@ -174,7 +183,7 @@ export function useSettings() {
     if (busy.current || !authenticated || !saved || tokenChanged || !dirty) return
     const payload = {
       workspaceRepo: draft.workspaceRepo.trim(),
-      workspaceBranch: draft.workspaceBranch.trim(),
+      workspaceBranch: branchForDraft(draft, saved),
       model: draft.model.trim(),
       pollSeconds: Number(draft.pollSeconds),
       streaming: draft.streaming,
