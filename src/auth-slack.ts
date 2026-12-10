@@ -565,17 +565,18 @@ async function reserveState(context: SlackAuthContext, nonce: string, expiresAt:
   }
 }
 
-async function startRoute(
-  request: Request,
-  env: SlackAuthEnv,
-  url: URL,
-  deps: SlackAuthDeps,
-): Promise<Response> {
-  if (request.method !== "GET") return methodNotAllowed("GET")
-  const audit = deps.audit ?? defaultAudit
-  const setup = await slackSetup(env, deps, audit)
-  if (setup instanceof Response) return setup
+/** What both OAuth routes need after the shared method, audit and config checks. */
+type SlackRouteContext = {
+  request: Request
+  url: URL
+  env: SlackAuthEnv
+  deps: SlackAuthDeps
+  setup: SlackSetup
+  audit: SlackAuditSink
+}
 
+async function startRoute(route: SlackRouteContext): Promise<Response> {
+  const { url, env, deps, setup, audit } = route
   const requested = url.searchParams.get("redirect_uri")
   const redirectURI = requested === null ? setup.config.redirectURI : allowedRedirect(setup.config, requested)
   if (!redirectURI) return refuse(audit, 400, "redirect_not_allowed")
@@ -693,17 +694,8 @@ async function exchangeAndSignIn(
   return completeSignIn(env, identity, audit)
 }
 
-async function callbackRoute(
-  request: Request,
-  env: SlackAuthEnv,
-  url: URL,
-  deps: SlackAuthDeps,
-): Promise<Response> {
-  if (request.method !== "GET") return methodNotAllowed("GET")
-  const audit = deps.audit ?? defaultAudit
-  const setup = await slackSetup(env, deps, audit)
-  if (setup instanceof Response) return setup
-
+async function callbackRoute(route: SlackRouteContext): Promise<Response> {
+  const { request, url, env, deps, setup, audit } = route
   const input: CallbackInput = { request, url, env, deps, audit }
   const checked = await checkedCallbackState(input, setup, deps.now?.() ?? Date.now())
   if (!checked.ok) return checked.response
@@ -727,9 +719,14 @@ export async function handleSlackAuthRoute(
 ): Promise<Response> {
   const url = new URL(request.url)
   const slackEnv = env as SlackAuthEnv
-  if (url.pathname === SLACK_ROUTE || url.pathname === `${SLACK_ROUTE}/start`) {
-    return startRoute(request, slackEnv, url, deps)
+  const start = url.pathname === SLACK_ROUTE || url.pathname === `${SLACK_ROUTE}/start`
+  if (!start && url.pathname !== `${SLACK_ROUTE}/callback`) {
+    return Response.json({ error: "not found" }, { status: 404 })
   }
-  if (url.pathname === `${SLACK_ROUTE}/callback`) return callbackRoute(request, slackEnv, url, deps)
-  return Response.json({ error: "not found" }, { status: 404 })
+  if (request.method !== "GET") return methodNotAllowed("GET")
+  const audit = deps.audit ?? defaultAudit
+  const setup = await slackSetup(slackEnv, deps, audit)
+  if (setup instanceof Response) return setup
+  const route: SlackRouteContext = { request, url, env: slackEnv, deps, setup, audit }
+  return start ? startRoute(route) : callbackRoute(route)
 }

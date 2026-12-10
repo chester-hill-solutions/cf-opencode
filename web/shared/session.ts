@@ -11,6 +11,7 @@
  * fetching their own.
  */
 import { useEffect, useSyncExternalStore } from "react"
+import { fetchSession } from "./session-request"
 
 export type SessionUser = { id: string; email: string }
 
@@ -78,13 +79,7 @@ function parseSession(value: unknown): BrowserSession | null {
 export async function readSession(signal?: AbortSignal): Promise<BrowserSession | null> {
   let response: Response
   try {
-    response = await fetch("/api/session", {
-      method: "GET",
-      headers: { accept: "application/json" },
-      credentials: "include",
-      cache: "no-store",
-      ...(signal ? { signal } : {}),
-    })
+    response = await fetchSession(signal)
   } catch (cause) {
     if (signal?.aborted) throw cause
     throw new SessionError(0, NETWORK_MESSAGE)

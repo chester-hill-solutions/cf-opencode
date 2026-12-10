@@ -132,20 +132,38 @@ function SaveFooter({ state }: { state: SettingsState }) {
   )
 }
 
+/** The settings page frame: one heading treatment for both surfaces. */
+function SettingsMain({
+  lead,
+  headingExtra,
+  children,
+}: {
+  lead: string
+  headingExtra?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <main className="settings-main" id="main">
+      <div className="page-heading">
+        <p className="eyebrow">Your agent. Your rules.</p>
+        <h1>Settings</h1>
+        <p className="lead">{lead}</p>
+        {headingExtra}
+      </div>
+      {children}
+    </main>
+  )
+}
+
 /** Signed-out settings surface: the page's shell plus the browser sign-in form. */
 function SignedOutSettings() {
   return (
     <>
       <SiteHeader page="settings" />
       <div className="app-layout">
-        <main className="settings-main" id="main">
-          <div className="page-heading">
-            <p className="eyebrow">Your agent. Your rules.</p>
-            <h1>Settings</h1>
-            <p className="lead">Sign in to choose how your agent works.</p>
-          </div>
+        <SettingsMain lead="Sign in to choose how your agent works.">
           <AuthForm />
-        </main>
+        </SettingsMain>
       </div>
     </>
   )
@@ -189,11 +207,9 @@ export function SettingsApp() {
             Aboiteau UI kit <span aria-hidden="true">↗</span>
           </a>
         </nav>
-        <main className="settings-main" id="main">
-          <div className="page-heading">
-            <p className="eyebrow">Your agent. Your rules.</p>
-            <h1>Settings</h1>
-            <p className="lead">Choose how your agent works.</p>
+        <SettingsMain
+          lead="Choose how your agent works."
+          headingExtra={
             <nav
               className="heading-spectrum min-[52rem]:hidden!"
               aria-label="Jump to a settings section"
@@ -207,7 +223,8 @@ export function SettingsApp() {
                 </a>
               ))}
             </nav>
-          </div>
+          }
+        >
           <Section
             id="connection"
             accent="ultramarine"
@@ -484,7 +501,7 @@ export function SettingsApp() {
               </Section>
             </fieldset>
           </form>
-        </main>
+        </SettingsMain>
       </div>
       {state.loaded && <SaveFooter state={state} />}
     </>

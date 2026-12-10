@@ -7,6 +7,110 @@ import { MarketingPage } from "../web/home"
 
 const root = resolve(import.meta.dir, "..")
 const output = resolve(root, "public")
+const origin = "https://cf-opencode.chester-hill-solutions.workers.dev"
+
+/**
+ * One document shell for every page.
+ *
+ * Page files hold only their body behind a `<!--head-->` marker; the head is
+ * generated here so charset/viewport/theme/font/stylesheet lines have exactly
+ * one source. Per-page differences are inputs to the table, never copies.
+ */
+type Page = {
+  source: string
+  output: string
+  title: string
+  entry: string
+  description?: string
+  robots?: boolean
+  canonical?: string
+  social?: { title: string; description: string; url: string; image?: string; imageAlt?: string }
+  preloadFont?: boolean
+  marketing?: boolean
+}
+
+const pages: Page[] = [
+  {
+    source: "web/home.html",
+    output: "index.html",
+    title: "Aboiteau · Operator-owned coding agent execution",
+    description:
+      "Ask from Slack or the Work surface. Aboiteau runs coding agents in your own account, keeps the conversation and workspace files, and lets you review before publishing.",
+    entry: "home-auth",
+    canonical: origin + "/",
+    social: {
+      title: "Aboiteau · Operator-owned coding agent execution",
+      description:
+        "Ask from Slack or Work. Your agent runs in your own account, and the conversation and files stay together.",
+      url: origin + "/",
+      image: origin + "/brand/ink-field.png",
+      imageAlt: "Aboiteau ink field brand artwork",
+    },
+    preloadFont: true,
+    marketing: true,
+  },
+  {
+    source: "web/onboarding.html",
+    output: "onboarding/index.html",
+    title: "Aboiteau · Get started",
+    description: "Connect a model provider and a repository, then start your first conversation with Aboiteau.",
+    entry: "onboarding",
+  },
+  { source: "web/settings.html", output: "settings/index.html", title: "Aboiteau · Settings", entry: "settings", robots: true },
+  { source: "web/workspace.html", output: "workspace/index.html", title: "Aboiteau · Work", entry: "workspace", robots: true },
+  { source: "web/ui-kit.html", output: "ui-kit/index.html", title: "Aboiteau · Design system", entry: "ui-kit" },
+  { source: "web/verify-email.html", output: "verify-email/index.html", title: "Aboiteau · Verify email", entry: "verify-email", robots: true },
+  { source: "web/reset-password.html", output: "reset-password/index.html", title: "Aboiteau · Reset password", entry: "reset-password", robots: true },
+]
+
+function pageHead(page: Page): string {
+  const lines = [
+    "<!doctype html>",
+    '<html lang="en" data-style="aboiteau">',
+    "  <head>",
+    '    <meta charset="utf-8" />',
+    '    <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '    <meta name="theme-color" content="#F6EEDD" />',
+    `    <title>${page.title}</title>`,
+  ]
+  if (page.description) lines.push(`    <meta name="description" content="${page.description}" />`)
+  if (page.robots) lines.push('    <meta name="robots" content="noindex" />')
+  if (page.social) {
+    const { title, description, url, image, imageAlt } = page.social
+    lines.push(
+      `    <meta property="og:title" content="${title}" />`,
+      `    <meta property="og:description" content="${description}" />`,
+      '    <meta property="og:type" content="website" />',
+      `    <meta property="og:url" content="${url}" />`,
+    )
+    if (image) lines.push(`    <meta property="og:image" content="${image}" />`)
+    if (imageAlt) lines.push(`    <meta property="og:image:alt" content="${imageAlt}" />`)
+    lines.push('    <meta name="twitter:card" content="summary_large_image" />')
+  }
+  if (page.canonical) lines.push(`    <link rel="canonical" href="${page.canonical}" />`)
+  lines.push('    <link rel="icon" href="/brand/logo.svg" type="image/svg+xml" />')
+  if (page.preloadFont) {
+    lines.push(
+      '    <link rel="preload" href="/brand/dm-sans-latin-variable.woff2" as="font" type="font/woff2" crossorigin />',
+    )
+  }
+  lines.push(
+    '    <link rel="stylesheet" href="/assets/styles.css" />',
+    `    <script type="module" src="/assets/${page.entry}.js"></script>`,
+    "  </head>",
+  )
+  return lines.join("\n")
+}
+
+async function renderPage(page: Page): Promise<string> {
+  const source = await Bun.file(resolve(root, page.source)).text()
+  if (!source.includes("<!--head-->")) throw new Error(`${page.source}: missing <!--head--> marker`)
+  const html = source.replace("<!--head-->", pageHead(page))
+  return page.marketing
+    ? html.replace("<!--marketing-->", renderToStaticMarkup(createElement(MarketingPage)))
+    : html
+}
+
 // This directory is generated and ignored; do not upload stale hashed chunks.
 await rm(resolve(output, "assets"), { recursive: true, force: true })
 await mkdir(resolve(output, "assets"), { recursive: true })
@@ -61,19 +165,7 @@ const css = Bun.spawnSync(
 if (css.exitCode !== 0) throw new Error("UI CSS build failed")
 
 await Promise.all([
-  Bun.write(
-    resolve(output, "index.html"),
-    (await Bun.file(resolve(root, "web/home.html")).text()).replace(
-      "<!--marketing-->",
-      renderToStaticMarkup(createElement(MarketingPage))
-    )
-  ),
-  copyFile(resolve(root, "web/settings.html"), resolve(output, "settings/index.html")),
-  copyFile(resolve(root, "web/workspace.html"), resolve(output, "workspace/index.html")),
-  copyFile(resolve(root, "web/ui-kit.html"), resolve(output, "ui-kit/index.html")),
-  copyFile(resolve(root, "web/onboarding.html"), resolve(output, "onboarding/index.html")),
-  copyFile(resolve(root, "web/verify-email.html"), resolve(output, "verify-email/index.html")),
-  copyFile(resolve(root, "web/reset-password.html"), resolve(output, "reset-password/index.html")),
+  ...pages.map(async (page) => Bun.write(resolve(output, page.output), await renderPage(page))),
   copyFile(
     resolve(
       root,

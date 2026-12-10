@@ -5,6 +5,8 @@
  * tiny entry in home-auth.ts performs the header swap.
  */
 
+import { fetchSession } from "./shared/session-request"
+
 export type HomeSessionLink = { href: string; label: string }
 
 /** A link into the app for a valid session answer, or null for anything else. */
@@ -19,13 +21,7 @@ export function homeSessionLink(value: unknown): HomeSessionLink | null {
 /** Probe the session; a 401, unreadable answer or network failure is the signed-out page. */
 export async function readHomeSession(signal?: AbortSignal): Promise<HomeSessionLink | null> {
   try {
-    const response = await fetch("/api/session", {
-      method: "GET",
-      headers: { accept: "application/json" },
-      credentials: "include",
-      cache: "no-store",
-      ...(signal ? { signal } : {}),
-    })
+    const response = await fetchSession(signal)
     if (!response.ok) return null
     return homeSessionLink(await response.json())
   } catch {
