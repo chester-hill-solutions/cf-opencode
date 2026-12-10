@@ -13,7 +13,15 @@ import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { isOnboardingProxyPath } from "./onboarding"
 import { validateOpencodeKey } from "./opencode-key-validation"
 import { logEvent } from "./log"
-import { bearerAuthorized } from "./control-auth"
+import { authRoute } from "./auth-routes"
+import { authConfigRoute } from "./auth-config"
+import {
+  authenticateRequest,
+  requestTenantID,
+  sessionCSRFTokenFor,
+  withSessionCookies,
+  type AuthActor,
+} from "./auth-session"
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
@@ -102,7 +110,26 @@ function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
 }
 
+/** GET/POST conversation routes that answer before the authorized API table. */
+async function conversationRoute(
+  request: Request,
+  env: Env,
+  parts: string[],
+  record: () => void,
+): Promise<Response | undefined> {
+  if (request.method === "GET") return questionsRoute(request, env, parts, record)
+  if (request.method === "POST") return postRoute(request, env, parts, record)
+  return undefined
+}
+
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  // Public, non-secret auth configuration for the browser sign-in form.
+  const config = authConfigRoute(request, env, url)
+  if (config) return config
+  // Auth endpoints (sign-in, sign-up, provider callbacks) live under /api but
+  // are the entry point themselves, so they route before any authorization.
+  const auth = authRoute(request, env)
+  if (auth) return auth
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
@@ -110,11 +137,34 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   const parts = url.pathname.split("/")
   const key = parts[3] ?? ""
   const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
-  const questions = request.method === "GET" ? await questionsRoute(request, env, parts, record) : undefined
-  if (questions) return questions
-  const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
-  if (posted) return posted
-  return handleApi(request, env, url, ctx)
+  const conversation = await conversationRoute(request, env, parts, record)
+  if (conversation) return conversation
+  return authorizedApi(request, env, url, ctx)
+}
+
+/**
+ * Session-aware entry to the main API table: bearer (CLI, MCP, admin) and
+ * browser-session requests both arrive here, and the session's refreshed
+ * cookies are merged into whatever the table returns.
+ */
+async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  const auth = await authenticateRequest(request, env, { tenantID: requestTenantID(url) })
+  if (!auth.ok) return auth.response
+  const response = url.pathname === "/api/session" && request.method === "GET"
+    ? await sessionContext(env, auth.actor)
+    : await handleApi(request, env, url, ctx)
+  return withSessionCookies(response, auth.actor)
+}
+
+/** Who the browser session is, and the CSRF token for its next write. */
+async function sessionContext(env: Env, actor: AuthActor): Promise<Response> {
+  if (actor.kind !== "session") return Response.json({ error: "browser session required" }, { status: 400 })
+  return Response.json({
+    user: { id: actor.userID, email: actor.email },
+    session: { id: actor.sessionID },
+    binding: actor.binding,
+    csrfToken: await sessionCSRFTokenFor(env, actor.sessionID),
+  })
 }
 
 async function workspaceAccessMigrationRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
@@ -186,14 +236,6 @@ async function handleApi(
   url: URL,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  if (!env.API_TOKEN) {
-    return Response.json({ error: "API_TOKEN is not configured" }, { status: 503 })
-  }
-  const authorization = request.headers.get("authorization") ?? ""
-  if (!bearerAuthorized(authorization, env.API_TOKEN)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 })
-  }
-
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
   // Message creation is the cost-driving endpoint; keep it behind the

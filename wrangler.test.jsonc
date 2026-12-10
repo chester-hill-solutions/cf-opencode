@@ -16,7 +16,17 @@
     "IDLE_CLOSE_SECONDS": "300",
     // Existing Slack tests exercise the legacy routing path; strict mode has its own tests.
     "TENANCY_MODE": "legacy",
-    "CODE_CHAT_CHANNEL": "C0000000000"
+    "CODE_CHAT_CHANNEL": "C0000000000",
+    "APP_ORIGIN": "https://app.test",
+    "EMAIL_FROM": "no-reply@test.invalid",
+    "EMAIL_FROM_NAME": "Aboiteau Test",
+    "SIGNUP_ENABLED": "true",
+    // Off by default so unrelated auth tests do not share limiter buckets;
+    // the limiter test turns it on with an env override.
+    "AUTH_LIMITER_ENABLED": "false",
+    "SLACK_CLIENT_ID": "test-slack-client-id",
+    "SLACK_REDIRECT_URI": "https://app.test/api/auth/slack/callback",
+    "SLACK_REDIRECT_ALLOWLIST": ""
   },
   "durable_objects": {
     "bindings": [
@@ -26,12 +36,18 @@
     ]
   },
   "r2_buckets": [{ "binding": "CHECKPOINTS", "bucket_name": "cf-opencode-test" }],
+  "send_email": [{ "name": "EMAIL" }],
   "d1_databases": [{ "binding": "TENANCY", "database_name": "cf-opencode-test-tenancy", "database_id": "00000000-0000-4000-8000-000000000001" }],
   "ratelimits": [
     {
       "name": "API_RATE_LIMIT",
       "namespace_id": "1001",
       "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "AUTH_RATE_LIMIT",
+      "namespace_id": "1002",
+      "simple": { "limit": 30, "period": 60 }
     }
   ],
   "exports": {

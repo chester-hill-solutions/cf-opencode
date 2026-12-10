@@ -1535,3 +1535,129 @@ textarea.question-input {
     flex-direction: column;
   }
 }
+
+/* Auth surfaces: header account control and the standalone auth pages. */
+.account-menu {
+  position: relative;
+}
+.account-menu summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.875rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: var(--radius);
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.account-menu summary::-webkit-details-marker {
+  display: none;
+}
+.account-menu summary:hover {
+  color: var(--primary);
+  background: var(--accent);
+}
+.account-avatar {
+  display: inline-flex;
+  width: 1.75rem;
+  height: 1.75rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font: 700 0.6875rem/1 var(--style-font-mono);
+}
+.account-email {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-menu-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.35rem);
+  z-index: 20;
+  display: grid;
+  gap: 0.15rem;
+  min-width: 13rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: 0 18px 30px -22px rgb(33 39 34 / 0.55);
+}
+.account-menu-panel a,
+.account-menu-panel button {
+  padding: 0.5rem 0.65rem;
+  border: 0;
+  border-radius: calc(var(--radius) - 2px);
+  background: none;
+  color: var(--foreground);
+  font-size: 0.8125rem;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.account-menu-panel a:hover,
+.account-menu-panel button:hover {
+  background: var(--accent);
+}
+.account-menu-email {
+  margin: 0;
+  padding: 0.35rem 0.65rem 0.5rem;
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.auth-page {
+  display: grid;
+  place-items: center;
+  min-height: calc(100dvh - 5.25rem);
+  padding: 3rem var(--page-gutter) 5rem;
+}
+.auth-card {
+  width: min(32rem, 100%);
+  margin-bottom: 0;
+}
+.auth-card h1 {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 750;
+  letter-spacing: -0.03em;
+}
+.auth-status {
+  display: grid;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+.auth-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  margin-top: 1rem;
+}
+.auth-switch button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-decoration: underline;
+  text-underline-offset: 0.3em;
+  cursor: pointer;
+}
+.auth-switch button:hover {
+  color: var(--primary);
+}
+.auth-slack {
+  display: inline-flex;
+  margin-top: 1rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}

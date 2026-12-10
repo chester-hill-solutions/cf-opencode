@@ -6,15 +6,31 @@
  * tokens. It writes identity only; agent configuration stays in Settings.
  */
 
+import { createAuth, type AuthEnv } from "./auth"
+import { defaultAgentID } from "./auth-session"
 import { parseObjectJson } from "./http-json"
 import { logEvent } from "./log"
+import { SLACK_CLIENT_SECRET_KEY } from "./secret-read-policy"
 import { validTenantID, type TenancyDatabase } from "./tenancy"
+import { validDefaultAgentTenantID } from "./tenant-provisioning"
+import { agentSettingsName, type SettingsEnv } from "./vault"
 import { authorizeApiToken, safeDecode } from "./worker-routes"
 
 export interface TenancyAdminEnv {
   TENANCY?: TenancyDatabase
   API_TOKEN?: string
+  /** Agent-scoped Settings DO; the operator vault write needs it. */
+  SETTINGS?: SettingsEnv["SETTINGS"]
+  /** Auth config for the operator password-reset backstop. */
+  BETTER_AUTH_SECRET?: string
+  APP_ORIGIN?: string
 }
+
+/**
+ * Credentials the operator route may write. Deliberately one: adding a name
+ * here is the reviewable act, exactly like READABLE_SECRET_KEYS.
+ */
+const OPERATOR_WRITABLE_SECRET_KEYS: ReadonlySet<string> = new Set([SLACK_CLIENT_SECRET_KEY])
 
 interface TenantRow {
   id: string
@@ -102,7 +118,7 @@ export async function tenancyAdminRoute(
   if (!db) return Response.json({ error: "tenancy database is not configured" }, { status: 503 })
   try {
     return section === "tenants"
-      ? await tenantsRoute(request, db, parts)
+      ? await tenantsRoute(request, env, db, parts)
       : await agentsRoute(request, db, url, parts)
   } catch {
     logEvent("tenancy.admin.failed", { route: parts.slice(1, 3).join("/") })
@@ -110,8 +126,19 @@ export async function tenancyAdminRoute(
   }
 }
 
-async function tenantsRoute(request: Request, db: TenancyDatabase, parts: string[]): Promise<Response> {
-  if (parts.length !== 2) return notFound()
+async function tenantsRoute(
+  request: Request,
+  env: TenancyAdminEnv,
+  db: TenancyDatabase,
+  parts: string[],
+): Promise<Response> {
+  if (parts.length === 2) return tenantsCollectionRoute(request, db)
+  const tenantID = safeDecode(parts[2] ?? "")
+  if (!tenantID || !validTenantID(tenantID)) return badRequest("invalid tenant id")
+  return tenantDetailRoute(request, env, db, { tenantID, suffix: parts.slice(3) })
+}
+
+async function tenantsCollectionRoute(request: Request, db: TenancyDatabase): Promise<Response> {
   if (request.method === "GET") {
     const { results } = await db.prepare(
       "SELECT id, slack_team_id, name, created_at FROM tenants ORDER BY created_at, id",
@@ -122,13 +149,148 @@ async function tenantsRoute(request: Request, db: TenancyDatabase, parts: string
   return methodNotAllowed("GET, POST")
 }
 
+async function tenantDetailRoute(
+  request: Request,
+  env: TenancyAdminEnv,
+  db: TenancyDatabase,
+  target: { tenantID: string; suffix: string[] },
+): Promise<Response> {
+  const { tenantID, suffix } = target
+  if (suffix.length === 1 && suffix[0] === "secrets") return tenantSecretsRoute(request, env, db, tenantID)
+  if (suffix.length === 2 && suffix[0] === "owner" && suffix[1] === "password-reset") {
+    return ownerPasswordResetRoute(request, env, db, tenantID)
+  }
+  return notFound()
+}
+
+/**
+ * POST /api/tenants/:id/secrets - the operator's narrow vault write.
+ *
+ * Only OPERATOR_WRITABLE_SECRET_KEYS may be written, the tenant's default
+ * agent owns the record, and the audit line carries the key name, never the
+ * value. Every other key is refused before any storage is touched.
+ */
+interface OperatorSecretWrite {
+  key: string
+  value: string
+}
+
+/** Validate the one writable key and a bounded value; a Response is the refusal. */
+function operatorSecretInput(body: Record<string, unknown>): OperatorSecretWrite | Response {
+  const { key, value } = body
+  if (typeof key !== "string" || !OPERATOR_WRITABLE_SECRET_KEYS.has(key)) {
+    return Response.json({ error: "secret key is not writable by the operator" }, { status: 403 })
+  }
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
+    return badRequest("value must be a non-empty string of at most 2048 characters")
+  }
+  return { key, value }
+}
+
+async function tenantSecretsRoute(
+  request: Request,
+  env: TenancyAdminEnv,
+  db: TenancyDatabase,
+  tenantID: string,
+): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST")
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return badRequest(parsed.error)
+  const input = operatorSecretInput(parsed.value)
+  if (input instanceof Response) {
+    if (input.status === 403) logEvent("tenancy.admin.secret", { action: "refused", tenantID })
+    return input
+  }
+  const tenant = await db.prepare("SELECT id FROM tenants WHERE id = ?1").bind(tenantID).first<{ id: string }>()
+  if (!tenant) return notFound()
+  const agentID = await defaultAgentID(db, tenantID)
+  if (!agentID) return conflict("tenant has no default agent")
+  const settings = env.SETTINGS
+  if (!settings) return Response.json({ error: "settings storage is not configured" }, { status: 503 })
+  const written = await settings.getByName(agentSettingsName({ tenantID, agentID })).fetch(
+    "https://settings/secrets/put",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  )
+  if (!written.ok) return Response.json({ error: "secret write failed" }, { status: 503 })
+  // Key name only; the value never reaches a log.
+  logEvent("tenancy.admin.secret", { action: "write", tenantID, agentID, key: input.key })
+  return Response.json({ ok: true, key: input.key })
+}
+
+/**
+ * POST /api/tenants/:id/owner/password-reset - the operator backstop.
+ *
+ * Reuses Better Auth's own reset request (single-use token, expiry, session
+ * revocation) with a capturing sender, and returns the token to the bearer
+ * holder instead of depending on mail delivery. The token is not logged.
+ */
+async function ownerPasswordResetRoute(
+  request: Request,
+  env: TenancyAdminEnv,
+  db: TenancyDatabase,
+  tenantID: string,
+): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST")
+  const tenant = await db
+    .prepare("SELECT id, owner_user_id FROM tenants WHERE id = ?1")
+    .bind(tenantID)
+    .first<{ id: string; owner_user_id: string | null }>()
+  if (!tenant) return notFound()
+  if (!tenant.owner_user_id) return conflict("tenant has no owner")
+  const user = await db
+    .prepare('SELECT id, email FROM "user" WHERE id = ?1')
+    .bind(tenant.owner_user_id)
+    .first<{ id: string; email: string }>()
+  if (!user?.email) return notFound()
+  if (!env.BETTER_AUTH_SECRET || !env.APP_ORIGIN) {
+    return Response.json({ error: "auth is not configured" }, { status: 503 })
+  }
+  let resetToken: string | undefined
+  // createAuth reads tenancy, origin and secret here; the Settings binding is
+  // only used by session hooks, which the reset request does not run.
+  const auth = createAuth(
+    { TENANCY: env.TENANCY, APP_ORIGIN: env.APP_ORIGIN, BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET } as AuthEnv,
+    {
+      emailSender: {
+        async send(message) {
+          const link = message.text?.match(/https?:\/\/\S+/)?.[0]
+          if (!link) return
+          try {
+            resetToken = new URL(link).searchParams.get("token") ?? undefined
+          } catch {
+            resetToken = undefined
+          }
+        },
+      },
+    },
+  )
+  await auth.api.requestPasswordReset({ body: { email: user.email } })
+  logEvent("tenancy.admin.password_reset", { action: "request", tenantID })
+  return resetToken ? Response.json({ status: true, resetToken }) : Response.json({ status: true })
+}
+
+/** A tenant id that is valid and leaves room for its derived default agent id. */
+function tenantIDInput(value: unknown): string | Response {
+  if (typeof value !== "string" || !validTenantID(value)) {
+    return badRequest("id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+  }
+  if (!validDefaultAgentTenantID(value)) {
+    return badRequest("id must be at most 56 characters so its default agent id fits")
+  }
+  return value
+}
+
 async function createTenant(request: Request, db: TenancyDatabase): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return badRequest(parsed.error)
-  const { id } = parsed.value
+  const id = tenantIDInput(parsed.value.id)
+  if (id instanceof Response) return id
   const slackTeamID = slackID(parsed.value.slackTeamID)
   const name = text(parsed.value.name)
-  if (typeof id !== "string" || !validTenantID(id)) return badRequest("id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
   if (!slackTeamID) return badRequest("slackTeamID is required")
   if (!name) return badRequest("name is required")
   const existing = await db.prepare(

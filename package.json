@@ -45,12 +45,20 @@
   },
   "dependencies": {
     "@aboiteau/ui": "workspace:*",
+    "@better-auth/drizzle-adapter": "^1.7.26",
+    "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
+    "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
+    "@chester-hill-solutions/auth-d1": "./tools/vendor/chester-hill-solutions-auth-d1-0.11.1.tgz",
     "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.2.0.tgz",
+    "@chester-hill-solutions/telemetry": "./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz",
     "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.7.0.tgz",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@modelcontextprotocol/server": "2.4.0",
     "@opencode/client": "2.4.2",
     "agents": "0.34.1",
+    "better-auth": "1.7.30",
+    "cookie": "^1.0.0",
+    "drizzle-orm": "^0.45.0",
     "react": "19",
     "react-dom": "19",
     "zod": "^4.6.7"
@@ -82,5 +90,10 @@
     "vitest": "^4.1.0",
     "wrangler": "^4.169.0",
     "@opentelemetry/api": "1.10.0"
+  },
+  "overrides": {
+    "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
+    "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
+    "@chester-hill-solutions/telemetry": "./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz"
   }
 }

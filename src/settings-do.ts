@@ -45,6 +45,7 @@ import { decideContainerLease } from "./leases"
 import type { Env } from "./env"
 import { parseCheckCollectorOwner, sameCheckCollectorOwner, type CheckCollectorOwner } from "./workspace-check-collector"
 import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
+import { authBindingRouteOrDefault } from "./auth-session"
 import {
   operatorCoverageKey,
   hashOperatorQuiescence,
@@ -363,10 +364,7 @@ export class Settings extends DurableObject<Env> {
     if (url.pathname === "/conversations" && request.method === "POST") {
       const body = (await request.json()) as { key?: string }
       if (!body.key) return Response.json({ error: "key is required" }, { status: 400 })
-      await this.ctx.storage.put(`conversation:${body.key}`, {
-        key: body.key,
-        lastSeenAt: Date.now(),
-      })
+      await this.ctx.storage.put(`conversation:${body.key}`, { key: body.key, lastSeenAt: Date.now() })
       return Response.json({ ok: true })
     }
 
@@ -434,7 +432,9 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ valid: typeof expires === "number" && expires > Date.now() })
     }
 
-    return new Response("not found", { status: 404 })
+    // Prefix route: the exact-path table above never claims this surface, so
+    // it runs last; the helper supplies the 404 without another branch.
+    return authBindingRouteOrDefault(this.ctx.storage, request, url, new Response("not found", { status: 404 }))
   }
 
   async current(): Promise<HarnessSettings> {

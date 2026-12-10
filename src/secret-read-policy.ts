@@ -13,8 +13,11 @@
  */
 import { GITHUB_TOKEN_KEY } from "./vault"
 
+/** Slack OAuth client secret; the only Slack credential readable by name. */
+export const SLACK_CLIENT_SECRET_KEY = "slack.client_secret"
+
 /** Credential names the Settings DO will decrypt. Nothing else. */
-export const READABLE_SECRET_KEYS: ReadonlySet<string> = new Set([GITHUB_TOKEN_KEY])
+export const READABLE_SECRET_KEYS: ReadonlySet<string> = new Set([GITHUB_TOKEN_KEY, SLACK_CLIENT_SECRET_KEY])
 
 /** Longest key name the harness will consider. Names are hand-written, not generated. */
 const MAX_KEY_LENGTH = 256

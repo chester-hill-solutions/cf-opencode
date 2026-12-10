@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef } from "react"
 import { validateSettings, type HarnessSettings } from "../../src/settings"
 import type { ModelOption } from "../../src/models"
-import { readToken } from "../shared/api"
+import { ApiError, api } from "../shared/api"
 import {
   DEFAULT_MODEL,
   initialSettingsState,
@@ -17,8 +17,6 @@ import {
 } from "./machine"
 
 export type { PermissionKind, SettingsDraft } from "./machine"
-
-const TOKEN_KEY = "cfopencode.token"
 
 export const ruleLines = (value: string) =>
   value
@@ -57,37 +55,32 @@ function isSettings(value: unknown): value is HarnessSettings {
   )
 }
 
-async function request<T>(token: string, path: string, body?: unknown): Promise<T> {
-  let response: Response
+/**
+ * The web surface holds no credential of its own: the session cookie
+ * authorizes these requests, so the shared client's token argument stays empty.
+ */
+async function request<T>(path: string, body?: unknown): Promise<T> {
   try {
-    response = await fetch(path, {
-      method: body ? "PUT" : "GET",
-      headers: {
-        authorization: "Bearer " + token,
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      ...(body ? { body: JSON.stringify(body) } : {}),
+    return await api<T>("", path, {
+      ...(body === undefined ? {} : { method: "PUT", body }),
       signal: AbortSignal.timeout(15000),
     })
-  } catch {
-    throw new SettingsRequestError(
-      "Couldn’t reach Aboiteau. Check your connection and try again. Your changes are still here.",
-      true
-    )
-  }
-  const payload = await response.json().catch(() => null)
-  if (!response.ok) {
-    if (response.status === 401)
+  } catch (cause) {
+    if (cause instanceof ApiError) {
       throw new SettingsRequestError(
-        "Your session expired or the API token was rejected. Paste a valid token and load settings again."
+        cause.status === 401 ? "Your session expired. Sign in again to load settings." : cause.message
       )
+    }
+    const offline = cause instanceof Error && /reach Aboiteau/.test(cause.message)
     throw new SettingsRequestError(
-      payload?.error ?? "The request failed (" + response.status + "). Try again."
+      offline
+        ? "Couldn’t reach Aboiteau. Check your connection and try again. Your changes are still here."
+        : cause instanceof Error
+          ? cause.message
+          : "The request failed. Try again.",
+      offline
     )
   }
-  if (!payload)
-    throw new SettingsRequestError("The server returned an unreadable response. Try again.")
-  return payload as T
 }
 
 /**
@@ -99,11 +92,17 @@ function branchForDraft(draft: SettingsDraft, saved: HarnessSettings | null): st
   return draft.workspaceBranch.trim()
 }
 
-export function useSettings() {
-  const [state, dispatch] = useReducer(reduceSettings, readToken(), initialSettingsState)
+/**
+ * The settings machine still names one string "token". The web app has no
+ * credential, so a fixed in-memory marker keeps its loaded/unchanged
+ * selectors meaningful without ever holding a secret.
+ */
+const SESSION_MARKER = "session"
+
+export function useSettings(enabled = false) {
+  const [state, dispatch] = useReducer(reduceSettings, SESSION_MARKER, initialSettingsState)
   const busy = useRef(false)
   const {
-    token,
     draft,
     saved,
     models,
@@ -120,10 +119,6 @@ export function useSettings() {
   const tokenChanged = isTokenChanged(state)
   const presentation = settingsPresentation(state)
 
-  function setToken(value: string) {
-    dispatch({ type: "token", token: value })
-  }
-
   function update<K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) {
     dispatch({
       type: "patch-draft",
@@ -132,14 +127,13 @@ export function useSettings() {
   }
 
   async function load() {
-    if (busy.current || dirty || !token.trim()) return
+    if (busy.current || dirty) return
     busy.current = true
     dispatch({ type: "load-start" })
-    const currentToken = token.trim()
     try {
       const [settingsResult, catalogueResult] = await Promise.allSettled([
-        request<HarnessSettings>(currentToken, "/api/settings"),
-        request<{ models: ModelOption[]; recommended: string }>(currentToken, "/api/models"),
+        request<HarnessSettings>("/api/settings"),
+        request<{ models: ModelOption[]; recommended: string }>("/api/models"),
       ])
       if (settingsResult.status === "rejected") throw settingsResult.reason
       const settings = settingsResult.value
@@ -160,13 +154,8 @@ export function useSettings() {
         settings,
         models: catalogue.models,
         recommended: catalogue.recommended,
-        token: currentToken,
+        token: SESSION_MARKER,
       })
-      try {
-        localStorage.setItem(TOKEN_KEY, currentToken)
-      } catch {
-        dispatch({ type: "storage-unavailable" })
-      }
     } catch (cause) {
       const failure: SettingsError = {
         scope: "load",
@@ -206,17 +195,12 @@ export function useSettings() {
     busy.current = true
     dispatch({ type: "save-start" })
     try {
-      const settings = await request<HarnessSettings>(token.trim(), "/api/settings", payload)
+      const settings = await request<HarnessSettings>("/api/settings", payload)
       if (!isSettings(settings))
         throw new SettingsRequestError(
           "The save response could not be read. Reload settings to check the saved values."
         )
-      dispatch({ type: "save-success", settings, token: token.trim() })
-      try {
-        localStorage.setItem(TOKEN_KEY, token.trim())
-      } catch {
-        dispatch({ type: "storage-unavailable" })
-      }
+      dispatch({ type: "save-success", settings, token: SESSION_MARKER })
     } catch (cause) {
       const failure: SettingsError = {
         scope: "save",
@@ -232,9 +216,10 @@ export function useSettings() {
     }
   }
 
+  // The page decides when a session exists; only then is there anything to load.
   useEffect(() => {
-    if (token) void load()
-  }, [])
+    if (enabled) void load()
+  }, [enabled])
 
   useEffect(() => {
     if (!dirty) return
@@ -244,8 +229,6 @@ export function useSettings() {
   }, [dirty])
 
   return {
-    token,
-    setToken,
     draft,
     update,
     saved,

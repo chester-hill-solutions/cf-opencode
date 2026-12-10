@@ -23,7 +23,21 @@
     // Strict once TENANCY is bound; the switch documents the cutover state.
     "TENANCY_MODE": "strict",
     // #code-chat in teamnatelib; automation comments and sweep reports land here.
-    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG"
+    "CODE_CHAT_CHANNEL": "C0CFT4X2NQG",
+    // Auth origin and email identity. BETTER_AUTH_SECRET is a secret, not a var.
+    "APP_ORIGIN": "https://cf-opencode.chester-hill-solutions.workers.dev",
+    "EMAIL_FROM": "no-reply@chester-hill.solutions",
+    "EMAIL_FROM_NAME": "Aboiteau",
+    // Public sign-up kill switch; exactly "false" disables it.
+    "SIGNUP_ENABLED": "true",
+    // Better Auth's in-isolate limiter; AUTH_RATE_LIMIT is the durable bound.
+    "AUTH_LIMITER_ENABLED": "true",
+    // Slack sign-in (AUTH-3): the client id is public; the secret is a vault record.
+    "SLACK_CLIENT_ID": "",
+    // Must equal <APP_ORIGIN>/api/auth/slack/callback and match the Slack app.
+    "SLACK_REDIRECT_URI": "https://cf-opencode.chester-hill-solutions.workers.dev/api/auth/slack/callback",
+    // Extra allowed redirect URIs, comma separated; empty allows only the one above.
+    "SLACK_REDIRECT_ALLOWLIST": ""
   },
   "containers": [
     {
@@ -50,6 +64,7 @@
     "code_update_strategy": { "mode": "immediate" }
   },
   "r2_buckets": [{ "binding": "CHECKPOINTS", "bucket_name": "cf-opencode-checkpoints" }],
+  "send_email": [{ "name": "EMAIL" }],
   "d1_databases": [
     { "binding": "TENANCY", "database_name": "cf-opencode-tenancy", "database_id": "7023d3e6-4a0d-4329-9bf9-c406f8d84fd2" }
   ],
@@ -58,6 +73,11 @@
       "name": "API_RATE_LIMIT",
       "namespace_id": "1001",
       "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "AUTH_RATE_LIMIT",
+      "namespace_id": "1002",
+      "simple": { "limit": 30, "period": 60 }
     }
   ],
   "exports": {

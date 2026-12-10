@@ -15,7 +15,8 @@ import {
   type StatusTone,
 } from "@aboiteau/ui"
 import { SiteHeader } from "../shared/site-header"
-import { TokenForm } from "../shared/token-form"
+import { AuthForm } from "../shared/token-form"
+import { useSession } from "../shared/session"
 import { useOnboarding } from "./use-onboarding"
 
 const steps = [
@@ -24,6 +25,12 @@ const steps = [
   { number: "03", title: "Repository & model", accent: "yellow" },
   { number: "04", title: "Finish", accent: "pink" },
 ] as const
+
+/** GitHub step status; a connected account shows its login. */
+function githubStatus(connected: boolean, login: string | undefined): { label: string; tone: StatusTone } {
+  if (!connected) return { label: "Optional for public repos", tone: "neutral" }
+  return { label: `Connected${login ? " · " + login : ""}`, tone: "success" }
+}
 
 function Step({
   number,
@@ -114,7 +121,8 @@ function OAuthPanel({ s }: { s: ReturnType<typeof useOnboarding> }) {
 }
 
 export function OnboardingApp() {
-  const s = useOnboarding()
+  const session = useSession()
+  const s = useOnboarding(session.status === "signed-in")
   const canOAuth = s.integration?.methods?.some((method) => method.type === "oauth")
   const canKey = s.integration?.methods?.some((method) => method.type === "key")
   const githubConnected = !!s.status?.secrets.github
@@ -151,20 +159,12 @@ export function OnboardingApp() {
             </p>
           )}
         </div>
-        {!s.authenticated ? (
-          <section className="settings-section token-section" aria-labelledby="connect-heading">
-            <h2 id="connect-heading">Sign in to your deployment</h2>
-            <p className="section-description">
-              Enter your deployment’s API token to load its existing connections and settings.
-            </p>
-            <TokenForm
-              token={s.token}
-              setToken={s.setToken}
-              connect={() => void s.connect()}
-              pending={s.pending}
-              label="Continue setup"
-            />
-          </section>
+        {session.status !== "signed-in" ? (
+          <AuthForm />
+        ) : !s.authenticated ? (
+          <p className="setup-operation" role="status">
+            Loading your deployment…
+          </p>
         ) : (
           <>
             <nav className="heading-spectrum setup-progress" aria-label="Setup steps">
@@ -293,14 +293,7 @@ export function OnboardingApp() {
                 accent="vermilion"
                 title="Connect GitHub"
                 description="Connect an account for private repositories. Public repositories can skip this step."
-                status={
-                  githubConnected
-                    ? {
-                        label: `Connected${s.status?.onboarding.githubLogin ? " · " + s.status.onboarding.githubLogin : ""}`,
-                        tone: "success",
-                      }
-                    : { label: "Optional for public repos", tone: "neutral" }
-                }
+                status={githubStatus(githubConnected, s.status?.onboarding.githubLogin)}
               >
                 <div className="setup-actions">
                   <Button

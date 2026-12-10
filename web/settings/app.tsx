@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 import {
   Button,
   Checkbox,
@@ -14,6 +14,8 @@ import {
 } from "@aboiteau/ui"
 import { useSettings, ruleLines, type PermissionKind } from "./use-settings"
 import { SiteHeader } from "../shared/site-header"
+import { useSession, type SessionState } from "../shared/session"
+import { AuthForm } from "../shared/token-form"
 
 type SettingsState = ReturnType<typeof useSettings>
 
@@ -75,22 +77,14 @@ function Section({
   )
 }
 
-function AccountStrip({
-  state,
-  tokenFormOpen,
-  onToggleTokenForm,
-}: {
-  state: SettingsState
-  tokenFormOpen: boolean
-  onToggleTokenForm(): void
-}) {
+function AccountStrip({ state, session }: { state: SettingsState; session: SessionState }) {
   const { label: status, tone } = state.presentation
   return (
     <>
       <dl className="inspection-grid">
         <div>
           <dt>Account</dt>
-          <dd>{state.authenticated ? "Signed in with an API token" : "Not signed in"}</dd>
+          <dd>{session.status === "signed-in" ? session.session.user.email : "Not signed in"}</dd>
         </div>
         <div>
           <dt>Agent</dt>
@@ -99,74 +93,8 @@ function AccountStrip({
       </dl>
       <div className="setup-actions">
         <Status tone={tone}>{status}</Status>
-        <Button
-          variant="outline"
-          aria-expanded={tokenFormOpen}
-          aria-controls="token-form"
-          onPress={onToggleTokenForm}
-        >
-          {tokenFormOpen ? "Hide token form" : "Use an API token"}
-        </Button>
       </div>
     </>
-  )
-}
-
-function TokenFallback({ state }: { state: SettingsState }) {
-  const { pending } = state
-  const loadError = state.error?.scope === "load" ? state.error.message : undefined
-  return (
-    <div id="token-form">
-      <form
-        className="connect-row"
-        aria-busy={pending}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void state.load()
-        }}
-      >
-        <Field>
-          <FieldLabel htmlFor="token">API token</FieldLabel>
-          <Input
-            id="token"
-            name="token"
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            value={state.token}
-            onChange={(event) => state.setToken(event.target.value)}
-            disabled={pending || state.dirty}
-            aria-invalid={!!loadError}
-            aria-describedby={loadError ? "token-description token-error" : "token-description"}
-          />
-          {loadError && (
-            <FieldError id="token-error" role="alert">
-              {loadError}
-            </FieldError>
-          )}
-        </Field>
-        <Button
-          id="load"
-          type="submit"
-          variant="outline"
-          pending={state.status === "loading"}
-          pendingLabel="Loading…"
-          isDisabled={pending || state.dirty || !state.token.trim()}
-        >
-          Load settings
-        </Button>
-      </form>
-      <p className="connection-note" id="token-description">
-        Your token is remembered in this browser after a successful connection. Use a trusted
-        device.
-        {state.dirty ? " Save your changes before loading settings again." : ""}
-      </p>
-      {!state.storageAvailable && (
-        <p className="connection-note">
-          Browser storage is unavailable. You’ll need to enter your token again next time.
-        </p>
-      )}
-    </div>
   )
 }
 
@@ -204,36 +132,59 @@ function SaveFooter({ state }: { state: SettingsState }) {
   )
 }
 
+/** The settings page frame: one heading treatment for both surfaces. */
+function SettingsMain({
+  lead,
+  headingExtra,
+  children,
+}: {
+  lead: string
+  headingExtra?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <main className="settings-main" id="main">
+      <div className="page-heading">
+        <p className="eyebrow">Your agent. Your rules.</p>
+        <h1>Settings</h1>
+        <p className="lead">{lead}</p>
+        {headingExtra}
+      </div>
+      {children}
+    </main>
+  )
+}
+
+/** Signed-out settings surface: the page's shell plus the browser sign-in form. */
+function SignedOutSettings() {
+  return (
+    <>
+      <SiteHeader page="settings" />
+      <div className="app-layout">
+        <SettingsMain lead="Sign in to choose how your agent works.">
+          <AuthForm />
+        </SettingsMain>
+      </div>
+    </>
+  )
+}
+
 export function SettingsApp() {
-  const state = useSettings()
+  const session = useSession()
+  const state = useSettings(session.status === "signed-in")
   const { draft, update, pending } = state
   const [customSelected, setCustomSelected] = useState(false)
-  const [tokenFormRequested, setTokenFormRequested] = useState<boolean | null>(null)
+  if (session.status !== "signed-in") return <SignedOutSettings />
   const knownModel = state.models.some((model) => model.ref === draft.model)
   const custom = customSelected || !knownModel
   const disabled = !state.authenticated || pending || state.tokenChanged
   const groups = [...new Set(state.models.map((model) => model.providerID))]
   const recommended = state.models.find((model) => model.ref === state.recommended)
   const repositorySet = draft.workspaceRepo.trim().length > 0
-  const loadError = state.error?.scope === "load" ? state.error.message : undefined
-  const tokenFormOpen = tokenFormRequested ?? (!state.loaded || !!loadError)
   const fieldError = (name: string) =>
     state.error?.scope === "save" && state.error.message.startsWith(name)
       ? state.error.message
       : undefined
-
-  /**
-   * @effect Keep the fallback token form in step with the connection: open it when a
-   *   load fails, close it once settings have loaded.
-   * @effect-deps state.loaded, state.error
-   * @effect-side-effects None; it only toggles the fallback form's visibility.
-   * @effect-why-not-loader The loaded and error flags arrive asynchronously from the
-   *   settings request, after the click that started it.
-   */
-  useEffect(() => {
-    if (state.error?.scope === "load") setTokenFormRequested(true)
-    else if (state.loaded) setTokenFormRequested(false)
-  }, [state.loaded, state.error])
 
   return (
     <>
@@ -256,11 +207,9 @@ export function SettingsApp() {
             Aboiteau UI kit <span aria-hidden="true">↗</span>
           </a>
         </nav>
-        <main className="settings-main" id="main">
-          <div className="page-heading">
-            <p className="eyebrow">Your agent. Your rules.</p>
-            <h1>Settings</h1>
-            <p className="lead">Choose how your agent works.</p>
+        <SettingsMain
+          lead="Choose how your agent works."
+          headingExtra={
             <nav
               className="heading-spectrum min-[52rem]:hidden!"
               aria-label="Jump to a settings section"
@@ -274,7 +223,8 @@ export function SettingsApp() {
                 </a>
               ))}
             </nav>
-          </div>
+          }
+        >
           <Section
             id="connection"
             accent="ultramarine"
@@ -282,12 +232,7 @@ export function SettingsApp() {
             title="Account & agent"
             description="Your deployment sign-in and the agent these settings configure."
           >
-            <AccountStrip
-              state={state}
-              tokenFormOpen={tokenFormOpen}
-              onToggleTokenForm={() => setTokenFormRequested(!tokenFormOpen)}
-            />
-            {tokenFormOpen && <TokenFallback state={state} />}
+            <AccountStrip state={state} session={session} />
           </Section>
           <form
             id="settings"
@@ -556,7 +501,7 @@ export function SettingsApp() {
               </Section>
             </fieldset>
           </form>
-        </main>
+        </SettingsMain>
       </div>
       {state.loaded && <SaveFooter state={state} />}
     </>
