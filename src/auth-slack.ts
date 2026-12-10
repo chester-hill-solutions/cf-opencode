@@ -21,7 +21,7 @@ import { defaultAgentID, writeAuthBinding } from "./auth-session"
 import { constantTimeEqual } from "./control-auth"
 import type { Env } from "./env"
 import { logEvent } from "./log"
-import { legacySettings } from "./vault"
+import { conversationSettings } from "./vault"
 
 /** Slack sign-in configuration; extra vars are optional so the route is inert without them. */
 export interface SlackAuthEnv extends Env {
@@ -102,10 +102,17 @@ export function allowedRedirect(config: SlackAuthConfig, requested: string): str
 /**
  * Read the Slack client secret from the deployment vault. Any absent,
  * unreadable or refused record is the same answer: not configured, stay inert.
+ *
+ * This is a pre-tenant read by necessity: the client secret is Slack app
+ * configuration needed to exchange the callback code, and the Slack team -
+ * the only thing that can name a tenant and its default agent - is learned
+ * from that exchange. `onboarding` is the sanctioned pre-tenant Settings
+ * surface (src/vault.ts); once the team resolves, the session binding
+ * addresses that tenant's default agent instead.
  */
 export async function readSlackClientSecret(env: SlackAuthEnv): Promise<string | undefined> {
   try {
-    const response = await legacySettings(env).fetch("https://settings/secrets/get", {
+    const response = await conversationSettings(env, "onboarding").fetch("https://settings/secrets/get", {
       method: "POST",
       body: JSON.stringify({ key: SLACK_CLIENT_SECRET_KEY }),
     })
