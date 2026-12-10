@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useReducer, useRef, useState } from "react"
 import {
   Alert,
   AlertDescription,
@@ -11,10 +11,10 @@ import {
   Status,
 } from "@aboiteau/ui"
 import { SiteHeader } from "../shared/site-header"
-import { TokenForm } from "../shared/token-form"
-import { TOKEN_KEY, readToken, rememberToken } from "../shared/api"
+import { AuthForm } from "../shared/token-form"
+import { signOut, useSession } from "../shared/session"
 import { readWorkTurnLink } from "../../src/work-turn-link"
-import { loadOverview, type Overview } from "./data"
+import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
 import { WorkPanel } from "./work-panel"
 import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
@@ -22,7 +22,36 @@ import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from ".
 type LoadState =
   | { kind: "empty" }
   | { kind: "loading" }
-  | { kind: "loaded"; token: string; data: Overview; at: number }
+  | { kind: "loaded"; data: Overview; at: number }
+
+type LoadEvent =
+  | { type: "start" }
+  | { type: "loaded"; data: Overview; at: number }
+  | { type: "reset" }
+  | { type: "accepted"; key: string; at: number }
+
+const initialLoadState: LoadState = { kind: "empty" }
+
+/** Explicit load transitions; a 401 reset and an accepted turn both land here. */
+function reduceLoad(state: LoadState, event: LoadEvent): LoadState {
+  switch (event.type) {
+    case "start":
+      return { kind: "loading" }
+    case "loaded":
+      return { kind: "loaded", data: event.data, at: event.at }
+    case "reset":
+      return { kind: "empty" }
+    case "accepted": {
+      if (state.kind !== "loaded" || state.data.conversations.kind !== "ready") return state
+      const previous = state.data.conversations
+      const data = [
+        { key: event.key, lastSeenAt: event.at },
+        ...previous.data.filter((item) => item.key !== event.key),
+      ]
+      return { ...state, data: { ...state.data, conversations: { ...previous, data } } }
+    }
+  }
+}
 type Selection = { key: string; fresh: boolean; turnID?: string }
 type Recovery = { scope: string | null; entries: WorkSubmission[] }
 const emptyRecovery: Recovery = { scope: null, entries: [] }
@@ -50,20 +79,12 @@ function pressTarget(event: { target: Element }): Element {
   return event.target
 }
 
-function storageNoteFor(credential: string): string {
-  return rememberToken(credential)
-    ? ""
-    : "Browser storage is unavailable. Enter your token again next time."
-}
-
 function rejectedToken(message: string): boolean {
   return /token (?:was )?rejected|unauthori[sz]ed|401/i.test(message)
 }
 
 function connectionMessage(message: string): string {
-  return rejectedToken(message)
-    ? "Your session expired or the API token was rejected. Paste a valid token and reconnect."
-    : message
+  return rejectedToken(message) ? "Your session expired. Sign in again." : message
 }
 
 function RecoverRequests({
@@ -77,21 +98,21 @@ function RecoverRequests({
 }
 
 function ConnectedRow({
-  data, pending, checkedAt, storageNote, onRefresh, onDisconnect,
+  data, email, pending, checkedAt, onRefresh, onSignOut,
 }: {
   data: Overview
+  email: string
   pending: boolean
   checkedAt: number | null
-  storageNote: string
   onRefresh(): void
-  onDisconnect(): void
+  onSignOut(): void
 }) {
   return (
     <section className="settings-section token-section" aria-labelledby="workspace-connect">
       <div className="section-heading">
         <div>
           <h2 id="workspace-connect">Account</h2>
-          <p>Signed in with the API token saved in this browser.</p>
+          <p>Signed in as {email}.</p>
         </div>
       </div>
       <div className="overview-status" role="status">
@@ -104,57 +125,10 @@ function ConnectedRow({
         <Button variant="outline" onPress={onRefresh} isDisabled={pending}>
           Refresh
         </Button>
-        <Button variant="ghost" onPress={onDisconnect}>
-          Disconnect
+        <Button variant="ghost" onPress={onSignOut}>
+          Sign out
         </Button>
       </div>
-      {storageNote && (
-        <p role="status" className="connection-note">
-          {storageNote}
-        </p>
-      )}
-    </section>
-  )
-}
-
-function SignInForm({
-  token, setToken, pending, authFailed, storageNote, onConnect,
-}: {
-  token: string
-  setToken(value: string): void
-  pending: boolean
-  authFailed: boolean
-  storageNote: string
-  onConnect(): void
-}) {
-  return (
-    <section className="settings-section token-section" aria-labelledby="workspace-connect">
-      <div className="section-heading">
-        <div>
-          <h2 id="workspace-connect">Sign in</h2>
-          <p>Use the same API token as setup and settings.</p>
-        </div>
-      </div>
-      {authFailed && (
-        <Alert variant="destructive" role="alert" className="connection-feedback">
-          <AlertTitle>Session expired</AlertTitle>
-          <AlertDescription>
-            Your session expired or the API token was rejected. Paste a valid token and reconnect.
-          </AlertDescription>
-        </Alert>
-      )}
-      <TokenForm
-        token={token}
-        setToken={setToken}
-        pending={pending}
-        connect={onConnect}
-        label={authFailed ? "Reconnect" : "Connect"}
-      />
-      {storageNote && (
-        <p role="status" className="connection-note">
-          {storageNote}
-        </p>
-      )}
     </section>
   )
 }
@@ -229,26 +203,129 @@ function OverviewStatus({ pending, data }: { pending: boolean; data: Overview | 
   return <Status tone="error">Connection unavailable</Status>
 }
 
+function ConversationList({
+  conversations,
+  filter,
+  onFilter,
+  onOpen,
+}: {
+  conversations: Conversation[]
+  filter: string
+  onFilter(value: string): void
+  onOpen(key: string, fresh: boolean, target: Element): void
+}) {
+  if (!conversations.length) {
+    return (
+      <div className="empty-panel">
+        <h3>No conversations yet</h3>
+        <p>Start a conversation here. Slack and API conversations also appear here.</p>
+        <Button
+          variant="outline"
+          onPress={(event) => onOpen(`work-${crypto.randomUUID()}`, true, pressTarget(event))}
+        >
+          Start a conversation
+        </Button>
+      </div>
+    )
+  }
+  const matches = (item: Conversation) => item.key.toLowerCase().includes(filter.toLowerCase())
+  return (
+    <>
+      <Field className="conversation-filter">
+        <FieldLabel htmlFor="conversation-filter">Find a conversation</FieldLabel>
+        <Input
+          id="conversation-filter"
+          type="search"
+          value={filter}
+          onChange={(event) => onFilter(event.target.value)}
+          placeholder="Filter by conversation key"
+        />
+      </Field>
+      <ul className="conversation-list">
+        {conversations.filter(matches).map((item) => (
+          <li key={item.key}>
+            <div>
+              <strong>{item.key}</strong>
+              <span>Last API activity {dateTime(item.lastSeenAt)}</span>
+            </div>
+            <Button
+              variant="outline"
+              onPress={(event) => onOpen(item.key, false, pressTarget(event))}
+              aria-label={`Open conversation ${item.key}`}
+            >
+              Open
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {!conversations.some(matches) && (
+        <p className="empty-panel" role="status">
+          No conversations match “{filter}”. Clear the search to see all conversations.
+        </p>
+      )}
+      <p className="connection-note">
+        Open a conversation to see its queue, recent turns, and retained replies.
+      </p>
+    </>
+  )
+}
+
+function ConversationsSection({
+  data,
+  conversations,
+  filter,
+  onFilter,
+  onOpen,
+}: {
+  data: Overview
+  conversations: Conversation[] | null
+  filter: string
+  onFilter(value: string): void
+  onOpen(key: string, fresh: boolean, target: Element): void
+}) {
+  return (
+    <section className="overview-section" aria-labelledby="conversations-heading">
+      <div className="overview-section-heading">
+        <div>
+          <h2 id="conversations-heading">Conversations</h2>
+        </div>
+        {conversations && <Status>{conversations.length} known</Status>}
+      </div>
+      {data.conversations.kind === "error" ? (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>Conversations unavailable</AlertTitle>
+          <AlertDescription>{connectionMessage(data.conversations.message)}</AlertDescription>
+        </Alert>
+      ) : conversations ? (
+        <ConversationList
+          conversations={conversations}
+          filter={filter}
+          onFilter={onFilter}
+          onOpen={onOpen}
+        />
+      ) : null}
+    </section>
+  )
+}
+
 export function WorkspaceApp() {
-  const [token, setToken] = useState(readToken)
-  const [state, setState] = useState<LoadState>({ kind: "empty" })
+  const { refresh, ...session } = useSession()
+  const userID = session.status === "signed-in" ? session.session.user.id : ""
+  const [state, dispatchLoad] = useReducer(reduceLoad, initialLoadState)
   const [refreshing, setRefreshing] = useState(false)
   const [selection, select] = useState<Selection | null>(null)
   const [recovery, setRecovery] = useState<Recovery>(emptyRecovery)
   const [filter, setFilter] = useState("")
-  const [storageNote, setStorageNote] = useState("")
   const request = useRef<AbortController | null>(null)
   const opener = useRef<HTMLElement | null>(null)
   const restoredScope = useRef<string | null>(null)
   // The last successful overview survives a refresh so the connection row does
-  // not collapse back into the token form while the next request is in flight.
-  const lastLoaded = useRef<{ token: string; data: Overview; at: number } | null>(null)
-  // An aborted load can leave the last state at "loading"; without a token
-  // there is nothing pending, and the next token edit resets the state.
-  const pending = token.trim() !== "" && (state.kind === "loading" || refreshing)
-  const latest = state.kind === "loaded" ? { token: state.token, data: state.data, at: state.at } : lastLoaded.current
-  const data = latest && latest.token === token.trim() ? latest.data : null
-  const checkedAt = latest && latest.token === token.trim() ? latest.at : null
+  // not collapse back into its loading state while the next request is in flight.
+  const lastLoaded = useRef<{ data: Overview; at: number } | null>(null)
+  const pending = state.kind === "loading" || refreshing
+  const latest = state.kind === "loaded" ? { data: state.data, at: state.at } : lastLoaded.current
+  const data = latest?.data ?? null
+  const checkedAt = latest?.at ?? null
   const conversations = data?.conversations.kind === "ready" ? data.conversations.data : null
   const bothFailed = data?.conversations.kind === "error" && data?.usage.kind === "error"
   const authFailed = !!data && [data.conversations, data.usage].some(
@@ -256,26 +333,20 @@ export function WorkspaceApp() {
   )
   const connected = !!data && !authFailed
 
-  const load = useCallback(async (value: string) => {
-    const credential = value.trim()
-    if (!credential) return
+  const load = useCallback(async () => {
+    if (!userID) return
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
-    if (lastLoaded.current?.token === credential) setRefreshing(true)
-    else setState({ kind: "loading" })
+    if (lastLoaded.current) setRefreshing(true)
+    else dispatchLoad({ type: "start" })
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
     try {
-      const [next, scope] = await Promise.all([loadOverview(credential, signal), workSubmissionScope(credential)])
+      const [next, scope] = await Promise.all([loadOverview("", signal), workSubmissionScope(userID)])
       if (controller.signal.aborted) return
       const at = Date.now()
-      lastLoaded.current = { token: credential, data: next, at }
-      setState({
-        kind: "loaded",
-        token: credential,
-        data: next,
-        at,
-      })
+      lastLoaded.current = { data: next, at }
+      dispatchLoad({ type: "loaded", data: next, at })
       if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
       const entries = readWorkSubmissions(scope)
       setRecovery({ scope, entries })
@@ -283,21 +354,13 @@ export function WorkspaceApp() {
         restoredScope.current = scope
         select(current => current ?? restoredSelection(entries))
       }
-      setStorageNote(storageNoteFor(credential))
     } finally {
       if (request.current === controller) setRefreshing(false)
     }
-  }, [])
+  }, [userID])
 
   function recordAccepted(key: string) {
-    const lastSeenAt = Date.now()
-    setState((current) => {
-      if (current.kind !== "loaded" || current.token !== token.trim()) return current
-      const previous = current.data.conversations
-      if (previous.kind !== "ready") return current
-      const data = [{ key, lastSeenAt }, ...previous.data.filter((item) => item.key !== key)]
-      return { ...current, data: { ...current.data, conversations: { ...previous, data } } }
-    })
+    dispatchLoad({ type: "accepted", key, at: Date.now() })
   }
 
   function openConversation(key: string, fresh: boolean, target: Element) {
@@ -314,16 +377,11 @@ export function WorkspaceApp() {
     request.current?.abort()
     lastLoaded.current = null
     setRefreshing(false)
-    setToken("")
+    dispatchLoad({ type: "reset" })
     restoredScope.current = null
     setRecovery(emptyRecovery)
     select(null)
-    try {
-      localStorage.removeItem(TOKEN_KEY)
-    } catch {
-      /* Browser storage is optional. */
-    }
-    setStorageNote("Disconnected. The saved API token was removed from this browser.")
+    void signOut().catch(() => refresh(true))
   }
 
   const recoveryScope = recovery.scope
@@ -332,16 +390,22 @@ export function WorkspaceApp() {
   }
 
   /**
-   * @effect Reconnect with a token already stored in this browser.
-   * @effect-deps load
-   * @effect-side-effects Read browser storage and abort the overview request on unmount.
-   * @effect-why-not-loader The saved token is available only in the browser.
+   * @effect Load the overview once the server says this browser has a session.
+   * @effect-deps load, session.status
+   * @effect-side-effects Abort the overview request on unmount or sign-out.
+   * @effect-why-not-loader The session arrives asynchronously from /api/session.
    */
   useEffect(() => {
-    const value = readToken()
-    if (value) void load(value)
+    if (session.status === "signed-in") {
+      void load()
+    } else {
+      lastLoaded.current = null
+      dispatchLoad({ type: "reset" })
+      setRecovery(emptyRecovery)
+      select(null)
+    }
     return () => request.current?.abort()
-  }, [load])
+  }, [load, session.status])
 
   return (
     <>
@@ -353,33 +417,39 @@ export function WorkspaceApp() {
             Start agent work, return to a conversation, and review its replies.
           </p>
         </div>
-        {connected && data ? (
+        {session.status !== "signed-in" ? (
+          <AuthForm />
+        ) : connected && data ? (
           <ConnectedRow
             data={data}
+            email={session.session.user.email}
             pending={pending}
             checkedAt={checkedAt}
-            storageNote={storageNote}
-            onRefresh={() => void load(token)}
-            onDisconnect={disconnect}
+            onRefresh={() => void load()}
+            onSignOut={disconnect}
           />
         ) : (
-          <SignInForm
-            token={token}
-            setToken={(value) => {
-              request.current?.abort()
-              lastLoaded.current = null
-              setRefreshing(false)
-              setToken(value)
-              setState({ kind: "empty" })
-              restoredScope.current = null
-              setRecovery(emptyRecovery)
-              select(null)
-            }}
-            pending={pending}
-            authFailed={authFailed}
-            storageNote={storageNote}
-            onConnect={() => void load(token)}
-          />
+          <section className="settings-section token-section" aria-labelledby="workspace-connect">
+            <div className="section-heading">
+              <div>
+                <h2 id="workspace-connect">Workspace</h2>
+                <p>
+                  {pending
+                    ? "Loading your workspace…"
+                    : authFailed
+                      ? "Your session expired. Sign in again."
+                      : "Preparing your workspace…"}
+                </p>
+              </div>
+            </div>
+            {!pending && (
+              <div className="setup-actions">
+                <Button variant="outline" onPress={() => void load()}>
+                  Try again
+                </Button>
+              </div>
+            )}
+          </section>
         )}
         {connected && data && !bothFailed && (
           <div className="work-actions">
@@ -392,7 +462,7 @@ export function WorkspaceApp() {
         {selection && (
           <WorkPanel
             key={selection.key}
-            token={token.trim()}
+            token=""
             conversation={selection.key}
             fresh={selection.fresh} initialTurnID={selection.turnID}
               recoveryScope={recoveryScope}
@@ -404,79 +474,13 @@ export function WorkspaceApp() {
         )}
         {connected && data && (
           <>
-            <section className="overview-section" aria-labelledby="conversations-heading">
-              <div className="overview-section-heading">
-                <div>
-                  <h2 id="conversations-heading">Conversations</h2>
-                </div>
-                {conversations && <Status>{conversations.length} known</Status>}
-              </div>
-              {data.conversations.kind === "error" ? (
-                <Alert variant="destructive" role="alert">
-                  <AlertTitle>Conversations unavailable</AlertTitle>
-                  <AlertDescription>{connectionMessage(data.conversations.message)}</AlertDescription>
-                </Alert>
-              ) : (
-                conversations && (
-                  <>
-                    {!conversations.length ? (
-                      <div className="empty-panel">
-                        <h3>No conversations yet</h3>
-                        <p>
-                          Start a conversation here. Slack and API conversations also appear here.
-                        </p>
-                        <Button variant="outline" onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, pressTarget(event))}>
-                          Start a conversation
-                        </Button>
-                      </div>
-                    ) : (
-                      <>
-                        <Field className="conversation-filter">
-                          <FieldLabel htmlFor="conversation-filter">Find a conversation</FieldLabel>
-                          <Input
-                            id="conversation-filter"
-                            type="search"
-                            value={filter}
-                            onChange={(event) => setFilter(event.target.value)}
-                            placeholder="Filter by conversation key"
-                          />
-                        </Field>
-                        <ul className="conversation-list">
-                          {conversations
-                            .filter((item) => item.key.toLowerCase().includes(filter.toLowerCase()))
-                            .map((item) => (
-                              <li key={item.key}>
-                                <div>
-                                  <strong>{item.key}</strong>
-                                  <span>Last API activity {dateTime(item.lastSeenAt)}</span>
-                                </div>
-                                <Button
-                                  variant="outline"
-                                  onPress={(event) => openConversation(item.key, false, pressTarget(event))}
-                                  aria-label={`Open conversation ${item.key}`}
-                                >
-                                  Open
-                                </Button>
-                              </li>
-                            ))}
-                        </ul>
-                        {!conversations.some((item) =>
-                          item.key.toLowerCase().includes(filter.toLowerCase())
-                        ) && (
-                          <p className="empty-panel" role="status">
-                            No conversations match “{filter}”. Clear the search to see all
-                            conversations.
-                          </p>
-                        )}
-                        <p className="connection-note">
-                          Open a conversation to see its queue, recent turns, and retained replies.
-                        </p>
-                      </>
-                    )}
-                  </>
-                )
-              )}
-            </section>
+            <ConversationsSection
+              data={data}
+              conversations={conversations}
+              filter={filter}
+              onFilter={setFilter}
+              onOpen={openConversation}
+            />
             <UsageSection data={data} />
           </>
         )}

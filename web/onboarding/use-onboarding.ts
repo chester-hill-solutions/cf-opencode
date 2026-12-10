@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { ApiError, api, readToken, rememberToken } from "../shared/api"
+import { ApiError, api } from "../shared/api"
 import { hasConnectedProvider } from "../../src/onboarding"
 
 type Method = {
@@ -65,7 +65,7 @@ function storedDraft(): Partial<WorkspaceDraft> {
 
 function setupErrorMessage(cause: unknown, fallback = "The request failed. Try again."): string {
   if (cause instanceof ApiError && cause.status === 401)
-    return "Your session expired or the API token was rejected. Enter a valid deployment token and try again."
+    return "Your session expired. Sign in again and retry."
   return cause instanceof Error ? cause.message : fallback
 }
 
@@ -112,10 +112,10 @@ function scheduleConnectionPoll({
   }, 3000)
 }
 
-export function useOnboarding() {
-  const [token, setToken] = useState(readToken)
-  const [activeToken, setActiveToken] = useState("")
+export function useOnboarding(enabled = false) {
   const [status, setStatus] = useState<SetupStatus | null>(null)
+  // The loaded status is the authentication proof; there is no parallel flag.
+  const authenticated = status !== null
   const [integrations, setIntegrations] = useState<Integration[]>([])
   const [models, setModels] = useState<LiveModel[]>([])
   const [selected, setSelected] = useState("")
@@ -160,15 +160,15 @@ export function useOnboarding() {
     }
   }
 
-  async function refresh(value = activeToken) {
-    const next = await api<SetupStatus>(value, "/api/onboarding/status")
+  async function refresh() {
+    const next = await api<SetupStatus>("", "/api/onboarding/status")
     setStatus(next)
     return next
   }
 
-  async function loadProviders(value = activeToken) {
+  async function loadProviders() {
     const result = await api<{ data: Integration[] }>(
-      value,
+      "",
       "/api/onboarding/opencode/integrations"
     )
     if (!Array.isArray(result.data))
@@ -179,9 +179,9 @@ export function useOnboarding() {
     )
   }
 
-  async function loadModels(value = activeToken) {
+  async function loadModels() {
     try {
-      const result = await api<{ data: LiveModel[] }>(value, "/api/onboarding/opencode/models")
+      const result = await api<{ data: LiveModel[] }>("", "/api/onboarding/opencode/models")
       if (!Array.isArray(result.data)) throw new Error("Unreadable model catalogue")
       setModels(
         result.data.filter((item) => (item.type ?? "chat") === "chat" && item.enabled !== false)
@@ -195,25 +195,18 @@ export function useOnboarding() {
     }
   }
 
-  async function connect(value = token) {
-    if (!value.trim()) return
+  async function connect() {
     await run("loading-status", async () => {
       stopPolling()
       setAttempt(null)
-      const next = await refresh(value.trim())
-      setActiveToken(value.trim())
-      setToken(value.trim())
-      if (!rememberToken(value.trim()))
-        setStorageNote(
-          "Browser storage is unavailable. You’ll need to enter your token again next time."
-        )
+      const next = await refresh()
       const saved = storedDraft()
       setDraft({
         repo: saved.repo ?? next.workspace.repo,
         branch: saved.branch ?? next.workspace.branch,
         model: saved.model ?? next.model,
       })
-      await Promise.all([loadProviders(value.trim()), loadModels(value.trim())])
+      await Promise.all([loadProviders(), loadModels()])
       const params = new URLSearchParams(window.location.search)
       const outcome = params.get("step") === "github" ? params.get("status") : null
       if (outcome === "connected") setMessage("GitHub connected. Continue with your repository defaults.")
@@ -225,11 +218,10 @@ export function useOnboarding() {
   }
 
   useEffect(() => {
-    const value = readToken()
-    if (value) void connect(value)
-  }, [])
+    if (enabled) void connect()
+  }, [enabled])
   useEffect(() => {
-    if (!activeToken) return
+    if (!authenticated) return
     try {
       sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
     } catch {
@@ -237,7 +229,7 @@ export function useOnboarding() {
         "Browser storage is unavailable. Keep this page open to retain your repository draft."
       )
     }
-  }, [draft, activeToken])
+  }, [draft, authenticated])
 
   function update(key: keyof WorkspaceDraft, value: string) {
     setDraft((current) => ({ ...current, [key]: value }))
@@ -261,7 +253,7 @@ export function useOnboarding() {
   async function checkAttempt(current = attempt, epoch = generation.current): Promise<boolean> {
     if (!integration || !current) return true
     const result = await api<{ data: AttemptStatus }>(
-      activeToken,
+      "",
       `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/oauth/${encodeURIComponent(current.attemptID)}`
     )
     if (epoch !== generation.current) return true
@@ -289,7 +281,7 @@ export function useOnboarding() {
       stopPolling()
       try {
         const result = await api<{ data: Attempt }>(
-          activeToken,
+          "",
           `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/oauth`,
           { body: { methodID: method.id } }
         )
@@ -317,7 +309,7 @@ export function useOnboarding() {
     if (!integration || !attempt || !code.trim()) return
     await run("complete-oauth", async () => {
       await api(
-        activeToken,
+        "",
         `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/oauth/${encodeURIComponent(attempt.attemptID)}/complete`,
         { body: { code: code.trim() } }
       )
@@ -330,7 +322,7 @@ export function useOnboarding() {
     if (!integration || !apiKey.trim()) return
     await run("connect-key", async () => {
       await api(
-        activeToken,
+        "",
         `/api/onboarding/opencode/integrations/${encodeURIComponent(integration.id)}/connect/key`,
         { body: { key: apiKey.trim() } }
       )
@@ -342,7 +334,7 @@ export function useOnboarding() {
 
   async function connectGithub() {
     await run("connect-github", async () => {
-      const result = await api<{ url: string }>(activeToken, "/api/onboarding/github/start")
+      const result = await api<{ url: string }>("", "/api/onboarding/github/start")
       window.location.assign(result.url)
     })
   }
@@ -350,7 +342,7 @@ export function useOnboarding() {
   async function saveWorkspace() {
     const repository = draft.repo.trim()
     await run("save-workspace", async () => {
-      await api(activeToken, "/api/settings", {
+      await api("", "/api/settings", {
         method: "PUT",
         body: {
           workspaceRepo: repository,
@@ -376,7 +368,7 @@ export function useOnboarding() {
       return
     }
     await run("finish", async () => {
-      const result = await api<{ snapshot: boolean }>(activeToken, "/api/onboarding/finish", {
+      const result = await api<{ snapshot: boolean }>("", "/api/onboarding/finish", {
         body: {},
       })
       await refresh()
@@ -399,10 +391,8 @@ export function useOnboarding() {
     draft.model.trim() === status.model
 
   return {
-    token,
-    setToken,
     connect,
-    authenticated: !!activeToken,
+    authenticated,
     phase,
     pending,
     status,
