@@ -229,17 +229,28 @@ interface RealSignIn {
 async function realSlackSignIn(): Promise<RealSignIn> {
   const email = `cross-${++sequence}@test.invalid`
   const auth = createAuth(authEnv())
-  const result = (await auth.api.signUpEmail({
-    body: { email, password: PASSWORD, name: "Cross Check" },
+  // Create the account through the auth API, but never assume signup returns a
+  // session: since AUTH-2 signup can be pending-only until the address is
+  // verified. Any session signup left is not the one under test.
+  await auth.api.signUpEmail({ body: { email, password: PASSWORD, name: "Cross Check" } })
+  await d1().prepare("DELETE FROM session WHERE user_id IN (SELECT id FROM user WHERE email = ?1)").bind(email).run()
+  // Verify through the stored flag, then sign in: the session row read below
+  // is the one sign-in created.
+  await d1().prepare("UPDATE user SET email_verified = 1 WHERE email = ?1").bind(email).run()
+  const result = (await auth.api.signInEmail({
+    body: { email, password: PASSWORD },
     returnHeaders: true,
   })) as unknown as { headers: Headers; response: { user: { id: string } } }
   const context = await auth.$context
   // The documented aboiteau_session override: context and constant agree.
   expect(context.authCookies.sessionToken.name).toBe(SESSION_COOKIE_NAME)
-  const stored = await d1()
+  const sessions = await d1()
     .prepare("SELECT token FROM session WHERE user_id = ?1")
     .bind(result.response.user.id)
-    .first<{ token: string }>()
+    .all<{ token: string }>()
+  // Exactly one row: sign-in's. Signup's semantics cannot leak in.
+  expect(sessions.results).toHaveLength(1)
+  const stored = sessions.results[0]
   if (!stored?.token) throw new Error("the real sign-in stored no session token")
   const ourCookie = await sessionCookie(context, stored.token)
   // Better Auth's own verifier accepts the cookie our path serialized.
