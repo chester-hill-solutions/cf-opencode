@@ -184,8 +184,15 @@ async function runCallback(harness: Harness, input: CallbackInput): Promise<Resp
   return handleSlackAuthRoute(callbackRequest(input), authEnv(input.env), harness.deps)
 }
 
+/** The `name=value` pair of a Set-Cookie header; throws instead of yielding undefined. */
+function cookiePair(setCookie: string): string {
+  const [pair] = setCookie.split(";")
+  if (!pair) throw new Error("empty Set-Cookie header")
+  return pair
+}
+
 function sessionCookiePair(response: Response): string {
-  return (response.headers.get("set-cookie") ?? "").split(";")[0] ?? ""
+  return cookiePair(response.headers.get("set-cookie") ?? "")
 }
 
 /** Set-Cookie values actually sent, using Better Auth's public splitter when needed. */
@@ -224,7 +231,7 @@ async function realSlackSignIn() {
   const context = await auth.$context
   expect(name).toBe(SESSION_COOKIE_NAME)
   expect(context.authCookies.sessionToken.name).toBe(SESSION_COOKIE_NAME)
-  const pair = setCookie.split(";")[0]
+  const pair = cookiePair(setCookie)
   const session = await auth.api.getSession({ headers: new Headers({ cookie: pair }) })
   if (!session?.session.id) throw new Error("the real session cookie did not resolve a session")
   const stored = await d1()
@@ -557,7 +564,7 @@ describe("Slack sign-in completion", () => {
     expect(mineAttributes).toEqual(signIn.attributes)
     expect(mine.split(";")[0]).toBe(signIn.pair)
     // Better Auth accepts the cookie my path produced as the same session.
-    const mineSession = await signIn.auth.api.getSession({ headers: new Headers({ cookie: mine.split(";")[0] }) })
+    const mineSession = await signIn.auth.api.getSession({ headers: new Headers({ cookie: cookiePair(mine) }) })
     expect(mineSession?.session.id).toBe(signIn.sessionID)
   })
 
