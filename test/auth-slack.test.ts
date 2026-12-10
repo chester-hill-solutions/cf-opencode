@@ -1,10 +1,9 @@
 import { beforeAll, describe, expect, it, vi } from "vitest"
 import { env } from "cloudflare:test"
-import { parseCookies, parseSetCookieHeader } from "better-auth/cookies"
-import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
+import { parseSetCookieHeader, splitSetCookieHeader } from "better-auth/cookies"
 import { createAuth } from "../src/auth"
 import { readAuthBinding } from "../src/auth-session"
-import { SESSION_COOKIE_NAME } from "../src/auth"
+import { SESSION_COOKIE_NAME, SESSION_IDLE_SECONDS } from "../src/auth"
 import {
   SLACK_CLIENT_SECRET_KEY,
   SLACK_STATE_TTL_MS,
@@ -187,6 +186,53 @@ async function runCallback(harness: Harness, input: CallbackInput): Promise<Resp
 
 function sessionCookiePair(response: Response): string {
   return (response.headers.get("set-cookie") ?? "").split(";")[0] ?? ""
+}
+
+/** Set-Cookie values actually sent, using Better Auth's public splitter when needed. */
+function sentSetCookies(headers: Headers): string[] {
+  return typeof headers.getSetCookie === "function"
+    ? headers.getSetCookie()
+    : splitSetCookieHeader(headers.get("set-cookie") ?? "")
+}
+
+/** The one cookie in a Set-Cookie header; fails loudly instead of comparing undefined. */
+function requireFirstCookie(setCookie: string) {
+  const [entry] = [...parseSetCookieHeader(setCookie).entries()]
+  if (!entry) throw new Error(`not one Set-Cookie header: ${setCookie.split("=")[0]}`)
+  return entry
+}
+
+/**
+ * A real Better Auth sign-in, parsed with Better Auth's own public cookie
+ * tools. Returns the session cookie it actually sent, its parsed attributes,
+ * the stored token, and the session id.
+ */
+async function realSlackSignIn() {
+  const email = `cross-${++sequence}@test.invalid`
+  const auth = createAuth(authEnv())
+  const result = (await auth.api.signUpEmail({
+    body: { email, password: PASSWORD, name: "Cross Check" },
+    returnHeaders: true,
+  })) as unknown as { headers: Headers; response: { user: { id: string } } }
+  const sent = sentSetCookies(result.headers)
+  const sentNames = sent.map((entry) => entry.split("=")[0])
+  expect(sentNames, `Better Auth sent: ${sentNames.join(", ")}`).toContain(SESSION_COOKIE_NAME)
+  const setCookie = sent.find((entry) => entry.startsWith(`${SESSION_COOKIE_NAME}=`))
+  if (!setCookie) throw new Error("Better Auth sent no session cookie")
+  const [name, attributes] = requireFirstCookie(setCookie)
+  // The documented aboiteau_session override: context and constant agree.
+  const context = await auth.$context
+  expect(name).toBe(SESSION_COOKIE_NAME)
+  expect(context.authCookies.sessionToken.name).toBe(SESSION_COOKIE_NAME)
+  const pair = setCookie.split(";")[0]
+  const session = await auth.api.getSession({ headers: new Headers({ cookie: pair }) })
+  if (!session?.session.id) throw new Error("the real session cookie did not resolve a session")
+  const stored = await d1()
+    .prepare("SELECT token FROM session WHERE user_id = ?1")
+    .bind(result.response.user.id)
+    .first<{ token: string }>()
+  if (!stored?.token) throw new Error("the real sign-in stored no session token")
+  return { auth, context, setCookie, pair, attributes, token: stored.token, sessionID: session.session.id }
 }
 
 describe("Slack sign-in configuration", () => {
@@ -491,42 +537,28 @@ describe("Slack sign-in completion", () => {
     expect(h.audits.at(-1)).toMatchObject({ reason: "email_unverified" })
   })
 
-  it("cross-checks its session cookie against a real Better Auth sign-in", async () => {
-    const email = `cross-${++sequence}@test.invalid`
-    const auth = createAuth(authEnv())
-    const result = (await auth.api.signUpEmail({
-      body: { email, password: PASSWORD, name: "Cross Check" },
-      returnHeaders: true,
-    })) as unknown as { headers: Headers; response: { user: { id: string } } }
-    const context = await auth.$context
-    const cookieName = context.authCookies.sessionToken.name
-    const realSetCookie = readSetCookiesFromHeaders(result.headers).find((cookie) =>
-      cookie.startsWith(`${cookieName}=`),
-    )
-    expect(realSetCookie).toBeDefined()
-    const realPair = realSetCookie?.split(";")[0] ?? ""
-    // Public parser sees one cookie under the configured name.
-    expect(parseCookies(realPair).get(cookieName)).toBeTruthy()
-    // The raw token Better Auth stored, so both serializers sign the same input.
-    const stored = await d1()
-      .prepare("SELECT token FROM session WHERE user_id = ?1")
-      .bind(result.response.user.id)
-      .first<{ token: string }>()
-    expect(stored?.token).toBeTruthy()
+  it("reads Better Auth's actual session cookie name and value", async () => {
+    const signIn = await realSlackSignIn()
+    // The aboiteau_session override is explicit, not an assumed internal name.
+    expect(signIn.setCookie.startsWith(`${SESSION_COOKIE_NAME}=`)).toBe(true)
+    expect(signIn.attributes.value).toBeTruthy()
+    expect(signIn.setCookie).toMatch(/HttpOnly/i)
+    expect(signIn.setCookie).toMatch(/Secure/i)
+    expect(signIn.setCookie).toMatch(/SameSite=Lax/i)
+    expect(signIn.setCookie).toMatch(/Path=\//)
+    expect(signIn.setCookie).toContain(`Max-Age=${SESSION_IDLE_SECONDS}`)
+  })
 
-    // My serializer, given a token Better Auth minted, reproduces the same pair.
-    const mine = await sessionCookie(context, stored?.token ?? "")
-    expect(mine.split(";")[0]).toBe(realPair)
-
-    // Attributes are the AUTH-1 ones, not a lookalike.
-    const realAttributes = [...parseSetCookieHeader(realSetCookie ?? "").values()][0]
-    const mineAttributes = [...parseSetCookieHeader(mine).values()][0]
-    expect(mineAttributes).toEqual(realAttributes)
-
-    // Both cookies resolve to the same session.
-    const realSession = await auth.api.getSession({ headers: new Headers({ cookie: realPair }) })
-    const mineSession = await auth.api.getSession({ headers: new Headers({ cookie: mine.split(";")[0] ?? "" }) })
-    expect(mineSession?.session.id).toBe(realSession?.session.id)
+  it("serializes the same signed value and attributes as Better Auth", async () => {
+    const signIn = await realSlackSignIn()
+    const mine = await sessionCookie(signIn.context, signIn.token)
+    const [mineName, mineAttributes] = requireFirstCookie(mine)
+    expect(mineName).toBe(SESSION_COOKIE_NAME)
+    expect(mineAttributes).toEqual(signIn.attributes)
+    expect(mine.split(";")[0]).toBe(signIn.pair)
+    // Better Auth accepts the cookie my path produced as the same session.
+    const mineSession = await signIn.auth.api.getSession({ headers: new Headers({ cookie: mine.split(";")[0] }) })
+    expect(mineSession?.session.id).toBe(signIn.sessionID)
   })
 
   it("never logs the client secret", async () => {
