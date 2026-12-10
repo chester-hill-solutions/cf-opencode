@@ -15,12 +15,17 @@ await mkdir(resolve(output, "onboarding"), { recursive: true })
 await mkdir(resolve(output, "ui-kit"), { recursive: true })
 await mkdir(resolve(output, "settings"), { recursive: true })
 await mkdir(resolve(output, "workspace"), { recursive: true })
+await mkdir(resolve(output, "verify-email"), { recursive: true })
+await mkdir(resolve(output, "reset-password"), { recursive: true })
 
 const entries = [
   resolve(root, "web/settings.tsx"),
   resolve(root, "web/ui-kit.tsx"),
   resolve(root, "web/onboarding.tsx"),
   resolve(root, "web/workspace.tsx"),
+  resolve(root, "web/verify-email.tsx"),
+  resolve(root, "web/reset-password.tsx"),
+  resolve(root, "web/home-auth.ts"),
 ]
 // One bundle per page: a shared chunk would make the settings page download the
 // gallery's chart, carousel and overlay dependencies.
@@ -67,6 +72,8 @@ await Promise.all([
   copyFile(resolve(root, "web/workspace.html"), resolve(output, "workspace/index.html")),
   copyFile(resolve(root, "web/ui-kit.html"), resolve(output, "ui-kit/index.html")),
   copyFile(resolve(root, "web/onboarding.html"), resolve(output, "onboarding/index.html")),
+  copyFile(resolve(root, "web/verify-email.html"), resolve(output, "verify-email/index.html")),
+  copyFile(resolve(root, "web/reset-password.html"), resolve(output, "reset-password/index.html")),
   copyFile(
     resolve(
       root,
@@ -85,5 +92,5 @@ for (const file of await readdir(resolve(root, "packages/ui/assets"))) {
 }
 await Bun.write(resolve(output, "brand/logo.svg"), logoSvgMarkup())
 console.log(
-  "Built Aboiteau marketing, workspace, settings, onboarding, design system and brand assets in public/."
+  "Built Aboiteau marketing, workspace, settings, onboarding, auth, design system and brand assets in public/."
 )

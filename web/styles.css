@@ -1537,10 +1537,6 @@ textarea.question-input {
 }
 
 /* Auth surfaces: header account control and the standalone auth pages. */
-.auth-slot {
-  display: inline-block;
-  min-width: 4.5rem;
-}
 .account-menu {
   position: relative;
 }

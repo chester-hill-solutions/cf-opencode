@@ -3,7 +3,7 @@
  * password reset. It talks to the session client only; no token is collected,
  * shown or stored.
  */
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import {
   Alert,
   AlertDescription,
@@ -28,6 +28,33 @@ export type AuthViewState = {
 }
 
 export const emptyAuthFields: AuthFields = { name: "", email: "", password: "", confirm: "" }
+
+/** Non-secret deployment switches the sign-in form renders. */
+export type AuthConfig = { slack: boolean; signup: boolean }
+
+export const defaultAuthConfig: AuthConfig = { slack: false, signup: true }
+
+/** Read the public config answer; unreadable values keep the safe defaults. */
+export function parseAuthConfig(value: unknown): AuthConfig {
+  const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {}
+  return { slack: record.slack === true, signup: record.signup !== false }
+}
+
+/** GET /api/auth/config without credentials; failure is "defaults", never an error page. */
+export async function readAuthConfig(signal?: AbortSignal): Promise<AuthConfig> {
+  try {
+    const response = await fetch("/api/auth/config", {
+      method: "GET",
+      headers: { accept: "application/json" },
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    })
+    if (!response.ok) return defaultAuthConfig
+    return parseAuthConfig(await response.json())
+  } catch {
+    return defaultAuthConfig
+  }
+}
 
 const MIN_PASSWORD = 12
 
@@ -219,11 +246,13 @@ function AuthAlternatives({
   mode,
   pending,
   slack,
+  signup,
   onMode,
 }: {
   mode: AuthMode
   pending: boolean
   slack: boolean
+  signup: boolean
   onMode(mode: AuthMode): void
 }) {
   return (
@@ -239,10 +268,14 @@ function AuthAlternatives({
             Sign in instead
           </button>
         )}
-        {mode !== "sign-up" && (
-          <button type="button" disabled={pending} onClick={() => onMode("sign-up")}>
-            Create an account
-          </button>
+        {signup ? (
+          mode !== "sign-up" && (
+            <button type="button" disabled={pending} onClick={() => onMode("sign-up")}>
+              Create an account
+            </button>
+          )
+        ) : (
+          <p className="connection-note">Account creation is disabled on this deployment.</p>
         )}
         {mode !== "request-reset" && (
           <button type="button" disabled={pending} onClick={() => onMode("request-reset")}>
@@ -281,6 +314,7 @@ export function AuthFormView({
   onSubmit = () => {},
   onMode = () => {},
   slack = false,
+  signup = true,
 }: {
   state: AuthViewState
   fields?: AuthFields
@@ -288,6 +322,7 @@ export function AuthFormView({
   onSubmit?(): void
   onMode?(mode: AuthMode): void
   slack?: boolean
+  signup?: boolean
 }) {
   const id = useId()
   const text = copy[state.mode]
@@ -323,26 +358,42 @@ export function AuthFormView({
         mode={state.mode}
         pending={state.pending}
         slack={slack}
+        signup={signup}
         onMode={onMode}
       />
     </section>
   )
 }
 
-/** Connected form: owns the fields and drives the session client. */
+/** Connected form: owns the fields, reads the public config, and drives the session client. */
 export function AuthForm({
   mode: initialMode = "sign-in",
   redirectTo,
-  slack = false,
   onSignedIn,
 }: {
   mode?: AuthMode
   redirectTo?: string
-  slack?: boolean
   onSignedIn?(): void
 }) {
   const [state, setState] = useState<AuthViewState>({ mode: initialMode, pending: false })
   const [fields, setFields] = useState<AuthFields>(emptyAuthFields)
+  const [config, setConfig] = useState<AuthConfig>(defaultAuthConfig)
+  /**
+   * @effect Read the non-secret deployment switches once for this form.
+   * @effect-deps none
+   * @effect-side-effects One GET /api/auth/config request.
+   * @effect-why-not-loader The config is served by the Worker at runtime.
+   */
+  useEffect(() => {
+    const controller = new AbortController()
+    void readAuthConfig(controller.signal).then((next) => {
+      setConfig(next)
+      if (!next.signup) {
+        setState((current) => (current.mode === "sign-up" ? { mode: "sign-in", pending: false } : current))
+      }
+    })
+    return () => controller.abort()
+  }, [])
   function switchMode(mode: AuthMode) {
     setState({ mode, pending: false })
     setFields((current) => ({ ...emptyAuthFields, email: current.email }))
@@ -362,7 +413,8 @@ export function AuthForm({
       onField={(key, value) => setFields((current) => ({ ...current, [key]: value }))}
       onSubmit={() => void submit()}
       onMode={switchMode}
-      slack={slack}
+      slack={config.slack}
+      signup={config.signup}
     />
   )
 }

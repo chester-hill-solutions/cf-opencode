@@ -14,6 +14,7 @@ import { isOnboardingProxyPath } from "./onboarding"
 import { validateOpencodeKey } from "./opencode-key-validation"
 import { logEvent } from "./log"
 import { authRoute } from "./auth-routes"
+import { authConfigRoute } from "./auth-config"
 import {
   authenticateRequest,
   requestTenantID,
@@ -109,7 +110,22 @@ function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
 }
 
+/** GET/POST conversation routes that answer before the authorized API table. */
+async function conversationRoute(
+  request: Request,
+  env: Env,
+  parts: string[],
+  record: () => void,
+): Promise<Response | undefined> {
+  if (request.method === "GET") return questionsRoute(request, env, parts, record)
+  if (request.method === "POST") return postRoute(request, env, parts, record)
+  return undefined
+}
+
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  // Public, non-secret auth configuration for the browser sign-in form.
+  const config = authConfigRoute(request, env, url)
+  if (config) return config
   // Auth endpoints (sign-in, sign-up, provider callbacks) live under /api but
   // are the entry point themselves, so they route before any authorization.
   const auth = authRoute(request, env)
@@ -121,10 +137,8 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   const parts = url.pathname.split("/")
   const key = parts[3] ?? ""
   const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
-  const questions = request.method === "GET" ? await questionsRoute(request, env, parts, record) : undefined
-  if (questions) return questions
-  const posted = request.method === "POST" ? await postRoute(request, env, parts, record) : undefined
-  if (posted) return posted
+  const conversation = await conversationRoute(request, env, parts, record)
+  if (conversation) return conversation
   return authorizedApi(request, env, url, ctx)
 }
 

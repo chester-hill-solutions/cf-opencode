@@ -55,9 +55,6 @@ export function SiteHeaderView({
   onSignOut?(): void
 }) {
   const signedIn = session.status === "signed-in"
-  // Auth awareness belongs to the app pages; the marketing home is static HTML
-  // with no session client, so it keeps its full navigation.
-  const authAware = page !== "home"
   return (
     <>
       <a className="skip-link" href="#main">
@@ -70,22 +67,19 @@ export function SiteHeaderView({
           </a>
           <nav className="primary-nav" aria-label="Primary">
             {pages
-              .filter((item) => !authAware || signedIn || item.public)
+              .filter((item) => signedIn || item.public)
               .map(({ id, href, label }) => (
                 <a key={id} href={href} aria-current={page === id ? "page" : undefined}>
                   {label}
                 </a>
               ))}
-            {authAware &&
-              (signedIn ? (
-                <AccountMenu email={session.session.user.email} onSignOut={onSignOut} />
-              ) : session.status === "loading" ? (
-                <span className="auth-slot" aria-hidden="true" />
-              ) : (
-                <a className="signin-link" href="/workspace/">
-                  Sign In
-                </a>
-              ))}
+            {signedIn ? (
+              <AccountMenu email={session.session.user.email} onSignOut={onSignOut} />
+            ) : (
+              <a className="signin-link" href="/workspace/">
+                Sign In
+              </a>
+            )}
           </nav>
         </div>
       </header>

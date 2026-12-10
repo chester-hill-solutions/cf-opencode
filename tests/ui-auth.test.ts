@@ -14,24 +14,35 @@ import {
   verifyEmail,
   type SessionState,
 } from "../web/shared/session"
+import { authConfigRoute } from "../src/auth-config"
+import { homeSessionLink, readHomeSession } from "../web/home-session"
 
 // The bun test project cannot include TSX statically; components load by their
 // runtime path and are typed at the boundary (same pattern as ui-workspace).
 const { SiteHeaderView } = (await import("../web/shared/site-header" as string)) as {
   SiteHeaderView: (props: {
-    page: "workspace"
+    page: "workspace" | "home"
     session: SessionState
     onSignOut?(): void
   }) => ReactNode
 }
-const { AuthFormView, emptyAuthFields, submitAuth } = (await import(
-  "../web/shared/token-form" as string
-)) as {
+const {
+  AuthFormView,
+  emptyAuthFields,
+  submitAuth,
+  parseAuthConfig,
+  readAuthConfig,
+  defaultAuthConfig,
+} = (await import("../web/shared/token-form" as string)) as {
   AuthFormView: (props: {
     state: { mode: "sign-in" | "sign-up" | "request-reset"; pending: boolean; error?: string; message?: string }
     fields?: typeof emptyAuthFields
     slack?: boolean
+    signup?: boolean
   }) => ReactNode
+  parseAuthConfig: (value: unknown) => { slack: boolean; signup: boolean }
+  readAuthConfig: (signal?: AbortSignal) => Promise<{ slack: boolean; signup: boolean }>
+  defaultAuthConfig: { slack: boolean; signup: boolean }
   emptyAuthFields: { name: string; email: string; password: string; confirm: string }
   submitAuth: (
     mode: "sign-in" | "sign-up" | "request-reset",
@@ -100,8 +111,8 @@ function mockFetch(answer: (path: string, init: RequestInit | undefined) => Resp
   return calls
 }
 
-function header(session: SessionState): string {
-  return renderToStaticMarkup(createElement(SiteHeaderView, { page: "workspace", session }))
+function header(session: SessionState, page: "workspace" | "home" = "workspace"): string {
+  return renderToStaticMarkup(createElement(SiteHeaderView, { page, session }))
 }
 
 describe("session client", () => {
@@ -176,6 +187,12 @@ describe("header account state", () => {
     expect(markup).not.toContain("/settings/")
   })
 
+  test("public pages show Sign In when signed out and the account menu when signed in", () => {
+    expect(header({ status: "signed-out" }, "home")).toContain("Sign In")
+    expect(header({ status: "signed-in", session: sessionBody }, "home")).toContain("ada@example.com")
+    expect(header({ status: "signed-in", session: sessionBody }, "home")).toContain("Sign out")
+  })
+
   test("a mocked session renders the account menu instead of Sign In", async () => {
     mockFetch(() => Response.json(sessionBody))
     await refreshSession(true)
@@ -184,6 +201,79 @@ describe("header account state", () => {
     expect(markup).toContain("Sign out")
     expect(markup).not.toContain(">Sign In<")
     expect(markup).toContain("/settings/")
+  })
+})
+
+describe("home header session probe", () => {
+  test("a valid session yields a workspace link and nothing else does", () => {
+    expect(homeSessionLink(sessionBody)).toEqual({ href: "/workspace/", label: "Work" })
+    expect(homeSessionLink(null)).toBeNull()
+    expect(homeSessionLink({ user: {} })).toBeNull()
+    expect(homeSessionLink({ user: { email: "" } })).toBeNull()
+  })
+
+  test("the probe sends the cookie and leaves Sign In on a 401", async () => {
+    const calls = mockFetch(() => Response.json({ error: "unauthorized" }, { status: 401 }))
+    expect(await readHomeSession()).toBeNull()
+    expect(calls[0]?.path).toBe("/api/session")
+    expect(calls[0]?.init?.credentials).toBe("include")
+  })
+
+  test("the probe shows the workspace link for a session and survives network failure", async () => {
+    mockFetch(() => Response.json(sessionBody))
+    expect(await readHomeSession()).toEqual({ href: "/workspace/", label: "Work" })
+    mockFetch(() => Promise.reject(new TypeError("Failed to fetch")))
+    expect(await readHomeSession()).toBeNull()
+  })
+})
+
+describe("public auth config", () => {
+  const url = new URL("https://app.test/api/auth/config")
+  const config = (env: Parameters<typeof authConfigRoute>[1]) =>
+    authConfigRoute(new Request(url.toString(), { method: "GET" }), env, url)
+
+  test("reports only booleans, never the configured values", async () => {
+    const response = config({
+      SLACK_CLIENT_ID: "client-123",
+      SLACK_REDIRECT_URI: "https://app.test/api/auth/slack/callback",
+      SIGNUP_ENABLED: "false",
+    })
+    expect(response?.status).toBe(200)
+    const body = response ? await response.json() : null
+    expect(body).toEqual({ slack: true, signup: false })
+    expect(JSON.stringify(body)).not.toContain("client-123")
+    expect(JSON.stringify(body)).not.toContain("slack/callback")
+  })
+
+  test("missing Slack config hides Slack and signup defaults open", async () => {
+    const response = config({})
+    expect(response).toBeDefined()
+    expect(response ? await response.json() : null).toEqual({ slack: false, signup: true })
+  })
+
+  test("non-GET is refused and other paths are not claimed", () => {
+    const post = authConfigRoute(new Request(url.toString(), { method: "POST" }), {}, url)
+    expect(post?.status).toBe(405)
+    expect(post?.headers.get("allow")).toBe("GET")
+    const other = new URL("https://app.test/api/usage")
+    expect(authConfigRoute(new Request(other.toString()), {}, other)).toBeUndefined()
+  })
+
+  test("the web parser keeps safe defaults for unreadable answers", () => {
+    expect(parseAuthConfig(null)).toEqual(defaultAuthConfig)
+    expect(parseAuthConfig({ slack: "yes" })).toEqual({ slack: false, signup: true })
+    expect(parseAuthConfig({ slack: true, signup: false })).toEqual({ slack: true, signup: false })
+  })
+
+  test("the web client reads the public config without credentials and tolerates failure", async () => {
+    let calls = mockFetch(() => Response.json({ slack: true, signup: false }))
+    expect(await readAuthConfig()).toEqual({ slack: true, signup: false })
+    expect(calls[0]?.path).toBe("/api/auth/config")
+    expect(calls[0]?.init?.credentials).toBeUndefined()
+    calls = mockFetch(() => Response.json({}, { status: 503 }))
+    expect(await readAuthConfig()).toEqual(defaultAuthConfig)
+    mockFetch(() => Promise.reject(new TypeError("Failed to fetch")))
+    expect(await readAuthConfig()).toEqual(defaultAuthConfig)
   })
 })
 
@@ -200,6 +290,31 @@ describe("browser auth form", () => {
     )
     expect(withSlack).toContain("Continue with Slack")
     expect(withSlack).toContain('href="/api/auth/slack/start"')
+  })
+
+  test("Slack appears only when the public config enables it", () => {
+    const enabled = renderToStaticMarkup(
+      createElement(AuthFormView, {
+        state: { mode: "sign-in", pending: false },
+        slack: parseAuthConfig({ slack: true }).slack,
+      }),
+    )
+    expect(enabled).toContain("Continue with Slack")
+    const disabled = renderToStaticMarkup(
+      createElement(AuthFormView, {
+        state: { mode: "sign-in", pending: false },
+        slack: parseAuthConfig({}).slack,
+      }),
+    )
+    expect(disabled).not.toContain("Slack")
+  })
+
+  test("a disabled signup hides account creation and explains why", () => {
+    const markup = renderToStaticMarkup(
+      createElement(AuthFormView, { state: { mode: "sign-in", pending: false }, signup: false }),
+    )
+    expect(markup).not.toContain("Create an account")
+    expect(markup).toContain("Account creation is disabled on this deployment.")
   })
 
   test("sign-up and reset request use the right autocomplete attributes", () => {
