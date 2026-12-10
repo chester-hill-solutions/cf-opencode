@@ -35,6 +35,15 @@ export interface TenancyDatabase {
   prepare(query: string): TenancyStatement
 }
 
+/**
+ * Rows changed by a D1 run, or 0 when the runtime omits the meta. Callers use
+ * it to tell an insert that happened from one a conditional statement skipped.
+ */
+export function changedRows(result: unknown): number {
+  const meta = (result as { meta?: { changes?: unknown } } | null)?.meta
+  return typeof meta?.changes === "number" ? meta.changes : 0
+}
+
 const TENANT_PREFIX = "tenant:"
 const AGENT_SEGMENT = ":agent:"
 export const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"
@@ -224,4 +233,65 @@ export async function listAgents(env: Pick<TenancyEnv, "TENANCY">): Promise<Agen
   const { agents, rejected } = await enumerateAgents(env)
   if (rejected > 0) logEvent("tenancy.agents.rejected", { rejected })
   return agents
+}
+
+// ── Tenant roles ──────────────────────────────────────────────────
+
+/**
+ * Roles a tenant actor can hold. Ownership is the only role modelled today:
+ * tenants.owner_user_id is the membership record, so there is no members
+ * table to join.
+ */
+export type TenantRole = "owner"
+
+/** Higher outranks lower; requireTenantRole compares against this. */
+export const TENANT_ROLE_RANK: Readonly<Record<TenantRole, number>> = { owner: 1 }
+
+/**
+ * Who is asking for a tenant-scoped action. A bearer token is the deployment
+ * operator (already authorized by authorizeApiToken); a browser session is one
+ * CHS user.
+ */
+export type TenantActor =
+  | { kind: "bearer" }
+  | { kind: "session"; userID: string }
+
+/**
+ * Middleware for tenant-scoped routes: undefined when the actor may act on the
+ * tenant at the required role, otherwise the response to send.
+ *
+ * A session is allowed only when it owns the tenant. The same 403 answers "no
+ * such tenant" and "someone else's tenant" so the response is not an existence
+ * oracle; only an authenticated operator (bearer) gets a 404, because that
+ * caller already administers every tenant.
+ */
+export async function requireTenantRole(
+  env: Pick<TenancyEnv, "TENANCY">,
+  actor: TenantActor,
+  tenantID: string,
+  required: TenantRole = "owner",
+): Promise<Response | undefined> {
+  if (!validTenantID(tenantID)) return Response.json({ error: "invalid tenant id" }, { status: 400 })
+  if (!env.TENANCY) {
+    return Response.json({ error: "tenancy database is not configured" }, { status: 503 })
+  }
+  let row: { id: string; owner_user_id: string | null } | null
+  try {
+    row = await env.TENANCY.prepare("SELECT id, owner_user_id FROM tenants WHERE id = ?1")
+      .bind(tenantID)
+      .first<{ id: string; owner_user_id: string | null }>()
+  } catch {
+    return Response.json({ error: "tenancy database is unavailable" }, { status: 503 })
+  }
+  if (actor.kind === "bearer") {
+    return row ? undefined : Response.json({ error: "not found" }, { status: 404 })
+  }
+  // Missing tenant, unowned tenant and another user's tenant are one answer.
+  if (!row || row.owner_user_id !== actor.userID) {
+    return Response.json({ error: "tenant access denied" }, { status: 403 })
+  }
+  if (TENANT_ROLE_RANK.owner < TENANT_ROLE_RANK[required]) {
+    return Response.json({ error: "insufficient tenant role" }, { status: 403 })
+  }
+  return undefined
 }

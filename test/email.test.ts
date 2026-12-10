@@ -10,6 +10,13 @@ import {
 const ORIGIN = "https://app.example.test"
 const TOKEN = "token-abc123"
 
+/** The single recorded message, or a failure instead of a non-null assertion. */
+function firstSent(sent: EmailMessageBuilder[]): EmailMessageBuilder {
+  const message = sent[0]
+  if (!message) throw new Error("no message was sent")
+  return message
+}
+
 function emailEnv(overrides: Partial<EmailEnv> = {}): EmailEnv {
   return {
     APP_ORIGIN: ORIGIN,
@@ -47,7 +54,7 @@ describe("emailSender", () => {
     await emailSender(env).send(verificationEmail(env, { to: "person@example.test", token: TOKEN, name: "Person" }))
 
     expect(sent).toHaveLength(1)
-    const message = sent[0]!
+    const message = firstSent(sent)
     expect(message.from).toEqual({ email: "no-reply@example.test", name: "Aboiteau Test" })
     expect(message.to).toBe("person@example.test")
     expect(message.subject).toBe("Verify your email address")
@@ -66,7 +73,7 @@ describe("emailSender", () => {
 
     await emailSender(env).send(passwordResetEmail(env, { to: "person@example.test", token: TOKEN }))
 
-    const message = sent[0]!
+    const message = firstSent(sent)
     expect(message.subject).toBe("Reset your password")
     expect(message.subject).not.toContain(TOKEN)
     const url = `${ORIGIN}/reset-password?token=${TOKEN}`

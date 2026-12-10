@@ -92,8 +92,16 @@ function cookieHeader(headers: Headers): string {
 
 async function signUp(email: string): Promise<SignedIn> {
   const auth = createAuth(authEnv())
-  const result = (await auth.api.signUpEmail({
+  const created = (await auth.api.signUpEmail({
     body: { email, password: PASSWORD, name: "Auth Test" },
+    returnHeaders: true,
+  })) as unknown as { headers: Headers; response: { user: { id: string } } }
+  // AUTH-2 makes sign-up pending verification with no session. This file
+  // tests sessions, binding and CSRF, so the address is marked verified
+  // directly; the verification flow has its own file (auth-signup.test.ts).
+  await d1().prepare('UPDATE "user" SET email_verified = 1 WHERE id = ?1').bind(created.response.user.id).run()
+  const result = (await auth.api.signInEmail({
+    body: { email, password: PASSWORD },
     returnHeaders: true,
   })) as unknown as { headers: Headers; response: { user: { id: string } } }
   const cookie = cookieHeader(result.headers)

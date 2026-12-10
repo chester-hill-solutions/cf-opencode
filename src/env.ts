@@ -12,6 +12,15 @@ export interface Env extends BrowserContainerSource {
   /** Slack adapter is optional; without these the Slack routes return 503. */
   SLACK_SIGNING_SECRET?: string
   SLACK_BOT_TOKEN?: string
+  /** Slack OAuth client id for sign-in; public, unlike the client secret. */
+  SLACK_CLIENT_ID?: string
+  /**
+   * Slack OAuth redirect URI. Its shape is `<APP_ORIGIN>/api/auth/slack/callback`;
+   * the value must match the one registered on the Slack app exactly.
+   */
+  SLACK_REDIRECT_URI?: string
+  /** Extra allowed redirect URIs (comma separated); empty allows only SLACK_REDIRECT_URI. */
+  SLACK_REDIRECT_ALLOWLIST?: string
   SLACK_AUTOMATION_DESTINATION?: string
   /** "markdown" enables prepared replies globally. "markdown:<channel>" opts in one channel. */
   SLACK_FINAL_REPLY_FORMAT?: string
@@ -59,6 +68,8 @@ export interface Env extends BrowserContainerSource {
   MCP_TOKEN?: string
   /** Better Auth signing secret, at least 32 characters. Never commit a value. */
   BETTER_AUTH_SECRET?: string
+  /** Kill switch for public sign-up: exactly "false" disables it. */
+  SIGNUP_ENABLED?: string
   /** Public origin of the app: the auth base URL and the first trusted origin. */
   APP_ORIGIN?: string
   /** Extra trusted origins (comma separated) for auth and CSRF checks. */
@@ -85,6 +96,13 @@ export interface Env extends BrowserContainerSource {
   SLACK_CANARY_START_TS?: string
   /** Cloudflare rate-limit binding for message creation; optional in tests. */
   API_RATE_LIMIT?: RateLimit
+  /** Cloudflare rate-limit binding in front of the auth endpoints; optional in tests. */
+  AUTH_RATE_LIMIT?: RateLimit
+  /**
+   * Better Auth's in-isolate limiter: exactly "false" disables it. The durable
+   * AUTH_RATE_LIMIT binding remains the cross-isolate bound either way.
+   */
+  AUTH_LIMITER_ENABLED?: string
   /** GitHub OAuth App, used by the onboarding wizard to clone private repos. */
   GITHUB_CLIENT_ID?: string
   GITHUB_CLIENT_SECRET?: string
