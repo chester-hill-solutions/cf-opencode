@@ -290,28 +290,31 @@ function ConversationsSection({
   onCreate(target: Element): void
 }) {
   return (
-    <section className="overview-section" aria-labelledby="conversations-heading">
-      <div className="overview-section-heading">
-        <div>
-          <h2 id="conversations-heading">Conversations</h2>
+    <>
+      <ClaimedWorkResults />
+      <section className="overview-section" aria-labelledby="conversations-heading">
+        <div className="overview-section-heading">
+          <div>
+            <h2 id="conversations-heading">Conversations</h2>
+          </div>
+          {conversations && <Status>{conversations.length} known</Status>}
         </div>
-        {conversations && <Status>{conversations.length} known</Status>}
-      </div>
-      {data.conversations.kind === "error" ? (
-        <Alert variant="destructive" role="alert">
-          <AlertTitle>Conversations unavailable</AlertTitle>
-          <AlertDescription>{connectionMessage(data.conversations.message)}</AlertDescription>
-        </Alert>
-      ) : conversations ? (
-        <ConversationList
-          conversations={conversations}
-          filter={filter}
-          onFilter={onFilter}
-          onOpen={onOpen}
-          onCreate={onCreate}
-        />
-      ) : null}
-    </section>
+        {data.conversations.kind === "error" ? (
+          <Alert variant="destructive" role="alert">
+            <AlertTitle>Conversations unavailable</AlertTitle>
+            <AlertDescription>{connectionMessage(data.conversations.message)}</AlertDescription>
+          </Alert>
+        ) : conversations ? (
+          <ConversationList
+            conversations={conversations}
+            filter={filter}
+            onFilter={onFilter}
+            onOpen={onOpen}
+            onCreate={onCreate}
+          />
+        ) : null}
+      </section>
+    </>
   )
 }
 
@@ -494,7 +497,6 @@ export function WorkspaceApp() {
             onClose={closeConversation}
           />
         )}
-        <ClaimedWorkResults />
         {connected && data && (
           <>
             <ConversationsSection
