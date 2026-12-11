@@ -15,7 +15,12 @@ interface Options { source: string; imageID: string; out: string }
 type Packages = WorkspaceProjectSetupInput["packages"]
 type Stage = "prepare_cache" | "inspect_inputs" | "refuse_invalid_cache" | "offline_install" | "verify_install" | "complete" | "cleanup_builder"
 type Outcome = "blocked" | "failed" | "passed"
-type QualificationState = { stage: Stage; cache: WorkspaceProjectSetupCache | null; checkerOutcome: ProjectSetupEvidence["outcome"] | null; installed: Packages; controlsVerified: boolean }
+type QualificationState = {
+  stage: Stage; cache: WorkspaceProjectSetupCache | null; checkerOutcome: ProjectSetupEvidence["outcome"] | null
+  installed: Packages; controlsVerified: boolean
+  checkerFailureStage?: ProjectSetupEvidence["checkerFailureStage"]
+  checkerUnverifiedPackage?: string
+}
 
 function checker(imageID: string): WorkspaceProjectSetupProfile["checker"] {
   if (!/^sha256:[a-f0-9]{64}$/.test(imageID)) throw new Error("Supply the owned checker image ID as PROJECT_SETUP_IMAGE_ID.")
@@ -86,6 +91,8 @@ async function runQualification(input: QualificationContext): Promise<void> {
   const run = await runWorkspaceProjectSetup(["run", ...flags(artifact), "--out", join(options.out, "checker")])
   const evidence = run.stdout ? JSON.parse(run.stdout) as ProjectSetupEvidence : undefined
   state.checkerOutcome = evidence?.outcome ?? null
+  state.checkerFailureStage = evidence?.checkerFailureStage
+  state.checkerUnverifiedPackage = evidence?.unverifiedPackage
   if (run.exitCode !== 0 || !evidence) throw new Error("The disposable checker returned a non-pass result.")
 
   state.stage = "verify_install"
@@ -126,13 +133,17 @@ async function qualifyRatchetSetup(options: Options) {
   let directory: string | undefined
   let outcome: Outcome
   let builderFailureStage: RatchetCachePreparationError["stage"] | undefined
+  let builderUnverifiedPackage: string | undefined
   try {
     directory = await mkdtemp(join(tmpdir(), "aboiteau-ratchet-setup-"))
     await runQualification({ options, checker: pinnedChecker, directory, state })
     outcome = "passed"
   } catch (error) {
     outcome = failureOutcome(state.stage)
-    if (error instanceof RatchetCachePreparationError) builderFailureStage = error.stage
+    if (error instanceof RatchetCachePreparationError) {
+      builderFailureStage = error.stage
+      builderUnverifiedPackage = error.packageName
+    }
   }
   const builderCleanupConfirmed = await removePreparation(directory)
   if (!builderCleanupConfirmed) { outcome = "failed"; state.stage = "cleanup_builder" }
@@ -146,7 +157,8 @@ async function qualifyRatchetSetup(options: Options) {
     sourceReadback: state.installed.length ? "matched_before_and_after" : "unverified",
     startedAt, finishedAt: Date.now(),
     ...(state.stage === "complete" ? {} : { detail: failureDetail[state.stage] }),
-    ...(builderFailureStage ? { builderFailureStage } : {}),
+    builderFailureStage, builderUnverifiedPackage,
+    checkerFailureStage: state.checkerFailureStage, checkerUnverifiedPackage: state.checkerUnverifiedPackage,
   }
   await durableCreate(options.out, join(options.out, "qualification.json"), JSON.stringify(result, null, 2) + "\n")
   return result

@@ -15,7 +15,7 @@ const evidence: ProjectSetupEvidence = {
   startedAt: 1, finishedAt: 2, cleanupConfirmed: true, lifecycleHooks: "disabled", network: "disabled",
 }
 
-test("Ratchet qualification requires exact setup inputs and all 47 package identities", () => {
+test("Ratchet qualification requires exact setup inputs and all 44 reachable package identities", () => {
   const inspected = { status: "inputs_verified", profile, packages, setup: "not_run" }
   expect(() => verifyRatchetSetupInspection(inspected, profile, packages)).not.toThrow()
   expect(() => verifyRatchetSetupInspection({ ...inspected, setup: "passed" }, profile, packages)).toThrow("inspection")

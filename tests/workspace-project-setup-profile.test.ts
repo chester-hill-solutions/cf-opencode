@@ -21,9 +21,10 @@ function fixture(options: { dependency?: string; platform?: string; badIntegrity
   const os = options.platform === "darwin" ? "darwin" : "linux"
   const archive = (name: string, version: string) => `http://127.0.0.1:4873/${name}/-/${name}-${version}.tgz`
   const packages = {
-    alpha: ["alpha@1.2.3", archive("alpha", "1.2.3"), { dependencies: { base: "^2.0.0" }, os, cpu: "x64", libc: "glibc" }, options.badIntegrity ? "sha512-AAAA" : integrity],
+    alpha: ["alpha@1.2.3", archive("alpha", "1.2.3"), { dependencies: { base: "^2.0.0" }, optionalDependencies: { "darwin-only": "1.0.0" }, os, cpu: "x64", libc: "glibc" }, options.badIntegrity ? "sha512-AAAA" : integrity],
     base: ["base@2.3.4", archive("base", "2.3.4"), {}, integrity],
-    "darwin-only": ["darwin-only@1.0.0", archive("darwin-only", "1.0.0"), { os: "darwin", cpu: "x64" }, integrity],
+    "darwin-only": ["darwin-only@1.0.0", archive("darwin-only", "1.0.0"), { os: "darwin", cpu: "x64", dependencies: { "foreign-child": "1.0.0" } }, integrity],
+    "foreign-child": ["foreign-child@1.0.0", archive("foreign-child", "1.0.0"), {}, integrity],
     "musl-only": ["musl-only@1.0.0", archive("musl-only", "1.0.0"), { os: "linux", cpu: "x64", libc: "musl" }, integrity],
     "arm-only": ["arm-only@1.0.0", archive("arm-only", "1.0.0"), { os: "linux", cpu: "arm64" }, integrity],
   }
@@ -32,7 +33,7 @@ function fixture(options: { dependency?: string; platform?: string; badIntegrity
 }
 
 describe("portable real-project offline setup input profile", () => {
-  test("accepts the pinned profile and derives only Linux x64 glibc package rows", () => {
+  test("derives reachable Linux packages and omits compatible children of foreign optional branches", () => {
     const value = fixture()
     const result = workspaceProjectSetupInputs(value.profile, value.manifest, value.lockfile)
     expect(result.packages).toEqual([{ name: "alpha", version: "1.2.3" }, { name: "base", version: "2.3.4" }])

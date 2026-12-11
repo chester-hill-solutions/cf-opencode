@@ -24,6 +24,15 @@ export interface WorkspaceProjectSetupCache { sha256: string; bytes: number }
 export interface WorkspaceProjectSetupPackage { name: string; version: string }
 export interface WorkspaceProjectSetupInput { packages: WorkspaceProjectSetupPackage[] }
 
+export const WORKSPACE_PROJECT_SETUP_GUEST_EXIT = {
+  frame: 120,
+  runtime: 121,
+  cache_unpack: 122,
+  frozen_install: 123,
+  verify_outputs: 124,
+} as const
+export type WorkspaceProjectSetupGuestFailureStage = keyof typeof WORKSPACE_PROJECT_SETUP_GUEST_EXIT
+
 export const WORKSPACE_PROJECT_SETUP_LIMITS = {
   manifestBytes: 64 * 1024,
   lockfileBytes: 256 * 1024,
@@ -270,11 +279,27 @@ function projectSetupInputs(registry: string, manifestText: string, lockfileText
   const checked = checkedProjectRows(registry, manifestText, lockfileText)
   const rows = compatibleRows(checked.rows), rowNames = new Set(rows.map(row => row.name))
   ensureSelectedPackages(checked.selected, rowNames)
-  const packages = rows.map(({ name, version }) => ({ name, version }))
+  const packages = reachableProjectPackages(rows, checked.selected).map(({ name, version }) => ({ name, version }))
     .sort((left, right) => left.name.localeCompare(right.name) || left.version.localeCompare(right.version))
   if (!packages.length) throw inputError()
   return { packages }
 }
 function ensureSelectedPackages(selected: Record<string, string>[], rowNames: Set<string>): void {
   for (const index of [0, 1]) for (const name of Object.keys(selected[index] ?? {})) if (!rowNames.has(name)) throw inputError()
+}
+
+/** Platform-neutral children of incompatible package branches are not installed. */
+function reachableProjectPackages(rows: ProjectPackageRow[], selected: Record<string, string>[]): ProjectPackageRow[] {
+  const available = new Map(rows.map(row => [row.name, row]))
+  const pending = selected.flatMap(dependencies => Object.keys(dependencies))
+  const reached = new Map<string, ProjectPackageRow>()
+  while (pending.length) {
+    const row = available.get(pending.pop() ?? "")
+    if (!row || reached.has(row.name)) continue
+    reached.set(row.name, row)
+    for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      pending.push(...Object.keys(dependencyMap(row.metadata[field])))
+    }
+  }
+  return [...reached.values()]
 }

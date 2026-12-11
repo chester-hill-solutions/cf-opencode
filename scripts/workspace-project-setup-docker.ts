@@ -1,5 +1,6 @@
 import { join } from "node:path"
-import type { WorkspaceProjectSetupInput, WorkspaceProjectSetupProfile } from "../src/workspace-project-setup"
+import { WORKSPACE_PROJECT_SETUP_GUEST_EXIT, type WorkspaceProjectSetupGuestFailureStage,
+  type WorkspaceProjectSetupInput, type WorkspaceProjectSetupProfile } from "../src/workspace-project-setup"
 import { durableCreate, inspectCheckerImage, removeOwned, type DockerResult, type DockerRunner } from "./workspace-check-docker"
 
 const profileLabel = "org.aboiteau.setup.profile"
@@ -14,7 +15,11 @@ const inspectBudget = { timeoutMs: inspectTimeoutMs }
 
 type Outcome = "passed" | "failed" | "timeout" | "collector_error" | "cleanup_unknown"
 type PackageSet = WorkspaceProjectSetupInput["packages"]
-interface Execution { outcome: Outcome; exitCode: number | null; packages: PackageSet; detail?: string }
+interface Execution {
+  outcome: Outcome; exitCode: number | null; packages: PackageSet; detail?: string
+  checkerFailureStage?: WorkspaceProjectSetupGuestFailureStage
+  unverifiedPackage?: string
+}
 export interface ProjectSetupEvidence extends Execution {
   schemaVersion: 1
   provenance: "local_operator"
@@ -91,9 +96,23 @@ function expectedResult(value: unknown, packages: PackageSet) {
   if (JSON.stringify(value) !== expected) throw new Error("The checker response did not verify the expected installed packages.")
 }
 
-function describeFailure(result: DockerResult) {
+const guestFailureDetails: Record<WorkspaceProjectSetupGuestFailureStage, string> = {
+  frame: "The checker could not verify or stage the input frame.",
+  runtime: "The checker runtime did not match the pinned Bun and platform.",
+  cache_unpack: "Bun could not unpack the approved cache.",
+  frozen_install: "Bun did not complete the frozen offline installation.",
+  verify_outputs: "The checker did not verify the locked package outputs or unchanged inputs.",
+}
+const guestFailureStages = Object.keys(WORKSPACE_PROJECT_SETUP_GUEST_EXIT) as WorkspaceProjectSetupGuestFailureStage[]
+
+function failedSetup(state: ReturnType<typeof parseCheckerState>, result: DockerResult, packages: PackageSet): Execution {
+  const failure = { outcome: "failed" as const, exitCode: state.exitCode, packages: [] }
+  if (state.oom) return { ...failure, detail: "The checker exceeded its memory limit." }
+  const stage = guestFailureStages.find(key => WORKSPACE_PROJECT_SETUP_GUEST_EXIT[key] === state.exitCode)
+  if (!stage) return { ...failure, detail: "The disposable checker did not verify the project install." }
   const message = new TextDecoder().decode(result.stderr).trim()
-  return /^[a-z][a-z0-9 _.-]{7,120}$/i.test(message) ? message : "The disposable checker did not verify the project install."
+  const unverified = stage === "verify_outputs" && packages.find(pkg => message === `unverified-package=${pkg.name}`)
+  return { ...failure, checkerFailureStage: stage, detail: guestFailureDetails[stage], ...(unverified ? { unverifiedPackage: unverified.name } : {}) }
 }
 
 async function startSetup(docker: DockerRunner, name: string, inputStream: ReadableStream<Uint8Array>, packages: PackageSet): Promise<Execution> {
@@ -101,8 +120,7 @@ async function startSetup(docker: DockerRunner, name: string, inputStream: Reada
   if (result.timedOut) return { outcome: "timeout", exitCode: null, packages: [] }
   if (result.outputExceeded) return { outcome: "collector_error", exitCode: null, packages: [], detail: "The checker exceeded its output limit." }
   const state = parseCheckerState(dockerJSON(await docker(["inspect", name], inspectBudget), "The checker exit state was unavailable."))
-  if (state.exitCode !== 0) return { outcome: "failed", exitCode: state.exitCode, packages: [],
-    detail: state.oom ? "The checker exceeded its memory limit." : describeFailure(result) }
+  if (state.exitCode !== 0) return failedSetup(state, result, packages)
   expectedResult(dockerJSON(result, "The checker result was unavailable."), packages)
   return { outcome: "passed", exitCode: 0, packages }
 }

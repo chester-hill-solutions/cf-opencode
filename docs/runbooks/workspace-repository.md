@@ -488,11 +488,14 @@ RATCHET_EVIDENCE_OUT=/path/to/new-private-evidence \
 Read `qualification.json` for the completed stage and outcome.
 `checker/evidence.json` records what the disposable checker observed when
 it started. In CI, report a verified install only after the job and both
-results pass and the checker confirms cleanup. Expect 47 locked Linux
-dependencies for this revision. If a stage fails, review the stage outcome
-before retrying. On an interrupted local run, keep the private output and
-reconcile the owned container as described above. The workflow uploads the
-two evidence files and discards the cache and package files with the runner.
+results pass and the checker confirms cleanup. Expect 44 locked Linux
+dependencies for this revision. If a stage fails, review
+`builderFailureStage` or `checkerFailureStage` when present. The checker
+distinguishes input staging, runtime verification, unpacking, installation,
+and output verification. On an interrupted local run, keep the private
+output and reconcile the owned container as described above. The workflow
+uploads the two evidence files and discards the cache and package files
+with the runner.
 
 ## Sync a published working branch
 

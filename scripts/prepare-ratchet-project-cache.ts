@@ -5,6 +5,7 @@ import { join, resolve } from "node:path"
 import { WORKSPACE_OFFLINE_SETUP_BUN_VERSION } from "../src/workspace-offline-setup"
 import { WORKSPACE_PROJECT_SETUP_LIMITS, workspaceProjectSetupInputsForRegistry, type WorkspaceProjectSetupInput } from "../src/workspace-project-setup"
 import { readProjectSetupGitInputs } from "./workspace-project-setup-source"
+import { firstUnverifiedProjectSetupPackage } from "../runtime/project-setup/bootstrap"
 
 export const RATCHET_SETUP_SOURCE = {
   repository: "https://github.com/chester-hill-solutions/ratchet-strap",
@@ -14,14 +15,14 @@ export const RATCHET_SETUP_SOURCE = {
   lockfileSHA256: "ecbf094efe6bd075526583454e58b6abdeb200b28e78505b74a5143671fd3b0f",
 } as const
 export const RATCHET_SETUP_REGISTRY = "https://registry.npmjs.org"
-export const RATCHET_SETUP_EXPECTED_PACKAGE_COUNT = 47
+export const RATCHET_SETUP_EXPECTED_PACKAGE_COUNT = 44
 const SETUP_TIMEOUT_MS = 90_000
 const FAILURE = "Ratchet project cache could not be prepared from the pinned source."
 
-type CacheFailureStage = "preflight" | "warm_install" | "pack" | "archive_size" | "readback"
+type CacheFailureStage = "preflight" | "warm_install" | "warm_package_verification" | "pack" | "archive_size" | "readback"
 
 export class RatchetCachePreparationError extends Error {
-  constructor(readonly stage: CacheFailureStage) { super(FAILURE) }
+  constructor(readonly stage: CacheFailureStage, readonly packageName?: string) { super(FAILURE) }
 }
 
 export interface PreparedRatchetProjectCache {
@@ -91,19 +92,29 @@ async function warmRatchetCache(source: string, directory: string, inputs: { man
       writeFile(join(project, "bun.lock"), inputs.lockfile, { mode: 0o600 }),
       writeFile(join(project, "bunfig.toml"), `[install]\nregistry = ${JSON.stringify(RATCHET_SETUP_REGISTRY)}\n`, { mode: 0o600 })])
     const env = sanitizedEnvironment(project, home, cache, temporary)
-    const before = await verifySource(source)
-    if (!Buffer.from(before.manifest).equals(Buffer.from(inputs.manifest)) || !Buffer.from(before.lockfile).equals(Buffer.from(inputs.lockfile))) throw new Error(FAILURE)
-    await assertStagedInputs(project, inputs)
+    await assertInputsStable(source, project, inputs)
     await command([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--no-env-file"], project, env, "warm_install")
+    const unverifiedPackage = await firstUnverifiedProjectSetupPackage(project, plan.packages)
+    if (unverifiedPackage) {
+      const knownPackage = plan.packages.some(pkg => pkg.name === unverifiedPackage)
+      if (!knownPackage) throw new RatchetCachePreparationError("warm_package_verification")
+      throw new RatchetCachePreparationError("warm_package_verification", unverifiedPackage)
+    }
     await command([process.execPath, "--no-env-file", "pm", "cache", "pack", artifact], project, env, "pack")
-    const after = await verifySource(source)
-    if (!Buffer.from(after.manifest).equals(Buffer.from(inputs.manifest)) || !Buffer.from(after.lockfile).equals(Buffer.from(inputs.lockfile))) throw new RatchetCachePreparationError("readback")
-    await assertStagedInputs(project, inputs)
+    await assertInputsStable(source, project, inputs)
     return { artifact, cache: await digestFile(artifact), packages: plan.packages }
   } catch (error) {
     await rm(artifact, { force: true })
     throw error
   } finally { await rm(isolated, { recursive: true, force: true }) }
+}
+
+async function assertInputsStable(source: string, project: string, inputs: { manifest: Uint8Array; lockfile: Uint8Array }): Promise<void> {
+  const observed = await verifySource(source)
+  if (!Buffer.from(observed.manifest).equals(Buffer.from(inputs.manifest)) || !Buffer.from(observed.lockfile).equals(Buffer.from(inputs.lockfile))) {
+    throw new RatchetCachePreparationError("readback")
+  }
+  await assertStagedInputs(project, inputs)
 }
 
 async function assertStagedInputs(project: string, inputs: { manifest: Uint8Array; lockfile: Uint8Array }): Promise<void> {

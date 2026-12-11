@@ -1555,16 +1555,20 @@ the fixture receipt in Work.
 
 The first real candidate is the public RatchetStrap revision `8ba656a` and
 tree `74fd396`. Source preflight verified the committed manifest and
-lockfile and identified 47 dependencies for the Linux checker. An empty-cache
+lockfile and identified 44 dependencies reachable from the project root on
+the Linux checker. An empty-cache
 trial stopped on missing packages and left both inputs unchanged. The
 RatchetStrap qualification workflow warms and seals the public dependencies in
 a clean Linux builder and hands the cache to a fresh checker with networking
 disabled. It retains the qualification and checker evidence. The project
 cache, package archives, and raw build output stay in the runner.
 
-Public registry metadata for all 47 Linux entries matched the committed
-integrity values and totaled about 290 MiB unpacked. The checker allows a
-sealed cache up to 384 MiB within its 1 GiB disposable workspace.
+Public registry metadata matched the committed integrity values for the 47
+rows with Linux-compatible platform fields. Three of those rows are reachable
+only through dependencies for other platforms. The builder produced a
+281 MiB pack for the actual graph, above the original 256 MiB limit.
+The checker allows a sealed cache up to 384 MiB within its 1 GiB disposable
+workspace.
 [Bun cache pack format](https://bun.com/docs/pm/cli/pm).
 
 A successful native run establishes dependency installation for this revision,
