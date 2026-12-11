@@ -1487,9 +1487,20 @@ as the integrated starting point.
   to head. Assert that passive inspection and comparison cause no checkout,
   setup, check dispatch, model use or publication.
 
+Synthetic signed-in Chrome at 390 px and 1240 px verified repository
+selection before the request, compact inspection and recovery without losing
+the draft, exact baseline and head presentation, and retrying Changed files
+with keyboard focus preserved. The local Git fixture verified partial
+listing, committed paths only and no index mutation. The Worker fixture
+verified refusal of mismatched or unavailable revisions.
+[Git regression](../tests/workspace-patch.test.ts) ·
+[Worker regressions](../test/workspace-check-dispatch.test.ts) ·
+[Work runbook](runbooks/workspace-repository.md#inspect-readiness-and-changes-in-work).
+
 The next local slices extend the existing offline checker to a specifically
-requested base revision and qualify approved setup in a credential-free environment. Retain exact
-repository, lockfile and image identities for any reusable setup result. The
+requested base revision and qualify approved setup in a credential-free
+environment. Retain exact repository, lockfile and image identities for any
+reusable setup result. The
 [coding workflow acceptance](#remaining-coding-workflow-acceptance) defines the
 remaining cases. Hosted qualification of changed files requires the matching
 runtime image and Worker. Qualify the matched pair together.
