@@ -1,7 +1,7 @@
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
-import type { WorkspaceReview } from "../../src/workspace-review"
+import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/workspace-review"
 import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_REVIEW_CHANGES_PATH } from "../../src/workspace-review-changes"
@@ -13,7 +13,7 @@ import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate
 import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
-import { api, apiAck, apiBlob, ApiError } from "../shared/api"
+import { api, apiAck, apiBlob, apiResponse, ApiError } from "../shared/api"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
 
@@ -117,6 +117,17 @@ export function readPatch(token: string, key: string, revision: WorkspacePatchRe
   const query = new URLSearchParams({ ...revision })
   const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
   return apiBlob(token, `${conversationPath(key)}/workspace/review/patch?${query}`, signal)
+}
+
+export async function readReviewSummary(token: string, key: string, revision: WorkspacePatchRevision & {
+  bindingID: string; turnID?: string
+}, controllerSignal: AbortSignal): Promise<Blob> {
+  const query = new URLSearchParams({ ...revision })
+  const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
+  const response = await apiResponse(token, `${conversationPath(key)}${WORKSPACE_REVIEW_SUMMARY_PATH}?${query}`, { signal })
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+  if (contentType !== "text/plain") throw new Error("The server did not return a review summary.")
+  return response.blob()
 }
 
 export async function readReviewChanges(token: string, key: string, revision: WorkspacePatchRevision & { bindingID: string }, controllerSignal: AbortSignal) {

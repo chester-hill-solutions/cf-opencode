@@ -3,10 +3,12 @@ import type { ConversationState } from "../conversation-state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
-import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
+import { WORKSPACE_REVIEW_RESTORE_PATH, WORKSPACE_REVIEW_SUMMARY_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
+import { formatWorkspaceReviewSummary, workspaceReviewSummaryFilename, type WorkspaceReviewSummaryOrder } from "../workspace-review-summary"
+import { turnByID } from "../turns"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
-import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
+import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader, type WorkspacePatchRevision } from "../workspace-patch"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
@@ -122,13 +124,70 @@ async function reviewRevisionRequest(url: URL, store: ConversationStore, checks:
   }
 }
 
+function summarySelection(params: URLSearchParams) {
+  const turnIDs = params.getAll("turnID")
+  const turnID = turnIDs[0]
+  if (turnIDs.length > 1 || (turnID !== undefined && !/^[!-~]{1,128}$/.test(turnID))) throw new Error("Invalid Work turn")
+  const revisionParams = new URLSearchParams(params)
+  revisionParams.delete("turnID")
+  return { ...patchSelection(revisionParams), turnID }
+}
+
+function matchesSummaryHead(head: WorkspaceReviewHead | null, revision: WorkspacePatchRevision): head is WorkspaceReviewHead {
+  return !!head && head.commit === revision.commit && head.tree === revision.tree
+}
+
+async function selectedSummaryOrder(store: ConversationStore, turnID?: string): Promise<WorkspaceReviewSummaryOrder | null | undefined> {
+  if (turnID === undefined) return null
+  const turn = await store.getTurn(turnID)
+  if (!turn) return undefined
+  const order = await store.turnWorkOrder(turn)
+  if (turn.hasWorkOrder && !order) return undefined
+  const criteria = order ? { goal: order.goal, acceptanceCriteria: order.acceptanceCriteria } : undefined
+  return { turnID: turn.id, acceptedAt: turn.acceptedAt, order: criteria }
+}
+
+function summaryStale(): Response { return patchError(409, "Review changed. Refresh Review and download again.") }
+function summaryTurnUnavailable(): Response {
+  return patchError(404, "The selected Work turn is no longer available. Clear the selection or choose another turn.")
+}
+
+async function reviewSummaryRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher) {
+  let selection: ReturnType<typeof summarySelection>
+  try { selection = summarySelection(url.searchParams) }
+  catch { return patchError(400, "A review summary requires the reviewed binding, base, commit and tree.") }
+
+  try {
+    const { revision, turnID } = selection
+    const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
+    if (!binding) return summaryStale()
+    const review = await readReview(binding, checks, dispatcher)
+    if (!matchesSummaryHead(review.head, revision)) return summaryStale()
+    const order = await selectedSummaryOrder(store, turnID)
+    if (order === undefined) return summaryTurnUnavailable()
+
+    const head = await checks.reviewHead(binding)
+    if (!matchesSummaryHead(head, revision)) return summaryStale()
+    const current = await store.get()
+    if (JSON.stringify(current.workspaceRepository) !== JSON.stringify(binding)) return summaryStale()
+    if (order && !turnByID(current, order.turnID)) return summaryTurnUnavailable()
+    const body = formatWorkspaceReviewSummary({ binding, revision, observedAt: head.observedAt, order, checks: review.checks })
+    return new Response(body, { headers: {
+      "cache-control": "private, no-store", "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff",
+      "content-disposition": `attachment; filename="${workspaceReviewSummaryFilename(revision.commit)}"`,
+    } })
+  } catch { return patchError(503, "The verified review summary is unavailable. Refresh Review and try again.") }
+}
+
 async function reviewRequest(
   request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
 ): Promise<Response> {
   const url = new URL(request.url)
   const revisionRead = url.pathname === patchPath || url.pathname === WORKSPACE_REVIEW_CHANGES_PATH
-  if (url.pathname !== reviewPath && !revisionRead) return patchError(404, "Workspace review route not found.")
+  const summaryRead = url.pathname === WORKSPACE_REVIEW_SUMMARY_PATH
+  if (url.pathname !== reviewPath && !revisionRead && !summaryRead) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
+  if (summaryRead) return reviewSummaryRequest(url, store, checks, dispatcher)
   if (revisionRead) return reviewRevisionRequest(url, store, checks)
   try { return Response.json(await readPublicReview(await store.get(), checks, dispatcher), { headers: noStore }) }
   catch { return patchError(503, "Workspace review is unavailable.") }

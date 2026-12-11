@@ -5,6 +5,7 @@ import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
 
 export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
+export const WORKSPACE_REVIEW_SUMMARY_PATH = "/workspace/review/summary"
 
 export interface WorkspaceReviewHead {
   commit: string

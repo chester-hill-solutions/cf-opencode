@@ -2697,7 +2697,8 @@ check-ins and data exports are examples of the API key and user sign-in paths.
 
 **Product status (2026-11-23).** R2-9 turns a work request into a checked change
 that a person can review and continue. Isolated hosted runs qualified revision,
-private publication and branch sync. Patch handoff has local coverage. Hosted
+private publication and branch sync. The patch and companion summary have
+[local handoff coverage](#remaining-coding-workflow-acceptance). Hosted
 Actionable Status verified progress recovery, stop during runtime reconnection,
 and live Slack delivery. The isolated daily run and CLI model selection are
 qualified. See §5.3 for live replies, hosted GitHub issue submission and
@@ -3080,7 +3081,7 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General work can start without a repository. Work puts optional repository selection before the first request and exposes a passive inspection for a running checkout. The internal canary verified file, Git and session recovery and unbound Slack admission. Local sequential proofs and internal canary warm/cold binding and restore passed. | Run authorized setup without service credentials and expose required services and network. Retain setup evidence by repository, lockfile and image identity. Measure ready-to-work time including clone and setup. Qualify the deployed paths and remaining private credential boundaries. |
 | **2 — Completion criteria (R1-4, R2-9)** | Repository binding, exact-turn reads and typed interactions exist. Hosted CLI issue input opened the exact Work turn. The local structured slice carries the goal, selected context, constraints and acceptance criteria through Work, HTTP, CLI and MCP. | Qualify the structured slice on the next hosted candidate. Add explicit workspace selection and retention, carry review evidence with the durable handle, and expose authorized repository and publication policy. Qualify the shared caller contract under G1-C. |
 | **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified check records. It compares like-for-like receipts and lists committed changed files, prioritizing test and configuration paths. The private fixture has a passing hosted Review receipt. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add an explicit base-revision check after branches diverge, independent CI and task acceptance evidence, and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files against the matching runtime image. |
-| **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Work Review shows the acceptance criteria recorded on the selected turn. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Carry the recorded criteria into the portable review package. Add review rationale, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
+| **4 — Review/local handoff (R2-9, R1-4c)** | **Verified patch and review summary implemented locally.** Work downloads a companion text summary for the same repository, base, commit and tree as the patch. The summary includes the chosen retained turn's recorded criteria and exact-revision check evidence. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Handoff runbook](runbooks/workspace-repository.md#download-a-review-handoff) · [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, cost and trace ID when the sources are available. Qualify the deployed pair and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
 | **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
@@ -3092,8 +3093,17 @@ The current candidate's repository-readiness and exact-change slices include
 the E23/E24 cold recovery and symlink checks in the
 [current product sequence](#current-product-sequence).
 
+The local review handoff uses the same binding and revision for both files.
+The signed-in Chrome smoke requests both at 390 px and 1240 px, checks the
+downloaded files, and verifies that a moved revision gives the user a refresh
+path while keeping the chosen Work turn. The Worker exercises missing turns,
+unavailable revisions and movement during export. A clean Git checkout
+verifies the patch against the recorded tree.
+[Browser smoke](../scripts/smoke-work-publish.ts) ·
+[Worker regression](../test/workspace-review-summary.test.ts).
+
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
-check output above. Add **R2-9.5 review package/local patch handoff** and
+check output above. Qualify **R2-9.5 review package/local patch handoff** and
 **R2-9.6 caller-requested revision on an existing branch/PR**. The first revision
 entry is explicit API/CLI input. **R2-9.7 agent automations** adds opted-in
 scheduled and event-driven runs through the same workspace, queue, usage, trace,
