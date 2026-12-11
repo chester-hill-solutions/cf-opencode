@@ -4,9 +4,9 @@ import { join } from "node:path"
 import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
 import {
-  isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256,
-  WORKSPACE_OFFLINE_SETUP_BUN_VERSION, WORKSPACE_OFFLINE_SETUP_PROFILE,
+  isWorkspaceOfflineSetup, workspaceOfflineSetupInputs,
 } from "../src/workspace-offline-setup"
+import { workspaceOfflineSetupEvidence } from "../src/workspace-offline-setup-report"
 
 async function readSavedSnapshot(directory: string) {
   const file = await open(join(directory, "snapshot.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -28,13 +28,6 @@ export async function readOfflineSetupEvidence(directory: string, receipt: Works
     snapshot.tree !== receipt.treeOID || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(receipt.binding)) {
     throw new Error("Setup evidence does not match its receipt")
   }
-  const { manifestSHA256, lockfileSHA256 } = await workspaceOfflineSetupInputs(snapshot)
-  return {
-    profile: WORKSPACE_OFFLINE_SETUP_PROFILE,
-    tool: { name: "bun", version: WORKSPACE_OFFLINE_SETUP_BUN_VERSION },
-    manifest: { path: "package.json", sha256: manifestSHA256 },
-    lockfile: { path: "bun.lock", sha256: lockfileSHA256 },
-    artifactSHA256: WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256,
-    policy: { network: "disabled", lifecycleHooks: "disabled", filesystem: "disposable" },
-  } as const
+  const inputs = await workspaceOfflineSetupInputs(snapshot)
+  return workspaceOfflineSetupEvidence(inputs)
 }

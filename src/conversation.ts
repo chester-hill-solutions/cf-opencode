@@ -590,7 +590,7 @@ export class Conversation extends DurableObject<Env> {
       checks: this.workspaceChecks, checkpoints: this.checkpoints, bucket: env.CHECKPOINTS, usage: this.nativeUsage,
       turnCommand: nativeCheckGrants?.command.bind(nativeCheckGrants),
       admission: task => this.admissions.withLock(task),
-      ...workspaceCheckDispatcherServices(env, () => this.key ?? ctx.id.name ?? ctx.id.toString(), at => this.scheduler.schedule("check:notify", at)),
+      ...workspaceCheckDispatcherServices(env, () => this.key ?? ctx.id.name ?? ctx.id.toString(), at => this.scheduler.schedule("check:notify", at), this.workspaceChecks),
     })
     connectOperatorNativeChecks({ usage: this.nativeUsage, embedded, grants: nativeCheckGrants, storage: ctx.storage, store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher, env, admission: task => this.admissions.withLock(task) })
     this.providerRepair = new ConversationProviderRepair({

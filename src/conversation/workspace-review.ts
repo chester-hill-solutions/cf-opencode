@@ -3,6 +3,7 @@ import type { ConversationState } from "../conversation-state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import { isWorkspaceOfflineSetup } from "../workspace-offline-setup"
+import { workspaceOfflineSetupReview } from "../workspace-offline-setup-report"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
@@ -131,7 +132,14 @@ async function reviewRequest(
   if (url.pathname !== reviewPath && !revisionRead) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
   if (revisionRead) return reviewRevisionRequest(url, store, checks)
-  try { return Response.json(await readPublicReview(await store.get(), checks, dispatcher), { headers: noStore }) }
+  try {
+    const state = await store.get()
+    const review = await readPublicReview(state, checks, dispatcher)
+    if (review.offlineSetup?.length && JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(state.workspaceRepository)) {
+      return patchError(409, "The workspace binding changed. Refresh Review to check offline setup evidence.")
+    }
+    return Response.json(review, { headers: noStore })
+  }
   catch { return patchError(503, "Workspace review is unavailable.") }
 }
 
@@ -144,8 +152,28 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
 }
 
-async function readPublicReview(state: ConversationState, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher) {
-  const review = await readReview(reviewBinding(state), checks, dispatcher)
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports">
+type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin">
+
+async function attachSetupReports(
+  review: WorkspaceReview, binding: WorkspaceRepositoryBinding | null, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher,
+) {
+  if (binding?.status !== "bound") return
+  try {
+    const identity = JSON.stringify(binding)
+    const records = (await checks.listOfflineSetupReports()).filter(record => JSON.stringify(record.report.receipt.binding) === identity)
+    if (records.length) {
+      const pin = dispatcher.offlineSetupPin()
+      review.offlineSetup = records.sort((a, b) => b.ack.reportedAt - a.ack.reportedAt)
+        .map(record => workspaceOfflineSetupReview(record, review.head, pin))
+    }
+  } catch { review.offlineSetupUnavailable = true }
+}
+
+async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
+  const binding = reviewBinding(state)
+  const review = await readReview(binding, checks, dispatcher)
+  await attachSetupReports(review, binding, checks, dispatcher)
   if (!review.head && review.repository?.status === "bound" && !checks.warm) {
     review.restore = hasReviewCheckpoint(state) ? "available" : "no_checkpoint"
   }
@@ -154,8 +182,8 @@ async function readPublicReview(state: ConversationState, checks: ConversationWo
 
 type ReviewRestorePorts = {
   store: Pick<ConversationStore, "get">
-  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm">
-  dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">
+  checks: PublicReviewChecks
+  dispatcher: PublicReviewDispatcher
   admission<T>(restore: () => Promise<T>): Promise<T>
   busy(): Promise<boolean>
   prepare(): Promise<void>
@@ -196,7 +224,7 @@ async function restoreReview(bindingID: string, ports: ReviewRestorePorts): Prom
     }
     await ports.prepare()
   }
-  const review = await readReview(binding, ports.checks, ports.dispatcher)
+  const review = await readPublicReview(state, ports.checks, ports.dispatcher)
   if (JSON.stringify(reviewBinding(await ports.store.get())) !== JSON.stringify(binding)) return bindingChanged()
   if (!review.head) {
     return restoreRefusal(503, "WORKSPACE_REVIEW_HEAD_UNAVAILABLE", "The current commit and tree could not be verified. Refresh Review to check again.")

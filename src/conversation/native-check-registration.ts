@@ -80,6 +80,7 @@ export function nativeCheckPassiveRoute(input: {
   revoke(): Promise<Response>
 }): Promise<Response> | undefined {
   if (input.path === "/native-check/grant/revoke" && input.request.method === "POST") return input.revoke()
+  if (input.path === "/workspace/check-collector/offline-setup-receipts") return input.dispatcher.reportOfflineSetup(input.request)
   if (/^\/workspace\/check-collector(?:\/|$)/.test(input.path)) return input.dispatcher.fetch(input.request)
   if (input.path === WORKSPACE_REVIEW_RESTORE_PATH && input.request.method === "POST") return undefined
   if (isWorkspaceCheckPath(input.path)) return workspaceCheckRequest(input.request, input.store, input.checks, input.dispatcher)

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { ContainerPort } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import type { TurnRecord } from "../turns"
@@ -10,7 +11,12 @@ import {
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+import { workspaceCheckObjectOID } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
+import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST } from "../workspace-offline-setup"
+import { workspaceOfflineSetupInputs } from "../workspace-offline-setup"
+import type { WorkspaceOfflineSetupRecord, WorkspaceOfflineSetupReport } from "../workspace-offline-setup-report"
+import { WorkspaceOfflineSetupReportStore } from "./workspace-offline-setup-report-store"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
 
@@ -22,6 +28,18 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const SHA256 = /^[0-9a-f]{64}$/
 type StoredCheckSource = WorkspaceCheckSnapshotIdentity & ({ canonicalJSON: string } | { etag: string })
+type VerifiedStreamTree = { files: { path: string; mode: "100644" | "100755"; oid: string }[]; symlinks: { path: string; target: string }[] }
+type SourceSetupObserver = { legacy(snapshot: VerifiedWorkspaceCheckSnapshot): Promise<void>; stream(tree: VerifiedStreamTree): void }
+type OfflineSetupSource = { intent: WorkspaceCheckIntent; identity: WorkspaceCheckSnapshotIdentity; manifestSHA256: string; lockfileSHA256: string }
+const offlineSetupEncoder = new TextEncoder()
+const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex")
+
+function streamSetupInput(tree: VerifiedStreamTree, path: string, expectedOID: string): void {
+  const matches = tree.files.filter(file => file.path === path)
+  if (tree.symlinks.length || matches.length !== 1 || matches[0]?.mode !== "100644" || matches[0]?.oid !== expectedOID) {
+    throw new Error("offline setup input object differs")
+  }
+}
 
 export interface WorkspaceCheckTurnOwner {
   turnID: string
@@ -145,7 +163,10 @@ async function readJSON(stream: ReadableStream<Uint8Array> | null, limit: number
 
 /** Immutable export intents only. This module never executes or accepts check results. */
 export class ConversationWorkspaceChecks {
-  constructor(private readonly options: WorkspaceChecksOptions) {}
+  private readonly offlineSetupReports: WorkspaceOfflineSetupReportStore
+  constructor(private readonly options: WorkspaceChecksOptions) {
+    this.offlineSetupReports = new WorkspaceOfflineSetupReportStore(options.storage, options.store, options.admission, id => this.get(id))
+  }
 
   get warm(): boolean { return this.options.isWarm() }
 
@@ -216,6 +237,45 @@ export class ConversationWorkspaceChecks {
     return intent
   }
 
+  /** Verify only the pinned root setup inputs while the retained source reader owns its own lock. */
+  async readOfflineSetupSource(id: string): Promise<OfflineSetupSource> {
+    return this.options.admission(async () => {
+      const intent = await this.get(id)
+      if (!intent || intent.status !== "exported" || !intent.source) throw new CheckError(404, "WORKSPACE_CHECK_NOT_FOUND")
+      const algorithm = intent.commitOID.length === 40 ? "SHA-1" : "SHA-256"
+      const manifestBytes = offlineSetupEncoder.encode(WORKSPACE_OFFLINE_SETUP_MANIFEST)
+      const lockfileBytes = offlineSetupEncoder.encode(WORKSPACE_OFFLINE_SETUP_LOCKFILE)
+      const [manifestOID, lockfileOID] = await Promise.all([
+        workspaceCheckObjectOID("blob", manifestBytes, algorithm), workspaceCheckObjectOID("blob", lockfileBytes, algorithm),
+      ])
+      let manifestSHA256: string | undefined, lockfileSHA256: string | undefined
+      const source = await this.storedSource(intent, {
+        async legacy(snapshot) {
+          if (snapshot.symlinks.length) throw new Error("offline setup source contains symlinks")
+          const inputs = await workspaceOfflineSetupInputs(snapshot)
+          manifestSHA256 = inputs.manifestSHA256
+          lockfileSHA256 = inputs.lockfileSHA256
+        },
+        stream(tree) {
+          if (tree.symlinks.length) throw new Error("offline setup source contains symlinks")
+          streamSetupInput(tree, "package.json", manifestOID)
+          streamSetupInput(tree, "bun.lock", lockfileOID)
+          manifestSHA256 = sha256(manifestBytes)
+          lockfileSHA256 = sha256(lockfileBytes)
+        },
+      })
+      if (!source || !manifestSHA256 || !lockfileSHA256) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+      return { intent, identity: source, manifestSHA256, lockfileSHA256 }
+    })
+  }
+
+  /** Commit one setup report only after its source was verified outside this lock. */
+  async retainOfflineSetupReport(report: WorkspaceOfflineSetupReport, expectedIntent: WorkspaceCheckIntent, reportedAt: number, setupConfigCurrent: () => boolean): Promise<WorkspaceOfflineSetupRecord> {
+    return this.offlineSetupReports.retain(report, expectedIntent, reportedAt, setupConfigCurrent)
+  }
+
+  listOfflineSetupReports(): Promise<WorkspaceOfflineSetupRecord[]> { return this.offlineSetupReports.list() }
+
   async list(): Promise<WorkspaceCheckIntent[]> {
     const rows = await this.options.storage.list<unknown>({ prefix: ROW_PREFIX, limit: MAX_INTENTS + 1 })
     if (rows.size > MAX_INTENTS) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
@@ -246,7 +306,7 @@ export class ConversationWorkspaceChecks {
     }
   }
 
-  private async storedSource(intent: WorkspaceCheckIntent): Promise<StoredCheckSource | undefined> {
+  private async storedSource(intent: WorkspaceCheckIntent, observer?: SourceSetupObserver): Promise<StoredCheckSource | undefined> {
     const object = await within(this.options.bucket.get(this.sourceKey(intent.requestID)))
     if (!object) return undefined
     const metadata = object.customMetadata
@@ -258,19 +318,20 @@ export class ConversationWorkspaceChecks {
     try {
       const clear = await this.options.checkpoints.decryptBody(object.body, true, metadata)
       return metadata.sourceFormat === WORKSPACE_CHECK_STREAM_FORMAT
-        ? await this.readStoredStream(intent, object, clear, metadata)
-        : await this.readLegacySource(intent, clear, metadata.sourceSHA256)
+        ? await this.readStoredStream(intent, object, clear, { metadata, observer })
+        : await this.readLegacySource(intent, clear, metadata.sourceSHA256, observer)
     } catch { throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE") }
   }
 
-  private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string) {
+  private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string, observer?: SourceSetupObserver) {
     const source = await verifyWorkspaceCheckSnapshot(await readJSON(body, LEGACY_SOURCE_BYTES), { regularFilesOnly: false })
     this.matchSource(intent, source)
     if (digest !== source.snapshotSHA256) throw new Error("source digest mismatch")
+    if (observer) await observer.legacy(source)
     return source
   }
 
-  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, metadata: Record<string, string>) {
+  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: SourceSetupObserver }) {
     const bytes = Number(metadata.sourceBytes)
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes || encryptedLength(bytes) !== object.size) {
       cancel(body)
@@ -281,7 +342,7 @@ export class ConversationWorkspaceChecks {
       this.matchSource(intent, value)
       if (metadata.sourceSHA256 !== value.snapshotSHA256) throw new Error("source digest mismatch")
       source = value
-    })
+    }, observer?.stream)
     await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS) })
     if (!source) throw new Error("source verification incomplete")
     return { ...(source as WorkspaceCheckSnapshotIdentity), etag: object.etag }
@@ -680,5 +741,6 @@ export class ConversationWorkspaceChecks {
   async clear(): Promise<void> {
     const [intents, owners] = await Promise.all([this.options.storage.list({ prefix: ROW_PREFIX }), this.options.storage.list({ prefix: OWNER_PREFIX })])
     await Promise.all([...intents.keys(), ...owners.keys()].map(key => this.options.storage.delete(key)))
+    await this.offlineSetupReports.clear()
   }
 }

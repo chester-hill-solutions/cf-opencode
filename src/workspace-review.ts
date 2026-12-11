@@ -3,6 +3,7 @@ import type { WorkspaceRepositoryBinding } from "./workspace-repository"
 import type { PublicationReceipt } from "./workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
+import type { WorkspaceOfflineSetupReview } from "./workspace-offline-setup-report"
 
 export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
 
@@ -29,6 +30,8 @@ export interface WorkspaceReview {
   head: WorkspaceReviewHead | null
   restore?: "available" | "no_checkpoint"
   checks: WorkspaceReviewCheck[]
+  offlineSetup?: WorkspaceOfflineSetupReview[]
+  offlineSetupUnavailable?: true
   /** Request IDs of retained checks with the same observed execution profile. */
   baselineComparisons?: Array<{ baseRequestID: string; headRequestID: string }>
   coverage: {

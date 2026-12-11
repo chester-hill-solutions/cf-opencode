@@ -84,6 +84,8 @@ export interface Env extends BrowserContainerSource {
   CHECK_COLLECTOR_TOKEN?: string
   CHECK_COLLECTOR_ID?: string
   CHECK_RUNNER_IMAGE_ID?: string
+  /** Separate pinned checker image for offline setup fixture reports. */
+  CHECK_SETUP_IMAGE_ID?: string
   /** Collector image's actual architecture, not the agent VM architecture. */
   CHECK_RUNNER_PLATFORM?: string
   CHECK_RUNNER_TIMEOUT_MS?: string

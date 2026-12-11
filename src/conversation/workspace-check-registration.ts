@@ -1,10 +1,16 @@
 import type { Env } from "../env"
 import type { SlackTarget } from "../state"
-import { checkCollectorConfig } from "../workspace-check-collector"
+import { checkCollectorConfig, checkOfflineSetupCollectorConfig } from "../workspace-check-collector"
 import { legacySettings } from "../vault"
+import type { ConversationWorkspaceChecks } from "./workspace-checks"
+import { workspaceOfflineSetupReportRequest } from "./workspace-offline-setup-reports"
 
-export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>) {
-  return { config: () => checkCollectorConfig(env), schedule, register: () => registerCheckConversation(env, key), notify: (target: SlackTarget, text: string) => notifyCheck(env, target, text) }
+export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>, checks: ConversationWorkspaceChecks) {
+  return { config: () => checkCollectorConfig(env), offlineSetupPin: () => {
+    const pin = checkOfflineSetupCollectorConfig(env)
+    return pin ? { imageID: pin.imageID, platform: pin.platform } : undefined
+  }, offlineSetupReport: (request: Request) => workspaceOfflineSetupReportRequest({ request, checks, config: checkOfflineSetupCollectorConfig(env), env }),
+  schedule, register: () => registerCheckConversation(env, key), notify: (target: SlackTarget, text: string) => notifyCheck(env, target, text) }
 }
 
 async function registerCheckConversation(env: Env, key: () => string): Promise<void> {
