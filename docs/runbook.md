@@ -380,6 +380,10 @@ Worker availability. `GET /api/auth/config` reports whether sign-up is
 enabled. Verify the auth endpoints separately after deploying or restoring a
 Worker.
 
+Set `EMAIL_FROM` to an address on a verified Email Sending domain in the
+Worker's Cloudflare account. Production uses the existing `chsolutions.ca`
+sending domain.
+
 Before applying `0002_auth_identity.sql`, record the D1 recovery bookmark and
 the tenant, agent and channel-binding counts. Apply only pending migrations
 from the deployed revision. Verify the same row counts and an empty
