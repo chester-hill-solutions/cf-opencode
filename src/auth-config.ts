@@ -6,7 +6,7 @@
  * This route answers only those booleans. It never mints OAuth state or echoes
  * a client id, redirect URI, secret or any other configuration value.
  */
-import { trustedAuthOrigins } from "./auth"
+import { trustedAuthOrigins } from "./auth-origins"
 export const AUTH_CONFIG_PATH = "/api/auth/config"
 
 /**
