@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { conversationKey } from "../src/tenancy"
 import {
   WORKSPACE_GITHUB_CI_PATH, workspaceGitHubCIRunURL, type WorkspaceGitHubCIObservation,
   type WorkspaceGitHubCIReview, type WorkspaceGitHubCIRun,
@@ -11,8 +12,9 @@ import type { WorkspaceReview } from "../src/workspace-review"
 const origin = "https://github-ci-evidence.invalid"
 const publicDirectory = resolve(import.meta.dir, "../public")
 const csrfToken = "github-ci-fixture-csrf"
-const conversation = "exact-commit-ci"
-const conversationPath = `/api/conversations/${conversation}`
+const agent = { tenantID: "ci-fixture-tenant", agentID: "ci-fixture-agent" }
+const conversation = conversationKey(agent, "exact-commit-ci")
+const conversationPath = `/api/conversations/${encodeURIComponent(conversation)}`
 const reviewPath = `${conversationPath}/workspace/review`
 const refreshPath = `${conversationPath}${WORKSPACE_GITHUB_CI_PATH}`
 const date = Date.UTC(2026, 11, 11, 16, 22)
@@ -53,7 +55,7 @@ const work = {
 }
 const apiResponses = new Map<string, unknown>([
   ["/api/session", { user: { id: "fixture-reviewer", email: "fixture@example.invalid" },
-    session: { id: "fixture-session" }, csrfToken, binding: null }],
+    session: { id: "fixture-session" }, csrfToken, binding: agent }],
   ["/api/usage", { date: "2026-12-11", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 }],
   ["/api/conversations", { conversations: [{ key: conversation, lastSeenAt: date }] }],
   [`${conversationPath}/turns`, work],

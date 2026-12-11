@@ -16,15 +16,20 @@ export function slackIntakeRoute(request: Request, env: Env, key: string): Promi
   return slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}?key=${encodeURIComponent(key)}`)
 }
 
+function browserGrantDenied(browser: boolean, body: Record<string, unknown>): boolean {
+  return browser && body.nativeCheckGrant !== undefined
+}
+
 export async function messageRoute(
   request: Request,
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   recordConversation: (() => void) | undefined,
-  replayOnly = false,
+  { replayOnly = false, browser = false }: { replayOnly?: boolean; browser?: boolean } = {},
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
   const body = parsed.value
+  if (browserGrantDenied(browser, body)) return Response.json({ error: "operator authorization required" }, { status: 403 })
   const nativeCheckGrant = publicNativeCheckGrant(body.nativeCheckGrant)
   const error = messageError(body, nativeCheckGrant)
   if (error) return Response.json({ error }, { status: 400 })

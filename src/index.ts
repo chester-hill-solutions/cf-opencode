@@ -16,6 +16,7 @@ import { logEvent } from "./log"
 import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
 import { workRunTransferRoute } from "./work-run-transfer-route"
+import { browserWorkBoundary } from "./browser-work-scope"
 import {
   authenticateRequest,
   requestTenantID,
@@ -152,8 +153,13 @@ async function authorizedApi(request: Request, env: Env, url: URL, ctx: Executio
   }
   const response = url.pathname === "/api/session" && request.method === "GET"
     ? await sessionContext(env, auth.actor)
-    : await handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(auth.actor) })
+    : await handleScopedApi(request, env, url, { ctx, actor: auth.actor })
   return withSessionCookies(response, auth.actor)
+}
+
+async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
+  const scoped = await browserWorkBoundary(request, env, url, actor)
+  return scoped ?? handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session" })
 }
 
 function workReviewAuthority(actor: AuthActor): boolean { return actor.kind === "session" || actor.token === "api" }
@@ -181,16 +187,16 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
   return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, record: () => void): Promise<Response | undefined> {
-  return await conversationInteractionsRoute(request, suffix, conversation, record) ??
-    await workMessageReplayRoute(request, suffix, conversation) ??
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean }): Promise<Response | undefined> {
+  return await conversationInteractionsRoute(request, suffix, conversation, options.record) ??
+    await workMessageReplayRoute(request, suffix, conversation, options.browser) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
 
-async function workMessageReplayRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+async function workMessageReplayRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, browser: boolean): Promise<Response | undefined> {
   if (suffix.join("/") !== "messages/replay") return undefined
   if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-  return messageRoute(request, conversation, undefined, true)
+  return messageRoute(request, conversation, undefined, { replayOnly: true, browser })
 }
 
 async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
@@ -251,7 +257,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI }: { ctx: ExecutionContext; githubCI: boolean },
+  { ctx, githubCI, browser }: { ctx: ExecutionContext; githubCI: boolean; browser: boolean },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -329,7 +335,7 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, recordConversation)
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser })
   if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
@@ -457,7 +463,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    return messageRoute(request, conversation, recordConversation)
+    return messageRoute(request, conversation, recordConversation, { browser })
   }
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
     recordConversation()

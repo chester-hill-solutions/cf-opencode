@@ -17,9 +17,9 @@ import { betterAuth } from "better-auth"
 import type { BetterAuthOptions } from "better-auth"
 import { drizzle } from "drizzle-orm/d1"
 import { AuthConfigError, withSecureAuthDefaults } from "@chester-hill-solutions/auth"
-import { authTrustedOrigins } from "@chester-hill-solutions/auth/origin"
 import { drizzleAdapter } from "@chester-hill-solutions/auth-d1/drizzle-adapter"
 import { authSchema } from "@chester-hill-solutions/auth-d1/schema"
+import { localDevelopmentOrigin, trustedAuthOrigins } from "./auth-origins"
 import type { Env } from "./env"
 import { emailSender, passwordResetEmail, verificationEmail, type EmailSender } from "./email"
 import { logEvent } from "./log"
@@ -107,36 +107,6 @@ export interface AuthHooks {
   onUserCreated?: (user: { id: string; email: string; name?: string | null }) => Promise<void>
   /** Test seam: capture messages instead of sending them. */
   emailSender?: EmailSender
-}
-
-/** True for the plaintext localhost origins a developer machine uses. */
-function localDevelopmentOrigin(origin: string | undefined): boolean {
-  if (!origin) return false
-  try {
-    const url = new URL(origin)
-    if (url.protocol !== "http:") return false
-    return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "::1"
-  } catch {
-    return false
-  }
-}
-
-/**
- * Trusted origins for auth and CSRF: APP_ORIGIN first, then
- * APP_TRUSTED_ORIGINS. The CHS strict resolver refuses an empty list and
- * plaintext non-localhost origins; localhost http is allowed only behind the
- * explicit development flag.
- */
-export function trustedAuthOrigins(
-  env: Pick<AuthEnv, "APP_ORIGIN" | "APP_TRUSTED_ORIGINS">,
-): string[] {
-  const explicit = [env.APP_ORIGIN, ...(env.APP_TRUSTED_ORIGINS ?? "").split(/[,;\s]+/)]
-    .map((origin) => origin?.trim())
-    .filter((origin): origin is string => Boolean(origin))
-  return authTrustedOrigins({
-    explicit,
-    allowInsecureLocalhostDevFallback: localDevelopmentOrigin(env.APP_ORIGIN),
-  })
 }
 
 /** True when `origin` is one of the configured trusted origins. */

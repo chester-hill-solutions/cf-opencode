@@ -16,6 +16,7 @@
  */
 
 import { safePostLoginRedirectPath } from "@chester-hill-solutions/auth/redirect"
+import { AuthConfigError } from "@chester-hill-solutions/auth"
 import { createAuth, type AuthHooks } from "./auth"
 import { ensureSessionBinding } from "./auth-session"
 import type { Env } from "./env"
@@ -107,6 +108,23 @@ function rebuild(request: Request, body: string): Request {
   return new Request(request.url, { method: request.method, headers, body })
 }
 
+function unavailableAuth(): Response {
+  return Response.json(
+    { error: "authentication is temporarily unavailable" },
+    { status: 503, headers: { "cache-control": "no-store" } },
+  )
+}
+
+/** Convert only known auth configuration failures into a controlled response. */
+function configuredAuth(env: Env, hooks: AuthHooks): ReturnType<typeof createAuth> | Response {
+  try {
+    return createAuth(env, authHooks(env, hooks))
+  } catch (error) {
+    if (error instanceof AuthConfigError) return unavailableAuth()
+    throw error
+  }
+}
+
 // ── Sign-up answer ────────────────────────────────────────────────
 
 /**
@@ -183,7 +201,9 @@ async function verificationFailed(response: Response): Promise<boolean> {
 async function verifyEmailOnce(request: Request, env: Env, hooks: AuthHooks): Promise<Response> {
   const token = new URL(request.url).searchParams.get("token")
   const db = env.TENANCY
-  if (!db || !token) return createAuth(env, authHooks(env, hooks)).handler(request)
+  const auth = configuredAuth(env, hooks)
+  if (auth instanceof Response) return auth
+  if (!db || !token) return auth.handler(request)
   let claimID: string | null
   try {
     claimID = await claimVerificationToken(db, token)
@@ -195,7 +215,7 @@ async function verifyEmailOnce(request: Request, env: Env, hooks: AuthHooks): Pr
   }
   let response: Response
   try {
-    response = await createAuth(env, authHooks(env, hooks)).handler(request)
+    response = await auth.handler(request)
   } catch (error) {
     // A thrown verification must not burn the link.
     await releaseVerificationClaim(db, claimID).catch(() => undefined)
@@ -253,7 +273,8 @@ export async function handleEmailAuthRoute(
     if (limited) return limited
   }
   if (url.pathname === VERIFY_EMAIL_PATH) return verifyEmailOnce(request, env, hooks)
-  const auth = createAuth(env, authHooks(env, hooks))
+  const auth = configuredAuth(env, hooks)
+  if (auth instanceof Response) return auth
   const response = await auth.handler(await sanitizeRedirects(request))
   return url.pathname === SIGN_UP_PATH ? pendingSignup(response) : response
 }

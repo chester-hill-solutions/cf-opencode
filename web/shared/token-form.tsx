@@ -32,12 +32,12 @@ export const emptyAuthFields: AuthFields = { name: "", email: "", password: "", 
 /** Non-secret deployment switches the sign-in form renders. */
 export type AuthConfig = { slack: boolean; signup: boolean }
 
-export const defaultAuthConfig: AuthConfig = { slack: false, signup: true }
+export const defaultAuthConfig: AuthConfig = { slack: false, signup: false }
 
 /** Read the public config answer; unreadable values keep the safe defaults. */
 export function parseAuthConfig(value: unknown): AuthConfig {
   const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {}
-  return { slack: record.slack === true, signup: record.signup !== false }
+  return { slack: record.slack === true, signup: record.signup === true }
 }
 
 /** GET /api/auth/config without credentials; failure is "defaults", never an error page. */
