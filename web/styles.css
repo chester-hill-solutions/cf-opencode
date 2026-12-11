@@ -1157,6 +1157,22 @@ textarea.question-input {
 .review-check-group h3 {
   font-weight: 650;
 }
+.review-changes {
+  inline-size: 100%;
+  padding-block: 0.75rem;
+  border-block: 1px solid var(--border);
+}
+.review-changes > :not(summary) {
+  margin-block-start: 0.75rem;
+}
+.review-changes h4 {
+  margin-block-end: 0.35rem;
+  font-weight: 650;
+}
+.review-changes li {
+  margin-block-end: 0.35rem;
+  overflow-wrap: anywhere;
+}
 .review-check {
   display: grid;
   gap: 0.35rem;

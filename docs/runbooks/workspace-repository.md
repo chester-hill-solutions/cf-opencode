@@ -307,6 +307,29 @@ pushes without force and opens a draft pull request, recording a receipt so a
 retry with the same request ID returns the first one. Local CLI/tests do not
 constitute deployment or live checkout qualification.
 
+## Inspect readiness and changes in Work
+
+Select a repository in **Repository binding (optional)** before the first Work
+request if the conversation needs a managed checkout. **Inspect workspace**
+reads metadata from a running workspace. **Inspection details** shows the
+observed branch and commit, dependencies, tools and suggested commands. An
+inspection may return findings before any setup or project checks have run.
+The suggestions are text. For a cold bound workspace with a saved checkpoint,
+use **Restore workspace** in **Review workspace** when you want to bring the
+checkout back explicitly.
+
+**Review workspace** labels retained checks by recorded base and observed
+commit and tree. The comparison appears when both results used matching
+execution inputs and their completion and cleanup are confirmed. A changed
+result helps direct the review. It does not establish what caused the change.
+
+Open **Changed files** to list paths between the recorded base and the exact
+observed commit and tree. It reads up to 128 KiB of Git change records and
+displays up to 100 paths, with tests and configuration paths first. The groups
+use common filename and directory conventions. The list covers committed files.
+Refresh Review if the checkout moves. This surface requires a Worker and
+runtime image that both support changed-file inspection.
+
 ## Sync a published working branch
 
 Open **Review workspace** on a bound checkout. **Manual Sync** is the default.

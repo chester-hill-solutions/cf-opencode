@@ -127,7 +127,8 @@ overlay_control_server() {
     workspace-repository.ts \
     workspace-source-checkpoint.ts \
     workspace-sync.ts \
-    src/workspace-patch.ts; do
+    src/workspace-patch.ts \
+    src/workspace-review-changes.ts; do
     bounded docker cp "$ROOT/$dependency" "$CONTAINER_ID:/app/$dependency" \
       || fail "could not copy controller dependency $dependency to the stopped test container"
   done

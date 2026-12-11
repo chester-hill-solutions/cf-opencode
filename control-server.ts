@@ -81,6 +81,7 @@ import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, WORKSPACE_SOURCE_RESTO
 import { WorkspaceCompositeError } from "./workspace-composite"
 import { parseWorkspacePatchRevision } from "./src/workspace-patch"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
+import { WORKSPACE_REVIEW_CHANGES_PATH } from "./src/workspace-review-changes"
 import { createLifecycleGate, stopChild } from "./control-lifecycle"
 import { assertSafeArchiveMembers, linkStaysInside, safeRelativeLink } from "./src/tar"
 import {
@@ -206,13 +207,13 @@ function workspacePatchRoute(request: Request, host: WorkspaceRepositoryHost): P
       const body = await workspaceCheckRequest(request)
       const workspaceRepository = host.boundReceipt(body.workspaceRepository)
       const revision = parseWorkspacePatchRevision(body.base, body.commit, body.tree)
-      const diff = await invokeWorkspacePatch({ workspace: WORKSPACE, workspaceRepository, revision }, asAgentCommand)
+      const mode = new URL(request.url).pathname === WORKSPACE_REVIEW_CHANGES_PATH ? "changes" : "patch"
+      const diff = await invokeWorkspacePatch({ workspace: WORKSPACE, workspaceRepository, revision }, asAgentCommand, mode)
       host.boundReceipt(workspaceRepository)
-      return new Response(diff, { headers: { ...headers, "content-type": "application/octet-stream" } })
+      return new Response(diff, { headers: { ...headers, "content-type": mode === "changes" ? "application/json" : "application/octet-stream" } })
     } catch (error) {
-      if (error instanceof WorkspacePatchSizeLimit) return new Response(null, { status: 413, headers })
-      if (error instanceof WorkspacePatchStale || error instanceof WorkspaceRepositoryConflictError) return new Response(null, { status: 409, headers })
-      return new Response(null, { status: 503, headers })
+      const stale = error instanceof WorkspacePatchStale || error instanceof WorkspaceRepositoryConflictError
+      return new Response(null, { status: error instanceof WorkspacePatchSizeLimit ? 413 : stale ? 409 : 503, headers })
     }
   })
 }
@@ -274,6 +275,7 @@ const workspaceDeliveryRoutes = new Map([
   ["/workspace/publish-reviewed", workspacePublishRoute],
   ["/workspace/commit", workspaceCommitRoute],
   ["/workspace/review/patch", workspacePatchRoute],
+  [WORKSPACE_REVIEW_CHANGES_PATH, workspacePatchRoute],
   ["/workspace/sync", workspaceSyncRoute],
   [WORKSPACE_SOURCE_CHECKPOINT, workspaceSourceCheckpointRoute],
   [WORKSPACE_SOURCE_RESTORE, workspaceSourceRestoreRoute],

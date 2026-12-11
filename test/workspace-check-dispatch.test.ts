@@ -29,27 +29,32 @@ function api(path: string, method = "GET", body?: unknown, auth = headers, extra
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), { ...env, ...config, ...extra } as Env, { waitUntil() {} } as unknown as ExecutionContext)
 }
 function dispatcher(instance: Conversation): ConversationWorkspaceCheckDispatcher { return Reflect.get(instance, "checkDispatcher") }
-async function fixture(instance: Conversation, state: DurableObjectState) {
-  Object.assign(Reflect.get(instance, "env"), config)
-  const store = new ConversationStore(state.storage)
-  const selected = await store.selectWorkspaceRepository({ repository: "https://github.com/example/dispatch-fixture", baseBranch: "main", workingBranch: "task/check" }, crypto.randomUUID())
-  const binding = { ...selected.binding!, status: "bound" as const, baseCommit: "a".repeat(40) }
-  await store.acknowledgeWorkspaceRepository(binding)
-  const blob = enc.encode("trusted synthetic source\n"), blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
+async function checkedSource(content: string) {
+  const blob = enc.encode(content), blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
   const prefix = enc.encode("100644 file.txt\0"), tree = new Uint8Array(prefix.length + 20)
   tree.set(prefix); tree.set(Uint8Array.from(blobOID.match(/../g)!, value => parseInt(value, 16)), prefix.length)
   const treeOID = await workspaceCheckObjectOID("tree", tree, "SHA-1")
   const commit = enc.encode(`tree ${treeOID}\nauthor Fixture <f@example.invalid> 1 +0000\ncommitter Fixture <f@example.invalid> 1 +0000\n\nfixture\n`)
   const commitOID = await workspaceCheckObjectOID("commit", commit, "SHA-1")
-  const graph = { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", workspaceRepository: binding, commit: commitOID, tree: treeOID,
+  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", commit: commitOID, tree: treeOID,
     objects: [{ oid: commitOID, type: "commit", contentBase64: b64(commit) }, { oid: treeOID, type: "tree", contentBase64: b64(tree) }, { oid: blobOID, type: "blob", contentBase64: b64(blob) }] }
+}
+async function fixture(instance: Conversation, state: DurableObjectState, atBase = false) {
+  Object.assign(Reflect.get(instance, "env"), config)
+  const store = new ConversationStore(state.storage)
+  const selected = await store.selectWorkspaceRepository({ repository: "https://github.com/example/dispatch-fixture", baseBranch: "main", workingBranch: "task/check" }, crypto.randomUUID())
+  const source = await checkedSource("trusted synthetic source\n")
+  const binding = { ...selected.binding!, status: "bound" as const, baseCommit: atBase ? source.commit : "a".repeat(40) }
+  await store.acknowledgeWorkspaceRepository(binding)
+  const graph = { ...source, workspaceRepository: binding }
+  let observed = graph
   const calls: string[] = [], messages: { channel: string; replyTs?: string; text: string }[] = []
   let failNotify = false, schedules = 0
   instance.transport = port => ({ async fetch(input, init) {
     const req = input instanceof Request ? input : new Request(input, init), path = new URL(req.url).pathname
     calls.push(`${port} ${path}`)
-    if (path === "/workspace/checks/head") return Response.json({ ...graph, objects: undefined })
-    if (path === "/workspace/checks/snapshot") return Response.json(graph)
+    if (path === "/workspace/checks/head") return Response.json({ ...observed, objects: undefined })
+    if (path === "/workspace/checks/snapshot") return Response.json(observed)
     throw new Error("No preparation/session/provider/checkpoint operation is allowed")
   } })
   await Reflect.get(instance, "controlPlane").token()
@@ -59,7 +64,10 @@ async function fixture(instance: Conversation, state: DurableObjectState) {
   let registrations = 0
   options.register = async () => { registrations++; await realRegister() }
   options.notify = async (target: { channel: string; replyTs?: string }, text: string) => { messages.push({ ...target, text }); return !failNotify }
-  return { service, store, storage: state.storage, calls, messages, graph, realSchedule, schedules: () => schedules, registrations: () => registrations, failNotify(value: boolean) { failNotify = value } }
+  return { service, store, storage: state.storage, calls, messages, graph, realSchedule, schedules: () => schedules,
+    registrations: () => registrations, failNotify(value: boolean) { failNotify = value },
+    async changeHead(content: string) { observed = { ...await checkedSource(content), workspaceRepository: binding } },
+  }
 }
 async function queue(key: string, eventID = "event-check") {
   await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
@@ -294,6 +302,40 @@ describe("trusted workspace check dispatch", () => {
     })
   })
 
+  it("pairs retained base and head runs and leaves cold and changed head evidence unpaired", async () => {
+    const key = "review-baseline-receipts", stub = env.CONVERSATION.getByName(key)
+    const argv = ["bun", "--no-env-file", "--no-install", "test"]
+    const target = { channel, replyTs: "100.1" }
+    let changeHead: ((content: string) => Promise<void>) | undefined
+    await runInDurableObject(stub, async (instance, state) => {
+      const fixtureAtBase = await fixture(instance, state, true)
+      changeHead = fixtureAtBase.changeHead
+      expect(await fixtureAtBase.service.queue(argv, target, "check-base")).toContain("queued")
+    })
+    const base = await claim(key)
+    expect((await api(`conversations/${key}/attempts/${base.attemptID}/complete`, "POST", await completion(base))).status).toBe(200)
+    const url = `https://harness.test/api/conversations/${key}/workspace/review`
+    const read = async () => (await SELF.fetch(url, { headers: { authorization: "Bearer test-token" } })).json<WorkspaceReview>()
+    expect(await read()).toMatchObject({ baselineComparisons: [], coverage: { baselineChecks: "recorded" },
+      checks: [{ requestID: base.workspaceCheck.requestID, comparison: "matches" }] })
+
+    await runInDurableObject(stub, async (instance) => {
+      await changeHead?.("committed task changes\n")
+      expect(await dispatcher(instance).queue(argv, target, "check-head")).toContain("queued")
+    })
+    const head = await claim(key), failed = await completion(head)
+    failed.receipt.outcome = "failed"
+    failed.receipt.exitCode = 1
+    expect((await api(`conversations/${key}/attempts/${head.attemptID}/complete`, "POST", failed)).status).toBe(200)
+    expect(await read()).toMatchObject({ baselineComparisons: [{ baseRequestID: base.workspaceCheck.requestID,
+      headRequestID: head.workspaceCheck.requestID }], coverage: { baselineChecks: "recorded" } })
+
+    await runInDurableObject(stub, async () => { await changeHead?.("later committed changes\n") })
+    expect(await read()).toMatchObject({ baselineComparisons: [], coverage: { baselineChecks: "recorded" } })
+    await runInDurableObject(stub, (instance) => { runtimeCache(instance).resetAfterStop() })
+    expect(await read()).toMatchObject({ head: null, baselineComparisons: [], coverage: { baselineChecks: "recorded" } })
+  })
+
   it("downloads only the requested warm binding, commit and tree through the review endpoint", async () => {
     const key = "review-patch", url = `https://harness.test/api/conversations/${key}/workspace/review/patch`
     const auth = { authorization: "Bearer test-token" }
@@ -335,6 +377,45 @@ describe("trusted workspace check dispatch", () => {
     })
     expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
     expect(requests).toBe(2)
+  })
+
+  it("lists changed file paths only for the exact warm reviewed revision", async () => {
+    const key = "review-changed-files", url = `https://harness.test/api/conversations/${key}/workspace/review/changes`
+    const auth = { authorization: "Bearer test-token" }
+    const files = [{ path: "tests/readiness.test.ts", status: "added", category: "test" }]
+    let requests = 0
+    let resultKind: "exact" | "wrong_revision" | "oversized" = "exact"
+    const stub = env.CONVERSATION.getByName(key)
+    const selection = await runInDurableObject(stub, async (instance, state) => {
+      const { graph } = await fixture(instance, state)
+      const revision = { base: graph.workspaceRepository.baseCommit, commit: graph.commit, tree: graph.tree }
+      instance.transport = () => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        expect(new URL(request.url).pathname).toBe("/workspace/review/changes")
+        expect(await request.json()).toEqual({ workspaceRepository: graph.workspaceRepository, ...revision })
+        requests++
+        if (resultKind === "oversized") return new Response(null, { status: 413 })
+        return Response.json({ revision: resultKind === "exact" ? revision : { ...revision, tree: "f".repeat(40) }, totalFiles: 1, files })
+      } })
+      return { bindingID: graph.workspaceRepository.bindingID, ...revision }
+    })
+    const query = (fields: Partial<typeof selection> = {}) => `${url}?${new URLSearchParams({ ...selection, ...fields })}`
+    expect((await SELF.fetch(query())).status).toBe(401)
+    expect((await SELF.fetch(query(), { method: "POST", headers: auth })).status).toBe(405)
+    expect((await SELF.fetch(query({ base: "e".repeat(40) }), { headers: auth })).status).toBe(409)
+    expect(requests).toBe(0)
+
+    const response = await SELF.fetch(query(), { headers: auth })
+    const { bindingID: _bindingID, ...revision } = selection
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(await response.json()).toEqual({ revision, totalFiles: 1, files })
+    resultKind = "wrong_revision"
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
+    resultKind = "oversized"
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(413)
+    await runInDurableObject(stub, (instance) => runtimeCache(instance).resetAfterStop())
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
+    expect(requests).toBe(3)
   })
 
   it("keeps ordinary API/Slack authority out of collector routes and rejects equal capabilities", async () => {

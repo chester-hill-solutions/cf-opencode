@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseWorkspacePreflight } from "../src/workspace-preflight"
 import { WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
+import { WORKSPACE_REVIEW_CHANGES_PATH } from "../src/workspace-review-changes"
 
 const sourceRoot = join(import.meta.dir, "..")
 const token = "synthetic-control-preflight-token"
@@ -24,7 +25,7 @@ async function controlFixture(inspector?: string) {
     "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
     "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts", "src/browser-tunnel.ts",
     "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts", "workspace-composite.ts",
-    "src/repository-inspection.ts",
+    "src/repository-inspection.ts", "src/workspace-review-changes.ts",
   ]) {
     copyFileSync(join(sourceRoot, file), join(app, file))
   }
@@ -157,11 +158,12 @@ describe("control workspace preflight", () => {
         expect(response.status).toBe(409)
         expect(await response.json()).toMatchObject({ code: "WORKSPACE_CHECK_SNAPSHOT_UNAVAILABLE" })
       }
-      const patchRoute = "/workspace/review/patch"
       const base = workspaceRepository.baseCommit
-      expect((await fixture.request(patchRoute, "POST", false)).status).toBe(401)
-      expect((await fixture.request(patchRoute)).status).toBe(405)
-      expect((await fixture.request(patchRoute, "POST", true, { workspaceRepository, base, commit: base, tree: base })).status).toBe(409)
+      for (const route of ["/workspace/review/patch", WORKSPACE_REVIEW_CHANGES_PATH]) {
+        expect((await fixture.request(route, "POST", false)).status).toBe(401)
+        expect((await fixture.request(route)).status).toBe(405)
+        expect((await fixture.request(route, "POST", true, { workspaceRepository, base, commit: base, tree: base })).status).toBe(409)
+      }
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT, "POST", false)).status).toBe(401)
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT)).status).toBe(405)
       expect((await fixture.request(WORKSPACE_SOURCE_CHECKPOINT, "POST", true, { workspaceRepository })).status).toBe(409)

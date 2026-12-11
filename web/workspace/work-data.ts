@@ -4,6 +4,7 @@ import type { FormAnswer } from "../../src/slack-forms"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
+import { parseWorkspaceReviewChanges, WORKSPACE_REVIEW_CHANGES_PATH } from "../../src/workspace-review-changes"
 import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type WorkspaceRepositorySelection } from "../../src/workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
@@ -11,6 +12,7 @@ import type { DailyOccurrence } from "../../src/automation-schedule"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
 import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
+import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
 import { api, apiAck, apiBlob, ApiError } from "../shared/api"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
@@ -94,6 +96,11 @@ export async function bindWorkspaceRepository(token: string, key: string, body: 
   return binding
 }
 
+export async function readWorkspacePreflight(token: string, key: string, signal: AbortSignal): Promise<WorkspacePreflight> {
+  const report = await read<unknown>(token, `${conversationPath(key)}/workspace/preflight`, signal)
+  return parseWorkspacePreflight(report)
+}
+
 export function readSyncStatus(token: string, key: string, signal: AbortSignal) {
   return read<WorkspaceSyncStatus>(token, `${conversationPath(key)}/workspace/sync`, signal)
 }
@@ -110,6 +117,13 @@ export function readPatch(token: string, key: string, revision: WorkspacePatchRe
   const query = new URLSearchParams({ ...revision })
   const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
   return apiBlob(token, `${conversationPath(key)}/workspace/review/patch?${query}`, signal)
+}
+
+export async function readReviewChanges(token: string, key: string, revision: WorkspacePatchRevision & { bindingID: string }, controllerSignal: AbortSignal) {
+  const query = new URLSearchParams({ ...revision })
+  const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
+  const changes = await api<unknown>(token, `${conversationPath(key)}${WORKSPACE_REVIEW_CHANGES_PATH}?${query}`, { signal })
+  return parseWorkspaceReviewChanges(changes, revision)
 }
 
 export async function readCheckpointPatch(token: string, key: string, source: SourceCheckpointReceipt): Promise<Blob> {

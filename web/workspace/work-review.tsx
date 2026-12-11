@@ -5,8 +5,10 @@ import { api } from "../shared/api"
 import { conversationPath, dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkOrderReview, type WorkOrderReviewSource } from "./work-order-review"
+import { WorkReviewChanges } from "./work-review-changes"
 import { WorkPublication } from "./work-publication"
 import { WorkSync } from "./work-sync"
+import { reviewCheckGroups } from "./work-review-outcomes"
 
 type ReviewSource = WorkOrderReviewSource & { scope: string | null; slackConnected: boolean }
 type CheckResult = NonNullable<WorkspaceReviewCheck["result"]>
@@ -60,6 +62,7 @@ function ReviewCheck({ check }: { check: WorkspaceReviewCheck }) {
       </div>
       <p><code>{check.argv.join(" ")}</code></p>
       <p className="connection-note">Commit <code>{check.commit}</code></p>
+      {check.tree && <p className="connection-note">Tree <code>{check.tree}</code></p>}
       {result && <p className="connection-note">Recorded by the local checker at {dateTime(result.finishedAt)}.</p>}
     </li>
   )
@@ -77,23 +80,55 @@ function CheckGroup({ title, checks, empty }: { title: string; checks: Workspace
   )
 }
 
+function CheckComparisons({ comparisons }: { comparisons: ReturnType<typeof reviewCheckGroups>["comparisons"] }) {
+  if (!comparisons.length) return null
+  return (
+    <div className="review-check-group">
+      <h3>Base and head comparison</h3>
+      <ul>
+        {comparisons.map(({ base, head }) => {
+          const baseLabel = base.result ? outcomeLabel[base.result.outcome].toLowerCase() : statusLabel[base.status].toLowerCase()
+          const headLabel = head.result ? outcomeLabel[head.result.outcome].toLowerCase() : statusLabel[head.status].toLowerCase()
+          return <li className="review-check" key={`${base.requestID}:${head.requestID}`}>
+            <p><code>{base.argv.join(" ")}</code></p>
+            <p>Base {baseLabel}. Observed head {headLabel}.</p>
+          </li>
+        })}
+      </ul>
+    </div>
+  )
+}
+
 function ReviewResults({ review }: { review: WorkspaceReview }) {
   if (review.repository?.status !== "bound") return null
-  const current = review.checks.filter((check) => check.comparison === "matches")
-  const different = review.checks.filter((check) => check.comparison === "different")
-  const unknown = review.checks.filter((check) => check.comparison === "unknown")
+  const { baselineAndHead, baseline, observedHead, stale, unverified, comparisons } = reviewCheckGroups(review)
+  const hasHead = review.head !== null
+  const baseCommit = review.repository.baseCommit
+  const sameRevision = Boolean(review.head && baseCommit === review.head.commit)
   return (
     <>
-      {review.head && <CheckGroup title="Checks for the observed head" checks={current} empty="No retained check matches this commit and tree." />}
-      <CheckGroup title="Checks for a different commit or tree" checks={different} empty="" />
-      <CheckGroup title="Checks without a verified head match" checks={unknown}
-        empty={review.head ? "" : "No checks recorded for this workspace."} />
+      <CheckComparisons comparisons={comparisons} />
+      {sameRevision ? <>
+        <CheckGroup title="Checks for base and observed head (same commit and tree)" checks={baselineAndHead}
+          empty="No retained check matches this exact commit and tree." />
+        <CheckGroup title="Other retained checks for base commit" checks={baseline} empty="" />
+      </> : <>
+        <CheckGroup title="Retained checks for base commit" checks={baseline}
+          empty="No retained baseline result is available." />
+        {hasHead && <CheckGroup title="Checks for the exact observed head commit and tree" checks={observedHead}
+          empty="No retained check matches this exact commit and tree." />}
+      </>}
+      {!hasHead && <CheckGroup title="Observed head unavailable" checks={[]}
+        empty="The current checkout could not be read. Retained check records remain shown by their recorded commit." />}
+      <CheckGroup title="Checks for another commit or tree" checks={stale} empty="" />
+      <CheckGroup title={hasHead ? "Checks without a verified head match" : "Other retained checks while head is unavailable"}
+        checks={unverified} empty="" />
       <div className="review-check-group">
         <h3>Review coverage</h3>
         <dl className="review-facts">
           <div><dt>Working-tree edits</dt><dd>Unverified</dd></div>
-          <div><dt>Baseline checks</dt><dd>Not run by the workspace checker</dd></div>
-          <div><dt>Test or configuration changes</dt><dd>Not evaluated</dd></div>
+          <div><dt>Baseline checks</dt><dd>{review.coverage.baselineChecks === "recorded" ? "Recorded for the retained base commit" : "No retained baseline result"}</dd></div>
+          <div><dt>Test or configuration behavior</dt><dd>Not evaluated</dd></div>
           <div><dt>Acceptance criteria verification</dt><dd>Requires reviewer assessment</dd></div>
         </dl>
       </div>
@@ -101,15 +136,24 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
   )
 }
 
+function changeSelection({ repository, head }: WorkspaceReview) {
+  if (repository?.status !== "bound" || !repository.baseCommit || !head) return null
+  return { bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree }
+}
+
 function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync, restoreAction }: Omit<ReviewSource, "turns" | "selectedTurnID"> & {
   review: WorkspaceReview | null; version: number; onSync(): void; restoreAction: ReactNode
 }) {
   if (!review) return null
   const repository = review.repository
+  const changes = changeSelection(review)
   return <>
     {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
+    {changes && (
+      <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
+    )}
     <ReviewResults review={review} />
     {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
       scope={scope} review={review} version={version} slackConnected={slackConnected} />}

@@ -29,9 +29,11 @@ export interface WorkspaceReview {
   head: WorkspaceReviewHead | null
   restore?: "available" | "no_checkpoint"
   checks: WorkspaceReviewCheck[]
+  /** Request IDs of retained checks with the same observed execution profile. */
+  baselineComparisons?: Array<{ baseRequestID: string; headRequestID: string }>
   coverage: {
     worktree: "unverified"
-    baselineChecks: "not_run"
+    baselineChecks: "not_run" | "recorded"
     testOrConfigChanges: "not_evaluated"
     acceptanceCriteria: "not_recorded"
   }

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { api } from "../web/shared/api"
+import { ApiError, api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
-import { createQuestionRetrySchedule, sendAnswer, submitWork } from "../web/workspace/work-data"
+import { createQuestionRetrySchedule, readWorkspacePreflight, sendAnswer, submitWork } from "../web/workspace/work-data"
 import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
@@ -25,6 +25,10 @@ const { QuestionCard } = await import("../web/workspace/question-card" as string
     disabled: boolean
     onOutcome(id: string, outcome: string): void
   }) => ReactNode
+}
+const { WorkReadiness, readinessFailure } = await import("../web/workspace/work-readiness" as string) as {
+  WorkReadiness: (props: { token: string; conversation: string }) => ReactNode
+  readinessFailure(cause: unknown): "cold" | "error"
 }
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
@@ -174,6 +178,30 @@ describe("workspace API boundary", () => {
     for (const field of Object.keys(workOrder)) {
       expect(await workPromptFingerprint(submission.idempotencyKey, submission.text, { ...workOrder, [field]: "Changed" })).not.toBe(original)
     }
+  })
+
+  test("reads typed readiness through the passive preflight endpoint", async () => {
+    fetchMock = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      schemaVersion: 1, mode: "read_only", status: "needs_verification",
+      repository: { kind: "git", head: "a".repeat(40), branch: "main", dirty: false },
+      tools: [{ name: "git", available: true }],
+      project: { packageManager: "bun", manifests: ["package.json"], scripts: ["test"], guidance: [], dependencies: "present" },
+      suggestions: [{ purpose: "check", argv: ["bun", "run", "test"], requiresApproval: true }],
+      findings: [], verification: { setup: "not_run", checks: "not_run" }, feedback: null,
+    }))
+    const report = await readWorkspacePreflight("test", "work:1", AbortSignal.timeout(1000))
+    expect(report).toMatchObject({ mode: "read_only", repository: { branch: "main" }, verification: { setup: "not_run", checks: "not_run" } })
+    expect(fetchMock).toHaveBeenCalledWith("/api/conversations/work%3A1/workspace/preflight", expect.anything())
+  })
+
+  test("separates a cold workspace from other inspection errors and does not inspect on render", () => {
+    expect(readinessFailure(new ApiError(409, "WORKSPACE_NOT_RUNNING", { code: "WORKSPACE_NOT_RUNNING" }))).toBe("cold")
+    expect(readinessFailure(new Error("network"))).toBe("error")
+    const html = renderToStaticMarkup(createElement(WorkReadiness, { token: "test", conversation: "work:1" }))
+    expect(html).toContain("Inspect workspace")
+    expect(html).toContain("Not inspected")
+    expect(html).toContain("Setup and checks have not run as part of this inspection.")
+    expect(fetchMock).toBeUndefined()
   })
 })
 

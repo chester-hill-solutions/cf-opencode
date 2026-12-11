@@ -1460,6 +1460,51 @@ that exactly one continuation runs on the original turn.
 [Signed-in controls](#live-work-updates) · [Structured submission](#cli-work-submission) ·
 [Daily runs](#daily-runs-build-sequence-r2-97a).
 
+<a id="work-readiness-and-review"></a>
+**Work readiness and Review delivery.** Engineering manages the readiness
+and check evidence slices in parallel. Product owns the scope and evidence
+claims. UX and UI review the signed-in journey at desktop and mobile widths.
+Use [PR #285](https://github.com/chester-hill-solutions/cf-opencode/pull/285)
+as the integrated starting point.
+
+- Put the optional repository decision before the first request. Inspect a
+  running workspace through the existing read-only preflight and show what
+  was observed, what needs attention, and which setup or checks are still
+  pending verification. Keep general work available. A cold workspace can
+  use the existing explicit restore when a checkpoint is available.
+- Show Review evidence for the recorded base and observed current revision.
+  Compare checks only when their command, checker and execution provenance
+  match and cleanup is confirmed. Describe observed outcomes at the two
+  revisions. Keep historical or unverified evidence visible with its own
+  identity. A reviewer still determines whether the change caused an outcome.
+- In that same Review, display committed changed paths from the recorded base
+  to the observed commit and tree. Prioritize test and configuration paths.
+  Opening the list is a bounded read. A moved checkout requires a refreshed
+  Review and a cold checkout leaves the file list unavailable.
+- Verify signed-in first use, a warm inspection, an unavailable or cold
+  inspection, and a recoverable read failure without losing the draft. Verify
+  matching and incompatible checks, a moved or missing head, and base equal
+  to head. Assert that passive inspection and comparison cause no checkout,
+  setup, check dispatch, model use or publication.
+
+Synthetic signed-in Chrome at 390 px and 1240 px verified repository
+selection before the request, compact inspection and recovery without losing
+the draft, exact baseline and head presentation, and retrying Changed files
+with keyboard focus preserved. The local Git fixture verified partial
+listing, committed paths only and no index mutation. The Worker fixture
+verified refusal of mismatched or unavailable revisions.
+[Git regression](../tests/workspace-patch.test.ts) ·
+[Worker regressions](../test/workspace-check-dispatch.test.ts) ·
+[Work runbook](runbooks/workspace-repository.md#inspect-readiness-and-changes-in-work).
+
+The next local slices extend the existing offline checker to a specifically
+requested base revision and qualify approved setup in a credential-free
+environment. Retain exact repository, lockfile and image identities for any
+reusable setup result. The
+[coding workflow acceptance](#remaining-coding-workflow-acceptance) defines the
+remaining cases. Hosted qualification of changed files requires the matching
+runtime image and Worker. Qualify the matched pair together.
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 
@@ -3032,9 +3077,9 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 
 | Workflow stage / parent work | Existing coverage | Missing acceptance to add |
 |---|---|---|
-| **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General workspaces can start without a repository and carry requested work into child checkouts through agent tools; file/Git/session cold recovery and unbound Slack admission are verified in the internal canary. Read-only preflight and opt-in public root binding remain implemented; local sequential proofs and internal canary warm/cold binding/restore passed. Provider onboarding/legacy clone exist; private credential boundaries, setup and broader deployed qualification remain open | Extend readiness with approved setup/check commands and required services/network. Run authorized setup without service credentials, distinguish broken baseline from task regression, and invalidate caches by repo/lockfile/image identity. Measure ready-to-work time including clone/setup, not only VM boot; initial bound clone currently retrieves the selected branch's history. |
+| **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General work can start without a repository. Work puts optional repository selection before the first request and exposes a passive inspection for a running checkout. The internal canary verified file, Git and session recovery and unbound Slack admission. Local sequential proofs and internal canary warm/cold binding and restore passed. | Run authorized setup without service credentials and expose required services and network. Retain setup evidence by repository, lockfile and image identity. Measure ready-to-work time including clone and setup. Qualify the deployed paths and remaining private credential boundaries. |
 | **2 — Completion criteria (R1-4, R2-9)** | Repository binding, exact-turn reads and typed interactions exist. Hosted CLI issue input opened the exact Work turn. The local structured slice carries the goal, selected context, constraints and acceptance criteria through Work, HTTP, CLI and MCP. | Qualify the structured slice on the next hosted candidate. Add explicit workspace selection and retention, carry review evidence with the durable handle, and expose authorized repository and publication policy. Qualify the shared caller contract under G1-C. |
-| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable check intent, offline collector and authenticated completion are implemented. The private fixture has a passing hosted Review receipt. This repository's full-tree collector run passed locally against its live draft head, with hosted export verified independently. Stale and unknown input remain visible in Review. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
+| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified check records. It compares like-for-like receipts and lists committed changed files, prioritizing test and configuration paths. The private fixture has a passing hosted Review receipt. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add an explicit base-revision check after branches diverge, independent CI and task acceptance evidence, and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files against the matching runtime image. |
 | **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Work Review shows the acceptance criteria recorded on the selected turn. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Carry the recorded criteria into the portable review package. Add review rationale, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
 | **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
