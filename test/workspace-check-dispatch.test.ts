@@ -53,7 +53,7 @@ async function fixture(instance: Conversation, state: DurableObjectState, atBase
   const graph = { ...source, workspaceRepository: binding }
   let observed = graph
   const calls: string[] = [], messages: { channel: string; replyTs?: string; text: string }[] = []
-  let failNotify = false, schedules = 0, baseUnavailable = false
+  let failNotify = false, schedules = 0, baseFailureStatus: number | undefined
   instance.transport = port => ({ async fetch(input, init) {
     const req = input instanceof Request ? input : new Request(input, init), path = new URL(req.url).pathname
     calls.push(`${port} ${path}`)
@@ -61,7 +61,7 @@ async function fixture(instance: Conversation, state: DurableObjectState, atBase
     if (path === "/workspace/checks/snapshot") return Response.json(observed)
     if (path === WORKSPACE_BASE_CHECK_HEAD_PATH || path === WORKSPACE_BASE_CHECK_SNAPSHOT_PATH) {
       expect(await req.json()).toEqual({ workspaceRepository: binding })
-      if (baseUnavailable) return new Response(null, { status: 409 })
+      if (baseFailureStatus !== undefined) return new Response(null, { status: baseFailureStatus })
       return Response.json(path === WORKSPACE_BASE_CHECK_HEAD_PATH ? { ...graph, objects: undefined } : graph)
     }
     throw new Error("No preparation/session/provider/checkpoint operation is allowed")
@@ -76,7 +76,7 @@ async function fixture(instance: Conversation, state: DurableObjectState, atBase
   return { service, store, storage: state.storage, calls, messages, graph, realSchedule, schedules: () => schedules,
     registrations: () => registrations, failNotify(value: boolean) { failNotify = value },
     async changeHead(content: string) { observed = { ...await checkedSource(content), workspaceRepository: binding } },
-    refuseBase() { baseUnavailable = true },
+    refuseBase(status = 409) { baseFailureStatus = status },
   }
 }
 async function queue(key: string, eventID = "event-check") {
@@ -426,6 +426,29 @@ describe("trusted workspace check dispatch", () => {
       expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(0)
       expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(0)
     })
+  })
+
+  it("continues exact-head checks when the current runtime does not support base checks", async () => {
+    const key = "dispatcher-base-older-runtime"
+    const argv = ["bun", "test"], target = { channel }
+    const head = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state, true)
+      await f.changeHead("newer working head on an older controller\n")
+      f.refuseBase(404)
+      await expect(f.service.queue(argv, target, "base-on-older-runtime", "bound_base")).rejects.toThrow("WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+      expect(f.calls).toEqual([`4001 ${WORKSPACE_BASE_CHECK_HEAD_PATH}`])
+      expect(f.registrations()).toBe(0)
+      expect(f.schedules()).toBe(0)
+      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(0)
+      expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(0)
+
+      expect(await f.service.queue(argv, target, "head-on-older-runtime")).toContain("queued")
+      expect(f.calls).toEqual([
+        `4001 ${WORKSPACE_BASE_CHECK_HEAD_PATH}`, "4001 /workspace/checks/head", "4001 /workspace/checks/snapshot",
+      ])
+      return (await checkedSource("newer working head on an older controller\n")).commit
+    })
+    expect((await claim(key)).workspaceCheck).toMatchObject({ commitOID: head, status: "exported" })
   })
 
   it("pairs retained base and head runs and leaves cold and changed head evidence unpaired", async () => {

@@ -3202,6 +3202,24 @@ commit and confirms that the working head stays intact.
 [Worker regression](../test/workspace-review-summary.test.ts) ·
 [Native base and head smoke](../scripts/smoke-composite-workspace.ts).
 
+**Default-branch landing review.** PR #296 brings the validated local Work
+slice together, including the recorded-base check, exact patch and summary,
+and authenticated project setup evidence. Its first integrated run verified
+those flows in Chromium at 390 px and 1240 px, in the native container, and
+through the RatchetStrap Work protocol. The individual PRs retain the design
+and test history for each part. [Landing review](https://github.com/chester-hill-solutions/cf-opencode/pull/296) ·
+[Integrated verification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48736863939) ·
+[Native RatchetStrap evidence](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48736863928).
+
+During a hosted rollout, the main-branch Worker build precedes the
+conversation image repin. The recorded-base request is refused before
+admission if its control route is unavailable, and ordinary exact-head
+checks keep using the existing routes. Use the matching controller image
+and collector when rehearsing the recorded-base flow. Hosted publication
+and the remaining acceptance gates stay in their existing rollout sequence.
+[Mixed-version Worker regression](../test/workspace-check-dispatch.test.ts) ·
+[Deployment sequencing](runbook.md#a-source-change-lands-in-two-parts).
+
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Qualify **R2-9.5 review package/local patch handoff** and
 **R2-9.6 caller-requested revision on an existing branch/PR**. The first revision
