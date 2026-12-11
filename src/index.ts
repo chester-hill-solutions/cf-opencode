@@ -26,6 +26,7 @@ import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
 import { handleCheckCollectorRequest } from "./workspace-check-collector"
+import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
 import {
   alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
@@ -108,7 +109,12 @@ const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
-    ["workspace/automation/run", "workspace/review/restore"].includes(parts.slice(3).join("/")))
+    ["workspace/automation/run", "workspace/review/restore", WORKSPACE_PROJECT_SETUP_INTENT_PATH.slice(1)].includes(parts.slice(3).join("/")))
+}
+
+function isProjectSetupOperatorPath(url: URL): boolean {
+  const parts = url.pathname.split("/").filter(Boolean)
+  return parts[0] === "api" && parts[1] === "conversations" && `/${parts.slice(3).join("/")}` === WORKSPACE_PROJECT_SETUP_INTENT_PATH
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
@@ -134,6 +140,9 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: requestTenantID(url) })
   if (!auth.ok) return auth.response
+  if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
+    return Response.json({ error: "operator authorization required" }, { status: 403 })
+  }
   if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && isConversationInteractionRequest(request, url)) {
     return Response.json({ error: "unauthorized" }, { status: 401 })
   }

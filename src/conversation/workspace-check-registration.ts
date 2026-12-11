@@ -4,12 +4,17 @@ import { checkCollectorConfig, checkOfflineSetupCollectorConfig } from "../works
 import { legacySettings } from "../vault"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
 import { workspaceOfflineSetupReportRequest } from "./workspace-offline-setup-reports"
+import { createProjectSetupIntent, retainProjectSetupReport } from "./workspace-project-setup-routes"
+import { workspaceProjectSetupConfig } from "../workspace-project-setup-policy"
 
 export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>, checks: ConversationWorkspaceChecks) {
   return { config: () => checkCollectorConfig(env), offlineSetupPin: () => {
     const pin = checkOfflineSetupCollectorConfig(env)
     return pin ? { imageID: pin.imageID, platform: pin.platform } : undefined
   }, offlineSetupReport: (request: Request) => workspaceOfflineSetupReportRequest({ request, checks, config: checkOfflineSetupCollectorConfig(env), env }),
+  projectSetup: { create: (request: Request) => createProjectSetupIntent(request, checks, env),
+    report: (request: Request) => retainProjectSetupReport(request, checks, env),
+    approvalSHA256: () => workspaceProjectSetupConfig(env)?.approvalSHA256 },
   schedule, register: () => registerCheckConversation(env, key), notify: (target: SlackTarget, text: string) => notifyCheck(env, target, text) }
 }
 

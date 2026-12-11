@@ -115,8 +115,9 @@ function failedSetup(state: ReturnType<typeof parseCheckerState>, result: Docker
   return { ...failure, checkerFailureStage: stage, detail: guestFailureDetails[stage], ...(unverified ? { unverifiedPackage: unverified.name } : {}) }
 }
 
-async function startSetup(docker: DockerRunner, name: string, inputStream: ReadableStream<Uint8Array>, packages: PackageSet): Promise<Execution> {
-  const result = await docker(["start", "--attach", "--interactive", name], { timeoutMs: installTimeoutMs, inputStream })
+async function startSetup(input: { docker: DockerRunner; name: string; inputStream: ReadableStream<Uint8Array>; packages: PackageSet; timeoutMs: number }): Promise<Execution> {
+  const { docker, name, inputStream, packages, timeoutMs } = input
+  const result = await docker(["start", "--attach", "--interactive", name], { timeoutMs: Math.min(installTimeoutMs, Math.max(1, timeoutMs)), inputStream })
   if (result.timedOut) return { outcome: "timeout", exitCode: null, packages: [] }
   if (result.outputExceeded) return { outcome: "collector_error", exitCode: null, packages: [], detail: "The checker exceeded its output limit." }
   const state = parseCheckerState(dockerJSON(await docker(["inspect", name], inspectBudget), "The checker exit state was unavailable."))
@@ -126,9 +127,9 @@ async function startSetup(docker: DockerRunner, name: string, inputStream: Reada
 }
 
 export async function runProjectSetupDocker(input: {
-  docker: DockerRunner; out: string; profile: WorkspaceProjectSetupProfile; stream: ReadableStream<Uint8Array>; packages: PackageSet
+  docker: DockerRunner; out: string; profile: WorkspaceProjectSetupProfile; stream: ReadableStream<Uint8Array>; packages: PackageSet; timeoutMs?: number
 }): Promise<ProjectSetupEvidence> {
-  const { docker, out, profile, stream, packages } = input
+  const { docker, out, profile, stream, packages, timeoutMs = installTimeoutMs } = input
   const id = crypto.randomUUID(), name = "aboiteau-project-setup-" + id
   const startedAt = Date.now()
   let create: DockerResult | undefined
@@ -143,7 +144,7 @@ export async function runProjectSetupDocker(input: {
     requireDockerSuccess(create, "The project setup checker could not be created.")
     verifyCreatedChecker(dockerJSON(await docker(["inspect", name], inspectBudget), "The created checker was unavailable."),
       { imageID: profile.checker.imageID, id, env })
-    result = await startSetup(docker, name, stream, packages)
+    result = await startSetup({ docker, name, inputStream: stream, packages, timeoutMs })
   } catch (error) {
     result = { outcome: "collector_error", exitCode: null, packages: [], detail: error instanceof Error ? error.message : "The project setup checker was unavailable." }
   } finally {

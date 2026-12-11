@@ -3,10 +3,12 @@ import { bearerAuthorized } from "./control-auth"
 import { CHECK_UUID, parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import {
-  parseWorkspaceOfflineSetupReport, parseWorkspaceOfflineSetupReportAck, workspaceOfflineSetupReportSHA256,
+  parseWorkspaceOfflineSetupReport, workspaceOfflineSetupReportSHA256,
   WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT, type WorkspaceOfflineSetupReport,
 } from "./workspace-offline-setup-report"
 import { legacySettings } from "./vault"
+import { workspaceProjectSetupReportIngress } from "./workspace-project-setup-ingress"
+import { forwardWorkspaceSetupReport } from "./workspace-setup-report-forward"
 
 export interface CheckCollectorOwner { conversationKey: string; collectorID: string; claimRequestID: string; imageID: string; claimedAt: number }
 export interface OfflineSetupCollectorConfig { collectorID: string; imageID: string; platform: "linux/amd64" | "linux/arm64" }
@@ -67,15 +69,10 @@ function sameSetupCollector(report: WorkspaceOfflineSetupReport, config: Offline
 }
 
 async function forwardSetupReport(env: Env, key: string, report: WorkspaceOfflineSetupReport): Promise<Response> {
-  const result = await env.CONVERSATION.getByName(key).fetch(`https://conversation/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, {
-    method: "POST", headers: { "x-conversation-key": key, "content-type": "application/json" }, body: JSON.stringify(report),
+  return forwardWorkspaceSetupReport(env, key, {
+    path: `/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, body: report,
+    requestID: report.receipt.request.requestID, reportSHA256: workspaceOfflineSetupReportSHA256(report), mismatch: "offline setup acknowledgement unavailable",
   })
-  if (!result.ok) return result
-  const ack = parseWorkspaceOfflineSetupReportAck(await result.json())
-  if (ack.requestID !== report.receipt.request.requestID || ack.reportSHA256 !== workspaceOfflineSetupReportSHA256(report)) {
-    return json({ error: "offline setup acknowledgement unavailable" }, 503)
-  }
-  return json(ack)
 }
 
 function setupConversationKey(rawKey: string): string | undefined {
@@ -103,7 +100,7 @@ async function handleOfflineSetupReport(request: Request, env: Env, rawKey: stri
 /** Keep setup reporting separate from ordinary collector claims and global ownership. */
 export function handleCheckCollectorRequest(request: Request, env: Env, pathname: string): Promise<Response> {
   const setupKey = setupReportPath.exec(pathname)?.[1]
-  return setupKey ? handleOfflineSetupReport(request, env, setupKey) : handleCheckCollector(request, env)
+  return workspaceProjectSetupReportIngress(request, env, pathname) ?? (setupKey ? handleOfflineSetupReport(request, env, setupKey) : handleCheckCollector(request, env))
 }
 
 /** Host-only HTTP authority: ordinary API authorization cannot reach actor completion. */

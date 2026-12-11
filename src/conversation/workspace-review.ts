@@ -4,6 +4,7 @@ import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type 
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import { isWorkspaceOfflineSetup } from "../workspace-offline-setup"
 import { workspaceOfflineSetupReview } from "../workspace-offline-setup-report"
+import { isWorkspaceProjectSetupArgv, workspaceProjectSetupReview } from "../workspace-project-setup-report"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
@@ -135,12 +136,17 @@ async function reviewRequest(
   try {
     const state = await store.get()
     const review = await readPublicReview(state, checks, dispatcher)
-    if (review.offlineSetup?.length && JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(state.workspaceRepository)) {
+    if (await reviewSetupBindingChanged(review, store, state)) {
       return patchError(409, "The workspace binding changed. Refresh Review to check offline setup evidence.")
     }
     return Response.json(review, { headers: noStore })
   }
   catch { return patchError(503, "Workspace review is unavailable.") }
+}
+
+async function reviewSetupBindingChanged(review: WorkspaceReview, store: ConversationStore, state: ConversationState): Promise<boolean> {
+  if (!review.offlineSetup?.length && !review.projectSetup?.length) return false
+  return JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(state.workspaceRepository)
 }
 
 function reviewBinding(state: ConversationState) {
@@ -152,28 +158,40 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
 }
 
-type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports">
-type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin">
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports">
+type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin" | "projectSetupApprovalSHA256">
+type SetupReviewContext = { review: WorkspaceReview; identity: string; checks: PublicReviewChecks; dispatcher: PublicReviewDispatcher }
 
-async function attachSetupReports(
-  review: WorkspaceReview, binding: WorkspaceRepositoryBinding | null, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher,
-) {
-  if (binding?.status !== "bound") return
+function orderedSetupReports<T extends { report: { receipt: { binding: WorkspaceRepositoryReceipt } }; ack: { reportedAt: number } }>(records: T[], identity: string) {
+  return records.filter(record => JSON.stringify(record.report.receipt.binding) === identity)
+    .sort((left, right) => right.ack.reportedAt - left.ack.reportedAt)
+}
+
+async function attachSetupReports({ review, identity, checks, dispatcher }: SetupReviewContext) {
   try {
-    const identity = JSON.stringify(binding)
-    const records = (await checks.listOfflineSetupReports()).filter(record => JSON.stringify(record.report.receipt.binding) === identity)
+    const records = orderedSetupReports(await checks.listOfflineSetupReports(), identity)
     if (records.length) {
       const pin = dispatcher.offlineSetupPin()
-      review.offlineSetup = records.sort((a, b) => b.ack.reportedAt - a.ack.reportedAt)
-        .map(record => workspaceOfflineSetupReview(record, review.head, pin))
+      review.offlineSetup = records.map(record => workspaceOfflineSetupReview(record, review.head, pin))
     }
   } catch { review.offlineSetupUnavailable = true }
+}
+
+async function attachProjectSetupReports({ review, identity, checks, dispatcher }: SetupReviewContext) {
+  try {
+    const records = orderedSetupReports(await checks.projectSetupReports.list(), identity)
+    const pin = dispatcher.projectSetupApprovalSHA256()
+    if (records.length) review.projectSetup = records.map(record => workspaceProjectSetupReview(record.report, record.ack.reportedAt, review.head, pin))
+  } catch { review.projectSetupUnavailable = true }
 }
 
 async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
   const binding = reviewBinding(state)
   const review = await readReview(binding, checks, dispatcher)
-  await attachSetupReports(review, binding, checks, dispatcher)
+  if (binding?.status === "bound") {
+    const context = { review, identity: JSON.stringify(binding), checks, dispatcher }
+    await Promise.all([attachSetupReports(context), attachProjectSetupReports(context)])
+  }
   if (!review.head && review.repository?.status === "bound" && !checks.warm) {
     review.restore = hasReviewCheckpoint(state) ? "available" : "no_checkpoint"
   }
@@ -259,7 +277,7 @@ async function readReview(
     checks.reviewHead({ ...binding, status: "bound", baseCommit: binding.baseCommit }),
     checks.list(),
   ])
-  const matching = intents.filter((intent) => !isWorkspaceOfflineSetup(intent.argv) && JSON.stringify(intent.binding) === identity)
+  const matching = intents.filter((intent) => !isWorkspaceOfflineSetup(intent.argv) && !isWorkspaceProjectSetupArgv(intent.argv) && JSON.stringify(intent.binding) === identity)
     .sort((a, b) => b.createdAt - a.createdAt)
   const rows = await Promise.all(matching.map(async (intent): Promise<RetainedReviewCheck> => {
     const execution = await dispatcher.get(intent.requestID)

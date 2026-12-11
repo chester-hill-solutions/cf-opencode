@@ -17,6 +17,9 @@ import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST } fr
 import { workspaceOfflineSetupInputs } from "../workspace-offline-setup"
 import type { WorkspaceOfflineSetupRecord, WorkspaceOfflineSetupReport } from "../workspace-offline-setup-report"
 import { WorkspaceOfflineSetupReportStore } from "./workspace-offline-setup-report-store"
+import { isWorkspaceProjectSetupArgv, type WorkspaceProjectSetupApproval } from "../workspace-project-setup-report"
+import { projectSetupSourceObserver, type WorkspaceCheckSourceObserver } from "./workspace-project-setup-source"
+import { WorkspaceProjectSetupReportStore } from "./workspace-project-setup-report-store"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
 
@@ -29,7 +32,7 @@ const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const SHA256 = /^[0-9a-f]{64}$/
 type StoredCheckSource = WorkspaceCheckSnapshotIdentity & ({ canonicalJSON: string } | { etag: string })
 type VerifiedStreamTree = { files: { path: string; mode: "100644" | "100755"; oid: string }[]; symlinks: { path: string; target: string }[] }
-type SourceSetupObserver = { legacy(snapshot: VerifiedWorkspaceCheckSnapshot): Promise<void>; stream(tree: VerifiedStreamTree): void }
+type ProjectSetupAdmission = { approval: WorkspaceProjectSetupApproval; stillApproved: () => boolean }
 type OfflineSetupSource = { intent: WorkspaceCheckIntent; identity: WorkspaceCheckSnapshotIdentity; manifestSHA256: string; lockfileSHA256: string }
 const offlineSetupEncoder = new TextEncoder()
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex")
@@ -84,7 +87,7 @@ function isOID(value: unknown): value is string {
   return typeof value === "string" && OID.test(value)
 }
 
-class CheckError extends Error {
+export class CheckError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code) }
 }
 
@@ -161,11 +164,22 @@ async function readJSON(stream: ReadableStream<Uint8Array> | null, limit: number
   return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readWorkspaceCheckBytes(stream, limit, timeoutMs)))
 }
 
+function uploadDescriptor(response: Response) {
+  const body = response.body, bytes = Number(response.headers.get(WORKSPACE_CHECK_BYTES_HEADER)), digest = response.headers.get(WORKSPACE_CHECK_DIGEST_HEADER)
+  if (!body || !digest || !SHA256.test(digest) || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes) {
+    cancel(body)
+    throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+  }
+  return { bytes, digest, body }
+}
+
 /** Immutable export intents only. This module never executes or accepts check results. */
 export class ConversationWorkspaceChecks {
   private readonly offlineSetupReports: WorkspaceOfflineSetupReportStore
+  readonly projectSetupReports: WorkspaceProjectSetupReportStore
   constructor(private readonly options: WorkspaceChecksOptions) {
     this.offlineSetupReports = new WorkspaceOfflineSetupReportStore(options.storage, options.store, options.admission, id => this.get(id))
+    this.projectSetupReports = new WorkspaceProjectSetupReportStore({ storage: options.storage, store: options.store, admission: options.admission, getIntent: id => this.get(id) })
   }
 
   get warm(): boolean { return this.options.isWarm() }
@@ -276,6 +290,12 @@ export class ConversationWorkspaceChecks {
 
   listOfflineSetupReports(): Promise<WorkspaceOfflineSetupRecord[]> { return this.offlineSetupReports.list() }
 
+  async verifyProjectSetupSource(intent: WorkspaceCheckIntent, approval: WorkspaceProjectSetupApproval): Promise<void> {
+    await this.options.admission(async () => {
+      if (!await this.storedSource(intent, projectSetupSourceObserver(approval))) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
+    })
+  }
+
   async list(): Promise<WorkspaceCheckIntent[]> {
     const rows = await this.options.storage.list<unknown>({ prefix: ROW_PREFIX, limit: MAX_INTENTS + 1 })
     if (rows.size > MAX_INTENTS) throw new CheckError(503, "WORKSPACE_CHECK_STATE_UNAVAILABLE")
@@ -306,7 +326,7 @@ export class ConversationWorkspaceChecks {
     }
   }
 
-  private async storedSource(intent: WorkspaceCheckIntent, observer?: SourceSetupObserver): Promise<StoredCheckSource | undefined> {
+  private async storedSource(intent: WorkspaceCheckIntent, observer?: WorkspaceCheckSourceObserver): Promise<StoredCheckSource | undefined> {
     const object = await within(this.options.bucket.get(this.sourceKey(intent.requestID)))
     if (!object) return undefined
     const metadata = object.customMetadata
@@ -323,15 +343,16 @@ export class ConversationWorkspaceChecks {
     } catch { throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE") }
   }
 
-  private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string, observer?: SourceSetupObserver) {
+  private async readLegacySource(intent: WorkspaceCheckIntent, body: ReadableStream<Uint8Array>, digest?: string, observer?: WorkspaceCheckSourceObserver) {
     const source = await verifyWorkspaceCheckSnapshot(await readJSON(body, LEGACY_SOURCE_BYTES), { regularFilesOnly: false })
     this.matchSource(intent, source)
+    observer?.identity?.(source)
     if (digest !== source.snapshotSHA256) throw new Error("source digest mismatch")
     if (observer) await observer.legacy(source)
     return source
   }
 
-  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: SourceSetupObserver }) {
+  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: WorkspaceCheckSourceObserver }) {
     const bytes = Number(metadata.sourceBytes)
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes || encryptedLength(bytes) !== object.size) {
       cancel(body)
@@ -340,9 +361,10 @@ export class ConversationWorkspaceChecks {
     let source: WorkspaceCheckSnapshotIdentity | undefined
     const verified = verifyWorkspaceCheckStream(bytes, value => {
       this.matchSource(intent, value)
+      observer?.identity?.(value)
       if (metadata.sourceSHA256 !== value.snapshotSHA256) throw new Error("source digest mismatch")
       source = value
-    }, observer?.stream)
+    }, observer?.stream, observer?.object)
     await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS) })
     if (!source) throw new Error("source verification incomplete")
     return { ...(source as WorkspaceCheckSnapshotIdentity), etag: object.etag }
@@ -362,10 +384,13 @@ export class ConversationWorkspaceChecks {
     })
   }
 
-  async create(request: WorkspaceCheckRequest): Promise<Response> {
+  async create(request: WorkspaceCheckRequest, project?: ProjectSetupAdmission): Promise<Response> {
+    if (isWorkspaceProjectSetupArgv(request.argv) !== Boolean(project)) throw new CheckError(409, "PROJECT_SETUP_REQUIRES_TYPED_INTENT")
+    const observer = project ? projectSetupSourceObserver(project.approval) : undefined
     return this.options.admission(async () => {
       let intent = await this.get(request.requestID)
       await this.assertNativeOwner(request.requestID)
+      await this.requireProjectSetupBinding(request, project, intent)
       const created = !intent
       if (intent && !sameWorkspaceCheckRequest(intent, request)) throw new CheckError(409, "WORKSPACE_CHECK_REQUEST_CONFLICT")
       if (intent?.status === "exported") return reply({ workspaceCheck: intent })
@@ -385,7 +410,7 @@ export class ConversationWorkspaceChecks {
       const selected = intent
       // A prior put may have succeeded despite losing its acknowledgement. Reuse
       // only the exact authenticated object; never overwrite conflicting bytes.
-      const recovered = await this.storedSource(selected)
+      const recovered = await this.storedSource(selected, observer)
       if (recovered) return reply({ workspaceCheck: await this.exported(selected, recovered) }, created ? 201 : 200)
       await this.eligible(request.expectedBindingID)
       if (!this.options.isWarm()) throw new CheckError(409, "WORKSPACE_CHECK_RUNTIME_NOT_WARM")
@@ -404,12 +429,22 @@ export class ConversationWorkspaceChecks {
           throw new CheckError(response.status === 409 ? 409 : 503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
         }
         const source = response.headers.get(WORKSPACE_CHECK_FORMAT_HEADER) === WORKSPACE_CHECK_STREAM_FORMAT
-          ? await this.storeStream(selected, response, key)
-          : await this.storeLegacy(selected, response, key)
+          ? await this.storeStream(selected, response, key, observer)
+          : await this.storeLegacy(selected, response, key, observer)
+        await this.requireProjectSetupBinding(request, project, selected)
         return this.exported(selected, source)
       }))
       return reply({ workspaceCheck: result }, created ? 201 : 200)
     })
+  }
+
+  private async requireProjectSetupBinding(request: WorkspaceCheckRequest, project?: ProjectSetupAdmission, intent?: WorkspaceCheckIntent) {
+    if (!project) return
+    if (!project.stillApproved()) throw new CheckError(409, "PROJECT_SETUP_APPROVAL_CHANGED")
+    const binding = await this.eligible(request.expectedBindingID)
+    if (binding.repository !== project.approval.profile.source.repository || (intent && JSON.stringify(binding) !== JSON.stringify(intent.binding))) {
+      throw new CheckError(409, "PROJECT_SETUP_BINDING_MISMATCH")
+    }
   }
 
   private async assertNativeOwner(requestID: string): Promise<void> {
@@ -422,6 +457,7 @@ export class ConversationWorkspaceChecks {
     const embeddedSource = this.options.embeddedSource
     if (!embeddedSource) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
     const request = parseWorkspaceCheckRequest(requestInput)
+    if (isWorkspaceProjectSetupArgv(request.argv)) throw new CheckError(409, "PROJECT_SETUP_REQUIRES_TYPED_INTENT")
     const owner = this.parseOwner(ownerInput)
     return this.options.admission(async () => {
       await authorize?.()
@@ -542,7 +578,7 @@ export class ConversationWorkspaceChecks {
       requestSHA256: await workspaceCheckRequestSHA256(intent), sourceSHA256: digest }, await this.options.checkpoints.keyId())
   }
 
-  private async storeLegacy(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey) {
+  private async storeLegacy(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey, observer?: WorkspaceCheckSourceObserver) {
     let source: VerifiedWorkspaceCheckSnapshot
     try { source = await verifyWorkspaceCheckSnapshot(await readJSON(response.body, LEGACY_SOURCE_BYTES), { regularFilesOnly: false }) }
     catch (error) {
@@ -550,32 +586,31 @@ export class ConversationWorkspaceChecks {
       throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
     }
     this.matchSource(intent, source)
+    observer?.identity?.(source)
+    await observer?.legacy(source)
     const [ciphertext, customMetadata] = await Promise.all([
       encryptBytes(new TextEncoder().encode(source.canonicalJSON), key), this.sourceMetadata(intent, source.snapshotSHA256),
     ])
     try { await this.options.bucket.put(this.sourceKey(intent.requestID), ciphertext, { customMetadata }) }
-    catch { return this.recoverUpload(intent, source.snapshotSHA256) }
+    catch { return this.recoverUpload(intent, source.snapshotSHA256, observer) }
     return source
   }
 
-  private async storeStream(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey) {
-    const bytes = Number(response.headers.get(WORKSPACE_CHECK_BYTES_HEADER)), digest = response.headers.get(WORKSPACE_CHECK_DIGEST_HEADER)
-    if (!response.body || !digest || !SHA256.test(digest) || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes) {
-      cancel(response.body)
-      throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
-    }
+  private async storeStream(intent: WorkspaceCheckIntent, response: Response, key: CryptoKey, observer?: WorkspaceCheckSourceObserver) {
+    const { bytes, digest, body } = uploadDescriptor(response)
     let source: WorkspaceCheckSnapshotIdentity | undefined
     const verified = verifyWorkspaceCheckStream(bytes, value => {
       this.matchSource(intent, value)
+      observer?.identity?.(value)
       if (value.snapshotSHA256 !== digest) throw new Error("source digest mismatch")
       source = value
-    })
+    }, observer?.stream, observer?.object)
     const customMetadata = await this.sourceMetadata(intent, digest, { sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT, sourceBytes: String(bytes) })
     const fixed = new FixedLengthStream(encryptedLength(bytes))
     const abort = new AbortController()
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
     try {
-      const piping = response.body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal })
+      const piping = body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal })
       const storing = this.options.bucket.put(this.sourceKey(intent.requestID), fixed.readable, { customMetadata, onlyIf: { etagDoesNotMatch: "*" } })
         .then(result => { if (!result) throw new Error("source already exists") })
       await Promise.all([piping, storing])
@@ -583,12 +618,12 @@ export class ConversationWorkspaceChecks {
       return source as WorkspaceCheckSnapshotIdentity
     } catch {
       abort.abort()
-      return this.recoverUpload(intent, digest)
+      return this.recoverUpload(intent, digest, observer)
     }
   }
 
-  private async recoverUpload(intent: WorkspaceCheckIntent, digest: string) {
-    const acknowledged = await this.storedSource(intent)
+  private async recoverUpload(intent: WorkspaceCheckIntent, digest: string, observer?: WorkspaceCheckSourceObserver) {
+    const acknowledged = await this.storedSource(intent, observer)
     if (!acknowledged || acknowledged.snapshotSHA256 !== digest) throw new CheckError(503, "WORKSPACE_CHECK_SOURCE_UNAVAILABLE")
     return acknowledged
   }
@@ -741,6 +776,6 @@ export class ConversationWorkspaceChecks {
   async clear(): Promise<void> {
     const [intents, owners] = await Promise.all([this.options.storage.list({ prefix: ROW_PREFIX }), this.options.storage.list({ prefix: OWNER_PREFIX })])
     await Promise.all([...intents.keys(), ...owners.keys()].map(key => this.options.storage.delete(key)))
-    await this.offlineSetupReports.clear()
+    await Promise.all([this.offlineSetupReports.clear(), this.projectSetupReports.clear()])
   }
 }

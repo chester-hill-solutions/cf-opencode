@@ -8,8 +8,9 @@ on:
       - runtime/project-setup/**
       - scripts/prepare-ratchet-project-cache.ts
       - scripts/qualify-ratchet-setup.ts
+      - scripts/smoke-ratchet-work-setup.ts
       - scripts/workspace-project-setup*.ts
-      - src/workspace-project-setup.ts
+      - src/workspace-project-setup*.ts
       - tests/*ratchet*setup*.test.ts
 
 permissions:
@@ -62,6 +63,15 @@ jobs:
           bun --no-env-file scripts/qualify-ratchet-setup.ts || result=$?
           check_source_checkout
           exit "$result"
+      - name: Verify the native Work export and collector protocol
+        env:
+          RATCHET_WORK_SMOKE_OUT: ${{ runner.temp }}/ratchet-work-setup-evidence.json
+        run: |
+          git -C "$RATCHET_SOURCE" -c core.hooksPath=/dev/null switch -c work/ratchet-project-setup
+          git -C "$RATCHET_SOURCE" remote set-url origin https://github.com/chester-hill-solutions/ratchet-strap
+          bun --no-env-file scripts/smoke-ratchet-work-setup.ts
+          status="$(git -C "$RATCHET_SOURCE" status --porcelain)"
+          test -z "$status"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -69,5 +79,6 @@ jobs:
           path: |
             ${{ runner.temp }}/ratchet-setup-evidence/qualification.json
             ${{ runner.temp }}/ratchet-setup-evidence/checker/evidence.json
+            ${{ runner.temp }}/ratchet-work-setup-evidence.json
           if-no-files-found: warn
           retention-days: 7

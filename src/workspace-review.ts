@@ -4,6 +4,7 @@ import type { PublicationReceipt } from "./workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
 import type { WorkspaceOfflineSetupReview } from "./workspace-offline-setup-report"
+import type { WorkspaceProjectSetupReview } from "./workspace-project-setup-report"
 
 export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
 
@@ -32,6 +33,8 @@ export interface WorkspaceReview {
   checks: WorkspaceReviewCheck[]
   offlineSetup?: WorkspaceOfflineSetupReview[]
   offlineSetupUnavailable?: true
+  projectSetup?: WorkspaceProjectSetupReview[]
+  projectSetupUnavailable?: true
   /** Request IDs of retained checks with the same observed execution profile. */
   baselineComparisons?: Array<{ baseRequestID: string; headRequestID: string }>
   coverage: {

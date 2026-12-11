@@ -12,6 +12,7 @@ import {
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
   type WorkspaceCheckExecution, type WorkspaceCheckCollectorClaimRequest,
 } from "../workspace-check-dispatch"
+import { isWorkspaceProjectSetupArgv } from "../workspace-project-setup-report"
 
 const PREFIX = "workspaceCheckExecution:"
 const encoder = new TextEncoder()
@@ -42,7 +43,7 @@ function unresolved(execution: WorkspaceCheckExecution): boolean {
 }
 function matchesExportedRequest(intent: WorkspaceCheckIntent | undefined, request: WorkspaceCheckRequest, config: ReturnType<Options["config"]>): intent is WorkspaceCheckIntent {
   return Boolean(intent && intent.status === "exported" && intent.source && sameWorkspaceCheckRequest(intent, request) &&
-    intent.binding.bindingID === request.expectedBindingID && request.imageID === config.imageID && request.timeoutMs === config.timeoutMs)
+    !isWorkspaceProjectSetupArgv(intent.argv) && intent.binding.bindingID === request.expectedBindingID && request.imageID === config.imageID && request.timeoutMs === config.timeoutMs)
 }
 function verifyPriorExecution(prior: WorkspaceCheckExecution, intent: WorkspaceCheckIntent, request: WorkspaceCheckRequest, target: SlackTarget | null): WorkspaceCheckExecution {
   if (JSON.stringify(prior.target) !== JSON.stringify(target)) throw new DispatchError("CHECK_TARGET_CONFLICT")
@@ -83,6 +84,7 @@ interface Options {
   config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
   offlineSetupPin?(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined
   offlineSetupReport?(request: Request): Promise<Response>
+  projectSetup?: { create(request: Request): Promise<Response>; report(request: Request): Promise<Response>; approvalSHA256(): string | undefined }
   usage?: Pick<NativeExecutionUsage, "record">
   register(): Promise<void>
   schedule(at: number): Promise<void>
@@ -101,6 +103,13 @@ export class ConversationWorkspaceCheckDispatcher {
   reportOfflineSetup(request: Request): Promise<Response> {
     return this.options.offlineSetupReport?.(request) ?? Promise.resolve(response({ error: "CHECK_ROUTE_NOT_FOUND" }, 404))
   }
+  createProjectSetup(request: Request): Promise<Response> {
+    return this.options.projectSetup?.create(request) ?? Promise.resolve(response({ error: "CHECK_ROUTE_NOT_FOUND" }, 404))
+  }
+  reportProjectSetup(request: Request): Promise<Response> {
+    return this.options.projectSetup?.report(request) ?? Promise.resolve(response({ error: "CHECK_ROUTE_NOT_FOUND" }, 404))
+  }
+  projectSetupApprovalSHA256(): string | undefined { return this.options.projectSetup?.approvalSHA256() }
   private async rows(): Promise<WorkspaceCheckExecution[]> {
     return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).values()].map(parseWorkspaceCheckExecution)
   }
