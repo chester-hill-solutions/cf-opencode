@@ -179,6 +179,7 @@ async function installedPackage(projectRoot: string, expected: WorkspaceProjectS
 
 export async function firstUnverifiedProjectSetupPackage(projectRoot: string, packages: WorkspaceProjectSetupPackage[]): Promise<string | undefined> {
   for (const pkg of packages) if (!await installedPackage(projectRoot, pkg).catch(() => false)) return pkg.name
+  return undefined
 }
 
 async function verifyOutputs(paths: GuestPaths, header: Header): Promise<void> {
