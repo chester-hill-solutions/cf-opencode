@@ -16,7 +16,7 @@ const check = (overrides: Partial<WorkspaceReviewCheck> = {}): WorkspaceReviewCh
   result: { outcome: "passed", exitCode: 0, finishedAt: Date.UTC(2026, 0, 2, 3), provenance: "local_operator", cleanup: "confirmed" },
   ...overrides,
 })
-const unsafeRanges = [[0, 8], [11, 31], [127, 159], [0x202a, 0x202e], [0x2066, 0x2069]]
+const unsafeRanges = [[0, 8], [11, 31], [127, 159], [0x202a, 0x202e], [0x2066, 0x2069]] as const
 const unsafeCodepoints = new Set([0x200e, 0x200f])
 function unsafeCharacter(character: string): boolean {
   const code = character.codePointAt(0) ?? 0
