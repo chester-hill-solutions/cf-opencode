@@ -165,6 +165,15 @@ destination cannot expose a transfer. Repeating an accepted transfer returns
 the same record. Revocation closes access through Aboiteau. Test a new account
 claiming an older run while other legacy history stays in the original scope.
 
+After transfer, qualify **Share** with one named, verified recipient. Show
+the owner the selected result and audience before granting access. Verify
+that the recipient can read the confirmed snapshot and that revocation closes
+its result and artifact routes. Qualify **Publish** next with a separate
+preview labeled **Anyone with the link**. Verify signed-out access against
+that preview and close the public routes on unpublish. Private shares and
+public pages have independent access settings. Both honor any disclosure
+restrictions carried with the transferred artifacts.
+
 ## 5. Routes
 
 | Route | Purpose |

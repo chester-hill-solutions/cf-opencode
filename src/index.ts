@@ -124,12 +124,9 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)
   if (config) return config
-  // Auth endpoints (sign-in, sign-up, provider callbacks) live under /api but
-  // are the entry point themselves, so they route before any authorization.
-  const auth = authRoute(request, env)
-  if (auth) return auth
-  const workTransfer = workRunTransferRoute(request, env, url.pathname)
-  if (workTransfer) return workTransfer
+  // Auth and transfer endpoints apply their own authorization.
+  const account = authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
+  if (account) return account
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
