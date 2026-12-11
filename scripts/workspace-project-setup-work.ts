@@ -378,7 +378,7 @@ async function reportWork(options: ReportWorkArgs, cli: WorkCLIOptions): Promise
 }
 
 export async function runWorkspaceProjectSetupWork(args: string[], options: WorkCLIOptions = {}): Promise<CLIResult> {
-  if (args.length === 1 && ["--help", "-h"].includes(args[0])) return { exitCode: 0, stdout: USAGE, stderr: "" }
+  if (args.length === 1 && ["--help", "-h"].includes(args[0] ?? "")) return { exitCode: 0, stdout: USAGE, stderr: "" }
   let parsed: ParsedArgs
   try { parsed = parseArgs(args) } catch (error) { return failure(error instanceof Error ? error.message : USAGE) }
   return parsed.mode === "run-work" ? runWithApproval(parsed, options) : reportWork(parsed, options)

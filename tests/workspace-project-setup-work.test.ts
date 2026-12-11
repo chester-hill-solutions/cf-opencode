@@ -88,7 +88,7 @@ function setupDocker(snapshotApproval: WorkspaceProjectSetupApproval, options: {
     Labels: { "org.aboiteau.setup.profile": "bun-project-offline-v1" }, User: "65532:65532", Cmd: [],
     Entrypoint: ["/usr/local/bin/bun", "--no-env-file", "--no-install", "/opt/aboiteau-project-setup/runtime/project-setup/bootstrap.ts"],
     Env: ["PATH=/usr/local/bin:/usr/bin:/bin", "BUN_OPTIONS="], Volumes: null,
-  } }]
+  } }] as const
   const imageResult = () => dockerResult(JSON.stringify(image))
   const containerResult = () => dockerResult(state.exists ? "fixture-container\n" : "")
   const createResult = (args: string[]) => {
