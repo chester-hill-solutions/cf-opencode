@@ -3,6 +3,7 @@ import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
 import { type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_PROFILE } from "../src/workspace-offline-setup"
 
 export const CHECK_PROFILE = "committed-offline-v1"
 export const CHECK_ENTRYPOINT = ["/usr/local/bin/bun", "--no-env-file", "--no-install", "--config=/opt/aboiteau-check/bunfig.toml", "/opt/aboiteau-check/runtime/check/bootstrap.ts"]
@@ -97,6 +98,17 @@ export function inspectCheckerImage(value: unknown, expectedID: string): string 
   }
   if (!names.has("PATH") || !names.has("BUN_OPTIONS") || typeof image.Os !== "string" || typeof image.Architecture !== "string" || !/^[a-z0-9_]+$/.test(image.Os) || !/^[a-z0-9_]+$/.test(image.Architecture)) throw new Error("Checker platform invalid")
   return image.Os + "/" + image.Architecture
+}
+
+async function inspectPinnedChecker(docker: DockerRunner, imageID: string, offlineSetup: boolean): Promise<string> {
+  const value = json(await docker(["image", "inspect", imageID], { timeoutMs: 10000 }))
+  const platform = inspectCheckerImage(value, imageID)
+  if (offlineSetup) {
+    const [image] = value as unknown[]
+    const labels = object(object(object(image).Config).Labels)
+    if (labels["org.aboiteau.setup.profile"] !== WORKSPACE_OFFLINE_SETUP_PROFILE) throw new Error("Offline setup profile unavailable")
+  }
+  return platform
 }
 
 export function checkerCreateArgs(request: WorkspaceCheckRequest, collectorID: string): string[] {
@@ -203,12 +215,22 @@ export interface CollectCheckOptions {
   before: Freshness
   after: () => Promise<Freshness>
   docker?: DockerRunner
+  /** Reserved for the explicit local operator setup flow. */
+  allowOfflineSetup?: true
+}
+
+async function checkCollectionProfile(options: CollectCheckOptions): Promise<boolean> {
+  const setup = isWorkspaceOfflineSetup(options.request.argv)
+  if (setup !== (options.allowOfflineSetup === true)) throw new Error("Offline setup requires explicit local operator approval")
+  if (setup) await workspaceOfflineSetupInputs(options.snapshot)
+  return setup
 }
 
 /** Collector-owned state/exit/logs; repository output is never parsed as proof. */
 export async function collectWorkspaceCheck(options: CollectCheckOptions): Promise<WorkspaceCheckLocalReceipt> {
   const { directory, snapshot } = options, request = parseWorkspaceCheckRequest(options.request)
   if (snapshot.commit !== request.commitOID || snapshot.workspaceRepository.bindingID !== request.expectedBindingID) throw new Error("Source identity mismatch")
+  const setup = await checkCollectionProfile(options)
   const existing = await readLocalCheck(directory)
   if (existing.receipt || existing.journal) throw new Error("Existing evidence is never rerun")
   const docker = options.docker ?? runDocker, startedAt = Date.now(), collectorID = crypto.randomUUID(), name = "aboiteau-check-" + collectorID
@@ -221,7 +243,7 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
   let after: Freshness = "unknown"
   try {
     if (options.before !== "matched") throw new Error("Committed HEAD not current")
-    platform = inspectCheckerImage(json(await docker(["image", "inspect", request.imageID], { timeoutMs: 10000 })), request.imageID)
+    platform = await inspectPinnedChecker(docker, request.imageID, setup)
     if (!await absent(docker, name)) throw new Error("Existing container requires review")
     journal.phase = "create_requested"; await atomicJSON(directory, "journal.json", journal)
     attempted = true; cleanupConfirmed = false

@@ -3,12 +3,22 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { boundedDockerRunner, checkerCreateArgs, collectWorkspaceCheck, inspectCheckerImage, observeWorkspaceCheck, readLocalCheck } from "../scripts/workspace-check-docker"
+import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { checkRequest, checkSnapshot, checkerImage, fakeCheckDocker } from "./fixtures/workspace-check"
 import "../runtime/check/bootstrap"
 
 const dirs: string[] = []
 afterEach(async () => { await Promise.all(dirs.splice(0).map(directory => rm(directory, { recursive: true, force: true }))) })
 async function directory() { const path = await mkdtemp(join(tmpdir(), "aboiteau-check-test-")); dirs.push(path); return path }
+
+test("normal collector authority cannot launch the reserved setup profile", async () => {
+  const docker = fakeCheckDocker(), dir = await directory(), snapshot = await checkSnapshot()
+  const request = { ...await checkRequest(), argv: [...WORKSPACE_OFFLINE_SETUP_ARGV] }
+  await expect(collectWorkspaceCheck({ directory: dir, request, snapshot, before: "matched", after: async () => "matched",
+    docker: docker.runner })).rejects.toThrow("explicit local operator approval")
+  expect(docker.calls).toEqual([])
+  expect(await readLocalCheck(dir)).toEqual({})
+})
 
 test("owned profile rejects secret environment, overridden entrypoints, volumes and wrong IDs", async () => {
   const request = await checkRequest(), image = checkerImage(request.imageID)

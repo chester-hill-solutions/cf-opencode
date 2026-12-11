@@ -2,6 +2,7 @@ import type { ConversationStore } from "../state"
 import type { ConversationState } from "../conversation-state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
+import { isWorkspaceOfflineSetup } from "../workspace-offline-setup"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
@@ -230,7 +231,7 @@ async function readReview(
     checks.reviewHead({ ...binding, status: "bound", baseCommit: binding.baseCommit }),
     checks.list(),
   ])
-  const matching = intents.filter((intent) => JSON.stringify(intent.binding) === identity)
+  const matching = intents.filter((intent) => !isWorkspaceOfflineSetup(intent.argv) && JSON.stringify(intent.binding) === identity)
     .sort((a, b) => b.createdAt - a.createdAt)
   const rows = await Promise.all(matching.map(async (intent): Promise<RetainedReviewCheck> => {
     const execution = await dispatcher.get(intent.requestID)

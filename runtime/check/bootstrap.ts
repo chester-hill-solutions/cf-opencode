@@ -1,6 +1,8 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../../src/workspace-check-snapshot"
+import { isWorkspaceOfflineSetup } from "../../src/workspace-offline-setup"
+import { installOfflineFixture, type OfflineSetupOptions } from "./offline-setup"
 
 // No service/collector code executes here. This root-read-only bootstrap stages
 // authenticated bytes and directly launches the operator's explicit argv.
@@ -44,15 +46,30 @@ export async function stageWorkspace(workspace: string, value: unknown) {
   return input.argv
 }
 
+/** Dispatch the one exact setup sentinel or preserve ordinary explicit argv execution. */
+export async function executeBootstrap(value: unknown, workspace = "/workspace", setupOptions: OfflineSetupOptions = {}): Promise<number> {
+  const input = parseBootstrapInput(value)
+  if (isWorkspaceOfflineSetup(input.argv)) {
+    try {
+      const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: false })
+      const installed = await installOfflineFixture(snapshot, workspace, setupOptions)
+      return installed ? 0 : 125
+    } catch {
+      return 125
+    }
+  }
+  const argv = await stageWorkspace(workspace, input)
+  // Release the staged snapshot heap before starting the bounded test process.
+  Bun.gc(true)
+  const child = Bun.spawn(argv, { cwd: "/workspace", stdin: "ignore", stdout: "inherit", stderr: "inherit", env: {
+    PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: "/tmp", BUN_OPTIONS: "", BUN_INSTALL_AUTO: "disable",
+  } })
+  return child.exited
+}
+
 if (import.meta.main) {
   try {
-    const argv = await stageWorkspace("/workspace", await readInput())
-    // Release the staged snapshot heap before starting the bounded test process.
-    Bun.gc(true)
-    const child = Bun.spawn(argv, { cwd: "/workspace", stdin: "ignore", stdout: "inherit", stderr: "inherit", env: {
-      PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: "/tmp", BUN_OPTIONS: "", BUN_INSTALL_AUTO: "disable",
-    } })
-    process.exitCode = await child.exited
+    process.exitCode = await executeBootstrap(await readInput())
   } catch {
     console.error("Checker preparation or command launch failed.")
     process.exitCode = 125

@@ -8,6 +8,7 @@ import { workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import type { WorkspaceCheckIntent, WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import type { WorkspaceReview } from "../src/workspace-review"
+import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { parseWorkspacePatch } from "../src/workspace-patch"
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { workspaceCheckRequestID } from "../src/conversation/workspace-check-dispatcher"
@@ -256,6 +257,30 @@ describe("trusted workspace check dispatch", () => {
       expect(await state.storage.getAlarm()).toBeNull()
     })
     expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+  })
+
+  it("retains the offline setup source export without counting it as review evidence", async () => {
+    const key = "review-offline-setup-export", stub = env.CONVERSATION.getByName(key)
+    const requestID = crypto.randomUUID(), apiHeaders = { authorization: "Bearer test-token" }
+    const url = `https://harness.test/api/conversations/${key}/workspace`
+    await runInDurableObject(stub, async (instance, state) => {
+      const f = await fixture(instance, state, true)
+      const exported = await instance.fetch(new Request("https://conversation/workspace/checks", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+          requestID, expectedBindingID: f.graph.workspaceRepository.bindingID, commitOID: f.graph.commit,
+          argv: WORKSPACE_OFFLINE_SETUP_ARGV, imageID, timeoutMs: 1000,
+        }),
+      }))
+      expect(exported.status).toBe(201)
+      expect(await f.service.queue(["bun", "--no-env-file", "--no-install", "test"], { channel }, "review-offline-ordinary")).toContain("queued")
+    })
+    const retained = await SELF.fetch(`${url}/checks/${requestID}`, { headers: apiHeaders })
+    expect(retained.status).toBe(200)
+    expect(await retained.json()).toMatchObject({ workspaceCheck: { requestID, status: "exported" }, execution: null })
+    const response = await SELF.fetch(`${url}/review`, { headers: apiHeaders })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ baselineComparisons: [], coverage: { baselineChecks: "not_run" },
+      checks: [{ argv: ["bun", "--no-env-file", "--no-install", "test"], status: "queued" }] })
   })
 
   it("keeps authenticated check receipts tied to their tree as the live head changes or goes cold", async () => {

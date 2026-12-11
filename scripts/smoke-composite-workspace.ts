@@ -4,7 +4,12 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { boundedDockerRunner, collectWorkspaceCheck } from "./workspace-check-docker"
+import { readOfflineSetupEvidence } from "./workspace-offline-setup-evidence"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import {
+  WORKSPACE_OFFLINE_SETUP_ARGV, WORKSPACE_OFFLINE_SETUP_ARTIFACT, WORKSPACE_OFFLINE_SETUP_BUN_VERSION,
+  WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_PROFILE,
+} from "../src/workspace-offline-setup"
 import { parseWorkspacePatch } from "../src/workspace-patch"
 import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { parseSourceRestore, WORKSPACE_SOURCE_CHECKPOINT, WORKSPACE_SOURCE_RESTORE } from "../src/workspace-source-checkpoint"
@@ -136,17 +141,25 @@ assert.equal(existsSync("removed.txt"), false);
 assert.deepEqual([...readFileSync("binary.dat")], [0, 255, 10]);
 process.stdout.write(readFileSync("shortcut"));`.replaceAll("\n", " ")
 
-async function checkRestoredCommit(origin: string, directory: string, checkerID: string, fixture: Awaited<ReturnType<typeof seedRepository>>) {
-  const bound = { workspaceRepository: fixture.binding }
-  const exported = await control(origin, "/workspace/checks/snapshot", JSON.stringify({ ...bound, commit: fixture.commit }))
-  const snapshot = await verifyWorkspaceCheckSnapshot(await exported.json(), { regularFilesOnly: false })
+type FixtureRevision = Awaited<ReturnType<typeof seedRepository>>
+
+async function exactSnapshot(origin: string, fixture: FixtureRevision, regularFilesOnly: boolean) {
+  const exported = await control(origin, "/workspace/checks/snapshot", JSON.stringify({ workspaceRepository: fixture.binding, commit: fixture.commit }))
+  const snapshot = await verifyWorkspaceCheckSnapshot(await exported.json(), { regularFilesOnly })
   assert.equal(snapshot.commit, fixture.commit)
   assert.equal(snapshot.tree, fixture.tree)
+  return snapshot
+}
+
+async function exactFreshness(origin: string, fixture: FixtureRevision) {
+  const head = await (await control(origin, "/workspace/checks/head", JSON.stringify({ workspaceRepository: fixture.binding }))).json()
+  return head.commit === fixture.commit && head.tree === fixture.tree ? "matched" as const : "stale" as const
+}
+
+async function checkRestoredCommit(origin: string, directory: string, checkerID: string, fixture: FixtureRevision) {
+  const snapshot = await exactSnapshot(origin, fixture, false)
   assert.deepEqual(snapshot.symlinks, [{ path: "shortcut", target: "target.txt" }])
-  const fresh = async () => {
-    const head = await (await control(origin, "/workspace/checks/head", JSON.stringify(bound))).json()
-    return head.commit === fixture.commit && head.tree === fixture.tree ? "matched" as const : "stale" as const
-  }
+  const fresh = () => exactFreshness(origin, fixture)
   await mkdir(directory, { mode: 0o700 })
   const request = { requestID: randomUUID(), expectedBindingID: fixture.binding.bindingID, commitOID: fixture.commit,
     imageID: checkerID, timeoutMs: 30_000, argv: ["bun", "-e", check] }
@@ -156,6 +169,48 @@ async function checkRestoredCommit(origin: string, directory: string, checkerID:
   assert.deepEqual(receipt.freshness, { before: "matched", after: "matched" })
   assert.equal(await readFile(join(directory, "stdout.log"), "utf8"), "linked bytes\n")
   return receipt
+}
+
+/** Use a separate committed two-file fixture after the restored-link check. */
+async function seedSetupCommit(name: string, previous: FixtureRevision): Promise<FixtureRevision> {
+  await asAgent(name, "git", "rm", "--", "target.txt", "binary.dat", "run.sh", "shortcut")
+  await asAgent(name, "bun", "-e", 'await Bun.write("package.json", process.argv[1]); await Bun.write("bun.lock", process.argv[2])',
+    WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_LOCKFILE)
+  await asAgent(name, "git", "add", "--", "package.json", "bun.lock")
+  await asAgent(name, "git", "commit", "-qm", "pinned offline setup inputs")
+  const [commit, tree] = (await asAgent(name, "git", "rev-parse", "HEAD", "HEAD^{tree}")).split("\n")
+  return { ...previous, commit, tree }
+}
+
+async function proveOfflineSetup({ origin, name, directory, checkerID, fixture }: {
+  origin: string; name: string; directory: string; checkerID: string; fixture: FixtureRevision
+}) {
+  const selected = await seedSetupCommit(name, fixture)
+  const snapshot = await exactSnapshot(origin, selected, true)
+  const fresh = () => exactFreshness(origin, selected)
+  const status = () => asAgent(name, "git", "--no-optional-locks", "status", "--porcelain")
+  const beforeStatus = await status()
+  await asAgent(name, "test", "!", "-e", "node_modules")
+  await mkdir(directory, { mode: 0o700 })
+  const request = { requestID: randomUUID(), expectedBindingID: selected.binding.bindingID, commitOID: selected.commit,
+    imageID: checkerID, timeoutMs: 30_000, argv: [...WORKSPACE_OFFLINE_SETUP_ARGV] }
+  const receipt = await collectWorkspaceCheck({ directory, request, snapshot, before: await fresh(), after: fresh, allowOfflineSetup: true })
+  assert.equal(receipt.outcome, "passed", `See the setup evidence in ${directory}`)
+  assert.equal(receipt.cleanupConfirmed, true)
+  assert.deepEqual(receipt.freshness, { before: "matched", after: "matched" })
+  assert.equal(receipt.request.imageID, checkerID)
+  const evidence = await readOfflineSetupEvidence(directory, receipt)
+  const lock = new TextEncoder().encode(WORKSPACE_OFFLINE_SETUP_LOCKFILE)
+  const manifest = new TextEncoder().encode(WORKSPACE_OFFLINE_SETUP_MANIFEST)
+  assert.deepEqual(evidence, {
+    profile: WORKSPACE_OFFLINE_SETUP_PROFILE, tool: { name: "bun", version: WORKSPACE_OFFLINE_SETUP_BUN_VERSION },
+    manifest: { path: "package.json", sha256: digest(manifest) }, lockfile: { path: "bun.lock", sha256: digest(lock) },
+    artifactSHA256: digest(await readFile(new URL("../" + WORKSPACE_OFFLINE_SETUP_ARTIFACT, import.meta.url))),
+    policy: { network: "disabled", lifecycleHooks: "disabled", filesystem: "disposable" },
+  })
+  assert.equal(await status(), beforeStatus)
+  await asAgent(name, "test", "!", "-e", "node_modules")
+  return { receipt, evidence }
 }
 
 const { AGENT_IMAGE, CHECK_IMAGE, COMPOSITE_SMOKE_OUT, GITHUB_SHA, QUALIFICATION_REVISION } = process.env
@@ -178,10 +233,12 @@ try {
   const restored = await launch(restoreName, agent)
   const reconciliation = await restore(restored, restoreName, saved, fixture)
   const checkReceipt = await checkRestoredCommit(restored, join(directory, "check"), checker.id, fixture)
+  const offlineSetup = await proveOfflineSetup({ origin: restored, name: restoreName, directory: join(directory, "setup"), checkerID: checker.id, fixture })
   const summary = { sourceRevision: QUALIFICATION_REVISION ?? GITHUB_SHA ?? null, platform: hostPlatform, agent, checker, fixture,
-    workspaceArchiveSHA256: digest(saved.workspace), stateArchiveSHA256: digest(saved.state), sourcePatchSHA256: digest(saved.patch), reconciliation, checkReceipt }
+    workspaceArchiveSHA256: digest(saved.workspace), stateArchiveSHA256: digest(saved.state), sourcePatchSHA256: digest(saved.patch), reconciliation, checkReceipt, offlineSetup }
   await writeFile(join(directory, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 })
   console.log(`Passed composite restore and exact-commit check for ${fixture.commit} (${fixture.tree})`)
+  console.log(`Passed pinned offline setup for ${offlineSetup.receipt.request.commitOID} (${offlineSetup.receipt.treeOID})`)
 } finally {
   const ids = await dock(["container", "ls", "--all", "--filter", "label=" + label, "--format", "{{.ID}}"])
   if (ids) await dock(["rm", "--force", ...ids.split("\n")])

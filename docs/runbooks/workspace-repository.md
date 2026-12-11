@@ -330,6 +330,35 @@ use common filename and directory conventions. The list covers committed files.
 Refresh Review if the checkout moves. This surface requires a Worker and
 runtime image that both support changed-file inspection.
 
+## Verify the pinned offline setup fixture
+
+Use a warm, idle, bound workspace whose observed HEAD contains the two exact
+[setup fixture files](../../src/workspace-offline-setup.ts). Build the owned
+offline checker from `runtime/check/Dockerfile` and supply its inspected local
+image ID. The existing `ABOITEAU_API_TOKEN` authenticates export of the
+committed source from Work. The setup runner uses a disposable checker with
+networking disabled and lifecycle hooks skipped. It verifies the pinned Bun
+fixture package inside that checker.
+
+```sh
+bun scripts/workspace-check.ts setup \
+  --url https://your-aboiteau-service.example --conversation task-123 \
+  --binding-id "$EXPECTED_BINDING_ID" --commit "$OBSERVED_COMMIT" \
+  --image "$LOCAL_CHECKER_IMAGE_ID" --timeout-ms 30000 \
+  --out ./offline-setup-evidence --json
+```
+
+Save the output beside the private evidence directory. The metadata includes
+the exact committed tree, manifest and lockfile digests, image and fixture
+artifact digests, observation freshness, outcome and cleanup. Use
+`bun scripts/workspace-check.ts observe --out ./offline-setup-evidence --json`
+to read historical evidence. A verified pass describes that disposable
+fixture install. Project checks, live workspace dependencies and general
+lockfiles need their own verification. Work readiness continues to show its
+passive observations. The setup receipt stays in the operator's evidence
+directory. The service retains the source-export record for authenticated
+lookup and excludes it from Work Review check evidence.
+
 ## Sync a published working branch
 
 Open **Review workspace** on a bound checkout. **Manual Sync** is the default.

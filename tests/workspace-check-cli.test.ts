@@ -1,10 +1,14 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { runWorkspaceCheck } from "../scripts/workspace-check"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../src/workspace-check"
-import { checkBinding, checkRequest, checkSnapshot, fakeCheckDocker } from "./fixtures/workspace-check"
+import {
+  WORKSPACE_OFFLINE_SETUP_ARGV, WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256, WORKSPACE_OFFLINE_SETUP_LOCKFILE,
+  WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_PROFILE, workspaceOfflineSetupInputs,
+} from "../src/workspace-offline-setup"
+import { checkBinding, checkRequest, checkSnapshot, checkSnapshotFiles, fakeCheckDocker } from "./fixtures/workspace-check"
 
 const directories: string[] = []
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))) })
@@ -13,9 +17,17 @@ async function invocation(out: string) {
   const request = await checkRequest()
   return ["run", "--url", "https://api.example.test", "--conversation", "task:1", "--commit", request.commitOID, "--image", request.imageID, "--timeout-ms", "1000", "--out", out, "--json", "--", ...request.argv]
 }
-async function apiFixture(options: { corruptSource?: boolean; stale?: boolean; status?: number } = {}) {
-  const snapshot = await checkSnapshot(), paths: string[] = [], methods: string[] = []
+type CheckSnapshot = Awaited<ReturnType<typeof checkSnapshot>>
+function fixtureFreshness(request: WorkspaceCheckRequest, snapshot: CheckSnapshot, stale: boolean) {
+  return Response.json({ requestID: request.requestID, expectedBindingID: request.expectedBindingID, commitOID: request.commitOID,
+    observedCommitOID: stale ? "f".repeat(40) : snapshot.commit, observedTreeOID: snapshot.tree,
+    status: stale ? "stale" : "current", mode: "committed_only", worktreeChanges: "unverified", checksNotRun: true })
+}
+async function apiFixture(options: { corruptSource?: boolean; stale?: boolean; staleAfter?: boolean; status?: number; snapshot?: CheckSnapshot } = {}) {
+  const snapshot = options.snapshot ?? await checkSnapshot(), paths: string[] = [], methods: string[] = []
   let request: WorkspaceCheckRequest | undefined
+  const staleAfter = options.stale ? 0 : options.staleAfter ? 1 : Infinity
+  let freshnessReads = 0
   const fetcher = async (input: Request) => {
     expect(input.redirect).toBe("error")
     expect(input.headers.get("authorization")).toBe("Bearer TEST-COLLECTOR-SECRET")
@@ -29,11 +41,77 @@ async function apiFixture(options: { corruptSource?: boolean; stale?: boolean; s
       return Response.json({ workspaceCheck: { ...request, schemaVersion: 1, mode: "committed_only", binding: checkBinding, status: "exported", createdAt: 100, source: { treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256 }, checksNotRun: true, worktreeChanges: "unverified" } }, { status: 201 })
     }
     if (path.endsWith("/source")) return new Response(options.corruptSource ? snapshot.canonicalJSON.replace('"schemaVersion":1', '"schemaVersion":2') : snapshot.canonicalJSON)
-    if (path.endsWith("/freshness") && request) return Response.json({ requestID: request.requestID, expectedBindingID: request.expectedBindingID, commitOID: request.commitOID, observedCommitOID: options.stale ? "f".repeat(40) : snapshot.commit, observedTreeOID: snapshot.tree, status: options.stale ? "stale" : "current", mode: "committed_only", worktreeChanges: "unverified", checksNotRun: true })
+    if (path.endsWith("/freshness") && request) return fixtureFreshness(request, snapshot, ++freshnessReads > staleAfter)
     throw new Error("Unexpected API operation")
   }
-  return { fetcher, paths, methods }
+  return { fetcher, paths, methods, snapshot }
 }
+
+const setupDocker = () => fakeCheckDocker({ setupProfile: WORKSPACE_OFFLINE_SETUP_PROFILE, expectedArgv0: WORKSPACE_OFFLINE_SETUP_ARGV[0] })
+const setupSnapshot = () => checkSnapshotFiles({
+  "package.json": WORKSPACE_OFFLINE_SETUP_MANIFEST, "bun.lock": WORKSPACE_OFFLINE_SETUP_LOCKFILE, "program.ts": "export {}",
+})
+async function setupInvocation(out: string, commit: string) {
+  const args = await invocation(out)
+  args[0] = "setup"
+  args[args.indexOf("--commit") + 1] = commit
+  return args.slice(0, args.indexOf("--"))
+}
+
+test("local setup binds exact fixture evidence and observation never reruns it", async () => {
+  const snapshot = await setupSnapshot(), out = await targetDirectory()
+  const api = await apiFixture({ snapshot }), docker = setupDocker()
+  const options = { token: "TEST-COLLECTOR-SECRET", fetcher: api.fetcher, docker: docker.runner }
+  const args = await setupInvocation(out, snapshot.commit)
+  const result = await runWorkspaceCheck(args, options)
+  expect(result.exitCode).toBe(0)
+  const { manifestSHA256, lockfileSHA256 } = await workspaceOfflineSetupInputs(snapshot)
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    verifiedForObservedRevision: true,
+    receipt: { request: { argv: [...WORKSPACE_OFFLINE_SETUP_ARGV], commitOID: snapshot.commit },
+      treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256, binding: checkBinding, outcome: "passed", cleanupConfirmed: true },
+    setup: { profile: WORKSPACE_OFFLINE_SETUP_PROFILE, manifest: { path: "package.json", sha256: manifestSHA256 },
+      lockfile: { path: "bun.lock", sha256: lockfileSHA256 }, artifactSHA256: WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256 },
+  })
+  expect(api.methods).toEqual(["GET", "POST", "GET", "GET", "GET"])
+  expect(JSON.stringify(docker.calls)).not.toContain("TEST-COLLECTOR-SECRET")
+  const callCount = docker.calls.length
+  expect((await runWorkspaceCheck(args, options)).exitCode).toBe(3)
+  const observed = await runWorkspaceCheck(["observe", "--out", out, "--json"], options)
+  expect(JSON.parse(observed.stdout)).toMatchObject({ existing: true, verifiedForObservedRevision: false })
+  await writeFile(join(out, "snapshot.json"), (await checkSnapshot()).canonicalJSON)
+  expect((await runWorkspaceCheck(["observe", "--out", out, "--json"], options)).exitCode).toBe(1)
+  expect(docker.calls).toHaveLength(callCount)
+  expect(api.methods).toHaveLength(5)
+})
+
+test("setup blocks unsupported input, stale revisions, missing profile and unapproved access", async () => {
+  const snapshot = await setupSnapshot()
+  const cases = [
+    { fixture: { snapshot, status: 403 }, supportedImage: true, exitCode: 1, calls: [] },
+    { fixture: {}, supportedImage: true, exitCode: 1, calls: [] },
+    { fixture: { snapshot, stale: true }, supportedImage: true, exitCode: 2, calls: [] },
+    { fixture: { snapshot }, supportedImage: false, exitCode: 3, calls: ["image"] },
+    { fixture: { snapshot, staleAfter: true }, supportedImage: true, exitCode: 2, calls: ["image", "container", "create", "start", "inspect", "container", "inspect", "rm", "container"] },
+  ]
+  for (const { fixture, supportedImage, exitCode, calls } of cases) {
+    const api = await apiFixture(fixture), docker = supportedImage ? setupDocker() : fakeCheckDocker()
+    const args = await setupInvocation(await targetDirectory(), api.snapshot.commit)
+    const result = await runWorkspaceCheck(args, { token: "TEST-COLLECTOR-SECRET", fetcher: api.fetcher, docker: docker.runner })
+    expect(result.exitCode).toBe(exitCode)
+    expect(result.stdout).not.toContain('"verifiedForObservedRevision": true')
+    expect(docker.calls.map(call => call[0])).toEqual(calls)
+  }
+})
+
+test("the generic run command cannot invoke the reserved setup profile", async () => {
+  const api = await apiFixture(), docker = setupDocker(), defaultArgs = await invocation(await targetDirectory())
+  const args = [...defaultArgs.slice(0, defaultArgs.indexOf("--") + 1), ...WORKSPACE_OFFLINE_SETUP_ARGV]
+  const result = await runWorkspaceCheck(args, { token: "TEST-COLLECTOR-SECRET", fetcher: api.fetcher, docker: docker.runner })
+  expect(result.exitCode).toBe(1)
+  expect(api.paths).toEqual([])
+  expect(docker.calls).toEqual([])
+})
 
 test("CLI checks authenticated exact export offline and never sends completion evidence", async () => {
   const out = await targetDirectory(), api = await apiFixture(), docker = fakeCheckDocker()

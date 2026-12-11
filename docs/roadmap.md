@@ -1505,6 +1505,25 @@ reusable setup result. The
 remaining cases. Hosted qualification of changed files requires the matching
 runtime image and Worker. Qualify the matched pair together.
 
+<a id="offline-setup-qualification"></a>
+**Offline setup qualification.** Engineering owns the pinned checker profile
+and the operator's local evidence. Product and UX keep dependency preparation
+separate from passive inspection, project checks and Work acceptance. The
+first profile accepts one committed Bun manifest and lockfile for the approved
+fixture. The operator opts in with an explicit `setup` command. The disposable
+checker uses its image-owned package, with networking and lifecycle hooks
+disabled, and keeps the live Work checkout intact.
+
+The local result ties the workspace binding, commit and tree to the manifest,
+lockfile, package artifact, tool version and checker image. Freshness and
+cleanup determine whether the operator can use the result for the observed
+revision. The native container smoke exercises this profile separately from
+its existing restored-commit check. Authenticated Work receipt delivery,
+operator-approved dependency inputs for real projects and hosted qualification
+remain separate milestones.
+[Operator runbook](runbooks/workspace-repository.md#verify-the-pinned-offline-setup-fixture) ·
+[Native checker smoke](../scripts/smoke-composite-workspace.ts).
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 
