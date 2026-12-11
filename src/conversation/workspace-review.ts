@@ -7,6 +7,7 @@ import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type Workspac
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
+import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
 
@@ -70,30 +71,54 @@ function patchSelection(params: URLSearchParams) {
   return { bindingID, revision: parseWorkspacePatchRevision(params.get("base"), params.get("commit"), params.get("tree")) }
 }
 
-async function patchRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks): Promise<Response> {
+const patchMessages = {
+  selection: "A patch requires the reviewed repository binding, base, commit and tree.",
+  stale: "The workspace no longer matches this review. Refresh the review before downloading a patch.",
+  limit: "The patch exceeds the 4 MiB export limit.",
+  unavailable: "A verified patch could not be exported. Refresh the review when the checkout is available.",
+}
+const changedFileMessages = {
+  selection: "Changed files require the reviewed repository binding, base, commit and tree.",
+  stale: "The workspace no longer matches this review. Refresh the review to inspect changed files.",
+  limit: "The changed file listing exceeds the inspection limit.",
+  unavailable: "Changed files are unavailable. Try again when the reviewed checkout is running.",
+}
+
+async function revisionResponse(checks: ConversationWorkspaceChecks, binding: WorkspaceRepositoryReceipt,
+  revision: ReturnType<typeof parseWorkspacePatchRevision>, changes: boolean): Promise<Response> {
+  if (changes) return Response.json(await checks.reviewChanges(binding, revision), { headers: noStore })
+  const diff = await checks.reviewPatch(binding, revision)
+  const header = workspacePatchHeader(binding.repository, revision)
+  return new Response(new Blob([header, new Uint8Array(diff)]), { headers: {
+    ...noStore, "content-type": "application/octet-stream", "x-content-type-options": "nosniff",
+    "content-disposition": `attachment; filename="${workspacePatchFilename(revision.commit)}"`,
+  } })
+}
+
+function selectedReviewBinding(value: ConversationState["workspaceRepository"], { bindingID, revision }: ReturnType<typeof patchSelection>) {
+  if (value?.status !== "bound" || value.bindingID !== bindingID || value.baseCommit !== revision.base) return null
+  return parseWorkspaceRepositoryReceipt(value)
+}
+
+async function reviewRevisionRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks): Promise<Response> {
+  const changes = url.pathname === WORKSPACE_REVIEW_CHANGES_PATH
+  const copy = changes ? changedFileMessages : patchMessages
   let selection: ReturnType<typeof patchSelection>
   try {
     selection = patchSelection(url.searchParams)
-  } catch { return patchError(400, "A patch requires the reviewed repository binding, base, commit and tree.") }
+  } catch { return patchError(400, copy.selection) }
 
-  const { bindingID, revision } = selection
-  const stale = "The workspace no longer matches this review. Refresh the review before downloading a patch."
   try {
-    const value = (await store.get()).workspaceRepository
-    if (value?.status !== "bound" || value.bindingID !== bindingID || value.baseCommit !== revision.base) return patchError(409, stale)
-    const binding = parseWorkspaceRepositoryReceipt(value)
-    const diff = await checks.reviewPatch(binding, revision)
-    if (JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(binding)) return patchError(409, stale)
-    const header = workspacePatchHeader(binding.repository, revision)
-    return new Response(new Blob([header, new Uint8Array(diff)]), { headers: {
-      ...noStore, "content-type": "application/octet-stream", "x-content-type-options": "nosniff",
-      "content-disposition": `attachment; filename="${workspacePatchFilename(revision.commit)}"`,
-    } })
+    const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
+    if (!binding) return patchError(409, copy.stale)
+    const response = await revisionResponse(checks, binding, selection.revision, changes)
+    if (JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(binding)) return patchError(409, copy.stale)
+    return response
   } catch (error) {
     if (error instanceof WorkspacePatchExportError) {
-      return error.status === 409 ? patchError(409, stale) : patchError(413, "The patch exceeds the 4 MiB export limit.")
+      return error.status === 409 ? patchError(409, copy.stale) : patchError(413, copy.limit)
     }
-    return patchError(503, "A verified patch could not be exported. Refresh the review when the checkout is available.")
+    return patchError(503, copy.unavailable)
   }
 }
 
@@ -101,9 +126,10 @@ async function reviewRequest(
   request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
 ): Promise<Response> {
   const url = new URL(request.url)
-  if (url.pathname !== reviewPath && url.pathname !== patchPath) return patchError(404, "Workspace review route not found.")
+  const revisionRead = url.pathname === patchPath || url.pathname === WORKSPACE_REVIEW_CHANGES_PATH
+  if (url.pathname !== reviewPath && !revisionRead) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
-  if (url.pathname === patchPath) return patchRequest(url, store, checks)
+  if (revisionRead) return reviewRevisionRequest(url, store, checks)
   try { return Response.json(await readPublicReview(await store.get(), checks, dispatcher), { headers: noStore }) }
   catch { return patchError(503, "Workspace review is unavailable.") }
 }

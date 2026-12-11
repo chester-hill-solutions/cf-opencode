@@ -12,6 +12,7 @@ import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
+import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
 
 const ROW_PREFIX = "workspaceCheck:"
 const OWNER_PREFIX = "workspaceCheckOwner:"
@@ -592,21 +593,36 @@ export class ConversationWorkspaceChecks {
     } catch { return null }
   }
 
-  async reviewPatch(binding: WorkspaceCheckIntent["binding"], revision: WorkspacePatchRevision): Promise<Uint8Array> {
+  reviewPatch(binding: WorkspaceCheckIntent["binding"], revision: WorkspacePatchRevision): Promise<Uint8Array> {
+    return this.reviewRevisionBytes(binding, revision, {
+      path: "/workspace/review/patch", type: "application/octet-stream", limit: WORKSPACE_PATCH_MAX_BYTES,
+    })
+  }
+
+  async reviewChanges(binding: WorkspaceCheckIntent["binding"], revision: WorkspacePatchRevision): Promise<WorkspaceReviewChanges> {
+    const bytes = await this.reviewRevisionBytes(binding, revision, {
+      path: WORKSPACE_REVIEW_CHANGES_PATH, type: "application/json", limit: WORKSPACE_CHANGE_BYTES,
+    })
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes))
+    return parseWorkspaceReviewChanges(value, revision)
+  }
+
+  private async reviewRevisionBytes(binding: WorkspaceCheckIntent["binding"], revision: WorkspacePatchRevision,
+    { path, type, limit }: { path: string; type: string; limit: number }): Promise<Uint8Array> {
     if (!this.options.isWarm()) throw new Error("Warm workspace unavailable.")
     const signal = AbortSignal.timeout(30_000)
     return within(this.options.useWarmRuntime(async () => {
       signal.throwIfAborted()
-      const response = await this.options.control().fetch("http://container/workspace/review/patch", {
+      const response = await this.options.control().fetch(`http://container${path}`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ workspaceRepository: binding, ...revision }), signal, redirect: "manual",
       })
-      if (response.status === 200 && response.headers.get("content-type") === "application/octet-stream") {
-        return response.body ? readWorkspaceCheckBytes(response.body, WORKSPACE_PATCH_MAX_BYTES) : new Uint8Array(0)
+      if (response.status === 200 && response.headers.get("content-type") === type) {
+        return response.body ? readWorkspaceCheckBytes(response.body, limit) : new Uint8Array(0)
       }
       cancel(response.body)
       if (response.status === 409 || response.status === 413) throw new WorkspacePatchExportError(response.status)
-      throw new Error("Workspace patch unavailable.")
+      throw new Error("Workspace review evidence unavailable.")
     }))
   }
 

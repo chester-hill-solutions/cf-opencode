@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { invokeWorkspacePatch, WorkspacePatchStale } from "../workspace-patch"
 import { parseWorkspacePatch, workspacePatchHeader } from "../src/workspace-patch"
+import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_LIMIT } from "../src/workspace-review-changes"
 import { invokeWorkspaceSourceCapture } from "../workspace-source-checkpoint"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 
@@ -113,6 +114,39 @@ it("exports an empty change and rejects a request after the reviewed head moves"
 
   commitChanges(workspace)
   await expect(invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)).rejects.toBeInstanceOf(WorkspacePatchStale)
+})
+
+it("lists exactly the committed changed files with bounded, unambiguous paths", async () => {
+  const { workspace, workspaceRepository, base } = fixture()
+  commitChanges(workspace)
+  mkdirSync(join(workspace, "tests"))
+  writeFileSync(join(workspace, "tests", "file\twith space.test.ts"), "test body\n")
+  writeFileSync(join(workspace, "package.json"), "{}\n")
+  for (let number = 0; number < WORKSPACE_CHANGE_LIMIT; number++) {
+    writeFileSync(join(workspace, `other ${number}.md`), "working document\n")
+  }
+  git(workspace, "add", ".")
+  git(workspace, "commit", "-m", "Reviewed test and configuration changes")
+  const revision = { base, commit: git(workspace, "rev-parse", "HEAD"), tree: git(workspace, "rev-parse", "HEAD^{tree}") }
+  writeFileSync(join(workspace, "uncommitted.test.ts"), "never shown\n")
+  const indexBefore = readFileSync(join(workspace, ".git", "index"))
+
+  const bytes = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command, "changes")
+  const changes = parseWorkspaceReviewChanges(JSON.parse(new TextDecoder().decode(bytes)), revision)
+  expect(changes.totalFiles).toBe(WORKSPACE_CHANGE_LIMIT + 7)
+  expect(changes.files).toHaveLength(WORKSPACE_CHANGE_LIMIT)
+  expect(changes.files.slice(0, 2)).toEqual([
+    { path: "package.json", category: "configuration", status: "added" },
+    { path: "tests/file\\u0009with space.test.ts", category: "test", status: "added" },
+  ])
+  expect(changes.files).toContainEqual({ path: "note.txt", category: "other", status: "modified" })
+  expect(changes.files.some(file => file.path === "uncommitted.test.ts")).toBe(false)
+  expect(readFileSync(join(workspace, ".git", "index"))).toEqual(indexBefore)
+  expect(() => parseWorkspaceReviewChanges(changes, { ...revision, tree: "f".repeat(40) })).toThrow("reviewed revision")
+
+  git(workspace, "commit", "--allow-empty", "-m", "Head moved")
+  await expect(invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command, "changes"))
+    .rejects.toBeInstanceOf(WorkspacePatchStale)
 })
 
 it("recovers the exact dirty source tree without archiving generated data or changing the live index", async () => {

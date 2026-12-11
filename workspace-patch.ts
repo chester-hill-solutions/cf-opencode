@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { readWorkspaceCheckHead } from "./workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { parseWorkspacePatchRevision, WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "./src/workspace-patch"
+import { isHiddenPathCharacter, WORKSPACE_CHANGE_BYTES, WORKSPACE_CHANGE_LIMIT, type WorkspaceChangedFile, type WorkspaceReviewChanges } from "./src/workspace-review-changes"
 
 const gitEnvironment = {
   PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C",
@@ -11,6 +12,7 @@ const gitEnvironment = {
   GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null",
 }
 type PatchExport = { workspace: string; workspaceRepository: WorkspaceRepositoryReceipt; revision: WorkspacePatchRevision }
+type ReviewRead = "patch" | "changes"
 
 export class WorkspacePatchStale extends Error {}
 export class WorkspacePatchSizeLimit extends Error {}
@@ -82,17 +84,74 @@ export async function readWorkspacePatch(input: PatchExport): Promise<Uint8Array
   return diff
 }
 
-export async function invokeWorkspacePatch(input: PatchExport, agentCommand: (argv: string[]) => string[]): Promise<Uint8Array<ArrayBuffer>> {
-  const child = Bun.spawn(agentCommand([process.execPath, import.meta.path, "--agent-read"]), {
+const changedStatus: ReadonlyMap<string, WorkspaceChangedFile["status"]> = new Map([
+  ["A", "added"], ["M", "modified"], ["D", "deleted"], ["T", "type_changed"],
+])
+const configurationNames = new Set([
+  "package.json", "package-lock.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock",
+  "composer.json", "composer.lock", "Cargo.lock", "Cargo.toml", "uv.lock", "pyproject.toml", "go.mod", "go.sum",
+])
+const configurationPattern = /^(?:Dockerfile(?:\..+)?|tsconfig(?:\..+)?\.json|.*\.config\.[^/]+|\..+rc(?:\.[^/]+)?)$/
+const testPath = /(?:^|\/)(?:tests?|specs?|__tests__)(?:\/|$)|\.(?:test|spec)\.[^/]+$/
+
+function changedCategory(path: string): WorkspaceChangedFile["category"] {
+  const name = path.split("/").at(-1) ?? ""
+  if (configurationNames.has(name) || configurationPattern.test(name) || path.startsWith(".github/workflows/")) return "configuration"
+  return testPath.test(path) ? "test" : "other"
+}
+
+const pathDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+function changedFile(status: WorkspaceChangedFile["status"], bytes: Uint8Array): WorkspaceChangedFile {
+  try {
+    const path = pathDecoder.decode(bytes)
+    const visible = path.replace(/./gsu, char => char === "\\" || isHiddenPathCharacter(char)
+      ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : char)
+    return { path: visible, status, category: changedCategory(path) }
+  } catch {
+    const path = Array.from(bytes, byte => `\\x${byte.toString(16).padStart(2, "0")}`).join("")
+    return { path, status, category: "other" }
+  }
+}
+
+function changedFiles(output: Uint8Array): WorkspaceChangedFile[] {
+  const rows: WorkspaceChangedFile[] = []
+  for (let cursor = 0; cursor < output.length;) {
+    const status = changedStatus.get(String.fromCharCode(output[cursor] ?? 0))
+    const end = output.indexOf(0, cursor + 2)
+    if (!status || output[cursor + 1] !== 0 || end <= cursor + 2) throw new Error("Invalid Git changed file record.")
+    rows.push(changedFile(status, output.subarray(cursor + 2, end)))
+    cursor = end + 1
+  }
+  return rows
+}
+
+export async function readWorkspaceChanges(input: PatchExport): Promise<WorkspaceReviewChanges> {
+  const { workspace, workspaceRepository, revision } = input
+  await assertReviewedHead(workspace, workspaceRepository, revision)
+  const output = await patchGit(workspace, [
+    "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+    "--no-relative", "--ignore-submodules=none", revision.base, revision.commit, "--",
+  ], { limit: WORKSPACE_CHANGE_BYTES })
+  const files = changedFiles(output)
+  const important = files.filter(file => file.category !== "other")
+  const remaining = files.filter(file => file.category === "other")
+  await assertReviewedHead(workspace, workspaceRepository, revision)
+  return { revision, totalFiles: files.length, files: [...important, ...remaining].slice(0, WORKSPACE_CHANGE_LIMIT) }
+}
+
+export async function invokeWorkspacePatch(input: PatchExport, agentCommand: (argv: string[]) => string[], mode: ReviewRead = "patch"): Promise<Uint8Array<ArrayBuffer>> {
+  const limit = mode === "patch" ? WORKSPACE_PATCH_MAX_BYTES : WORKSPACE_CHANGE_BYTES
+  const child = Bun.spawn(agentCommand([process.execPath, import.meta.path, "--agent-read", mode]), {
     cwd: import.meta.dir, env: gitEnvironment, stdin: new Blob([JSON.stringify(input)]), stdout: "pipe", stderr: "ignore",
     detached: true, signal: AbortSignal.timeout(28_000),
   })
   try {
-    const diff = await readPatchBytes(child.stdout, WORKSPACE_PATCH_MAX_BYTES)
+    const diff = await readPatchBytes(child.stdout, limit)
     const exit = await child.exited
     if (exit === 2) throw new WorkspacePatchStale()
     if (exit === 3) throw new WorkspacePatchSizeLimit()
-    if (exit !== 0) throw new Error("Workspace patch export failed.")
+    if (exit !== 0) throw new Error("Workspace review read failed.")
     return diff
   } finally {
     try { process.kill(-child.pid, "SIGKILL") } catch { if (child.exitCode === null) child.kill("SIGKILL") }
@@ -104,10 +163,11 @@ if (import.meta.main && process.argv[2] === "--agent-read") {
   try {
     const input = JSON.parse(new TextDecoder().decode(await readPatchBytes(Bun.stdin.stream(), 4096))) as PatchExport
     const { base, commit, tree } = input.revision
-    const diff = await readWorkspacePatch({
+    const selection = {
       workspace: input.workspace, workspaceRepository: parseWorkspaceRepositoryReceipt(input.workspaceRepository),
       revision: parseWorkspacePatchRevision(base, commit, tree),
-    })
+    }
+    const diff = process.argv[3] === "changes" ? JSON.stringify(await readWorkspaceChanges(selection)) : await readWorkspacePatch(selection)
     await Bun.write(Bun.stdout, diff)
   } catch (error) {
     process.exitCode = error instanceof WorkspacePatchStale ? 2 : error instanceof WorkspacePatchSizeLimit ? 3 : 1

@@ -5,6 +5,7 @@ import { api } from "../shared/api"
 import { conversationPath, dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkOrderReview, type WorkOrderReviewSource } from "./work-order-review"
+import { WorkReviewChanges } from "./work-review-changes"
 import { WorkPublication } from "./work-publication"
 import { WorkSync } from "./work-sync"
 import { reviewCheckGroups } from "./work-review-outcomes"
@@ -127,7 +128,7 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
         <dl className="review-facts">
           <div><dt>Working-tree edits</dt><dd>Unverified</dd></div>
           <div><dt>Baseline checks</dt><dd>{review.coverage.baselineChecks === "recorded" ? "Recorded for the retained base commit" : "No retained baseline result"}</dd></div>
-          <div><dt>Test or configuration changes</dt><dd>Not evaluated</dd></div>
+          <div><dt>Test or configuration behavior</dt><dd>Not evaluated</dd></div>
           <div><dt>Acceptance criteria verification</dt><dd>Requires reviewer assessment</dd></div>
         </dl>
       </div>
@@ -135,15 +136,24 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
   )
 }
 
+function changeSelection({ repository, head }: WorkspaceReview) {
+  if (repository?.status !== "bound" || !repository.baseCommit || !head) return null
+  return { bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree }
+}
+
 function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync, restoreAction }: Omit<ReviewSource, "turns" | "selectedTurnID"> & {
   review: WorkspaceReview | null; version: number; onSync(): void; restoreAction: ReactNode
 }) {
   if (!review) return null
   const repository = review.repository
+  const changes = changeSelection(review)
   return <>
     {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
+    {changes && (
+      <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
+    )}
     <ReviewResults review={review} />
     {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
       scope={scope} review={review} version={version} slackConnected={slackConnected} />}

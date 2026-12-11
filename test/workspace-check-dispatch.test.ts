@@ -379,6 +379,45 @@ describe("trusted workspace check dispatch", () => {
     expect(requests).toBe(2)
   })
 
+  it("lists changed file paths only for the exact warm reviewed revision", async () => {
+    const key = "review-changed-files", url = `https://harness.test/api/conversations/${key}/workspace/review/changes`
+    const auth = { authorization: "Bearer test-token" }
+    const files = [{ path: "tests/readiness.test.ts", status: "added", category: "test" }]
+    let requests = 0
+    let resultKind: "exact" | "wrong_revision" | "oversized" = "exact"
+    const stub = env.CONVERSATION.getByName(key)
+    const selection = await runInDurableObject(stub, async (instance, state) => {
+      const { graph } = await fixture(instance, state)
+      const revision = { base: graph.workspaceRepository.baseCommit, commit: graph.commit, tree: graph.tree }
+      instance.transport = () => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        expect(new URL(request.url).pathname).toBe("/workspace/review/changes")
+        expect(await request.json()).toEqual({ workspaceRepository: graph.workspaceRepository, ...revision })
+        requests++
+        if (resultKind === "oversized") return new Response(null, { status: 413 })
+        return Response.json({ revision: resultKind === "exact" ? revision : { ...revision, tree: "f".repeat(40) }, totalFiles: 1, files })
+      } })
+      return { bindingID: graph.workspaceRepository.bindingID, ...revision }
+    })
+    const query = (fields: Partial<typeof selection> = {}) => `${url}?${new URLSearchParams({ ...selection, ...fields })}`
+    expect((await SELF.fetch(query())).status).toBe(401)
+    expect((await SELF.fetch(query(), { method: "POST", headers: auth })).status).toBe(405)
+    expect((await SELF.fetch(query({ base: "e".repeat(40) }), { headers: auth })).status).toBe(409)
+    expect(requests).toBe(0)
+
+    const response = await SELF.fetch(query(), { headers: auth })
+    const { bindingID: _bindingID, ...revision } = selection
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(await response.json()).toEqual({ revision, totalFiles: 1, files })
+    resultKind = "wrong_revision"
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
+    resultKind = "oversized"
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(413)
+    await runInDurableObject(stub, (instance) => runtimeCache(instance).resetAfterStop())
+    expect((await SELF.fetch(query(), { headers: auth })).status).toBe(503)
+    expect(requests).toBe(3)
+  })
+
   it("keeps ordinary API/Slack authority out of collector routes and rejects equal capabilities", async () => {
     expect((await api("pending", "GET", undefined, { authorization: "Bearer test-token", "content-type": "application/json" })).status).toBe(401)
     expect((await api("pending", "GET", undefined, headers, { API_TOKEN: token })).status).toBe(503)
