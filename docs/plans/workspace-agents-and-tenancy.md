@@ -136,6 +136,35 @@ settings through `/configure`.
 - Onboarding becomes per tenant: create the tenant, connect access, create the
   first agent, finish. The existing four steps map onto the same data.
 
+### Publish, share or transfer a completed run
+
+A run starts private. From the result, an authorized owner selects what to
+include and previews how the recipient will see it. The preview identifies the
+source run and, where available, the exact repository revision and evidence
+provenance. The first version covers a completed reply and explicitly selected
+artifacts that the owner has authority to disclose.
+
+| Action | Result |
+| --- | --- |
+| **Publish** | Create a public, read-only page for the reviewed content. The owner can unpublish the page. |
+| **Share** | Grant read-only access to specific people or a workspace. Recipients sign in. The owner can revoke access. |
+| **Transfer** | The source owner offers a selected result to a named destination workspace. Once its owner accepts, that workspace owns the received record and its sharing settings. The source keeps a transfer receipt. |
+
+A person who creates an account later can accept a transfer from the operator
+who controls the earlier run. The offer is scoped to the intended account and
+the selected result. Accepting it creates one destination record and retains
+the original run and evidence identifiers for provenance. The destination
+receives the completed result and approved artifacts, using its own permissions
+for separate repository or runtime access. Include private repository evidence
+only to the extent the source owner can disclose it.
+
+Qualify the three paths with one synthetic completed run and two workspaces.
+Confirm that public access exposes only the previewed content, that an
+uninvited user cannot read a shared result, and that selecting the wrong
+destination cannot expose a transfer. Repeating an accepted transfer returns
+the same record. Revocation closes access through Aboiteau. Test a new account
+claiming an older run while other legacy history stays in the original scope.
+
 ## 5. Routes
 
 | Route | Purpose |
