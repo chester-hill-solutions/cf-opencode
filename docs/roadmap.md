@@ -782,6 +782,28 @@ any isolation claim. Do not leave `tenant:` keys reachable while Settings, the
 vault and budget stay global. Acceptance includes absent/unknown/invalid/unavailable
 resolution, a resolver outage, and the cross-tenant matrix in R1-9.
 
+**Publish, share or transfer completed Work runs.** Give owners control over
+who can read a selected result and where it lives. Cover runs retained before
+sign-up through an authorized handoff to the new workspace. Start with reviewed
+results and artifacts under R1-5/6/9, then qualify the remaining runtime and
+accounting boundaries before supporting live-workspace moves.
+[Feature brief](plans/workspace-agents-and-tenancy.md#publish-share-or-transfer-a-completed-run).
+
+**First transfer proof.** Create one private offer for the exact, settled
+reply before the recipient signs up. The recipient verifies the intended
+email address and explicitly claims the result. Reopening Work shows the
+received record and its original turn and reply digest. A Workerd fixture
+uses ordinary sign-up and email verification, rejects another account and
+settles concurrent retries to one record. The hosted proof uses a retained
+synthetic reply once the recipient's account and offer are ready.
+[Operator procedure](runbook.md#offer-a-retained-work-result).
+
+Hosted sign-up's auth schema was applied on December 11. Browser access was
+paused after review found that authenticated browser requests could reach
+legacy operator routes. Reopening depends on proving the browser's workspace
+scope and preserving the separate operator API. The claim feature's schema
+and hosted proof follow that boundary check.
+
 **R1-4a — sign off the seven decisions before coding.**
 The frozen proposal is `docs/plans/r1-4a-caller-contract.md` §6: turn ID format and
 retention (50 turns or 72 h, whichever ends last), queued as a separate state,

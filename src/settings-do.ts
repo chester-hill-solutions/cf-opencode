@@ -370,7 +370,7 @@ export class Settings extends DurableObject<Env> {
 
     if (url.pathname === "/conversations" && request.method === "GET") {
       const stored = await this.ctx.storage.list<{ key: string; lastSeenAt: number }>({
-        prefix: "conversation:",
+        prefix: ["conversation:", url.searchParams.get("agentPrefix")].join(""),
       })
       const conversations = [...stored.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt)
       return Response.json({ conversations })

@@ -1,10 +1,12 @@
 import { beforeAll, describe, expect, it, vi } from "vitest"
-import { env } from "cloudflare:test"
+import { env, runInDurableObject } from "cloudflare:test"
 import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 // @ts-expect-error SQL text asset applied by the test harness
 import authMigration from "../migrations/0002_auth_identity.sql?raw"
+// @ts-expect-error SQL text asset applied by the test harness
+import transferMigration from "../migrations/0003_work_run_transfers.sql?raw"
 import { SESSION_COOKIE_NAME, createAuth } from "../src/auth"
-import { authenticateRequest, defaultAgentID, type AuthActor } from "../src/auth-session"
+import { authenticateRequest, defaultAgentID, sessionCSRFToken, type AuthActor } from "../src/auth-session"
 import { handleEmailAuthRoute } from "../src/auth-email"
 import type { EmailMessage, EmailSender } from "../src/email"
 import type { Env } from "../src/env"
@@ -13,6 +15,10 @@ import { defaultAgentIDFor, ensureTenantForUser, validDefaultAgentTenantID } fro
 import { tenancyAdminRoute, type TenancyAdminEnv } from "../src/tenancy-admin"
 import { requireTenantRole, type TenancyDatabase } from "../src/tenancy"
 import { agentSettingsName, GITHUB_TOKEN_KEY } from "../src/vault"
+import worker from "../src/index"
+import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
+import { WORK_RUN_TRANSFER_PATH, type WorkRunTransferSnapshot } from "../src/work-run-transfer"
 
 /**
  * AUTH-2: sign-up is pending until the address is verified, verification is
@@ -47,8 +53,8 @@ function d1(): D1Database {
 }
 
 /** Apply 0002 over the 0001 schema the shared setup already installed. */
-async function applyAuthMigration(): Promise<void> {
-  const sql = String(authMigration)
+async function applyAuthMigration(migration: unknown): Promise<void> {
+  const sql = String(migration)
   const statements = sql
     .split("\n")
     .filter((line) => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA"))
@@ -60,7 +66,8 @@ async function applyAuthMigration(): Promise<void> {
 }
 
 beforeAll(async () => {
-  await applyAuthMigration()
+  await applyAuthMigration(authMigration)
+  await applyAuthMigration(transferMigration)
 })
 
 // ── Mailbox ───────────────────────────────────────────────────────
@@ -206,6 +213,125 @@ async function signUpVerified(email: string): Promise<Verified> {
   return { email, userID: session.user.id, sessionID: session.session.id, cookie, tenantID, agentID }
 }
 
+async function transferSourceFixture() {
+  const conversation = `transfer-source:${crypto.randomUUID()}`
+  const reply = "The selected run finished before the destination account existed.\nIts reply retains this exact line."
+  const turns = await runInDurableObject(env.CONVERSATION.getByName(conversation), async (_instance, state) => {
+    const store = new ConversationStore(state.storage)
+    const finishedAt = Date.now() - 3600_000
+    const settled = { ...newTurn({ state: "completed", delivery: "queue", digest: "prior-run", acceptedAt: finishedAt - 1000 }), finishedAt }
+    const active = newTurn({ state: "running", delivery: "queue", digest: "not-settled" })
+    await store.beginTurn(settled)
+    await store.appendEvent({ type: "assistant", turnID: settled.id, text: reply })
+    await store.beginTurn(active)
+    await store.appendEvent({ type: "assistant", turnID: active.id, text: "UNRELATED_PRIVATE_REPLY" })
+    return { settled, active }
+  })
+  return { ...turns, conversation, reply }
+}
+
+async function transferAPI(path: string, init: { method?: string; headers?: HeadersInit; body?: unknown } = {}): Promise<Response> {
+  const method = init.method ?? "GET"
+  const headers = new Headers(init.headers)
+  if (init.body !== undefined) headers.set("content-type", "application/json")
+  const request = new Request(`${ORIGIN}${WORK_RUN_TRANSFER_PATH}${path}`, { method, headers,
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) })
+  return worker.fetch(request, authEnv(), { waitUntil() {} } as unknown as ExecutionContext)
+}
+
+function operatorTransfer(path: string, body: unknown) {
+  return transferAPI(path, { method: "POST", headers: { authorization: "Bearer test-token" }, body })
+}
+
+async function transferSessionHeaders(cookie: string): Promise<Headers> {
+  const actor = await sessionActor(cookie)
+  if (actor.kind !== "session" || !actor.binding) throw new Error("verified account lacks tenant scope")
+  return new Headers({ cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, actor.sessionID) })
+}
+
+async function createTransferFixture(recipientEmail: string) {
+  const work = await transferSourceFixture()
+  const selection = { sourceConversation: work.conversation, sourceTurnID: work.settled.id }
+  expect((await operatorTransfer("/preview", { ...selection, sourceTurnID: work.active.id })).status).toBe(409)
+  const preview = await operatorTransfer("/preview", selection)
+  expect(preview.status).toBe(200)
+  const snapshot = await preview.json<WorkRunTransferSnapshot>()
+  expect(snapshot).toMatchObject({ source: { turnID: work.settled.id, finishedAt: work.settled.finishedAt }, reply: work.reply })
+  const offerInput = { ...selection, recipientEmail, requestID: crypto.randomUUID(), expectedReplySHA256: snapshot.source.replySHA256 }
+  expect((await operatorTransfer("/offers", { ...offerInput, expectedReplySHA256: "0".repeat(64) })).status).toBe(409)
+  const created = await operatorTransfer("/offers", offerInput)
+  expect(created.status).toBe(201)
+  const receipt = await created.json<{ offer: { id: string }; claimPath: string }>()
+  expect(receipt.claimPath).toBe(`/workspace/#claim=${receipt.offer.id}`)
+  return { snapshot, offerInput, receipt }
+}
+
+it("claims one older settled Work reply after actual signup and verification, with private retry and readback", async () => {
+  const email = "claim-recipient@test.invalid", box = mailbox()
+  const f = await createTransferFixture(email.toUpperCase()), id = f.receipt.offer.id
+  const offerPath = `/offers/${id}`, claimPath = `${offerPath}/claim`, resultPath = `/results/${id}`
+  expect(await (await operatorTransfer("/offers", f.offerInput)).json()).toEqual(f.receipt)
+  expect((await operatorTransfer("/offers", { ...f.offerInput, recipientEmail: "different@test.invalid" })).status).toBe(409)
+  expect((await transferAPI(offerPath)).status).toBe(401)
+
+  const wrong = await signUpVerified("claim-stranger@test.invalid")
+  const stranger = await transferSessionHeaders(wrong.cookie)
+  expect((await transferAPI(offerPath, { headers: stranger })).status).toBe(404)
+  expect((await transferAPI(claimPath, { method: "POST", headers: stranger })).status).toBe(404)
+  expect((await transferAPI(resultPath, { headers: stranger })).status).toBe(404)
+  expect(await (await transferAPI("/results", { headers: stranger })).json()).toEqual({ results: [] })
+
+  const pending = await signUp(email, box)
+  expect(pending.status).toBe(200)
+  expect(cookieHeader(pending)).toBe("")
+  expect((await transferAPI(claimPath, { method: "POST" })).status).toBe(401)
+  const verified = await verify(tokenFromMailbox(box, "/verify-email"), box)
+  expect(verified.status).toBe(200)
+  const headers = await transferSessionHeaders(cookieHeader(verified))
+  const preview = await transferAPI(offerPath, { headers })
+  expect(await preview.json()).toMatchObject({ offer: { ...f.snapshot, claimedAt: null } })
+  expect((await transferAPI(resultPath, { headers })).status).toBe(404)
+  expect(await (await transferAPI("/results", { headers })).json()).toEqual({ results: [] })
+  const noCSRF = new Headers(headers)
+  noCSRF.delete("x-csrf-token")
+  expect((await transferAPI(claimPath, { method: "POST", headers: noCSRF })).status).toBe(403)
+  const [first, retry] = await Promise.all([transferAPI(claimPath, { method: "POST", headers }), transferAPI(claimPath, { method: "POST", headers })])
+  expect([first.status, retry.status]).toEqual([200, 200])
+  const accepted = await first.json()
+  expect(accepted).toMatchObject({ result: { id, ...f.snapshot, claimedAt: expect.any(Number) } })
+  expect(await retry.json()).toEqual(accepted)
+  await runInDurableObject(env.CONVERSATION.getByName(f.offerInput.sourceConversation), async (_instance, state) => {
+    await state.storage.deleteAll()
+  })
+  expect(await (await transferAPI(resultPath, { headers })).json()).toEqual(accepted)
+  expect((await transferAPI(resultPath, { headers: stranger })).status).toBe(404)
+  expect(await (await transferAPI("/results", { headers: stranger })).json()).toEqual({ results: [] })
+  expect(await (await transferAPI("/results", { headers })).json()).toEqual({ results: [
+    { id, finishedAt: f.snapshot.source.finishedAt, claimedAt: expect.any(Number) },
+  ] })
+  expect(JSON.stringify(accepted)).not.toMatch(/UNRELATED_PRIVATE_REPLY|claim-recipient|transfer-source:/)
+  const rows = await d1().prepare("SELECT count(*) AS count FROM work_run_transfers WHERE id = ?1 AND claimed_at IS NOT NULL").bind(id).first<{ count: number }>()
+  expect(rows?.count).toBe(1)
+})
+
+it("keeps unclaimed expired results and revoked account access private", async () => {
+  const recipient = await signUpVerified("claim-expiry@test.invalid")
+  const f = await createTransferFixture(recipient.email)
+  const id = f.receipt.offer.id, headers = await transferSessionHeaders(recipient.cookie)
+  const offerPath = `/offers/${id}`
+  await d1().prepare("UPDATE work_run_transfers SET expires_at = ?1 WHERE id = ?2").bind(Date.now() - 1, id).run()
+  expect((await transferAPI(offerPath, { headers })).status).toBe(404)
+  expect((await transferAPI(`${offerPath}/claim`, { method: "POST", headers })).status).toBe(404)
+  const replay = await operatorTransfer("/offers", f.offerInput)
+  expect(await replay.json()).toMatchObject({ offer: { id, claimedAt: null } })
+
+  const newOffer = await operatorTransfer("/offers", { ...f.offerInput, requestID: crypto.randomUUID() })
+  const added = await newOffer.json<{ offer: { id: string } }>()
+  await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(recipient.userID).run()
+  expect((await transferAPI(`/offers/${added.offer.id}`, { headers })).status).toBe(404)
+  expect((await transferAPI(`/offers/${added.offer.id}/claim`, { method: "POST", headers })).status).toBe(404)
+})
+
 /** HS256 JWT in Better Auth's verification shape, already expired. */
 async function expiredVerificationToken(email: string, userID: string): Promise<string> {
   const encoder = new TextEncoder()
@@ -225,6 +351,22 @@ async function expiredVerificationToken(email: string, userID: string): Promise<
 }
 
 describe("AUTH-2 signup and verification", () => {
+  it("returns a controlled unavailable response for missing auth prerequisites", async () => {
+    const cases: Array<[string, Partial<Env>]> = [
+      ["missing-database@test.invalid", { TENANCY: undefined }],
+      ["missing-secret@test.invalid", { BETTER_AUTH_SECRET: undefined }],
+      ["short-secret@test.invalid", { BETTER_AUTH_SECRET: "too-short" }],
+      ["invalid-origin@test.invalid", { APP_ORIGIN: "not-an-origin" }],
+    ]
+    for (const [email, overrides] of cases) {
+      const response = await signUp(email, mailbox(), overrides)
+      expect(response.status).toBe(503)
+      expect(await response.json()).toEqual({ error: "authentication is temporarily unavailable" })
+      const row = await db().prepare('SELECT id FROM "user" WHERE email = ?1').bind(email).first()
+      expect(row).toBeNull()
+    }
+  })
+
   it("signs up pending with no session and provisions one tenant and default agent", async () => {
     const email = "pending@test.invalid"
     const box = mailbox()

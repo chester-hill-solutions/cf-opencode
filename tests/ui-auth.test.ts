@@ -245,10 +245,13 @@ describe("public auth config", () => {
     expect(JSON.stringify(body)).not.toContain("slack/callback")
   })
 
-  test("missing Slack config hides Slack and signup defaults open", async () => {
-    const response = config({})
-    expect(response).toBeDefined()
-    expect(response ? await response.json() : null).toEqual({ slack: false, signup: true })
+  test("signup opens only with the signing, storage, and origin prerequisites", async () => {
+    const ready = { TENANCY: {}, BETTER_AUTH_SECRET: "configured-auth-fixture-0123456789", APP_ORIGIN: "https://app.test" }
+    expect(await config(ready)?.json()).toEqual({ slack: false, signup: true })
+    for (const missing of [{}, { ...ready, TENANCY: undefined }, { ...ready, APP_ORIGIN: undefined },
+      { ...ready, BETTER_AUTH_SECRET: "short" }, { ...ready, APP_ORIGIN: "http://app.test" }]) {
+      expect(await config(missing)?.json()).toEqual({ slack: false, signup: false })
+    }
   })
 
   test("non-GET is refused and other paths are not claimed", () => {
@@ -261,7 +264,7 @@ describe("public auth config", () => {
 
   test("the web parser keeps safe defaults for unreadable answers", () => {
     expect(parseAuthConfig(null)).toEqual(defaultAuthConfig)
-    expect(parseAuthConfig({ slack: "yes" })).toEqual({ slack: false, signup: true })
+    expect(parseAuthConfig({ slack: "yes" })).toEqual({ slack: false, signup: false })
     expect(parseAuthConfig({ slack: true, signup: false })).toEqual({ slack: true, signup: false })
   })
 
