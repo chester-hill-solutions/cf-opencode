@@ -129,7 +129,26 @@ async function signUpAndReturn(page: Page, fixture: Awaited<ReturnType<typeof in
   await page.getByLabel("Password", { exact: true }).fill("synthetic-password-only")
   await page.getByLabel("Confirm password", { exact: true }).fill("synthetic-password-only")
   await page.getByRole("button", { name: "Create account", exact: true }).click()
+  const confirmation = page.getByRole("heading", { name: "Check your inbox", exact: true })
+  await confirmation.waitFor()
   await page.getByText(/check your email to verify/i).waitFor()
+  assert.equal(await page.locator("form.token-form, .token-section input").count(), 0)
+  assert.equal(await page.getByRole("button", { name: "Create account", exact: true }).count(), 0)
+  assert(await confirmation.evaluate(element => document.activeElement === element))
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true })
+  await page.keyboard.press("Tab")
+  assert(await signIn.evaluate(element => document.activeElement === element))
+  if (Bun.env.WORK_CLAIM_SCREENSHOTS) {
+    await page.screenshot({ animations: "disabled", fullPage: true, path: resolve(Bun.env.WORK_CLAIM_SCREENSHOTS, `work-result-check-inbox-${width}.png`) })
+  }
+  if (width === 913) {
+    await page.keyboard.press("Enter")
+    const signInHeading = page.getByRole("heading", { name: "Sign in", exact: true })
+    await signInHeading.waitFor()
+    assert(await signInHeading.evaluate(element => document.activeElement === element))
+    assert.equal(await page.getByLabel("Email", { exact: true }).inputValue(), "fixture-claim@example.invalid")
+    assert.equal(await page.getByLabel("Password", { exact: true }).inputValue(), "")
+  }
   assert.equal(page.url(), opener)
   assert.deepEqual(fixture.calls, [])
   assert(await workReply(page).isHidden())

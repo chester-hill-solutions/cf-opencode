@@ -25,6 +25,7 @@ export type AuthViewState = {
   pending: boolean
   error?: string
   message?: string
+  focusHeading?: boolean
 }
 
 export const emptyAuthFields: AuthFields = { name: "", email: "", password: "", confirm: "" }
@@ -306,6 +307,8 @@ function AuthFeedback({ state }: { state: AuthViewState }) {
   )
 }
 
+const focusAuthHeading = (heading: HTMLHeadingElement | null) => heading?.focus()
+
 /** Presentational form; every input is a prop so pending/error states render in tests. */
 export function AuthFormView({
   state,
@@ -325,12 +328,29 @@ export function AuthFormView({
   signup?: boolean
 }) {
   const id = useId()
+  if (state.mode === "sign-up" && state.message) {
+    return (
+      <section key="confirmation" className="settings-section token-section auth-panel" aria-labelledby={`${id}-heading`}>
+        <div className="section-heading">
+          <div>
+            <h2 id={`${id}-heading`} aria-describedby={`${id}-instructions`} tabIndex={-1} ref={focusAuthHeading}>
+              Check your inbox
+            </h2>
+            <p id={`${id}-instructions`}>{state.message}</p>
+          </div>
+        </div>
+        <Button variant="outline" onPress={() => onMode("sign-in")}>Sign in</Button>
+      </section>
+    )
+  }
   const text = copy[state.mode]
   return (
     <section className="settings-section token-section auth-panel" aria-labelledby={`${id}-heading`}>
       <div className="section-heading">
         <div>
-          <h2 id={`${id}-heading`}>{text.title}</h2>
+          <h2 id={`${id}-heading`} tabIndex={-1} ref={state.focusHeading ? focusAuthHeading : undefined}>
+            {text.title}
+          </h2>
           <p>{text.lead}</p>
         </div>
       </div>
@@ -395,12 +415,13 @@ export function AuthForm({
     return () => controller.abort()
   }, [])
   function switchMode(mode: AuthMode) {
-    setState({ mode, pending: false })
+    setState({ mode, pending: false, focusHeading: state.mode === "sign-up" && Boolean(state.message) })
     setFields((current) => ({ ...emptyAuthFields, email: current.email }))
   }
   async function submit() {
     const mode = state.mode
     if (await submitAuth(mode, fields, setState)) {
+      if (mode === "sign-up") setFields({ ...emptyAuthFields, email: fields.email })
       if (mode !== "sign-in") return
       if (onSignedIn) onSignedIn()
       else if (redirectTo) window.location.assign(redirectTo)

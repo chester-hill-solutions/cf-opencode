@@ -167,8 +167,9 @@ claiming an older run while other legacy history stays in the original scope.
 
 Review the signed-out claim screen before entering credentials at 390, 913,
 and 1240 CSS pixels. Check the verification instructions, full-width fields,
-password hint, and sign-in link. CI captures each screen and checks the stacked
-controls, keyboard order, and return from email verification in
+password hint, and sign-in link. After submission, check that the inbox
+confirmation replaces the form and moves focus to its instructions. CI captures
+both states and checks the keyboard order and return from email verification in
 [`smoke-work-run-claim.ts`](../../scripts/smoke-work-run-claim.ts).
 
 After transfer, qualify **Share** with one named, verified recipient. Show
