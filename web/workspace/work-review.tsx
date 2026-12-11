@@ -7,6 +7,7 @@ import { savePatch } from "./save-patch"
 import type { WorkOrderReviewSource } from "./work-order-review"
 import { WorkReviewChanges } from "./work-review-changes"
 import { WorkReviewHeader } from "./work-review-header"
+import { WorkGitHubCI } from "./work-github-ci"
 import { WorkPublication } from "./work-publication"
 import { WorkSetupEvidence } from "./work-setup-evidence"
 import { WorkSync } from "./work-sync"
@@ -148,20 +149,26 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
 }) {
   if (!review) return null
   const repository = review.repository
+  const bound = repository?.status === "bound"
   const changes = reviewSelection(review)
   return <>
-    {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
+    {bound && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
-    {repository?.status === "bound" &&
+    {bound &&
       <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable}
         projectReceipts={review.projectSetup} projectUnavailable={review.projectSetupUnavailable} />}
     {changes && (
       <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
     )}
     <ReviewResults review={review} />
-    {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
-      scope={scope} review={review} version={version} slackConnected={slackConnected} />}
+    {bound && <>
+      {review.githubCI && <WorkGitHubCI key={JSON.stringify([changes ?? repository.bindingID, version, scope])}
+        token={token} conversation={conversation} repository={repository.repository} head={review.head} selection={changes}
+        retained={review.githubCI} />}
+      <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
+        scope={scope} review={review} version={version} slackConnected={slackConnected} />
+    </>}
   </>
 }
 

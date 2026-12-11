@@ -1,11 +1,17 @@
 import type { Env } from "../env"
 import type { SlackTarget } from "../state"
 import { checkCollectorConfig, checkOfflineSetupCollectorConfig } from "../workspace-check-collector"
-import { legacySettings } from "../vault"
+import { conversationSettings, legacySettings } from "../vault"
+import { parseConversationKey, tenancyMode } from "../tenancy"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
 import { workspaceOfflineSetupReportRequest } from "./workspace-offline-setup-reports"
 import { createProjectSetupIntent, retainProjectSetupReport } from "./workspace-project-setup-routes"
 import { workspaceProjectSetupConfig } from "../workspace-project-setup-policy"
+
+export function workspaceGitHubCISettings(env: Env, key: string | undefined) {
+  if (tenancyMode(env) === "strict" && !parseConversationKey(key)) return undefined
+  return conversationSettings(env, key)
+}
 
 export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>, checks: ConversationWorkspaceChecks) {
   return { config: () => checkCollectorConfig(env), offlineSetupPin: () => {

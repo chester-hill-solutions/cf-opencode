@@ -11,10 +11,12 @@ import { formatWorkspaceReviewSummary, workspaceReviewSummaryFilename, type Work
 import { turnByID } from "../turns"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
-import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader, type WorkspacePatchRevision } from "../workspace-patch"
+import { workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
+import { matchesReviewHead, selectedReviewBinding, workspaceReviewSelection } from "./workspace-review-selection"
+import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../workspace-github-ci"
 
 export { WORKSPACE_REVIEW_RESTORE_PATH }
 
@@ -70,12 +72,6 @@ function patchError(status: number, error: string): Response {
   return Response.json({ error }, { status, headers: noStore })
 }
 
-function patchSelection(params: URLSearchParams) {
-  const bindingID = params.get("bindingID")
-  if (params.size !== 4 || !bindingID) throw new Error("Missing review binding")
-  return { bindingID, revision: parseWorkspacePatchRevision(params.get("base"), params.get("commit"), params.get("tree")) }
-}
-
 const patchMessages = {
   selection: "A patch requires the reviewed repository binding, base, commit and tree.",
   stale: "The workspace no longer matches this review. Refresh the review before downloading a patch.",
@@ -90,7 +86,7 @@ const changedFileMessages = {
 }
 
 async function revisionResponse(checks: ConversationWorkspaceChecks, binding: WorkspaceRepositoryReceipt,
-  revision: ReturnType<typeof parseWorkspacePatchRevision>, changes: boolean): Promise<Response> {
+  revision: ReturnType<typeof workspaceReviewSelection>["revision"], changes: boolean): Promise<Response> {
   if (changes) return Response.json(await checks.reviewChanges(binding, revision), { headers: noStore })
   const diff = await checks.reviewPatch(binding, revision)
   const header = workspacePatchHeader(binding.repository, revision)
@@ -100,17 +96,12 @@ async function revisionResponse(checks: ConversationWorkspaceChecks, binding: Wo
   } })
 }
 
-function selectedReviewBinding(value: ConversationState["workspaceRepository"], { bindingID, revision }: ReturnType<typeof patchSelection>) {
-  if (value?.status !== "bound" || value.bindingID !== bindingID || value.baseCommit !== revision.base) return null
-  return parseWorkspaceRepositoryReceipt(value)
-}
-
 async function reviewRevisionRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks): Promise<Response> {
   const changes = url.pathname === WORKSPACE_REVIEW_CHANGES_PATH
   const copy = changes ? changedFileMessages : patchMessages
-  let selection: ReturnType<typeof patchSelection>
+  let selection: ReturnType<typeof workspaceReviewSelection>
   try {
-    selection = patchSelection(url.searchParams)
+    selection = workspaceReviewSelection(url.searchParams)
   } catch { return patchError(400, copy.selection) }
 
   try {
@@ -133,11 +124,7 @@ function summarySelection(params: URLSearchParams) {
   if (turnIDs.length > 1 || (turnID !== undefined && !/^[!-~]{1,128}$/.test(turnID))) throw new Error("Invalid Work turn")
   const revisionParams = new URLSearchParams(params)
   revisionParams.delete("turnID")
-  return { ...patchSelection(revisionParams), turnID }
-}
-
-function matchesSummaryHead(head: WorkspaceReviewHead | null, revision: WorkspacePatchRevision): head is WorkspaceReviewHead {
-  return !!head && head.commit === revision.commit && head.tree === revision.tree
+  return { ...workspaceReviewSelection(revisionParams), turnID }
 }
 
 async function selectedSummaryOrder(store: ConversationStore, turnID?: string): Promise<WorkspaceReviewSummaryOrder | null | undefined> {
@@ -155,9 +142,9 @@ function summaryTurnUnavailable(): Response {
   return patchError(404, "The selected Work turn is no longer available. Clear the selection or choose another turn.")
 }
 
-async function reviewSummaryRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher) {
+async function reviewSummaryRequest(request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher) {
   let selection: ReturnType<typeof summarySelection>
-  try { selection = summarySelection(url.searchParams) }
+  try { selection = summarySelection(new URL(request.url).searchParams) }
   catch { return patchError(400, "A review summary requires the reviewed binding, base, commit and tree.") }
 
   try {
@@ -165,16 +152,16 @@ async function reviewSummaryRequest(url: URL, store: ConversationStore, checks: 
     const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
     if (!binding) return summaryStale()
     const review = await readReview(binding, checks, dispatcher)
-    if (!matchesSummaryHead(review.head, revision)) return summaryStale()
-    const order = await selectedSummaryOrder(store, turnID)
+    if (!matchesReviewHead(review.head, revision)) return summaryStale()
+    const [order, githubCI] = await Promise.all([selectedSummaryOrder(store, turnID), readGitHubCI(request, checks, binding, review.head)])
     if (order === undefined) return summaryTurnUnavailable()
 
     const head = await checks.reviewHead(binding)
-    if (!matchesSummaryHead(head, revision)) return summaryStale()
+    if (!matchesReviewHead(head, revision)) return summaryStale()
     const current = await store.get()
     if (JSON.stringify(current.workspaceRepository) !== JSON.stringify(binding)) return summaryStale()
     if (order && !turnByID(current, order.turnID)) return summaryTurnUnavailable()
-    const body = formatWorkspaceReviewSummary({ binding, revision, observedAt: head.observedAt, order, checks: review.checks })
+    const body = formatWorkspaceReviewSummary({ binding, revision, observedAt: head.observedAt, order, checks: review.checks, githubCI })
     return new Response(body, { headers: {
       "cache-control": "private, no-store", "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff",
       "content-disposition": `attachment; filename="${workspaceReviewSummaryFilename(revision.commit)}"`,
@@ -190,21 +177,21 @@ async function reviewRequest(
   const summaryRead = url.pathname === WORKSPACE_REVIEW_SUMMARY_PATH
   if (url.pathname !== reviewPath && !revisionRead && !summaryRead) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
-  if (summaryRead) return reviewSummaryRequest(url, store, checks, dispatcher)
+  if (summaryRead) return reviewSummaryRequest(request, store, checks, dispatcher)
   if (revisionRead) return reviewRevisionRequest(url, store, checks)
   try {
     const state = await store.get()
-    const review = await readPublicReview(state, checks, dispatcher)
-    if (await reviewSetupBindingChanged(review, store, state)) {
-      return patchError(409, "The workspace binding changed. Refresh Review to check offline setup evidence.")
+    const review = await readPublicReview(state, checks, dispatcher, request)
+    if (await reviewEvidenceBindingChanged(review, store, state)) {
+      return patchError(409, "The workspace binding changed. Refresh Review to read the current evidence.")
     }
     return Response.json(review, { headers: noStore })
   }
   catch { return patchError(503, "Workspace review is unavailable.") }
 }
 
-async function reviewSetupBindingChanged(review: WorkspaceReview, store: ConversationStore, state: ConversationState): Promise<boolean> {
-  if (!review.offlineSetup?.length && !review.projectSetup?.length) return false
+async function reviewEvidenceBindingChanged(review: WorkspaceReview, store: ConversationStore, state: ConversationState): Promise<boolean> {
+  if (!review.offlineSetup?.length && !review.projectSetup?.length && !review.githubCI?.observations.length) return false
   return JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(state.workspaceRepository)
 }
 
@@ -217,7 +204,7 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
 }
 
-type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports">
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
 type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin" | "projectSetupApprovalSHA256">
 type SetupReviewContext = { review: WorkspaceReview; identity: string; checks: PublicReviewChecks; dispatcher: PublicReviewDispatcher }
 
@@ -244,12 +231,19 @@ async function attachProjectSetupReports({ review, identity, checks, dispatcher 
   } catch { review.projectSetupUnavailable = true }
 }
 
-async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
+function readGitHubCI(request: Request, checks: PublicReviewChecks, binding: WorkspaceRepositoryReceipt, head: WorkspaceReviewHead | null) {
+  if (request.headers.get(WORKSPACE_GITHUB_CI_AUTHORITY_HEADER) === "1") return checks.githubCI.read(binding, head)
+  return undefined
+}
+
+async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher, request: Request) {
   const binding = reviewBinding(state)
   const review = await readReview(binding, checks, dispatcher)
   if (binding?.status === "bound") {
     const context = { review, identity: JSON.stringify(binding), checks, dispatcher }
-    await Promise.all([attachSetupReports(context), attachProjectSetupReports(context)])
+    const [githubCI] = await Promise.all([readGitHubCI(request, checks, parseWorkspaceRepositoryReceipt(binding), review.head),
+      attachSetupReports(context), attachProjectSetupReports(context)])
+    if (githubCI) review.githubCI = githubCI
   }
   if (!review.head && review.repository?.status === "bound" && !checks.warm) {
     review.restore = hasReviewCheckpoint(state) ? "available" : "no_checkpoint"
@@ -288,7 +282,7 @@ function restoreBlocked(state: ConversationState): boolean {
   return Boolean(Object.keys(state.pending).length || state.checkpointPending || state.lifecycleJobsSealed)
 }
 
-async function restoreReview(bindingID: string, ports: ReviewRestorePorts): Promise<Response> {
+async function restoreReview(bindingID: string, ports: ReviewRestorePorts, request: Request): Promise<Response> {
   const state = await ports.store.get()
   const binding = reviewBinding(state)
   if (binding?.status !== "bound" || binding.bindingID !== bindingID) return bindingChanged()
@@ -301,7 +295,7 @@ async function restoreReview(bindingID: string, ports: ReviewRestorePorts): Prom
     }
     await ports.prepare()
   }
-  const review = await readPublicReview(state, ports.checks, ports.dispatcher)
+  const review = await readPublicReview(state, ports.checks, ports.dispatcher, request)
   if (JSON.stringify(reviewBinding(await ports.store.get())) !== JSON.stringify(binding)) return bindingChanged()
   if (!review.head) {
     return restoreRefusal(503, "WORKSPACE_REVIEW_HEAD_UNAVAILABLE", "The current commit and tree could not be verified. Refresh Review to check again.")
@@ -314,7 +308,7 @@ export async function restoreWorkspaceReview(request: Request, ports: ReviewRest
   if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
   const bindingID = await restoreBindingID(request)
   if (!bindingID) return restoreRefusal(400, "INVALID_REVIEW_RESTORE", "Select a repository binding before restoring.")
-  try { return await ports.admission(() => restoreReview(bindingID, ports)) }
+  try { return await ports.admission(() => restoreReview(bindingID, ports, request)) }
   catch { return restoreRefusal(503, "WORKSPACE_REVIEW_RESTORE_FAILED", "The workspace could not be restored. Check its recovery status and try again.") }
 }
 
@@ -397,6 +391,7 @@ export async function workspaceCheckRequest(
   request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
 ): Promise<Response> {
   const { pathname } = new URL(request.url)
+  if (pathname === WORKSPACE_GITHUB_CI_PATH) return checks.githubCI.refresh(request)
   if (pathname === WORKSPACE_REVIEW_RESTORE_PATH) {
     return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
   }

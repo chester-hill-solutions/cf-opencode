@@ -21,6 +21,8 @@ import { isWorkspaceProjectSetupArgv, type WorkspaceProjectSetupApproval } from 
 import { projectSetupSourceObserver, type WorkspaceCheckSourceObserver } from "./workspace-project-setup-source"
 import { WorkspaceProjectSetupReportStore } from "./workspace-project-setup-report-store"
 import { CheckError, checkHeadRequest, checkedHead, isOID, snapshotRequest, type CheckReadOptions } from "./workspace-check-source"
+import { WorkspaceGitHubCI } from "./workspace-github-ci"
+import type { SettingsHandle } from "../vault"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
 
@@ -93,6 +95,7 @@ interface WorkspaceChecksOptions {
   id: string
   storage: DurableObjectStorage
   store: ConversationStore
+  settings(): SettingsHandle | undefined
   bucket: R2Bucket
   checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
   admission<T>(operation: () => Promise<T>): Promise<T>
@@ -178,9 +181,12 @@ function uploadDescriptor(response: Response) {
 export class ConversationWorkspaceChecks {
   private readonly offlineSetupReports: WorkspaceOfflineSetupReportStore
   readonly projectSetupReports: WorkspaceProjectSetupReportStore
+  readonly githubCI: WorkspaceGitHubCI
   constructor(private readonly options: WorkspaceChecksOptions) {
     this.offlineSetupReports = new WorkspaceOfflineSetupReportStore(options.storage, options.store, options.admission, id => this.get(id))
     this.projectSetupReports = new WorkspaceProjectSetupReportStore({ storage: options.storage, store: options.store, admission: options.admission, getIntent: id => this.get(id) })
+    this.githubCI = new WorkspaceGitHubCI({ storage: options.storage, store: options.store, settings: options.settings,
+      admission: options.admission, head: binding => this.reviewHead(binding) })
   }
 
   get warm(): boolean { return this.options.isWarm() }
@@ -782,6 +788,6 @@ export class ConversationWorkspaceChecks {
   async clear(): Promise<void> {
     const [intents, owners] = await Promise.all([this.options.storage.list({ prefix: ROW_PREFIX }), this.options.storage.list({ prefix: OWNER_PREFIX })])
     await Promise.all([...intents.keys(), ...owners.keys()].map(key => this.options.storage.delete(key)))
-    await Promise.all([this.offlineSetupReports.clear(), this.projectSetupReports.clear()])
+    await Promise.all([this.offlineSetupReports.clear(), this.projectSetupReports.clear(), this.githubCI.clear()])
   }
 }

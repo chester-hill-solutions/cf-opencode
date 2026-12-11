@@ -41,11 +41,13 @@ jobs:
         env:
           WORK_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
           SETUP_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
+          GITHUB_CI_SCREENSHOTS: ${{ runner.temp }}/work-review
         run: |
           bunx --no-install playwright install chromium
           mkdir -p "$WORK_REVIEW_SCREENSHOTS"
           bun scripts/smoke-work-publish.ts
           bun scripts/smoke-work-setup-evidence.ts
+          bun scripts/smoke-work-github-ci.ts
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

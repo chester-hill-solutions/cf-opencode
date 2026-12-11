@@ -2,6 +2,7 @@ import { parseWorkspacePatchRevision, type WorkspacePatchRevision } from "./work
 import type { WorkOrder } from "./work-order"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
 import type { WorkspaceReviewCheck } from "./workspace-review"
+import { WORKSPACE_GITHUB_CI_RUN_LIMIT, workspaceGitHubCIRunURL, workspaceGitHubCIRunSchema, type WorkspaceGitHubCIReview } from "./workspace-github-ci"
 
 export type WorkspaceReviewSummaryOrder = {
   turnID: string
@@ -15,6 +16,7 @@ export interface WorkspaceReviewSummaryInput {
   observedAt: number
   order: WorkspaceReviewSummaryOrder | null
   checks: readonly WorkspaceReviewCheck[]
+  githubCI?: WorkspaceGitHubCIReview
 }
 
 const MAX_ROWS = 8
@@ -98,6 +100,26 @@ function appendCheckResults(lines: string[], matching: readonly WorkspaceReviewC
   return omitted
 }
 
+function githubCILines(input: WorkspaceReviewSummaryInput, repository: string): string[] {
+  const ci = input.githubCI
+  if (!ci) return []
+  const title = ["", "GitHub Actions push runs"]
+  if (ci.unavailable) return [...title, "Retained GitHub Actions evidence is unavailable."]
+  const exact = ci.observations.find(observation => observation.commit === input.revision.commit && observation.tree === input.revision.tree)
+  if (!exact) return [...title, "No GitHub Actions lookup is recorded for this exact commit."]
+  const lines = [...title, `Provider observation: ${instant(exact.observedAt)}`]
+  if (!exact.runs.length) return [...lines, "The GitHub lookup returned no push runs for this exact commit."]
+  lines.push("GitHub associates these workflow runs with the commit. They are separate from workspace checks and task acceptance.")
+  for (const value of exact.runs.slice(0, WORKSPACE_GITHUB_CI_RUN_LIMIT)) {
+    const run = workspaceGitHubCIRunSchema.parse(value)
+    lines.push(`  ${safeInline(run.name, 160)} (workflow ${run.workflowID}, run ${run.runID}, attempt ${run.attempt})`,
+      `  status: ${run.status}; conclusion: ${run.conclusion ?? "pending"}; updated: ${instant(run.updatedAt)}`,
+      `  ${workspaceGitHubCIRunURL(repository, run)}`)
+  }
+  if (exact.truncated) lines.push("Additional workflow runs may be present on GitHub.")
+  return lines
+}
+
 /** Portable plaintext summary of one reviewed repository revision and its bounded evidence. */
 export function formatWorkspaceReviewSummary(input: WorkspaceReviewSummaryInput): string {
   const binding = parseWorkspaceRepositoryReceipt(input.binding)
@@ -116,6 +138,7 @@ export function formatWorkspaceReviewSummary(input: WorkspaceReviewSummaryInput)
     `Reviewed tree: ${revision.tree}`,
     `Observed at: ${instant(input.observedAt)}`,
     ...orderLines(input.order),
+    ...githubCILines(input, binding.repository),
     "",
     "Matching completed check results",
   ]

@@ -317,6 +317,9 @@ committed changes. Both downloads use the base, commit and tree shown in
 Review. The summary identifies the selected criteria as the request and lists
 up to eight retained results for that exact commit and tree. It reports the
 number of results omitted and shows each included result's cleanup status.
+If Review has a GitHub Actions observation for the same commit and tree, the
+summary also includes its observation time, reported run outcomes and GitHub
+links. Previous commits' runs stay in Review.
 
 If either download reports that the workspace changed, refresh Review and
 download the pair again. If a selected turn is unavailable, select another
@@ -367,6 +370,23 @@ displays up to 100 paths, with tests and configuration paths first. The groups
 use common filename and directory conventions. The list covers committed files.
 Refresh Review if the checkout moves. This surface requires a Worker and
 runtime image that both support changed-file inspection.
+
+### Read GitHub Actions evidence
+
+In **Review workspace**, use **Refresh GitHub Actions** to look up the reviewed
+commit in the bound GitHub repository. This reads push-triggered runs and
+shows each reported status and conclusion with a link to its run attempt.
+Private repositories need a connected GitHub credential with Actions read
+access. Opening Review or downloading the handoff uses retained observations
+without contacting GitHub.
+
+Check the observation time if a run might have finished or been rerun since
+the last lookup. An empty result leaves the commit unverified. If GitHub
+cannot be reached, try the refresh again. After the checkout advances, find
+the previous runs under **Previous commits** and refresh for the new commit.
+GitHub identifies the commit associated with a push run. The workflow decides
+what it actually checks. Use the local check receipts and the requested task
+criteria when reviewing the patch.
 
 ## Verify the pinned offline setup fixture
 
