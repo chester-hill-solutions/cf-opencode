@@ -62,6 +62,9 @@ test("CLI checks authenticated exact export offline and never sends completion e
   expect(api.paths).toHaveLength(requests)
   const observed = await runWorkspaceCheck(["observe", "--out", out, "--json"], { docker: docker.runner })
   expect(observed.exitCode).toBe(0)
+  const summary = await runWorkspaceCheck(["observe", "--out", out], { docker: docker.runner })
+  expect(summary.stdout).toContain("Command on the working head commit")
+  expect(summary.stdout).not.toContain("baseline checks not run")
 })
 
 test("invalid target/auth/commit/image/argv are refused before network, Docker or filesystem mutation", async () => {

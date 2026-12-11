@@ -32,11 +32,12 @@ function receiptExit(receipt: WorkspaceCheckLocalReceipt): number {
   return receipt.outcome === "passed" && receipt.freshness.before === "matched" && receipt.freshness.after === "matched" ? 0 : 2
 }
 function renderReceipt(receipt: WorkspaceCheckLocalReceipt, existing: boolean, json: boolean): CLIResult {
+  const revision = receipt.request.target === "bound_base" ? "recorded base commit" : "working head commit"
   return { exitCode: receiptExit(receipt), stderr: "", stdout: json ? JSON.stringify({ existing, receipt }, null, 2) : [
     existing ? "Historical local evidence; no command was repeated or current freshness checked." : "Local operator evidence; no execution result was uploaded.",
-    `Command on committed snapshot: ${receipt.outcome}; cleanup confirmed: ${receipt.cleanupConfirmed}.`,
-    `Recorded point-in-time HEAD freshness before/after: ${receipt.freshness.before}/${receipt.freshness.after}.`,
-    "Working-tree changes unverified; baseline checks not run; test/config changes not evaluated.",
+    `Command on the ${revision} ${receipt.request.commitOID.slice(0, 12)}: ${receipt.outcome}. Cleanup confirmed: ${receipt.cleanupConfirmed}.`,
+    `Point-in-time freshness before/after: ${receipt.freshness.before}/${receipt.freshness.after}.`,
+    "Working-tree changes are unverified. Test/config changes were not evaluated.",
   ].join("\n") }
 }
 

@@ -99,7 +99,8 @@ export function formatSlackWorkspaceReview({ review, publication }: SlackWorkspa
 
   lines.push(...checkLines(review), ...publicationLines(publication, repository))
   lines.push(...unpublishedHeadLine(head, publication))
-  lines.push("Coverage · working-tree edits are unverified, baseline checks were not run, and test/config impact and acceptance criteria were not evaluated.")
+  const baseline = review.coverage.baselineChecks === "recorded" ? "Recorded checks for the base commit." : "No retained baseline results."
+  lines.push(`Coverage · ${baseline} Working-tree edits are unverified. Test/config impact and acceptance criteria were not evaluated.`)
   lines.push(RUN_IN_WORK)
   const text = lines.join("\n")
   return text.length <= 3800 ? text : "This summary exceeds one Slack message. Open Review in Work for the exact revision and results."

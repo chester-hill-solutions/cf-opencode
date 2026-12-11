@@ -496,7 +496,7 @@ export class Conversation extends DurableObject<Env> {
           try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
           catch (error) {
             if (error instanceof Error && "code" in error && error.code === "WORKSPACE_CHECK_RUNTIME_NOT_WARM") {
-              return "Check not queued: the workspace is not warm. Use the existing normal message/start workflow first, then retry !check after the agent is idle. This command did not start a runtime or model."
+              return "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model."
             }
             return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
           }

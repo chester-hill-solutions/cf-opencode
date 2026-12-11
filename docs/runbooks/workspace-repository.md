@@ -330,6 +330,11 @@ existing collector authorization and image configuration apply. The server
 chooses the commit and verifies its tree. It leaves the working branch and
 checkout in place, including when the current working commit is ahead of the
 base. The collector records the base result separately for Review.
+Use a matching Worker, controller image and collector runner for base checks.
+An older controller lacks the base source route, and an older collector cannot
+read the exact-base request. Existing hosted head-check evidence applies to
+head checks. Base checks have local Git and signed-flow evidence and require
+their own hosted qualification.
 
 Open **Changed files** to list paths between the recorded base and the exact
 observed commit and tree. It reads up to 128 KiB of Git change records and

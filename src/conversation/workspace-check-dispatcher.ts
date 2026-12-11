@@ -6,7 +6,7 @@ import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
-import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest } from "../workspace-check"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../workspace-check"
 import {
   CHECK_UUID, parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorClaimRequest,
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
@@ -16,6 +16,11 @@ import {
 const PREFIX = "workspaceCheckExecution:"
 const encoder = new TextEncoder()
 const response = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
+function checkNotification(receipt: WorkspaceCheckLocalReceipt, cleanedUp: boolean): string {
+  const { request, outcome, freshness } = receipt
+  const label = request.target === "bound_base" ? "Recorded base commit" : "Commit"
+  return `Check ${request.requestID}: ${outcome}. ${label} ${request.commitOID.slice(0, 12)}. Cleanup ${cleanedUp ? "confirmed" : "UNKNOWN"}. Revision freshness after check: ${freshness.after}. Committed tree only. Working edits and test or configuration behavior remain unverified.`
+}
 function receiptUsageSample(row: WorkspaceCheckExecution): NativeExecutionSample | undefined {
   const receipt = row.receipt, evidence = receipt?.machineExecution
   if (!receipt || !evidence || !machineUsagePinMatches(row, receipt, evidence)) return undefined
@@ -392,7 +397,7 @@ export class ConversationWorkspaceCheckDispatcher {
       })
       if (!selected?.target || !selected.receipt) continue
       const receipt = selected.receipt
-      const text = `Check ${selected.requestID}: ${receipt.outcome}. Commit ${receipt.request.commitOID.slice(0, 12)}. Cleanup ${receipt.cleanupConfirmed || selected.cleanupReconciledAt ? "confirmed" : "UNKNOWN"}; HEAD after check ${receipt.freshness.after}. Committed tree only; working edits unverified; baseline checks not run; test/config changes not evaluated.`
+      const text = checkNotification(receipt, Boolean(receipt.cleanupConfirmed || selected.cleanupReconciledAt))
       let sent = false
       try { sent = await this.options.notify(selected.target, text) } catch {}
       if (sent) await this.options.admission(async () => {

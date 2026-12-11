@@ -1504,9 +1504,13 @@ working branch advances. A replay keeps the same intent and receipt, and the
 working checkout stays in place. Local verification uses a real diverged Git
 checkout and signed Slack and collector fixtures. Requests from an unallowed
 actor or channel, an unconfigured collector, or a stale binding are refused
-before a new export begins. The next local setup slice
-qualifies approved setup in a credential-free environment. Retain exact
-repository, lockfile and image identities for any reusable setup result. The
+before a new export begins. Hosted base checks require a matching Worker,
+controller image and collector runner. The earlier hosted head-check result
+covers head checks. The next local setup slice prepares dependencies for one
+supported lockfile from a deterministic offline fixture in a disposable,
+credential-free environment. Record the exact repository revision, lockfile,
+image, outcome and limitations. Show a successful verification only while
+those inputs match. The
 [coding workflow acceptance](#remaining-coding-workflow-acceptance) defines the
 remaining cases. Hosted qualification of changed files requires the matching
 runtime image and Worker. Qualify the matched pair together.

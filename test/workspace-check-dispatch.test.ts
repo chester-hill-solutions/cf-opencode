@@ -333,12 +333,10 @@ describe("trusted workspace check dispatch", () => {
     const thread = "1760000000.004000", eventID = "Ev-check-bound-base", key = `${channel}:${thread}`
     const stub = env.CONVERSATION.getByName(key), target = { channel, replyTs: thread }
     const argv = ["bun", "--no-env-file", "--no-install", "test"]
-    let calls: string[] = []
-    const graph = await runInDurableObject(stub, async (instance, state) => {
+    const { graph, calls, messages } = await runInDurableObject(stub, async (instance, state) => {
       const f = await fixture(instance, state, true)
       await f.changeHead("separate working HEAD\n")
-      calls = f.calls
-      return f.graph
+      return { graph: f.graph, calls: f.calls, messages: f.messages }
     })
     const original = await signedBaseRequest(thread, eventID, argv)
     expect(original).toContain("bound base commit")
@@ -362,7 +360,11 @@ describe("trusted workspace check dispatch", () => {
     expect((await api(`${route}/complete`, "POST", body)).status).toBe(200)
 
     await runInDurableObject(stub, async (instance) => {
-      expect(await dispatcher(instance).queue(argv, target, "current-event")).toContain("queued")
+      const service = dispatcher(instance)
+      await service.notify()
+      expect(messages).toEqual([{ ...target, text: expect.stringContaining(`Recorded base commit ${graph.commit.slice(0, 12)}.`) }])
+      expect(messages[0]?.text).toContain("Revision freshness after check: matched.")
+      expect(await service.queue(argv, target, "current-event")).toContain("queued")
     })
     const head = await claim(key)
     expect(head.workspaceCheck.commitOID).not.toBe(graph.commit)
@@ -551,10 +553,11 @@ describe("trusted workspace check dispatch", () => {
       adapter.postChunked = async (_channel: string, text: string) => { replies.push(text) }
       adapter.slack = async () => ({ ok: true, messages: [] })
       const result = await instance.fetch(new Request("https://conversation/slack", { method: "POST", body: JSON.stringify({
-        eventID: "cold-check", replyTs: "100.1", event: { type: "app_mention", channel, ts: "100.2", text: "!check" },
+        eventID: "cold-check", replyTs: "100.1", event: { type: "app_mention", channel, ts: "100.2", text: "!check --base" },
       }) }))
       expect(result.status).toBe(200)
       expect(replies.join("\n")).toContain("workspace is not warm")
+      expect(replies.join("\n")).toContain("retry the same check command")
       expect(f.calls).toEqual([])
       expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(0)
       expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(0)
@@ -733,6 +736,8 @@ describe("trusted workspace check dispatch", () => {
       expect(await service.notify()).toBeUndefined()
       expect((await service.get(execution.requestID))?.notification.status).toBe("delivered")
       expect(messages).toHaveLength(2)
+      expect(JSON.stringify(messages)).toContain(`Commit ${claimed.workspaceCheck.commitOID.slice(0, 12)}.`)
+      expect(JSON.stringify(messages)).not.toContain("baseline checks not run")
       expect(JSON.stringify(messages)).toContain("100.1"); expect(JSON.stringify(messages)).not.toContain("@here")
       expect((await state.storage.list({ prefix: "workspaceCheckExecution:" })).size).toBe(1)
     })

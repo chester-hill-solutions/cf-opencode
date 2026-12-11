@@ -31,11 +31,21 @@ test("!review reports exact current evidence and clearly marks local coverage ga
   expect(text).toContain(`Observed commit \`${commit}\` · tree \`${tree}\``)
   expect(text).toContain("1 current, 1 historical, 1 unverified")
   expect(text).toContain("local checker")
-  expect(text).toContain("working-tree edits are unverified")
-  expect(text).toContain("baseline checks were not run")
+  expect(text).toContain("Working-tree edits are unverified")
+  expect(text).toContain("No retained baseline results.")
   expect(text).toContain("Publication requires a separate `!publish` request")
   expect(text).not.toContain("example-private-argument")
   expect(text).not.toContain("failed")
+})
+
+test("!review reports retained baseline coverage without a warm head", () => {
+  const summary = reviewFixture()
+  summary.review.head = null
+  summary.review.coverage.baselineChecks = "recorded"
+  const text = formatSlackWorkspaceReview(summary)
+  expect(text).toContain("Current revision checks are unverified.")
+  expect(text).toContain("Recorded checks for the base commit.")
+  expect(text).not.toContain("No retained baseline results.")
 })
 
 test("!review renders only a repository-scoped retained PR link and frozen pending revisions", () => {
