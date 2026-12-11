@@ -413,7 +413,7 @@ export class Conversation extends DurableObject<Env> {
       schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence), cancel: () => this.scheduler.cancel("automation:run"),
       queuedRunIDs: async () => (await this.store.get()).queue?.flatMap((entry) => entry.automation ? [entry.automation.runID] : []) ?? [],
       scheduleDelivery: (at) => this.scheduler.schedule("reply:deliver", at), postSlack: (channelID, rootTs, text) => this.slackAdapter.postChunked(channelID, text, rootTs),
-      turns: async () => (await this.store.get()).turns ?? [] })
+      state: () => this.store.get() })
     this.githubReviews = this.createGitHubReviewAutomation()
     this.workspaceSync = new ConversationWorkspaceSync({
       storage: ctx.storage, state: () => this.store.get(), withLock: (task) => this.admissions.withLock(task),

@@ -3,6 +3,7 @@ import type { MessageRequest } from "./conversation"
 import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { parseObjectJson } from "./http-json"
+import { parseMessageWorkOrder } from "./work-order"
 
 export function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
   if (value === undefined) return { valid: true }
@@ -37,7 +38,8 @@ export async function messageRoute(
 }
 
 function messageError(body: Record<string, unknown>, grant: ReturnType<typeof publicNativeCheckGrant>): string | undefined {
-  return messageIdentityError(body, grant) ?? messageTextError(body) ?? messageDeliveryError(body)
+  return messageIdentityError(body, grant) ?? messageTextError(body) ?? messageDeliveryError(body) ??
+    parseMessageWorkOrder(body, String(body.text)).error
 }
 
 function messageFromBody(
@@ -48,6 +50,7 @@ function messageFromBody(
     ...(body.delivery !== undefined ? { delivery: body.delivery as MessageRequest["delivery"] } : {}),
     ...(body.replaceQueue !== undefined ? { replaceQueue: body.replaceQueue as boolean } : {}),
     text: body.text as string,
+    workOrder: body.workOrder,
     transport: "http",
     revision: body.revision,
     model: body.model,

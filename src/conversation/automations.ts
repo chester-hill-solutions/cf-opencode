@@ -1,5 +1,6 @@
 import { z } from "zod"
-import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
+import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest,
+  type TurnRecord, type TurnState } from "../turns"
 import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
 import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
@@ -13,6 +14,7 @@ import { resolveSlackDestination, verifySlackRoot, type SlackDestinationBindings
 import { SLACK_DESTINATION_VERIFY_PATH, slackDestinationExpectation, type SlackAutomationDestination, type SlackDestinationExpectation } from "../slack-automation-destination-contract"
 import { readBoundedJsonResponse } from "../http-json"
 import { formatAutomationSlackDelivery } from "../automation-delivery"
+import { workTurnPath } from "../work-turn-link"
 
 const STORAGE_KEY = "conversationAutomation"
 const RECEIPT_LIMIT = 200
@@ -52,6 +54,8 @@ interface AutomationOptions {
   postSlack?: (channelID: string, rootTs: string, text: string) => Promise<void>
   scheduleDelivery?: (at: number) => Promise<void>
   turnOutcome?: (turnID: string) => Promise<"terminal" | "active" | "missing">
+  turnStates?: () => Promise<ReadonlyMap<string, TurnState>>
+  conversationKey?: string
   enqueueOwned: (text: string, turn: TurnRecord, automation: AutomationQueueOwner) => Promise<QueueAdmissionOutcome>
   queuedRunIDs?: () => Promise<readonly string[]>
   schedule: (at: number, fence: AutomationWakeFence) => Promise<void>
@@ -155,6 +159,14 @@ function publicRun(run: RunReceipt): AutomationRun {
     ...(run.slackDelivery ? { slackDelivery: run.slackDelivery } : {}),
     ...(run.slackDeliveryReason ? { slackDeliveryReason: run.slackDeliveryReason } : {}),
   }
+}
+
+function projectedTurnStates(state: ConversationState): ReadonlyMap<string, TurnState> {
+  const completion = state.turnCompletion
+  return new Map((state.turns ?? []).map((turn) => [turn.id, publicTurn(reconcileLostQueueTurn(state, turn), {
+    activeReservationID: state.budgetReservation?.reservationID,
+    ...(completion?.turnID === turn.id ? { completion: { at: completion.at, outcome: completion.outcome } } : {}),
+  }).state]))
 }
 
 function pendingDelivery(run: RunReceipt, stored: StoredAutomation): RunReceipt {
@@ -461,16 +473,24 @@ export class ConversationAutomations {
     })
   }
 
-  private view(stored: StoredAutomation, destination?: SlackAutomationDestination): Response {
+  private async view(stored: StoredAutomation, destination?: SlackAutomationDestination): Promise<Response> {
     const plan = stored.rule.enabled
       ? planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough }) : null
+    const turnStates = await this.options.turnStates?.() ?? new Map<string, TurnState>()
     const status: AutomationStatus = {
       rule: stored.rule,
       scope: stored.scope,
       nextRun: plan?.due ?? (plan?.next ? { ...plan.next, disposition: "scheduled" } : null),
       ...(destination ? { slackDestination: destination } : {}),
       slackDelivery: Boolean(stored.slackDestination),
-      runs: [...stored.runs].sort((left, right) => right.at - left.at).map(publicRun),
+      runs: [...stored.runs].sort((left, right) => right.at - left.at).map((run) => {
+        return {
+          ...publicRun(run),
+          ...(run.turnID ? { executionState: turnStates.get(run.turnID) ?? "unknown" as const } : {}),
+          ...(run.turnID && turnStates.has(run.turnID) && this.options.conversationKey
+            ? { turnHistoryPath: workTurnPath(this.options.conversationKey, run.turnID) } : {}),
+        }
+      }),
     }
     return response(status)
   }
@@ -649,7 +669,7 @@ export interface AutomationWiringDeps {
   queuedRunIDs: NonNullable<AutomationOptions["queuedRunIDs"]>
   scheduleDelivery: NonNullable<AutomationOptions["scheduleDelivery"]>
   postSlack: NonNullable<AutomationOptions["postSlack"]>
-  turns: () => Promise<readonly TurnRecord[]>
+  state: () => Promise<ConversationState>
 }
 
 export function createConversationAutomations(deps: AutomationWiringDeps): ConversationAutomations {
@@ -660,8 +680,10 @@ export function createConversationAutomations(deps: AutomationWiringDeps): Conve
     enqueueOwned: deps.enqueueOwned, schedule: deps.schedule, cancel: deps.cancel,
     queuedRunIDs: deps.queuedRunIDs, scheduleDelivery: deps.scheduleDelivery, postSlack: deps.postSlack,
     turnOutcome: async (turnID) => {
-      const turn = (await deps.turns()).find((item) => item.id === turnID)
+      const turn = (await deps.state()).turns?.find((item) => item.id === turnID)
       return turn ? (isTerminalTurn(turn.state) ? "terminal" : "active") : "missing"
     },
+    turnStates: async () => projectedTurnStates(await deps.state()),
+    conversationKey: deps.key,
   })
 }

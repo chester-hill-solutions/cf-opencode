@@ -7,6 +7,7 @@ import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
 import { turnList } from "./turn-list"
 import type { NativeExecutionUsage } from "./native-execution-usage"
+import type { WorkOrder } from "../work-order"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -57,13 +58,14 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
   const queue = state.queue ?? []
   const observed = reconcileLostQueueTurn(state, current ?? turn)
   const entry = queuedEntry(queue, (candidate) => candidate.id === observed.queueID)
+  const [nativeExecution, workOrder] = await Promise.all([usage?.get(observed.id), store.turnWorkOrder(observed)])
   return Response.json({
     ok: true,
     replayed: true,
     duplicate: true,
     sessionID: observed.sessionID ?? state.sessionID,
     ...queuedEntryReceipt(entry),
-    turn: publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution: await usage?.get(observed.id) }),
+    turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
   })
 }
 
@@ -93,6 +95,7 @@ export function queueRefusalReceipt(result: Exclude<QueueAdmissionOutcome, { kin
 export function queueAcceptedReceipt(
   result: Extract<QueueAdmissionOutcome, { kind: "enqueued" }>,
   fallback: TurnRecord,
+  workOrder?: WorkOrder,
 ): Response {
   return Response.json({
     ok: true,
@@ -108,6 +111,7 @@ export function queueAcceptedReceipt(
     },
     turn: {
       ...publicTurn(result.turn ?? fallback),
+      workOrder,
       ...(result.duplicate ? {} : { queuePosition: result.position }),
     },
   }, { status: 202 })
@@ -215,9 +219,9 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
     return Response.json({ error: "invalid turn id" }, { status: 400 })
   }
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
-  const snapshot = await store.readTurnOutput(id)
+  const snapshot = await store.readTurnOutput(id, true)
   if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const { state, turn: stored, hasOutput } = snapshot
+  const { state, turn: stored, hasOutput, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
   return Response.json({
     turn: {
@@ -226,6 +230,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
         nativeExecution: await usage?.get(turn.id),
         ...completionOption(state, turn),
       }),
+      workOrder,
       progress: turnProgress(state, turn),
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,

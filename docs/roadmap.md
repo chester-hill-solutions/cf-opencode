@@ -1444,6 +1444,22 @@ The [assessment receipt](evidence/code-assessment-2026-12-10.md) records the
 starting evidence. Hosted continuation and repository publication retain their
 existing qualification requirements.
 
+**December 10 Work and automation delivery.** Engineering owns the shared
+turn contracts and gateway. Product and UX own the Work acceptance criteria.
+The combined acceptance covers first-party signed-in questions, answers and
+stop controls, structured intake through Work, HTTP, CLI and MCP, and Daily
+runs history grounded in retained execution. Use the exact Work turn as the
+review handle and keep submitted criteria separate from check results.
+Synthetic signed-in Chrome fixtures at 390px verified replay with the same
+work order after a lost response, exact-turn Review, form and permission
+answers, queue removal, stop and settlement feedback, and navigation from a
+completed Daily run to its retained turn. The next hosted rehearsal covers
+these paths with real execution after isolated staging is approved.
+The Slack restart fixture waits for the durable intake receipt before checking
+that exactly one continuation runs on the original turn.
+[Signed-in controls](#live-work-updates) · [Structured submission](#cli-work-submission) ·
+[Daily runs](#daily-runs-build-sequence-r2-97a).
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 
@@ -3017,13 +3033,13 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 | Workflow stage / parent work | Existing coverage | Missing acceptance to add |
 |---|---|---|
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General workspaces can start without a repository and carry requested work into child checkouts through agent tools; file/Git/session cold recovery and unbound Slack admission are verified in the internal canary. Read-only preflight and opt-in public root binding remain implemented; local sequential proofs and internal canary warm/cold binding/restore passed. Provider onboarding/legacy clone exist; private credential boundaries, setup and broader deployed qualification remain open | Extend readiness with approved setup/check commands and required services/network. Run authorized setup without service credentials, distinguish broken baseline from task regression, and invalidate caches by repo/lockfile/image identity. Measure ready-to-work time including clone/setup, not only VM boot; initial bound clone currently retrieves the selected branch's history. |
-| **2 — Completion criteria (R1-4, R2-9)** | Public task repository binding, turn reads and typed interactions exist. CLI Markdown file input and a persisted per-turn model passed isolated qualification. CLI GitHub issue input passed local fixtures. | Qualify issue-to-Work submission on a hosted candidate and add structured handoff fields. Carry outcomes, checks, constraints and explicit publication authority. Qualify the shared caller contract under G1-C. |
+| **2 — Completion criteria (R1-4, R2-9)** | Repository binding, exact-turn reads and typed interactions exist. Hosted CLI issue input opened the exact Work turn. The local structured slice carries the goal, selected context, constraints and acceptance criteria through Work, HTTP, CLI and MCP. | Qualify the structured slice on the next hosted candidate. Add explicit workspace selection and retention, carry review evidence with the durable handle, and expose authorized repository and publication policy. Qualify the shared caller contract under G1-C. |
 | **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed-object export, immutable check intent, offline collector and authenticated completion are implemented. The private fixture has a passing hosted Review receipt. This repository's full-tree collector run passed locally against its live draft head, with hosted export verified independently. Stale and unknown input remain visible in Review. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add baseline comparison, changed test/config review and independent CI/acceptance evidence. Preserve command/exit/log identity and confirmed cleanup for the exact committed input; subsequent edits must not inherit a current-pass claim. Dependency setup and broader runtime qualification remain separate. Passing repository-controlled commands alone is not complete correctness proof. |
-| **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, recorded acceptance criteria, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
+| **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Work Review shows the acceptance criteria recorded on the selected turn. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Carry the recorded criteria into the portable review package. Add review rationale, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
 | **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
-| **8 — Agent automations (R2-9.7)** | Daily rules passed isolated restart qualification. Both PR fixtures passed signed webhook ingress and replay checks. A signed feedback label delivery completed one Work turn, and GitHub redelivery returned its original receipt. | Qualify review execution on both fixtures, including exact-head accounting and restart. Complete the hosted feedback restart and authenticated manual issue intake cases. Add later trigger types through the same rule and admission path. See §5.7.1. |
+| **8 — Agent automations (R2-9.7)** | Daily rules passed isolated restart qualification. Local Daily runs history shows retained execution separately from admission and Slack delivery. Both PR fixtures passed signed webhook ingress and replay checks. A signed feedback label delivery completed one Work turn, and GitHub redelivery returned its original receipt. | Qualify the outcome display on the next hosted candidate. Qualify review execution on both fixtures, including exact-head accounting and restart. Complete the hosted feedback restart and authenticated manual issue intake cases. Add later trigger types through the same rule and admission path. See §5.7.1. |
 | **9 — Live updates in Work (R1-4b/c, R2-9)** | Isolated E14 verified browser reconnect, an injected reset followed by a real reply read, and a pending approval through the recycle refusal. Local fixtures cover a controller abort with seeded active state and production event-log eviction. | Verify active-controller restart and server-driven cursor expiry on a hosted candidate. Then add observed file changes and check results. [Live updates](#live-work-updates). |
 | **10 — Actions in existing tools (R2-9.8)** | Slack exposes status, questions and checks. The reviewed publish command currently takes a selection copied from Work. GitHub hosts the published draft. | Finish routine publish and recovery in Slack, attach the evidence to the GitHub revision, and carry the authorized actor and exact-turn state through existing caller contracts. [Actions in existing team tools](#actions-in-team-tools). |
 
@@ -3198,6 +3214,12 @@ after a restart, a replay left one receipt and one reservation, and the live
 Work UI and Codex MCP opened the same completed turn.
 [Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
 
+Daily runs history projects the execution state of each retained linked turn.
+Admission, execution and Slack delivery have independent states. A missing
+turn leaves its original admission receipt and a history-unavailable state.
+Opening a retained result uses the same Work turn handle as a manual run.
+[Automation history issue](https://github.com/chester-hill-solutions/cf-opencode/issues/160).
+
 Start with one daily rule on a selected persistent Work conversation. The rule
 uses that conversation's configured agent and granted workspace or repository
 scope. Store rule revisions and occurrence receipts with the Conversation
@@ -3326,6 +3348,17 @@ and verified recovery in Chrome, HTTP and MCP.
    to the original turn, using the current MCP endpoint's origin. Hosted
    recovery confirmed the same turn and reply across callers.
    [Browser smoke](../scripts/smoke-work-submit.ts) · [MCP regression](../test/mcp.test.ts).
+6. **Structured work order.** The existing request provides the goal. Callers
+   can add context or source, constraints and acceptance criteria to an ordinary
+   queued request. The turn stores the normalized order and returns it through
+   the authenticated exact-turn read. Work Review shows the selected turn's
+   inputs alongside the independent checker evidence. The same order replays
+   the original receipt. Changing an input requires a different key. These
+   fields convey task intent within the selected workspace's existing access.
+   The CLI exposes `--context`, `--constraints` and `--acceptance-criteria`,
+   and the MCP `submit` tool and HTTP route accept `workOrder` properties.
+   Disposable workspace selection and retention policy remain part of the
+   broader handoff. [Structured handoff issue](https://github.com/chester-hill-solutions/cf-opencode/issues/134).
 
 **December 3 preflight.** The CLI resolved an existing public synthetic
 issue with GitHub CLI, preserved the title, body, source and submission key
@@ -3455,6 +3488,13 @@ cursor expiry and a scoped decision from Chrome after refreshing questions.
 [Work reply view](../web/workspace/work-turn-reply.tsx) ·
 [Stream tests](../tests/work-reply-stream.test.ts) ·
 [Worker replay fixtures](../test/worker.test.ts).
+
+First-party Work uses the signed-in browser session to read pending questions,
+answer forms or approval requests, stop an active turn and remove a queued
+turn. Writes use the session's CSRF and conversation authorization checks.
+CLI and MCP keep their existing authentication. Work still distinguishes a
+stop request, observed interruption and settlement. The broader runtime
+interruption case remains tracked in [issue #149](https://github.com/chester-hill-solutions/cf-opencode/issues/149).
 
 **Hosted transport receipt (2026-11-24).** Chrome used the frozen E14 Work
 bundle (`b3383057368b1b5d441378a9ba21fab50ba85fbdbffce7cffd0851cae790e388`)
@@ -4034,11 +4074,11 @@ availability; a handoff is not a guarantee of uninterrupted execution.
   scoped environment, but external plugin installation requires verified
   per-principal authorization, tenant separation and least-privilege operations.
 
-**R1-4f — structured handoff contract.** The reference CLI and MCP submit
-already share the text, idempotency key and optional model fields. Extend that
-contract with one
-idempotent, immediately returning delegate operation or envelope over the
-shared public API/MCP adapter. Input has a user-approved target workspace
+**R1-4f — structured handoff contract.** Work, the reference CLI, HTTP and MCP
+now share an optional work order on the existing queued submit contract. The
+first slice immediately returns a durable turn receipt and records the goal,
+selected context, constraints and acceptance criteria. The broader envelope
+adds a user-approved target workspace
 (create disposable / keep / existing), goal, concise selected context with
 source/provenance, acceptance criteria, known constraints, repository and base
 when chosen, allowed tools/actions, limits, and publication authority.

@@ -3,6 +3,7 @@
  * credentials, no Durable Object bindings, no internal routes — so it is the
  * evidence that the caller contract works for a non-Slack integration.
  */
+import type { WorkOrderDetails } from "../../src/work-order"
 import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import { readBoundedResponseBytes } from "../../src/http-json"
 import { parseWorkspacePatch } from "../../src/workspace-patch"
@@ -23,6 +24,7 @@ export type Delivery = "queue" | "steer" | "interrupt"
 
 export interface SubmitBody {
   text: string
+  workOrder?: WorkOrderDetails
   user?: string
   idempotencyKey?: string
   delivery?: Delivery

@@ -6,6 +6,7 @@ import { conversationStub, KEY_PATTERN } from "./worker-routes"
 import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
 import { waitCanReturn, type WorkAttention } from "./work-progress"
 import { workTurnURL } from "./work-turn-link"
+import { WORK_ORDER_DETAIL_LIMIT } from "./work-order"
 
 /**
  * R1-4e: an opt-in MCP connector so another agent can offload a turn here.
@@ -22,6 +23,11 @@ import { workTurnURL } from "./work-turn-link"
 
 const conversation = z.string().min(1).max(256).describe("Conversation key")
 const turn = z.string().min(1).max(128).describe("Turn id from submit")
+const workOrder = z.strictObject({
+  context: z.string().trim().max(WORK_ORDER_DETAIL_LIMIT).optional().describe("Selected context with its source or provenance"),
+  constraints: z.string().trim().max(WORK_ORDER_DETAIL_LIMIT).optional().describe("Constraints for the requested work"),
+  acceptanceCriteria: z.string().trim().max(WORK_ORDER_DETAIL_LIMIT).optional().describe("What the requested result should accomplish"),
+}).describe("Optional details for a queued request. These fields describe work and provide no permissions.")
 
 const TURN_ENVELOPE = z.object({
   turn: z.object({ id: z.string(), state: z.string() }).passthrough(),
@@ -123,7 +129,8 @@ function server(requestURL?: string): McpServer {
     description: "Start work in a conversation. Returns a turn ID and a Work link when available. Use wait or status to follow it.",
     inputSchema: z.object({
       conversation,
-      text: z.string().min(1).describe("The request to run"),
+      text: z.string().min(1).describe("The request or work order goal"),
+      workOrder: workOrder.optional(),
       user: z.string().min(1).optional(),
       idempotencyKey: z.string().min(1).max(128).optional(),
       delivery: z.enum(["queue", "steer", "interrupt"]).optional(),

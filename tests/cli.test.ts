@@ -118,6 +118,20 @@ describe("reference client", () => {
     expect(payload).toMatchObject({ ok: true, path: "/api/conversations/c/messages" })
   })
 
+  test("submits selected work order details through the existing CLI request", async () => {
+    const options = { env: { url: baseUrl, token: "t" } }
+    const args = ["submit", "--conversation", "c", "--text", "review the change", "--key", "work-order",
+      "--context", " selected ticket ", "--constraints", "only the fixture", "--acceptance-criteria", "check passes"]
+    await run(args, options)
+    expect(seen.at(-1)?.body).toEqual({
+      text: "review the change", idempotencyKey: "work-order",
+      workOrder: { context: "selected ticket", constraints: "only the fixture", acceptanceCriteria: "check passes" },
+    })
+    const count = seen.length
+    await expect(run([...args, "--delivery", "steer"], options)).rejects.toThrow("invalid_work_order")
+    expect(seen).toHaveLength(count)
+  })
+
   test("submits a Markdown file verbatim with the explicit model and idempotency key", async () => {
     const directory = await mkdtemp(join(tmpdir(), "aboiteau-work-order-"))
     try {

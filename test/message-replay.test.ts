@@ -45,3 +45,57 @@ it("recovers the original Work receipt until key eviction and never admits missi
   })
   expect(runtimeBorrows).toBe(0)
 })
+
+it("retains one exact structured order, with normalized replay and legacy plain-message identity", async () => {
+  const key = "structured-exact-replay"
+  const stub = env.CONVERSATION.getByName(key)
+  let runtimeBorrows = 0
+  await runInDurableObject(stub, (instance) => {
+    instance.transport = () => { runtimeBorrows++; throw new Error("An order receipt must not borrow the runtime") }
+  })
+  const url = `https://harness.test/api/conversations/${key}`
+  const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+  const request = (suffix: string, body?: unknown) => SELF.fetch(url + suffix, body === undefined
+    ? { headers }
+    : { method: "POST", headers, body: JSON.stringify(body) })
+  const invalid = await request("/messages", { text: "goal", workOrder: { allowPush: true } })
+  expect(invalid.status).toBe(400)
+  expect(await invalid.json()).toMatchObject({ error: "invalid_work_order" })
+  const order = { goal: "goal", context: "fixture source", constraints: "one file", acceptanceCriteria: "tests pass" }
+  const { goal, ...details } = order
+  const input = { text: goal, workOrder: details, idempotencyKey: "one-order" }
+  const first = await request("/messages", input)
+  expect(first.status).toBe(202)
+  const { turn } = await first.json<{ turn: { id: string; workOrder: unknown } }>()
+  expect(turn.workOrder).toEqual(order)
+  const direct = await request(`/turns/${turn.id}`)
+  expect(await direct.json()).toMatchObject({ turn: { id: turn.id, workOrder: order } })
+  const list = await request("/turns")
+  const summaries = await list.json<{ turns: unknown[] }>()
+  expect(summaries.turns).toMatchObject([{ id: turn.id }])
+  expect(summaries.turns[0]).not.toHaveProperty("workOrder")
+  const replay = await request("/messages/replay", { ...input, text: " goal ", workOrder: {
+    acceptanceCriteria: " tests pass ", context: "fixture source", constraints: "one file",
+  } })
+  expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id, workOrder: order } })
+  const conflict = await request("/messages", { ...input, workOrder: { ...details, constraints: "two files" } })
+  expect(conflict.status).toBe(409)
+  expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" })
+  const plain = await request("/messages", { text: goal, idempotencyKey: "plain" })
+  expect(plain.status).toBe(202)
+  const plainTurn = await plain.json<{ turn: { id: string } }>()
+  const blank = await request("/messages/replay", { text: goal, idempotencyKey: "plain", workOrder: { context: " " } })
+  expect(await blank.json()).toMatchObject({ replayed: true, turn: { id: plainTurn.turn.id } })
+  await runInDurableObject(stub, async (_instance, state) => {
+    const store = new ConversationStore(state.storage)
+    const current = await store.get()
+    expect(current.turns).toHaveLength(2)
+    expect(current.queue?.[0]?.text).toBe("goal\n\nSelected context and source:\nfixture source\n\nConstraints:\none file\n\nAcceptance criteria:\ntests pass")
+    const storedTurn = current.turns?.find(candidate => candidate.id === turn.id)
+    if (!storedTurn) throw new Error("missing structured turn")
+    expect(await store.turnWorkOrder(storedTurn)).toEqual(order)
+    await store.abandonTurn(turn.id, input.idempotencyKey)
+    expect(await store.turnWorkOrder(storedTurn)).toBeUndefined()
+  })
+  expect(runtimeBorrows).toBe(0)
+})

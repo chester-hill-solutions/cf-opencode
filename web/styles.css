@@ -943,6 +943,20 @@
   border-color: var(--border);
   font-size: max(1rem, 1em);
 }
+.work-order-fields summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.work-order-fields fieldset {
+  display: grid;
+  gap: 0.75rem;
+  margin-block-start: 0.75rem;
+}
+.work-order-fields textarea {
+  min-block-size: 4rem;
+  font-size: max(1rem, 1em);
+  resize: vertical;
+}
 .work-turns {
   list-style: disc;
   margin-block: 0.75rem 0;
@@ -1133,6 +1147,9 @@ textarea.question-input {
 .review-facts dd,
 .review-check p {
   overflow-wrap: anywhere;
+}
+.work-order-facts dd {
+  white-space: pre-wrap;
 }
 .review-check-group {
   inline-size: 100%;

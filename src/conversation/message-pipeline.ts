@@ -10,6 +10,7 @@ import { ConversationStore, type BudgetReservation } from "../state"
 import { existingTurnKey, newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
+import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
 import { submitWorkspaceRevision } from "./workspace-revision"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
@@ -32,6 +33,7 @@ interface TurnMessage {
   idempotencyKey?: string
   digest: string
   model?: string
+  workOrder?: WorkOrder
 }
 
 interface Session {
@@ -40,7 +42,7 @@ interface Session {
 }
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
-type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string }
+type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder }
 type MessageIdentity = { body: ParsedMessage; key: string | undefined }
 
 export interface ConversationMessagePipelineOptions {
@@ -174,9 +176,13 @@ export class ConversationMessagePipeline {
     if (prior) return this.replayMessage(message, key, prior)
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
-    // Explicit model preparation borrows the runtime and checks its catalogue.
-    // Persist the receipt first so admission never waits on that network work.
-    if (message.input.replaceQueue || message.model) return this.queuedReceipt(message)
+    // Structured orders and explicit model preparation use a durable queue receipt first.
+    if (message.input.replaceQueue || message.model || message.workOrder) return this.queuedReceipt(message)
+    return this.admitImmediately(message)
+  }
+
+  private async admitImmediately(message: TurnMessage): Promise<Response> {
+    const key = message.idempotencyKey
     const turn = this.messageTurn(message, "accepted")
     const decision: { refused?: Exclude<TurnBeginResult, { kind: "created" }> } = {}
     const claimed = await this.options.admissions.claim(async scope => {
@@ -218,12 +224,13 @@ export class ConversationMessagePipeline {
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,
+      workOrder: message.workOrder,
     })
     if (result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired") {
       return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage)
     }
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
-    return queueAcceptedReceipt(result, queuedTurn)
+    return queueAcceptedReceipt(result, queuedTurn, message.workOrder)
   }
 
   /**
@@ -364,9 +371,10 @@ export class ConversationMessagePipeline {
 async function describeMessage(input: MessageRequest, body: ParsedMessage, key?: string): Promise<TurnMessage> {
   const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
   const prompt = input.user ? `${input.user}: ${body.text}` : body.text
-  const digest = await turnDigest({ text: prompt, delivery: body.delivery, model: body.model,
-    ...(nativeCheckGrant ? { nativeCheckGrant } : {}) })
-  return { input, text: body.text, prompt, delivery: body.delivery, idempotencyKey: key, model: body.model, digest }
+  const { workOrder, text, delivery, model } = body
+  const digest = await turnDigest({ text: prompt, delivery, model, nativeCheckGrant, workOrder })
+  return { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
+    prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt }
 }
 
 function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
@@ -378,7 +386,9 @@ function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
     (delivery === "steer" && input.replaceQueue !== undefined)) {
     return { ok: false, response: Response.json({ ok: false, error: "invalid delivery options" }, { status: 400 }) }
   }
-  return messageModel(input, { text, delivery })
+  const { order, error } = parseMessageWorkOrder(input, text)
+  if (error) return { ok: false, response: Response.json({ ok: false, error }, { status: 400 }) }
+  return messageModel(input, { text, delivery, workOrder: order })
 }
 
 function messageModel(input: MessageRequest, body: ParsedMessage): Parsed<ParsedMessage> {

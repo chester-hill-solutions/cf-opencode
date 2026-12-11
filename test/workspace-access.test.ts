@@ -70,13 +70,14 @@ async function sendSlack(eventID: string, { ts, thread, text, type, user = USER,
   const response = await workerFetch(await signedSlackEvent(event, { eventID, teamID: team, origin: ORIGIN }))
   expect(response.status).toBe(200)
   const mailbox = env.SETTINGS.getByName(`slack-intake:${CHANNEL}:${thread}`)
-  // Shared bounded settling (#245): a manual alarm plus the default 1s
-  // vi.waitFor window flaked under full-suite load while the receipt was
-  // still pending after a lost acknowledgement.
   await runAlarmToRest(mailbox)
-  await runInDurableObject(mailbox, async (_instance, runtime) => {
-    expect(await runtime.storage.get(`slack-intake:receipt:${eventID}`)).toMatchObject({ state: "delivered" })
-  })
+  // The runtime clears a due alarm when it starts the handler. Wait for the
+  // receipt so a handler already in flight can finish committing that event.
+  await vi.waitFor(async () => {
+    const receipt = await runInDurableObject(mailbox, (_instance, runtime) =>
+      runtime.storage.get(`slack-intake:receipt:${eventID}`))
+    expect(receipt).toMatchObject({ state: "delivered" })
+  }, { timeout: 5000 })
 }
 
 async function click(value: string, user = USER, secret = "test-secret") {

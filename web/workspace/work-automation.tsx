@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from "react"
-import { Button, FieldError, Status } from "@aboiteau/ui"
+import { Button, FieldError, LinkButton, Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
 import type { AutomationScope } from "../../src/conversation-state"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
@@ -26,7 +26,25 @@ interface Edit {
 type Action = "save" | "toggle" | "preview" | "run"
 
 const runStatus: Record<AutomationRun["status"], string> = {
-  queued: "Accepted", skipped: "Skipped", blocked: "Blocked",
+  queued: "Admission accepted", skipped: "Admission skipped", blocked: "Admission blocked",
+}
+
+const executionStatus: Record<NonNullable<AutomationRun["executionState"]>, string> = {
+  queued: "Turn queued", accepted: "Turn accepted", dispatched: "Turn starting", running: "Turn running",
+  completed: "Turn completed", failed: "Turn failed", cancelled: "Turn cancelled", unknown: "Execution state unknown",
+}
+
+function executionLabel(run: AutomationRun): string | null {
+  if (!run.executionState) return null
+  if (run.executionState === "unknown" && !run.turnHistoryPath) return "Turn history unavailable"
+  return executionStatus[run.executionState]
+}
+
+function TurnHistoryAction({ run, onViewTurn }: { run: AutomationRun; onViewTurn(turnID: string): void }) {
+  if (!run.turnID) return null
+  if (run.turnHistoryPath) return <LinkButton size="sm" variant="outline" href={run.turnHistoryPath}>View turn</LinkButton>
+  if (run.executionState === "unknown") return null
+  return <Button size="sm" variant="outline" onPress={() => onViewTurn(run.turnID ?? "")}>View turn</Button>
 }
 
 const nextRunLabel: Record<NonNullable<AutomationStatus["nextRun"]>["disposition"], string> = {
@@ -117,9 +135,10 @@ function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(tu
             <li key={run.runID} className="work-turn">
               <div className="work-turn-meta">
                 <Status>{runStatus[run.status]}</Status>
+                {executionLabel(run) && <Status>{executionLabel(run)}</Status>}
                 <span>{run.trigger === "scheduled" ? "Scheduled" : "Run now"}</span>
                 <time dateTime={new Date(run.dueAt ?? run.at).toISOString()}>{dateTime(run.dueAt ?? run.at)}</time>
-                {run.turnID && <Button size="sm" variant="outline" onPress={() => onViewTurn(run.turnID ?? "")}>View turn</Button>}
+                <TurnHistoryAction run={run} onViewTurn={onViewTurn} />
               </div>
               {run.status !== "queued" && <p className="connection-note">{reasonText(run)}</p>}
               {deliveryText(run) && <p className="connection-note">{deliveryText(run)}</p>}
@@ -212,7 +231,8 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     const { run } = await runAutomation(token, conversation, requestID)
     attempt.current = null
     acceptStatus({ ...status, runs: [run, ...status.runs.filter((item) => item.runID !== run.runID)] })
-    setNotice(run.status === "queued" ? "Run accepted. View its turn in Work." : reasonText(run))
+    read.refresh()
+    setNotice(run.status === "queued" ? "Run accepted. Turn progress will refresh in Daily Runs." : reasonText(run))
   })
 
   function clearDraftFeedback() { setPreview(null); setError("") }

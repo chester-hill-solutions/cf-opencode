@@ -129,10 +129,42 @@ describe("workspace automation Worker API", () => {
     const replay = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
     expect(first.status).toBe(200)
     expect(await replay.json()).toEqual(await first.clone().json())
-    expect(await first.json()).toMatchObject({ run: { trigger: "manual", status: "queued", localDate: null, dueAt: null } })
+    const accepted = await first.json() as { run: { turnID?: string } }
+    expect(accepted).toMatchObject({ run: { trigger: "manual", status: "queued", localDate: null, dueAt: null } })
+    const turnID = accepted.run.turnID
+    expect(turnID).toBeTruthy()
+    expect(await (await api(key, "automation")).json()).toMatchObject({ runs: [{ turnID, executionState: "queued",
+      turnHistoryPath: `/workspace/?conversation=${encodeURIComponent(key)}&turn=${turnID}` }] })
     await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
       expect((await state.storage.get<{ queue?: unknown[] }>("state"))?.queue).toHaveLength(1)
+      const current = await state.storage.get<{ turns?: { id: string; state: string; reservationID?: string }[] }>("state")
+      const at = Date.now()
+      await state.storage.put("state", { ...current, phase: "settling", turnID, sessionID: "ses_automation",
+        queue: [], budgetReservation: { reservationID: "reservation_automation", dispatched: true },
+        turnCompletion: { turnID, at, outcome: "completed" },
+        turns: current?.turns?.map((turn) => turn.id === turnID ? { ...turn, state: "running", reservationID: "reservation_automation" } : turn) })
     })
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+    expect(await (await api(key, "automation")).json()).toMatchObject({ runs: [{ turnID, executionState: "completed",
+      turnHistoryPath: `/workspace/?conversation=${encodeURIComponent(key)}&turn=${turnID}` }] })
+    const workTurnResponse = await SELF.fetch(`${origin}/api/conversations/${encodeURIComponent(key)}/turns/${encodeURIComponent(turnID ?? "")}`, { headers })
+    expect(await workTurnResponse.json()).toMatchObject({ turn: { state: "completed", accounting: { state: "held" } } })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+      const current = await state.storage.get<{ turns?: { id: string; state: string }[] }>("state")
+      await state.storage.put("state", { ...current, turnCompletion: undefined,
+        turns: current?.turns?.map((turn) => turn.id === turnID ? { ...turn, state: "unknown" } : turn) })
+    })
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+    expect(await (await api(key, "automation")).json()).toMatchObject({ runs: [{ turnID, executionState: "unknown",
+      turnHistoryPath: `/workspace/?conversation=${encodeURIComponent(key)}&turn=${turnID}` }] })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+      const current = await state.storage.get<{ turns?: { id: string; state: string }[] }>("state")
+      await state.storage.put("state", { ...current, turns: current?.turns?.filter((turn) => turn.id !== turnID) })
+    })
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+    const expired = await (await api(key, "automation")).json() as { runs: { executionState?: string; turnHistoryPath?: string }[] }
+    expect(expired.runs[0]).toMatchObject({ executionState: "unknown" })
+    expect(expired.runs[0]?.turnHistoryPath).toBeUndefined()
   })
 
   it("blocks an occurrence after scope changes and retires the rule on workspace discard", async () => {

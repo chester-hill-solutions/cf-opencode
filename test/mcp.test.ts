@@ -74,7 +74,10 @@ describe("MCP connector", () => {
     }))
     const auth = runtime({ MCP_TOKEN: "fixture-mcp-bearer" })
     const body = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
-      name: "submit", arguments: { conversation, text: "synthetic work", idempotencyKey: "link-replay" },
+      name: "submit", arguments: {
+        conversation, text: "synthetic work", idempotencyKey: "link-replay",
+        workOrder: { context: " fixture source ", acceptanceCriteria: "tests pass" },
+      },
     } }
     const first = await result((await mcpRoute(rpc(body, auth.MCP_TOKEN, {
       url: "https://harness.test/mcp?fixture=ignored",
@@ -84,7 +87,9 @@ describe("MCP connector", () => {
     const { id } = first.structuredContent.turn as { id: string }
     expect(id).toMatch(/^turn_/)
     expect(first.structuredContent).toMatchObject({
-      replayed: false, turn: { state: "queued" },
+      replayed: false, turn: {
+        state: "queued", workOrder: { goal: "synthetic work", context: "fixture source", acceptanceCriteria: "tests pass" },
+      },
       workURL: `https://harness.test/workspace/?conversation=mcp%3Alinked-work.1&turn=${id}`,
     })
     expect(JSON.parse(first.content[0]?.text ?? "null")).toEqual(first.structuredContent)

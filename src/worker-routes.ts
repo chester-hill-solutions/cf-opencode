@@ -6,7 +6,7 @@
 
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
-import { KEY_PATTERN, safeDecode } from "./conversation-key"
+import { safeDecode } from "./conversation-key"
 
 export { KEY_PATTERN, safeDecode } from "./conversation-key"
 
@@ -77,73 +77,38 @@ export function conversationStub(env: Pick<Env, "CONVERSATION">, key: string) {
   }
 }
 
-/**
- * `GET /api/conversations/:key/questions`. A read of pending questions; it
- * authenticates like the rest of the API and never starts lifecycle work.
- */
-function isQuestionsRead(parts: string[]): boolean {
-  return parts.length === 5 && parts[1] === "api" && parts[2] === "conversations" && parts[4] === "questions"
+function conversationPostPath(suffix: string[]): string | undefined {
+  const [kind, rawID, action] = suffix
+  const id = safeDecode(rawID ?? "")
+  if (!id) return undefined
+  if (kind === "questions" && suffix.length === 2) return `/questions/${encodeURIComponent(id)}`
+  if (kind === "turns" && suffix.length === 3 && action === "cancel") return `/turns/${encodeURIComponent(id)}/cancel`
+  return undefined
 }
 
-export async function questionsRoute(
+function conversationInteractionPath(method: string, suffix: string[]): string | undefined {
+  if (method === "GET" && suffix.length === 1 && suffix[0] === "questions") return "/questions"
+  return method === "POST" ? conversationPostPath(suffix) : undefined
+}
+
+export function isConversationInteractionRequest(request: Request, url: URL): boolean {
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) return false
+  return conversationInteractionPath(request.method, parts.slice(3)) !== undefined
+}
+
+/** The shared API gate authorizes the tenant and checks CSRF before this handler runs. */
+export async function conversationInteractionsRoute(
   request: Request,
-  env: Pick<Env, "API_TOKEN" | "CONVERSATION">,
-  parts: string[],
+  suffix: string[],
+  conversation: ConversationHandle,
   record: () => void,
 ): Promise<Response | undefined> {
-  if (!isQuestionsRead(parts)) return undefined
-  const denied = authorizeApiToken(request, env)
-  if (denied) return denied
-  const key = safeDecode(parts[3] ?? "")
-  if (!key || !KEY_PATTERN.test(key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
+  const path = conversationInteractionPath(request.method, suffix)
+  if (!path) return undefined
   record()
-  return conversationStub(env, key).fetch("https://conversation/questions")
-}
-
-interface PostTarget { kind: "answer" | "cancel"; key: string; id: string }
-
-function answerTarget(parts: string[]): PostTarget | undefined {
-  if (parts.length !== 6 || parts[1] !== "api" || parts[2] !== "conversations" || parts[4] !== "questions") {
-    return undefined
-  }
-  const key = safeDecode(parts[3] ?? "")
-  const id = safeDecode(parts[5] ?? "")
-  return key && id ? { kind: "answer", key, id } : undefined
-}
-
-function cancelTarget(parts: string[]): PostTarget | undefined {
-  if (parts.length !== 7 || parts[1] !== "api" || parts[2] !== "conversations" ||
-    parts[4] !== "turns" || parts[6] !== "cancel") return undefined
-  const key = safeDecode(parts[3] ?? "")
-  const id = safeDecode(parts[5] ?? "")
-  return key && id ? { kind: "cancel", key, id } : undefined
-}
-
-function postTarget(parts: string[]): PostTarget | undefined {
-  return answerTarget(parts) ?? cancelTarget(parts)
-}
-
-/**
- * `POST /api/conversations/:key/questions/:id` answers one pending permission
- * or form question. The conversation decides first-answer-wins; this only
- * forwards with the same authentication as the rest of the API.
- */
-export async function postRoute(
-  request: Request,
-  env: Pick<Env, "API_TOKEN" | "CONVERSATION">,
-  parts: string[],
-  record: () => void,
-): Promise<Response | undefined> {
-  const target = postTarget(parts)
-  if (!target) return undefined
-  const denied = authorizeApiToken(request, env)
-  if (denied) return denied
-  if (!KEY_PATTERN.test(target.key)) return Response.json({ error: "invalid conversation key" }, { status: 400 })
-  record()
-  const path = target.kind === "answer"
-    ? `/questions/${encodeURIComponent(target.id)}`
-    : `/turns/${encodeURIComponent(target.id)}/cancel`
-  return conversationStub(env, target.key).fetch(`https://conversation${path}`, {
+  if (request.method === "GET") return conversation.fetch(`https://conversation${path}`)
+  return conversation.fetch(`https://conversation${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: await request.text(),

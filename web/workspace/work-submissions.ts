@@ -1,5 +1,6 @@
 import { KEY_PATTERN } from "../../src/conversation-key"
 import { TURN_KEY_WINDOW_MS } from "../../src/turns"
+import type { WorkOrderDetails } from "../../src/work-order"
 
 const STORAGE_PREFIX = "aboiteau.work.submissions."
 const MAX_SAVED_SUBMISSIONS = 20
@@ -32,8 +33,10 @@ export async function workSubmissionScope(token: string): Promise<string | null>
   }
 }
 
-export function workPromptFingerprint(key: string, text: string): Promise<string> {
-  return fingerprint(["queued prompt", key, text])
+export function workPromptFingerprint(key: string, text: string, workOrder?: WorkOrderDetails): Promise<string> {
+  const parts = ["queued prompt", key, text]
+  if (workOrder) parts.push(workOrder.context ?? "", workOrder.constraints ?? "", workOrder.acceptanceCriteria ?? "")
+  return fingerprint(parts)
 }
 
 export function submissionCanReplay(entry: WorkSubmission, now = Date.now()): entry is PendingSubmission {
