@@ -1555,13 +1555,25 @@ the fixture receipt in Work.
 
 The first real candidate is the public RatchetStrap revision `8ba656a` and
 tree `74fd396`. Source preflight verified the committed manifest and
-lockfile and identified 47 dependencies for the Linux checker. A frozen
-offline trial against its exact committed bytes with a
-fresh Bun 1.4.4 cache stopped on missing packages and left both inputs
-unchanged. The candidate still needs an approved cache for the Linux checker
-and a successful native install before a project setup pass can be recorded.
+lockfile and identified 47 dependencies for the Linux checker. An empty-cache
+trial stopped on missing packages and left both inputs unchanged. The
+RatchetStrap qualification workflow warms and seals the public dependencies in
+a clean Linux builder and hands the cache to a fresh checker with networking
+disabled. It retains the qualification and checker evidence. The project
+cache, package archives, and raw build output stay in the runner.
+
+Public registry metadata for all 47 Linux entries matched the committed
+integrity values and totaled about 290 MiB unpacked. The checker allows a
+sealed cache up to 384 MiB within its 1 GiB disposable workspace.
+[Bun cache pack format](https://bun.com/docs/pm/cli/pm).
+
+A successful native run establishes dependency installation for this revision,
+tree, and checker. Work still needs a collector that authenticates a
+project-specific receipt and displays current and historical runs for the
+matching profile.
 [Pinned manifest](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/package.json) ·
-[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock).
+[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock) ·
+[Native qualification workflow](../.github/workflows/ratchet-setup-qualification.yml).
 
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**

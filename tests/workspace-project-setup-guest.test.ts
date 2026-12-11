@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { executeProjectSetup, type GuestSpawn } from "../runtime/project-setup/bootstrap"
@@ -33,6 +33,7 @@ test("guest accepts a bounded frame, invokes pinned offline commands, and emits 
       expect(args).toContain("--ignore-scripts")
       return {
         exited: (async () => {
+          await expect(access(join(workspace, "cache/project-cache.pack"))).rejects.toMatchObject({ code: "ENOENT" })
           const packagePath = join(workspace, "project/node_modules/setup-test")
           await mkdir(packagePath, { recursive: true })
           await writeFile(join(packagePath, "package.json"), JSON.stringify({ name: "setup-test", version: "1.0.0" }))

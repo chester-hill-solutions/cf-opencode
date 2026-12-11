@@ -2,10 +2,9 @@ import { createHash } from "node:crypto"
 import { lstat, mkdir, open, readFile, rm, writeFile } from "node:fs/promises"
 import { createReadStream } from "node:fs"
 import { join } from "node:path"
-import { parseWorkspaceProjectSetupProfile, workspaceProjectSetupInputs } from "../../src/workspace-project-setup"
+import { parseWorkspaceProjectSetupProfile, WORKSPACE_PROJECT_SETUP_LIMITS, workspaceProjectSetupInputs } from "../../src/workspace-project-setup"
 
 const MAX_HEADER_BYTES = 1024 * 1024
-const MAX_CACHE_BYTES = 256 * 1024 * 1024
 const PINNED_BUN_VERSION = "1.4.5"
 const BUN = "/usr/local/bin/bun"
 const PRIVATE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -19,12 +18,6 @@ type FrameReader = AsyncIterator<Uint8Array>
 
 function fail(reason: string): never { throw new Error(reason) }
 
-function profileCache(profile: ProjectSetupProfile): { bytes: number; sha256: string } {
-  const { bytes, sha256 } = profile.cache
-  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_CACHE_BYTES || !/^[a-f0-9]{64}$/.test(sha256)) fail("invalid cache metadata")
-  return { bytes, sha256 }
-}
-
 function parseHeader(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail("invalid frame header")
   const record = value as Record<string, unknown>
@@ -33,8 +26,7 @@ function parseHeader(value: unknown) {
   }
   const profile = parseWorkspaceProjectSetupProfile(record.profile)
   const inputs = workspaceProjectSetupInputs(profile, record.manifest, record.lockfile)
-  if (!Array.isArray(inputs.packages) || inputs.packages.length > 256) return fail("invalid project inputs")
-  return { profile, packages: inputs.packages, manifest: record.manifest, lockfile: record.lockfile, cache: profileCache(profile) }
+  return { profile, packages: inputs.packages, manifest: record.manifest, lockfile: record.lockfile, cache: profile.cache }
 }
 
 async function writeAll(file: Awaited<ReturnType<typeof open>>, bytes: Uint8Array): Promise<void> {
@@ -98,7 +90,7 @@ async function stageCache(header: Header, paths: GuestPaths, reader: FrameReader
     }
     await pack.close()
     if (cacheBytes !== header.cache.bytes || cacheHash.digest("hex") !== header.cache.sha256) fail("cache digest mismatch")
-    if (await fileDigest(paths.pack, MAX_CACHE_BYTES) !== header.cache.sha256) fail("staged cache digest mismatch")
+    if (await fileDigest(paths.pack, WORKSPACE_PROJECT_SETUP_LIMITS.cacheBytes) !== header.cache.sha256) fail("staged cache digest mismatch")
   } catch (error) {
     await pack.close().catch(() => {})
     throw error
@@ -147,6 +139,7 @@ async function runBun(paths: GuestPaths, options: GuestOptions): Promise<boolean
     cwd: paths.root, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
   })
   if (await unpack.exited !== 0) return false
+  await rm(paths.pack)
   const install = spawn([executable, "install", "--offline", "--frozen-lockfile", "--ignore-scripts", "--no-env-file", config], {
     cwd: paths.root, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
   })

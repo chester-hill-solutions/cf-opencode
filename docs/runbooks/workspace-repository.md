@@ -463,6 +463,37 @@ output directory when retrying. The live checkout's dependencies, build,
 tests, and authenticated Work reporting remain separate verification steps
 for this profile.
 
+### Repeat the RatchetStrap qualification
+
+The **RatchetStrap offline setup qualification** workflow runs on Linux
+amd64. Its public source checkout is pinned to commit
+`8ba656a6aa6f951838437f57bacb4fea80a3c9a3`. The builder stages that
+commit's root manifest and lockfile and downloads its dependencies from the
+public npm registry. It seals a fresh Bun cache and passes its size and digest
+to the disposable checker. The checker verifies the artifact and installs
+with networking disabled. Both stages skip lifecycle hooks.
+[Bun install integrity and offline options](https://bun.com/docs/pm/cli/install).
+
+On Linux amd64 with Bun 1.4.5, build the checker from the Aboiteau checkout
+as above. Use a clean RatchetStrap clone at the pinned revision with no
+`node_modules` directory.
+
+```sh
+RATCHET_SOURCE=/path/to/ratchet-strap \
+PROJECT_SETUP_IMAGE_ID="$(docker image inspect --format '{{.Id}}' aboiteau-project-setup)" \
+RATCHET_EVIDENCE_OUT=/path/to/new-private-evidence \
+  bun --no-env-file scripts/qualify-ratchet-setup.ts
+```
+
+Read `qualification.json` for the completed stage and outcome.
+`checker/evidence.json` records what the disposable checker observed when
+it started. In CI, report a verified install only after the job and both
+results pass and the checker confirms cleanup. Expect 47 locked Linux
+dependencies for this revision. If a stage fails, review the stage outcome
+before retrying. On an interrupted local run, keep the private output and
+reconcile the owned container as described above. The workflow uploads the
+two evidence files and discards the cache and package files with the runner.
+
 ## Sync a published working branch
 
 Open **Review workspace** on a bound checkout. **Manual Sync** is the default.
