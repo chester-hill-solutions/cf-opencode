@@ -91,9 +91,40 @@ async function interceptWork(context: BrowserContext, initial: Viewer = "signed-
 const claimButton = (page: Page) => page.getByRole("button", { name: "Claim Work result", exact: true })
 const workReply = (page: Page) => page.locator("pre[aria-label='Work reply']")
 
-async function signUpAndReturn(page: Page, fixture: Awaited<ReturnType<typeof interceptWork>>) {
+async function verifySignUpLayout(page: Page, width: number) {
+  const submit = page.getByRole("button", { name: "Create account", exact: true })
+  const form = page.locator("form").filter({ has: submit })
+  await form.waitFor()
+  const columns = await form.evaluate(element => {
+    const frame = element.getBoundingClientRect()
+    const controls = [...element.querySelectorAll("input, button[type=submit]")].map(control => control.getBoundingClientRect())
+    return {
+      count: controls.length,
+      stacked: controls.every((control, index) => index === 0 || control.top >= (controls[index - 1]?.bottom ?? Infinity)),
+      fits: controls.every(control => control.width >= 220 && control.height >= 44 &&
+        Math.abs(control.left - frame.left) < 2 && Math.abs(control.right - frame.right) < 2),
+      noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+    }
+  })
+  assert.deepEqual(columns, { count: 5, stacked: true, fits: true, noOverflow: true })
+  assert(await form.getByText("At least 12 characters.", { exact: true }).isVisible())
+  assert(await page.getByRole("button", { name: "Sign in instead", exact: true }).isVisible())
+  if (Bun.env.WORK_CLAIM_SCREENSHOTS) {
+    await page.screenshot({ animations: "disabled", fullPage: true, path: resolve(Bun.env.WORK_CLAIM_SCREENSHOTS, `work-result-sign-up-${width}.png`) })
+  }
+  const [first, ...following] = await form.locator("input, button[type=submit]").all()
+  assert(first)
+  await first.focus()
+  for (const control of following) {
+    await page.keyboard.press("Tab")
+    assert(await control.evaluate(element => document.activeElement === element))
+  }
+}
+
+async function signUpAndReturn(page: Page, fixture: Awaited<ReturnType<typeof interceptWork>>, width: number) {
   await page.goto(opener)
   await page.getByText(/reopen your original Work result link/).waitFor()
+  await verifySignUpLayout(page, width)
   await page.getByLabel("Email", { exact: true }).fill("fixture-claim@example.invalid")
   await page.getByLabel("Password", { exact: true }).fill("synthetic-password-only")
   await page.getByLabel("Confirm password", { exact: true }).fill("synthetic-password-only")
@@ -168,15 +199,15 @@ async function claimAndReopen(page: Page, fixture: Awaited<ReturnType<typeof int
   assert.equal(fixture.calls.filter(path => path === `POST ${claimPath}`).length, 2)
 }
 
-async function verifyClaim(browser: Browser, width: number) {
-  const context = await browser.newContext({ viewport: { width, height: 800 }, serviceWorkers: "block" })
+async function verifyClaim(browser: Browser, width: number, height = 800) {
+  const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: "block" })
   try {
     const fixture = await interceptWork(context)
     const page = await context.newPage()
     page.setDefaultTimeout(6000)
     const errors: string[] = []
     page.on("pageerror", error => errors.push(error.message))
-    await signUpAndReturn(page, fixture)
+    await signUpAndReturn(page, fixture, width)
     await claimAndReopen(page, fixture, width)
     assert.deepEqual(errors, [])
     console.log(`PASS Work result claim at ${width}px`)
@@ -223,6 +254,7 @@ async function verifyExpiryAfterPreview(browser: Browser) {
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) })
 try {
   await verifyClaim(browser, 390)
+  await verifyClaim(browser, 913, 1161)
   await verifyClaim(browser, 1240)
   await verifyUnavailable(browser)
   await verifyExpiryAfterPreview(browser)

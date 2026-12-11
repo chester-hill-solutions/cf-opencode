@@ -165,6 +165,12 @@ destination cannot expose a transfer. Repeating an accepted transfer returns
 the same record. Revocation closes access through Aboiteau. Test a new account
 claiming an older run while other legacy history stays in the original scope.
 
+Review the signed-out claim screen before entering credentials at 390, 913,
+and 1240 CSS pixels. Check the verification instructions, full-width fields,
+password hint, and sign-in link. CI captures each screen and checks the stacked
+controls, keyboard order, and return from email verification in
+[`smoke-work-run-claim.ts`](../../scripts/smoke-work-run-claim.ts).
+
 After transfer, qualify **Share** with one named, verified recipient. Show
 the owner the selected result and audience before granting access. Verify
 that the recipient can read the confirmed snapshot and that revocation closes
