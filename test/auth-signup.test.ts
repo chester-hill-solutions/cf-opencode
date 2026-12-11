@@ -225,6 +225,22 @@ async function expiredVerificationToken(email: string, userID: string): Promise<
 }
 
 describe("AUTH-2 signup and verification", () => {
+  it("returns a controlled unavailable response for missing auth prerequisites", async () => {
+    const cases: Array<[string, Partial<Env>]> = [
+      ["missing-database@test.invalid", { TENANCY: undefined }],
+      ["missing-secret@test.invalid", { BETTER_AUTH_SECRET: undefined }],
+      ["short-secret@test.invalid", { BETTER_AUTH_SECRET: "too-short" }],
+      ["invalid-origin@test.invalid", { APP_ORIGIN: "not-an-origin" }],
+    ]
+    for (const [email, overrides] of cases) {
+      const response = await signUp(email, mailbox(), overrides)
+      expect(response.status).toBe(503)
+      expect(await response.json()).toEqual({ error: "authentication is temporarily unavailable" })
+      const row = await db().prepare('SELECT id FROM "user" WHERE email = ?1').bind(email).first()
+      expect(row).toBeNull()
+    }
+  })
+
   it("signs up pending with no session and provisions one tenant and default agent", async () => {
     const email = "pending@test.invalid"
     const box = mailbox()

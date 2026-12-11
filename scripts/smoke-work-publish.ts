@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Download, type Page, type Route } from "playwright"
+import { agentKeyPrefix, conversationKey } from "../src/tenancy"
 import { workspaceOfflineSetupEvidence } from "../src/workspace-offline-setup-report"
 import { workspacePatchFilename, workspacePatchHeader } from "../src/workspace-patch"
 import type { PublicationReceipt } from "../src/workspace-publication-contract"
@@ -16,7 +17,10 @@ import type { PublicationAttempt } from "../web/workspace/work-publication-data"
 const origin = "https://workspace.invalid"
 const csrfToken = "synthetic-review-csrf"
 const user = { id: "review-fixture-user", email: "reviewer@example.invalid" }
-const conversation = "work-review-fixture"
+const agent = { tenantID: "review-fixture-tenant", agentID: "review-fixture-agent" }
+const conversation = conversationKey(agent, "work-review-fixture")
+const conversationPath = `/api/conversations/${encodeURIComponent(conversation)}`
+const freshRequest = "Retain this synthetic request in the signed-in Work scope."
 const publicDirectory = resolve(import.meta.dir, "../public")
 const bindingID = "9a1bb035-a03e-458c-a448-06d46e030f82"
 const combination = { repository: "https://github.com/example/review-fixture", baseBranch: "main", workingBranch: "aboiteau/review" }
@@ -85,11 +89,12 @@ function fixture() {
   function authenticate(route: Route, path: string) {
     const request = route.request()
     assert.equal(request.headers().authorization, undefined)
-    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken } })
+    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent } })
     if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], csrfToken)
     if (path === "/api/usage") return route.fulfill({ json: { date: "2026-11-24", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 } })
     if (path === "/api/conversations") return route.fulfill({ json: { conversations: [{ key: conversation, lastSeenAt: 1 }] } })
     const key = decodeURIComponent(path.split("/")[3] ?? "")
+    if (path.startsWith("/api/conversations/")) assert(key.startsWith(agentKeyPrefix(agent)), "Work used a conversation outside its session binding.")
     return conversationRoute(route, path, key)
   }
 
@@ -99,7 +104,13 @@ function fixture() {
     if (path.endsWith("/workspace/sync")) return route.fulfill({ json: { mode: "manual", syncedAt: null, result: null } })
     if (path.endsWith("/workspace/publish")) return publish(route)
     if (path.endsWith("/workspace/repository")) return bind(route, key)
-    if (path.endsWith("/messages")) workRequests.push(key)
+    if (path.endsWith("/messages")) {
+      const request = route.request()
+      assert.equal(request.method(), "POST")
+      assert.equal(request.postDataJSON().text, freshRequest)
+      workRequests.push(key)
+      return route.fulfill({ status: 202, json: { turn: { id: "fixture-scoped-turn", state: "queued" } } })
+    }
     return route.fulfill({ status: 404, json: { error: "Fixture endpoint unavailable." } })
   }
 
@@ -167,6 +178,20 @@ async function newBinding(page: Page, set: Fixture) {
   assert.deepEqual(set.bindings, [combination])
   assert.equal(set.workRequests.length, 0, "Binding must not send work.")
   assert(await button(page, "Send request").isEnabled())
+}
+
+async function startsScopedWork(page: Page, set: Fixture) {
+  await button(page, "New conversation").press("Enter")
+  await page.getByRole("textbox", { name: "Request (required)", exact: true }).fill(freshRequest)
+  assert.deepEqual(set.workRequests, [])
+  await button(page, "Send request").click()
+  await page.getByText("Request accepted.", { exact: true }).waitFor()
+  assert.equal(set.workRequests.length, 1)
+  const [key] = set.workRequests
+  const prefix = agentKeyPrefix(agent)
+  assert(key.startsWith(prefix))
+  assert.match(key.slice(prefix.length), /^work-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(key, conversation)
 }
 
 async function readLostCompletion(page: Page, set: Fixture) {
@@ -311,7 +336,7 @@ async function assertHandoffEvidence(page: Page) {
 
 async function downloadsExactReviewHandoff(page: Page, set: Fixture) {
   const f = reviewSummaryFixture()
-  await page.route(`**/api/conversations/${conversation}/**`, f.intercept)
+  await page.route(`**${conversationPath}/**`, f.intercept)
   await openReview(page)
   const turn = page.getByRole("combobox", { name: "Work turn" })
   await turn.selectOption(f.turnID)
@@ -346,7 +371,7 @@ async function downloadsExactReviewHandoff(page: Page, set: Fixture) {
 async function cancelsObsoleteReviewDownloads(page: Page, set: Fixture) {
   const f = reviewSummaryFixture(), downloads: Download[] = []
   page.on("download", download => downloads.push(download))
-  await page.route(`**/api/conversations/${conversation}/**`, f.intercept)
+  await page.route(`**${conversationPath}/**`, f.intercept)
   await openReview(page)
   const turn = page.getByRole("combobox", { name: "Work turn" })
   const summaryButton = button(page, "Download review summary")
@@ -412,6 +437,7 @@ const browser = await chromium.launch({
 })
 try {
   await scenario(browser, newBinding)
+  await scenario(browser, startsScopedWork)
   await scenario(browser, recoverPublication)
   await scenario(browser, readLostCompletion)
   await scenario(browser, staleAndRefRecreation)

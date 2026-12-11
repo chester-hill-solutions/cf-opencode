@@ -12,7 +12,8 @@ import {
 } from "@aboiteau/ui"
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
-import { signOut, useSession } from "../shared/session"
+import { signOut, useSession, type SessionState } from "../shared/session"
+import { conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
 import { readWorkTurnLink } from "../../src/work-turn-link"
 import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
@@ -208,11 +209,13 @@ function ConversationList({
   filter,
   onFilter,
   onOpen,
+  onCreate,
 }: {
   conversations: Conversation[]
   filter: string
   onFilter(value: string): void
   onOpen(key: string, fresh: boolean, target: Element): void
+  onCreate(target: Element): void
 }) {
   if (!conversations.length) {
     return (
@@ -221,7 +224,7 @@ function ConversationList({
         <p>Start a conversation here. Slack and API conversations also appear here.</p>
         <Button
           variant="outline"
-          onPress={(event) => onOpen(`work-${crypto.randomUUID()}`, true, pressTarget(event))}
+          onPress={(event) => onCreate(pressTarget(event))}
         >
           Start a conversation
         </Button>
@@ -276,12 +279,14 @@ function ConversationsSection({
   filter,
   onFilter,
   onOpen,
+  onCreate,
 }: {
   data: Overview
   conversations: Conversation[] | null
   filter: string
   onFilter(value: string): void
   onOpen(key: string, fresh: boolean, target: Element): void
+  onCreate(target: Element): void
 }) {
   return (
     <section className="overview-section" aria-labelledby="conversations-heading">
@@ -302,10 +307,23 @@ function ConversationsSection({
           filter={filter}
           onFilter={onFilter}
           onOpen={onOpen}
+          onCreate={onCreate}
         />
       ) : null}
     </section>
   )
+}
+
+function agentForSession(session: SessionState): AgentRef | undefined {
+  const binding = session.status === "signed-in" ? session.session.binding : null
+  if (!binding || typeof binding !== "object") return undefined
+  const agent = binding as AgentRef
+  return validAgentRef(agent) ? agent : undefined
+}
+
+function openNewSessionConversation(session: SessionState, target: Element, open: (key: string, fresh: boolean, target: Element) => void) {
+  const agent = agentForSession(session)
+  if (agent) open(conversationKey(agent, `work-${crypto.randomUUID()}`), true, target)
 }
 
 export function WorkspaceApp() {
@@ -367,6 +385,9 @@ export function WorkspaceApp() {
     opener.current = target instanceof HTMLElement ? target : null
     select({ key, fresh })
   }
+
+  const startConversation = (target: Element) =>
+    openNewSessionConversation(session, target, openConversation)
 
   function closeConversation() {
     select(null)
@@ -453,7 +474,7 @@ export function WorkspaceApp() {
         )}
         {connected && data && !bothFailed && (
           <div className="work-actions">
-            <Button onPress={(event) => openConversation(`work-${crypto.randomUUID()}`, true, pressTarget(event))}>
+            <Button onPress={(event) => startConversation(pressTarget(event))}>
               New conversation
             </Button>
             <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
@@ -480,6 +501,7 @@ export function WorkspaceApp() {
               filter={filter}
               onFilter={setFilter}
               onOpen={openConversation}
+              onCreate={startConversation}
             />
             <UsageSection data={data} />
           </>

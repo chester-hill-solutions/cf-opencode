@@ -3,9 +3,10 @@
  *
  * The browser needs two non-secret facts before it renders a sign-in form:
  * whether Slack sign-in is configured, and whether account creation is open.
- * This route answers only those booleans. It never mints OAuth state, reads a
- * secret, or echoes a client id, redirect URI or any other configuration value.
+ * This route answers only those booleans. It never mints OAuth state or echoes
+ * a client id, redirect URI, secret or any other configuration value.
  */
+import { trustedAuthOrigins } from "./auth"
 export const AUTH_CONFIG_PATH = "/api/auth/config"
 
 /**
@@ -16,6 +17,10 @@ export type AuthConfigEnv = {
   SLACK_CLIENT_ID?: string
   SLACK_REDIRECT_URI?: string
   SIGNUP_ENABLED?: string
+  TENANCY?: unknown
+  BETTER_AUTH_SECRET?: string
+  APP_ORIGIN?: string
+  APP_TRUSTED_ORIGINS?: string
 }
 
 export interface AuthConfig {
@@ -27,9 +32,17 @@ export interface AuthConfig {
 
 /** Non-secret configuration answer; presence only, never the values. */
 export function authConfig(env: AuthConfigEnv): AuthConfig {
+  let authReady = Boolean(env.TENANCY && env.APP_ORIGIN && env.BETTER_AUTH_SECRET && env.BETTER_AUTH_SECRET.length >= 32)
+  if (authReady) {
+    try {
+      trustedAuthOrigins(env)
+    } catch {
+      authReady = false
+    }
+  }
   return {
     slack: Boolean(env.SLACK_CLIENT_ID?.trim() && env.SLACK_REDIRECT_URI?.trim()),
-    signup: env.SIGNUP_ENABLED !== "false",
+    signup: env.SIGNUP_ENABLED !== "false" && authReady,
   }
 }
 

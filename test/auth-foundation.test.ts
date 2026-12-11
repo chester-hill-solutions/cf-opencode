@@ -25,7 +25,8 @@ import {
 import { authRoute } from "../src/auth-routes"
 import worker from "../src/index"
 import type { Env } from "../src/env"
-import { conversationKey } from "../src/tenancy"
+import { agentKeyPrefix, conversationKey } from "../src/tenancy"
+import { agentSettingsName } from "../src/vault"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
 
 const AUTH_SECRET = "auth-foundation-test-secret-0123456789abcdef"
@@ -412,6 +413,62 @@ describe("AUTH-1 foundation", () => {
     expect(anonymous.status).toBe(401)
     expect(forwarded).toHaveLength(1)
     expect(providerCalls).toBe(0)
+  })
+
+  it("fences signed-in Work reads and writes to its verified default agent while preserving operator access", async () => {
+    const bound = await boundSession()
+    const owned = { tenantID: bound.tenantID, agentID: bound.agentID }
+    const key = conversationKey(owned, "owned-work"), legacy = `legacy-${crypto.randomUUID()}`
+    const sibling = conversationKey({ ...owned, agentID: "different-agent" }, "own-tenant")
+    const stranger = conversationKey({ tenantID: "other-tenant", agentID: "agent-other" }, "unrelated")
+    const registry = [legacy, key, sibling, stranger].map(key => ({ key, lastSeenAt: 11 }))
+    const lookups: string[] = [], registries: string[] = [], usage: string[] = []
+    const testEnv = authEnv({
+      CONVERSATION: {
+        getByName(name: string) { lookups.push(name); return { fetch: async () => Response.json({ key: name }) } },
+      } as unknown as Env["CONVERSATION"],
+      SETTINGS: {
+        getByName(name: string) { return { async fetch(input: Request | string | URL, init?: RequestInit) {
+          const url = new URL(input instanceof Request ? input.url : String(input))
+          if (name === "global" && url.pathname === "/conversations" && init?.method === "GET") {
+            registries.push(url.searchParams.get("agentPrefix") ?? "unscoped")
+            return Response.json({ conversations: registry })
+          }
+          if (url.pathname === "/usage/today") { usage.push(name); return Response.json({ calls: 2 }) }
+          if (url.pathname === "/get") return Response.json({ dailyBudgetUSD: name === "global" ? 900 : 4 })
+          return env.SETTINGS.getByName(name).fetch(input, init)
+        } } },
+      } as unknown as Env["SETTINGS"],
+    })
+    const ctx = { waitUntil() {} } as unknown as ExecutionContext
+    const csrf = await sessionCSRFToken(AUTH_SECRET, bound.sessionID)
+    const send = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`${ORIGIN}${path}`, {
+      ...init, headers: { cookie: bound.cookie, origin: ORIGIN, "x-csrf-token": csrf, ...(init.headers as Record<string, string> | undefined) },
+    }), testEnv, ctx)
+    const conversation = (name: string) => `/api/conversations/${encodeURIComponent(name)}`
+    expect(await (await send(conversation(key))).json()).toEqual({ key })
+    const protectedPaths = [conversation(legacy), conversation(sibling), conversation(stranger), `${conversation(key)}/debug/providers`,
+      "/api/settings", "/api/metrics", "/api/leases", "/api/onboarding/status"]
+    for (const path of protectedPaths) expect((await send(path)).status).toBe(403)
+    expect((await send(`${conversation(legacy)}/messages`, { method: "POST", body: JSON.stringify({ text: "Test" }) })).status).toBe(403)
+    expect(lookups).toEqual([key])
+    expect(await (await send("/api/conversations")).json()).toEqual({ conversations: [registry[1]] })
+    expect(registries).toEqual([agentKeyPrefix(owned)])
+    expect(await (await send("/api/usage")).json()).toEqual({ calls: 2, budgetUSD: 4 })
+    expect(usage).toEqual([agentSettingsName(owned)])
+
+    const write = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Test", nativeCheckGrant: {} }) })
+    expect(write.status).toBe(403)
+    const work = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Ordinary owned Work" }) })
+    expect(await work.json()).toEqual({ key })
+    const operatorHeaders = { authorization: "Bearer test-token" }
+    expect(await (await send(conversation(legacy), { headers: operatorHeaders })).json()).toEqual({ key: legacy })
+    expect(await (await send("/api/conversations", { headers: operatorHeaders })).json()).toEqual({ conversations: registry })
+    expect(await (await send("/api/usage", { headers: operatorHeaders })).json()).toEqual({ calls: 2, budgetUSD: 900 })
+
+    await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(bound.userID).run()
+    expect((await send(conversation(key))).status).toBe(403)
+    expect((await send("/api/conversations")).status).toBe(403)
   })
 
   it("enforces the 8h absolute and 30m idle windows", () => {

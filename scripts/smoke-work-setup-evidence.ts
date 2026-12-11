@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page } from "playwright"
+import { conversationKey } from "../src/tenancy"
 import {
   WORKSPACE_OFFLINE_SETUP_ARGV, workspaceOfflineSetupFixtureFiles, workspaceOfflineSetupInputs,
 } from "../src/workspace-offline-setup"
@@ -12,7 +13,8 @@ import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 // Run after building the UI. All requests use a synthetic signed-in fixture.
 const origin = "https://setup-evidence.invalid"
 const publicDirectory = resolve(import.meta.dir, "../public")
-const conversation = "fixture-setup-review"
+const agent = { tenantID: "setup-fixture-tenant", agentID: "setup-fixture-agent" }
+const conversation = conversationKey(agent, "fixture-setup-review")
 const binding: WorkspaceRepositoryReceipt = { schemaVersion: 1, status: "bound", bindingID: "9a1bb035-a03e-458c-a448-06d46e030f82",
   repository: "https://github.com/chester-hill-solutions/ratchet-strap", baseBranch: "main", workingBranch: "work/setup", baseCommit: "a".repeat(40) }
 const commit = "8ba656a6aa6f951838437f57bacb4fea80a3c9a3", tree = "74fd3962c4efbc8a117cfeeb4fd5be0bb1a23c69", newCommit = "d".repeat(40)
@@ -46,11 +48,11 @@ const work = {
   phase: "idle", activeTurnID: null, queueDepth: 0, settlementBlocked: false, checkpointAt: null, sessionID: "fixture-runtime",
   slackConnected: false, pendingApprovals: 0, turns: [],
 }
-const conversationPath = `/api/conversations/${conversation}`
+const conversationPath = `/api/conversations/${encodeURIComponent(conversation)}`
 const reviewPath = `${conversationPath}/workspace/review`
 const apiResponses = new Map<string, unknown>([
   ["/api/session", { user: { id: "fixture-reviewer", email: "fixture@example.invalid" },
-    session: { id: "fixture-session" }, csrfToken: "fixture-csrf", binding: null }],
+    session: { id: "fixture-session" }, csrfToken: "fixture-csrf", binding: agent }],
   ["/api/usage", { date: "2026-12-11", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 }],
   ["/api/conversations", { conversations: [{ key: conversation, lastSeenAt: date }] }],
   [`${conversationPath}/turns`, work],
