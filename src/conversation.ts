@@ -42,7 +42,7 @@ import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
 import { workspaceCheckDispatcherServices } from "./conversation/workspace-check-registration"
-import { isWorkspaceCheckPath, slackWorkspaceReviewCommands, workspaceCheckRequest, workspaceReviewChecks } from "./conversation/workspace-review"
+import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks, WORKSPACE_REVIEW_RESTORE_PATH } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
 import type { Env } from "./env"
@@ -710,9 +710,11 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/workspace/sync") return this.workspaceSync.fetch(request)
     if (url.pathname === "/workspace/automation" || url.pathname === "/workspace/automation/run") return this.automations.fetch(request)
     if (url.pathname === "/providers/repair") return this.providerRepair.fetch(request)
-    if (/^\/workspace\/check-collector(?:\/|$)/.test(url.pathname)) return this.checkDispatcher.fetch(request)
-    if (isWorkspaceCheckPath(url.pathname)) return workspaceCheckRequest(request, this.store, this.workspaceChecks, this.checkDispatcher)
+    if (url.pathname === WORKSPACE_REVIEW_RESTORE_PATH) return restoreWorkspaceReview(request, {
+      store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
+      admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) })
     if (url.pathname === "/message") return this.messagePipeline.handle((await request.json()) as MessageRequest)
+    if (url.pathname === "/message/replay") return this.messagePipeline.replay((await request.json()) as MessageRequest)
     if (url.pathname === "/slack") {
       const input = await request.json() as SlackEventRequest
       if (await this.workspaceLifecycle.hasPending() && !/^\s*(?:<@[^>]+>\s*)?!workspace(?:\s|$)/i.test(input.event.text ?? "")) {
@@ -824,9 +826,7 @@ export class Conversation extends DurableObject<Env> {
       ).catch((error) => ({ error: errorMessage(error) }))
       return Response.json({ messages })
     }
-    if (url.pathname === "/debug/providers" && request.method === "GET") {
-      return this.providerOnboarding.debugProviders()
-    }
+    if (url.pathname === "/debug/providers" && request.method === "GET") return this.providerOnboarding.debugProviders()
     if (url.pathname === "/debug/snapshot/invalidate" && request.method === "POST") {
       // Ops/test seam: poison the handle so the next start falls back to image + R2.
       const existing = await this.ctx.storage.get<ContainerSnapshot>("snapshot")

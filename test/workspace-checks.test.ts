@@ -340,6 +340,58 @@ describe("immutable workspace check exports", () => {
     })
   })
 
+  it("keeps cold Review passive and restores the selected binding only on explicit action", async () => {
+    const key = "checks-review-restore"
+    const url = `https://harness.test/api/conversations/${key}/workspace/review/restore`
+    expect((await SELF.fetch(url, { method: "POST", body: "{}" })).status).toBe(401)
+    expect((await SELF.fetch(url, { headers: API })).status).toBe(405)
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const f = await fixture(instance, state)
+      expect((await create(instance, f.request)).status).toBe(201)
+      runtimeCache(instance).invalidate()
+      let prepares = 0
+      const review = () => instance.fetch(new Request("https://conversation/workspace/review"))
+      const restore = (bindingID: string) => instance.fetch(new Request("https://conversation/workspace/review/restore", {
+        method: "POST", body: JSON.stringify({ bindingID }),
+      }))
+      internal(instance).ensureReadyOwned = async () => {
+        prepares++
+        if (prepares === 1) throw new Error("synthetic restore failure")
+        const port = instance.transport?.(4000)
+        if (!port) throw new Error("Expected the synthetic transport")
+        runtimeCache(instance).markVerified(port, "test-restored-generation", true)
+        return port
+      }
+      expect(await (await review()).json()).toMatchObject({ head: null, restore: "no_checkpoint" })
+      expect(await (await restore(f.binding.bindingID)).json()).toMatchObject({ code: "WORKSPACE_REVIEW_NO_CHECKPOINT" })
+      await f.store.patch({ checkpointKey: "recorded-workspace-checkpoint" })
+      expect(await (await review()).json()).toMatchObject({
+        head: null, restore: "available", checks: [{ requestID: f.request.requestID, comparison: "unknown" }],
+      })
+      expect(await (await restore(crypto.randomUUID())).json()).toMatchObject({ code: "WORKSPACE_REVIEW_BINDING_CHANGED" })
+      await f.store.patch({ phase: "running" })
+      expect(await (await restore(f.binding.bindingID)).json()).toMatchObject({ code: "WORKSPACE_REVIEW_BUSY" })
+      await f.store.patch({ phase: "idle" })
+      expect(prepares).toBe(0)
+
+      expect(await (await restore(f.binding.bindingID)).json()).toMatchObject({ code: "WORKSPACE_REVIEW_RESTORE_FAILED" })
+      const [first, retry] = await Promise.all([restore(f.binding.bindingID), restore(f.binding.bindingID)])
+      for (const response of [first, retry]) {
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({
+          head: { commit: f.snapshot.commit, tree: f.snapshot.tree },
+          checks: [{ requestID: f.request.requestID, comparison: "matches" }],
+        })
+      }
+      expect(prepares).toBe(2)
+      expect(f.calls).toEqual(["4001 POST /workspace/checks/snapshot", "4001 POST /workspace/checks/head", "4001 POST /workspace/checks/head"])
+      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(1)
+      expect(await f.store.get()).toMatchObject({ phase: "idle", pending: {} })
+      expect((await f.store.get()).budgetReservation).toBeUndefined()
+      expect((await f.store.get()).turns ?? []).toEqual([])
+    })
+  })
+
   it("serializes identical retries and rejects a changed command without exporting again", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("checks-retries"), async (instance, state) => {
       const f = await fixture(instance, state)

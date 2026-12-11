@@ -37,24 +37,31 @@ function recoveryInstructions(submission: WorkSubmission): string {
   if (submission.kind === "conflict") {
     return "The saved request key belongs to different input. Check recent turns."
   }
+  if (submission.kind === "missing") return "Couldn’t verify the previous request. It may already be in Recent turns."
   if (!submissionCanReplay(submission)) {
     return "This request’s retry window has expired. Check recent turns."
   }
-  return "The previous request may have been accepted. Enter the same text to retry. If the server no longer has the key, retrying can create another turn. Check recent turns first."
+  return "The previous request may have been accepted. Enter the same text to look up its receipt."
 }
 
-function refusal(cause: unknown, attempt: PendingSubmission, retry: boolean): WorkSubmission | undefined {
+type SubmitRefusal = Exclude<WorkSubmission, { kind: "receipt" }> | undefined
+
+function refusal(cause: unknown, attempt: PendingSubmission, retry: boolean): SubmitRefusal {
   if (!(cause instanceof ApiError)) return attempt
   const { conversation, key, startedAt } = attempt
   if (cause.status === 409 && cause.message === "idempotency_conflict") {
     return { kind: "conflict", conversation, key, startedAt }
   }
+  if (cause.status === 410 && cause.message === "submission_key_missing") return { kind: "missing", conversation, key, startedAt }
   if (cause.status === 410) return { kind: "expired", conversation, key, startedAt }
   return !retry && [400, 401, 429].includes(cause.status) ? undefined : attempt
 }
 
-function submitError(cause: unknown, next: WorkSubmission | undefined): string {
-  if (next?.kind === "conflict" || next?.kind === "expired") return recoveryInstructions(next)
+function submitError(cause: unknown, next: SubmitRefusal): string {
+  if (next && next.kind !== "pending") {
+    document.getElementById("workspace-prompt")?.focus()
+    return ""
+  }
   if (cause instanceof ApiError && cause.message === "admission_in_progress") {
     return "The request is still being admitted. Retry with the same text to check it."
   }
@@ -90,12 +97,12 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     onSubmissions(replaceWorkSubmission(scope, conversation, current, next))
   }
 
-  async function dispatch(text: string, attempt: PendingSubmission) {
+  async function dispatch(text: string, attempt: PendingSubmission, replayOnly: boolean) {
     let result: Awaited<ReturnType<typeof submitWork>>
     try {
-      result = await submitWork(token, conversation, text, attempt.key)
+      result = await submitWork(token, conversation, { text, idempotencyKey: attempt.key, replayOnly })
     } catch (cause) {
-      const next = refusal(cause, attempt, attempt.key === submission?.key)
+      const next = refusal(cause, attempt, replayOnly)
       if (next !== attempt) save(attempt, next)
       setError(submitError(cause, next))
       return
@@ -123,7 +130,7 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     try {
       const attempt = await prepareSubmission(conversation, submission, text, asNew)
       save(submission, attempt)
-      await dispatch(text, attempt)
+      await dispatch(text, attempt, !asNew && submission?.kind === "pending")
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -139,7 +146,7 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
 
   return (
     <form className="work-composer" onSubmit={submit}>
-      {recovering && <p id="work-submit-recovery" className="connection-note">{recoveryInstructions(recovering)}</p>}
+      {recovering && <p id="work-submit-recovery" className="connection-note" aria-live="polite">{recoveryInstructions(recovering)}</p>}
       <Field>
         <FieldLabel htmlFor="workspace-prompt">Request (required)</FieldLabel>
         <Textarea

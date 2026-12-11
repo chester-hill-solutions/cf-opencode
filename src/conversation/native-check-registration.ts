@@ -4,6 +4,7 @@ import type { ConversationStore } from "../state"
 import { checkCollectorConfig } from "../workspace-check-collector"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
+import { WORKSPACE_REVIEW_RESTORE_PATH } from "../workspace-review"
 import { isWorkspaceCheckPath, workspaceCheckRequest } from "./workspace-review"
 import type { EmbeddedSessionHost } from "./session-host"
 import { TurnNativeChecks } from "./turn-native-check"
@@ -80,6 +81,7 @@ export function nativeCheckPassiveRoute(input: {
 }): Promise<Response> | undefined {
   if (input.path === "/native-check/grant/revoke" && input.request.method === "POST") return input.revoke()
   if (/^\/workspace\/check-collector(?:\/|$)/.test(input.path)) return input.dispatcher.fetch(input.request)
+  if (input.path === WORKSPACE_REVIEW_RESTORE_PATH && input.request.method === "POST") return undefined
   if (isWorkspaceCheckPath(input.path)) return workspaceCheckRequest(input.request, input.store, input.checks, input.dispatcher)
   return undefined
 }

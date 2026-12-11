@@ -49,12 +49,16 @@ boundary; this feature adds no per-user or per-repository access control.
 Use a service running this revision with its matching source-export agent image;
 the repository changes alone do not deploy that service.
 
-Cold or unverified runtimes refuse a new export. Ordinary runtime preparation
-can start the harness, apply settings or capture a legacy checkpoint, so this
-read-only export path uses a passive warm borrow instead. It does not renew idle
-time. Existing frozen sources and intent status remain downloadable when cold;
-HEAD freshness is then unknown. The existing task workflow must prepare the
-workspace before another new export.
+Cold runtimes refuse a new export with HTTP 409
+(`WORKSPACE_CHECK_RUNTIME_NOT_WARM`) before recording a check intent. Opening
+**Review workspace** leaves the runtime idle. Retained results and frozen
+sources remain available, with current head freshness shown as unknown.
+For a bound checkout with a saved checkpoint, choose **Restore workspace**
+in Review and wait for the current commit and tree to appear. Then request a
+fresh check or select the revision for publication. When Review shows no
+saved checkpoint, use the existing workspace recovery workflow. A check on a
+warm checkout uses passive access and leaves the idle deadline unchanged.
+[Cold fixture and handoff](../roadmap.md#reviewed-repository-handoff).
 
 The service requires `VAULT_MASTER_KEY` for encrypted check-source storage;
 `ALLOW_PLAINTEXT_ARCHIVES` does not bypass that requirement. Each conversation

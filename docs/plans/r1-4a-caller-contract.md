@@ -301,6 +301,16 @@ remains the review target; the record is bounded status, not an exactly-once rec
 | Pruned turn is `410`; expired key is a new turn; neither is a `500` | fixture over the 50-turn and 72 h boundaries |
 | No credential, R2 key, snapshot digest or internal state field in any response | snapshot assertions on the three new routes and turn status |
 
+**December 10 implementation evidence (E26).** The server may evict a
+submission key after 200 newer keys in the same conversation, within the
+24-hour age window and while the original turn remains visible. Work's pending
+retry now uses `POST /api/conversations/:key/messages/replay` with the original
+text and key. With a retained key this returns the original receipt. With a
+missing key it returns HTTP 410 (`submission_key_missing`). Work keeps the
+request text and offers a separate action for starting new work.
+[Reproduction](../evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window) ·
+[Canonical acceptance](../roadmap.md#work-submit-recovery).
+
 ## 8. Not in this slice
 
 Strict tenant/agent identity and scoped keys (R1-5/R1-6), Slack presentation,
