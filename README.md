@@ -274,8 +274,7 @@ in the same conversation through the normal queue.
 Expand **Add work order details** before sending to record context, constraints
 or acceptance criteria. In **Review workspace**, choose a Work turn to read its
 recorded order. The same panel shows the base, observed head and retained check
-outcomes. **Daily runs** shows the admission decision, the linked turn's status
-and, when configured, Slack delivery.
+outcomes.
 Choose **Download patch** to take the reviewed committed changes to a clean
 local checkout. The patch records the repository, base commit, reviewed commit
 and tree. Run the apply command from the Aboiteau checkout, passing the path
@@ -287,6 +286,13 @@ bun scripts/workspace-patch.ts /path/to/reviewed.patch /path/to/checkout
 
 The command requires a clean checkout at the recorded base and verifies that
 the staged tree matches the review. The changes are ready for you to inspect and commit.
+
+**Daily runs** shows the admission decision, the linked turn's status and, when
+configured, Slack delivery. In `GET /api/conversations/:key/workspace/automation`,
+each run's `status` records admission. Linked runs also return `executionState`
+and, while their turn is retained, a `turnHistoryPath`. A missing turn returns
+`unknown` without a history path. A retained turn can itself have an unknown
+execution outcome.
 
 ## Slack adapter
 
