@@ -6,7 +6,7 @@ import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
-import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest } from "../workspace-check"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../workspace-check"
 import {
   CHECK_UUID, parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorClaimRequest,
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
@@ -17,6 +17,11 @@ import { isWorkspaceProjectSetupArgv } from "../workspace-project-setup-report"
 const PREFIX = "workspaceCheckExecution:"
 const encoder = new TextEncoder()
 const response = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
+function checkNotification(receipt: WorkspaceCheckLocalReceipt, cleanedUp: boolean): string {
+  const { request, outcome, freshness } = receipt
+  const label = request.target === "bound_base" ? "Recorded base commit" : "Commit"
+  return `Check ${request.requestID}: ${outcome}. ${label} ${request.commitOID.slice(0, 12)}. Cleanup ${cleanedUp ? "confirmed" : "UNKNOWN"}. Revision freshness after check: ${freshness.after}. Committed tree only. Working edits and test or configuration behavior remain unverified.`
+}
 function receiptUsageSample(row: WorkspaceCheckExecution): NativeExecutionSample | undefined {
   const receipt = row.receipt, evidence = receipt?.machineExecution
   if (!receipt || !evidence || !machineUsagePinMatches(row, receipt, evidence)) return undefined
@@ -166,6 +171,9 @@ export class ConversationWorkspaceCheckDispatcher {
   }
 
   private async authorizeTurn(intent: WorkspaceCheckIntent) {
+    if (intent.target === "bound_base" && !await this.options.checks.currentBindingMatches(intent.binding)) {
+      throw new DispatchError("CHECK_BASE_BINDING_STALE")
+    }
     const owner = await this.options.checks.turnOwner(intent.requestID)
     if (!owner) return
     await this.options.checks.assertTurnOwner(owner, intent.binding)
@@ -188,39 +196,36 @@ export class ConversationWorkspaceCheckDispatcher {
   private async claimQueuedIntent(id: string): Promise<WorkspaceCheckIntent | undefined> {
     try { return await this.claimIntent(id) }
     catch (error) {
-      if (!(error instanceof DispatchError) || error.code !== "CHECK_TURN_GRANT_REVOKED") throw error
+      if (!(error instanceof DispatchError) || !["CHECK_TURN_GRANT_REVOKED", "CHECK_BASE_BINDING_STALE"].includes(error.code)) throw error
       await this.recordQueuedNotStarted(await this.get(id))
       await this.options.storage.delete(this.key(id))
       return undefined
     }
   }
 
-  async queue(argvValue: string[], target: SlackTarget, eventID: string | undefined): Promise<string> {
-    const argv = parseWorkspaceCheckArgv(argvValue), config = this.options.config()
+  async queue(
+    argvValue: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: WorkspaceCheckRequest["target"],
+  ): Promise<string> {
+    const argv = parseWorkspaceCheckArgv(argvValue), { imageID, timeoutMs } = this.options.config()
     if (!eventID || eventID.length > 512) throw new DispatchError("CHECK_EVENT_ID_REQUIRED", 400)
     const requestID = await workspaceCheckRequestID(this.options.key(), eventID)
-    let intent = await this.options.checks.get(requestID)
-    if (intent && (JSON.stringify(intent.argv) !== JSON.stringify(argv) || intent.imageID !== config.imageID || intent.timeoutMs !== config.timeoutMs)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
-    if (!intent) {
-      const head = await this.options.checks.currentHead()
-      const exported = await this.options.checks.create({ requestID, expectedBindingID: head.binding.bindingID, commitOID: head.commit,
-        argv, imageID: config.imageID, timeoutMs: config.timeoutMs })
-      if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
-      intent = await this.options.checks.get(requestID)
-    } else if (intent.status !== "exported") {
-      const exported = await this.options.checks.create({
-        requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
-        argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs,
-      })
-      if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
-      intent = await this.options.checks.get(requestID)
-    }
+    const intent = await this.ensureQueueSource({ requestID, argv, imageID, timeoutMs, ...(checkTarget ? { target: checkTarget } : {}) })
+    const execution = await this.enqueueVerifiedExported(workspaceCheckRequestFrom(intent), target)
+    const scope = checkTarget === "bound_base" ? "the bound base commit" : "the frozen committed tree"
+    return `Check ${execution.requestID} ${execution.status}. This checks ${scope} only. Working edits and test or configuration behavior remain unverified.`
+  }
+
+  private async ensureQueueSource(input: Omit<WorkspaceCheckRequest, "expectedBindingID" | "commitOID">): Promise<WorkspaceCheckIntent> {
+    const prior = await this.options.checks.get(input.requestID)
+    const selected = prior ? { binding: prior.binding, commit: prior.commitOID } : await this.options.checks.currentHead(input.target)
+    const request = { ...input, expectedBindingID: selected.binding.bindingID, commitOID: selected.commit }
+    if (prior && !sameWorkspaceCheckRequest(prior, request)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+    if (prior?.status === "exported") return prior
+    const exported = await this.options.checks.create(request)
+    if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
+    const intent = await this.options.checks.get(input.requestID)
     if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_EXPORT_UNAVAILABLE", 503)
-    const execution = await this.enqueueVerifiedExported({
-      requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
-      argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs,
-    }, target)
-    return `Check ${execution.requestID} ${execution.status}. This checks the frozen committed tree only; working edits, baseline checks and test/config changes are unverified.`
+    return intent
   }
 
   async status(): Promise<string> {
@@ -410,7 +415,7 @@ export class ConversationWorkspaceCheckDispatcher {
       })
       if (!selected?.target || !selected.receipt) continue
       const receipt = selected.receipt
-      const text = `Check ${selected.requestID}: ${receipt.outcome}. Commit ${receipt.request.commitOID.slice(0, 12)}. Cleanup ${receipt.cleanupConfirmed || selected.cleanupReconciledAt ? "confirmed" : "UNKNOWN"}; HEAD after check ${receipt.freshness.after}. Committed tree only; working edits unverified; baseline checks not run; test/config changes not evaluated.`
+      const text = checkNotification(receipt, Boolean(receipt.cleanupConfirmed || selected.cleanupReconciledAt))
       let sent = false
       try { sent = await this.options.notify(selected.target, text) } catch {}
       if (sent) await this.options.admission(async () => {

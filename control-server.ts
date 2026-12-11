@@ -75,6 +75,7 @@ import { parseWorkspaceRevision } from "./src/workspace-revision"
 import { parseCommitRequest } from "./src/workspace-commit"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
+import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "./src/workspace-check-snapshot"
 import { invokeWorkspacePatch, readPatchBytes, WorkspacePatchSizeLimit, WorkspacePatchStale } from "./workspace-patch"
 import { invokeWorkspaceSourceCapture, invokeWorkspaceSourceRestore, WorkspaceSourceCaptureTimeout } from "./workspace-source-checkpoint"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, WORKSPACE_SOURCE_RESTORE } from "./src/workspace-source-checkpoint"
@@ -171,7 +172,7 @@ function workspacePublishRoute(request: Request, host: WorkspaceRepositoryHost):
 }
 
 /** Committed snapshot or head for a bound checkout. */
-function workspaceCheckSnapshotRoute(request: Request, mode: "snapshot" | "head", host: WorkspaceRepositoryHost): Promise<Response> {
+function workspaceCheckSnapshotRoute(request: Request, mode: Parameters<typeof workspaceCheckSnapshotInput>[0], host: WorkspaceRepositoryHost): Promise<Response> {
   if (request.method !== "POST") return Promise.resolve(new Response("method not allowed", { status: 405, headers: { allow: "POST" } }))
   return enqueueLifecycle(async () => {
     try {
@@ -180,9 +181,10 @@ function workspaceCheckSnapshotRoute(request: Request, mode: "snapshot" | "head"
       const input = workspaceCheckSnapshotInput(mode, body, WORKSPACE, receipt)
       const result = await invokeWorkspaceCheckSnapshot(input, asAgentCommand)
       host.boundReceipt(receipt)
-      if (mode === "snapshot") {
+      if (mode === "snapshot" || mode === "base-snapshot") {
         if (!("canonicalJSON" in result)) throw new Error("invalid snapshot result")
-        const after = await invokeWorkspaceCheckSnapshot({ mode: "head", workspace: WORKSPACE, workspaceRepository: receipt }, asAgentCommand)
+        const headMode = mode === "snapshot" ? "head" : "base-head"
+        const after = await invokeWorkspaceCheckSnapshot({ mode: headMode, workspace: WORKSPACE, workspaceRepository: receipt }, asAgentCommand)
         if (after.commit !== result.commit || after.tree !== result.tree) throw new Error("workspace moved during capture")
         if (request.headers.get(WORKSPACE_CHECK_FORMAT_HEADER) !== WORKSPACE_CHECK_STREAM_FORMAT) {
           return new Response(result.canonicalJSON, { headers: { "content-type": "application/json", "cache-control": "no-store" } })
@@ -276,6 +278,8 @@ const workspaceDeliveryRoutes = new Map([
   ["/workspace/commit", workspaceCommitRoute],
   ["/workspace/review/patch", workspacePatchRoute],
   [WORKSPACE_REVIEW_CHANGES_PATH, workspacePatchRoute],
+  [WORKSPACE_BASE_CHECK_HEAD_PATH, (request, host) => workspaceCheckSnapshotRoute(request, "base-head", host)],
+  [WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, (request, host) => workspaceCheckSnapshotRoute(request, "base-snapshot", host)],
   ["/workspace/sync", workspaceSyncRoute],
   [WORKSPACE_SOURCE_CHECKPOINT, workspaceSourceCheckpointRoute],
   [WORKSPACE_SOURCE_RESTORE, workspaceSourceRestoreRoute],

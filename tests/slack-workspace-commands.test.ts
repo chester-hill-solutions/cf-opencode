@@ -6,16 +6,16 @@ import type { SlackWorkspaceReview } from "../src/workspace-review"
 
 const binding = { schemaVersion: 1, bindingID: "11111111-1111-4111-8111-111111111111", status: "pending", baseCommit: null, repository: "https://github.com/owner/repo", baseBranch: "main", workingBranch: "aboiteau/task" }
 function fixture() {
-  const calls: Array<{ method: string; body?: unknown }> = [], argv: string[][] = []
+  const calls: Array<{ method: string; body?: unknown }> = [], argv: string[][] = [], targets: Array<string | undefined> = []
   let status = 200, current: unknown = binding
   return {
-    calls, argv, setStatus(value: number) { status = value }, setBinding(value: unknown) { current = value },
+    calls, argv, targets, setStatus(value: number) { status = value }, setBinding(value: unknown) { current = value },
     service: {
       repository: async (request: Request) => {
         calls.push({ method: request.method, ...(request.method === "PUT" ? { body: await request.json() } : {}) })
         return Response.json({ workspaceRepository: current }, { status })
       },
-      check: async (command: string[]) => { argv.push(command); return "Check queued; execution has not completed." },
+      check: async (command: string[], target?: string) => { argv.push(command); targets.push(target); return "Check queued; execution has not completed." },
       checks: async () => "No checks requested.",
     },
   }
@@ -59,12 +59,28 @@ test("check default and explicit JSON argv are bounded, literal and Slack-decode
   await handleSlackWorkspaceCommand("check", "", f.service)
   await handleSlackWorkspaceCommand("check", '["bun","test","literal;$(command)","a &amp;amp; b","&lt;x&gt;"]', f.service)
   expect(f.argv).toEqual([["bun", "--no-env-file", "--no-install", "test"], ["bun", "test", "literal;$(command)", "a &amp; b", "<x>"]])
+  expect(f.targets).toEqual([undefined, undefined])
   expect(await handleSlackWorkspaceCommand("checks", "", f.service)).toBe("No checks requested.")
   expect(await handleSlackWorkspaceCommand("checks", '["bun"]', f.service)).toContain("Use `!checks`")
   for (const input of ["bun test", '"bun test"', '{}', '[]', '["bun",3]', '["bun","bad\\narg"]', '["bun","\\ud800"]', JSON.stringify(["bun", ...Array(64).fill("x")])]) {
     expect(await handleSlackWorkspaceCommand("check", input, f.service)).toContain("No check was requested")
   }
   expect(f.argv).toHaveLength(2)
+})
+
+test("--base targets the bound commit for default and exact JSON argv without changing command parsing", async () => {
+  const f = fixture()
+  await handleSlackWorkspaceCommand("check", "--base", f.service)
+  await handleSlackWorkspaceCommand("check", '--base ["bun","test","literal;$(command)"]', f.service)
+  expect(f.argv).toEqual([
+    ["bun", "--no-env-file", "--no-install", "test"],
+    ["bun", "test", "literal;$(command)"],
+  ])
+  expect(f.targets).toEqual(["bound_base", "bound_base"])
+
+  const before = f.argv.length
+  expect(await handleSlackWorkspaceCommand("check", "--base bun test", f.service)).toContain("No check was requested")
+  expect(f.argv).toHaveLength(before)
 })
 
 test("workspace control failures do not leak service diagnostics and are never prompts", async () => {

@@ -8,7 +8,10 @@ import {
   type WorkspaceCheckSnapshot, type WorkspaceCheckGitObject,
 } from "../src/workspace-check-snapshot"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
-import { invokeWorkspaceCheckSnapshot, readWorkspaceCheckHead, readWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "../workspace-check-snapshot"
+import {
+  invokeWorkspaceCheckSnapshot, readWorkspaceCheckBaseHead, readWorkspaceCheckBaseSnapshot,
+  readWorkspaceCheckHead, readWorkspaceCheckSnapshot, workspaceCheckSnapshotInput,
+} from "../workspace-check-snapshot"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream } from "../src/workspace-check-stream"
 
@@ -246,5 +249,56 @@ describe("bounded agent Git reader", () => {
     expect(workspaceCheckSnapshotInput("head", { ...bound, ancestor: f.commit }, f.root, f.receipt)).toMatchObject({ ancestor: f.commit })
     expect(() => workspaceCheckSnapshotInput("head", { ...bound, ancestor: null }, f.root, f.receipt)).toThrow()
     expect(() => workspaceCheckSnapshotInput("snapshot", { ...bound, commit: f.commit, ancestor: f.commit }, f.root, f.receipt)).toThrow()
+  })
+
+  test("exports only the bound base graph from a live diverged checkout without changing checkout state", async () => {
+    const f = repository()
+    const base = f.commit
+    writeFileSync(join(f.root, "current-only.txt"), "committed after the selected base\n")
+    f.run(["add", "current-only.txt"])
+    f.run(["commit", "-m", "advance the working branch"])
+    const currentHead = f.run(["rev-parse", "HEAD"])
+    writeFileSync(join(f.root, "hidden.txt"), "dirty worktree bytes remain untouched\n")
+    writeFileSync(join(f.root, "staged-only.txt"), "staged bytes remain untouched\n")
+    f.run(["add", "staged-only.txt"])
+    const indexTree = f.run(["write-tree"])
+    const worktreeBytes = readFileSync(join(f.root, "hidden.txt"))
+
+    const baseHead = await invokeWorkspaceCheckSnapshot({ mode: "base-head", workspace: f.root, workspaceRepository: f.receipt }, args => args)
+    expect(baseHead).toMatchObject({ commit: base, mode: "committed_only", worktreeChanges: "unverified" })
+    const nativeHead = await readWorkspaceCheckBaseHead(f.root, f.receipt)
+    expect(nativeHead.commit).toBe(base)
+    const raw = await invokeWorkspaceCheckSnapshot({ mode: "base-snapshot", workspace: f.root, workspaceRepository: f.receipt }, args => args)
+    if (!("files" in raw)) throw new Error("missing verified base files")
+    expect(raw.commit).toBe(base)
+    expect(raw.files.map(file => file.path)).toContain("hidden.txt")
+    expect(raw.files.map(file => file.path)).not.toContain("current-only.txt")
+    expect(raw.files.map(file => file.path)).not.toContain("staged-only.txt")
+    expect(raw.snapshotSHA256).toMatch(/^[a-f0-9]{64}$/)
+    const nativeSnapshot = await readWorkspaceCheckBaseSnapshot(f.root, f.receipt)
+    expect(await verifyWorkspaceCheckSnapshot(nativeSnapshot, { regularFilesOnly: false })).toMatchObject({ commit: base, tree: raw.tree })
+
+    expect(f.run(["rev-parse", "HEAD"])).toBe(currentHead)
+    expect(f.run(["write-tree"])).toBe(indexTree)
+    expect(readFileSync(join(f.root, "hidden.txt"))).toEqual(worktreeBytes)
+  })
+
+  test("base modes accept no caller-selected commit or ancestry and refuse a missing bound base object", async () => {
+    const f = repository()
+    const body = { workspaceRepository: f.receipt }
+    expect(workspaceCheckSnapshotInput("base-head", body, f.root, f.receipt)).toMatchObject({ mode: "base-head", workspaceRepository: f.receipt })
+    expect(workspaceCheckSnapshotInput("base-snapshot", body, f.root, f.receipt)).toMatchObject({ mode: "base-snapshot", workspaceRepository: f.receipt })
+    for (const mode of ["base-head", "base-snapshot"] as const) {
+      expect(() => workspaceCheckSnapshotInput(mode, { ...body, commit: f.commit }, f.root, f.receipt)).toThrow()
+      expect(() => workspaceCheckSnapshotInput(mode, { ...body, ancestor: f.commit }, f.root, f.receipt)).toThrow()
+    }
+
+    const head = f.run(["rev-parse", "HEAD"])
+    const objectPath = join(f.root, ".git", "objects", f.commit.slice(0, 2), f.commit.slice(2))
+    expect(existsSync(objectPath)).toBe(true)
+    rmSync(objectPath)
+    await expect(readWorkspaceCheckBaseHead(f.root, f.receipt)).rejects.toThrow()
+    await expect(readWorkspaceCheckBaseSnapshot(f.root, f.receipt)).rejects.toThrow()
+    expect(f.run(["rev-parse", "HEAD"])).toBe(head)
   })
 })
