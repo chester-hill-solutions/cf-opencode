@@ -1544,6 +1544,25 @@ digest before unpacking. Repeat the artifact proof in the pinned Linux
 checker for the agreed real project.
 [Bun cache pack and unpack](https://bun.com/docs/pm/cli/pm).
 
+The local project checker accepts an explicit profile that pins repository,
+commit, tree, manifest, lockfile, Linux checker and registry, and cache bytes.
+Its native smoke prepares a two-package graph on loopback, closes the
+registry, rejects a changed cache, and verifies the frozen install without
+changing the checkout. Project setup creates local evidence independently of
+the fixture receipt in Work.
+[Project checker runbook](runbooks/workspace-repository.md#qualify-a-project-from-an-approved-bun-cache) ·
+[Native project setup smoke](../scripts/smoke-project-setup.ts).
+
+The first real candidate is the public RatchetStrap revision `8ba656a` and
+tree `74fd396`. Source preflight verified the committed manifest and
+lockfile and identified 47 dependencies for the Linux checker. A frozen
+offline trial against its exact committed bytes with a
+fresh Bun 1.4.4 cache stopped on missing packages and left both inputs
+unchanged. The candidate still needs an approved cache for the Linux checker
+and a successful native install before a project setup pass can be recorded.
+[Pinned manifest](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/package.json) ·
+[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock).
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 

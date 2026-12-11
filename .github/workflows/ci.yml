@@ -69,6 +69,23 @@ jobs:
           path: ${{ runner.temp }}/composite-smoke/
           if-no-files-found: ignore
           retention-days: 7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Verify an approved project cache with networking disabled
+        env:
+          PROJECT_SETUP_IMAGE: cf-opencode:project-setup-smoke
+          PROJECT_SETUP_SMOKE_OUT: ${{ runner.temp }}/project-setup-smoke
+        run: |
+          docker build --platform linux/amd64 -f runtime/project-setup/Dockerfile -t "$PROJECT_SETUP_IMAGE" .
+          bun --no-env-file scripts/smoke-project-setup.ts
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: project-setup-smoke
+          path: ${{ runner.temp }}/project-setup-smoke/evidence.json
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: inputs.native_handoff
         with:
