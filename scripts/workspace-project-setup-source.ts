@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { constants, type PathLike } from "node:fs"
-import { open, type FileHandle } from "node:fs/promises"
-import { resolve } from "node:path"
+import { lstat, open, type FileHandle } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { workspaceCheckObjectOID, workspaceCheckTreeEntries } from "../src/workspace-check-snapshot"
-import type { WorkspaceProjectSetupProfile } from "../src/workspace-project-setup"
+import { WORKSPACE_PROJECT_SETUP_LIMITS, type WorkspaceProjectSetupProfile } from "../src/workspace-project-setup"
 
 const gitEnvironment = {
   PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C",
@@ -80,15 +80,50 @@ async function* readFileChunks(file: FileHandle, limit: number) {
   }
 }
 
+async function fileSHA256(file: FileHandle, size: number): Promise<string> {
+  const hash = createHash("sha256")
+  for await (const bytes of readFileChunks(file, size)) hash.update(bytes)
+  return hash.digest("hex")
+}
+
+async function requireWorkingSetupFile(path: string, digest: string, limit: number): Promise<void> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const before = await file.stat()
+    if (!before.isFile() || before.size > limit || await fileSHA256(file, before.size) !== digest) throw new Error("A working setup input did not match the pinned source.")
+    const after = await file.stat()
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("A working setup input changed while reading it.")
+  } finally { await file.close() }
+}
+
+async function requireNoInstalledProjectDependencies(root: string): Promise<void> {
+  try { await lstat(join(root, "node_modules")) }
+  catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return
+    throw error
+  }
+  throw new Error("The qualification source already has a node_modules path.")
+}
+
+/** Separate worktree readback for the native pilot, without Git status, filters or hooks. */
+export async function verifyProjectSetupWorktree(root: string, identity: WorkspaceProjectSetupProfile["source"]): Promise<void> {
+  const message = "The qualification source HEAD did not match the pinned commit."
+  const head = decoder.decode(readGit(root, ["rev-parse", "--verify", "HEAD"], 128, message)).trim()
+  if (head !== identity.commit) throw new Error(message)
+  await Promise.all([
+    requireWorkingSetupFile(join(root, "package.json"), identity.manifestSHA256, WORKSPACE_PROJECT_SETUP_LIMITS.manifestBytes),
+    requireWorkingSetupFile(join(root, "bun.lock"), identity.lockfileSHA256, WORKSPACE_PROJECT_SETUP_LIMITS.lockfileBytes),
+    requireNoInstalledProjectDependencies(root),
+  ])
+}
+
 /** Keep the verified file descriptor open through streaming so path replacement cannot change the input. */
 export async function withProjectSetupCache<T>(path: string, pin: WorkspaceProjectSetupProfile["cache"], run: (cache: FileHandle) => Promise<T>): Promise<T> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await file.stat()
     if (!stat.isFile() || stat.size !== pin.bytes) throw new Error("The sealed Bun cache must be a regular file matching the pinned byte count.")
-    const hash = createHash("sha256")
-    for await (const bytes of readFileChunks(file, stat.size)) hash.update(bytes)
-    if (hash.digest("hex") !== pin.sha256) throw new Error("The sealed Bun cache did not match its pinned SHA-256.")
+    if (await fileSHA256(file, stat.size) !== pin.sha256) throw new Error("The sealed Bun cache did not match its pinned SHA-256.")
     return await run(file)
   } finally { await file.close() }
 }

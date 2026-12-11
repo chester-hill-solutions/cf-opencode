@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { executeProjectSetup, type GuestSpawn } from "../runtime/project-setup/bootstrap"
+import { WORKSPACE_PROJECT_SETUP_GUEST_EXIT } from "../src/workspace-project-setup"
 
 const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex")
 const manifest = JSON.stringify({ name: "fixture", dependencies: { "setup-test": "1.0.0" } })
@@ -33,6 +34,7 @@ test("guest accepts a bounded frame, invokes pinned offline commands, and emits 
       expect(args).toContain("--ignore-scripts")
       return {
         exited: (async () => {
+          await expect(access(join(workspace, "cache/project-cache.pack"))).rejects.toMatchObject({ code: "ENOENT" })
           const packagePath = join(workspace, "project/node_modules/setup-test")
           await mkdir(packagePath, { recursive: true })
           await writeFile(join(packagePath, "package.json"), JSON.stringify({ name: "setup-test", version: "1.0.0" }))
@@ -57,6 +59,22 @@ test("guest accepts a bounded frame, invokes pinned offline commands, and emits 
 test("guest rejects altered cache bytes before invoking Bun", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "project-setup-guest-bad-"))
   try {
-    expect(await executeProjectSetup(frame("0".repeat(64)), workspace, { testRuntime: true, expectedBunVersion: Bun.version })).toBe(125)
+    expect(await executeProjectSetup(frame("0".repeat(64)), workspace, { testRuntime: true, expectedBunVersion: Bun.version })).toBe(WORKSPACE_PROJECT_SETUP_GUEST_EXIT.frame)
   } finally { await rm(workspace, { recursive: true, force: true }) }
 })
+
+for (const stage of ["runtime", "cache_unpack", "frozen_install", "verify_outputs"] as const) {
+  test(`guest returns the bounded ${stage} failure class`, async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "project-setup-guest-failure-"))
+    const output: string[] = []
+    const spawn: GuestSpawn = argv => ({ exited: Promise.resolve(
+      (stage === "cache_unpack" && argv.includes("unpack")) || (stage === "frozen_install" && argv.includes("install")) ? 1 : 0,
+    ) })
+    try {
+      const exit = await executeProjectSetup(frame(), workspace, { testRuntime: true, spawn,
+        expectedBunVersion: stage === "runtime" ? "0.0.0" : Bun.version, writeError: value => output.push(value) })
+      expect(exit).toBe(WORKSPACE_PROJECT_SETUP_GUEST_EXIT[stage])
+      expect(output).toEqual(stage === "verify_outputs" ? ["unverified-package=setup-test\n"] : [])
+    } finally { await rm(workspace, { recursive: true, force: true }) }
+  })
+}

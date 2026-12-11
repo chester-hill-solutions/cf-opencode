@@ -1555,13 +1555,33 @@ the fixture receipt in Work.
 
 The first real candidate is the public RatchetStrap revision `8ba656a` and
 tree `74fd396`. Source preflight verified the committed manifest and
-lockfile and identified 47 dependencies for the Linux checker. A frozen
-offline trial against its exact committed bytes with a
-fresh Bun 1.4.4 cache stopped on missing packages and left both inputs
-unchanged. The candidate still needs an approved cache for the Linux checker
-and a successful native install before a project setup pass can be recorded.
+lockfile and identified 44 dependencies reachable from the project root on
+the Linux checker. An empty-cache trial stopped on missing packages and
+left both inputs unchanged. The
+RatchetStrap qualification workflow warms and seals the public dependencies in
+a clean Linux builder and hands the cache to a fresh checker with networking
+disabled. It retains the qualification and checker evidence. The project
+cache, package archives, and raw build output stay in the runner.
+
+Public registry metadata matched the committed integrity values for the 47
+rows with Linux-compatible platform fields. Three of those rows are reachable
+only through dependencies for other platforms. The builder produced a
+281 MiB pack for the actual graph, above the original 256 MiB limit.
+The checker allows a sealed cache up to 384 MiB within its 1 GiB disposable
+workspace.
+[Bun cache pack format](https://bun.com/docs/pm/cli/pm).
+
+The native qualification installed and verified all 44 reachable packages
+with Bun 1.4.5 on Linux amd64. It rejected a missing pack and a same-size
+pack with a different digest before Docker started. The source checkout
+stayed clean and both builder and checker cleanup were confirmed.
+[Passing native qualification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48729827296).
+
+Work still needs a collector that authenticates a project-specific receipt,
+ties it to the configured profile, and displays current and historical runs.
 [Pinned manifest](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/package.json) ·
-[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock).
+[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock) ·
+[Native qualification workflow](../.github/workflows/ratchet-setup-qualification.yml).
 
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**

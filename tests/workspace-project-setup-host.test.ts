@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { boundedDockerRunner, type DockerResult, type DockerRunner } from "../scripts/workspace-check-docker"
 import { runWorkspaceProjectSetup } from "../scripts/workspace-project-setup"
+import { verifyProjectSetupWorktree } from "../scripts/workspace-project-setup-source"
 
 const digest = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex")
 const imageID = "sha256:" + "a".repeat(64)
@@ -60,7 +61,9 @@ test("project preflight pins actual Git bytes and cache, without accessing Docke
   const root = await mkdtemp(join(tmpdir(), "project-setup-inspect-"))
   try {
     const fixture = await setupInputs(root)
+    await verifyProjectSetupWorktree(root, fixture.profile.source)
     await writeFile(join(root, "package.json"), "a dirty working copy is never read")
+    await expect(verifyProjectSetupWorktree(root, fixture.profile.source)).rejects.toThrow("working setup input")
     const docker = async () => { throw new Error("Inspect must never access Docker") }
     const checked = await runWorkspaceProjectSetup(["inspect", ...fixture.flags], docker)
     expect(checked.exitCode).toBe(0)

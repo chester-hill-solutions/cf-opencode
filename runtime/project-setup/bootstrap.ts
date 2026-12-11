@@ -2,10 +2,12 @@ import { createHash } from "node:crypto"
 import { lstat, mkdir, open, readFile, rm, writeFile } from "node:fs/promises"
 import { createReadStream } from "node:fs"
 import { join } from "node:path"
-import { parseWorkspaceProjectSetupProfile, workspaceProjectSetupInputs } from "../../src/workspace-project-setup"
+import {
+  parseWorkspaceProjectSetupProfile, WORKSPACE_PROJECT_SETUP_GUEST_EXIT, WORKSPACE_PROJECT_SETUP_LIMITS, workspaceProjectSetupInputs,
+  type WorkspaceProjectSetupGuestFailureStage, type WorkspaceProjectSetupPackage,
+} from "../../src/workspace-project-setup"
 
 const MAX_HEADER_BYTES = 1024 * 1024
-const MAX_CACHE_BYTES = 256 * 1024 * 1024
 const PINNED_BUN_VERSION = "1.4.5"
 const BUN = "/usr/local/bin/bun"
 const PRIVATE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -13,16 +15,24 @@ const PRIVATE_PATH = "/usr/local/bin:/usr/bin:/bin"
 type ProjectSetupProfile = ReturnType<typeof parseWorkspaceProjectSetupProfile>
 type GuestPaths = { root: string; cacheDir: string; home: string; temp: string; bunfig: string; pack: string }
 export type GuestSpawn = (argv: string[], options: { cwd: string; env: Record<string, string>; stdin: "ignore"; stdout: "ignore"; stderr: "ignore" }) => { exited: Promise<number> }
-type GuestOptions = { testRuntime?: true; bunExecutable?: string; expectedBunVersion?: string; spawn?: GuestSpawn; writeOutput?: (value: string) => void }
+type GuestOptions = { testRuntime?: true; bunExecutable?: string; expectedBunVersion?: string; spawn?: GuestSpawn; writeOutput?: (value: string) => void; writeError?: (value: string) => void }
 type Header = ReturnType<typeof parseHeader>
 type FrameReader = AsyncIterator<Uint8Array>
 
 function fail(reason: string): never { throw new Error(reason) }
 
-function profileCache(profile: ProjectSetupProfile): { bytes: number; sha256: string } {
-  const { bytes, sha256 } = profile.cache
-  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_CACHE_BYTES || !/^[a-f0-9]{64}$/.test(sha256)) fail("invalid cache metadata")
-  return { bytes, sha256 }
+class GuestFailure extends Error {
+  constructor(readonly stage: WorkspaceProjectSetupGuestFailureStage, readonly packageName?: string) {
+    super(stage)
+  }
+}
+
+async function insideGuestStage<T>(stage: WorkspaceProjectSetupGuestFailureStage, operation: () => Promise<T>): Promise<T> {
+  try { return await operation() }
+  catch (error) {
+    if (error instanceof GuestFailure) throw error
+    throw new GuestFailure(stage)
+  }
 }
 
 function parseHeader(value: unknown) {
@@ -33,8 +43,7 @@ function parseHeader(value: unknown) {
   }
   const profile = parseWorkspaceProjectSetupProfile(record.profile)
   const inputs = workspaceProjectSetupInputs(profile, record.manifest, record.lockfile)
-  if (!Array.isArray(inputs.packages) || inputs.packages.length > 256) return fail("invalid project inputs")
-  return { profile, packages: inputs.packages, manifest: record.manifest, lockfile: record.lockfile, cache: profileCache(profile) }
+  return { profile, packages: inputs.packages, manifest: record.manifest, lockfile: record.lockfile, cache: profile.cache }
 }
 
 async function writeAll(file: Awaited<ReturnType<typeof open>>, bytes: Uint8Array): Promise<void> {
@@ -98,7 +107,7 @@ async function stageCache(header: Header, paths: GuestPaths, reader: FrameReader
     }
     await pack.close()
     if (cacheBytes !== header.cache.bytes || cacheHash.digest("hex") !== header.cache.sha256) fail("cache digest mismatch")
-    if (await fileDigest(paths.pack, MAX_CACHE_BYTES) !== header.cache.sha256) fail("staged cache digest mismatch")
+    if (await fileDigest(paths.pack, WORKSPACE_PROJECT_SETUP_LIMITS.cacheBytes) !== header.cache.sha256) fail("staged cache digest mismatch")
   } catch (error) {
     await pack.close().catch(() => {})
     throw error
@@ -138,19 +147,15 @@ function childEnv(paths: GuestPaths) {
   }
 }
 
-async function runBun(paths: GuestPaths, options: GuestOptions): Promise<boolean> {
-  const executable = options.bunExecutable ?? BUN
-  const spawn = options.spawn ?? Bun.spawn
+async function runBun(paths: GuestPaths, options: GuestOptions, stage: "cache_unpack" | "frozen_install"): Promise<void> {
   const config = `--config=${paths.bunfig}`
-  const env = childEnv(paths)
-  const unpack = spawn([executable, config, "pm", "cache", "unpack", paths.pack], {
-    cwd: paths.root, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+  const argv = stage === "cache_unpack" ? [config, "pm", "cache", "unpack", paths.pack] :
+    ["install", "--offline", "--frozen-lockfile", "--ignore-scripts", "--no-env-file", config]
+  const child = (options.spawn ?? Bun.spawn)([options.bunExecutable ?? BUN, ...argv], {
+    cwd: paths.root, env: childEnv(paths), stdin: "ignore", stdout: "ignore", stderr: "ignore",
   })
-  if (await unpack.exited !== 0) return false
-  const install = spawn([executable, "install", "--offline", "--frozen-lockfile", "--ignore-scripts", "--no-env-file", config], {
-    cwd: paths.root, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
-  })
-  return await install.exited === 0
+  if (await child.exited !== 0) throw new GuestFailure(stage)
+  if (stage === "cache_unpack") await rm(paths.pack)
 }
 
 async function regularDirectory(path: string): Promise<boolean> {
@@ -158,9 +163,9 @@ async function regularDirectory(path: string): Promise<boolean> {
   return stat.isDirectory() && !stat.isSymbolicLink()
 }
 
-async function installedPackage(paths: GuestPaths, expected: Header["packages"][number]): Promise<boolean> {
+async function installedPackage(projectRoot: string, expected: WorkspaceProjectSetupPackage): Promise<boolean> {
   const components = expected.name.startsWith("@") ? expected.name.split("/") : [expected.name]
-  let directory = join(paths.root, "node_modules")
+  let directory = join(projectRoot, "node_modules")
   if (!await regularDirectory(directory)) return false
   for (const component of components) {
     directory = join(directory, component)
@@ -172,13 +177,18 @@ async function installedPackage(paths: GuestPaths, expected: Header["packages"][
   return metadata.name === expected.name && metadata.version === expected.version
 }
 
-async function verifyOutputs(paths: GuestPaths, header: Awaited<ReturnType<typeof readFrame>>["header"]): Promise<boolean> {
+export async function firstUnverifiedProjectSetupPackage(projectRoot: string, packages: WorkspaceProjectSetupPackage[]): Promise<string | undefined> {
+  for (const pkg of packages) if (!await installedPackage(projectRoot, pkg).catch(() => false)) return pkg.name
+  return undefined
+}
+
+async function verifyOutputs(paths: GuestPaths, header: Header): Promise<void> {
   const inputDigests = await Promise.all([fileDigest(join(paths.root, "package.json"), 512 * 1024), fileDigest(join(paths.root, "bun.lock"), 512 * 1024)])
   const manifestHash = createHash("sha256").update(header.manifest).digest("hex")
   const lockfileHash = createHash("sha256").update(header.lockfile).digest("hex")
-  if (inputDigests[0] !== manifestHash || inputDigests[1] !== lockfileHash) return false
-  for (const pkg of header.packages) if (!await installedPackage(paths, pkg)) return false
-  return true
+  if (inputDigests[0] !== manifestHash || inputDigests[1] !== lockfileHash) throw new GuestFailure("verify_outputs")
+  const unverifiedPackage = await firstUnverifiedProjectSetupPackage(paths.root, header.packages)
+  if (unverifiedPackage) throw new GuestFailure("verify_outputs", unverifiedPackage)
 }
 
 function supportedRuntime(profile: ProjectSetupProfile, options: GuestOptions): boolean {
@@ -187,8 +197,11 @@ function supportedRuntime(profile: ProjectSetupProfile, options: GuestOptions): 
 }
 
 async function execute(input: ReadableStream<Uint8Array>, workspace: string, options: GuestOptions): Promise<string> {
-  const { header, paths } = await readFrame(input, workspace)
-  if (!supportedRuntime(header.profile, options) || !await runBun(paths, options) || !await verifyOutputs(paths, header)) fail("setup unavailable")
+  const { header, paths } = await insideGuestStage("frame", () => readFrame(input, workspace))
+  if (!supportedRuntime(header.profile, options)) throw new GuestFailure("runtime")
+  await insideGuestStage("cache_unpack", () => runBun(paths, options, "cache_unpack"))
+  await insideGuestStage("frozen_install", () => runBun(paths, options, "frozen_install"))
+  await insideGuestStage("verify_outputs", () => verifyOutputs(paths, header))
   return JSON.stringify({ schemaVersion: 1, packages: header.packages })
 }
 
@@ -198,15 +211,16 @@ export async function executeProjectSetup(input: ReadableStream<Uint8Array>, wor
     const output = await execute(input, workspace, options)
     ;(options.writeOutput ?? (value => process.stdout.write(value)))(`${output}\n`)
     return 0
-  } catch {
-    return 125
+  } catch (error) {
+    if (!(error instanceof GuestFailure)) return 125
+    if (error.packageName) options.writeError?.(`unverified-package=${error.packageName}\n`)
+    return WORKSPACE_PROJECT_SETUP_GUEST_EXIT[error.stage]
   }
 }
 
 async function readInput(): Promise<ReadableStream<Uint8Array>> { return Bun.stdin.stream() }
 
 if (import.meta.main) {
-  const result = await executeProjectSetup(await readInput())
-  if (result !== 0) process.stderr.write("Project setup was refused or did not install the locked packages.\n")
+  const result = await executeProjectSetup(await readInput(), "/workspace", { writeError: value => process.stderr.write(value) })
   process.exitCode = result
 }

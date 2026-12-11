@@ -24,11 +24,20 @@ export interface WorkspaceProjectSetupCache { sha256: string; bytes: number }
 export interface WorkspaceProjectSetupPackage { name: string; version: string }
 export interface WorkspaceProjectSetupInput { packages: WorkspaceProjectSetupPackage[] }
 
+export const WORKSPACE_PROJECT_SETUP_GUEST_EXIT = {
+  frame: 120,
+  runtime: 121,
+  cache_unpack: 122,
+  frozen_install: 123,
+  verify_outputs: 124,
+} as const
+export type WorkspaceProjectSetupGuestFailureStage = keyof typeof WORKSPACE_PROJECT_SETUP_GUEST_EXIT
+
 export const WORKSPACE_PROJECT_SETUP_LIMITS = {
   manifestBytes: 64 * 1024,
   lockfileBytes: 256 * 1024,
   packages: 256,
-  cacheBytes: 256 * 1024 * 1024,
+  cacheBytes: 384 * 1024 * 1024,
 } as const
 
 const inputError = () => new Error("Committed project setup profile or dependency graph is unsupported.")
@@ -215,10 +224,9 @@ function compatible(metadata: Record<string, unknown>): boolean {
   return packagePlatform(metadata, "os", "linux") && packagePlatform(metadata, "cpu", "x64") && packagePlatform(metadata, "libc", "glibc")
 }
 
-function checkedProjectRows(profile: WorkspaceProjectSetupProfile, manifestText: string, lockfileText: string): { rows: ProjectPackageRow[]; selected: Record<string, string>[] } {
-  const manifestBytes = bytes(manifestText, WORKSPACE_PROJECT_SETUP_LIMITS.manifestBytes)
-  const lockfileBytes = bytes(lockfileText, WORKSPACE_PROJECT_SETUP_LIMITS.lockfileBytes)
-  assertDigest(manifestBytes, profile.source.manifestSHA256); assertDigest(lockfileBytes, profile.source.lockfileSHA256)
+function checkedProjectRows(registry: string, manifestText: string, lockfileText: string): { rows: ProjectPackageRow[]; selected: Record<string, string>[] } {
+  bytes(manifestText, WORKSPACE_PROJECT_SETUP_LIMITS.manifestBytes)
+  bytes(lockfileText, WORKSPACE_PROJECT_SETUP_LIMITS.lockfileBytes)
   const manifest = parseJSONC(manifestText), lock = parseJSONC(lockfileText)
   const lockKeys = Object.keys(lock)
   if (lock.lockfileVersion !== 2 || lock.configVersion !== 1 ||
@@ -229,7 +237,7 @@ function checkedProjectRows(profile: WorkspaceProjectSetupProfile, manifestText:
   const lockRoot = object(workspaces[""])
   if (Object.keys(lockRoot).some(key => key !== "name" && key !== "trustedDependencies" && !dependencyFields.includes(key as DependencyField))) throw inputError()
   validateTrustedDependencies(manifest.trustedDependencies, lockRoot.trustedDependencies)
-  return { selected: validateManifest(manifest, lockRoot), rows: parsePackageRows(lock.packages, profile.registry) }
+  return { selected: validateManifest(manifest, lockRoot), rows: parsePackageRows(lock.packages, registry) }
 }
 function isStringList(value: unknown): boolean { return Array.isArray(value) && value.every(item => typeof item === "string" && packageName.test(item)) }
 function validateTrustedDependencies(manifest: unknown, locked: unknown): void {
@@ -255,14 +263,43 @@ function ensureCompatibleDependencies(row: ProjectPackageRow, names: Set<string>
 /** Validate only the pinned root inputs and derive the portable Linux cache install set. */
 export function workspaceProjectSetupInputs(profileValue: WorkspaceProjectSetupProfile, manifestText: string, lockfileText: string): WorkspaceProjectSetupInput {
   const profile = parseWorkspaceProjectSetupProfile(profileValue)
-  const checked = checkedProjectRows(profile, manifestText, lockfileText)
+  const manifestBytes = bytes(manifestText, WORKSPACE_PROJECT_SETUP_LIMITS.manifestBytes)
+  const lockfileBytes = bytes(lockfileText, WORKSPACE_PROJECT_SETUP_LIMITS.lockfileBytes)
+  assertDigest(manifestBytes, profile.source.manifestSHA256); assertDigest(lockfileBytes, profile.source.lockfileSHA256)
+  return projectSetupInputs(profile.registry, manifestText, lockfileText)
+}
+
+/** Validate pinned project inputs against a trusted registry without requiring image/cache profile fields. */
+export function workspaceProjectSetupInputsForRegistry(registry: string, manifestText: string, lockfileText: string): WorkspaceProjectSetupInput {
+  if (!safeRegistry(registry)) throw inputError()
+  return projectSetupInputs(registry, manifestText, lockfileText)
+}
+
+function projectSetupInputs(registry: string, manifestText: string, lockfileText: string): WorkspaceProjectSetupInput {
+  const checked = checkedProjectRows(registry, manifestText, lockfileText)
   const rows = compatibleRows(checked.rows), rowNames = new Set(rows.map(row => row.name))
   ensureSelectedPackages(checked.selected, rowNames)
-  const packages = rows.map(({ name, version }) => ({ name, version }))
+  const packages = reachableProjectPackages(rows, checked.selected).map(({ name, version }) => ({ name, version }))
     .sort((left, right) => left.name.localeCompare(right.name) || left.version.localeCompare(right.version))
   if (!packages.length) throw inputError()
   return { packages }
 }
 function ensureSelectedPackages(selected: Record<string, string>[], rowNames: Set<string>): void {
   for (const index of [0, 1]) for (const name of Object.keys(selected[index] ?? {})) if (!rowNames.has(name)) throw inputError()
+}
+
+/** Platform-neutral children of incompatible package branches are not installed. */
+function reachableProjectPackages(rows: ProjectPackageRow[], selected: Record<string, string>[]): ProjectPackageRow[] {
+  const available = new Map(rows.map(row => [row.name, row]))
+  const pending = selected.flatMap(dependencies => Object.keys(dependencies))
+  const reached = new Map<string, ProjectPackageRow>()
+  while (pending.length) {
+    const row = available.get(pending.pop() ?? "")
+    if (!row || reached.has(row.name)) continue
+    reached.set(row.name, row)
+    for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      pending.push(...Object.keys(dependencyMap(row.metadata[field])))
+    }
+  }
+  return [...reached.values()]
 }
