@@ -385,6 +385,84 @@ identity visible if the checkout moves, becomes unavailable, or the setup
 checker changes. Project checks and the live checkout's dependency state
 have their own evidence.
 
+## Qualify a project from an approved Bun cache
+
+Use the local project setup command with an approved profile and a sealed
+Bun cache. The profile binds the repository URL, commit, Git tree, manifest
+and lockfile SHA-256 digests. It also pins the checker image ID, Linux
+platform, Bun version, registry, and cache byte length and SHA-256 digest.
+Stage the cache from a trusted builder using the same tool, platform, and
+registry. In a clean builder workspace, copy the approved committed root
+manifest and lockfile and configure the pinned registry. Use an empty Bun
+cache and run `bun install --frozen-lockfile --ignore-scripts --no-env-file`.
+After the install succeeds, export the cache with
+`bun pm cache pack /path/to/approved-bun-cache.pack`. Keep the pack and
+the profile together. The fixture setup command uses its own image-owned
+tarball.
+
+Build the checker from the Aboiteau checkout. Record the image ID in the
+profile and replace the placeholders with the approved values. Derive the
+Git tree and file digests from the committed objects in the project
+checkout. In `<project checkout>`, `git rev-parse "$commit^{tree}"` returns
+the tree, and `git show "$commit:package.json" | shasum -a 256` and
+`git show "$commit:bun.lock" | shasum -a 256` return the input digests.
+Use `shasum -a 256 approved-bun-cache.pack` and
+`wc -c < approved-bun-cache.pack` for the sealed archive.
+
+The project profile currently supports one Bun project root with a flat
+registry lockfile. Use the canonical HTTPS GitHub URL from the checkout's
+origin and the npm registry used by the trusted builder.
+
+```json
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/example/project",
+    "commit": "<commit object ID>",
+    "tree": "<tree object ID>",
+    "manifestSHA256": "<package.json SHA-256>",
+    "lockfileSHA256": "<bun.lock SHA-256>"
+  },
+  "checker": {
+    "imageID": "sha256:<checker image ID>",
+    "platform": "linux/amd64",
+    "bunVersion": "1.4.5"
+  },
+  "registry": "https://registry.npmjs.org",
+  "cache": { "sha256": "<sealed cache SHA-256>", "bytes": 12345 }
+}
+```
+
+```sh
+docker build --platform linux/amd64 -f runtime/project-setup/Dockerfile -t aboiteau-project-setup .
+docker image inspect --format '{{.Id}}' aboiteau-project-setup
+
+bun --no-env-file scripts/workspace-project-setup.ts inspect \
+  --profile ./approved-project.json --source /path/to/checkout \
+  --cache ./approved-bun-cache.pack
+
+bun --no-env-file scripts/workspace-project-setup.ts run \
+  --profile ./approved-project.json --source /path/to/checkout \
+  --cache ./approved-bun-cache.pack --out ./project-setup-evidence
+```
+
+Inspect verifies the local origin setting, committed objects, dependency
+graph, and cache bytes. Docker availability and whether the cache can
+satisfy the install are checked during Run. Run stages the committed root
+manifest and lockfile, restores the sealed cache, and installs the locked
+dependencies inside a disposable checker with no network and with lifecycle
+hooks skipped. The private output directory must be new.
+
+Exit code 0 means verified inputs for Inspect or a pass for Run. Exit code 1
+means the command failed before it could return a result. Exit code 2 means
+Run returned a non-pass result. Read `project-setup-evidence/evidence.json`
+for the outcome and cleanup confirmation. After an interruption or unknown
+cleanup, preserve the output and use `attempt.json` to match the container
+name and ownership labels before handling the leftover container. Use a new
+output directory when retrying. The live checkout's dependencies, build,
+tests, and authenticated Work reporting remain separate verification steps
+for this profile.
+
 ## Sync a published working branch
 
 Open **Review workspace** on a bound checkout. **Manual Sync** is the default.
