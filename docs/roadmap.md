@@ -3190,14 +3190,17 @@ The current candidate's repository-readiness and exact-change slices include
 the E23/E24 cold recovery and symlink checks in the
 [current product sequence](#current-product-sequence).
 
-The local review handoff uses the same binding and revision for both files.
-The signed-in Chrome smoke requests both at 390 px and 1240 px, checks the
-downloaded files, and verifies that a moved revision gives the user a refresh
-path while keeping the chosen Work turn. The Worker exercises missing turns,
-unavailable revisions and movement during export. A clean Git checkout
-verifies the patch against the recorded tree.
+The integrated local handoff uses the same binding, base, commit, and tree
+for both files. At 390 px and 1240 px, the rendered journey verifies the
+patch, the selected turn's summary, and cancellation when either the
+selected turn or observed tree changes. It keeps base results, exact head
+results, and both setup receipt types distinct. The portable summary includes
+only authoritative checks for the selected head. The native container
+smoke checks the recorded base while the working branch is on a newer
+commit and confirms that the working head stays intact.
 [Browser smoke](../scripts/smoke-work-publish.ts) ·
-[Worker regression](../test/workspace-review-summary.test.ts).
+[Worker regression](../test/workspace-review-summary.test.ts) ·
+[Native base and head smoke](../scripts/smoke-composite-workspace.ts).
 
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Qualify **R2-9.5 review package/local patch handoff** and

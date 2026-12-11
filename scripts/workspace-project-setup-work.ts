@@ -172,7 +172,7 @@ async function readServerSnapshot(api: ReturnType<typeof apiFor>, request: Works
 
 function matchesFreshnessIdentity(value: Record<string, unknown>, request: WorkspaceCheckRequest): boolean {
   return value.requestID === request.requestID && value.expectedBindingID === request.expectedBindingID && value.commitOID === request.commitOID &&
-    value.mode === "committed_only" && value.worktreeChanges === "unverified" && value.checksNotRun === true
+    value.mode === "committed_only" && value.worktreeChanges === "unverified" && value.checksNotRun === true && value.target === undefined
 }
 
 function freshnessStatus(value: Record<string, unknown>, request: WorkspaceCheckRequest, tree: string): "matched" | "stale" | "unknown" {

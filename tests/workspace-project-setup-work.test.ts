@@ -47,7 +47,7 @@ async function fixture() {
   return { root, snapshot, approval, approvalPath, cachePath, output }
 }
 
-function apiHarness(input: Awaited<ReturnType<typeof fixture>>, opts: { stale?: boolean; badAck?: boolean; calls?: string[] } = {}) {
+function apiHarness(input: Awaited<ReturnType<typeof fixture>>, opts: { stale?: boolean; baseFreshness?: boolean; badAck?: boolean; calls?: string[] } = {}) {
   const calls = opts.calls ?? [], requestIDs: string[] = []
   const fetcher = async (request: Request) => {
     const path = new URL(request.url).pathname
@@ -69,7 +69,8 @@ function apiHarness(input: Awaited<ReturnType<typeof fixture>>, opts: { stale?: 
     if (path.endsWith(`/checks/${requestID}/source`)) return Response.json(JSON.parse(input.snapshot.canonicalJSON))
     if (path.endsWith(`/checks/${requestID}/freshness`)) return Response.json({ requestID, expectedBindingID: input.snapshot.workspaceRepository.bindingID,
       commitOID: input.snapshot.commit, observedCommitOID: input.snapshot.commit, observedTreeOID: input.snapshot.tree,
-      status: opts.stale ? "stale" : "current", mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified" })
+      status: opts.stale ? "stale" : "current", mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified",
+      ...(opts.baseFreshness ? { target: "bound_base" } : {}) })
     if (path.endsWith("/" + WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT)) {
       expect(request.headers.get("authorization")).toBe(`Bearer ${collectorToken}`)
       const report = parseWorkspaceProjectSetupReport(await request.json())
@@ -166,6 +167,14 @@ test("stale preflight freshness records not_run and never invokes Docker", async
     "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, fetcher: api.fetcher, docker: async () => { throw new Error("stale setup must not run") } })
   expect(result.exitCode).toBe(2)
   expect(JSON.parse(result.stdout).receipt).toMatchObject({ outcome: "not_run", freshness: { before: "stale", after: "stale" }, cleanupConfirmed: true })
+})
+
+test("recorded-base metadata cannot verify freshness for a Work project setup", async () => {
+  const value = await fixture(), api = apiHarness(value, { baseFreshness: true })
+  const result = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
+    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, fetcher: api.fetcher, docker: async () => { throw new Error("base setup must not run") } })
+  expect(result.exitCode).toBe(2)
+  expect(JSON.parse(result.stdout).receipt).toMatchObject({ outcome: "not_run", freshness: { before: "unknown", after: "unknown" }, cleanupConfirmed: true })
 })
 
 test("report-work refuses a bad ack and never accepts standalone setup evidence", async () => {

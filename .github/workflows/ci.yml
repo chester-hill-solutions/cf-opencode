@@ -37,6 +37,22 @@ jobs:
         env:
           QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: bun run ci:local
+      - name: Verify the rendered Work review
+        env:
+          WORK_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
+          SETUP_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
+        run: |
+          bunx --no-install playwright install chromium
+          mkdir -p "$WORK_REVIEW_SCREENSHOTS"
+          bun scripts/smoke-work-publish.ts
+          bun scripts/smoke-work-setup-evidence.ts
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: work-review-screenshots
+          path: ${{ runner.temp }}/work-review/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   container-smoke:
     runs-on: ubuntu-latest

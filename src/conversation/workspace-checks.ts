@@ -10,7 +10,7 @@ import {
   WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest,
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH,
+import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID,
   WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST } from "../workspace-offline-setup"
@@ -20,6 +20,7 @@ import { WorkspaceOfflineSetupReportStore } from "./workspace-offline-setup-repo
 import { isWorkspaceProjectSetupArgv, type WorkspaceProjectSetupApproval } from "../workspace-project-setup-report"
 import { projectSetupSourceObserver, type WorkspaceCheckSourceObserver } from "./workspace-project-setup-source"
 import { WorkspaceProjectSetupReportStore } from "./workspace-project-setup-report-store"
+import { CheckError, checkHeadRequest, checkedHead, isOID, snapshotRequest, type CheckReadOptions } from "./workspace-check-source"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
 
@@ -28,7 +29,6 @@ const OWNER_PREFIX = "workspaceCheckOwner:"
 const MAX_INTENTS = 10
 const LEGACY_SOURCE_BYTES = 8 * 1024 * 1024
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const SHA256 = /^[0-9a-f]{64}$/
 type StoredCheckSource = WorkspaceCheckSnapshotIdentity & ({ canonicalJSON: string } | { etag: string })
 type VerifiedStreamTree = { files: { path: string; mode: "100644" | "100755"; oid: string }[]; symlinks: { path: string; target: string }[] }
@@ -83,13 +83,7 @@ export function matchesWorkspaceCheckTurnOwner(state: ConversationState, owner: 
     matchingWorkspaceBinding(state, binding)
 }
 
-function isOID(value: unknown): value is string {
-  return typeof value === "string" && OID.test(value)
-}
-
-export class CheckError extends Error {
-  constructor(readonly status: number, readonly code: string) { super(code) }
-}
+export { CheckError } from "./workspace-check-source"
 
 export class WorkspacePatchExportError extends Error {
   constructor(readonly status: 409 | 413) { super("Workspace patch export refused.") }
@@ -109,22 +103,6 @@ interface WorkspaceChecksOptions {
   blocked(): Promise<boolean>
   embeddedBlocked?(): Promise<boolean>
   embeddedSource?: EmbeddedWorkspaceCheckSource
-}
-
-type CheckReadOptions = { signal?: AbortSignal; ancestor?: string; target?: WorkspaceCheckRequest["target"] }
-
-function checkedHead(value: unknown, binding: WorkspaceCheckIntent["binding"]): { commit: string; tree: string } {
-  const body = value as Record<string, unknown>
-  if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
-    body.worktreeChanges !== "unverified" || !isOID(body.commit) || !isOID(body.tree) ||
-    body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-  return { commit: body.commit, tree: body.tree }
-}
-
-function snapshotRequest(intent: WorkspaceCheckIntent) {
-  const binding = { workspaceRepository: intent.binding }
-  if (intent.target === "bound_base") return { path: WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, body: binding }
-  return { path: "/workspace/checks/snapshot", body: { ...binding, commit: intent.commitOID } }
 }
 
 function publicCheckRequest(value: unknown): WorkspaceCheckRequest {
@@ -408,7 +386,9 @@ export class ConversationWorkspaceChecks {
   }
 
   async create(request: WorkspaceCheckRequest, project?: ProjectSetupAdmission): Promise<Response> {
-    if (isWorkspaceProjectSetupArgv(request.argv) !== Boolean(project)) throw new CheckError(409, "PROJECT_SETUP_REQUIRES_TYPED_INTENT")
+    if (isWorkspaceProjectSetupArgv(request.argv) !== Boolean(project) || (project && request.target !== undefined)) {
+      throw new CheckError(409, "PROJECT_SETUP_REQUIRES_TYPED_INTENT")
+    }
     const observer = project ? projectSetupSourceObserver(project.approval) : undefined
     return this.options.admission(async () => {
       let intent = await this.get(request.requestID)
@@ -688,16 +668,14 @@ export class ConversationWorkspaceChecks {
   }
 
   private async readHead(binding: WorkspaceCheckIntent["binding"], options: CheckReadOptions = {}): Promise<{ commit: string; tree: string }> {
-    const { signal = AbortSignal.timeout(10_000), ancestor, target } = options
-    const path = target === "bound_base" ? WORKSPACE_BASE_CHECK_HEAD_PATH : "/workspace/checks/head"
+    const { signal = AbortSignal.timeout(10_000), target } = options
+    const { path, body } = checkHeadRequest(binding, options)
     const response = await within(this.options.control().fetch(`http://container${path}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceRepository: binding, ancestor }),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
       signal, redirect: "manual",
     }), 10_000)
     if (!response.ok) { cancel(response.body); throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE") }
-    const head = checkedHead(await readJSON(response.body, 16 * 1024, 10_000), binding)
-    if (target === "bound_base" && head.commit !== binding.baseCommit) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-    return head
+    return checkedHead(await readJSON(response.body, 16 * 1024, 10_000), binding, target)
   }
 
   /** Sample committed metadata from a warm checkout for review without creating a check. */

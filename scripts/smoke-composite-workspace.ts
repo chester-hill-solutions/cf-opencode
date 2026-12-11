@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { boundedDockerRunner, collectWorkspaceCheck } from "./workspace-check-docker"
 import { readOfflineSetupEvidence } from "./workspace-offline-setup-evidence"
-import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { verifyWorkspaceCheckSnapshot, WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../src/workspace-check-snapshot"
 import {
   WORKSPACE_OFFLINE_SETUP_ARGV, WORKSPACE_OFFLINE_SETUP_ARTIFACT, WORKSPACE_OFFLINE_SETUP_BUN_VERSION,
   WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_PROFILE,
@@ -89,14 +89,14 @@ async function seedRepository(name: string, origin: string) {
     "git add target.txt binary.dat run.sh shortcut removed.txt",
     "git commit -qm candidate",
   ].join("\n"))
-  const [base, commit, tree] = (await asAgent(name, "git", "rev-parse", "HEAD^", "HEAD", "HEAD^{tree}")).split("\n")
+  const [base, commit, tree, baseTree] = (await asAgent(name, "git", "rev-parse", "HEAD^", "HEAD", "HEAD^{tree}", "HEAD~1^{tree}")).split("\n")
   const binding = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, bindingID: runID, repository, baseBranch: "main", workingBranch, status: "bound", baseCommit: base })
   // Seed the synthetic binding mirror instead of cloning from a live repository.
   await asAgent(name, "bun", "-e", 'await Bun.write("/var/lib/aboiteau/state/workspace-repository.json", process.argv[1])', JSON.stringify(binding))
   await control(origin, "/configure", JSON.stringify({ workspaceRepository: binding }))
   const started = await (await control(origin, "/start", "{}")).json()
   assert.deepEqual(started.workspaceRepository, binding)
-  return { binding, base, commit, tree }
+  return { binding, base, commit, tree, baseTree }
 }
 
 async function capture(origin: string, name: string, fixture: Awaited<ReturnType<typeof seedRepository>>) {
@@ -171,6 +171,31 @@ async function checkRestoredCommit(origin: string, directory: string, checkerID:
   return receipt
 }
 
+async function checkRecordedBase(origin: string, directory: string, checkerID: string, fixture: FixtureRevision) {
+  const body = JSON.stringify({ workspaceRepository: fixture.binding })
+  const snapshot = await verifyWorkspaceCheckSnapshot(await (await control(origin, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, body)).json())
+  assert.equal(snapshot.commit, fixture.base)
+  assert.equal(snapshot.tree, fixture.baseTree)
+  assert.notEqual(snapshot.tree, fixture.tree)
+  assert.deepEqual(snapshot.files.map(file => file.path), ["removed.txt"])
+
+  const fresh = async () => {
+    const head = await (await control(origin, WORKSPACE_BASE_CHECK_HEAD_PATH, body)).json()
+    return head.commit === fixture.base && head.tree === fixture.baseTree ? "matched" as const : "stale" as const
+  }
+  await mkdir(directory, { mode: 0o700 })
+  const request = { requestID: randomUUID(), expectedBindingID: fixture.binding.bindingID, commitOID: fixture.base,
+    target: "bound_base" as const, imageID: checkerID, timeoutMs: 30_000,
+    argv: ["bun", "-e", 'if (await Bun.file("target.txt").exists()) process.exit(1); console.log(await Bun.file("removed.txt").text())'] }
+  const receipt = await collectWorkspaceCheck({ directory, request, snapshot, before: await fresh(), after: fresh })
+  assert.equal(receipt.outcome, "passed")
+  assert.equal(receipt.cleanupConfirmed, true)
+  assert.deepEqual(receipt.freshness, { before: "matched", after: "matched" })
+  assert.equal(await readFile(join(directory, "stdout.log"), "utf8"), "delete me\n")
+  assert.equal(await exactFreshness(origin, fixture), "matched", "Checking the recorded base must preserve the working head")
+  return receipt
+}
+
 /** Use a separate committed two-file fixture after the restored-link check. */
 async function seedSetupCommit(name: string, previous: FixtureRevision): Promise<FixtureRevision> {
   await asAgent(name, "git", "rm", "--", "target.txt", "binary.dat", "run.sh", "shortcut")
@@ -233,11 +258,13 @@ try {
   const restored = await launch(restoreName, agent)
   const reconciliation = await restore(restored, restoreName, saved, fixture)
   const checkReceipt = await checkRestoredCommit(restored, join(directory, "check"), checker.id, fixture)
+  const baseCheck = await checkRecordedBase(restored, join(directory, "base-check"), checker.id, fixture)
   const offlineSetup = await proveOfflineSetup({ origin: restored, name: restoreName, directory: join(directory, "setup"), checkerID: checker.id, fixture })
   const summary = { sourceRevision: QUALIFICATION_REVISION ?? GITHUB_SHA ?? null, platform: hostPlatform, agent, checker, fixture,
-    workspaceArchiveSHA256: digest(saved.workspace), stateArchiveSHA256: digest(saved.state), sourcePatchSHA256: digest(saved.patch), reconciliation, checkReceipt, offlineSetup }
+    workspaceArchiveSHA256: digest(saved.workspace), stateArchiveSHA256: digest(saved.state), sourcePatchSHA256: digest(saved.patch), reconciliation, checkReceipt, baseCheck, offlineSetup }
   await writeFile(join(directory, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 })
   console.log(`Passed composite restore and exact-commit check for ${fixture.commit} (${fixture.tree})`)
+  console.log(`Passed recorded-base check for ${fixture.base} (${fixture.baseTree}) with the working head preserved`)
   console.log(`Passed pinned offline setup for ${offlineSetup.receipt.request.commitOID} (${offlineSetup.receipt.treeOID})`)
 } finally {
   const ids = await dock(["container", "ls", "--all", "--filter", "label=" + label, "--format", "{{.ID}}"])

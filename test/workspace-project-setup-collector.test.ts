@@ -23,7 +23,7 @@ const manifest = '{"name":"work-setup","dependencies":{"example":"1.2.3"}}\n'
 const lockfile = '{"lockfileVersion":2,"configVersion":1,"workspaces":{"":{"name":"work-setup","dependencies":{"example":"1.2.3"}}},"packages":{"example":["example@1.2.3","",{},"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]}}\n'
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 
-async function checkedSnapshot(binding: WorkspaceRepositoryReceipt) {
+async function checkedSnapshot(binding: WorkspaceRepositoryReceipt, atBase: boolean) {
   const blob = async (content: string) => ({ oid: await workspaceCheckObjectOID("blob", Buffer.from(content), "SHA-1"), type: "blob", contentBase64: Buffer.from(content).toString("base64") })
   const [manifestBlob, lockBlob] = await Promise.all([blob(manifest), blob(lockfile)])
   const tree = Buffer.concat([Buffer.from("100644 bun.lock\0"), Buffer.from(lockBlob.oid, "hex"),
@@ -31,20 +31,21 @@ async function checkedSnapshot(binding: WorkspaceRepositoryReceipt) {
   const treeOID = await workspaceCheckObjectOID("tree", tree, "SHA-1")
   const commit = Buffer.from(`tree ${treeOID}\nauthor Work Fixture <fixture@example.invalid> 1 +0000\ncommitter Work Fixture <fixture@example.invalid> 1 +0000\n\nWork setup fixture\n`)
   const commitOID = await workspaceCheckObjectOID("commit", commit, "SHA-1")
-  const snapshot = await verifyWorkspaceCheckSnapshot({ schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", workspaceRepository: binding,
+  const workspaceRepository = atBase ? { ...binding, baseCommit: commitOID } : binding
+  const snapshot = await verifyWorkspaceCheckSnapshot({ schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", workspaceRepository,
     commit: commitOID, tree: treeOID, objects: [manifestBlob, lockBlob, { oid: commitOID, type: "commit", contentBase64: commit.toString("base64") },
       { oid: treeOID, type: "tree", contentBase64: tree.toString("base64") }] })
   return { snapshot, inputs: { manifestOID: manifestBlob.oid, lockfileOID: lockBlob.oid } }
 }
 
-async function fixture(key: string) {
+async function fixture(key: string, atBase = false) {
   return runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
     const store = new ConversationStore(state.storage)
     const selection = await store.selectWorkspaceRepository({ repository: "https://github.com/example/work-project", baseBranch: "main", workingBranch: "task/setup" }, crypto.randomUUID())
     if (!selection.binding) throw new Error("fixture binding missing")
-    const binding = { ...selection.binding, status: "bound" as const, baseCommit: "a".repeat(40) }
+    const { snapshot, inputs } = await checkedSnapshot({ ...selection.binding, status: "bound", baseCommit: "a".repeat(40) }, atBase)
+    const binding = snapshot.workspaceRepository
     await store.acknowledgeWorkspaceRepository(binding)
-    const { snapshot, inputs } = await checkedSnapshot(binding)
     const approval: WorkspaceProjectSetupApproval = { schemaVersion: 1, inputs, inventory: workspaceProjectSetupInventory([{ name: "example", version: "1.2.3" }]),
       profile: { schemaVersion: 1, source: { repository: binding.repository, commit: snapshot.commit, tree: snapshot.tree,
         manifestSHA256: hash(manifest), lockfileSHA256: hash(lockfile) }, checker: { imageID: "sha256:" + "e".repeat(64), platform: "linux/amd64", bunVersion: "1.4.5" },
@@ -131,6 +132,12 @@ it("retains one exact host-reported project setup from a Work export, separate f
 
   const review = async () => (await (await api(key, "review")).json()) as WorkspaceReview
   expect(await review()).toMatchObject({ checks: [], projectSetup: [{ requestID: intent.requestID, verified: true, comparison: "matches", approval: "matches" }] })
+  const summaryQuery = new URLSearchParams({ bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.snapshot.commit, tree: f.snapshot.tree })
+  const summary = await api(key, `review/summary?${summaryQuery}`)
+  expect(summary.status).toBe(200)
+  const summaryText = await summary.text()
+  expect(summaryText).toContain("No current authoritative check result matches this exact commit and tree.")
+  expect(summaryText).not.toContain(intent.requestID)
   f.changeTree()
   expect(await review()).toMatchObject({ projectSetup: [{ requestID: intent.requestID, verified: false, comparison: "different" }] })
   await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
@@ -153,4 +160,19 @@ it("refuses to export when the verified root blob bytes differ from their approv
   expect(response.status).toBe(503)
   expect((await api(key, `checks/${requestID}/source`)).status).toBe(409)
   expect(await (await api(key, "review")).json()).toMatchObject({ checks: [] })
+})
+
+it("refuses a report from a recorded-base intent even when base and working head coincide", async () => {
+  const key = `project-setup-base-intent:${crypto.randomUUID()}`, f = await fixture(key, true)
+  const intent = await exportWork(key, f), report = reportFor(intent, f.approval)
+  expect(intent.binding.baseCommit).toBe(intent.commitOID)
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+    await state.storage.put(`workspaceCheck:${intent.requestID}`, { ...intent, target: "bound_base" })
+  })
+  const response = await postReport(key, f.approval, report)
+  expect(response.status).toBe(409)
+  expect(JSON.stringify(await response.json())).toContain("PROJECT_SETUP_INTENT_MISMATCH")
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+    expect((await state.storage.list({ prefix: "workspaceProjectSetupReport:" })).size).toBe(0)
+  })
 })

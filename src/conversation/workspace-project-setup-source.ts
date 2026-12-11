@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { WORKSPACE_PROJECT_SETUP_LIMITS } from "../workspace-project-setup"
-import { workspaceProjectSetupArgv, type WorkspaceProjectSetupApproval, type WorkspaceProjectSetupReport } from "../workspace-project-setup-report"
-import type { WorkspaceCheckIntent } from "../workspace-check"
+import { WORKSPACE_PROJECT_SETUP_TIMEOUT_MS, workspaceProjectSetupArgv, type WorkspaceProjectSetupApproval, type WorkspaceProjectSetupReport } from "../workspace-project-setup-report"
+import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import { workspaceCheckObjectOID, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckGitObject, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 
 type TreeFile = { path: string; mode: "100644" | "100755"; oid: string }
@@ -63,7 +63,9 @@ export function projectSetupSourceObserver(approval: WorkspaceProjectSetupApprov
 }
 
 export function matchesProjectSetupIntent(intent: WorkspaceCheckIntent, { approval, receipt }: WorkspaceProjectSetupReport): boolean {
-  return intent.status === "exported" && Boolean(intent.source) && JSON.stringify(intent.argv) === JSON.stringify(workspaceProjectSetupArgv(receipt.approvalSHA256)) &&
-    intent.requestID === receipt.requestID && intent.commitOID === receipt.commitOID && intent.imageID === approval.profile.checker.imageID &&
-    JSON.stringify(intent.binding) === JSON.stringify(receipt.binding) && intent.source?.treeOID === receipt.treeOID && intent.source.sourceSHA256 === receipt.sourceSHA256
+  if (intent.status !== "exported" || !intent.source || intent.target !== undefined) return false
+  const request = { requestID: receipt.requestID, expectedBindingID: receipt.binding.bindingID, commitOID: receipt.commitOID,
+    argv: workspaceProjectSetupArgv(receipt.approvalSHA256), imageID: approval.profile.checker.imageID, timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS }
+  return sameWorkspaceCheckRequest(intent, request) && JSON.stringify(intent.binding) === JSON.stringify(receipt.binding) &&
+    intent.source.treeOID === receipt.treeOID && intent.source.sourceSHA256 === receipt.sourceSHA256
 }

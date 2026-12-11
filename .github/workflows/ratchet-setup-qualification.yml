@@ -10,6 +10,9 @@ on:
       - scripts/qualify-ratchet-setup.ts
       - scripts/smoke-ratchet-work-setup.ts
       - scripts/workspace-project-setup*.ts
+      - src/conversation/workspace-check*.ts
+      - src/conversation/workspace-project-setup*.ts
+      - src/workspace-check*.ts
       - src/workspace-project-setup*.ts
       - tests/*ratchet*setup*.test.ts
 
