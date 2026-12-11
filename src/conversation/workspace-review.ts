@@ -8,6 +8,7 @@ import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWo
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
+import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
 
 export { WORKSPACE_REVIEW_RESTORE_PATH }
 
@@ -205,9 +206,13 @@ async function readReview(
   ])
   const matching = intents.filter((intent) => JSON.stringify(intent.binding) === identity)
     .sort((a, b) => b.createdAt - a.createdAt)
-  const results = await Promise.all(matching.map(async (intent) =>
-    reviewCheck(intent, head, await dispatcher.get(intent.requestID))))
-  return { ...review, head, checks: results }
+  const rows = await Promise.all(matching.map(async (intent): Promise<RetainedReviewCheck> => {
+    const execution = await dispatcher.get(intent.requestID)
+    return { check: reviewCheck(intent, head, execution), profile: comparisonProfile(execution) }
+  }))
+  const { baselineChecks, baselineComparisons } = compareRetainedChecks(rows, binding.baseCommit, head)
+  return { ...review, head, checks: rows.map(({ check }) => check), baselineComparisons,
+    coverage: { ...review.coverage, baselineChecks } }
 }
 
 /** Share Work's head and check projection while reading only retained publication receipts. */

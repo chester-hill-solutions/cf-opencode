@@ -11,6 +11,7 @@ import type { DailyOccurrence } from "../../src/automation-schedule"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
 import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
+import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
 import { api, apiAck, apiBlob, ApiError } from "../shared/api"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
@@ -92,6 +93,11 @@ export async function bindWorkspaceRepository(token: string, key: string, body: 
     throw new Error("The saved repository binding does not match this selection.")
   }
   return binding
+}
+
+export async function readWorkspacePreflight(token: string, key: string, signal: AbortSignal): Promise<WorkspacePreflight> {
+  const report = await read<unknown>(token, `${conversationPath(key)}/workspace/preflight`, signal)
+  return parseWorkspacePreflight(report)
 }
 
 export function readSyncStatus(token: string, key: string, signal: AbortSignal) {

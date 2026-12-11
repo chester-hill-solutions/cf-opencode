@@ -15,6 +15,8 @@ import { WorkTurns, type WorkTurnSelection } from "./work-turns"
 import { WorkAutomation } from "./work-automation"
 import { WorkGitHubReviewPreview } from "./work-github-review-preview"
 import { WorkRepositoryBinding } from "./work-repository-binding"
+import { WorkReadiness } from "./work-readiness"
+import type { WorkspaceRepositoryBinding } from "../../src/workspace-repository"
 import type { WorkSubmission } from "./work-submissions"
 
 const phaseLabels: Record<ConversationTurnList["phase"], string> = {
@@ -259,11 +261,12 @@ function selectedWorkTurn(selection: WorkTurnSelection | null, submission: WorkS
   return submission?.kind === "receipt" ? { turnID: submission.turnID, request: 0 } : null
 }
 
-function FreshWorkRepository({ work, submission, ...source }: Parameters<typeof WorkRepositoryBinding>[0] & {
+function FreshWorkRepository({ work, submission, ...source }: Omit<Parameters<typeof WorkRepositoryBinding>[0], "selectionAllowed"> & {
   work: ConversationTurnList | undefined; submission: WorkSubmission | undefined
 }) {
-  if (work?.phase !== "idle" || work.sessionID || work.turns.length > 0 || work.queueDepth > 0 || submission) return null
-  return <WorkRepositoryBinding {...source} />
+  const selectionAllowed = Boolean(work && !submission && !work.slackConnected && work.phase === "idle" &&
+    !work.sessionID && work.turns.length === 0 && work.queueDepth === 0)
+  return <WorkRepositoryBinding {...source} selectionAllowed={selectionAllowed} />
 }
 
 function WorkAttentionSection({ work, ...source }: Omit<WorkAttentionProps, "work"> & { work: ConversationTurnList | undefined }) {
@@ -294,21 +297,18 @@ interface WorkspaceToolsProps {
   recoveryScope: string | null
   work: ConversationTurnList | undefined
   canSend: boolean
-  submission: WorkSubmission | undefined
   selectedTurnID?: string
   slackConnected: boolean
-  onSaving(saving: boolean): void
   onSaved(): void
   onWorkChanged(): void
   onViewTurn(turnID: string): void
 }
 
-function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, submission, selectedTurnID, slackConnected,
-  onSaving, onSaved, onWorkChanged, onViewTurn }: WorkspaceToolsProps) {
+function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, selectedTurnID, slackConnected,
+  onSaved, onWorkChanged, onViewTurn }: WorkspaceToolsProps) {
   return (
     <section aria-labelledby="workspace-tools-heading">
       <h3 id="workspace-tools-heading">Workspace tools</h3>
-      {canSend && <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation} onSaving={onSaving} />}
       {work && <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />}
       <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected}
         turns={work?.turns} selectedTurnID={selectedTurnID} />
@@ -340,6 +340,8 @@ export function WorkPanel({
   const [selection, setSelection] = useState<WorkTurnSelection | null>(() =>
     initialTurnID ? { turnID: initialTurnID, request: 0, openReply: true } : null)
   const [bindingSaving, setBindingSaving] = useState(false)
+  const [repositoryBinding, setRepositoryBinding] = useState<WorkspaceRepositoryBinding | null>()
+  const onRepositoryBinding = useCallback((binding: WorkspaceRepositoryBinding | null) => setRepositoryBinding(binding), [])
 
   function viewTurn(turnID: string) {
     setSelection(current => ({ turnID, request: (current?.request ?? 0) + 1 }))
@@ -367,6 +369,10 @@ export function WorkPanel({
       {/* Anything waiting on the user comes before anything they can start. */}
       <WorkAttentionSection work={work} token={token} conversation={conversation} refresh={refresh} />
 
+      <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation}
+        onSaving={setBindingSaving} onBinding={onRepositoryBinding} />
+      <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
+
       {/* The request the user is most likely here to send. */}
       {canSend && <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
         submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
@@ -383,8 +389,8 @@ export function WorkPanel({
 
       {/* Everything that acts on the durable workspace rather than a single turn. */}
       <WorkspaceTools token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
-        canSend={canSend} submission={submission} selectedTurnID={selectedWorkTurn(selection, submission)?.turnID} slackConnected={slackConnected}
-        onSaving={setBindingSaving} onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
+        canSend={canSend} selectedTurnID={selectedWorkTurn(selection, submission)?.turnID} slackConnected={slackConnected}
+        onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
 
       {/* Read-only state and failures come last. */}
       <WorkDiagnostics work={work} error={error} />
