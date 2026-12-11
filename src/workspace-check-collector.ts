@@ -2,12 +2,24 @@ import type { Env } from "./env"
 import { bearerAuthorized } from "./control-auth"
 import { CHECK_UUID, parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
+import {
+  parseWorkspaceOfflineSetupReport, workspaceOfflineSetupReportSHA256,
+  WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT, type WorkspaceOfflineSetupReport,
+} from "./workspace-offline-setup-report"
 import { legacySettings } from "./vault"
+import { workspaceProjectSetupReportIngress } from "./workspace-project-setup-ingress"
+import { forwardWorkspaceSetupReport } from "./workspace-setup-report-forward"
 
 export interface CheckCollectorOwner { conversationKey: string; collectorID: string; claimRequestID: string; imageID: string; claimedAt: number }
+export interface OfflineSetupCollectorConfig { collectorID: string; imageID: string; platform: "linux/amd64" | "linux/arm64" }
 const KEY = /^[A-Za-z0-9:.\\_-]{1,256}$/
 const IMAGE = /^sha256:[a-f0-9]{64}$/
+const setupReportPath = new RegExp(`^/api/check-collector/conversations/([^/]+)/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}$`)
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } })
+function validCollectorToken(env: Env): boolean {
+  const token = env.CHECK_COLLECTOR_TOKEN
+  return !!token && token.length >= 32 && !/[\s\x00-\x1f\x7f]/.test(token) && token !== env.API_TOKEN
+}
 function machineIdentityPin(value: string | undefined): string | undefined {
   if (value !== undefined && !/^[a-f0-9]{64}$/.test(value)) throw new Error("Check collector is not configured")
   return value
@@ -19,10 +31,19 @@ export function checkCollectorConfig(env: Env): { collectorID: string; imageID: 
   const timeoutMs = Number(env.CHECK_RUNNER_TIMEOUT_MS ?? "120000")
   const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
   const machineIdentitySHA256 = machineIdentityPin(env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256)
-  if (!env.CHECK_COLLECTOR_TOKEN || env.CHECK_COLLECTOR_TOKEN.length < 32 || /[\s\x00-\x1f\x7f]/.test(env.CHECK_COLLECTOR_TOKEN) || env.CHECK_COLLECTOR_TOKEN === env.API_TOKEN ||
+  if (!validCollectorToken(env) ||
     !env.CHECK_COLLECTOR_ID || !CHECK_UUID.test(env.CHECK_COLLECTOR_ID) || !env.CHECK_RUNNER_IMAGE_ID || !IMAGE.test(env.CHECK_RUNNER_IMAGE_ID) ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000 || (platform !== "linux/amd64" && platform !== "linux/arm64")) throw new Error("Check collector is not configured")
   return withMachineIdentity({ collectorID: env.CHECK_COLLECTOR_ID, imageID: env.CHECK_RUNNER_IMAGE_ID, timeoutMs, platform }, machineIdentitySHA256)
+}
+/** Offline setup reports use an independent image pin, but the collector identity and platform remain shared. */
+export function checkOfflineSetupCollectorConfig(env: Env): OfflineSetupCollectorConfig | undefined {
+  if (!validCollectorToken(env) || env.CHECK_COLLECTOR_TOKEN === env.MCP_TOKEN) return undefined
+  const { CHECK_COLLECTOR_ID: collectorID, CHECK_SETUP_IMAGE_ID: imageID } = env
+  const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
+  if (!collectorID || !CHECK_UUID.test(collectorID) || !imageID || !IMAGE.test(imageID) ||
+    (platform !== "linux/amd64" && platform !== "linux/arm64")) return undefined
+  return { collectorID, imageID, platform }
 }
 export function sameCheckCollectorOwner(left: CheckCollectorOwner, right: CheckCollectorOwner): boolean {
   return left.conversationKey === right.conversationKey && left.collectorID === right.collectorID && left.claimRequestID === right.claimRequestID && left.imageID === right.imageID
@@ -33,6 +54,53 @@ export function parseCheckCollectorOwner(value: unknown): CheckCollectorOwner {
     !Number.isSafeInteger(body.claimedAt) || (body.claimedAt as number) < 0) throw new Error("Invalid collector owner")
   const claim = parseWorkspaceCheckCollectorClaimRequest({ collectorID: body.collectorID, claimRequestID: body.claimRequestID, imageID: body.imageID })
   return { conversationKey: body.conversationKey, ...claim, claimedAt: body.claimedAt as number }
+}
+
+async function readSetupReport(request: Request): Promise<WorkspaceOfflineSetupReport | undefined> {
+  try {
+    const bytes = await readWorkspaceCheckBytes(request.body, WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES)
+    return parseWorkspaceOfflineSetupReport(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)))
+  } catch { return undefined }
+}
+
+function sameSetupCollector(report: WorkspaceOfflineSetupReport, config: OfflineSetupCollectorConfig): boolean {
+  return report.collectorID === config.collectorID && report.receipt.request.imageID === config.imageID &&
+    report.receipt.platform === config.platform
+}
+
+async function forwardSetupReport(env: Env, key: string, report: WorkspaceOfflineSetupReport): Promise<Response> {
+  return forwardWorkspaceSetupReport(env, key, {
+    path: `/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, body: report,
+    requestID: report.receipt.request.requestID, reportSHA256: workspaceOfflineSetupReportSHA256(report), mismatch: "offline setup acknowledgement unavailable",
+  })
+}
+
+function setupConversationKey(rawKey: string): string | undefined {
+  try {
+    const key = decodeURIComponent(rawKey)
+    return KEY.test(key) ? key : undefined
+  } catch { return undefined }
+}
+
+async function handleOfflineSetupReport(request: Request, env: Env, rawKey: string): Promise<Response> {
+  const token = env.CHECK_COLLECTOR_TOKEN
+  if (!token || !bearerAuthorized(request.headers.get("authorization") ?? "", token)) return json({ error: "unauthorized" }, 401)
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  const config = checkOfflineSetupCollectorConfig(env)
+  if (!config) return json({ error: "offline setup reporting is not configured" }, 503)
+  const key = setupConversationKey(rawKey)
+  if (!key) return json({ error: "invalid conversation key" }, 400)
+  const report = await readSetupReport(request)
+  if (!report) return json({ error: "invalid offline setup report" }, 400)
+  if (!sameSetupCollector(report, config)) return json({ error: "offline setup collector configuration mismatch" }, 403)
+  try { return await forwardSetupReport(env, key, report) }
+  catch { return json({ error: "offline setup report is unavailable" }, 503) }
+}
+
+/** Keep setup reporting separate from ordinary collector claims and global ownership. */
+export function handleCheckCollectorRequest(request: Request, env: Env, pathname: string): Promise<Response> {
+  const setupKey = setupReportPath.exec(pathname)?.[1]
+  return workspaceProjectSetupReportIngress(request, env, pathname) ?? (setupKey ? handleOfflineSetupReport(request, env, setupKey) : handleCheckCollector(request, env))
 }
 
 /** Host-only HTTP authority: ordinary API authorization cannot reach actor completion. */

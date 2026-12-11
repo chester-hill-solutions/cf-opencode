@@ -1,6 +1,6 @@
 import { parseWorkspaceProfile, parseWorkspaceDiscardRecord, WORKSPACE_UUID, type WorkspaceProfile } from "./workspace-profile"
 import { mrkdwnEscape } from "./adapters/slack"
-import { parseWorkspaceCheckArgv } from "./workspace-check"
+import { parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
 import { parseWorkspaceRevision } from "./workspace-revision"
@@ -16,7 +16,7 @@ export interface SlackWorkspaceCommandServices {
   publishReviewed?(requestID: string): Promise<Response>
   publishRequestID?(): Promise<string>
   review?(): Promise<SlackWorkspaceReview>
-  check(argv: string[]): Promise<string>
+  check(argv: string[], target?: WorkspaceCheckRequest["target"]): Promise<string>
   checks(): Promise<string>
 }
 
@@ -74,12 +74,14 @@ async function checkControl(name: string, rawArgs: string, services: SlackWorksp
     if (rawArgs.trim()) return "Use `!checks` to inspect this thread's checks."
     return services.checks()
   }
+  const args = decodeSlackCommandEntities(rawArgs).trim()
+  const baseOption = /^--base(?:\s+|$)/.exec(args)
+  const command = baseOption ? args.slice(baseOption[0].length) : args
   let argv: string[]
   try {
-    argv = rawArgs.trim() ? parseWorkspaceCheckArgv(JSON.parse(decodeSlackCommandEntities(rawArgs))) :
-      ["bun", "--no-env-file", "--no-install", "test"]
-  } catch { return 'Use `!check` for Bun tests, or an explicit JSON argv array such as `!check ["bun","test","test/example.test.ts"]`. No check was requested.' }
-  return services.check(argv)
+    argv = command ? parseWorkspaceCheckArgv(JSON.parse(command)) : ["bun", "--no-env-file", "--no-install", "test"]
+  } catch { return 'Use `!check` for Bun tests, or an explicit JSON argv array such as `!check ["bun","test","test/example.test.ts"]`. Add `--base` after `!check` to check the bound base commit. No check was requested.' }
+  return services.check(argv, baseOption ? "bound_base" : undefined)
 }
 
 function shortCommit(value: string): string { return mrkdwnEscape(value.slice(0, 7)) }

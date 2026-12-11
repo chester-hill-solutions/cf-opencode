@@ -1,0 +1,87 @@
+name: RatchetStrap offline setup qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/ratchet-setup-qualification.yml
+      - runtime/project-setup/**
+      - scripts/prepare-ratchet-project-cache.ts
+      - scripts/qualify-ratchet-setup.ts
+      - scripts/smoke-ratchet-work-setup.ts
+      - scripts/workspace-project-setup*.ts
+      - src/conversation/workspace-check*.ts
+      - src/conversation/workspace-project-setup*.ts
+      - src/workspace-check*.ts
+      - src/workspace-project-setup*.ts
+      - tests/*ratchet*setup*.test.ts
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: aboiteau
+    env:
+      RATCHET_COMMIT: 8ba656a6aa6f951838437f57bacb4fea80a3c9a3
+      RATCHET_SOURCE: ${{ github.workspace }}/ratchet-source
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aboiteau
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: chester-hill-solutions/ratchet-strap
+          ref: ${{ env.RATCHET_COMMIT }}
+          path: ratchet-source
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Build the pinned native checker
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(docker info --format '{{.OSType}} {{.Architecture}}')" = "linux x86_64"
+          docker build --platform linux/amd64 -f runtime/project-setup/Dockerfile -t cf-opencode:ratchet-qualify .
+          checker_id="$(docker image inspect --format '{{.Id}}' cf-opencode:ratchet-qualify)"
+          printf 'PROJECT_SETUP_IMAGE_ID=%s\n' "$checker_id" >> "$GITHUB_ENV"
+      - name: Seal public dependencies and verify the frozen offline install
+        env:
+          RATCHET_EVIDENCE_OUT: ${{ runner.temp }}/ratchet-setup-evidence
+        run: |
+          check_source_checkout() {
+            head="$(git -C "$RATCHET_SOURCE" rev-parse HEAD)"
+            status="$(git -C "$RATCHET_SOURCE" status --porcelain)"
+            test "$head" = "$RATCHET_COMMIT"
+            test -z "$status"
+          }
+          check_source_checkout
+          result=0
+          bun --no-env-file scripts/qualify-ratchet-setup.ts || result=$?
+          check_source_checkout
+          exit "$result"
+      - name: Verify the native Work export and collector protocol
+        env:
+          RATCHET_WORK_SMOKE_OUT: ${{ runner.temp }}/ratchet-work-setup-evidence.json
+        run: |
+          git -C "$RATCHET_SOURCE" -c core.hooksPath=/dev/null switch -c work/ratchet-project-setup
+          git -C "$RATCHET_SOURCE" remote set-url origin https://github.com/chester-hill-solutions/ratchet-strap
+          bun --no-env-file scripts/smoke-ratchet-work-setup.ts
+          status="$(git -C "$RATCHET_SOURCE" status --porcelain)"
+          test -z "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ratchet-setup-qualification
+          path: |
+            ${{ runner.temp }}/ratchet-setup-evidence/qualification.json
+            ${{ runner.temp }}/ratchet-setup-evidence/checker/evidence.json
+            ${{ runner.temp }}/ratchet-work-setup-evidence.json
+          if-no-files-found: warn
+          retention-days: 7

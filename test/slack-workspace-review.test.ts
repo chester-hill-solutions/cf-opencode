@@ -121,6 +121,14 @@ async function bindThread() {
   return { conversation, headReads }
 }
 
+async function checkWorkSideEffects(stub: DurableObjectStub) {
+  return runInDurableObject(stub, async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    const checks = await runtime.storage.list({ prefix: "workspaceCheck" })
+    return { checks: [...checks.keys()].sort(), queue: state.queue ?? [], turns: state.turns ?? [], reservation: state.budgetReservation }
+  })
+}
+
 afterEach(() => { vi.restoreAllMocks() })
 
 it("summarizes the exact current and historical evidence and deduplicates signed intake across mailbox eviction", async () => {
@@ -213,4 +221,27 @@ it("activates read-only review on an allowlisted channel without the check chann
   await vi.waitFor(() => expect(replies).toHaveLength(3), { timeout: 2_000 })
   expect(replies[2]?.text).toContain("Workspace review is unavailable here")
   expect(replies[2]?.text).not.toContain(repository)
+})
+
+it("does not export or run a bound-base check for an unallowed actor or a non-check channel", async () => {
+  const replies = captureReplies()
+  const { conversation } = await bindThread()
+  const before = await checkWorkSideEffects(conversation)
+
+  await send("Ev-base-check-denied-actor", { user: "UUNAUTHORIZED" }, false, "<@UBOT> !check --base")
+  await deliver("Ev-base-check-denied-actor")
+  expect(await checkWorkSideEffects(conversation)).toEqual(before)
+
+  const otherChannel = "CREVIEWALLOWLISTED"
+  const otherConversation = env.CONVERSATION.getByName(`${otherChannel}:${thread}`)
+  await runInDurableObject(otherConversation, instance => {
+    const bindings = Reflect.get(instance, "env")
+    Reflect.set(bindings, "CHECK_SLACK_CHANNEL_ID", channel)
+    Reflect.set(bindings, "SLACK_ALLOWED_CHANNELS", otherChannel)
+  })
+  await send("Ev-base-check-wrong-channel", { channel: otherChannel }, false, "<@UBOT> !check --base")
+  await deliver("Ev-base-check-wrong-channel", mailbox(otherChannel, thread))
+  expect(await observedReply(replies, otherChannel, thread)).toContain("configured check channel")
+  expect(await checkWorkSideEffects(otherConversation)).toEqual({ checks: [], queue: [], turns: [], reservation: undefined })
+  expect(replies).toHaveLength(1)
 })

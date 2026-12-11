@@ -41,7 +41,7 @@ import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
-import { workspaceCheckDispatcherServices } from "./conversation/workspace-check-registration"
+import { workspaceCheckDispatcherServices, workspaceGitHubCISettings } from "./conversation/workspace-check-registration"
 import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks, WORKSPACE_REVIEW_RESTORE_PATH } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
@@ -492,11 +492,11 @@ export class Conversation extends DurableObject<Env> {
         publishStatus: () => this.workspacePublish(new Request("https://conversation/workspace/publish")),
         publishReviewed: (requestID) => this.workspacePublishReviewed(requestID),
         workspace: request => this.workspaceLifecycle.fetch(request),
-        check: async (argv, target, eventID) => {
-          try { return await this.checkDispatcher.queue(argv, target, eventID) }
+        check: async (argv, target, eventID, checkTarget) => {
+          try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
           catch (error) {
             if (error instanceof Error && "code" in error && error.code === "WORKSPACE_CHECK_RUNTIME_NOT_WARM") {
-              return "Check not queued: the workspace is not warm. Use the existing normal message/start workflow first, then retry !check after the agent is idle. This command did not start a runtime or model."
+              return "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model."
             }
             return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
           }
@@ -571,7 +571,7 @@ export class Conversation extends DurableObject<Env> {
       ensureReady: () => this.ensureReady(),
     })
     this.workspaceChecks = new ConversationWorkspaceChecks({
-      id: ctx.id.toString(), storage: ctx.storage, store: this.store,
+      id: ctx.id.toString(), storage: ctx.storage, store: this.store, settings: () => workspaceGitHubCISettings(this.env, this.key ?? ctx.id.name),
       bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
       embeddedSource: embedded?.nativeChecks?.source,
       embeddedBlocked: () => nativeCheckMaintenance(this.recoveryActions.active, () => this.runtimeUpgrades.hasPending(),
@@ -590,7 +590,7 @@ export class Conversation extends DurableObject<Env> {
       checks: this.workspaceChecks, checkpoints: this.checkpoints, bucket: env.CHECKPOINTS, usage: this.nativeUsage,
       turnCommand: nativeCheckGrants?.command.bind(nativeCheckGrants),
       admission: task => this.admissions.withLock(task),
-      ...workspaceCheckDispatcherServices(env, () => this.key ?? ctx.id.name ?? ctx.id.toString(), at => this.scheduler.schedule("check:notify", at)),
+      ...workspaceCheckDispatcherServices(env, () => this.key ?? ctx.id.name ?? ctx.id.toString(), at => this.scheduler.schedule("check:notify", at), this.workspaceChecks),
     })
     connectOperatorNativeChecks({ usage: this.nativeUsage, embedded, grants: nativeCheckGrants, storage: ctx.storage, store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher, env, admission: task => this.admissions.withLock(task) })
     this.providerRepair = new ConversationProviderRepair({

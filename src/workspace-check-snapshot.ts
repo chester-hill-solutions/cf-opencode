@@ -2,6 +2,9 @@ import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
 
+export const WORKSPACE_BASE_CHECK_HEAD_PATH = "/workspace/checks/base/head"
+export const WORKSPACE_BASE_CHECK_SNAPSHOT_PATH = "/workspace/checks/base/snapshot"
+
 export const WORKSPACE_CHECK_SNAPSHOT_LIMITS = {
   objects: 4096, files: 2048, objectBytes: 4 * 1024 * 1024,
   totalBytes: 32 * 1024 * 1024, wireBytes: 48 * 1024 * 1024, depth: 32, pathBytes: 240,

@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Button, FieldError, Status } from "@aboiteau/ui"
 import { WORKSPACE_REVIEW_RESTORE_PATH, type WorkspaceReview, type WorkspaceReviewCheck } from "../../src/workspace-review"
 import { api } from "../shared/api"
 import { conversationPath, dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
-import { WorkOrderReview, type WorkOrderReviewSource } from "./work-order-review"
+import type { WorkOrderReviewSource } from "./work-order-review"
 import { WorkReviewChanges } from "./work-review-changes"
+import { WorkReviewHeader } from "./work-review-header"
+import { WorkGitHubCI } from "./work-github-ci"
 import { WorkPublication } from "./work-publication"
+import { WorkSetupEvidence } from "./work-setup-evidence"
 import { WorkSync } from "./work-sync"
 import { reviewCheckGroups } from "./work-review-outcomes"
 
@@ -136,7 +139,7 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
   )
 }
 
-function changeSelection({ repository, head }: WorkspaceReview) {
+function reviewSelection({ repository, head }: WorkspaceReview) {
   if (repository?.status !== "bound" || !repository.baseCommit || !head) return null
   return { bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree }
 }
@@ -146,17 +149,26 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
 }) {
   if (!review) return null
   const repository = review.repository
-  const changes = changeSelection(review)
+  const bound = repository?.status === "bound"
+  const changes = reviewSelection(review)
   return <>
-    {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
+    {bound && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
+    {bound &&
+      <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable}
+        projectReceipts={review.projectSetup} projectUnavailable={review.projectSetupUnavailable} />}
     {changes && (
       <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
     )}
     <ReviewResults review={review} />
-    {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
-      scope={scope} review={review} version={version} slackConnected={slackConnected} />}
+    {bound && <>
+      {review.githubCI && <WorkGitHubCI key={JSON.stringify([changes ?? repository.bindingID, version, scope])}
+        token={token} conversation={conversation} repository={repository.repository} head={review.head} selection={changes}
+        retained={review.githubCI} />}
+      <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
+        scope={scope} review={review} version={version} slackConnected={slackConnected} />
+    </>}
   </>
 }
 
@@ -245,27 +257,25 @@ function ReviewBody({ token, conversation, scope, slackConnected, turns, selecte
     return () => { controller.abort(); downloadRequest.current?.abort() }
   }, [token, conversation, revision])
 
+  const pending = !review && !error
   function refresh() {
+    if (pending || restore.restoring) return
     downloadRequest.current?.abort()
     setReview(null)
     setError("")
     setRevision((current) => current + 1)
   }
 
-  const head = review?.head
-  const repository = review?.repository
-  const canDownload = Boolean(head && repository?.baseCommit && repository.bindingID)
+  const selection = useMemo(() => review && reviewSelection(review), [review])
   async function download() {
-    if (!head || !repository?.baseCommit || downloadRequest.current) return
+    if (!selection || downloadRequest.current) return
     const controller = new AbortController()
     downloadRequest.current = controller
     setDownloading(true)
     setError("")
     try {
-      const patch = await readPatch(token, conversation, {
-        bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree,
-      }, controller.signal)
-      if (!controller.signal.aborted) savePatch(patch, head.commit)
+      const patch = await readPatch(token, conversation, selection, controller.signal)
+      if (!controller.signal.aborted) savePatch(patch, selection.commit)
     } catch (cause) {
       if (!controller.signal.aborted) setError(errorMessage(cause))
     } finally {
@@ -274,16 +284,16 @@ function ReviewBody({ token, conversation, scope, slackConnected, turns, selecte
     }
   }
 
-  const pending = !review && !error
   return (
     <div className="review-body">
-      <div className="work-actions">
-        <Button size="sm" variant="outline" isDisabled={restore.restoring} pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
-        {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
-      </div>
-      <FieldError className="field-error">{error}</FieldError>
-      <WorkOrderReview key={selectedTurnID} token={token} conversation={conversation} turns={turns}
-        selectedTurnID={selectedTurnID} revision={revision} />
+      <WorkReviewHeader token={token} conversation={conversation} turns={turns}
+        selectedTurnID={selectedTurnID} revision={revision} selection={selection}
+        error={<FieldError className="field-error">{error}</FieldError>} actions={<>
+          <Button size="sm" variant="outline" isDisabled={restore.restoring} isPending={pending} onPress={refresh}>
+            {pending ? "Reading review…" : "Refresh review"}
+          </Button>
+          {selection && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
+        </>} />
       <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision + restore.restores}
         slackConnected={slackConnected} onSync={reviewSyncedHead} restoreAction={<ReviewRestoreAction review={review} state={restore} />} />
     </div>

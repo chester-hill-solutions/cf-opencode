@@ -307,6 +307,34 @@ pushes without force and opens a draft pull request, recording a receipt so a
 retry with the same request ID returns the first one. Local CLI/tests do not
 constitute deployment or live checkout qualification.
 
+## Download a review handoff
+
+Open **Review workspace** while the bound workspace is running. Choose the
+retained **Work turn** whose acceptance criteria belong in the handoff, or
+clear the selection to export the revision without a work order. Choose
+**Download review summary** for the text file and **Download patch** for the
+committed changes. Both downloads use the base, commit and tree shown in
+Review. The summary identifies the selected criteria as the request and lists
+up to eight retained results for that exact commit and tree. It reports the
+number of results omitted and shows each included result's cleanup status.
+If Review has a GitHub Actions observation for the same commit and tree, the
+summary also includes its observation time, reported run outcomes and GitHub
+links. Previous commits' runs stay in Review.
+
+If either download reports that the workspace changed, refresh Review and
+download the pair again. If a selected turn is unavailable, select another
+retained turn or clear the selection. For a cold workspace with a usable
+checkpoint, use **Restore workspace** explicitly before exporting.
+
+To apply the patch, use a separate clean checkout of the same repository at
+the recorded base. The CLI checks the base and working tree, applies the patch
+to the index, and verifies the resulting tree against the patch metadata.
+Compare that tree with the one in the summary.
+
+```sh
+bun scripts/workspace-patch.ts ./aboiteau-0123456789ab.patch /path/to/clean-checkout
+```
+
 ## Inspect readiness and changes in Work
 
 Select a repository in **Repository binding (optional)** before the first Work
@@ -323,12 +351,255 @@ commit and tree. The comparison appears when both results used matching
 execution inputs and their completion and cleanup are confirmed. A changed
 result helps direct the review. It does not establish what caused the change.
 
+In the configured Slack check channel, use `!check --base` to run the default
+Bun check against the binding's saved base, or add the ordinary JSON argument
+array to choose a check. The workspace must already be running and idle. The
+existing collector authorization and image configuration apply. The server
+chooses the commit and verifies its tree. It leaves the working branch and
+checkout in place, including when the current working commit is ahead of the
+base. The collector records the base result separately for Review.
+Use a matching Worker, controller image and collector runner for base checks.
+An older controller lacks the base source route, and an older collector cannot
+read the exact-base request. Existing hosted head-check evidence applies to
+head checks. Base checks have local Git and signed-flow evidence and require
+their own hosted qualification.
+
 Open **Changed files** to list paths between the recorded base and the exact
 observed commit and tree. It reads up to 128 KiB of Git change records and
 displays up to 100 paths, with tests and configuration paths first. The groups
 use common filename and directory conventions. The list covers committed files.
 Refresh Review if the checkout moves. This surface requires a Worker and
 runtime image that both support changed-file inspection.
+
+### Read GitHub Actions evidence
+
+In **Review workspace**, use **Refresh GitHub Actions** to look up the reviewed
+commit in the bound GitHub repository. This reads push-triggered runs and
+shows each reported status and conclusion with a link to its run attempt.
+Private repositories need a connected GitHub credential with Actions read
+access. Opening Review or downloading the handoff uses retained observations
+without contacting GitHub.
+
+Check the observation time if a run might have finished or been rerun since
+the last lookup. An empty result leaves the commit unverified. If GitHub
+cannot be reached, try the refresh again. After the checkout advances, find
+the previous runs under **Previous commits** and refresh for the new commit.
+GitHub identifies the commit associated with a push run. The workflow decides
+what it actually checks. Use the local check receipts and the requested task
+criteria when reviewing the patch.
+
+## Verify the pinned offline setup fixture
+
+Use a warm, idle, bound workspace whose observed HEAD contains the two exact
+[setup fixture files](../../src/workspace-offline-setup.ts). Build the owned
+offline checker from `runtime/check/Dockerfile` and supply its inspected local
+image ID. The existing `ABOITEAU_API_TOKEN` authenticates export of the
+committed source from Work. The setup runner uses a disposable checker with
+networking disabled and lifecycle hooks skipped. It verifies the pinned Bun
+fixture package inside that checker.
+
+```sh
+bun scripts/workspace-check.ts setup \
+  --url https://your-aboiteau-service.example --conversation task-123 \
+  --binding-id "$EXPECTED_BINDING_ID" --commit "$OBSERVED_COMMIT" \
+  --image "$LOCAL_CHECKER_IMAGE_ID" --timeout-ms 30000 \
+  --out ./offline-setup-evidence --json
+```
+
+Save the output beside the private evidence directory. The metadata includes
+the exact committed tree, manifest and lockfile digests, image and fixture
+artifact digests, observation freshness, outcome and cleanup. Use
+`bun scripts/workspace-check.ts observe --out ./offline-setup-evidence --json`
+to read historical evidence. A verified pass describes that disposable
+fixture install. Project checks, live workspace dependencies and general
+lockfiles need their own verification. Work readiness continues to show its
+passive observations. Save the original setup receipt in the operator's
+private evidence directory.
+
+### Report retained setup evidence to Work
+
+From the trusted collector host, supply its configured `CHECK_COLLECTOR_ID`
+and `CHECK_COLLECTOR_TOKEN`. Enable reports for the existing collector scope
+by setting `CHECK_SETUP_IMAGE_ID` to the qualified Docker checker image ID.
+The report must use the collector's configured `CHECK_RUNNER_PLATFORM`.
+Use the private output directory from the original setup run.
+
+```sh
+bun scripts/workspace-check.ts report-setup \
+  --url https://your-aboiteau-service.example --conversation task-123 \
+  --out ./offline-setup-evidence --json
+```
+
+Reporting verifies the saved receipt and the deployment's retained committed
+source for that conversation. It sends the receipt and its identities without
+raw logs. Repeating the same report recovers the original acknowledgement.
+Keep the local evidence for recovery if the response is lost.
+
+In **Review workspace**, open **Setup evidence** for the fixture outcome and
+details. A verified current pass requires the observed commit and tree, an
+exact checkout observation before and after setup, the currently pinned
+checker, successful exit, and confirmed cleanup. Review keeps the recorded
+identity visible if the checkout moves, becomes unavailable, or the setup
+checker changes. Project checks and the live checkout's dependency state
+have their own evidence.
+
+## Qualify a project from an approved Bun cache
+
+Use the local project setup command with an approved profile and a sealed
+Bun cache. The profile binds the repository URL, commit, Git tree, manifest
+and lockfile SHA-256 digests. It also pins the checker image ID, Linux
+platform, Bun version, registry, and cache byte length and SHA-256 digest.
+Stage the cache from a trusted builder using the same tool, platform, and
+registry. In a clean builder workspace, copy the approved committed root
+manifest and lockfile and configure the pinned registry. Use an empty Bun
+cache and run `bun install --frozen-lockfile --ignore-scripts --no-env-file`.
+After the install succeeds, export the cache with
+`bun pm cache pack /path/to/approved-bun-cache.pack`. Keep the pack and
+the profile together. The fixture setup command uses its own image-owned
+tarball.
+
+Build the checker from the Aboiteau checkout. Record the image ID in the
+profile and replace the placeholders with the approved values. Derive the
+Git tree and file digests from the committed objects in the project
+checkout. In `<project checkout>`, `git rev-parse "$commit^{tree}"` returns
+the tree, and `git show "$commit:package.json" | shasum -a 256` and
+`git show "$commit:bun.lock" | shasum -a 256` return the input digests.
+Use `shasum -a 256 approved-bun-cache.pack` and
+`wc -c < approved-bun-cache.pack` for the sealed archive.
+
+The project profile currently supports one Bun project root with a flat
+registry lockfile. Use the canonical HTTPS GitHub URL from the checkout's
+origin and the npm registry used by the trusted builder.
+
+```json
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/example/project",
+    "commit": "<commit object ID>",
+    "tree": "<tree object ID>",
+    "manifestSHA256": "<package.json SHA-256>",
+    "lockfileSHA256": "<bun.lock SHA-256>"
+  },
+  "checker": {
+    "imageID": "sha256:<checker image ID>",
+    "platform": "linux/amd64",
+    "bunVersion": "1.4.5"
+  },
+  "registry": "https://registry.npmjs.org",
+  "cache": { "sha256": "<sealed cache SHA-256>", "bytes": 12345 }
+}
+```
+
+```sh
+docker build --platform linux/amd64 -f runtime/project-setup/Dockerfile -t aboiteau-project-setup .
+docker image inspect --format '{{.Id}}' aboiteau-project-setup
+
+bun --no-env-file scripts/workspace-project-setup.ts inspect \
+  --profile ./approved-project.json --source /path/to/checkout \
+  --cache ./approved-bun-cache.pack
+
+bun --no-env-file scripts/workspace-project-setup.ts run \
+  --profile ./approved-project.json --source /path/to/checkout \
+  --cache ./approved-bun-cache.pack --out ./project-setup-evidence
+```
+
+Inspect verifies the local origin setting, committed objects, dependency
+graph, and cache bytes. Docker availability and whether the cache can
+satisfy the install are checked during Run. Run stages the committed root
+manifest and lockfile, restores the sealed cache, and installs the locked
+dependencies inside a disposable checker with no network and with lifecycle
+hooks skipped. The private output directory must be new.
+
+Exit code 0 means verified inputs for Inspect or a pass for Run. Exit code 1
+means the command failed before it could return a result. Exit code 2 means
+Run returned a non-pass result. Read `project-setup-evidence/evidence.json`
+for the outcome and cleanup confirmation. After an interruption or unknown
+cleanup, preserve the output and use `attempt.json` to match the container
+name and ownership labels before handling the leftover container. Use a new
+output directory when retrying. The live checkout's dependencies, build,
+tests, and authenticated Work reporting remain separate verification steps
+for this profile.
+
+### Repeat the RatchetStrap qualification
+
+The **RatchetStrap offline setup qualification** workflow runs on Linux
+amd64. Its public source checkout is pinned to commit
+`8ba656a6aa6f951838437f57bacb4fea80a3c9a3`. The builder stages that
+commit's root manifest and lockfile and downloads its dependencies from the
+public npm registry. It seals a fresh Bun cache and passes its size and digest
+to the disposable checker. The checker verifies the artifact and installs
+with networking disabled. Both stages skip lifecycle hooks.
+[Bun install integrity and offline options](https://bun.com/docs/pm/cli/install).
+
+On Linux amd64 with Bun 1.4.5, build the checker from the Aboiteau checkout
+as above. Use a clean RatchetStrap clone at the pinned revision with no
+`node_modules` directory.
+
+```sh
+RATCHET_SOURCE=/path/to/ratchet-strap \
+PROJECT_SETUP_IMAGE_ID="$(docker image inspect --format '{{.Id}}' aboiteau-project-setup)" \
+RATCHET_EVIDENCE_OUT=/path/to/new-private-evidence \
+  bun --no-env-file scripts/qualify-ratchet-setup.ts
+```
+
+Read `qualification.json` for the completed stage and outcome.
+`checker/evidence.json` records what the disposable checker observed when
+it started. In CI, report a verified install only after the job and both
+results pass and the checker confirms cleanup. Expect 44 locked Linux
+dependencies for this revision. If a stage fails, review
+`builderFailureStage` or `checkerFailureStage` when present. The checker
+distinguishes input staging, runtime verification, unpacking, installation,
+and output verification. On an interrupted local run, keep the private
+output and reconcile the owned container as described above. The workflow
+uploads the qualification and checker evidence and discards the cache and
+package files with the runner.
+
+### Report a project setup run from Work
+
+Enable project setup for one approved profile on the Work server with
+`CHECK_PROJECT_SETUP_APPROVAL`. Supply that same approval JSON to the
+local runner. For the pinned RatchetStrap revision, generate the approval
+from the verified project profile and the committed blob IDs in its clone.
+
+```sh
+commit=8ba656a6aa6f951838437f57bacb4fea80a3c9a3
+inventory_sha=720a470f51c8168a0cea264ad89af35ab7c3a09ab05e3fde1375f3df3f1524f7
+jq --arg manifestOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:package.json")" \
+  --arg lockfileOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:bun.lock")" \
+  --arg sha256 "$inventory_sha" \
+  '{schemaVersion: 1, profile: ., inputs: {$manifestOID, $lockfileOID}, inventory: {count: 44, $sha256}}' \
+  ./approved-project.json > ./approved-work-project.json
+```
+
+The bound Work checkout must be warm and on the approved commit and tree.
+Use the operator's `ABOITEAU_API_TOKEN` to export the committed Work source
+and run the disposable checker against that export.
+
+```sh
+bun --no-env-file scripts/workspace-project-setup-work.ts run-work \
+  --url "$ABOITEAU_URL" --conversation "$WORK_CONVERSATION" \
+  --binding-id "$EXPECTED_BINDING_ID" --profile ./approved-work-project.json \
+  --cache ./approved-bun-cache.pack --out ./work-project-setup-evidence --json
+```
+
+On the collector host, supply the registered `CHECK_COLLECTOR_ID` and its
+separate `CHECK_COLLECTOR_TOKEN`. Use the same private directory to report
+the result. Retrying the same report returns the original acknowledgement.
+
+```sh
+bun --no-env-file scripts/workspace-project-setup-work.ts report-work \
+  --url "$ABOITEAU_URL" --conversation "$WORK_CONVERSATION" \
+  --out ./work-project-setup-evidence --json
+```
+
+In **Review workspace**, open **Project setup** under **Setup evidence**.
+A verified current result requires the matching export, observed commit and
+tree, current approval, freshness before and after setup, and confirmed
+cleanup. A result for another commit or tree stays visible as history.
+Keep the private evidence directory if progress or reporting is interrupted.
+The collector accepts evidence tied to the Work export. The standalone
+qualification JSON stays with its native run.
 
 ## Sync a published working branch
 

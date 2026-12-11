@@ -25,7 +25,9 @@ import {
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
-import { handleCheckCollector } from "./workspace-check-collector"
+import { handleCheckCollectorRequest } from "./workspace-check-collector"
+import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
+import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "./workspace-github-ci"
 import {
   alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
@@ -54,7 +56,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
     if (url.pathname === "/health") return new Response("ok")
-    if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollector(request, env)
+    if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
     if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
     if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
       master: env.TICKET_INTAKE_WEBHOOK_KEY,
@@ -108,7 +110,12 @@ const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
-    ["workspace/automation/run", "workspace/review/restore"].includes(parts.slice(3).join("/")))
+    ["workspace/automation/run", "workspace/review/restore", WORKSPACE_PROJECT_SETUP_INTENT_PATH.slice(1), WORKSPACE_GITHUB_CI_PATH.slice(1)].includes(parts.slice(3).join("/")))
+}
+
+function isProjectSetupOperatorPath(url: URL): boolean {
+  const parts = url.pathname.split("/").filter(Boolean)
+  return parts[0] === "api" && parts[1] === "conversations" && `/${parts.slice(3).join("/")}` === WORKSPACE_PROJECT_SETUP_INTENT_PATH
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
@@ -134,13 +141,25 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: requestTenantID(url) })
   if (!auth.ok) return auth.response
+  if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
+    return Response.json({ error: "operator authorization required" }, { status: 403 })
+  }
   if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && isConversationInteractionRequest(request, url)) {
     return Response.json({ error: "unauthorized" }, { status: 401 })
   }
   const response = url.pathname === "/api/session" && request.method === "GET"
     ? await sessionContext(env, auth.actor)
-    : await handleApi(request, env, url, ctx)
+    : await handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(auth.actor) })
   return withSessionCookies(response, auth.actor)
+}
+
+function workReviewAuthority(actor: AuthActor): boolean { return actor.kind === "session" || actor.token === "api" }
+
+function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (method !== "GET" && method !== "HEAD") headers["content-type"] = "application/json"
+  if (kind === "review" && githubCI) headers[WORKSPACE_GITHUB_CI_AUTHORITY_HEADER] = "1"
+  return headers
 }
 
 /** Who the browser session is, and the CSRF token for its next write. */
@@ -229,7 +248,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  ctx: ExecutionContext,
+  { ctx, githubCI }: { ctx: ExecutionContext; githubCI: boolean },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -324,10 +343,7 @@ async function handleApi(
   if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
     // The DO owns strict routing and bounded parsing; preserve the body stream.
     const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
-      method: request.method,
-      ...(request.method === "GET" || request.method === "HEAD" ? {} : {
-        headers: { "content-type": "application/json" }, body: request.body,
-      }),
+      method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI), body: request.body,
     })
     if (suffix[1] === "automation" && request.method === "PUT" && response.ok) recordConversation()
     return response

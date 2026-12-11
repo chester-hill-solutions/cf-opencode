@@ -9,16 +9,29 @@ import { checkBinding, checkRequest, checkSnapshot, dockerResult, fakeCheckDocke
 import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckCollectorCompletion } from "../src/workspace-check-dispatch"
 import type { WorkspaceFetcher } from "../scripts/lib/workspace-api"
 import type { WorkspaceCheckMachineBackend } from "../scripts/workspace-check-machine"
+import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 
 const directories: string[] = []
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))) })
 const collectorID = "44444444-4444-4444-8444-444444444444", attemptID = "55555555-5555-4555-8555-555555555555"
-async function fixture(options: { lostClaim?: boolean; lostCompletion?: boolean; badSource?: boolean; stale?: boolean; unknown?: boolean; failExit?: number; badAck?: boolean; cleanupFails?: boolean } = {}) {
+async function runnerSource(boundBase: boolean) {
+  const [request, snapshot] = await Promise.all([checkRequest(), checkSnapshot()])
+  if (!boundBase) return { request, snapshot }
+  const binding = { ...checkBinding, baseCommit: snapshot.commit }
+  return {
+    request: { ...request, target: "bound_base" as const },
+    snapshot: await verifyWorkspaceCheckSnapshot({ ...JSON.parse(snapshot.canonicalJSON), workspaceRepository: binding }),
+  }
+}
+
+async function fixture(options: { lostClaim?: boolean; lostCompletion?: boolean; badSource?: boolean; stale?: boolean; unknown?: boolean; failExit?: number; badAck?: boolean; cleanupFails?: boolean; boundBase?: boolean; omitFreshnessTarget?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "aboiteau-runner-test-")); directories.push(directory)
-  const request = await checkRequest(), snapshot = await checkSnapshot(), docker = fakeCheckDocker({ exitCode: options.failExit, cleanupFails: options.cleanupFails })
-  const intent = { ...request, schemaVersion: 1, mode: "committed_only", binding: checkBinding, status: "exported", checksNotRun: true, createdAt: 1, source: { treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256 }, worktreeChanges: "unverified" }
+  const { request, snapshot } = await runnerSource(options.boundBase === true)
+  const docker = fakeCheckDocker({ exitCode: options.failExit, cleanupFails: options.cleanupFails })
+  const intent = { ...request, schemaVersion: 1, mode: "committed_only", binding: snapshot.workspaceRepository, status: "exported", checksNotRun: true, createdAt: 1, source: { treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256 }, worktreeChanges: "unverified" }
   const calls: { url: string }[] = [], claims: unknown[] = [], completions: unknown[] = []
   let completeCount = 0, claimCount = 0
+  const freshnessTarget = options.omitFreshnessTarget ? undefined : request.target
   const fetcher: WorkspaceFetcher = async req => {
     calls.push({ url: req.url })
     expect(req.headers.get("authorization")).toBe("Bearer synthetic-collector-key")
@@ -32,7 +45,8 @@ async function fixture(options: { lostClaim?: boolean; lostCompletion?: boolean;
       return Response.json({ claim: { ...body, attemptID, conversationKey: "channel:thread", workspaceCheck: intent } })
     }
     if (path.endsWith("/source")) return Response.json(options.badSource ? { ...JSON.parse(snapshot.canonicalJSON), commit: "c".repeat(40) } : JSON.parse(snapshot.canonicalJSON))
-    if (path.endsWith("/freshness")) return Response.json({ requestID: request.requestID, expectedBindingID: request.expectedBindingID, commitOID: request.commitOID, mode: "committed_only", worktreeChanges: "unverified", checksNotRun: true, status: options.stale ? "stale" : options.unknown ? "unknown" : "current", observedCommitOID: request.commitOID, observedTreeOID: snapshot.tree })
+    if (path.endsWith("/freshness")) return Response.json({ requestID: request.requestID, expectedBindingID: request.expectedBindingID, commitOID: request.commitOID, mode: "committed_only", worktreeChanges: "unverified", checksNotRun: true, status: options.stale ? "stale" : options.unknown ? "unknown" : "current", observedCommitOID: request.commitOID, observedTreeOID: snapshot.tree,
+      target: freshnessTarget })
     if (path.endsWith("/reconcile")) {
       const body = await req.json() as Record<string, unknown>
       expect(body).toEqual({ collectorID, claimRequestID: parseWorkspaceCheckCollectorClaimRequest(claims[0]).claimRequestID, attemptID, cleanupConfirmed: true })
@@ -61,6 +75,20 @@ test("journal precedes claim; fixed host image and collector authority produce o
   expect(completion.attemptID).toBe(attemptID)
   expect(completion.receipt.sourceSHA256).toBe(f.snapshot.snapshotSHA256)
   for (const args of f.docker.calls.filter(c => c[0] === "create")) for (const forbidden of ["--env", "-e", "--mount", "-v", "--volume"]) expect(args).not.toContain(forbidden)
+})
+
+test("collector binds freshness and completion to the bound-base target", async () => {
+  const matched = await fixture({ boundBase: true })
+  expect((await runWorkspaceCheckRunner(matched.options)).outcome).toBe("passed")
+  expect(matched.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
+  expect(parseWorkspaceCheckCollectorCompletion(matched.completions[0]).receipt.request).toMatchObject({
+    target: "bound_base", commitOID: matched.snapshot.workspaceRepository.baseCommit,
+  })
+
+  const unknown = await fixture({ boundBase: true, omitFreshnessTarget: true })
+  expect((await runWorkspaceCheckRunner(unknown.options)).outcome).toBe("not_run")
+  expect(unknown.docker.calls).toHaveLength(0)
+  expect(parseWorkspaceCheckCollectorCompletion(unknown.completions[0]).receipt.request.target).toBe("bound_base")
 })
 
 test("lost claim acknowledgement retries same frozen identity, never obtains another attempt", async () => {

@@ -22,12 +22,16 @@ export interface WorkspaceCheckHead {
   worktreeChanges: "unverified"
 }
 type Input = { workspace: string; workspaceRepository: WorkspaceRepositoryReceipt } & (
-  { mode: "snapshot"; commit: string } | { mode: "head"; ancestor?: string }
+  { mode: "snapshot"; commit: string } | { mode: "head"; ancestor?: string } |
+  { mode: "base-snapshot" } | { mode: "base-head" }
 )
+type WorkspaceCheckMode = Input["mode"]
+const snapshotMode = (mode: WorkspaceCheckMode): mode is "snapshot" | "base-snapshot" => mode === "snapshot" || mode === "base-snapshot"
 const validOID = (value: unknown, length?: number): value is string => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) && (!length || value.length === length)
 const sameReceipt = (left: WorkspaceRepositoryReceipt, right: WorkspaceRepositoryReceipt) => JSON.stringify(left) === JSON.stringify(right)
+const isBaseMode = (mode: WorkspaceCheckMode): mode is "base-head" | "base-snapshot" => mode === "base-head" || mode === "base-snapshot"
 
-export function workspaceCheckSnapshotInput(mode: Input["mode"], body: Record<string, unknown>, workspace: string, workspaceRepository: WorkspaceRepositoryReceipt): Input {
+export function workspaceCheckSnapshotInput(mode: WorkspaceCheckMode, body: Record<string, unknown>, workspace: string, workspaceRepository: WorkspaceRepositoryReceipt): Input {
   const keys = Object.keys(body).sort().join(",")
   const repo = { workspace, workspaceRepository }
   const oidLength = workspaceRepository.baseCommit.length
@@ -38,6 +42,7 @@ export function workspaceCheckSnapshotInput(mode: Input["mode"], body: Record<st
     if (keys === "workspaceRepository") return { mode, ...repo }
     if (keys === "ancestor,workspaceRepository" && validOID(body.ancestor, oidLength)) return { mode, ...repo, ancestor: body.ancestor }
   }
+  if (isBaseMode(mode) && keys === "workspaceRepository") return { mode, ...repo }
   throw failure()
 }
 
@@ -92,10 +97,28 @@ export async function readWorkspaceCheckHead(workspace: string, value: unknown, 
   return { workspaceRepository, commit, tree, mode: "committed_only", worktreeChanges: "unverified" }
 }
 
+/** Read only the immutable base object named by the bound repository receipt. */
+export async function readWorkspaceCheckBaseHead(workspace: string, value: unknown): Promise<WorkspaceCheckHead> {
+  const workspaceRepository = parseWorkspaceRepositoryReceipt(value)
+  const root = await realpath(workspace)
+  const verify = () => executeRepositoryAction({ action: "verify", workspace: root, staging: `/tmp/aboiteau-bound-${randomUUID()}`, binding: workspaceRepository })
+  await verify()
+  const commit = workspaceRepository.baseCommit
+  if (await metadata(root, ["cat-file", "-t", commit]) !== "commit") throw failure()
+  const tree = await metadata(root, ["rev-parse", "--verify", `${commit}^{tree}`])
+  if (!validOID(tree, commit.length) || await metadata(root, ["cat-file", "-t", tree]) !== "tree") throw failure()
+  await verify()
+  if (!sameReceipt(workspaceRepository, parseWorkspaceRepositoryReceipt(value)) ||
+    await metadata(root, ["cat-file", "-t", commit]) !== "commit" || await metadata(root, ["rev-parse", "--verify", `${commit}^{tree}`]) !== tree) throw failure()
+  return { workspaceRepository, commit, tree, mode: "committed_only", worktreeChanges: "unverified" }
+}
+
 /** Fetch reachable objects by full OID; attributes and working-tree bytes are irrelevant. */
-export async function readWorkspaceCheckSnapshot(workspace: string, value: unknown, expectedCommit: string): Promise<WorkspaceCheckSnapshot> {
-  const before = await readWorkspaceCheckHead(workspace, value)
-  if (!validOID(expectedCommit, before.commit.length) || before.commit !== expectedCommit) throw failure()
+async function readWorkspaceCheckGraph(
+  workspace: string,
+  before: WorkspaceCheckHead,
+  stableRead: () => Promise<WorkspaceCheckHead>,
+): Promise<WorkspaceCheckSnapshot> {
   const root = await realpath(workspace)
   const child = Bun.spawn(gitCommand(root, ["cat-file", "--batch"]), { cwd: root, env: environment, stdin: "pipe", stdout: "pipe", stderr: "ignore" })
   const reader = child.stdout.getReader()
@@ -147,8 +170,8 @@ export async function readWorkspaceCheckSnapshot(workspace: string, value: unkno
       await walk(before.tree, 0)
       child.stdin.end()
       if (await child.exited !== 0 || buffer.length !== 0) throw failure()
-      const after = await readWorkspaceCheckHead(workspace, value)
-      if (after.commit !== before.commit || after.tree !== before.tree) throw failure()
+      const after = await stableRead()
+      if (after.commit !== before.commit || after.tree !== before.tree || !sameReceipt(after.workspaceRepository, before.workspaceRepository)) throw failure()
       const graph: WorkspaceCheckSnapshot = { schemaVersion: 1, ...before, objects }
       const verified = await verifyWorkspaceCheckSnapshot(graph, { regularFilesOnly: false })
       return { schemaVersion: 1 as const, mode: verified.mode, worktreeChanges: verified.worktreeChanges, workspaceRepository: verified.workspaceRepository, commit: verified.commit, tree: verified.tree, objects: verified.objects }
@@ -162,7 +185,44 @@ export async function readWorkspaceCheckSnapshot(workspace: string, value: unkno
   }
 }
 
+export async function readWorkspaceCheckSnapshot(workspace: string, value: unknown, expectedCommit: string): Promise<WorkspaceCheckSnapshot> {
+  const before = await readWorkspaceCheckHead(workspace, value)
+  if (!validOID(expectedCommit, before.commit.length) || before.commit !== expectedCommit) throw failure()
+  return readWorkspaceCheckGraph(workspace, before, () => readWorkspaceCheckHead(workspace, value))
+}
+
+export async function readWorkspaceCheckBaseSnapshot(workspace: string, value: unknown): Promise<WorkspaceCheckSnapshot> {
+  const before = await readWorkspaceCheckBaseHead(workspace, value)
+  return readWorkspaceCheckGraph(workspace, before, () => readWorkspaceCheckBaseHead(workspace, value))
+}
+
 /** Trusted parent wrapper: never accepts a helper's self-asserted digest. */
+async function verifySnapshotAgentResult(raw: unknown, input: Extract<Input, { mode: "snapshot" | "base-snapshot" }>, receipt: WorkspaceRepositoryReceipt): Promise<VerifiedWorkspaceCheckSnapshot> {
+  const result = await verifyWorkspaceCheckSnapshot(raw, { regularFilesOnly: false })
+  const expected = input.mode === "snapshot" ? input.commit : receipt.baseCommit
+  if (!sameReceipt(result.workspaceRepository, receipt) || result.commit !== expected) throw failure()
+  return result
+}
+
+function isAgentHeadResult(raw: unknown): raw is WorkspaceCheckHead {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).sort().join(",") !== "commit,mode,tree,workspaceRepository,worktreeChanges" || !("workspaceRepository" in raw) || !("commit" in raw) || !("tree" in raw) || !("mode" in raw) || !("worktreeChanges" in raw)) throw failure()
+  return true
+}
+
+function verifyHeadAgentResult(raw: unknown, input: Extract<Input, { mode: "head" | "base-head" }>, receipt: WorkspaceRepositoryReceipt): WorkspaceCheckHead {
+  if (!isAgentHeadResult(raw)) throw failure()
+  const bound = parseWorkspaceRepositoryReceipt(raw.workspaceRepository)
+  if (!sameReceipt(bound, receipt) || !validOID(raw.commit, receipt.baseCommit.length) ||
+    (input.mode === "base-head" && raw.commit !== receipt.baseCommit) || !validOID(raw.tree, raw.commit.length) ||
+    raw.mode !== "committed_only" || raw.worktreeChanges !== "unverified") throw failure()
+  return { workspaceRepository: bound, commit: raw.commit, tree: raw.tree, mode: "committed_only", worktreeChanges: "unverified" }
+}
+
+async function verifyAgentResult(raw: unknown, input: Input, receipt: WorkspaceRepositoryReceipt): Promise<VerifiedWorkspaceCheckSnapshot | WorkspaceCheckHead> {
+  if (input.mode === "snapshot" || input.mode === "base-snapshot") return verifySnapshotAgentResult(raw, input, receipt)
+  return verifyHeadAgentResult(raw, input, receipt)
+}
+
 export async function invokeWorkspaceCheckSnapshot(input: Input, agentCommand: (args: string[]) => string[]): Promise<VerifiedWorkspaceCheckSnapshot | WorkspaceCheckHead> {
   const receipt = parseWorkspaceRepositoryReceipt(input.workspaceRepository)
   const child = Bun.spawn(agentCommand([process.execPath, import.meta.path, "--agent-read"]), {
@@ -178,19 +238,11 @@ export async function invokeWorkspaceCheckSnapshot(input: Input, agentCommand: (
     }
     const [code, text] = await Promise.race([
       Promise.all([child.exited, read()]),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(failure()), input.mode === "snapshot" ? 75_000 : 30_000) }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(failure()), snapshotMode(input.mode) ? 75_000 : 30_000) }),
     ])
     if (code !== 0) throw failure()
     const raw: unknown = JSON.parse(text)
-    if (input.mode === "snapshot") {
-      const result = await verifyWorkspaceCheckSnapshot(raw, { regularFilesOnly: false })
-      if (!sameReceipt(result.workspaceRepository, receipt) || result.commit !== input.commit) throw failure()
-      return result
-    }
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).sort().join(",") !== "commit,mode,tree,workspaceRepository,worktreeChanges" || !("workspaceRepository" in raw) || !("commit" in raw) || !("tree" in raw) || !("mode" in raw) || !("worktreeChanges" in raw)) throw failure()
-    const bound = parseWorkspaceRepositoryReceipt(raw.workspaceRepository)
-    if (!sameReceipt(bound, receipt) || !validOID(raw.commit, receipt.baseCommit.length) || !validOID(raw.tree, raw.commit.length) || raw.mode !== "committed_only" || raw.worktreeChanges !== "unverified") throw failure()
-    return { workspaceRepository: bound, commit: raw.commit, tree: raw.tree, mode: "committed_only", worktreeChanges: "unverified" }
+    return await verifyAgentResult(raw, input, receipt)
   } finally {
     if (timer) clearTimeout(timer)
     try { process.kill(-child.pid, "SIGKILL") } catch { if (child.exitCode === null) child.kill("SIGKILL") }
@@ -199,15 +251,32 @@ export async function invokeWorkspaceCheckSnapshot(input: Input, agentCommand: (
   }
 }
 
+async function readAgentRequest(request: Input): Promise<WorkspaceCheckSnapshot | WorkspaceCheckHead> {
+  switch (request.mode) {
+    case "snapshot": return readWorkspaceCheckSnapshot(request.workspace, request.workspaceRepository, request.commit)
+    case "base-snapshot": return readWorkspaceCheckBaseSnapshot(request.workspace, request.workspaceRepository)
+    case "head": return readWorkspaceCheckHead(request.workspace, request.workspaceRepository, request.ancestor)
+    case "base-head": return readWorkspaceCheckBaseHead(request.workspace, request.workspaceRepository)
+  }
+}
+
+async function readAgentInput(): Promise<string> {
+  const reader = Bun.stdin.stream().getReader(), decoder = new TextDecoder()
+  let input = "", size = 0
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) return input
+      if ((size += part.value.byteLength) > 4096) throw failure()
+      input += decoder.decode(part.value, { stream: true })
+    }
+  } finally { void reader.cancel().catch(() => {}) }
+}
+
 if (import.meta.main && process.argv[2] === "--agent-read") {
   try {
-    const reader = Bun.stdin.stream().getReader(), decoder = new TextDecoder()
-    let input = "", size = 0
-    try { for (;;) { const part = await reader.read(); if (part.done) break; if ((size += part.value.byteLength) > 4096) throw failure(); input += decoder.decode(part.value, { stream: true }) } }
-    finally { void reader.cancel().catch(() => {}) }
-    const request: Input = JSON.parse(input)
-    const result = request.mode === "snapshot" ? await readWorkspaceCheckSnapshot(request.workspace, request.workspaceRepository, request.commit) : request.mode === "head" ? await readWorkspaceCheckHead(request.workspace, request.workspaceRepository, request.ancestor) : null
-    if (!result) throw failure()
+    const request: Input = JSON.parse(await readAgentInput())
+    const result = await readAgentRequest(request)
     const output = JSON.stringify(result)
     if (Buffer.byteLength(output) > limits.wireBytes) throw failure()
     process.stdout.write(output)

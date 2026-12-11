@@ -3,8 +3,12 @@ import type { WorkspaceRepositoryBinding } from "./workspace-repository"
 import type { PublicationReceipt } from "./workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
+import type { WorkspaceOfflineSetupReview } from "./workspace-offline-setup-report"
+import type { WorkspaceProjectSetupReview } from "./workspace-project-setup-report"
+import type { WorkspaceGitHubCIReview } from "./workspace-github-ci"
 
 export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
+export const WORKSPACE_REVIEW_SUMMARY_PATH = "/workspace/review/summary"
 
 export interface WorkspaceReviewHead {
   commit: string
@@ -29,6 +33,11 @@ export interface WorkspaceReview {
   head: WorkspaceReviewHead | null
   restore?: "available" | "no_checkpoint"
   checks: WorkspaceReviewCheck[]
+  offlineSetup?: WorkspaceOfflineSetupReview[]
+  offlineSetupUnavailable?: true
+  projectSetup?: WorkspaceProjectSetupReview[]
+  projectSetupUnavailable?: true
+  githubCI?: WorkspaceGitHubCIReview
   /** Request IDs of retained checks with the same observed execution profile. */
   baselineComparisons?: Array<{ baseRequestID: string; headRequestID: string }>
   coverage: {

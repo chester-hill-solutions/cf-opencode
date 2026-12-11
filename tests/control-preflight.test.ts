@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { parseWorkspacePreflight } from "../src/workspace-preflight"
 import { WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../src/workspace-review-changes"
+import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../src/workspace-check-snapshot"
 
 const sourceRoot = join(import.meta.dir, "..")
 const token = "synthetic-control-preflight-token"
@@ -151,10 +152,12 @@ describe("control workspace preflight", () => {
     const fixture = await controlFixture()
     const workspaceRepository = { schemaVersion: 1, bindingID: "12345678-1234-4123-8123-123456789abc", repository: "https://github.com/example/snapshot", baseBranch: "main", workingBranch: "aboiteau/check", status: "bound", baseCommit: "a".repeat(40) }
     try {
-      for (const route of ["/workspace/checks/head", "/workspace/checks/snapshot"]) {
+      const checkRoutes = ["/workspace/checks/head", "/workspace/checks/snapshot", WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH]
+      for (const route of checkRoutes) {
         expect((await fixture.request(route, "POST", false)).status).toBe(401)
         expect((await fixture.request(route)).status).toBe(405)
-        const response = await fixture.request(route, "POST", true, route.endsWith("snapshot") ? { workspaceRepository, commit: workspaceRepository.baseCommit } : { workspaceRepository })
+        const body = route === "/workspace/checks/snapshot" ? { workspaceRepository, commit: workspaceRepository.baseCommit } : { workspaceRepository }
+        const response = await fixture.request(route, "POST", true, body)
         expect(response.status).toBe(409)
         expect(await response.json()).toMatchObject({ code: "WORKSPACE_CHECK_SNAPSHOT_UNAVAILABLE" })
       }

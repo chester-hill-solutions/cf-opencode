@@ -3,6 +3,7 @@ import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
 import { type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_PROFILE } from "../src/workspace-offline-setup"
 
 export const CHECK_PROFILE = "committed-offline-v1"
 export const CHECK_ENTRYPOINT = ["/usr/local/bin/bun", "--no-env-file", "--no-install", "--config=/opt/aboiteau-check/bunfig.toml", "/opt/aboiteau-check/runtime/check/bootstrap.ts"]
@@ -18,53 +19,77 @@ export interface DockerResult {
   stdoutBytes: number
   stderrBytes: number
 }
-export interface DockerOptions { timeoutMs: number; input?: string }
+export interface DockerOptions { timeoutMs: number; input?: string; inputStream?: ReadableStream<Uint8Array> }
 export type DockerRunner = (args: string[], options: DockerOptions) => Promise<DockerResult>
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
 const text = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)
 
+function dockerInput(options: DockerOptions): "pipe" | "ignore" | Blob {
+  if (options.inputStream) return "pipe"
+  return options.input === undefined ? "ignore" : new Blob([options.input])
+}
+
+async function sendDockerInput(sink: Bun.FileSink | number | undefined, stream?: ReadableStream<Uint8Array>) {
+  if (!stream) return
+  if (!sink || typeof sink === "number") throw new Error("Docker input was unavailable.")
+  const reader = stream.getReader()
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) break
+      sink.write(part.value)
+      await sink.flush()
+    }
+  } finally {
+    void reader.cancel().catch(() => {})
+    reader.releaseLock()
+    await sink.end()
+  }
+}
+
 /** Only Docker client configuration is inherited; no host variables enter Linux. */
 export function boundedDockerRunner(command: readonly string[] = ["docker"]): DockerRunner {
   return async (args, options) => {
-  const env: Record<string, string> = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" }
-  for (const key of ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION"]) {
-    if (process.env[key]) env[key] = process.env[key]!
-  }
-  const child = Bun.spawn([...command, ...args], { env, detached: true, stdin: options.input === undefined ? "ignore" : new Blob([options.input]), stdout: "pipe", stderr: "pipe" })
-  let timedOut = false, outputExceeded = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const readers: { cancel(reason?: unknown): Promise<void> }[] = []
-  const stdout = { bytes: 0, captured: 0, chunks: [] as Uint8Array[] }, stderr = { bytes: 0, captured: 0, chunks: [] as Uint8Array[] }
-  const killClient = () => {
-    try { process.kill(-child.pid, "SIGKILL") } catch { try { child.kill("SIGKILL") } catch {} }
-  }
-  const collect = async (stream: ReadableStream<Uint8Array>, sink: typeof stdout) => {
-    const reader = stream.getReader()
-    readers.push(reader)
-    try {
-      for (;;) {
-        const part = await reader.read()
-        if (part.done) break
-        sink.bytes += part.value.byteLength
-        if (sink.captured < CAPTURE_LIMIT) {
-          const piece = part.value.subarray(0, CAPTURE_LIMIT - sink.captured)
-          sink.chunks.push(piece); sink.captured += piece.byteLength
+    const env: Record<string, string> = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" }
+    for (const key of ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION"]) {
+      if (process.env[key]) env[key] = process.env[key]!
+    }
+    const child = Bun.spawn([...command, ...args], { env, detached: true, stdin: dockerInput(options), stdout: "pipe", stderr: "pipe" })
+    let timedOut = false, outputExceeded = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const readers: { cancel(reason?: unknown): Promise<void> }[] = []
+    const stdout = { bytes: 0, captured: 0, chunks: [] as Uint8Array[] }, stderr = { bytes: 0, captured: 0, chunks: [] as Uint8Array[] }
+    const killClient = () => {
+      try { process.kill(-child.pid, "SIGKILL") } catch { try { child.kill("SIGKILL") } catch {} }
+    }
+    const collect = async (stream: ReadableStream<Uint8Array>, sink: typeof stdout) => {
+      const reader = stream.getReader()
+      readers.push(reader)
+      try {
+        for (;;) {
+          const part = await reader.read()
+          if (part.done) break
+          sink.bytes += part.value.byteLength
+          if (sink.captured < CAPTURE_LIMIT) {
+            const piece = part.value.subarray(0, CAPTURE_LIMIT - sink.captured)
+            sink.chunks.push(piece); sink.captured += piece.byteLength
+          }
+          if (sink.bytes > OBSERVED_LIMIT) { outputExceeded = true; killClient(); break }
         }
-        if (sink.bytes > OBSERVED_LIMIT) { outputExceeded = true; killClient(); break }
-      }
-    } finally { void reader.cancel().catch(() => {}); reader.releaseLock() }
-  }
-  const result = (exitCode: number | null): DockerResult => ({ exitCode, timedOut, outputExceeded, stdout: new Uint8Array(Buffer.concat(stdout.chunks)), stderr: new Uint8Array(Buffer.concat(stderr.chunks)), stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes })
-  try {
-    const complete = Promise.all([child.exited, collect(child.stdout, stdout), collect(child.stderr, stderr)]).then(([exitCode]) => result(exitCode))
-    return await Promise.race([complete, new Promise<DockerResult>(resolve => {
-      timer = setTimeout(() => { timedOut = true; killClient(); resolve(result(null)) }, options.timeoutMs)
-    })])
-  } finally {
-    if (timer) clearTimeout(timer)
-    killClient()
-    for (const reader of readers) { try { void reader.cancel().catch(() => {}) } catch {} }
-  }
+      } finally { void reader.cancel().catch(() => {}); reader.releaseLock() }
+    }
+    const result = (exitCode: number | null): DockerResult => ({ exitCode, timedOut, outputExceeded, stdout: new Uint8Array(Buffer.concat(stdout.chunks)), stderr: new Uint8Array(Buffer.concat(stderr.chunks)), stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes })
+    try {
+      const complete = Promise.all([child.exited, collect(child.stdout, stdout), collect(child.stderr, stderr),
+        sendDockerInput(child.stdin, options.inputStream)]).then(([exitCode]) => result(exitCode))
+      return await Promise.race([complete, new Promise<DockerResult>(resolve => {
+        timer = setTimeout(() => { timedOut = true; killClient(); resolve(result(null)) }, options.timeoutMs)
+      })])
+    } finally {
+      if (timer) clearTimeout(timer)
+      killClient()
+      for (const reader of readers) { try { void reader.cancel().catch(() => {}) } catch {} }
+    }
   }
 }
 export const runDocker = boundedDockerRunner()
@@ -80,11 +105,15 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 /** The label selects our owned image profile; the pinned ID remains operator trust. */
-export function inspectCheckerImage(value: unknown, expectedID: string): string {
+export interface CheckerImageProfile { label: string; value: string; entrypoint: readonly string[] }
+const defaultCheckerProfile = { label: "org.aboiteau.check.profile", value: CHECK_PROFILE, entrypoint: CHECK_ENTRYPOINT }
+
+export function inspectCheckerImage(value: unknown, expectedID: string, profile?: CheckerImageProfile): string {
   if (!Array.isArray(value) || value.length !== 1) throw new Error("Checker image invalid")
   const image = object(value[0]), config = object(image.Config), labels = object(config.Labels)
+  const expected = { ...defaultCheckerProfile, ...profile }
   const command = config.Cmd ?? []
-  if (image.Id !== expectedID || labels["org.aboiteau.check.profile"] !== CHECK_PROFILE || config.User !== "65532:65532" || JSON.stringify(config.Entrypoint) !== JSON.stringify(CHECK_ENTRYPOINT) || !Array.isArray(command) || command.length || (config.Volumes !== null && config.Volumes !== undefined) || (config.OnBuild !== null && config.OnBuild !== undefined && (!Array.isArray(config.OnBuild) || config.OnBuild.length)) || config.Healthcheck) throw new Error("Checker profile mismatch")
+  if (image.Id !== expectedID || labels[expected.label] !== expected.value || config.User !== "65532:65532" || JSON.stringify(config.Entrypoint) !== JSON.stringify(expected.entrypoint) || !Array.isArray(command) || command.length || (config.Volumes !== null && config.Volumes !== undefined) || (config.OnBuild !== null && config.OnBuild !== undefined && (!Array.isArray(config.OnBuild) || config.OnBuild.length)) || config.Healthcheck) throw new Error("Checker profile mismatch")
   if (!Array.isArray(config.Env) || config.Env.length > 16) throw new Error("Checker environment invalid")
   const names = new Set<string>()
   for (const entry of config.Env) {
@@ -97,6 +126,17 @@ export function inspectCheckerImage(value: unknown, expectedID: string): string 
   }
   if (!names.has("PATH") || !names.has("BUN_OPTIONS") || typeof image.Os !== "string" || typeof image.Architecture !== "string" || !/^[a-z0-9_]+$/.test(image.Os) || !/^[a-z0-9_]+$/.test(image.Architecture)) throw new Error("Checker platform invalid")
   return image.Os + "/" + image.Architecture
+}
+
+async function inspectPinnedChecker(docker: DockerRunner, imageID: string, offlineSetup: boolean): Promise<string> {
+  const value = json(await docker(["image", "inspect", imageID], { timeoutMs: 10000 }))
+  const platform = inspectCheckerImage(value, imageID)
+  if (offlineSetup) {
+    const [image] = value as unknown[]
+    const labels = object(object(object(image).Config).Labels)
+    if (labels["org.aboiteau.setup.profile"] !== WORKSPACE_OFFLINE_SETUP_PROFILE) throw new Error("Offline setup profile unavailable")
+  }
+  return platform
 }
 
 export function checkerCreateArgs(request: WorkspaceCheckRequest, collectorID: string): string[] {
@@ -170,7 +210,7 @@ async function absent(docker: DockerRunner, name: string): Promise<boolean> {
   const result = await docker(["container", "ls", "--all", "--filter", "name=^/" + name + "$", "--format", "{{.ID}}"], { timeoutMs: 10000 })
   return successful(result) && result.stdoutBytes === 0
 }
-async function removeOwned(docker: DockerRunner, name: string, requestID: string, collectorID: string): Promise<boolean> {
+export async function removeOwned(docker: DockerRunner, name: string, requestID: string, collectorID: string): Promise<boolean> {
   if (await absent(docker, name)) return true
   const inspection = json(await docker(["inspect", name], { timeoutMs: 10000 }))
   if (!Array.isArray(inspection) || inspection.length !== 1) return false
@@ -203,12 +243,22 @@ export interface CollectCheckOptions {
   before: Freshness
   after: () => Promise<Freshness>
   docker?: DockerRunner
+  /** Reserved for the explicit local operator setup flow. */
+  allowOfflineSetup?: true
+}
+
+async function checkCollectionProfile(options: CollectCheckOptions): Promise<boolean> {
+  const setup = isWorkspaceOfflineSetup(options.request.argv)
+  if (setup !== (options.allowOfflineSetup === true)) throw new Error("Offline setup requires explicit local operator approval")
+  if (setup) await workspaceOfflineSetupInputs(options.snapshot)
+  return setup
 }
 
 /** Collector-owned state/exit/logs; repository output is never parsed as proof. */
 export async function collectWorkspaceCheck(options: CollectCheckOptions): Promise<WorkspaceCheckLocalReceipt> {
   const { directory, snapshot } = options, request = parseWorkspaceCheckRequest(options.request)
   if (snapshot.commit !== request.commitOID || snapshot.workspaceRepository.bindingID !== request.expectedBindingID) throw new Error("Source identity mismatch")
+  const setup = await checkCollectionProfile(options)
   const existing = await readLocalCheck(directory)
   if (existing.receipt || existing.journal) throw new Error("Existing evidence is never rerun")
   const docker = options.docker ?? runDocker, startedAt = Date.now(), collectorID = crypto.randomUUID(), name = "aboiteau-check-" + collectorID
@@ -221,7 +271,7 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
   let after: Freshness = "unknown"
   try {
     if (options.before !== "matched") throw new Error("Committed HEAD not current")
-    platform = inspectCheckerImage(json(await docker(["image", "inspect", request.imageID], { timeoutMs: 10000 })), request.imageID)
+    platform = await inspectPinnedChecker(docker, request.imageID, setup)
     if (!await absent(docker, name)) throw new Error("Existing container requires review")
     journal.phase = "create_requested"; await atomicJSON(directory, "journal.json", journal)
     attempted = true; cleanupConfirmed = false

@@ -246,10 +246,20 @@ The native Linux x86_64 CI smoke checks the Docker host architecture and the
 default 600,000,000-byte conversation image limit. It uses that same image
 for the composite round trip and builds the checker from the same checkout.
 The `composite-workspace-smoke` artifact records source revision, image IDs,
-archive and snapshot digests, and the exact-commit check receipt. The Workers
-fixtures exercise unavailable source, a conflicting response and Work's
-recovery status. The image smoke exercises a real path conflict and retries
-against a clean restore.
+archive and snapshot digests, and separate receipts for the restored head and
+its recorded base. The base checker sees the file deleted at the head.
+Checking the base preserves the current working head. The Workers fixtures
+exercise unavailable source, a conflicting response and Work's recovery
+status. The image smoke exercises a real path conflict and retries against a
+clean restore.
+
+The `work-review-screenshots` CI artifact captures the handoff and setup
+states at 390 px and 1240 px. The rendered journey holds summary responses
+while changing the selected turn or refreshing to a different tree, then
+checks that only the current summary downloads. It also verifies that
+setup receipts stay in their own sections and Review makes no passive
+publication writes.
+[Work review browser smoke](../scripts/smoke-work-publish.ts).
 
 For the frozen December 3 candidate, use `DOCKER_API_VERSION=1.51` for the
 checker invocation when Docker negotiates API 1.52 or later. Those versions

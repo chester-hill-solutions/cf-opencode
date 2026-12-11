@@ -26,6 +26,7 @@ import { authRoute } from "../src/auth-routes"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { conversationKey } from "../src/tenancy"
+import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
 
 const AUTH_SECRET = "auth-foundation-test-secret-0123456789abcdef"
 const ORIGIN = "https://app.test"
@@ -367,6 +368,50 @@ describe("AUTH-1 foundation", () => {
     const unauthenticated = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)
     expect(unauthenticated.status).toBe(401)
     await Promise.all(calls)
+  })
+
+  it("authorizes exact Work GitHub CI refresh with session CSRF and blocks tenant/header spoofing", async () => {
+    const bound = await boundSession()
+    const key = conversationKey({ tenantID: bound.tenantID, agentID: bound.agentID }, "work")
+    const forwarded: Array<{ key: string; path: string; search: string; authority: string | null }> = []
+    let providerCalls = 0
+    const testEnv = authEnv({
+      CONVERSATION: {
+        getByName(conversationKey: string) {
+          return { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            const target = new URL(String(input))
+            forwarded.push({ key: conversationKey, path: target.pathname, search: target.search,
+              authority: new Headers(init?.headers).get(WORKSPACE_GITHUB_CI_AUTHORITY_HEADER) })
+            return new Response("workspace repository is not bound", { status: 409 })
+          } }
+        },
+      } as unknown as Env["CONVERSATION"],
+    })
+    const ctx = { waitUntil() {} } as unknown as ExecutionContext
+    const csrfToken = await sessionCSRFToken(AUTH_SECRET, bound.sessionID)
+    const search = new URLSearchParams({ bindingID: "22222222-2222-4222-8222-222222222222", base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) })
+    const path = `/api/conversations/${encodeURIComponent(key)}${WORKSPACE_GITHUB_CI_PATH}?${search}`
+    const send = (route: string, headers: Record<string, string> = {}) => worker.fetch(new Request(`${ORIGIN}${route}`, {
+      method: "POST", headers: { cookie: bound.cookie, ...headers },
+    }), testEnv, ctx)
+
+    const acceptedRoute = await send(path, { origin: ORIGIN, "x-csrf-token": csrfToken,
+      [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" })
+    expect(acceptedRoute.status).toBe(409)
+    expect(forwarded).toEqual([{ key, path: WORKSPACE_GITHUB_CI_PATH, search: `?${search}`, authority: "1" }])
+    expect(providerCalls).toBe(0)
+
+    const missingCSRF = await send(path, { origin: ORIGIN, [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" })
+    expect(missingCSRF.status).toBe(403)
+    const otherTenant = conversationKey({ tenantID: "tenant-not-owned", agentID: "agent-not-owned" }, "work")
+    const wrongTenant = await send(`/api/conversations/${encodeURIComponent(otherTenant)}${WORKSPACE_GITHUB_CI_PATH}?${search}`,
+      { origin: ORIGIN, "x-csrf-token": csrfToken, [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" })
+    expect(wrongTenant.status).toBe(403)
+    const anonymous = await worker.fetch(new Request(`${ORIGIN}${path}`, { method: "POST",
+      headers: { origin: ORIGIN, "x-csrf-token": csrfToken, [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" } }), testEnv, ctx)
+    expect(anonymous.status).toBe(401)
+    expect(forwarded).toHaveLength(1)
+    expect(providerCalls).toBe(0)
   })
 
   it("enforces the 8h absolute and 30m idle windows", () => {

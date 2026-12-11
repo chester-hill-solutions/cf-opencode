@@ -1,14 +1,21 @@
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
-import { chromium, type Browser, type Page, type Route } from "playwright"
+import { chromium, type Browser, type Download, type Page, type Route } from "playwright"
+import { workspaceOfflineSetupEvidence } from "../src/workspace-offline-setup-report"
+import { workspacePatchFilename, workspacePatchHeader } from "../src/workspace-patch"
 import type { PublicationReceipt } from "../src/workspace-publication-contract"
+import { formatWorkspaceReviewSummary } from "../src/workspace-review-summary"
+import type { WorkspaceReview, WorkspaceReviewCheck } from "../src/workspace-review"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../src/workspace-repository"
 import type { WorkspaceRevisionSelection } from "../src/workspace-revision"
+import type { ListedTurn } from "../web/workspace/work-data"
 import type { PublicationAttempt } from "../web/workspace/work-publication-data"
 
 // Run after building the UI. Every browser request is intercepted by this fixture.
 const origin = "https://workspace.invalid"
-const token = "synthetic-e14-work-token"
+const csrfToken = "synthetic-review-csrf"
+const user = { id: "review-fixture-user", email: "reviewer@example.invalid" }
 const conversation = "work-review-fixture"
 const publicDirectory = resolve(import.meta.dir, "../public")
 const bindingID = "9a1bb035-a03e-458c-a448-06d46e030f82"
@@ -18,9 +25,11 @@ const emptyWork = {
   checkpointAt: null, sessionID: null, slackConnected: false, pendingApprovals: 0, turns: [],
 }
 const selection: WorkspaceRevisionSelection = { bindingID, base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
+const observedAt = Date.UTC(2026, 11, 10, 23, 10)
 const review = {
   repository: { ...combination, status: "bound", bindingID, baseCommit: selection.base },
-  head: { commit: selection.commit, tree: selection.tree, observedAt: 1 }, checks: [],
+  head: { commit: selection.commit, tree: selection.tree, observedAt }, checks: [],
+  coverage: { worktree: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", acceptanceCriteria: "not_recorded" },
 }
 
 function receipt(requestID: string): PublicationReceipt {
@@ -74,7 +83,10 @@ function fixture() {
   }
 
   function authenticate(route: Route, path: string) {
-    if (route.request().headers()["authorization"] !== `Bearer ${token}`) return route.fulfill({ status: 401, json: {} })
+    const request = route.request()
+    assert.equal(request.headers().authorization, undefined)
+    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken } })
+    if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], csrfToken)
     if (path === "/api/usage") return route.fulfill({ json: { date: "2026-11-24", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 } })
     if (path === "/api/conversations") return route.fulfill({ json: { conversations: [{ key: conversation, lastSeenAt: 1 }] } })
     const key = decodeURIComponent(path.split("/")[3] ?? "")
@@ -125,7 +137,7 @@ async function recoverPublication(page: Page, set: Fixture) {
   assert(first?.requestID)
   assert.deepEqual(first.revision, selection)
   const storage = await page.evaluate(() => JSON.stringify(Object.entries(sessionStorage)))
-  assert(storage.includes(first.requestID) && !storage.includes(token))
+  assert(storage.includes(first.requestID) && !storage.includes(csrfToken))
 
   await page.reload()
   await openReview(page)
@@ -151,7 +163,7 @@ async function newBinding(page: Page, set: Fixture) {
   await page.getByLabel("GitHub repository URL").fill("https://github.com/EXAMPLE/review-fixture.git")
   await page.getByLabel("Working branch").fill(combination.workingBranch)
   await button(page, "Save repository binding").click()
-  await page.getByText("Repository binding saved.", { exact: true }).waitFor()
+  await page.getByText(/repository selected|selected repository/i).first().waitFor()
   assert.deepEqual(set.bindings, [combination])
   assert.equal(set.workRequests.length, 0, "Binding must not send work.")
   assert(await button(page, "Send request").isEnabled())
@@ -186,8 +198,199 @@ async function staleAndRefRecreation(page: Page, set: Fixture) {
   assert.equal(set.publications.length, 0)
 }
 
-async function scenario(browser: Browser, run: (page: Page, set: Fixture) => Promise<void>) {
-  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 390, height: 800 } })
+async function readDownload(page: Page, label: string, filename: string) {
+  const [download] = await Promise.all([page.waitForEvent("download"), button(page, label).click()])
+  assert.equal(download.suggestedFilename(), filename)
+  return readFile(await download.path(), "utf8")
+}
+
+const cacheDigest = "6".repeat(64)
+const checkIDs = { base: "check-recorded-base", head: "check-exact-head", stale: "check-wrong-tree" }
+
+function handoffCheck(requestID: string, commit: string, tree: string, comparison: WorkspaceReviewCheck["comparison"]): WorkspaceReviewCheck {
+  return { requestID, commit, tree, comparison, argv: ["bun", "test"], status: "completed",
+    result: { outcome: "passed", exitCode: 0, finishedAt: observedAt - 1000, provenance: "local_operator", cleanup: "confirmed" } }
+}
+
+function handoffReview(currentTree: string): WorkspaceReview {
+  const base = handoffCheck(checkIDs.base, selection.base, "a".repeat(40), "different")
+  const head = handoffCheck(checkIDs.head, selection.commit, currentTree, "matches")
+  const stale = handoffCheck(checkIDs.stale, selection.commit, "d".repeat(40), "different")
+  const current = currentTree === selection.tree
+  const hashes = { manifestSHA256: "4".repeat(64), lockfileSHA256: "5".repeat(64) }
+  const receipt = { commit: selection.commit, tree: selection.tree, platform: "linux/amd64" as const, imageID: `sha256:${"7".repeat(64)}`,
+    reportedAt: observedAt - 1000, finishedAt: observedAt - 2000, outcome: "passed" as const, exitCode: 0, cleanupConfirmed: true,
+    freshness: { before: "matched" as const, after: "matched" as const }, provenance: "authenticated_collector" as const,
+    comparison: current ? "matches" as const : "different" as const, verified: current }
+  return {
+    ...review, repository: { ...combination, bindingID, baseCommit: selection.base, status: "bound" },
+    head: { ...review.head, tree: currentTree }, checks: [base, head, stale],
+    coverage: { worktree: "unverified", baselineChecks: "recorded", testOrConfigChanges: "not_evaluated", acceptanceCriteria: "not_recorded" },
+    baselineComparisons: [{ baseRequestID: base.requestID, headRequestID: head.requestID }],
+    offlineSetup: [{ ...receipt, requestID: "fixture-install-receipt", checker: "matches", setup: workspaceOfflineSetupEvidence(hashes) }],
+    projectSetup: [{ ...receipt, requestID: "project-install-receipt", approval: "matches",
+      profile: { repository: combination.repository, registry: "https://registry.npmjs.org", tool: { name: "bun", version: "1.4.5" },
+        ...hashes, cache: { sha256: cacheDigest, bytes: 12233 }, inventory: { count: 44, sha256: "8".repeat(64) } } }],
+  }
+}
+
+function pausedSummary() {
+  return { requested: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() }
+}
+
+function reviewSummaryFixture() {
+  const turnID = "turn_review_summary", older = "turn_older_order"
+  const criteria = "Keep the full committed filename and preserve the test result."
+  const olderCriteria = "Preserve the previously accepted retry behavior."
+  const turn: ListedTurn = {
+    id: turnID, state: "completed", acceptedAt: "2026-12-10T23:00:00Z", queuePosition: null,
+    accounting: { state: "settled" }, configuration: { settingsVersion: null, fingerprint: null },
+    cancellation: { requested: false, observedStop: false, settled: false },
+    recovery: { available: false, fromTurnID: null, restored: false },
+  }
+  const { base, commit, tree } = selection
+  const patch = workspacePatchHeader(combination.repository, { base, commit, tree })
+  const summaryRequests: Array<Record<string, string>> = [], patchRequests: Array<Record<string, string>> = []
+  let currentTree = tree, pending: ReturnType<typeof pausedSummary> | undefined
+  let stale = false
+  const goal = "Review committed changes", accepted = new Map([[turnID, criteria], [older, olderCriteria]])
+
+  function summary(selectedTurn: string, selectedTree: string) {
+    return formatWorkspaceReviewSummary({
+      binding: { schemaVersion: 1, status: "bound", bindingID, baseCommit: base, ...combination },
+      revision: { base, commit, tree: selectedTree }, observedAt, checks: handoffReview(selectedTree).checks,
+      order: { turnID: selectedTurn, acceptedAt: Date.parse(turn.acceptedAt), order: { goal, acceptanceCriteria: accepted.get(selectedTurn) ?? "" } },
+    })
+  }
+
+  async function summaryResponse(route: Route, searchParams: URLSearchParams) {
+    assert.equal(route.request().method(), "GET")
+    summaryRequests.push(Object.fromEntries(searchParams))
+    if (stale) return route.fulfill({ status: 409, json: { error: "Review changed. Refresh Review and download the summary again." } })
+    const body = summary(searchParams.get("turnID") ?? turnID, searchParams.get("tree") ?? tree)
+    const pause = pending
+    pending = undefined
+    if (!pause) return route.fulfill({ contentType: "text/plain", body })
+    pause.requested.resolve()
+    await pause.released.promise
+    try { await route.fulfill({ contentType: "text/plain", body }) }
+    catch { /* Chromium may have already cancelled the client request. */ }
+    finally { pause.settled.resolve() }
+  }
+
+  async function intercept(route: Route) {
+    const { pathname, searchParams } = new URL(route.request().url())
+    assert.equal(route.request().headers().authorization, undefined)
+    if (pathname.endsWith("/turns")) return route.fulfill({ json: { ...emptyWork, sessionID: "ses_fixture", turns: [{ ...turn, id: older }, turn] } })
+    const selected = pathname.split("/").at(-1) ?? ""
+    if (pathname.endsWith(`/turns/${selected}`) && accepted.has(selected)) {
+      return route.fulfill({ json: { turn: { ...turn, id: selected, workOrder: { goal, acceptanceCriteria: accepted.get(selected) } } } })
+    }
+    if (pathname.endsWith("/workspace/review")) return route.fulfill({ json: handoffReview(currentTree) })
+    if (pathname.endsWith("/review/patch")) {
+      patchRequests.push(Object.fromEntries(searchParams))
+      return route.fulfill({ contentType: "application/octet-stream", body: patch })
+    }
+    return pathname.endsWith("/review/summary") ? summaryResponse(route, searchParams) : route.fallback()
+  }
+  return { intercept, criteria, patch, summary, turnID, older, olderCriteria, summaryRequests, patchRequests,
+    markStale: () => { stale = true }, moveTree: (next: string) => { currentTree = next },
+    pauseNext: () => { pending = pausedSummary(); return pending } }
+}
+
+async function assertHandoffEvidence(page: Page) {
+  for (const name of ["Retained checks for base commit", "Checks for the exact observed head commit and tree"]) {
+    await page.getByRole("heading", { name, exact: true }).locator("..").getByText("bun test", { exact: true }).waitFor()
+  }
+  await page.getByText("Base passed. Observed head passed.", { exact: true }).waitFor()
+  const setup = page.getByRole("region", { name: "Setup evidence", exact: true })
+  for (const name of ["Project setup", "Fixture setup"]) {
+    await setup.getByRole("region", { name, exact: true }).getByText(`${name} passed`, { exact: true }).waitFor()
+  }
+}
+
+async function downloadsExactReviewHandoff(page: Page, set: Fixture) {
+  const f = reviewSummaryFixture()
+  await page.route(`**/api/conversations/${conversation}/**`, f.intercept)
+  await openReview(page)
+  const turn = page.getByRole("combobox", { name: "Work turn" })
+  await turn.selectOption(f.turnID)
+  await page.getByText(f.criteria, { exact: true }).waitFor()
+  await assertHandoffEvidence(page)
+  assert.equal(f.summaryRequests.length, 0)
+  const { bindingID: binding, base, commit, tree } = selection
+  const revision = { bindingID: binding, base, commit, tree }
+  assert.equal(await readDownload(page, "Download patch", workspacePatchFilename(commit)), f.patch)
+  const summary = await readDownload(page, "Download review summary", `aboiteau-review-${commit.slice(0, 12)}.txt`)
+  assert.equal(summary, f.summary(f.turnID, tree))
+  assert(summary.includes(checkIDs.head))
+  for (const excluded of [checkIDs.base, checkIDs.stale, "fixture-install-receipt", "project-install-receipt", cacheDigest, "diff --git"]) {
+    assert(!summary.includes(excluded), `Unexpected portable evidence: ${excluded}`)
+  }
+  assert.deepEqual(f.patchRequests, [revision])
+  assert.deepEqual(f.summaryRequests, [{ ...revision, turnID: f.turnID }])
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Review downloads should fit the viewport.")
+  const screenshotDirectory = process.env.WORK_REVIEW_SCREENSHOTS
+  if (screenshotDirectory) {
+    const reviewPanel = page.locator("details.workspace-review").filter({ has: page.getByText("Review workspace", { exact: true }) })
+    await reviewPanel.screenshot({ path: resolve(screenshotDirectory, `review-handoff-${page.viewportSize()?.width}.png`) })
+  }
+  f.markStale()
+  await button(page, "Download review summary").press("Enter")
+  await page.getByText(/Refresh Review and download/i).waitFor()
+  assert.equal(await turn.inputValue(), f.turnID)
+  assert.equal(set.workRequests.length, 0)
+  assert.equal(set.publications.length, 0)
+}
+
+async function cancelsObsoleteReviewDownloads(page: Page, set: Fixture) {
+  const f = reviewSummaryFixture(), downloads: Download[] = []
+  page.on("download", download => downloads.push(download))
+  await page.route(`**/api/conversations/${conversation}/**`, f.intercept)
+  await openReview(page)
+  const turn = page.getByRole("combobox", { name: "Work turn" })
+  const summaryButton = button(page, "Download review summary")
+  const startSummary = () => Promise.all([
+    page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/review/summary")), summaryButton.press("Enter"),
+  ])
+  await turn.selectOption(f.turnID)
+  await page.getByText(f.criteria, { exact: true }).waitFor()
+  const first = f.pauseNext()
+  await startSummary()
+  await first.requested.promise
+  await button(page, "Preparing summary…").waitFor()
+  await turn.selectOption(f.older)
+  await page.getByText(f.olderCriteria, { exact: true }).waitFor()
+  assert.equal(await turn.inputValue(), f.older)
+  const filename = `aboiteau-review-${selection.commit.slice(0, 12)}.txt`
+  assert.equal(await readDownload(page, "Download review summary", filename), f.summary(f.older, selection.tree))
+  first.released.resolve()
+  await first.settled.promise
+  assert.equal(downloads.length, 1)
+
+  const second = f.pauseNext()
+  await startSummary()
+  await second.requested.promise
+  const replacementTree = "e".repeat(40)
+  f.moveTree(replacementTree)
+  const refresh = button(page, "Refresh review")
+  await refresh.press("Enter")
+  await page.getByText("Past project setup passed", { exact: true }).waitFor()
+  assert(await refresh.evaluate(element => element === document.activeElement))
+  second.released.resolve()
+  await second.settled.promise
+  assert.equal(await readDownload(page, "Download review summary", filename), f.summary(f.older, replacementTree))
+  assert.equal(downloads.length, 2)
+  assert.deepEqual(f.summaryRequests.map(({ tree, turnID }) => ({ tree, turnID })), [
+    { tree: selection.tree, turnID: f.turnID }, { tree: selection.tree, turnID: f.older },
+    { tree: selection.tree, turnID: f.older }, { tree: replacementTree, turnID: f.older },
+  ])
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  assert.equal(set.workRequests.length + set.publications.length, 0)
+}
+
+async function scenario(browser: Browser, run: (page: Page, set: Fixture) => Promise<void>, width = 390) {
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: 800 } })
   try {
     const page = await context.newPage()
     const errors: string[] = []
@@ -196,11 +399,10 @@ async function scenario(browser: Browser, run: (page: Page, set: Fixture) => Pro
     const set = fixture()
     await page.route("**/*", set.intercept)
     await page.goto(`${origin}/workspace/`)
-    await page.getByLabel("Deployment API token (required)").fill(token)
-    await button(page, "Connect workspace").click()
+    await page.getByText(`Signed in as ${user.email}.`, { exact: true }).waitFor()
     await run(page, set)
     assert.deepEqual(errors, [])
-    console.log(`PASS ${run.name}`)
+    console.log(`PASS ${run.name} (${width}px)`)
   } finally { await context.close() }
 }
 
@@ -213,4 +415,8 @@ try {
   await scenario(browser, recoverPublication)
   await scenario(browser, readLostCompletion)
   await scenario(browser, staleAndRefRecreation)
+  await scenario(browser, downloadsExactReviewHandoff)
+  await scenario(browser, downloadsExactReviewHandoff, 1240)
+  await scenario(browser, cancelsObsoleteReviewDownloads)
+  await scenario(browser, cancelsObsoleteReviewDownloads, 1240)
 } finally { await browser.close() }

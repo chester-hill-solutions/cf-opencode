@@ -1497,13 +1497,110 @@ verified refusal of mismatched or unavailable revisions.
 [Worker regressions](../test/workspace-check-dispatch.test.ts) ·
 [Work runbook](runbooks/workspace-repository.md#inspect-readiness-and-changes-in-work).
 
-The next local slices extend the existing offline checker to a specifically
-requested base revision and qualify approved setup in a credential-free
-environment. Retain exact repository, lockfile and image identities for any
-reusable setup result. The
+The follow-on base-check slice uses the existing configured Slack check
+channel and offline collector. An explicit `!check --base` on a running, idle
+workspace pins the recorded base commit and its verified tree even after the
+working branch advances. A replay keeps the same intent and receipt, and the
+working checkout stays in place. Local verification uses a real diverged Git
+checkout and signed Slack and collector fixtures. Requests from an unallowed
+actor or channel, an unconfigured collector, or a stale binding are refused
+before a new export begins. Hosted base checks require a matching Worker,
+controller image and collector runner. The earlier hosted head-check result
+covers head checks. The next local setup slice prepares dependencies for one
+supported lockfile from a deterministic offline fixture in a disposable,
+credential-free environment. Record the exact repository revision, lockfile,
+image, outcome and limitations. Show a successful verification only while
+those inputs match. The
 [coding workflow acceptance](#remaining-coding-workflow-acceptance) defines the
 remaining cases. Hosted qualification of changed files requires the matching
 runtime image and Worker. Qualify the matched pair together.
+
+<a id="offline-setup-qualification"></a>
+**Offline setup qualification.** Engineering owns the pinned checker profile
+and the operator's local evidence. Product and UX keep dependency preparation
+separate from passive inspection, project checks and Work acceptance. The
+first profile accepts one committed Bun manifest and lockfile for the approved
+fixture. The operator opts in with an explicit `setup` command. The disposable
+checker uses its image-owned package, with networking and lifecycle hooks
+disabled, and keeps the live Work checkout intact.
+
+The local result ties the workspace binding, commit and tree to the manifest,
+lockfile, package artifact, tool version and checker image. The native
+container smoke exercises this profile separately from its restored-commit
+check. An explicit collector report can retain the receipt after checking
+the original source export and the deployment's pinned checker. Work Review
+reads the setup result separately from check outcomes. It labels a pass as
+verified for the current revision only when commit, tree, freshness, and
+cleanup all agree. The next milestones are operator-approved dependency
+inputs for a real project and qualifying the hosted receipt path.
+[Operator runbook](runbooks/workspace-repository.md#verify-the-pinned-offline-setup-fixture) ·
+[Native checker smoke](../scripts/smoke-composite-workspace.ts) ·
+[Worker receipt regression](../test/workspace-offline-setup-collector.test.ts) ·
+[Work browser smoke](../scripts/smoke-work-setup-evidence.ts).
+
+For the first real-project qualification, select an approved Bun repository
+and revision with public registry dependencies and a pre-staged, immutable
+artifact for the full locked dependency graph. Verify a frozen install in
+the disposable checker and retain the collector receipt for that revision.
+Missing or altered artifacts must stop the install. Verify that the checkout
+stays intact and that a later revision shows the previous receipt as history.
+
+A synthetic Bun 1.4.4 experiment on macOS packed a direct and a transitive
+registry dependency, restored both into a fresh cache, and installed them
+offline with the lockfile intact and hooks skipped. The install refused an
+empty cache and a different registry even though unpacking the artifact
+succeeded. Pin the registry identity with the next artifact and verify its
+digest before unpacking. Repeat the artifact proof in the pinned Linux
+checker for the agreed real project.
+[Bun cache pack and unpack](https://bun.com/docs/pm/cli/pm).
+
+The local project checker accepts an explicit profile that pins repository,
+commit, tree, manifest, lockfile, Linux checker and registry, and cache bytes.
+Its native smoke prepares a two-package graph on loopback, closes the
+registry, rejects a changed cache, and verifies the frozen install without
+changing the checkout. Project setup creates local evidence independently of
+the fixture receipt in Work.
+[Project checker runbook](runbooks/workspace-repository.md#qualify-a-project-from-an-approved-bun-cache) ·
+[Native project setup smoke](../scripts/smoke-project-setup.ts).
+
+The first real candidate is the public RatchetStrap revision `8ba656a` and
+tree `74fd396`. Source preflight verified the committed manifest and
+lockfile and identified 44 dependencies reachable from the project root on
+the Linux checker. An empty-cache trial stopped on missing packages and
+left both inputs unchanged. The
+RatchetStrap qualification workflow warms and seals the public dependencies in
+a clean Linux builder and hands the cache to a fresh checker with networking
+disabled. It retains the qualification and checker evidence. The project
+cache, package archives, and raw build output stay in the runner.
+
+Public registry metadata matched the committed integrity values for the 47
+rows with Linux-compatible platform fields. Three of those rows are reachable
+only through dependencies for other platforms. The builder produced a
+281 MiB pack for the actual graph, above the original 256 MiB limit.
+The checker allows a sealed cache up to 384 MiB within its 1 GiB disposable
+workspace.
+[Bun cache pack format](https://bun.com/docs/pm/cli/pm).
+
+The native qualification installed and verified all 44 reachable packages
+with Bun 1.4.5 on Linux amd64. It rejected a missing pack and a same-size
+pack with a different digest before Docker started. The source checkout
+stayed clean and both builder and checker cleanup were confirmed.
+[Passing native qualification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48729827296).
+
+The local Work path exports source for an explicit project setup request.
+It pins the configured approval and both committed Git blobs before the
+operator runs the checker. The separate collector receipt records the Work
+request, exported source digest, approval, freshness, result, and cleanup.
+Review shows project and fixture history independently. The native Work
+protocol smoke uses the exact RatchetStrap Git export with the local checker.
+The Worker tests exercise the real export and report endpoints separately.
+Hosted collector qualification remains a separate rollout step.
+[Work project setup runbook](runbooks/workspace-repository.md#report-a-project-setup-run-from-work) ·
+[Native Work protocol smoke](../scripts/smoke-ratchet-work-setup.ts).
+
+[Pinned manifest](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/package.json) ·
+[Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock) ·
+[Native qualification workflow](../.github/workflows/ratchet-setup-qualification.yml).
 
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
@@ -2697,7 +2794,8 @@ check-ins and data exports are examples of the API key and user sign-in paths.
 
 **Product status (2026-11-23).** R2-9 turns a work request into a checked change
 that a person can review and continue. Isolated hosted runs qualified revision,
-private publication and branch sync. Patch handoff has local coverage. Hosted
+private publication and branch sync. The patch and companion summary have
+[local handoff coverage](#remaining-coding-workflow-acceptance). Hosted
 Actionable Status verified progress recovery, stop during runtime reconnection,
 and live Slack delivery. The isolated daily run and CLI model selection are
 qualified. See §5.3 for live replies, hosted GitHub issue submission and
@@ -3079,8 +3177,8 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 |---|---|---|
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General work can start without a repository. Work puts optional repository selection before the first request and exposes a passive inspection for a running checkout. The internal canary verified file, Git and session recovery and unbound Slack admission. Local sequential proofs and internal canary warm/cold binding and restore passed. | Run authorized setup without service credentials and expose required services and network. Retain setup evidence by repository, lockfile and image identity. Measure ready-to-work time including clone and setup. Qualify the deployed paths and remaining private credential boundaries. |
 | **2 — Completion criteria (R1-4, R2-9)** | Repository binding, exact-turn reads and typed interactions exist. Hosted CLI issue input opened the exact Work turn. The local structured slice carries the goal, selected context, constraints and acceptance criteria through Work, HTTP, CLI and MCP. | Qualify the structured slice on the next hosted candidate. Add explicit workspace selection and retention, carry review evidence with the durable handle, and expose authorized repository and publication policy. Qualify the shared caller contract under G1-C. |
-| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified check records. It compares like-for-like receipts and lists committed changed files, prioritizing test and configuration paths. The private fixture has a passing hosted Review receipt. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add an explicit base-revision check after branches diverge, independent CI and task acceptance evidence, and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files against the matching runtime image. |
-| **4 — Review/local handoff (R2-9, R1-4c)** | **Review and verified patch export implemented locally.** The browser and HTTP show the repository base, the observed committed head when warm, and retained checks at their exact commit and tree. Work Review shows the acceptance criteria recorded on the selected turn. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Clean-checkout regression](../tests/workspace-patch.test.ts) | Carry the recorded criteria into the portable review package. Add review rationale, cost and trace ID. Qualify the deployed patch handoff and the explicit [repository publication flow](#reviewed-repository-handoff). |
+| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified records and compares like-for-like receipts. It lists committed changed files with test and configuration paths first. An authorized `!check --base` can collect a fresh receipt for the saved base after the working branch advances. Local Review also retains GitHub Actions push runs for the reviewed commit and carries matching observations into the summary. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add independent task acceptance evidence and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files and base checks against the matching runtime image and collector. Qualify the GitHub read on the hosted path with its scoped credential. |
+| **4 — Review/local handoff (R2-9, R1-4c)** | **Verified patch and review summary implemented locally.** Work downloads a companion text summary for the same repository, base, commit and tree as the patch. The summary includes the chosen retained turn's recorded criteria and exact-revision check evidence. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Handoff runbook](runbooks/workspace-repository.md#download-a-review-handoff) · [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, cost and trace ID when the sources are available. Qualify the deployed pair and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
 | **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
 | **7 — Project guidance (readiness/harness configuration)** | OpenCode documents project instructions, skills and integrations; our qualified configuration is narrower | Expose permitted repo guidance/skills/selected tools using the pinned harness, with effective configuration identity and visible missing capabilities. Store reusable knowledge as reviewed, versioned project guidance with provenance; no hidden cross-project memory. Add custom indexing only for measured retrieval failures. |
@@ -3092,8 +3190,60 @@ The current candidate's repository-readiness and exact-change slices include
 the E23/E24 cold recovery and symlink checks in the
 [current product sequence](#current-product-sequence).
 
+The integrated local handoff uses the same binding, base, commit, and tree
+for both files. At 390 px and 1240 px, the rendered journey verifies the
+patch, the selected turn's summary, and cancellation when either the
+selected turn or observed tree changes. It keeps base results, exact head
+results, and both setup receipt types distinct. The portable summary includes
+only authoritative checks for the selected head. The native container
+smoke checks the recorded base while the working branch is on a newer
+commit and confirms that the working head stays intact.
+[Browser smoke](../scripts/smoke-work-publish.ts) ·
+[Worker regression](../test/workspace-review-summary.test.ts) ·
+[Native base and head smoke](../scripts/smoke-composite-workspace.ts).
+
+**Default-branch landing review.** PR #296 brings the validated local Work
+slice together, including the recorded-base check, exact patch and summary,
+and authenticated project setup evidence. Its first integrated run verified
+those flows in Chromium at 390 px and 1240 px, in the native container, and
+through the RatchetStrap Work protocol. The individual PRs retain the design
+and test history for each part. [Landing review](https://github.com/chester-hill-solutions/cf-opencode/pull/296) ·
+[Integrated verification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48736863939) ·
+[Native RatchetStrap evidence](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48736863928).
+
+During a hosted rollout, the main-branch Worker build precedes the
+conversation image repin. The recorded-base request is refused before
+admission if its control route is unavailable, and ordinary exact-head
+checks keep using the existing routes. Use the matching controller image
+and collector when rehearsing the recorded-base flow. Hosted publication
+and the remaining acceptance gates stay in their existing rollout sequence.
+[Mixed-version Worker regression](../test/workspace-check-dispatch.test.ts) ·
+[Deployment sequencing](runbook.md#a-source-change-lands-in-two-parts).
+
+**Local GitHub Actions evidence.** An authorized reviewer can read
+push-triggered workflow runs for the repository and exact reviewed commit.
+Review shows GitHub's outcomes, the observation time and links to the run
+attempts. When the checkout advances, prior runs stay under their original
+commits and the new revision is unverified until GitHub returns matching
+evidence. The companion handoff carries only observations for its commit
+and tree. Work check receipts continue to identify the tree, command and cleanup.
+[Review runbook](runbooks/workspace-repository.md#read-github-actions-evidence) ·
+[GitHub workflow-run API](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository).
+
+The local Git fixture runs the same retry-window regression on the saved base
+and the corrected commit. It then applies the reviewer-requested revision
+to a clean checkout at the recorded base, verifies the staged tree and runs
+the regression again. A separate Workerd fixture exercises the authenticated
+GitHub read, historical and exact observations, a moved checkout, and honest
+empty and inaccessible results. Chromium exercises refresh, keyboard
+focus, source links and previous runs at 390 px and 1240 px. Hosted
+qualification requires the scoped GitHub credential for a private repository.
+[Git and handoff regression](../tests/workspace-patch.test.ts) ·
+[Workerd review regression](../test/workspace-review-summary.test.ts) ·
+[Rendered Review smoke](../scripts/smoke-work-github-ci.ts).
+
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
-check output above. Add **R2-9.5 review package/local patch handoff** and
+check output above. Qualify **R2-9.5 review package/local patch handoff** and
 **R2-9.6 caller-requested revision on an existing branch/PR**. The first revision
 entry is explicit API/CLI input. **R2-9.7 agent automations** adds opted-in
 scheduled and event-driven runs through the same workspace, queue, usage, trace,

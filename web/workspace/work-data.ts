@@ -1,10 +1,11 @@
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
-import type { WorkspaceReview } from "../../src/workspace-review"
+import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/workspace-review"
 import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_REVIEW_CHANGES_PATH } from "../../src/workspace-review-changes"
+import { WORKSPACE_GITHUB_CI_PATH, type WorkspaceGitHubCIReview } from "../../src/workspace-github-ci"
 import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type WorkspaceRepositorySelection } from "../../src/workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
@@ -13,7 +14,7 @@ import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate
 import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
-import { api, apiAck, apiBlob, ApiError } from "../shared/api"
+import { api, apiAck, apiBlob, apiResponse, ApiError } from "../shared/api"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
 
@@ -119,11 +120,34 @@ export function readPatch(token: string, key: string, revision: WorkspacePatchRe
   return apiBlob(token, `${conversationPath(key)}/workspace/review/patch?${query}`, signal)
 }
 
+export async function readReviewSummary(token: string, key: string, revision: WorkspacePatchRevision & {
+  bindingID: string; turnID?: string
+}, controllerSignal: AbortSignal): Promise<Blob> {
+  const query = new URLSearchParams({ ...revision })
+  const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
+  const response = await apiResponse(token, `${conversationPath(key)}${WORKSPACE_REVIEW_SUMMARY_PATH}?${query}`, { signal })
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+  if (contentType !== "text/plain") throw new Error("The server did not return a review summary.")
+  return response.blob()
+}
+
 export async function readReviewChanges(token: string, key: string, revision: WorkspacePatchRevision & { bindingID: string }, controllerSignal: AbortSignal) {
   const query = new URLSearchParams({ ...revision })
   const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
   const changes = await api<unknown>(token, `${conversationPath(key)}${WORKSPACE_REVIEW_CHANGES_PATH}?${query}`, { signal })
   return parseWorkspaceReviewChanges(changes, revision)
+}
+
+export async function refreshReviewGitHubCI(token: string, key: string, revision: WorkspacePatchRevision & { bindingID: string }, controllerSignal: AbortSignal) {
+  const query = new URLSearchParams({ ...revision })
+  const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(65_000)])
+  const { githubCI } = await api<{ githubCI: WorkspaceGitHubCIReview }>(token,
+    `${conversationPath(key)}${WORKSPACE_GITHUB_CI_PATH}?${query}`, { method: "POST", signal })
+  if (!githubCI || githubCI.current === "unknown" || !Array.isArray(githubCI.observations) ||
+    !githubCI.observations.some(observation => observation.commit === revision.commit && observation.tree === revision.tree)) {
+    throw new Error("The returned GitHub Actions evidence did not match this revision. Refresh review and try again.")
+  }
+  return githubCI
 }
 
 export async function readCheckpointPatch(token: string, key: string, source: SourceCheckpointReceipt): Promise<Blob> {
