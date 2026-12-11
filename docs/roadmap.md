@@ -1577,8 +1577,17 @@ pack with a different digest before Docker started. The source checkout
 stayed clean and both builder and checker cleanup were confirmed.
 [Passing native qualification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/48729827296).
 
-Work still needs a collector that authenticates a project-specific receipt,
-ties it to the configured profile, and displays current and historical runs.
+The local Work path exports source for an explicit project setup request.
+It pins the configured approval and both committed Git blobs before the
+operator runs the checker. The separate collector receipt records the Work
+request, exported source digest, approval, freshness, result, and cleanup.
+Review shows project and fixture history independently. The native Work
+protocol smoke uses the exact RatchetStrap Git export with the local checker.
+The Worker tests exercise the real export and report endpoints separately.
+Hosted collector qualification remains a separate rollout step.
+[Work project setup runbook](runbooks/workspace-repository.md#report-a-project-setup-run-from-work) ·
+[Native Work protocol smoke](../scripts/smoke-ratchet-work-setup.ts).
+
 [Pinned manifest](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/package.json) ·
 [Pinned lockfile](https://github.com/chester-hill-solutions/ratchet-strap/blob/8ba656a6aa6f951838437f57bacb4fea80a3c9a3/bun.lock) ·
 [Native qualification workflow](../.github/workflows/ratchet-setup-qualification.yml).

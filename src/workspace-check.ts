@@ -79,6 +79,8 @@ function integer(value: unknown, max = Number.MAX_SAFE_INTEGER): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : invalid()
 }
 
+export { fields as workspaceCheckRecord, identifier as workspaceCheckString, integer as workspaceCheckInteger }
+
 export function parseWorkspaceCheckArgv(value: unknown): string[] {
   if (!Array.isArray(value) || !value.length || value.length > 64) return invalid()
   let bytes = 0

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import {
   parseWorkspaceCheckSnapshotHeader, WorkspaceCheckGraph, WorkspaceCheckSnapshotError,
   WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits, type VerifiedWorkspaceCheckSnapshot,
-  type WorkspaceCheckSnapshotHeader, type WorkspaceCheckSnapshotIdentity,
+  type WorkspaceCheckGitObject, type WorkspaceCheckSnapshotHeader, type WorkspaceCheckSnapshotIdentity,
 } from "./workspace-check-snapshot"
 
 export const WORKSPACE_CHECK_STREAM_FORMAT = "json-lines-v1"
@@ -54,6 +54,8 @@ class SnapshotFrames {
   private closed = false
   private tree?: ReturnType<WorkspaceCheckGraph["finish"]>
 
+  constructor(private readonly observeObject?: (object: WorkspaceCheckGitObject) => void) {}
+
   add(line: string) {
     if (this.closed) throw invalid()
     if (!this.graph) { this.start(line); return }
@@ -61,6 +63,7 @@ class SnapshotFrames {
     const comma = line.endsWith(",")
     const object = this.graph.add(JSON.parse(comma ? line.slice(0, -1) : line))
     if (object.oid <= this.previousOID || JSON.stringify(object) + (comma ? "," : "") !== line) throw invalid()
+    this.observeObject?.(object)
     this.previousOID = object.oid
     this.lastObject = !comma
     this.hash.update(line)
@@ -95,9 +98,10 @@ export function verifyWorkspaceCheckStream(
   bytes: number,
   accept: (snapshot: WorkspaceCheckSnapshotIdentity) => void,
   observeTree?: (tree: ReturnType<WorkspaceCheckGraph["finish"]>) => void,
+  observeObject?: (object: WorkspaceCheckGitObject) => void,
 ) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limits.wireBytes) throw invalid()
-  const frames = new SnapshotFrames()
+  const frames = new SnapshotFrames(observeObject)
   let pending: Uint8Array | undefined
   let used = 0, received = 0
 

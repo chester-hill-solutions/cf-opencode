@@ -153,7 +153,8 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
     {repository?.status === "bound" &&
-      <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable} />}
+      <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable}
+        projectReceipts={review.projectSetup} projectUnavailable={review.projectSetupUnavailable} />}
     {changes && (
       <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
     )}
@@ -248,7 +249,9 @@ function ReviewBody({ token, conversation, scope, slackConnected, turns, selecte
     return () => { controller.abort(); downloadRequest.current?.abort() }
   }, [token, conversation, revision])
 
+  const pending = !review && !error
   function refresh() {
+    if (pending || restore.restoring) return
     downloadRequest.current?.abort()
     setReview(null)
     setError("")
@@ -277,11 +280,12 @@ function ReviewBody({ token, conversation, scope, slackConnected, turns, selecte
     }
   }
 
-  const pending = !review && !error
   return (
     <div className="review-body">
       <div className="work-actions">
-        <Button size="sm" variant="outline" isDisabled={restore.restoring} pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
+        <Button size="sm" variant="outline" isDisabled={restore.restoring} isPending={pending} onPress={refresh}>
+          {pending ? "Reading review…" : "Refresh review"}
+        </Button>
         {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
       </div>
       <FieldError className="field-error">{error}</FieldError>

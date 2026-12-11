@@ -494,8 +494,54 @@ dependencies for this revision. If a stage fails, review
 distinguishes input staging, runtime verification, unpacking, installation,
 and output verification. On an interrupted local run, keep the private
 output and reconcile the owned container as described above. The workflow
-uploads the two evidence files and discards the cache and package files
-with the runner.
+uploads the qualification and checker evidence and discards the cache and
+package files with the runner.
+
+### Report a project setup run from Work
+
+Enable project setup for one approved profile on the Work server with
+`CHECK_PROJECT_SETUP_APPROVAL`. Supply that same approval JSON to the
+local runner. For the pinned RatchetStrap revision, generate the approval
+from the verified project profile and the committed blob IDs in its clone.
+
+```sh
+commit=8ba656a6aa6f951838437f57bacb4fea80a3c9a3
+inventory_sha=720a470f51c8168a0cea264ad89af35ab7c3a09ab05e3fde1375f3df3f1524f7
+jq --arg manifestOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:package.json")" \
+  --arg lockfileOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:bun.lock")" \
+  --arg sha256 "$inventory_sha" \
+  '{schemaVersion: 1, profile: ., inputs: {$manifestOID, $lockfileOID}, inventory: {count: 44, $sha256}}' \
+  ./approved-project.json > ./approved-work-project.json
+```
+
+The bound Work checkout must be warm and on the approved commit and tree.
+Use the operator's `ABOITEAU_API_TOKEN` to export the committed Work source
+and run the disposable checker against that export.
+
+```sh
+bun --no-env-file scripts/workspace-project-setup-work.ts run-work \
+  --url "$ABOITEAU_URL" --conversation "$WORK_CONVERSATION" \
+  --binding-id "$EXPECTED_BINDING_ID" --profile ./approved-work-project.json \
+  --cache ./approved-bun-cache.pack --out ./work-project-setup-evidence --json
+```
+
+On the collector host, supply the registered `CHECK_COLLECTOR_ID` and its
+separate `CHECK_COLLECTOR_TOKEN`. Use the same private directory to report
+the result. Retrying the same report returns the original acknowledgement.
+
+```sh
+bun --no-env-file scripts/workspace-project-setup-work.ts report-work \
+  --url "$ABOITEAU_URL" --conversation "$WORK_CONVERSATION" \
+  --out ./work-project-setup-evidence --json
+```
+
+In **Review workspace**, open **Project setup** under **Setup evidence**.
+A verified current result requires the matching export, observed commit and
+tree, current approval, freshness before and after setup, and confirmed
+cleanup. A result for another commit or tree stays visible as history.
+Keep the private evidence directory if progress or reporting is interrupted.
+The collector accepts evidence tied to the Work export. The standalone
+qualification JSON stays with its native run.
 
 ## Sync a published working branch
 
