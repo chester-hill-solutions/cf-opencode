@@ -146,6 +146,8 @@ async function readJSON(stream: ReadableStream<Uint8Array> | null, limit: number
 export class ConversationWorkspaceChecks {
   constructor(private readonly options: WorkspaceChecksOptions) {}
 
+  get warm(): boolean { return this.options.isWarm() }
+
   private key(id: string): string { return `${ROW_PREFIX}${id}` }
   private ownerKey(id: string): string { return `${OWNER_PREFIX}${id}` }
   private sourceKey(id: string): string { return `workspaces/${this.options.id}/checks/${id}.json` }

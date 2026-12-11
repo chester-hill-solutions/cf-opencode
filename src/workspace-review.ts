@@ -4,6 +4,8 @@ import type { PublicationReceipt } from "./workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
 
+export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
+
 export interface WorkspaceReviewHead {
   commit: string
   tree: string
@@ -25,6 +27,7 @@ export interface WorkspaceReviewCheck {
 export interface WorkspaceReview {
   repository: Pick<WorkspaceRepositoryBinding, "bindingID" | "repository" | "baseBranch" | "workingBranch" | "baseCommit" | "status"> | null
   head: WorkspaceReviewHead | null
+  restore?: "available" | "no_checkpoint"
   checks: WorkspaceReviewCheck[]
   coverage: {
     worktree: "unverified"

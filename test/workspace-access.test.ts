@@ -283,8 +283,9 @@ describe("workspace status from a natural Slack message", () => {
     expect((await submit(link, API_KEY)).status).toBe(410)
     expect(service.ephemeral).toHaveLength(4)
     await runInDurableObject(restarted, async (instance, runtime) => {
-      const { execution } = mockResumedOpenCode(instance, messages, continuations)
-      await execution.pumpOnce()
+      mockResumedOpenCode(instance, messages, continuations)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(continuations).toHaveLength(1)
       const match = messages.find(message => message.type === "synthetic")
       expect(match?.id).toMatch(/^msg_/)
       expect(continuations).toMatchObject([{ id: match?.id, sessionID: SESSION, text: expect.stringContaining("Continue the user's original request") }])

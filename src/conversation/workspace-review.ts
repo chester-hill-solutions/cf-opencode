@@ -1,12 +1,15 @@
 import type { ConversationStore } from "../state"
+import type { ConversationState } from "../conversation-state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
-import type { SlackWorkspaceReview, WorkspaceReview, WorkspaceReviewCheck, WorkspaceReviewHead } from "../workspace-review"
-import { WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
+import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type WorkspaceReview, type WorkspaceReviewCheck, type WorkspaceReviewHead } from "../workspace-review"
+import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import { parseWorkspacePatchRevision, workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
+
+export { WORKSPACE_REVIEW_RESTORE_PATH }
 
 const reviewPath = "/workspace/review"
 const patchPath = `${reviewPath}/patch`
@@ -100,13 +103,86 @@ async function reviewRequest(
   if (url.pathname !== reviewPath && url.pathname !== patchPath) return patchError(404, "Workspace review route not found.")
   if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "GET" } })
   if (url.pathname === patchPath) return patchRequest(url, store, checks)
-  try { return Response.json(await readReview(await reviewBinding(store), checks, dispatcher), { headers: noStore }) }
+  try { return Response.json(await readPublicReview(await store.get(), checks, dispatcher), { headers: noStore }) }
   catch { return patchError(503, "Workspace review is unavailable.") }
 }
 
-async function reviewBinding(store: Pick<ConversationStore, "get">) {
-  const value = (await store.get()).workspaceRepository
+function reviewBinding(state: ConversationState) {
+  const value = state.workspaceRepository
   return value === undefined ? null : parseWorkspaceRepositoryBinding(value)
+}
+
+function hasReviewCheckpoint(state: ConversationState): boolean {
+  return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
+}
+
+async function readPublicReview(state: ConversationState, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher) {
+  const review = await readReview(reviewBinding(state), checks, dispatcher)
+  if (!review.head && review.repository?.status === "bound" && !checks.warm) {
+    review.restore = hasReviewCheckpoint(state) ? "available" : "no_checkpoint"
+  }
+  return review
+}
+
+type ReviewRestorePorts = {
+  store: Pick<ConversationStore, "get">
+  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm">
+  dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">
+  admission<T>(restore: () => Promise<T>): Promise<T>
+  busy(): Promise<boolean>
+  prepare(): Promise<void>
+}
+
+function restoreRefusal(status: number, code: string, error: string): Response {
+  return Response.json({ code, error }, { status, headers: noStore })
+}
+
+async function restoreBindingID(request: Request): Promise<string | undefined> {
+  try {
+    const bytes = await readWorkspaceCheckBytes(request.body, 1024)
+    const value: unknown = JSON.parse(new TextDecoder().decode(bytes))
+    if (value && typeof value === "object" && Object.keys(value).length === 1 && "bindingID" in value &&
+      typeof value.bindingID === "string" && value.bindingID) return value.bindingID
+  } catch { /* Invalid or oversized request. */ }
+  return undefined
+}
+
+function bindingChanged(): Response {
+  return restoreRefusal(409, "WORKSPACE_REVIEW_BINDING_CHANGED", "The repository binding changed. Refresh Review before restoring.")
+}
+
+function restoreBlocked(state: ConversationState): boolean {
+  return Boolean(Object.keys(state.pending).length || state.checkpointPending || state.lifecycleJobsSealed)
+}
+
+async function restoreReview(bindingID: string, ports: ReviewRestorePorts): Promise<Response> {
+  const state = await ports.store.get()
+  const binding = reviewBinding(state)
+  if (binding?.status !== "bound" || binding.bindingID !== bindingID) return bindingChanged()
+  if (restoreBlocked(state) || await ports.busy()) {
+    return restoreRefusal(409, "WORKSPACE_REVIEW_BUSY", "Wait for current work or recovery to finish before restoring.")
+  }
+  if (!ports.checks.warm) {
+    if (!hasReviewCheckpoint(state)) {
+      return restoreRefusal(409, "WORKSPACE_REVIEW_NO_CHECKPOINT", "There is no saved checkpoint for this workspace.")
+    }
+    await ports.prepare()
+  }
+  const review = await readReview(binding, ports.checks, ports.dispatcher)
+  if (JSON.stringify(reviewBinding(await ports.store.get())) !== JSON.stringify(binding)) return bindingChanged()
+  if (!review.head) {
+    return restoreRefusal(503, "WORKSPACE_REVIEW_HEAD_UNAVAILABLE", "The current commit and tree could not be verified. Refresh Review to check again.")
+  }
+  return Response.json(review, { headers: noStore })
+}
+
+/** Explicit restore shares the admission lock and runtime readiness path with other workspace work. */
+export async function restoreWorkspaceReview(request: Request, ports: ReviewRestorePorts): Promise<Response> {
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
+  const bindingID = await restoreBindingID(request)
+  if (!bindingID) return restoreRefusal(400, "INVALID_REVIEW_RESTORE", "Select a repository binding before restoring.")
+  try { return await ports.admission(() => restoreReview(bindingID, ports)) }
+  catch { return restoreRefusal(503, "WORKSPACE_REVIEW_RESTORE_FAILED", "The workspace could not be restored. Check its recovery status and try again.") }
 }
 
 async function readReview(
@@ -141,14 +217,14 @@ async function readSlackWorkspaceReview(
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
   storage: Pick<PublicationStorage, "get">,
 ): Promise<SlackWorkspaceReview> {
-  const binding = await reviewBinding(store)
+  const binding = reviewBinding(await store.get())
   const [review, publication] = await Promise.all([
     readReview(binding, checks, dispatcher),
     binding?.status === "bound" && binding.baseCommit !== null
       ? readWorkspacePublicationReview(storage, { ...binding, status: "bound", baseCommit: binding.baseCommit })
       : null,
   ])
-  if (JSON.stringify(await reviewBinding(store)) !== JSON.stringify(binding)) throw new Error("The review binding changed while reading")
+  if (JSON.stringify(reviewBinding(await store.get())) !== JSON.stringify(binding)) throw new Error("The review binding changed while reading")
   return { review, publication }
 }
 
@@ -171,7 +247,7 @@ export function workspaceReviewChecks(
   dispatcher: () => Pick<ConversationWorkspaceCheckDispatcher, "get">,
 ) {
   return async (binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewCheck[]> => {
-    const current = await reviewBinding(store)
+    const current = reviewBinding(await store.get())
     if (!current || current.status !== "bound" || current.baseCommit === null) return []
     const expected: WorkspaceRepositoryReceipt = { ...current, status: "bound", baseCommit: current.baseCommit }
     if (JSON.stringify(expected) !== JSON.stringify(binding)) return []
@@ -184,6 +260,9 @@ export async function workspaceCheckRequest(
   request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
 ): Promise<Response> {
   const { pathname } = new URL(request.url)
+  if (pathname === WORKSPACE_REVIEW_RESTORE_PATH) {
+    return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
+  }
   if (isReviewPath(pathname)) return reviewRequest(request, store, checks, dispatcher)
   const response = await checks.fetch(request)
   const match = /^\/workspace\/checks\/([a-f0-9-]+)$/.exec(pathname)

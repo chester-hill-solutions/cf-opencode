@@ -133,10 +133,10 @@ function submissionReceipt(value: unknown, unconfirmed = false) {
   return undefined
 }
 
-export async function submitWork(token: string, key: string, text: string, idempotencyKey: string) {
+export async function submitWork(token: string, key: string, submission: { text: string; idempotencyKey: string; replayOnly?: boolean }) {
   try {
-    const response = await api<unknown>(token, `${conversationPath(key)}/messages`, {
-      body: { text, idempotencyKey, delivery: "queue" },
+    const response = await api<unknown>(token, `${conversationPath(key)}/messages${submission.replayOnly ? "/replay" : ""}`, {
+      body: { text: submission.text, idempotencyKey: submission.idempotencyKey, delivery: "queue" },
     })
     const receipt = submissionReceipt(response)
     if (!receipt) throw new Error("Aboiteau returned no turn receipt.")

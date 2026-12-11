@@ -37,6 +37,13 @@ key to read the configured workspace endpoint and returns only the redacted
 data. OpenCode receives the result in the original session and answers in the
 same turn. A refused key prompts the requester to reconnect.
 
+After a controller restart, use the original conversation to verify that the
+turn continued. A private receipt confirms credential intake. The continuation
+and final answer have their own turn state. On the December 10 assessed
+revision, the restart fixture intermittently missed continuation after
+successful verification.
+[Restart evidence and acceptance](roadmap.md#slack-workspace-access).
+
 To move a credential verified before cross-thread reuse was added, an operator
 can call `POST /api/conversations/<key>/workspace-access/migrate` with the
 admin API token. It moves the verified key into the same requester’s scoped

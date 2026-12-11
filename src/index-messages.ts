@@ -3,7 +3,6 @@ import type { MessageRequest } from "./conversation"
 import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { parseObjectJson } from "./http-json"
-import { conversationStub } from "./worker-routes"
 
 export function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
   if (value === undefined) return { valid: true }
@@ -18,8 +17,9 @@ export function slackIntakeRoute(request: Request, env: Env, key: string): Promi
 
 export async function messageRoute(
   request: Request,
-  conversation: ReturnType<typeof conversationStub>,
-  recordConversation: () => void,
+  conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
+  recordConversation: (() => void) | undefined,
+  replayOnly = false,
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
@@ -27,9 +27,9 @@ export async function messageRoute(
   const nativeCheckGrant = publicNativeCheckGrant(body.nativeCheckGrant)
   const error = messageError(body, nativeCheckGrant)
   if (error) return Response.json({ error }, { status: 400 })
-  recordConversation()
+  if (!replayOnly) recordConversation?.()
   const message = messageFromBody(body, nativeCheckGrant)
-  const res = await conversation.fetch("https://conversation/message", {
+  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, {
     method: "POST",
     body: JSON.stringify(message),
   })

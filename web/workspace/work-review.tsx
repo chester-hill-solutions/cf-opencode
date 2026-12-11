@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Button, FieldError, Status } from "@aboiteau/ui"
-import type { WorkspaceReview, WorkspaceReviewCheck } from "../../src/workspace-review"
-import { dateTime, errorMessage, readPatch, readReview } from "./work-data"
+import { WORKSPACE_REVIEW_RESTORE_PATH, type WorkspaceReview, type WorkspaceReviewCheck } from "../../src/workspace-review"
+import { api } from "../shared/api"
+import { conversationPath, dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkPublication } from "./work-publication"
 import { WorkSync } from "./work-sync"
@@ -20,7 +21,7 @@ const cleanupLabel: Record<CheckResult["cleanup"], string> = {
   confirmed: "Cleanup confirmed", reconciled: "Cleanup reconciled after the run", unconfirmed: "Cleanup unconfirmed",
 }
 
-function ReviewRepository({ review }: { review: WorkspaceReview }) {
+function ReviewRepository({ review, restoreAction }: { review: WorkspaceReview; restoreAction: ReactNode }) {
   const { repository, head } = review
   if (!repository) return <p className="connection-note">This conversation has no bound repository.</p>
 
@@ -41,6 +42,7 @@ function ReviewRepository({ review }: { review: WorkspaceReview }) {
       {!head && repository.status === "bound" && (
         <p className="connection-note">Retained checks are shown by their recorded commit. Refresh when the checkout is available to compare them with the head.</p>
       )}
+      {restoreAction}
     </>
   )
 }
@@ -98,19 +100,80 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
   )
 }
 
-function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync }: ReviewSource & {
-  review: WorkspaceReview | null; version: number; onSync(): void
+function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync, restoreAction }: ReviewSource & {
+  review: WorkspaceReview | null; version: number; onSync(): void; restoreAction: ReactNode
 }) {
   if (!review) return null
   const repository = review.repository
   return <>
     {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
-    <ReviewRepository review={review} />
+    <ReviewRepository review={review} restoreAction={restoreAction} />
     <ReviewResults review={review} />
     {repository?.status === "bound" && <WorkPublication key={`${repository.bindingID}:${scope ?? ""}`} token={token} conversation={conversation}
       scope={scope} review={review} version={version} slackConnected={slackConnected} />}
   </>
+}
+
+function useReviewRestore({ token, conversation, review, onRestored }: Pick<ReviewSource, "token" | "conversation"> & {
+  review: WorkspaceReview | null
+  onRestored(review: WorkspaceReview): void
+}) {
+  const [error, setError] = useState("")
+  const [restoring, setRestoring] = useState(false)
+  const [restores, setRestores] = useState(0)
+  const request = useRef<AbortController | null>(null)
+
+  /**
+   * @effect Abort the restore request when this conversation's Review closes.
+   * @effect-deps none
+   * @effect-side-effects Cancel the in-flight restore transport on unmount.
+   * @effect-why-not-loader A restore is an explicit user action.
+   */
+  useEffect(() => () => request.current?.abort(), [])
+
+  const bindingID = review?.repository?.bindingID
+  const available = review?.restore === "available"
+  async function restore() {
+    if (!available || !bindingID || request.current) return
+    const controller = new AbortController()
+    request.current = controller
+    setRestoring(true)
+    setError("")
+    try {
+      const result = await api<WorkspaceReview>(token, `${conversationPath(conversation)}${WORKSPACE_REVIEW_RESTORE_PATH}`, {
+        body: { bindingID },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]),
+      })
+      if (!controller.signal.aborted) {
+        onRestored(result)
+        setRestores((current) => current + 1)
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(errorMessage(cause))
+    } finally {
+      request.current = null
+      if (!controller.signal.aborted) setRestoring(false)
+    }
+  }
+  return { error, restoring, restores, restore, available }
+}
+
+function ReviewRestoreAction({ review, state }: { review: WorkspaceReview | null; state: ReturnType<typeof useReviewRestore> }) {
+  if (review?.restore === "no_checkpoint") return <p className="connection-note">There is no saved checkpoint for this workspace.</p>
+  const restored = state.restores > 0 && Boolean(review?.head)
+  if (!state.available && !restored) return null
+  return (
+    <>
+      <div className="work-actions">
+        <Button size="sm" variant="outline" aria-disabled={restored} isPending={state.restoring} onPress={() => void state.restore()}>
+          {state.restoring ? "Restoring workspace…" : restored ? "Workspace restored" : "Restore workspace"}
+        </Button>
+        <span role="status">{restored ? "Current commit and tree verified." : ""}</span>
+      </div>
+      <FieldError className="field-error">{state.error}</FieldError>
+    </>
+  )
 }
 
 function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource) {
@@ -120,6 +183,7 @@ function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource
   const [downloading, setDownloading] = useState(false)
   const downloadRequest = useRef<AbortController | null>(null)
   const reviewSyncedHead = useCallback(() => setRevision((current) => current + 1), [])
+  const restore = useReviewRestore({ token, conversation, review, onRestored: setReview })
 
   /**
    * @effect Read the review after the user opens or refreshes it.
@@ -169,12 +233,12 @@ function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource
   return (
     <div className="review-body">
       <div className="work-actions">
-        <Button size="sm" variant="outline" pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
+        <Button size="sm" variant="outline" isDisabled={restore.restoring} pending={pending} pendingLabel="Reading review…" onPress={refresh}>Refresh review</Button>
         {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
       </div>
       <FieldError className="field-error">{error}</FieldError>
-      <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision}
-        slackConnected={slackConnected} onSync={reviewSyncedHead} />
+      <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision + restore.restores}
+        slackConnected={slackConnected} onSync={reviewSyncedHead} restoreAction={<ReviewRestoreAction review={review} state={restore} />} />
     </div>
   )
 }
@@ -184,7 +248,7 @@ export function WorkReview(source: ReviewSource) {
   return (
     <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Review workspace</summary>
-      {open && <ReviewBody {...source} />}
+      {open && <ReviewBody key={source.conversation} {...source} />}
     </details>
   )
 }

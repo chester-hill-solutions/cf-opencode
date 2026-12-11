@@ -141,16 +141,19 @@ describe("workspace API boundary", () => {
       .mockResolvedValueOnce(Response.json({ error, turn: { id: "turn_original" } }, { status: 502 }))
       .mockResolvedValueOnce(Response.json({ turn: { id: "turn_original", state: "unknown" }, replayed: true }))
       .mockResolvedValueOnce(Response.json({ error }, { status: 502 }))
-    await expect(submitWork("test", "work:1", "same text", "original-key")).resolves.toEqual({
+    await expect(submitWork("test", "work:1", { text: "same text", idempotencyKey: "original-key" })).resolves.toEqual({
       turnID: "turn_original", unconfirmed: true,
     })
-    await expect(submitWork("test", "work:1", "same text", "original-key")).resolves.toEqual({
+    await expect(submitWork("test", "work:1", { text: "same text", idempotencyKey: "original-key", replayOnly: true })).resolves.toEqual({
       turnID: "turn_original", unconfirmed: true,
     })
-    await expect(submitWork("test", "work:1", "same text", "original-key")).rejects.toMatchObject({
+    await expect(submitWork("test", "work:1", { text: "same text", idempotencyKey: "original-key" })).rejects.toMatchObject({
       status: 502, message: error,
     })
-    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages", expect.objectContaining({
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/conversations/work%3A1/messages", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
+    }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages/replay", expect.objectContaining({
       method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
     }))
   })

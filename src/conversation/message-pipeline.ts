@@ -41,6 +41,7 @@ interface Session {
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
 type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string }
+type MessageIdentity = { body: ParsedMessage; key: string | undefined }
 
 export interface ConversationMessagePipelineOptions {
   nativeUsage?: Pick<NativeExecutionUsage, "get" | "getMany">
@@ -74,16 +75,36 @@ export class ConversationMessagePipeline {
   constructor(private readonly options: ConversationMessagePipelineOptions) {}
 
   async handle(input: MessageRequest): Promise<Response> {
+    const identity = this.parseIdentity(input)
+    if (!identity.ok) return identity.response
+    const { body, key } = identity.value
+    if (input.revision !== undefined) return (await this.maintenance(body.delivery)) ?? submitWorkspaceRevision(this.options, input, body.text, key)
+    const message = await describeMessage(input, body, key)
+    if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
+    return this.queueMessage(message)
+  }
+
+  /** Lookup an existing submission key only. This path cannot admit or wake work. */
+  async replay(input: MessageRequest): Promise<Response> {
+    const identity = this.parseIdentity(input)
+    if (!identity.ok) return identity.response
+    const { body, key } = identity.value
+    if (!key) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
+    const message = await describeMessage(input, body, key)
+    const prior = existingTurnKey(await this.options.store.get(), key, message.digest)
+    if (!prior) return Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
+    return this.replayMessage(message, key, prior)
+  }
+
+  private parseIdentity(input: MessageRequest): Parsed<MessageIdentity> {
     const body = messageBody(input)
-    if (!body.ok) return body.response
+    if (!body.ok) return body
     const key = messageKey(input.idempotencyKey)
-    if (!key.ok) return key.response
+    if (!key.ok) return key
     const grantError = nativeCheckGrantError(input, body.value, key.value, {
       grants: Boolean(this.options.nativeCheckGrants), writer: Boolean(this.options.nativeCheckGrants?.writeAvailable),
     })
-    if (grantError) return grantError
-    if (input.revision !== undefined) return (await this.maintenance(body.value.delivery)) ?? submitWorkspaceRevision(this.options, input, body.value.text, key.value)
-    return this.accept({ input, body: body.value, idempotencyKey: key.value })
+    return grantError ? { ok: false, response: grantError } : { ok: true, value: { body: body.value, key: key.value } }
   }
 
   /** Gate new work and runtime controls. An accepted queue receipt remains readable. */
@@ -98,25 +119,6 @@ export class ConversationMessagePipeline {
       return Response.json({ ok: false, error: "runtime upgrade is pending; no message was queued" }, { status: 409 })
     }
     return undefined
-  }
-
-  private async accept(request: {
-    input: MessageRequest
-    body: ParsedMessage
-    idempotencyKey?: string
-  }): Promise<Response> {
-    const { input, body } = request
-    const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
-    const prompt = input.user ? `${input.user}: ${body.text}` : body.text
-    const message: TurnMessage = {
-      input, text: body.text, prompt, delivery: body.delivery,
-      ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
-      model: body.model,
-      digest: await turnDigest({ text: prompt, delivery: body.delivery, model: body.model,
-        ...(nativeCheckGrant ? { nativeCheckGrant } : {}) }),
-    }
-    if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
-    return this.queueMessage(message)
   }
 
   /**
@@ -359,6 +361,14 @@ export class ConversationMessagePipeline {
 }
 
 /** Body shape is not guaranteed by the route; reject anything non-string early. */
+async function describeMessage(input: MessageRequest, body: ParsedMessage, key?: string): Promise<TurnMessage> {
+  const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
+  const prompt = input.user ? `${input.user}: ${body.text}` : body.text
+  const digest = await turnDigest({ text: prompt, delivery: body.delivery, model: body.model,
+    ...(nativeCheckGrant ? { nativeCheckGrant } : {}) })
+  return { input, text: body.text, prompt, delivery: body.delivery, idempotencyKey: key, model: body.model, digest }
+}
+
 function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
   const text = typeof input.text === "string" ? input.text.trim() : ""
   if (!text) return { ok: false, response: Response.json({ ok: false, error: "empty message" }, { status: 400 }) }

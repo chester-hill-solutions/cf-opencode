@@ -15,7 +15,7 @@ interface SubmissionIdentity {
 
 export type PendingSubmission = SubmissionIdentity & { kind: "pending"; fingerprint: string }
 type FinishedSubmission = SubmissionIdentity & { kind: "receipt"; turnID: string }
-type RefusedSubmission = SubmissionIdentity & { kind: "conflict" | "expired" }
+type RefusedSubmission = SubmissionIdentity & { kind: "conflict" | "expired" | "missing" }
 export type WorkSubmission = PendingSubmission | FinishedSubmission | RefusedSubmission
 
 async function fingerprint(value: string[]): Promise<string> {
@@ -61,6 +61,7 @@ function validSubmission(value: unknown): value is WorkSubmission {
       return isStoredTurnID(entry.turnID)
     case "conflict":
     case "expired":
+    case "missing":
       return true
     default:
       return false

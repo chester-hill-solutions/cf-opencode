@@ -107,7 +107,8 @@ function ticketIntakeConversation(env: Env): string {
 const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
 
 function isManualAdmission(parts: string[]): boolean {
-  return parts[1] === "conversations" && (parts[3] === "messages" || parts.slice(3).join("/") === "workspace/automation/run")
+  return parts[1] === "conversations" && (parts[3] === "messages" ||
+    ["workspace/automation/run", "workspace/review/restore"].includes(parts.slice(3).join("/")))
 }
 
 /** GET/POST conversation routes that answer before the authorized API table. */
@@ -173,7 +174,14 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
 }
 
 async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
-  return await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
+  return await workMessageReplayRoute(request, suffix, conversation) ??
+    await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
+}
+
+async function workMessageReplayRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
+  if (suffix.join("/") !== "messages/replay") return undefined
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  return messageRoute(request, conversation, undefined, true)
 }
 
 async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
@@ -445,7 +453,6 @@ async function handleApi(
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
     return messageRoute(request, conversation, recordConversation)
   }
-
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
     recordConversation()
     const headers = new Headers({ accept: "text/event-stream" })
