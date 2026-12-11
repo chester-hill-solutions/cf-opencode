@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
-import { Field, FieldLabel } from "@aboiteau/ui"
+import { Field, FieldDescription, FieldLabel } from "@aboiteau/ui"
 import type { WorkOrder } from "../../src/work-order"
 import { ApiError } from "../shared/api"
-import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
+import { errorMessage, readTurn, type ListedTurn } from "./work-data"
 import { workOrderFields } from "./work-order-fields"
 
 export interface WorkOrderReviewSource {
@@ -11,6 +11,10 @@ export interface WorkOrderReviewSource {
   turns?: readonly Pick<ListedTurn, "id" | "acceptedAt">[]
   selectedTurnID?: string
 }
+
+const turnTimestampOptions = {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+} satisfies Intl.DateTimeFormatOptions
 
 function shortTurnID(id: string): string {
   return id.length <= 16 ? id : `…${id.slice(-8)}`
@@ -53,20 +57,28 @@ function WorkOrderResult({ token, conversation, turnID, revision }: Pick<WorkOrd
   return result.order ? <WorkOrderFacts order={result.order} /> : <p className="connection-note">No work order recorded for this turn.</p>
 }
 
-export function WorkOrderReview({ token, conversation, turns = [], selectedTurnID, revision }: WorkOrderReviewSource & { revision: number }) {
-  const [choice, setChoice] = useState<string>()
-  const turnID = choice ?? selectedTurnID ?? ""
+export function WorkOrderReview({ token, conversation, turns = [], turnID, revision, summaryAvailable, onTurnChange }:
+  Omit<WorkOrderReviewSource, "selectedTurnID"> & {
+    turnID: string; revision: number; summaryAvailable: boolean; onTurnChange(turnID: string): void
+  }) {
   if (!turnID && !turns.length) return null
 
   return <section className="review-check-group" aria-labelledby="work-order-review-heading">
     <h3 id="work-order-review-heading">Work order</h3>
     <Field>
       <FieldLabel htmlFor="work-order-review-turn">Work turn</FieldLabel>
-      <select id="work-order-review-turn" className="question-input" value={turnID} onChange={(event) => setChoice(event.target.value)}>
+      <select id="work-order-review-turn" className="question-input" value={turnID}
+        aria-describedby={summaryAvailable ? "work-order-review-turn-description" : undefined}
+        onChange={(event) => onTurnChange(event.target.value)}>
         <option value="">Select a turn</option>
         {turnID && !turns.some((turn) => turn.id === turnID) && <option value={turnID}>{shortTurnID(turnID)}</option>}
-        {turns.map((turn) => <option key={turn.id} value={turn.id}>{shortTurnID(turn.id)} · {dateTime(turn.acceptedAt)}</option>)}
+        {turns.map((turn) => <option key={turn.id} value={turn.id}>
+          {new Date(turn.acceptedAt).toLocaleString("en-CA", turnTimestampOptions)} · {shortTurnID(turn.id)}
+        </option>)}
       </select>
+      {summaryAvailable && <FieldDescription id="work-order-review-turn-description">
+        The review summary includes the work order for the selected turn, if recorded.
+      </FieldDescription>}
     </Field>
     {turnID && <WorkOrderResult key={turnID} token={token} conversation={conversation} turnID={turnID} revision={revision} />}
   </section>

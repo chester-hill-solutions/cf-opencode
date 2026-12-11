@@ -307,6 +307,31 @@ pushes without force and opens a draft pull request, recording a receipt so a
 retry with the same request ID returns the first one. Local CLI/tests do not
 constitute deployment or live checkout qualification.
 
+## Download a review handoff
+
+Open **Review workspace** while the bound workspace is running. Choose the
+retained **Work turn** whose acceptance criteria belong in the handoff, or
+clear the selection to export the revision without a work order. Choose
+**Download review summary** for the text file and **Download patch** for the
+committed changes. Both downloads use the base, commit and tree shown in
+Review. The summary identifies the selected criteria as the request and lists
+up to eight retained results for that exact commit and tree. It reports the
+number of results omitted and shows each included result's cleanup status.
+
+If either download reports that the workspace changed, refresh Review and
+download the pair again. If a selected turn is unavailable, select another
+retained turn or clear the selection. For a cold workspace with a usable
+checkpoint, use **Restore workspace** explicitly before exporting.
+
+To apply the patch, use a separate clean checkout of the same repository at
+the recorded base. The CLI checks the base and working tree, applies the patch
+to the index, and verifies the resulting tree against the patch metadata.
+Compare that tree with the one in the summary.
+
+```sh
+bun scripts/workspace-patch.ts ./aboiteau-0123456789ab.patch /path/to/clean-checkout
+```
+
 ## Inspect readiness and changes in Work
 
 Select a repository in **Repository binding (optional)** before the first Work

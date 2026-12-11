@@ -7,6 +7,7 @@ import type { WorkspaceOfflineSetupReview } from "./workspace-offline-setup-repo
 import type { WorkspaceProjectSetupReview } from "./workspace-project-setup-report"
 
 export const WORKSPACE_REVIEW_RESTORE_PATH = "/workspace/review/restore"
+export const WORKSPACE_REVIEW_SUMMARY_PATH = "/workspace/review/summary"
 
 export interface WorkspaceReviewHead {
   commit: string
