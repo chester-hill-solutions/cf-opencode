@@ -157,6 +157,24 @@ describe("workspace API boundary", () => {
       method: "POST", body: JSON.stringify({ text: "same text", idempotencyKey: "original-key", delivery: "queue" }),
     }))
   })
+
+  test("sends the same work order on replay and fingerprints changes to each field", async () => {
+    const workOrder = { context: "Use the bound checkout", constraints: "Keep the public API", acceptanceCriteria: "Tests pass" }
+    const submission = { text: "Repair the queue", idempotencyKey: "original-key", workOrder }
+    fetchMock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () =>
+      Response.json({ turn: { id: "turn_original" } }), { preconnect: () => {} }))
+    await submitWork("test", "work:1", submission)
+    await submitWork("test", "work:1", { ...submission, replayOnly: true })
+    const body = JSON.stringify({ text: submission.text, idempotencyKey: submission.idempotencyKey, delivery: "queue", workOrder })
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/conversations/work%3A1/messages", expect.objectContaining({ body }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/conversations/work%3A1/messages/replay", expect.objectContaining({ body }))
+
+    const original = await workPromptFingerprint(submission.idempotencyKey, submission.text, workOrder)
+    expect(await workPromptFingerprint(submission.idempotencyKey, submission.text)).not.toBe(original)
+    for (const field of Object.keys(workOrder)) {
+      expect(await workPromptFingerprint(submission.idempotencyKey, submission.text, { ...workOrder, [field]: "Changed" })).not.toBe(original)
+    }
+  })
 })
 
 describe("source recovery surface", () => {

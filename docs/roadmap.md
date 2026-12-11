@@ -1444,6 +1444,20 @@ The [assessment receipt](evidence/code-assessment-2026-12-10.md) records the
 starting evidence. Hosted continuation and repository publication retain their
 existing qualification requirements.
 
+**December 10 Work and automation delivery.** Engineering owns the shared
+turn contracts and gateway. Product and UX own the Work acceptance criteria.
+The combined acceptance covers first-party signed-in questions, answers and
+stop controls, structured intake through Work, HTTP, CLI and MCP, and Daily
+runs history grounded in retained execution. Use the exact Work turn as the
+review handle and keep submitted criteria separate from check results.
+Synthetic signed-in Chrome fixtures at 390px verified replay with the same
+work order after a lost response, exact-turn Review, form and permission
+answers, queue removal, stop and settlement feedback, and navigation from a
+completed Daily run to its retained turn. The next hosted rehearsal covers
+these paths with real execution after isolated staging is approved.
+[Signed-in controls](#live-work-updates) · [Structured submission](#cli-work-submission) ·
+[Daily runs](#daily-runs-build-sequence-r2-97a).
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 
@@ -3198,6 +3212,12 @@ after a restart, a replay left one receipt and one reservation, and the live
 Work UI and Codex MCP opened the same completed turn.
 [Daily run qualification](evidence/workspace-daily-run-codex-live-2026-11-23.md).
 
+Daily runs history projects the execution state of each retained linked turn.
+Admission, execution and Slack delivery have independent states. A missing
+turn leaves its original admission receipt and a history-unavailable state.
+Opening a retained result uses the same Work turn handle as a manual run.
+[Automation history issue](https://github.com/chester-hill-solutions/cf-opencode/issues/160).
+
 Start with one daily rule on a selected persistent Work conversation. The rule
 uses that conversation's configured agent and granted workspace or repository
 scope. Store rule revisions and occurrence receipts with the Conversation
@@ -3326,6 +3346,17 @@ and verified recovery in Chrome, HTTP and MCP.
    to the original turn, using the current MCP endpoint's origin. Hosted
    recovery confirmed the same turn and reply across callers.
    [Browser smoke](../scripts/smoke-work-submit.ts) · [MCP regression](../test/mcp.test.ts).
+6. **Structured work order.** The existing request provides the goal. Callers
+   can add context or source, constraints and acceptance criteria to an ordinary
+   queued request. The turn stores the normalized order and returns it through
+   the authenticated exact-turn read. Work Review shows the selected turn's
+   inputs alongside the independent checker evidence. The same order replays
+   the original receipt. Changing an input requires a different key. These
+   fields convey task intent within the selected workspace's existing access.
+   The CLI exposes `--context`, `--constraints` and `--acceptance-criteria`,
+   and the MCP `submit` tool and HTTP route accept `workOrder` properties.
+   Disposable workspace selection and retention policy remain part of the
+   broader handoff. [Structured handoff issue](https://github.com/chester-hill-solutions/cf-opencode/issues/134).
 
 **December 3 preflight.** The CLI resolved an existing public synthetic
 issue with GitHub CLI, preserved the title, body, source and submission key
@@ -3455,6 +3486,13 @@ cursor expiry and a scoped decision from Chrome after refreshing questions.
 [Work reply view](../web/workspace/work-turn-reply.tsx) ·
 [Stream tests](../tests/work-reply-stream.test.ts) ·
 [Worker replay fixtures](../test/worker.test.ts).
+
+First-party Work uses the signed-in browser session to read pending questions,
+answer forms or approval requests, stop an active turn and remove a queued
+turn. Writes use the session's CSRF and conversation authorization checks.
+CLI and MCP keep their existing authentication. Work still distinguishes a
+stop request, observed interruption and settlement. The broader runtime
+interruption case remains tracked in [issue #149](https://github.com/chester-hill-solutions/cf-opencode/issues/149).
 
 **Hosted transport receipt (2026-11-24).** Chrome used the frozen E14 Work
 bundle (`b3383057368b1b5d441378a9ba21fab50ba85fbdbffce7cffd0851cae790e388`)

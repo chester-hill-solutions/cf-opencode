@@ -295,6 +295,7 @@ interface WorkspaceToolsProps {
   work: ConversationTurnList | undefined
   canSend: boolean
   submission: WorkSubmission | undefined
+  selectedTurnID?: string
   slackConnected: boolean
   onSaving(saving: boolean): void
   onSaved(): void
@@ -302,14 +303,15 @@ interface WorkspaceToolsProps {
   onViewTurn(turnID: string): void
 }
 
-function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, submission, slackConnected,
+function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, submission, selectedTurnID, slackConnected,
   onSaving, onSaved, onWorkChanged, onViewTurn }: WorkspaceToolsProps) {
   return (
     <section aria-labelledby="workspace-tools-heading">
       <h3 id="workspace-tools-heading">Workspace tools</h3>
       {canSend && <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation} onSaving={onSaving} />}
       {work && <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />}
-      <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected} />
+      <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected}
+        turns={work?.turns} selectedTurnID={selectedTurnID} />
       {canSend && <WorkGitHubReviewPreview token={token} conversation={conversation} />}
       {canSend && <WorkAutomation token={token} conversation={conversation} onSaved={onSaved}
         onWorkChanged={onWorkChanged} onViewTurn={onViewTurn} />}
@@ -381,7 +383,7 @@ export function WorkPanel({
 
       {/* Everything that acts on the durable workspace rather than a single turn. */}
       <WorkspaceTools token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
-        canSend={canSend} submission={submission} slackConnected={slackConnected}
+        canSend={canSend} submission={submission} selectedTurnID={selectedWorkTurn(selection, submission)?.turnID} slackConnected={slackConnected}
         onSaving={setBindingSaving} onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
 
       {/* Read-only state and failures come last. */}

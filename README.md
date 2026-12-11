@@ -62,6 +62,12 @@ Message bodies accept `delivery: "queue" | "steer" | "interrupt"` (default
 capacity from 1–100 (default 10). Entries survive restart and wait for settlement
 before acquiring their own budget hold.
 
+Queued messages can include `workOrder` with `context`, `constraints` and
+`acceptanceCriteria`. The message `text` supplies the goal. The optional details
+are retained with the exact turn and included in the idempotency comparison.
+Each detail accepts up to 1,200 characters. A structured goal accepts up to
+2,000 characters. The MCP `submit` tool accepts the same fields.
+
 `steer` requires a running, dispatched turn and accepts guidance without a new
 hold. Acknowledgement is admission, with `consumed: null`: if the run finishes
 before reading it, guidance stays pending until a later turn. Steering sets
@@ -217,6 +223,7 @@ only the public HTTP surface; set `CF_OPENCODE_URL` and `API_TOKEN`.
 
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
+bun run cli -- submit --conversation demo --text "fix the failing test" --context "Use the bound checkout" --acceptance-criteria "The test passes" --key fix-test-1
 bun run cli -- submit --conversation demo --file ./work-order.md --model opencode/deepseek-v4.1-flash --key review-1
 bun run cli -- submit --conversation demo --issue https://github.com/OWNER/REPO/issues/123 --key issue-123
 bun run cli -- turns  --conversation demo
@@ -235,6 +242,9 @@ access to the issue. Aboiteau receives the issue title, body and canonical URL
 as the work order. Repository routing follows the conversation's explicit
 binding.
 
+For ordinary queued work, add `--context`, `--constraints` or
+`--acceptance-criteria` to record those details with the request.
+
 `--model` applies to a new queued turn. That turn's receipt records the
 requested model and the model applied before dispatch. An unavailable model
 fails the queued turn before inference. An existing key replays the same work
@@ -248,7 +258,7 @@ turn after it leaves the recent list.
 
 ### Browser workspace
 
-Open `/workspace/` and connect with the deployment API token. Choose **New
+Open `/workspace/` and sign in. Choose **New
 conversation** to start general work, or open an existing conversation to view
 its queue, turn history, and replies. Send follow-ups for API conversations
 from the browser. When an API conversation needs input, its **Questions and
@@ -261,8 +271,11 @@ waiting turn. Once a stop has been confirmed and its usage is settled,
 **Resume work** opens the follow-up composer. Send a new request to continue
 in the same conversation through the normal queue.
 
-Open **Review workspace** to compare the base and observed head, see retained
-check outcomes, and see which parts of the change remain unverified.
+Expand **Add work order details** before sending to record context, constraints
+or acceptance criteria. In **Review workspace**, choose a Work turn to read its
+recorded order. The same panel shows the base, observed head and retained check
+outcomes. **Daily runs** shows the admission decision, the linked turn's status
+and, when configured, Slack delivery.
 Choose **Download patch** to take the reviewed committed changes to a clean
 local checkout. The patch records the repository, base commit, reviewed commit
 and tree. Run the apply command from the Aboiteau checkout, passing the path

@@ -3,6 +3,7 @@ import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevision
 import type { RepositoryInspectionGrant } from "./repository-inspection"
 import type { NativeCheckGrantRequest, SlackAccessRequester } from "./conversation/requests"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
+import type { WorkOrder } from "./work-order"
 
 /**
  * Turn records are the caller-facing identity of one accepted request
@@ -43,6 +44,8 @@ export interface TurnRecord {
   delivery: "queue" | "steer" | "interrupt"
   /** Content digest binding an idempotency key to one request. */
   digest: string
+  /** Structured details live separately for exact-turn reads. */
+  hasWorkOrder?: true
   configuration?: TurnConfiguration
   /** Settings hold owned while the turn can still be charged. */
   reservationID?: string
@@ -99,12 +102,16 @@ export function hasVerifiedStop(turn: TurnRecord | undefined): boolean {
 }
 
 /** Content digest: the same key with different work is a conflict, not a replay. */
-export async function turnDigest(input: { text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest }): Promise<string> {
-  // Keep the existing digest shape for retained keys without an explicit model.
+export async function turnDigest(input: {
+  text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest; workOrder?: WorkOrder
+}): Promise<string> {
+  // Keep the existing digest shape for retained unstructured requests.
   const grant = typeof input.nativeCheckGrant === "string" ? input.nativeCheckGrant : input.nativeCheckGrant
     ? JSON.stringify({ scope: input.nativeCheckGrant.scope, paths: [...input.nativeCheckGrant.paths].sort() }) : undefined
+  const order = input.workOrder
   const body = JSON.stringify([input.user ?? null, input.delivery, input.text,
-    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : [])])
+    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : []),
+    ...(order ? ["work-order", [order.goal, order.context ?? null, order.constraints ?? null, order.acceptanceCriteria ?? null]] : [])])
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)
 }

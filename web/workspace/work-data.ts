@@ -2,6 +2,7 @@ import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import type { WorkspaceReview } from "../../src/workspace-review"
+import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type WorkspaceRepositorySelection } from "../../src/workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
@@ -44,7 +45,7 @@ export function readWork(token: string, key: string, signal: AbortSignal) {
 }
 
 export function readTurn(token: string, key: string, turnID: string, signal: AbortSignal) {
-  return read<{ turn: Omit<ListedTurn, "queuePosition"> }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
+  return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder } }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
 }
 
 function automationPath(key: string) {
@@ -133,10 +134,12 @@ function submissionReceipt(value: unknown, unconfirmed = false) {
   return undefined
 }
 
-export async function submitWork(token: string, key: string, submission: { text: string; idempotencyKey: string; replayOnly?: boolean }) {
+export async function submitWork(token: string, key: string, submission: {
+  text: string; idempotencyKey: string; replayOnly?: boolean; workOrder?: WorkOrderDetails
+}) {
   try {
     const response = await api<unknown>(token, `${conversationPath(key)}/messages${submission.replayOnly ? "/replay" : ""}`, {
-      body: { text: submission.text, idempotencyKey: submission.idempotencyKey, delivery: "queue" },
+      body: { text: submission.text, idempotencyKey: submission.idempotencyKey, delivery: "queue", workOrder: submission.workOrder },
     })
     const receipt = submissionReceipt(response)
     if (!receipt) throw new Error("Aboiteau returned no turn receipt.")

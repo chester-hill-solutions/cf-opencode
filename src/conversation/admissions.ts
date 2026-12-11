@@ -12,6 +12,7 @@ import { emitConversationTelemetry, type ConversationTelemetrySink } from "./tel
 import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRevisionTurn } from "../workspace-revision"
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AutomationBlock, AutomationQueueOwner } from "./automations"
+import type { WorkOrder } from "../work-order"
 
 const POLL_MS = 2000
 
@@ -34,6 +35,7 @@ interface EnqueueOptions {
   replace?: boolean
   idempotencyKey?: string
   turn?: TurnRecord
+  workOrder?: WorkOrder
   automation?: AutomationQueueOwner
 }
 
@@ -203,7 +205,7 @@ export class ConversationAdmissions {
   /** One admission decision, inside the caller's serialized transaction. */
   private async persistEnqueue(
     entry: QueuedMessage,
-    options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord },
+    options: EnqueueOptions,
     plan: EnqueuePlan,
     scope: AdmissionMutation,
   ): Promise<QueueAdmissionOutcome> {
@@ -242,14 +244,14 @@ export class ConversationAdmissions {
 
   private async beginAndEnqueue(
     entry: QueuedMessage,
-    options: { replace?: boolean; idempotencyKey?: string; turn?: TurnRecord },
+    options: EnqueueOptions,
     plan: EnqueuePlan,
     scope: AdmissionMutation,
   ): Promise<QueueAdmissionOutcome> {
     if (!options.turn) return this.storeEntry(entry, options, plan, scope)
     const begun = await scope.store.beginTurn(
       { ...options.turn, queueID: entry.id },
-      { key: options.idempotencyKey },
+      { key: options.idempotencyKey, workOrder: options.workOrder },
     )
     if (begun.kind !== "created") return begun
     const result = await this.storeEntry(entry, options, plan, scope)

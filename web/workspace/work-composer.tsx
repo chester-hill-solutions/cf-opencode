@@ -1,7 +1,9 @@
 import { useRef, useState, type FormEvent, type Ref } from "react"
-import { Button, Field, FieldError, FieldLabel, Textarea } from "@aboiteau/ui"
+import { Button, FieldError } from "@aboiteau/ui"
+import type { WorkOrderDetails } from "../../src/work-order"
 import { ApiError } from "../shared/api"
 import { errorMessage, submitWork } from "./work-data"
+import { normalizeWorkRequest, WorkRequestFields, type WorkRequestDraft } from "./work-order-fields"
 import {
   replaceWorkSubmission, submissionCanReplay, workPromptFingerprint, type PendingSubmission, type WorkSubmission,
 } from "./work-submissions"
@@ -18,18 +20,18 @@ interface ComposerProps {
 }
 
 async function prepareSubmission(
-  conversation: string, submission: WorkSubmission | undefined, text: string, asNew: boolean,
+  conversation: string, submission: WorkSubmission | undefined, { text, workOrder }: WorkRequestDraft, asNew: boolean,
 ): Promise<PendingSubmission> {
   if (!asNew && submission && submission.kind !== "receipt") {
     if (!submissionCanReplay(submission)) throw new Error("This request can no longer be retried.")
-    if (await workPromptFingerprint(submission.key, text) !== submission.fingerprint) {
-      throw new Error("Enter the same request text to retry.")
+    if (await workPromptFingerprint(submission.key, text, workOrder) !== submission.fingerprint) {
+      throw new Error("Enter the same request text and any work order details to retry.")
     }
     if (!submissionCanReplay(submission)) throw new Error("The retry window has expired.")
     return submission
   }
   const key = crypto.randomUUID()
-  const fingerprint = await workPromptFingerprint(key, text)
+  const fingerprint = await workPromptFingerprint(key, text, workOrder)
   return { kind: "pending", conversation, key, fingerprint, startedAt: Date.now() }
 }
 
@@ -41,7 +43,7 @@ function recoveryInstructions(submission: WorkSubmission): string {
   if (!submissionCanReplay(submission)) {
     return "This request’s retry window has expired. Check recent turns."
   }
-  return "The previous request may have been accepted. Enter the same text to look up its receipt."
+  return "The previous request may have been accepted. Enter the same text and any work order details to look up its receipt."
 }
 
 type SubmitRefusal = Exclude<WorkSubmission, { kind: "receipt" }> | undefined
@@ -63,10 +65,10 @@ function submitError(cause: unknown, next: SubmitRefusal): string {
     return ""
   }
   if (cause instanceof ApiError && cause.message === "admission_in_progress") {
-    return "The request is still being admitted. Retry with the same text to check it."
+    return "The request is still being admitted. Retry with the same request details to check it."
   }
   return next
-    ? `${errorMessage(cause)} Retry with the same text to check the previous request.`
+    ? `${errorMessage(cause)} Retry with the same request details to check the previous request.`
     : errorMessage(cause)
 }
 
@@ -87,6 +89,7 @@ function WorkSubmitActions({
 
 export function WorkComposer({ token, conversation, scope, submission, promptRef, bindingSaving, onSubmissions, onAccepted }: ComposerProps) {
   const [draft, setDraft] = useState("")
+  const [details, setDetails] = useState<WorkOrderDetails>({})
   const [pending, setPending] = useState(false)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
@@ -97,10 +100,10 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     onSubmissions(replaceWorkSubmission(scope, conversation, current, next))
   }
 
-  async function dispatch(text: string, attempt: PendingSubmission, replayOnly: boolean) {
+  async function dispatch(request: WorkRequestDraft, attempt: PendingSubmission, replayOnly: boolean) {
     let result: Awaited<ReturnType<typeof submitWork>>
     try {
-      result = await submitWork(token, conversation, { text, idempotencyKey: attempt.key, replayOnly })
+      result = await submitWork(token, conversation, { ...request, idempotencyKey: attempt.key, replayOnly })
     } catch (cause) {
       const next = refusal(cause, attempt, replayOnly)
       if (next !== attempt) save(attempt, next)
@@ -108,6 +111,7 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
       return
     }
     setDraft("")
+    setDetails({})
     setNotice(result.unconfirmed ? "Request recorded. Dispatch is unconfirmed. Check the selected turn." : "Request accepted.")
     try {
       save(attempt, { kind: "receipt", conversation, key: attempt.key, startedAt: attempt.startedAt, turnID: result.turnID })
@@ -118,9 +122,10 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
 
   async function send(asNew: boolean) {
     if (sending.current || bindingSaving) return
-    const text = draft.trim()
-    if (!text) {
-      setError("Enter a request to send.")
+    const { request, problem } = normalizeWorkRequest(draft, details)
+    if (!request) {
+      setError(problem)
+      document.getElementById("workspace-prompt")?.focus()
       return
     }
     sending.current = true
@@ -128,9 +133,9 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     setNotice("")
     setError("")
     try {
-      const attempt = await prepareSubmission(conversation, submission, text, asNew)
+      const attempt = await prepareSubmission(conversation, submission, request, asNew)
       save(submission, attempt)
-      await dispatch(text, attempt, !asNew && submission?.kind === "pending")
+      await dispatch(request, attempt, !asNew && submission?.kind === "pending")
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -147,24 +152,9 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
   return (
     <form className="work-composer" onSubmit={submit}>
       {recovering && <p id="work-submit-recovery" className="connection-note" aria-live="polite">{recoveryInstructions(recovering)}</p>}
-      <Field>
-        <FieldLabel htmlFor="workspace-prompt">Request (required)</FieldLabel>
-        <Textarea
-          ref={promptRef}
-          id="workspace-prompt"
-          name="request"
-          className="workspace-prompt"
-          placeholder="Describe the outcome you want and how to check it."
-          value={draft}
-          required
-          readOnly={pending}
-          aria-describedby={recovering ? "work-submit-recovery" : undefined}
-          onChange={(event) => {
-            setDraft(event.target.value)
-            setError("")
-          }}
-        />
-      </Field>
+      <WorkRequestFields request={draft} details={details} pending={pending} recovering={Boolean(recovering)} promptRef={promptRef}
+        onRequest={(value) => { setDraft(value); setError("") }}
+        onDetail={(field, value) => { setDetails((current) => ({ ...current, [field]: value })); setError("") }} />
       <WorkSubmitActions recovering={recovering} pending={pending} bindingSaving={bindingSaving} notice={notice} sendNew={() => void send(true)} />
       <FieldError className="field-error">{error}</FieldError>
     </form>

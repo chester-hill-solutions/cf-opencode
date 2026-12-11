@@ -23,7 +23,9 @@ import {
   type AuthBinding,
 } from "../src/auth-session"
 import { authRoute } from "../src/auth-routes"
+import worker from "../src/index"
 import type { Env } from "../src/env"
+import { conversationKey } from "../src/tenancy"
 
 const AUTH_SECRET = "auth-foundation-test-secret-0123456789abcdef"
 const ORIGIN = "https://app.test"
@@ -308,6 +310,63 @@ describe("AUTH-1 foundation", () => {
 
     // GET reads need no CSRF token.
     expect((await authenticateRequest(request(bound.cookie), authEnv())).ok).toBe(true)
+  })
+
+  it("routes Work questions and turn actions through cookie, CSRF, and tenant authorization", async () => {
+    const bound = await boundSession()
+    const key = conversationKey({ tenantID: bound.tenantID, agentID: bound.agentID }, "work")
+    const forwarded: Array<{ key: string; path: string; method?: string; body?: string }> = []
+    const calls: Promise<unknown>[] = []
+    const testEnv = authEnv({
+      CONVERSATION: {
+        getByName(conversationKey: string) {
+          return { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            const path = String(input)
+            forwarded.push({ key: conversationKey, path: new URL(path).pathname, method: init?.method, body: init?.body as string | undefined })
+            return Response.json({ ok: true, path: new URL(path).pathname })
+          } }
+        },
+      } as unknown as Env["CONVERSATION"],
+    })
+    const ctx = { waitUntil(promise: Promise<unknown>) { calls.push(promise) } } as unknown as ExecutionContext
+    const csrfToken = await sessionCSRFToken(AUTH_SECRET, bound.sessionID)
+    const send = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`${ORIGIN}${path}`, {
+      ...init,
+      headers: { cookie: bound.cookie, ...(init.headers as Record<string, string> | undefined) },
+    }), testEnv, ctx)
+
+    const questionsPath = `/api/conversations/${encodeURIComponent(key)}/questions`
+    const questions = await send(questionsPath)
+    expect(questions.status).toBe(200)
+    expect(await questions.json()).toMatchObject({ path: "/questions" })
+
+    const answerPath = `${questionsPath}/permission%2F1`
+    const missingCSRF = await send(answerPath, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ decision: "once" }) })
+    expect(missingCSRF.status).toBe(403)
+    const answer = await send(answerPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: JSON.stringify({ decision: "once" }) })
+    expect(answer.status).toBe(200)
+
+    const cancelPath = `/api/conversations/${encodeURIComponent(key)}/turns/turn_1/cancel`
+    const cancel = await send(cancelPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: "{}" })
+    expect(cancel.status).toBe(200)
+
+    const crossed = await send(`/api/conversations/${encodeURIComponent(conversationKey({ tenantID: "tenant-other", agentID: "agent-other" }, "work"))}/questions`)
+    expect(crossed.status).toBe(403)
+    expect(forwarded).toEqual([
+      { key, path: "/questions", method: undefined, body: undefined },
+      { key, path: "/questions/permission%2F1", method: "POST", body: JSON.stringify({ decision: "once" }) },
+      { key, path: "/turns/turn_1/cancel", method: "POST", body: "{}" },
+    ])
+
+    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token" } }), testEnv, ctx)
+    expect(bearerRead.status).toBe(200)
+    expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions" })
+    const mcpRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }),
+      { ...testEnv, MCP_TOKEN: "mcp-tool-token" }, ctx)
+    expect(mcpRead.status).toBe(401)
+    const unauthenticated = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)
+    expect(unauthenticated.status).toBe(401)
+    await Promise.all(calls)
   })
 
   it("enforces the 8h absolute and 30m idle windows", () => {

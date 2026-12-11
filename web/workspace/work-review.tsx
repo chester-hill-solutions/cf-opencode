@@ -4,10 +4,11 @@ import { WORKSPACE_REVIEW_RESTORE_PATH, type WorkspaceReview, type WorkspaceRevi
 import { api } from "../shared/api"
 import { conversationPath, dateTime, errorMessage, readPatch, readReview } from "./work-data"
 import { savePatch } from "./save-patch"
+import { WorkOrderReview, type WorkOrderReviewSource } from "./work-order-review"
 import { WorkPublication } from "./work-publication"
 import { WorkSync } from "./work-sync"
 
-type ReviewSource = { token: string; conversation: string; scope: string | null; slackConnected: boolean }
+type ReviewSource = WorkOrderReviewSource & { scope: string | null; slackConnected: boolean }
 type CheckResult = NonNullable<WorkspaceReviewCheck["result"]>
 
 const outcomeLabel: Record<CheckResult["outcome"], string> = {
@@ -93,14 +94,14 @@ function ReviewResults({ review }: { review: WorkspaceReview }) {
           <div><dt>Working-tree edits</dt><dd>Unverified</dd></div>
           <div><dt>Baseline checks</dt><dd>Not run by the workspace checker</dd></div>
           <div><dt>Test or configuration changes</dt><dd>Not evaluated</dd></div>
-          <div><dt>Task acceptance criteria</dt><dd>Not recorded</dd></div>
+          <div><dt>Acceptance criteria verification</dt><dd>Requires reviewer assessment</dd></div>
         </dl>
       </div>
     </>
   )
 }
 
-function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync, restoreAction }: ReviewSource & {
+function ReviewDetails({ review, token, conversation, scope, version, slackConnected, onSync, restoreAction }: Omit<ReviewSource, "turns" | "selectedTurnID"> & {
   review: WorkspaceReview | null; version: number; onSync(): void; restoreAction: ReactNode
 }) {
   if (!review) return null
@@ -176,7 +177,7 @@ function ReviewRestoreAction({ review, state }: { review: WorkspaceReview | null
   )
 }
 
-function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource) {
+function ReviewBody({ token, conversation, scope, slackConnected, turns, selectedTurnID }: ReviewSource) {
   const [review, setReview] = useState<WorkspaceReview | null>(null)
   const [error, setError] = useState("")
   const [revision, setRevision] = useState(0)
@@ -237,6 +238,8 @@ function ReviewBody({ token, conversation, scope, slackConnected }: ReviewSource
         {canDownload && <Button size="sm" variant="outline" pending={downloading} pendingLabel="Preparing patch…" onPress={download}>Download patch</Button>}
       </div>
       <FieldError className="field-error">{error}</FieldError>
+      <WorkOrderReview key={selectedTurnID} token={token} conversation={conversation} turns={turns}
+        selectedTurnID={selectedTurnID} revision={revision} />
       <ReviewDetails review={review} token={token} conversation={conversation} scope={scope} version={revision + restore.restores}
         slackConnected={slackConnected} onSync={reviewSyncedHead} restoreAction={<ReviewRestoreAction review={review} state={restore} />} />
     </div>

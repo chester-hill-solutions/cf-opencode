@@ -3,6 +3,7 @@
  *
  * Usage:
  *   cf-opencode submit --conversation <key> (--text <text> | --file <path> | --issue <url>) [--model <provider/model>] [--key <idempotency>] [--delivery queue|steer|interrupt]
+ *   For a queued work order, add [--context <selected source and context>] [--constraints <text>] [--acceptance-criteria <text>].
  *   cf-opencode review --conversation <key>
  *   cf-opencode source-checkpoint --conversation <key>
  *   cf-opencode capture-source --conversation <key>
@@ -26,6 +27,7 @@ import { client, CliError, type AnswerBody, type CliClient, type Delivery } from
 import { issueAsText } from "./github-issue"
 import { waitCanReturn, type WorkAttention } from "../../src/work-progress"
 import { workTurnURL } from "../../src/work-turn-link"
+import { parseMessageWorkOrder } from "../../src/work-order"
 import { checkpointFailureDisplay, sourceCheckpointErrorLabel, sourceRestoreFailureDisplay,
   type SourceCheckpointStatus } from "../../src/workspace-source-checkpoint"
 
@@ -89,12 +91,26 @@ async function submitCommand(api: CliClient, conversation: string, flags: Option
   const key = optional(flags, "key")
   const delivery = optional(flags, "delivery") as Delivery | undefined
   const model = flags.model === undefined ? undefined : required(flags, "model")
+  const text = await submitText(flags)
+  const workOrder = submitWorkOrder(text, flags, delivery)
   return api.submit(conversation, {
-    text: await submitText(flags),
+    text,
+    ...(workOrder ? { workOrder } : {}),
     ...(key ? { idempotencyKey: key } : {}),
     ...(delivery ? { delivery } : {}),
     ...(model ? { model } : {}),
   })
+}
+
+function submitWorkOrder(text: string, flags: Options, delivery: Delivery | undefined) {
+  const fields = { context: "context", constraints: "constraints", acceptanceCriteria: "acceptance-criteria" }
+  const details = Object.fromEntries(Object.entries(fields).flatMap(([field, flag]) =>
+    flags[flag] === undefined ? [] : [[field, required(flags, flag)]]))
+  const { order, error } = parseMessageWorkOrder({ workOrder: details, delivery }, text)
+  if (error) throw new Error(error)
+  if (!order) return undefined
+  const { goal: _goal, ...normalized } = order
+  return normalized
 }
 
 async function submitText(flags: Options): Promise<string> {

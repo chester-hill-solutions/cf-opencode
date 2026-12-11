@@ -27,7 +27,7 @@ import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
 import { handleCheckCollector } from "./workspace-check-collector"
 import {
-  alertsRoute, postRoute, conversationStub, decodePathSegments, KEY_PATTERN, questionsRoute, safeDecode, settingsDo, turnReadRoute,
+  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { onboardingRoute } from "./onboarding-github-token"
@@ -111,18 +111,6 @@ function isManualAdmission(parts: string[]): boolean {
     ["workspace/automation/run", "workspace/review/restore"].includes(parts.slice(3).join("/")))
 }
 
-/** GET/POST conversation routes that answer before the authorized API table. */
-async function conversationRoute(
-  request: Request,
-  env: Env,
-  parts: string[],
-  record: () => void,
-): Promise<Response | undefined> {
-  if (request.method === "GET") return questionsRoute(request, env, parts, record)
-  if (request.method === "POST") return postRoute(request, env, parts, record)
-  return undefined
-}
-
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)
@@ -135,11 +123,6 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
   if (tenancy) return tenancy
-  const parts = url.pathname.split("/")
-  const key = parts[3] ?? ""
-  const record = () => ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
-  const conversation = await conversationRoute(request, env, parts, record)
-  if (conversation) return conversation
   return authorizedApi(request, env, url, ctx)
 }
 
@@ -151,6 +134,9 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: requestTenantID(url) })
   if (!auth.ok) return auth.response
+  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && isConversationInteractionRequest(request, url)) {
+    return Response.json({ error: "unauthorized" }, { status: 401 })
+  }
   const response = url.pathname === "/api/session" && request.method === "GET"
     ? await sessionContext(env, auth.actor)
     : await handleApi(request, env, url, ctx)
@@ -173,8 +159,9 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
   return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
-  return await workMessageReplayRoute(request, suffix, conversation) ??
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, record: () => void): Promise<Response | undefined> {
+  return await conversationInteractionsRoute(request, suffix, conversation, record) ??
+    await workMessageReplayRoute(request, suffix, conversation) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
 
@@ -320,7 +307,7 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation)
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, recordConversation)
   if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]

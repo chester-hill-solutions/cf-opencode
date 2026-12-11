@@ -51,6 +51,8 @@ function hasPathPrefixConflict(paths: string[]): boolean {
 
 export interface MessageRequest {
   text: string
+  /** Optional context, constraints and acceptance for one independent turn. */
+  workOrder?: unknown
   delivery?: "queue" | "steer" | "interrupt"
   replaceQueue?: boolean
   user?: string

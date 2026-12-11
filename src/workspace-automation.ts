@@ -1,6 +1,7 @@
 import type { DailyOccurrence, DailyScheduleRule } from "./automation-schedule"
 import type { AutomationScope } from "./conversation-state"
 import type { SlackAutomationDestination } from "./slack-automation-destination-contract"
+import type { TurnState } from "./turns"
 
 export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy">
 
@@ -23,6 +24,10 @@ export interface AutomationRun {
   at: number
   status: "queued" | "skipped" | "blocked"
   turnID?: string
+  /** Current retained execution state; unknown when the referenced turn has expired. */
+  executionState?: TurnState
+  /** Exact Work history path, present only while the linked turn is retained. */
+  turnHistoryPath?: string
   reason?: string
   slackDelivery?: "pending" | "delivered" | "blocked"
   slackDeliveryReason?: string
