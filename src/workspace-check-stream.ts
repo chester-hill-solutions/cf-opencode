@@ -52,6 +52,7 @@ class SnapshotFrames {
   private previousOID = ""
   private lastObject = false
   private closed = false
+  private tree?: ReturnType<WorkspaceCheckGraph["finish"]>
 
   add(line: string) {
     if (this.closed) throw invalid()
@@ -76,19 +77,25 @@ class SnapshotFrames {
 
   private end(line: string) {
     if (line !== close) throw invalid()
-    this.graph?.finish()
+    this.tree = this.graph?.finish()
     this.hash.update(line)
     this.closed = true
   }
 
-  finish(): WorkspaceCheckSnapshotIdentity {
+  finish(): { identity: WorkspaceCheckSnapshotIdentity; tree: ReturnType<WorkspaceCheckGraph["finish"]> } {
     if (!this.closed || !this.header) throw invalid()
-    return { ...this.header, snapshotSHA256: this.hash.digest("hex") }
+    const tree = this.tree
+    if (!tree) throw invalid()
+    return { identity: { ...this.header, snapshotSHA256: this.hash.digest("hex") }, tree }
   }
 }
 
 /** Forwards bytes as they are validated. The stream only closes after identity and complete tree verification. */
-export function verifyWorkspaceCheckStream(bytes: number, accept: (snapshot: WorkspaceCheckSnapshotIdentity) => void) {
+export function verifyWorkspaceCheckStream(
+  bytes: number,
+  accept: (snapshot: WorkspaceCheckSnapshotIdentity) => void,
+  observeTree?: (tree: ReturnType<WorkspaceCheckGraph["finish"]>) => void,
+) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limits.wireBytes) throw invalid()
   const frames = new SnapshotFrames()
   let pending: Uint8Array | undefined
@@ -121,7 +128,9 @@ export function verifyWorkspaceCheckStream(bytes: number, accept: (snapshot: Wor
     },
     flush() {
       if (received !== bytes || used !== 0) throw invalid()
-      accept(frames.finish())
+      const verified = frames.finish()
+      accept(verified.identity)
+      observeTree?.(verified.tree)
     },
   })
 }

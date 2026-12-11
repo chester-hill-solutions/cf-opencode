@@ -1515,14 +1515,34 @@ checker uses its image-owned package, with networking and lifecycle hooks
 disabled, and keeps the live Work checkout intact.
 
 The local result ties the workspace binding, commit and tree to the manifest,
-lockfile, package artifact, tool version and checker image. Freshness and
-cleanup determine whether the operator can use the result for the observed
-revision. The native container smoke exercises this profile separately from
-its existing restored-commit check. Authenticated Work receipt delivery,
-operator-approved dependency inputs for real projects and hosted qualification
-remain separate milestones.
+lockfile, package artifact, tool version and checker image. The native
+container smoke exercises this profile separately from its restored-commit
+check. An explicit collector report can retain the receipt after checking
+the original source export and the deployment's pinned checker. Work Review
+reads the setup result separately from check outcomes. It labels a pass as
+verified for the current revision only when commit, tree, freshness, and
+cleanup all agree. The next milestones are operator-approved dependency
+inputs for a real project and qualifying the hosted receipt path.
 [Operator runbook](runbooks/workspace-repository.md#verify-the-pinned-offline-setup-fixture) ·
-[Native checker smoke](../scripts/smoke-composite-workspace.ts).
+[Native checker smoke](../scripts/smoke-composite-workspace.ts) ·
+[Worker receipt regression](../test/workspace-offline-setup-collector.test.ts) ·
+[Work browser smoke](../scripts/smoke-work-setup-evidence.ts).
+
+For the first real-project qualification, select an approved Bun repository
+and revision with public registry dependencies and a pre-staged, immutable
+artifact for the full locked dependency graph. Verify a frozen install in
+the disposable checker and retain the collector receipt for that revision.
+Missing or altered artifacts must stop the install. Verify that the checkout
+stays intact and that a later revision shows the previous receipt as history.
+
+A synthetic Bun 1.4.4 experiment on macOS packed a direct and a transitive
+registry dependency, restored both into a fresh cache, and installed them
+offline with the lockfile intact and hooks skipped. The install refused an
+empty cache and a different registry even though unpacking the artifact
+succeeded. Pin the registry identity with the next artifact and verify its
+digest before unpacking. Repeat the artifact proof in the pinned Linux
+checker for the agreed real project.
+[Bun cache pack and unpack](https://bun.com/docs/pm/cli/pm).
 
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**

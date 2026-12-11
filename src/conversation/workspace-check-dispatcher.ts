@@ -81,6 +81,8 @@ interface Options {
   checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
   admission<T>(operation: () => Promise<T>): Promise<T>
   config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
+  offlineSetupPin?(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined
+  offlineSetupReport?(request: Request): Promise<Response>
   usage?: Pick<NativeExecutionUsage, "record">
   register(): Promise<void>
   schedule(at: number): Promise<void>
@@ -91,7 +93,14 @@ interface Options {
 export class ConversationWorkspaceCheckDispatcher {
   private readonly completions = new EventTarget()
   constructor(private readonly options: Options) {}
+  offlineSetupPin(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined {
+    const pin = this.options.offlineSetupPin?.()
+    return pin ? { imageID: pin.imageID, platform: pin.platform } : undefined
+  }
   private key(id: string): string { return PREFIX + id }
+  reportOfflineSetup(request: Request): Promise<Response> {
+    return this.options.offlineSetupReport?.(request) ?? Promise.resolve(response({ error: "CHECK_ROUTE_NOT_FOUND" }, 404))
+  }
   private async rows(): Promise<WorkspaceCheckExecution[]> {
     return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).values()].map(parseWorkspaceCheckExecution)
   }

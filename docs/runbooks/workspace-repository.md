@@ -355,9 +355,35 @@ artifact digests, observation freshness, outcome and cleanup. Use
 to read historical evidence. A verified pass describes that disposable
 fixture install. Project checks, live workspace dependencies and general
 lockfiles need their own verification. Work readiness continues to show its
-passive observations. The setup receipt stays in the operator's evidence
-directory. The service retains the source-export record for authenticated
-lookup and excludes it from Work Review check evidence.
+passive observations. Save the original setup receipt in the operator's
+private evidence directory.
+
+### Report retained setup evidence to Work
+
+From the trusted collector host, supply its configured `CHECK_COLLECTOR_ID`
+and `CHECK_COLLECTOR_TOKEN`. Enable reports for the existing collector scope
+by setting `CHECK_SETUP_IMAGE_ID` to the qualified Docker checker image ID.
+The report must use the collector's configured `CHECK_RUNNER_PLATFORM`.
+Use the private output directory from the original setup run.
+
+```sh
+bun scripts/workspace-check.ts report-setup \
+  --url https://your-aboiteau-service.example --conversation task-123 \
+  --out ./offline-setup-evidence --json
+```
+
+Reporting verifies the saved receipt and the deployment's retained committed
+source for that conversation. It sends the receipt and its identities without
+raw logs. Repeating the same report recovers the original acknowledgement.
+Keep the local evidence for recovery if the response is lost.
+
+In **Review workspace**, open **Setup evidence** for the fixture outcome and
+details. A verified current pass requires the observed commit and tree, an
+exact checkout observation before and after setup, the currently pinned
+checker, successful exit, and confirmed cleanup. Review keeps the recorded
+identity visible if the checkout moves, becomes unavailable, or the setup
+checker changes. Project checks and the live checkout's dependency state
+have their own evidence.
 
 ## Sync a published working branch
 

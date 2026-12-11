@@ -7,6 +7,7 @@ import { savePatch } from "./save-patch"
 import { WorkOrderReview, type WorkOrderReviewSource } from "./work-order-review"
 import { WorkReviewChanges } from "./work-review-changes"
 import { WorkPublication } from "./work-publication"
+import { WorkSetupEvidence } from "./work-setup-evidence"
 import { WorkSync } from "./work-sync"
 import { reviewCheckGroups } from "./work-review-outcomes"
 
@@ -151,6 +152,8 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
     {repository?.status === "bound" && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
+    {repository?.status === "bound" &&
+      <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable} />}
     {changes && (
       <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
     )}

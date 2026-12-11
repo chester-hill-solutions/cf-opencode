@@ -6,6 +6,11 @@ import { parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, sameWorkspaceChe
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
 import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream"
 import { isWorkspaceOfflineSetup, WorkspaceOfflineSetupInputError, WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
+import {
+  parseWorkspaceOfflineSetupReport, parseWorkspaceOfflineSetupReportAck,
+  workspaceOfflineSetupReportSHA256, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT,
+  WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES,
+} from "../src/workspace-offline-setup-report"
 import { workspaceAPITarget, workspaceAPIRequest, type WorkspaceFetcher } from "./lib/workspace-api"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, type DockerRunner, type Freshness } from "./workspace-check-docker"
 import { readOfflineSetupEvidence } from "./workspace-offline-setup-evidence"
@@ -17,18 +22,22 @@ const USAGE = `Usage:
   bun scripts/workspace-check.ts setup --url <origin> --conversation <key> \\
     --commit <full SHA> --image sha256:<local image ID> --timeout-ms <1..120000> \\
     --out <new private directory> [--binding-id <expected UUID>] [--json]
+  bun scripts/workspace-check.ts report-setup --url <origin> --conversation <key> \\
+    --out <existing private evidence directory> [--json]
   bun scripts/workspace-check.ts observe --out <evidence directory> [--json]
 
 Authentication: ABOITEAU_API_TOKEN environment variable, never passed to Linux.
+Report authentication: CHECK_COLLECTOR_TOKEN and CHECK_COLLECTOR_ID; reporting is explicit and never automatic.
 Checks run on committed files. Setup supports only the pinned offline Bun fixture profile.
-Execution stays offline and evidence is kept locally.
+Setup runs offline. report-setup sends metadata from existing private evidence only.
 Existing evidence is observed; commands are never automatically repeated.
-Exit: 0 local pass or successful historical observation, 2 failed/stale/not-run,
+Exit: 0 local pass, successful report or historical observation, 2 failed/stale/not-run,
 3 unknown/unsettled/existing run directory, 1 request/error.`
 
 interface CLIResult { exitCode: number; stdout: string; stderr: string }
-interface CLIOptions { token?: string; fetcher?: WorkspaceFetcher; docker?: DockerRunner; timeoutMs?: number }
+interface CLIOptions { token?: string; collectorToken?: string; collectorID?: string; fetcher?: WorkspaceFetcher; docker?: DockerRunner; timeoutMs?: number }
 const failure = (message: string): CLIResult => ({ exitCode: 1, stdout: "", stderr: message })
+const legacyWorkspaceCheckAction = (action: string | undefined): action is "run" | "observe" | "setup" => action === "run" || action === "observe" || action === "setup"
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid API metadata")
   return value as Record<string, unknown>
@@ -80,10 +89,93 @@ async function readCommittedCheckSource(api: CheckAPI, request: WorkspaceCheckRe
   return snapshot
 }
 
+async function reportOfflineSetup(args: string[], options: CLIOptions): Promise<CLIResult> {
+  const parsed = parseSetupReportArgs(args)
+  if (!parsed) return failure("Use report-setup with --url, --conversation, --out and optional --json.")
+  const collectorToken = options.collectorToken ?? process.env.CHECK_COLLECTOR_TOKEN
+  const collectorID = options.collectorID ?? process.env.CHECK_COLLECTOR_ID
+  if (!collectorToken || !collectorID) return failure("Offline setup reporting requires CHECK_COLLECTOR_TOKEN and CHECK_COLLECTOR_ID.")
+  let target: ReturnType<typeof workspaceAPITarget>
+  try {
+    target = workspaceAPITarget(parsed.origin, parsed.conversation, collectorToken)
+    target.url.pathname = `/api/check-collector/conversations/${encodeURIComponent(parsed.conversation)}/`
+  } catch { return failure("Use an authenticated HTTPS origin (or HTTP loopback), a valid conversation and an existing evidence directory.") }
+  let report: ReturnType<typeof parseWorkspaceOfflineSetupReport>
+  try { report = await readSetupReport(parsed.directory, collectorID) }
+  catch { return failure("Local setup evidence is invalid or unavailable. No report was sent.") }
+  return deliverSetupReport(target, report, parsed.json, options)
+}
+
+interface SetupReportArguments { origin: string; conversation: string; directory: string; json: boolean }
+function consumeReportArgument(args: string[], index: number, values: Map<string, string>, json: boolean) {
+  const flag = args[index] ?? ""
+  if (flag === "--json") return json ? undefined : { nextIndex: index + 1, json: true }
+  const value = args[index + 1]
+  if (!["--url", "--conversation", "--out"].includes(flag) || values.has(flag) || !value || value.startsWith("--")) return undefined
+  values.set(flag, value)
+  return { nextIndex: index + 2, json }
+}
+
+function parseSetupReportArgs(args: string[]): SetupReportArguments | undefined {
+  const values = new Map<string, string>()
+  let json = false
+  for (let index = 0; index < args.length;) {
+    const consumed = consumeReportArgument(args, index, values, json)
+    if (!consumed) return undefined
+    index = consumed.nextIndex; json = consumed.json
+  }
+  const origin = values.get("--url"), conversation = values.get("--conversation"), out = values.get("--out")
+  return origin && conversation && out ? { origin, conversation, directory: resolve(out), json } : undefined
+}
+
+async function readSetupReport(directory: string, collectorID: string): Promise<ReturnType<typeof parseWorkspaceOfflineSetupReport>> {
+  const saved = await readLocalCheck(directory)
+  if (!saved.receipt) throw new Error("No retained receipt")
+  const setup = await readOfflineSetupEvidence(directory, saved.receipt)
+  return parseWorkspaceOfflineSetupReport({ collectorID, receipt: saved.receipt, setup })
+}
+
+async function deliverSetupReport(target: ReturnType<typeof workspaceAPITarget>, report: ReturnType<typeof parseWorkspaceOfflineSetupReport>, json: boolean, options: CLIOptions): Promise<CLIResult> {
+  const body = JSON.stringify(report)
+  if (new TextEncoder().encode(body).byteLength > WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES) return failure("The validated setup report exceeds the transport limit. No report was sent.")
+  const response = await sendSetupReport(target, report, options).catch(() => undefined)
+  if (!response) return failure("Setup report delivery failed or timed out. The local evidence remains unchanged.")
+  const statusError = reportStatusError(response.status)
+  if (statusError) return failure(statusError)
+  try {
+    const ack = verifyReportAcknowledgement(response.value, report)
+    return { exitCode: 0, stderr: "", stdout: json ? JSON.stringify({ reported: true, ack }, null, 2) : `Setup evidence reported for request ${ack.requestID} at ${ack.reportedAt}.` }
+  } catch {
+    return failure("The server acknowledgement was invalid. The local evidence remains unchanged.")
+  }
+}
+
+async function sendSetupReport(target: ReturnType<typeof workspaceAPITarget>, report: ReturnType<typeof parseWorkspaceOfflineSetupReport>, options: CLIOptions) {
+  return workspaceAPIRequest(target, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT, {
+    method: "POST", body: report, fetcher: options.fetcher,
+    timeoutMs: options.timeoutMs ?? WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, maxBytes: WORKSPACE_OFFLINE_SETUP_REPORT_MAX_BYTES,
+  })
+}
+
+function reportStatusError(status: number): string | undefined {
+  if (status === 401) return "Collector authentication failed. Check CHECK_COLLECTOR_TOKEN."
+  if (status === 403) return "The configured collector is not permitted to report this setup receipt."
+  if (status === 409) return "The report did not match retained workspace evidence."
+  if (status === 200 || status === 201) return undefined
+  return `Setup report was refused (HTTP ${status}).`
+}
+
+function verifyReportAcknowledgement(value: unknown, report: ReturnType<typeof parseWorkspaceOfflineSetupReport>) {
+  const ack = parseWorkspaceOfflineSetupReportAck(value)
+  if (ack.requestID !== report.receipt.request.requestID || ack.reportSHA256 !== workspaceOfflineSetupReportSHA256(report)) throw new Error("Acknowledgement mismatch")
+  return ack
+}
+
 export async function runWorkspaceCheck(args: string[], options: CLIOptions = {}): Promise<CLIResult> {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) return { exitCode: 0, stdout: USAGE, stderr: "" }
   const action = args[0]
-  if (action !== "run" && action !== "observe" && action !== "setup") return failure(USAGE)
+  if (action === "report-setup") return reportOfflineSetup(args.slice(1), options)
+  if (!legacyWorkspaceCheckAction(action)) return failure(USAGE)
   const values = new Map<string, string>()
   let json = false, argv: string[] = action === "setup" ? [...WORKSPACE_OFFLINE_SETUP_ARGV] : []
   for (let index = 1; index < args.length; index++) {
