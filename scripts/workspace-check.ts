@@ -108,7 +108,7 @@ async function reportOfflineSetup(args: string[], options: CLIOptions): Promise<
 
 interface SetupReportArguments { origin: string; conversation: string; directory: string; json: boolean }
 function consumeReportArgument(args: string[], index: number, values: Map<string, string>, json: boolean) {
-  const flag = args[index]
+  const flag = args[index] ?? ""
   if (flag === "--json") return json ? undefined : { nextIndex: index + 1, json: true }
   const value = args[index + 1]
   if (!["--url", "--conversation", "--out"].includes(flag) || values.has(flag) || !value || value.startsWith("--")) return undefined
