@@ -17,6 +17,7 @@ import { readWorkTurnLink } from "../../src/work-turn-link"
 import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
 import { WorkPanel } from "./work-panel"
+import { ClaimedWorkResults } from "./work-run-claimed-results"
 import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
 
 type LoadState =
@@ -472,6 +473,7 @@ export function WorkspaceApp() {
             onClose={closeConversation}
           />
         )}
+        <ClaimedWorkResults />
         {connected && data && (
           <>
             <ConversationsSection

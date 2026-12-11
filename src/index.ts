@@ -15,6 +15,7 @@ import { validateOpencodeKey } from "./opencode-key-validation"
 import { logEvent } from "./log"
 import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
+import { workRunTransferRoute } from "./work-run-transfer-route"
 import {
   authenticateRequest,
   requestTenantID,
@@ -126,6 +127,8 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   // are the entry point themselves, so they route before any authorization.
   const auth = authRoute(request, env)
   if (auth) return auth
+  const workTransfer = workRunTransferRoute(request, env, url.pathname)
+  if (workTransfer) return workTransfer
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)

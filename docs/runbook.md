@@ -371,6 +371,46 @@ Provider credentials and the GitHub token are stored in the Settings Durable Obj
 `@chester-hill-solutions/vault`, encrypted with `VAULT_MASTER_KEY`. They never appear in
 `GET /api/settings`.
 
+### Verify browser sign-up
+
+Browser sign-up at **Work** needs the deployed D1 auth schema, a
+`BETTER_AUTH_SECRET` of at least 32 characters, the configured application
+origin and the verification email binding. The public health route checks
+Worker availability. `GET /api/auth/config` reports whether sign-up is
+enabled. Verify the auth endpoints separately after deploying or restoring a
+Worker.
+
+Before applying `0002_auth_identity.sql`, record the D1 recovery bookmark and
+the tenant, agent and channel-binding counts. Apply only pending migrations
+from the deployed revision. Verify the same row counts and an empty
+`PRAGMA foreign_key_check`. Supply the random signing secret through the
+deployment secret store.
+
+Use a synthetic too-short password to confirm that sign-up returns
+`PASSWORD_TOO_SHORT` and verify sign-in returns `INVALID_EMAIL_OR_PASSWORD`
+for a nonexistent account. Exercise email delivery and verified session
+creation with a controlled inbox. If Cloudflare returns error 1101, look up
+the Ray ID in Worker observability and inspect the exception before retrying.
+
+### Offer a retained Work result
+
+After the run-transfer schema is deployed, the operator can offer a completed,
+settled turn with a retained reply. Preview the exact conversation and turn
+with `POST /api/work-run-transfers/preview` using the deployment's operator
+credential. Review the returned reply and its `source.replySHA256`.
+
+Call `POST /api/work-run-transfers/offers` with the same
+`sourceConversation` and `sourceTurnID`, the reviewed
+`expectedReplySHA256`, a fresh UUID `requestID` and the intended
+`recipientEmail`. Reuse that request ID if an acknowledgement is lost.
+Give the returned claim link only to the intended recipient. They sign in
+with their verified address and choose **Claim result**. If verification
+opens a separate tab, they can return to the claim link.
+
+Verify that a different account cannot open the offer and that the intended
+recipient gets the same private result on retry. The destination record shows
+the source turn ID, completion time and reply digest.
+
 ### Workspace default and GitHub access
 
 A new conversation starts in a general workspace. `WORKSPACE_REPO` and

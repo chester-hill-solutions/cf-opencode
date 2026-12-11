@@ -8,6 +8,8 @@ import type { QueueAdmissionOutcome } from "./admissions"
 import { turnList } from "./turn-list"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { WorkOrder } from "../work-order"
+import { sha256Hex } from "../control-auth"
+import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTransferSnapshot } from "../work-run-transfer"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -186,6 +188,7 @@ export async function passiveReadRoute(
 }
 
 async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
+  if (pathname.startsWith(WORK_RUN_TRANSFER_SOURCE_PATH)) return transferSource(store, pathname.slice(WORK_RUN_TRANSFER_SOURCE_PATH.length))
   const directRoutes: Record<string, () => Promise<Response>> = {
     [SLACK_ENGAGEMENT_PATH]: async () => new Response(null, { status: (await store.get()).slackEngaged ? 204 : 404 }),
     "/questions": () => control.questions(),
@@ -204,6 +207,18 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   if (replyID !== undefined) return turnReplyReceipt(store, replyID)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage)
   return undefined
+}
+
+async function transferSource(store: ConversationStore, turnID: string): Promise<Response> {
+  const retained = await store.readTurnOutput(turnID)
+  if (!retained) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const { turn, state, reply } = retained
+  if (turn.state !== "completed" || turn.finishedAt === undefined || ownsSettlement(state, turn) || turn.githubReview?.held) {
+    return Response.json({ error: "transfer_source_not_settled" }, { status: 409 })
+  }
+  if (typeof reply !== "string" || !workRunTransferReplyFits(reply)) return Response.json({ error: "transfer_reply_unavailable" }, { status: 409 })
+  return Response.json({ source: { turnID: turn.id, finishedAt: turn.finishedAt, replySHA256: await sha256Hex(reply) }, reply } satisfies WorkRunTransferSnapshot,
+    { headers: { "cache-control": "no-store" } })
 }
 
 function turnOutput(turn: TurnRecord, retained: boolean) {
