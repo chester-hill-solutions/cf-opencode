@@ -26,7 +26,6 @@ jobs:
     env:
       RATCHET_COMMIT: 8ba656a6aa6f951838437f57bacb4fea80a3c9a3
       RATCHET_SOURCE: ${{ github.workspace }}/ratchet-source
-      RATCHET_EVIDENCE_OUT: ${{ runner.temp }}/ratchet-setup-evidence
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +48,8 @@ jobs:
           checker_id="$(docker image inspect --format '{{.Id}}' cf-opencode:ratchet-qualify)"
           printf 'PROJECT_SETUP_IMAGE_ID=%s\n' "$checker_id" >> "$GITHUB_ENV"
       - name: Seal public dependencies and verify the frozen offline install
+        env:
+          RATCHET_EVIDENCE_OUT: ${{ runner.temp }}/ratchet-setup-evidence
         run: |
           check_source_checkout() {
             head="$(git -C "$RATCHET_SOURCE" rev-parse HEAD)"
@@ -66,7 +67,7 @@ jobs:
         with:
           name: ratchet-setup-qualification
           path: |
-            ${{ env.RATCHET_EVIDENCE_OUT }}/qualification.json
-            ${{ env.RATCHET_EVIDENCE_OUT }}/checker/evidence.json
+            ${{ runner.temp }}/ratchet-setup-evidence/qualification.json
+            ${{ runner.temp }}/ratchet-setup-evidence/checker/evidence.json
           if-no-files-found: warn
           retention-days: 7
