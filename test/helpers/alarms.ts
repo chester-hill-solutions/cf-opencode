@@ -73,9 +73,10 @@ export async function waitForQuietAlarm<O extends AlarmObject>(stub: DurableObje
  * A lost acknowledgement leaves the row pending with a backoff alarm, so an
  * assertion right after a manual alarm can still read `attempts: 1, pending`.
  * Poll the durable alarm instead: sleep while it is scheduled in the future,
- * run it once it is due, and return when it is gone - which only happens after
- * the row reached a terminal receipt. A claimed dispatch reserves the alarm far
- * into the future, so it is allowed to finish before we touch anything.
+ * run it once it is due, and return when no alarm is scheduled. An automatic
+ * alarm can already be running at that point, so callers should also verify
+ * the event's actual receipt. A claimed dispatch reserves its backoff wake
+ * in the future, allowing the current delivery to finish.
  */
 export async function runAlarmToRest<O extends AlarmObject>(stub: DurableObjectStub<O>): Promise<void> {
   await settleAlarm(stub, {
