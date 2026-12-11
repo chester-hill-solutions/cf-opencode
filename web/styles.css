@@ -705,16 +705,13 @@
   font-weight: 750;
 }
 .token-form {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
-}
-.token-form > [data-slot="field"] {
-  flex: 1;
-  min-width: 0;
+  max-inline-size: 32rem;
 }
 .token-form > [data-slot="button"] {
-  margin-block-start: 1.8rem;
+  inline-size: 100%;
 }
 .section-description {
   margin-block: 0.5rem 1.25rem;
@@ -1533,13 +1530,6 @@ textarea.question-input {
   .site-footer nav {
     margin-inline-start: 0;
     width: 100%;
-  }
-  .token-form {
-    display: grid;
-  }
-  .token-form > [data-slot="button"] {
-    margin-block-start: 0;
-    justify-self: start;
   }
   .content-layout {
     padding-block-start: 2rem;

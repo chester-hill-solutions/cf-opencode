@@ -218,7 +218,9 @@ function ClaimPageBody({ target }: { target: WorkRunTarget }) {
     <Button variant="outline" onPress={() => void session.refresh(true)}>Try again</Button>
   </>
   return <>
-    <p>Use the verified email address this Work result was sent to.</p>
+    {target.kind === "offer"
+      ? <p>To claim this result, use the email address it was shared with.</p>
+      : <p>Sign in with the account that claimed this Work result.</p>}
     {target.kind === "offer" && <p className="connection-note">After verifying your email, return to this tab or reopen your original Work result link.</p>}
     <AuthForm mode={target.kind === "offer" ? "sign-up" : "sign-in"} />
   </>

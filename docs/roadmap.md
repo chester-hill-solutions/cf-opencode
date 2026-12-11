@@ -798,11 +798,12 @@ settles concurrent retries to one record. The hosted proof uses a retained
 synthetic reply once the recipient's account and offer are ready.
 [Operator procedure](runbook.md#offer-a-retained-work-result).
 
-Hosted sign-up's auth schema was applied on December 11. Browser access was
-paused after review found that authenticated browser requests could reach
-legacy operator routes. Reopening depends on proving the browser's workspace
-scope and preserving the separate operator API. The claim feature's schema
-and hosted proof follow that boundary check.
+Hosted sign-up reopened on December 11 after the browser workspace boundary
+and private transfer shipped in [#299](https://github.com/chester-hill-solutions/cf-opencode/pull/299).
+The first recipient claim still needs confirmation. The release check now
+includes the signed-out claim page, where the account form previously fit four
+inputs and its submit button into one row. See the
+[claim UI acceptance check](plans/workspace-agents-and-tenancy.md#publish-share-or-transfer-a-completed-run).
 
 **R1-4a — sign off the seven decisions before coding.**
 The frozen proposal is `docs/plans/r1-4a-caller-contract.md` §6: turn ID format and
