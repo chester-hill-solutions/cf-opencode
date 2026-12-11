@@ -111,6 +111,7 @@ const HELP = [
   "• A repository is optional. If requested, use a public checkout in a new subfolder and carry over chosen files, preserving originals and checking conflicts.",
   "• `!repo [GitHub URL base working]` — inspect this workspace, or register an optional root repository before work starts",
   "• `!check` / `!check [\"bun\",\"test\",...]` — request isolated checks on a registered root's committed snapshot; nested agent checkouts are not eligible",
+  "• `!check --base` — request an isolated check on the recorded base commit in the configured check channel. An optional JSON argv can follow `--base`.",
   "• `!checks` — inspect this thread's check requests and results",
   "• `!review` — summarize the exact repository revision, checks and retained publication in this thread",
   "• `!publish` — see how to publish a reviewed revision as a draft pull request or resume a pending request",

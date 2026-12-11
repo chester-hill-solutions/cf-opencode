@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestSHA256, type WorkspaceCheckMachineExecution } from "../src/workspace-check"
+import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, workspaceCheckRequestSHA256, type WorkspaceCheckMachineExecution } from "../src/workspace-check"
 import { checkBinding, checkRequest } from "./fixtures/workspace-check"
 
 test("check requests strictly bind bounded argv, full object ID, image and idempotency identity", async () => {
@@ -12,6 +12,39 @@ test("check requests strictly bind bounded argv, full object ID, image and idemp
   expect(sameWorkspaceCheckRequest(request, { ...request, argv: ["bun", "other.ts"] })).toBe(false)
   expect(await workspaceCheckRequestSHA256(request)).toBe(await workspaceCheckRequestSHA256({ ...request }))
   expect(await workspaceCheckRequestSHA256(request)).not.toBe(await workspaceCheckRequestSHA256({ ...request, timeoutMs: 2 }))
+  const legacySerialization = JSON.stringify({ requestID: request.requestID, expectedBindingID: request.expectedBindingID,
+    commitOID: request.commitOID, argv: request.argv, imageID: request.imageID, timeoutMs: request.timeoutMs })
+  const legacyDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(legacySerialization))),
+    byte => byte.toString(16).padStart(2, "0")).join("")
+  expect(await workspaceCheckRequestSHA256(request)).toBe(legacyDigest)
+  for (const target of ["head", "BASE", null, 1, {}]) {
+    expect(() => parseWorkspaceCheckRequest({ ...request, target })).toThrow("invalid or unsupported")
+  }
+})
+
+test("bound-base target is identity-bearing and must name the recorded base commit", async () => {
+  const request = await checkRequest()
+  const boundBase = { ...request, commitOID: checkBinding.baseCommit, target: "bound_base" as const }
+  const { target: _target, ...legacyHead } = boundBase
+  expect(parseWorkspaceCheckRequest(boundBase)).toEqual(boundBase)
+  expect(sameWorkspaceCheckRequest(boundBase, legacyHead)).toBe(false)
+  expect(await workspaceCheckRequestSHA256(boundBase)).not.toBe(await workspaceCheckRequestSHA256(legacyHead))
+
+  const intent = { ...boundBase, schemaVersion: 1, mode: "committed_only", binding: checkBinding,
+    status: "requested", createdAt: 10, source: null, checksNotRun: true, worktreeChanges: "unverified" }
+  expect(parseWorkspaceCheckIntent(intent).target).toBe("bound_base")
+  expect(workspaceCheckRequestFrom(parseWorkspaceCheckIntent(intent))).toEqual(boundBase)
+  expect(() => parseWorkspaceCheckIntent({ ...intent, commitOID: request.commitOID })).toThrow("invalid or unsupported")
+
+  const log = { sha256: "a".repeat(64), bytes: 0, capturedBytes: 0, truncated: false }
+  const receipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request: boundBase,
+    binding: checkBinding, treeOID: "b".repeat(40), sourceSHA256: "c".repeat(64), platform: "linux/amd64",
+    startedAt: 10, finishedAt: 20, outcome: "passed", exitCode: 0, cleanupConfirmed: true,
+    freshness: { before: "matched", after: "matched" }, worktreeChanges: "unverified", baselineChecks: "not_run",
+    testOrConfigChanges: "not_evaluated", logs: { stdout: log, stderr: log } }
+  expect(parseWorkspaceCheckLocalReceipt(receipt).request.target).toBe("bound_base")
+  expect(() => parseWorkspaceCheckLocalReceipt({ ...receipt, request: { ...request, target: "bound_base" } }))
+    .toThrow("invalid or unsupported")
 })
 
 test("server intents cannot claim execution or misbind export identity", async () => {

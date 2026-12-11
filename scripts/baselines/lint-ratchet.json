@@ -323,7 +323,6 @@
       "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'PermissionRequestListOutput' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'SessionInfo' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'SessionMessageInfo' is defined but never used. Allowed unused vars must match /^_/u.#1",
-      "tests/workspace-check-snapshot.test.ts:@typescript-eslint/no-unused-vars:'readFileSync' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "web/ui-kit/overlays.tsx:@typescript-eslint/no-unused-vars:'Sheet' is defined but never used. Allowed unused vars must match /^_/u.#1"
     ],
     "complexity": [
@@ -470,7 +469,6 @@
       "src/conversation/workspace-check-dispatcher.ts:complexity:Async arrow function has a complexity of 22. Maximum allowed is 10.#1",
       "src/conversation/workspace-check-dispatcher.ts:complexity:Async method 'fetch' has a complexity of 18. Maximum allowed is 10.#1",
       "src/conversation/workspace-check-dispatcher.ts:complexity:Async method 'notify' has a complexity of 14. Maximum allowed is 10.#1",
-      "src/conversation/workspace-check-dispatcher.ts:complexity:Async method 'queue' has a complexity of 13. Maximum allowed is 10.#1",
       "src/conversation/workspace-check-dispatcher.ts:complexity:Async method 'reconcile' has a complexity of 11. Maximum allowed is 10.#1",
       "src/conversation/workspace-checks.ts:complexity:Async arrow function has a complexity of 12. Maximum allowed is 10.#1",
       "src/conversation/workspace-checks.ts:complexity:Async function 'readWorkspaceCheckBytes' has a complexity of 11. Maximum allowed is 10.#1",
@@ -605,7 +603,6 @@
       "web/settings/use-settings.ts:complexity:Function 'isSettings' has a complexity of 12. Maximum allowed is 10.#1",
       "web/workspace/app.tsx:complexity:Function 'WorkspaceApp' has a complexity of 30. Maximum allowed is 10.#1",
       "workspace-check-snapshot.ts:complexity:Async arrow function has a complexity of 12. Maximum allowed is 10.#1",
-      "workspace-check-snapshot.ts:complexity:Async function 'invokeWorkspaceCheckSnapshot' has a complexity of 22. Maximum allowed is 10.#1",
       "workspace-preflight.ts:complexity:Async arrow function has a complexity of 13. Maximum allowed is 10.#1",
       "workspace-preflight.ts:complexity:Async function 'inspectWorkspace' has a complexity of 80. Maximum allowed is 10.#1",
       "workspace-repository.ts:complexity:Async function 'invokeRepositoryAction' has a complexity of 12. Maximum allowed is 10.#1",
@@ -830,9 +827,6 @@
       "test/checkpoint-split.test.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#1",
       "test/checkpoint-split.test.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#2",
       "test/checkpoint-split.test.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#3",
-      "workspace-check-snapshot.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#1",
-      "workspace-check-snapshot.ts:max-depth:Blocks are nested too deeply (5). Maximum allowed is 3.#1",
-      "workspace-check-snapshot.ts:max-depth:Blocks are nested too deeply (5). Maximum allowed is 3.#2",
       "workspace-preflight.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#1",
       "workspace-preflight.ts:max-depth:Blocks are nested too deeply (4). Maximum allowed is 3.#2",
       "workspace-preflight.ts:max-depth:Blocks are nested too deeply (5). Maximum allowed is 3.#1",

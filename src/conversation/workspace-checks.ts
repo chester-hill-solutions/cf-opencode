@@ -9,7 +9,7 @@ import {
   WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest,
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+import { verifyWorkspaceCheckSnapshot, WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
@@ -90,9 +90,32 @@ interface WorkspaceChecksOptions {
   embeddedSource?: EmbeddedWorkspaceCheckSource
 }
 
+type CheckReadOptions = { signal?: AbortSignal; ancestor?: string; target?: WorkspaceCheckRequest["target"] }
+
+function checkedHead(value: unknown, binding: WorkspaceCheckIntent["binding"]): { commit: string; tree: string } {
+  const body = value as Record<string, unknown>
+  if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
+    body.worktreeChanges !== "unverified" || !isOID(body.commit) || !isOID(body.tree) ||
+    body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+  return { commit: body.commit, tree: body.tree }
+}
+
+function snapshotRequest(intent: WorkspaceCheckIntent) {
+  const binding = { workspaceRepository: intent.binding }
+  if (intent.target === "bound_base") return { path: WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, body: binding }
+  return { path: "/workspace/checks/snapshot", body: { ...binding, commit: intent.commitOID } }
+}
+
+function publicCheckRequest(value: unknown): WorkspaceCheckRequest {
+  const request = parseWorkspaceCheckRequest(value)
+  if (request.target === "bound_base") throw new CheckError(403, "WORKSPACE_CHECK_BASE_OPERATOR_REQUIRED")
+  return request
+}
+
 function freshnessResponse(intent: WorkspaceCheckIntent, status: "current" | "stale" | "unknown", observedCommitOID: string | null, observedTreeOID: string | null): Response {
   return reply({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID,
-    observedCommitOID, observedTreeOID, status, mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified" })
+    observedCommitOID, observedTreeOID, status, mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified",
+    ...(intent.target ? { target: intent.target } : {}) })
 }
 
 function reply(value: unknown, status = 200): Response {
@@ -333,8 +356,9 @@ export class ConversationWorkspaceChecks {
       const result = await this.options.usage(() => this.options.useWarmRuntime(async () => {
         const current = await this.eligible(request.expectedBindingID)
         if (JSON.stringify(current) !== JSON.stringify(selected.binding)) throw new CheckError(409, "WORKSPACE_CHECK_BINDING_CONFLICT")
-        const response = await within(this.options.control().fetch("http://container/workspace/checks/snapshot", {
-          method: "POST", body: JSON.stringify({ workspaceRepository: selected.binding, commit: selected.commitOID }),
+        const { path, body } = snapshotRequest(selected)
+        const response = await within(this.options.control().fetch(`http://container${path}`, {
+          method: "POST", body: JSON.stringify(body),
           headers: { "content-type": "application/json", [WORKSPACE_CHECK_FORMAT_HEADER]: WORKSPACE_CHECK_STREAM_FORMAT },
           signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS), redirect: "manual",
         }), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
@@ -541,7 +565,7 @@ export class ConversationWorkspaceChecks {
       const binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository)
       if (JSON.stringify(binding) !== JSON.stringify(intent.binding)) status = "stale"
       else {
-        const { commit, tree } = await this.options.useWarmRuntime(() => this.readHead(intent.binding))
+        const { commit, tree } = await this.options.useWarmRuntime(() => this.readHead(intent.binding, { target: intent.target }))
         observedCommitOID = commit
         observedTreeOID = tree
         status = commit === intent.commitOID && (!intent.source || tree === intent.source.treeOID) ? "current" : "stale"
@@ -567,17 +591,17 @@ export class ConversationWorkspaceChecks {
     return freshnessResponse(intent, status, observedCommitOID, observedTreeOID)
   }
 
-  private async readHead(binding: WorkspaceCheckIntent["binding"], signal = AbortSignal.timeout(10_000), ancestor?: string): Promise<{ commit: string; tree: string }> {
-    const response = await within(this.options.control().fetch("http://container/workspace/checks/head", {
+  private async readHead(binding: WorkspaceCheckIntent["binding"], options: CheckReadOptions = {}): Promise<{ commit: string; tree: string }> {
+    const { signal = AbortSignal.timeout(10_000), ancestor, target } = options
+    const path = target === "bound_base" ? WORKSPACE_BASE_CHECK_HEAD_PATH : "/workspace/checks/head"
+    const response = await within(this.options.control().fetch(`http://container${path}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceRepository: binding, ancestor }),
       signal, redirect: "manual",
     }), 10_000)
     if (!response.ok) { cancel(response.body); throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE") }
-    const body = await readJSON(response.body, 16 * 1024, 10_000) as Record<string, unknown>
-    if (JSON.stringify(parseWorkspaceRepositoryReceipt(body.workspaceRepository)) !== JSON.stringify(binding) || body.mode !== "committed_only" ||
-      body.worktreeChanges !== "unverified" || !isOID(body.commit) || !isOID(body.tree) ||
-      body.commit.length !== body.tree.length) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
-    return { commit: body.commit, tree: body.tree }
+    const head = checkedHead(await readJSON(response.body, 16 * 1024, 10_000), binding)
+    if (target === "bound_base" && head.commit !== binding.baseCommit) throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE")
+    return head
   }
 
   /** Sample committed metadata from a warm checkout for review without creating a check. */
@@ -587,7 +611,7 @@ export class ConversationWorkspaceChecks {
     try {
       const head = await within(this.options.useWarmRuntime(() => {
         signal.throwIfAborted()
-        return this.readHead(binding, signal, ancestor)
+        return this.readHead(binding, { signal, ancestor })
       }), 10_000)
       return { ...head, observedAt: Date.now() }
     } catch { return null }
@@ -626,15 +650,19 @@ export class ConversationWorkspaceChecks {
     }))
   }
 
-  /** Selects only an already warm, idle, bound checkout. No readiness/preparation. */
-  async currentHead(): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string }> {
+  async currentBindingMatches(binding: WorkspaceCheckIntent["binding"]): Promise<boolean> {
+    return matchingWorkspaceBinding(await this.options.store.get(), binding)
+  }
+
+  /** Selects committed metadata from an already warm, idle, bound checkout. */
+  async currentHead(target?: WorkspaceCheckRequest["target"]): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string }> {
     return this.options.admission(async () => {
       const state = await this.options.store.get()
       const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
       await this.eligible(binding.bindingID)
       if (!this.options.isWarm()) throw new CheckError(409, "WORKSPACE_CHECK_RUNTIME_NOT_WARM")
       return this.options.usage(() => this.options.useWarmRuntime(async () => {
-        const head = await this.readHead(binding)
+        const head = await this.readHead(binding, { target })
         return { binding, commit: head.commit }
       }))
     })
@@ -647,7 +675,7 @@ export class ConversationWorkspaceChecks {
       if (segments.length === 2) {
         if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
         if (!request.body) throw new WorkspaceCheckValidationError()
-        return await this.create(parseWorkspaceCheckRequest(await readJSON(request.body, 16 * 1024)))
+        return await this.create(publicCheckRequest(await readJSON(request.body, 16 * 1024)))
       }
       if (!id || !UUID.test(id)) throw new CheckError(400, "INVALID_WORKSPACE_CHECK")
       if (segments.length > 4 || (operation !== undefined && operation !== "source" && operation !== "freshness")) throw new CheckError(404, "WORKSPACE_CHECK_NOT_FOUND")

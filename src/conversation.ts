@@ -492,8 +492,8 @@ export class Conversation extends DurableObject<Env> {
         publishStatus: () => this.workspacePublish(new Request("https://conversation/workspace/publish")),
         publishReviewed: (requestID) => this.workspacePublishReviewed(requestID),
         workspace: request => this.workspaceLifecycle.fetch(request),
-        check: async (argv, target, eventID) => {
-          try { return await this.checkDispatcher.queue(argv, target, eventID) }
+        check: async (argv, target, eventID, checkTarget) => {
+          try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
           catch (error) {
             if (error instanceof Error && "code" in error && error.code === "WORKSPACE_CHECK_RUNTIME_NOT_WARM") {
               return "Check not queued: the workspace is not warm. Use the existing normal message/start workflow first, then retry !check after the agent is idle. This command did not start a runtime or model."

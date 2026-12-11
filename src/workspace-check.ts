@@ -8,6 +8,7 @@ export interface WorkspaceCheckRequest {
   argv: string[]
   imageID: string
   timeoutMs: number
+  target?: "bound_base"
 }
 
 export interface WorkspaceCheckIntent extends WorkspaceCheckRequest {
@@ -62,13 +63,15 @@ export class WorkspaceCheckValidationError extends Error {
 }
 
 const requestKeys = ["requestID", "expectedBindingID", "commitOID", "argv", "imageID", "timeoutMs"]
+const requestMetadataKeys = ["schemaVersion", "mode", "binding", "status", "checksNotRun", "createdAt", "source", "worktreeChanges"]
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const digest = /^[0-9a-f]{64}$/
 function invalid(): never { throw new WorkspaceCheckValidationError() }
-function fields(value: unknown, keys: string[]): Record<string, unknown> {
+function fields(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
   const record = value as Record<string, unknown>
+  const keys = [...required, ...optional.filter(key => Object.hasOwn(record, key))]
   if (Object.keys(record).length !== keys.length || keys.some(key => !Object.hasOwn(record, key))) return invalid()
   return record
 }
@@ -94,21 +97,37 @@ export function parseWorkspaceCheckArgv(value: unknown): string[] {
 }
 
 export function parseWorkspaceCheckRequest(value: unknown): WorkspaceCheckRequest {
-  const record = fields(value, requestKeys)
+  const record = fields(value, requestKeys, ["target"])
   const argv = parseWorkspaceCheckArgv(record.argv)
   const timeoutMs = integer(record.timeoutMs, 120000)
   if (!timeoutMs) return invalid()
   return {
     requestID: identifier(record.requestID, uuid), expectedBindingID: identifier(record.expectedBindingID, uuid),
     commitOID: identifier(record.commitOID, oid), argv, imageID: identifier(record.imageID, /^sha256:[0-9a-f]{64}$/), timeoutMs,
+    ...(Object.hasOwn(record, "target") ? { target: parseTarget(record.target) } : {}),
   }
 }
 
+function parseTarget(value: unknown): "bound_base" {
+  return value === "bound_base" ? value : invalid()
+}
+
+/** Project an extended intent down to the strict immutable request identity. */
+export function workspaceCheckRequestFrom(value: WorkspaceCheckRequest | Record<string, unknown>): WorkspaceCheckRequest {
+  const request = Object.fromEntries(requestKeys.map(key => [key, value[key as keyof WorkspaceCheckRequest]]))
+  if (Object.hasOwn(value, "target")) request.target = value.target
+  return parseWorkspaceCheckRequest(request)
+}
+
+function matchesCheckBinding(request: WorkspaceCheckRequest, binding: WorkspaceRepositoryReceipt): boolean {
+  return binding.bindingID === request.expectedBindingID && (request.target !== "bound_base" || request.commitOID === binding.baseCommit)
+}
+
 export function parseWorkspaceCheckIntent(value: unknown): WorkspaceCheckIntent {
-  const record = fields(value, [...requestKeys, "schemaVersion", "mode", "binding", "status", "checksNotRun", "createdAt", "source", "worktreeChanges"])
-  const request = parseWorkspaceCheckRequest(Object.fromEntries(requestKeys.map(key => [key, record[key]])))
+  const record = fields(value, [...requestKeys, ...requestMetadataKeys], ["target"])
+  const request = workspaceCheckRequestFrom(record)
   const binding = parseWorkspaceRepositoryReceipt(record.binding)
-  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || binding.bindingID !== request.expectedBindingID || record.checksNotRun !== true || record.worktreeChanges !== "unverified" || !["requested", "exported"].includes(String(record.status))) return invalid()
+  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || !matchesCheckBinding(request, binding) || record.checksNotRun !== true || record.worktreeChanges !== "unverified" || !["requested", "exported"].includes(String(record.status))) return invalid()
   let source: WorkspaceCheckIntent["source"] = null
   if (record.status === "exported") {
     const raw = fields(record.source, ["treeOID", "sourceSHA256"])
@@ -119,13 +138,11 @@ export function parseWorkspaceCheckIntent(value: unknown): WorkspaceCheckIntent 
 }
 
 export function sameWorkspaceCheckRequest(left: WorkspaceCheckRequest, right: WorkspaceCheckRequest): boolean {
-  const requestOnly = (value: WorkspaceCheckRequest) => Object.fromEntries(requestKeys.map(key => [key, value[key as keyof WorkspaceCheckRequest]]))
-  return JSON.stringify(parseWorkspaceCheckRequest(requestOnly(left))) === JSON.stringify(parseWorkspaceCheckRequest(requestOnly(right)))
+  return JSON.stringify(workspaceCheckRequestFrom(left)) === JSON.stringify(workspaceCheckRequestFrom(right))
 }
 
 export async function workspaceCheckRequestSHA256(value: WorkspaceCheckRequest): Promise<string> {
-  const request = Object.fromEntries(requestKeys.map(key => [key, value[key as keyof WorkspaceCheckRequest]]))
-  const bytes = new TextEncoder().encode(JSON.stringify(parseWorkspaceCheckRequest(request)))
+  const bytes = new TextEncoder().encode(JSON.stringify(workspaceCheckRequestFrom(value)))
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("")
 }
 
@@ -141,7 +158,7 @@ export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckL
   const request = parseWorkspaceCheckRequest(record.request), binding = parseWorkspaceRepositoryReceipt(record.binding)
   const outcome = parseOutcome(record.outcome), freshness = parseFreshness(record.freshness)
   const startedAt = integer(record.startedAt), finishedAt = integer(record.finishedAt), exitCode = parseExitCode(record.exitCode)
-  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || record.provenance !== "local_operator" || binding.bindingID !== request.expectedBindingID || !outcome || record.worktreeChanges !== "unverified" || record.baselineChecks !== "not_run" || record.testOrConfigChanges !== "not_evaluated" || typeof record.cleanupConfirmed !== "boolean" || finishedAt < startedAt || typeof record.platform !== "string" || !/^[a-z0-9_]+\/[a-z0-9_]+$/.test(record.platform)) return invalid()
+  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || record.provenance !== "local_operator" || !matchesCheckBinding(request, binding) || !outcome || record.worktreeChanges !== "unverified" || record.baselineChecks !== "not_run" || record.testOrConfigChanges !== "not_evaluated" || typeof record.cleanupConfirmed !== "boolean" || finishedAt < startedAt || typeof record.platform !== "string" || !/^[a-z0-9_]+\/[a-z0-9_]+$/.test(record.platform)) return invalid()
   if (outcome === "passed" && (exitCode !== 0 || !record.cleanupConfirmed)) return invalid()
   if (!record.cleanupConfirmed && outcome !== "cleanup_unknown") return invalid()
   const treeOID = identifier(record.treeOID, oid)

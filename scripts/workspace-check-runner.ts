@@ -3,7 +3,7 @@ import { constants } from "node:fs"
 import { createHash } from "node:crypto"
 import { lstat, mkdir, open, realpath, rename, rm, unlink } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { parseWorkspaceCheckRequest, parseWorkspaceCheckLocalReceipt, sameWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
+import { workspaceCheckRequestFrom, parseWorkspaceCheckLocalReceipt, sameWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
 import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
@@ -246,7 +246,7 @@ async function collectEvidence(input: { options: RunnerOptions; api: RunnerAPI; 
   assertSnapshotIdentity(snapshot, intent)
   const freshness = createFreshnessReader(api, route, intent, snapshot.tree)
   await mkdir(evidence, { mode: 0o700 })
-  const request = parseWorkspaceCheckRequest({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID, commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs })
+  const request = workspaceCheckRequestFrom(intent)
   const before = await freshness()
   journal.phase = journal.machineIdentity === null || before !== "matched" ? "collecting" : "machine_start_requested"
   await save(root, "active.json", journal)
@@ -275,7 +275,7 @@ function freshnessValue(status: number, value: Record<string, unknown>, intent: 
   return value.status === "current" && value.observedCommitOID === intent.commitOID && value.observedTreeOID === treeOID ? "matched" : "unknown"
 }
 function freshnessIntentMatches(value: Record<string, unknown>, intent: Claim["workspaceCheck"]) {
-  return value.requestID === intent.requestID && value.expectedBindingID === intent.expectedBindingID &&
+  return value.target === intent.target && value.requestID === intent.requestID && value.expectedBindingID === intent.expectedBindingID &&
     value.commitOID === intent.commitOID && value.mode === "committed_only" &&
     value.worktreeChanges === "unverified" && value.checksNotRun === true
 }
@@ -291,8 +291,7 @@ async function recoverMachineEvidence(input: { options: RunnerOptions; api: Runn
     if (response.status !== 200) return undefined
     const snapshot = await verifyWorkspaceCheckSnapshot(response.value), intent = input.claim.workspaceCheck
     assertSnapshotIdentity(snapshot, intent)
-    const request = parseWorkspaceCheckRequest({ requestID: intent.requestID, expectedBindingID: intent.expectedBindingID,
-      commitOID: intent.commitOID, argv: intent.argv, imageID: intent.imageID, timeoutMs: intent.timeoutMs })
+    const request = workspaceCheckRequestFrom(intent)
     const freshness = createFreshnessReader(input.api, input.route, intent, snapshot.tree)
     return await machine.recover({ directory: input.evidence, request, snapshot, after: freshness, identityHash: input.journal.machineIdentity })
   }
