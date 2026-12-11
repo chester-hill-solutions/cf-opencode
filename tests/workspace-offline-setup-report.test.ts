@@ -1,19 +1,16 @@
 import { expect, test } from "bun:test"
-import type { Env } from "../src/env"
-import { checkCollectorConfig, handleCheckCollectorRequest } from "../src/workspace-check-collector"
 import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import {
   WORKSPACE_OFFLINE_SETUP_ARGV, WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, workspaceOfflineSetupInputs,
 } from "../src/workspace-offline-setup"
 import {
   parseWorkspaceOfflineSetupRecord, parseWorkspaceOfflineSetupReport, workspaceOfflineSetupEvidence, workspaceOfflineSetupReportSHA256,
-  workspaceOfflineSetupReview, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT,
+  workspaceOfflineSetupReview,
 } from "../src/workspace-offline-setup-report"
 import { checkBinding, checkRequest, checkSnapshotFiles } from "./fixtures/workspace-check"
 
 const collectorID = "33333333-3333-4333-8333-333333333333"
 const log = { sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", bytes: 0, capturedBytes: 0, truncated: false }
-const collectorToken = "synthetic-offline-report-bearer-0123456789"
 
 async function fixture(overrides: Partial<WorkspaceCheckLocalReceipt> = {}) {
   const snapshot = await checkSnapshotFiles({ "package.json": WORKSPACE_OFFLINE_SETUP_MANIFEST, "bun.lock": WORKSPACE_OFFLINE_SETUP_LOCKFILE })
@@ -80,37 +77,4 @@ test("matching history exposes failure, stale freshness and uncertain cleanup wi
     const stored = { schemaVersion: 1 as const, report, ack }
     expect(workspaceOfflineSetupReview(stored, head, pin)).toMatchObject({ comparison: "matches", checker: "matches", verified: false })
   }
-})
-
-test("the public collector proxy returns only the matching raw acknowledgement", async () => {
-  const { report, ack, pin } = await fixture()
-  const received: string[] = []
-  let actorAck = ack
-  const env = {
-    CHECK_COLLECTOR_ID: collectorID, CHECK_COLLECTOR_TOKEN: collectorToken, CHECK_SETUP_IMAGE_ID: pin.imageID,
-    CHECK_RUNNER_PLATFORM: pin.platform,
-    CONVERSATION: { getByName: (key: string) => ({
-      fetch: async (url: string, options: RequestInit) => {
-        received.push(key, new URL(url).pathname, String(options.body))
-        return Response.json(actorAck)
-      },
-    }) },
-  } as unknown as Env
-  const path = `/api/check-collector/conversations/portable%3Afixture/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`
-  const send = (config: Env) => handleCheckCollectorRequest(
-    new Request("https://worker.test" + path, { method: "POST", headers: { authorization: "Bearer " + collectorToken }, body: JSON.stringify(report) }),
-    config, path,
-  )
-
-  const accepted = await send(env)
-  expect(accepted.status).toBe(200)
-  expect(await accepted.json()).toEqual(ack)
-  expect(received).toEqual(["portable:fixture", `/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, JSON.stringify(report)])
-  actorAck = { ...ack, reportSHA256: "f".repeat(64) }
-  expect((await send(env)).status).toBe(503)
-
-  const alias = { ...env, CHECK_RUNNER_IMAGE_ID: pin.imageID, MCP_TOKEN: collectorToken }
-  expect(checkCollectorConfig(alias).collectorID).toBe(collectorID)
-  expect((await send(alias)).status).toBe(503)
-  expect(received).toHaveLength(6)
 })

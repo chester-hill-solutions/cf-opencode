@@ -1535,6 +1535,15 @@ the disposable checker and retain the collector receipt for that revision.
 Missing or altered artifacts must stop the install. Verify that the checkout
 stays intact and that a later revision shows the previous receipt as history.
 
+A synthetic Bun 1.4.4 experiment on macOS packed a direct and a transitive
+registry dependency, restored both into a fresh cache, and installed them
+offline with the lockfile intact and hooks skipped. The install refused an
+empty cache and a different registry even though unpacking the artifact
+succeeded. Pin the registry identity with the next artifact and verify its
+digest before unpacking. Repeat the artifact proof in the pinned Linux
+checker for the agreed real project.
+[Bun cache pack and unpack](https://bun.com/docs/pm/cli/pm).
+
 <a id="immediate-work-packets"></a>
 **Implementation handoffs for the immediate local work.**
 

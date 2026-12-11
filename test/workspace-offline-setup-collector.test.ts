@@ -3,9 +3,13 @@ import { env, runInDurableObject } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
+import { checkCollectorConfig, handleCheckCollectorRequest } from "../src/workspace-check-collector"
 import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../src/workspace-check-stream"
-import { parseWorkspaceOfflineSetupReport, workspaceOfflineSetupEvidence, WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT } from "../src/workspace-offline-setup-report"
+import {
+  parseWorkspaceOfflineSetupReport, workspaceOfflineSetupEvidence, workspaceOfflineSetupReportSHA256,
+  WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT,
+} from "../src/workspace-offline-setup-report"
 import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_ARGV, workspaceOfflineSetupInputs } from "../src/workspace-offline-setup"
 import { runtimeCache } from "./helpers/runtime-cache"
 
@@ -191,5 +195,37 @@ describe("host-only offline setup receipt intake", () => {
     expect(f.runtimeCalls).toEqual(["/workspace/checks/snapshot", "/workspace/checks/head", "/workspace/checks/head"])
     const globalOwner = await env.SETTINGS.getByName("global").fetch("https://settings/check-collector-owner")
     expect(await globalOwner.json()).toMatchObject({ owner: null })
+  })
+
+  it("validates raw acknowledgement identity and keeps MCP alias rules local to setup reports", async () => {
+    const report = reportFor(await fixture(`offline-setup-proxy:${crypto.randomUUID()}`))
+    const ack = { requestID: report.receipt.request.requestID, reportSHA256: workspaceOfflineSetupReportSHA256(report), reportedAt: Date.now() }
+    let actorAck = ack
+    const seen: string[] = []
+    const setupEnv = {
+      ...env, ...collectorConfig, CHECK_RUNNER_IMAGE_ID: undefined,
+      CONVERSATION: { getByName: (key: string) => ({
+        fetch: async (url: string, options: RequestInit) => {
+          seen.push(key, new URL(url).pathname, String(options.body))
+          return Response.json(actorAck)
+        },
+      }) },
+    } as unknown as Env
+    const path = `/api/check-collector/conversations/portable%3Afixture/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`
+    const send = (config: Env) => handleCheckCollectorRequest(new Request("https://harness.test" + path, {
+      method: "POST", headers: hostHeaders, body: JSON.stringify(report),
+    }), config, path)
+
+    const accepted = await send(setupEnv)
+    expect(accepted.status).toBe(200)
+    expect(await accepted.json()).toEqual(ack)
+    expect(seen).toEqual(["portable:fixture", `/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, JSON.stringify(report)])
+    actorAck = { ...ack, reportSHA256: "c".repeat(64) }
+    expect((await send(setupEnv)).status).toBe(503)
+
+    const alias = { ...setupEnv, CHECK_RUNNER_IMAGE_ID: ordinaryImage, MCP_TOKEN: collectorToken, MCP_ENABLED: undefined }
+    expect(checkCollectorConfig(alias).collectorID).toBe(collectorID)
+    expect((await send(alias)).status).toBe(503)
+    expect(seen).toHaveLength(6)
   })
 })
