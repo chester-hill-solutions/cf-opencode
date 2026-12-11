@@ -3177,7 +3177,7 @@ GitHub review and equivalent Slack outcomes. OpenCode remains the harness.
 |---|---|---|
 | **1 — Repo readiness (R2-2/3/4, R2-9.1)** | General work can start without a repository. Work puts optional repository selection before the first request and exposes a passive inspection for a running checkout. The internal canary verified file, Git and session recovery and unbound Slack admission. Local sequential proofs and internal canary warm/cold binding and restore passed. | Run authorized setup without service credentials and expose required services and network. Retain setup evidence by repository, lockfile and image identity. Measure ready-to-work time including clone and setup. Qualify the deployed paths and remaining private credential boundaries. |
 | **2 — Completion criteria (R1-4, R2-9)** | Repository binding, exact-turn reads and typed interactions exist. Hosted CLI issue input opened the exact Work turn. The local structured slice carries the goal, selected context, constraints and acceptance criteria through Work, HTTP, CLI and MCP. | Qualify the structured slice on the next hosted candidate. Add explicit workspace selection and retention, carry review evidence with the durable handle, and expose authorized repository and publication policy. Qualify the shared caller contract under G1-C. |
-| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified records and compares like-for-like receipts. It lists committed changed files with test and configuration paths first. An authorized `!check --base` can collect a fresh receipt for the saved base after the working branch advances. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add independent CI and task acceptance evidence, and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files and base checks against the matching runtime image and collector. |
+| **3 — Exact-change evidence (R2-9.2, R0-2/3)** | Committed export, immutable check intent, offline collection and authenticated completion are implemented. Local Review separates base, exact observed head, historical and unverified records and compares like-for-like receipts. It lists committed changed files with test and configuration paths first. An authorized `!check --base` can collect a fresh receipt for the saved base after the working branch advances. Local Review also retains GitHub Actions push runs for the reviewed commit and carries matching observations into the summary. [Private receipt](evidence/workspace-private-sync-live-2026-11-23.md) · [Full-tree receipt](evidence/workspace-check-own-repo-2026-11-23.md) | Add independent task acceptance evidence and review of test or configuration behavior. Preserve command, exit and log identity and confirmed cleanup for the exact input. Qualify changed files and base checks against the matching runtime image and collector. Qualify the GitHub read on the hosted path with its scoped credential. |
 | **4 — Review/local handoff (R2-9, R1-4c)** | **Verified patch and review summary implemented locally.** Work downloads a companion text summary for the same repository, base, commit and tree as the patch. The summary includes the chosen retained turn's recorded criteria and exact-revision check evidence. Applying the patch on a clean checkout at the recorded base verifies the expected Git tree. [Handoff runbook](runbooks/workspace-repository.md#download-a-review-handoff) · [Clean-checkout regression](../tests/workspace-patch.test.ts) | Add review rationale, cost and trace ID when the sources are available. Qualify the deployed pair and the explicit [repository publication flow](#reviewed-repository-handoff). |
 | **5 — Requested revision (extend R2-9)** | **Live-qualified on isolated public and private draft PRs.** Both runs restored the same session and tree after a controller restart, blocked a stale revision after an independent edit, and checked the exact revised commit. The private revision used operator-assisted reconciliation and managed HTTP publication. A later hosted run verified managed fetch on that draft under default Manual Sync and opt-in Keep synced after restart. [Public revision](evidence/workspace-revision-live-2026-11-23.md) · [Private publication](evidence/workspace-private-publication-live-2026-11-23.md) · [Hosted private sync](evidence/workspace-private-sync-live-2026-11-23.md) | Qualify Slack invocation and production rollout. Broader release gates remain open. |
 | **6 — Actionable Status (R1-4b/c, R2-4, PORT traces)** | Hosted restart and stop verified retained progress, the waiting turn and its hold, and one follow-up reply. A real Slack approval click settled the original Work turn. A separate hosted controller restart preserved a real OpenCode approval and rejected a signed callback replay. [Hosted progress receipt](evidence/workspace-actionable-status-live-2026-11-23.md) · [Hosted Slack checks](evidence/workspace-slack-hosted-2026-12-03.md). | Prove steering consumption. The Slack UI click and controller restart were exercised in separate environments. Keep observe-and-alert timeout semantics and explicit unknown spend. [Dispatch friction](#dispatch-friction). |
@@ -3219,6 +3219,28 @@ and collector when rehearsing the recorded-base flow. Hosted publication
 and the remaining acceptance gates stay in their existing rollout sequence.
 [Mixed-version Worker regression](../test/workspace-check-dispatch.test.ts) ·
 [Deployment sequencing](runbook.md#a-source-change-lands-in-two-parts).
+
+**Local GitHub Actions evidence.** An authorized reviewer can read
+push-triggered workflow runs for the repository and exact reviewed commit.
+Review shows GitHub's outcomes, the observation time and links to the run
+attempts. When the checkout advances, prior runs stay under their original
+commits and the new revision is unverified until GitHub returns matching
+evidence. The companion handoff carries only observations for its commit
+and tree. Work check receipts continue to identify the tree, command and cleanup.
+[Review runbook](runbooks/workspace-repository.md#read-github-actions-evidence) ·
+[GitHub workflow-run API](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository).
+
+The local Git fixture runs the same retry-window regression on the saved base
+and the corrected commit. It then applies the reviewer-requested revision
+to a clean checkout at the recorded base, verifies the staged tree and runs
+the regression again. A separate Workerd fixture exercises the authenticated
+GitHub read, historical and exact observations, a moved checkout, and honest
+empty and inaccessible results. Chromium exercises refresh, keyboard
+focus, source links and previous runs at 390 px and 1240 px. Hosted
+qualification requires the scoped GitHub credential for a private repository.
+[Git and handoff regression](../tests/workspace-patch.test.ts) ·
+[Workerd review regression](../test/workspace-review-summary.test.ts) ·
+[Rendered Review smoke](../scripts/smoke-work-github-ci.ts).
 
 **Extend existing work.** Keep R2-9's four current slices and refine readiness and
 check output above. Qualify **R2-9.5 review package/local patch handoff** and

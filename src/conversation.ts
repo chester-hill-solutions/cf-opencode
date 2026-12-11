@@ -41,7 +41,7 @@ import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
-import { workspaceCheckDispatcherServices } from "./conversation/workspace-check-registration"
+import { workspaceCheckDispatcherServices, workspaceGitHubCISettings } from "./conversation/workspace-check-registration"
 import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks, WORKSPACE_REVIEW_RESTORE_PATH } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
@@ -571,7 +571,7 @@ export class Conversation extends DurableObject<Env> {
       ensureReady: () => this.ensureReady(),
     })
     this.workspaceChecks = new ConversationWorkspaceChecks({
-      id: ctx.id.toString(), storage: ctx.storage, store: this.store,
+      id: ctx.id.toString(), storage: ctx.storage, store: this.store, settings: () => workspaceGitHubCISettings(this.env, this.key ?? ctx.id.name),
       bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
       embeddedSource: embedded?.nativeChecks?.source,
       embeddedBlocked: () => nativeCheckMaintenance(this.recoveryActions.active, () => this.runtimeUpgrades.hasPending(),

@@ -5,6 +5,7 @@ import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/w
 import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_REVIEW_CHANGES_PATH } from "../../src/workspace-review-changes"
+import { WORKSPACE_GITHUB_CI_PATH, type WorkspaceGitHubCIReview } from "../../src/workspace-github-ci"
 import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type WorkspaceRepositorySelection } from "../../src/workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
@@ -135,6 +136,18 @@ export async function readReviewChanges(token: string, key: string, revision: Wo
   const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(35_000)])
   const changes = await api<unknown>(token, `${conversationPath(key)}${WORKSPACE_REVIEW_CHANGES_PATH}?${query}`, { signal })
   return parseWorkspaceReviewChanges(changes, revision)
+}
+
+export async function refreshReviewGitHubCI(token: string, key: string, revision: WorkspacePatchRevision & { bindingID: string }, controllerSignal: AbortSignal) {
+  const query = new URLSearchParams({ ...revision })
+  const signal = AbortSignal.any([controllerSignal, AbortSignal.timeout(65_000)])
+  const { githubCI } = await api<{ githubCI: WorkspaceGitHubCIReview }>(token,
+    `${conversationPath(key)}${WORKSPACE_GITHUB_CI_PATH}?${query}`, { method: "POST", signal })
+  if (!githubCI || githubCI.current === "unknown" || !Array.isArray(githubCI.observations) ||
+    !githubCI.observations.some(observation => observation.commit === revision.commit && observation.tree === revision.tree)) {
+    throw new Error("The returned GitHub Actions evidence did not match this revision. Refresh review and try again.")
+  }
+  return githubCI
 }
 
 export async function readCheckpointPatch(token: string, key: string, source: SourceCheckpointReceipt): Promise<Blob> {

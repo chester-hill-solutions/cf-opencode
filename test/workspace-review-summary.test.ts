@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
@@ -8,6 +8,7 @@ import { parseWorkspaceCheckCollectorClaim, type WorkspaceCheckCollectorClaim } 
 import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
+import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
 
 const token = "test-summary-collector-capability-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
@@ -119,6 +120,120 @@ async function fixture(key: string) {
 }
 
 beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
+afterEach(() => vi.restoreAllMocks())
+
+function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
+  const revision = () => ({ bindingID: work.binding.bindingID, base: work.binding.baseCommit, commit: work.graph.commit, tree: work.graph.tree })
+  const refresh = () => SELF.fetch(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${new URLSearchParams(revision())}`, { method: "POST", headers: auth })
+  const review = () => SELF.fetch(`${baseURL(key)}/workspace/review`, { headers: auth }).then(response => response.json())
+  const summary = () => SELF.fetch(summaryURL(key, revision()), { headers: auth }).then(response => response.text())
+  return { refresh, review, summary }
+}
+
+const githubRepo = { id: 12345, full_name: "Example/Summary-Fixture" }
+
+function runFor(commit: string, id: number, conclusion: "failure" | "success", attempt = 1) {
+  return { id, name: "Required Work CI", workflow_id: 70, run_attempt: attempt, event: "push", head_sha: commit, repository: githubRepo,
+    head_repository: githubRepo, pull_requests: [], status: "completed", conclusion, updated_at: "2026-12-11T07:00:00Z",
+    html_url: "https://not-the-source.invalid/UPSTREAM_UNSAFE_LINK" }
+}
+
+function mockGitHub(runs: (commit: string) => Response | Promise<Response>) {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input))
+    expect(url.origin).toBe("https://api.github.com")
+    expect(init?.method).toBe("GET")
+    expect(init?.redirect).toBe("manual")
+    if (url.pathname === "/repos/example/summary-fixture") return Response.json(githubRepo)
+    expect(url.pathname).toBe("/repos/example/summary-fixture/actions/runs")
+    expect(url.searchParams.get("event")).toBe("push")
+    return runs(url.searchParams.get("head_sha") ?? "")
+  })
+}
+
+function githubRuns(...runs: ReturnType<typeof runFor>[]) {
+  return Response.json({ total_count: runs.length, workflow_runs: runs })
+}
+
+describe("exact retained GitHub Actions evidence", () => {
+  it("moves the failing result to history, checks the corrected revision, and exports only its provider observation", async () => {
+    const key = `github-ci:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const priorCommit = f.graph.commit, priorTree = f.graph.tree
+    let outcome: "failure" | "success" = "failure", id = 420, attempt = 1
+    let denied = false
+    const upstream = mockGitHub(commit => denied ? Response.json({ message: "UPSTREAM_PRIVATE_DETAIL" }, { status: 403 }) :
+      githubRuns(runFor(commit, id, outcome, attempt)))
+    expect(await ci.review()).toMatchObject({ checks: [], githubCI: { current: "unverified", observations: [] } })
+    expect(await ci.summary()).toContain("No GitHub Actions lookup is recorded for this exact commit.")
+    expect(upstream).not.toHaveBeenCalled()
+
+    expect((await ci.refresh()).status).toBe(200)
+    expect(await ci.summary()).toContain("status: completed; conclusion: failure")
+    await f.changeHead("corrected commit\n")
+    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [{ commit: priorCommit, tree: priorTree }] } })
+    expect(await ci.summary()).not.toContain("/actions/runs/420/")
+
+    outcome = "success"; id = 421; attempt = 2
+    expect((await ci.refresh()).status).toBe(200)
+    outcome = "failure"; attempt = 1
+    expect((await ci.refresh()).status).toBe(200)
+    expect(await ci.review()).toMatchObject({ checks: [], githubCI: { current: "observed", observations: [
+      { commit: f.graph.commit, tree: f.graph.tree, runs: [{ runID: 421, attempt: 2, conclusion: "success" }] },
+      { commit: priorCommit, tree: priorTree, runs: [{ runID: 420, conclusion: "failure" }] },
+    ] } })
+    denied = true
+    const unavailable = await ci.refresh()
+    expect(unavailable.status).toBe(503)
+    expect(await unavailable.text()).not.toContain("UPSTREAM_PRIVATE_DETAIL")
+    const summary = await ci.summary()
+    expect(summary).toContain("https://github.com/example/summary-fixture/actions/runs/421/attempts/2")
+    expect(summary).not.toMatch(/\/actions\/runs\/420\/|UPSTREAM_PRIVATE_DETAIL|UPSTREAM_UNSAFE_LINK/)
+    expect(summary).toContain("status: completed; conclusion: success")
+    expect(summary).toContain("No current authoritative check result matches this exact commit and tree.")
+  })
+
+  it("refuses unrelated and raced evidence, then retains an honest empty observation", async () => {
+    const key = `github-ci-race:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const upstream = mockGitHub(commit => githubRuns({ ...runFor(commit, 420, "success"), event: "pull_request" },
+      { ...runFor(commit, 421, "success"), repository: { ...githubRepo, id: 9000 } }))
+    expect((await ci.refresh()).status).toBe(503)
+    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [] } })
+
+    upstream.mockRestore()
+    const moving = mockGitHub(async commit => { await f.changeHead("moved during provider read\n"); return githubRuns(runFor(commit, 421, "success")) })
+    expect((await ci.refresh()).status).toBe(409)
+    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [] } })
+
+    moving.mockRestore()
+    mockGitHub(() => githubRuns())
+    expect((await ci.refresh()).status).toBe(200)
+    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [{ commit: f.graph.commit, tree: f.graph.tree, runs: [] }] } })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      expect(await state.storage.getAlarm()).toBeNull()
+      expect((await new ConversationStore(state.storage).get()).queue).toEqual([])
+      await Reflect.get(instance, "workspaceChecks").clear()
+      expect(await state.storage.get("workspaceGitHubCI")).toBeUndefined()
+    })
+  })
+
+  it("does not trust client-injected provider authority or cross the strict legacy scope", async () => {
+    const key = `github-ci-auth:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const upstream = mockGitHub(() => githubRuns())
+    const settings = { ...env, MCP_TOKEN: "ci-mcp-test" } as Env
+    const forged = { authorization: "Bearer ci-mcp-test", [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" }
+    const context = { waitUntil() {} } as unknown as ExecutionContext
+    const tuple = new URLSearchParams({ bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.graph.commit, tree: f.graph.tree })
+    const attempt = await worker.fetch(new Request(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${tuple}`, { method: "POST", headers: forged }), settings, context)
+    expect(attempt.status).toBe(403)
+    const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), settings, context)
+    expect(read.status).toBe(200)
+    expect(await read.json()).not.toHaveProperty("githubCI")
+    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { Object.assign(Reflect.get(instance, "env"), { TENANCY_MODE: "strict" }) })
+    expect((await ci.refresh()).status).toBe(403)
+    expect(await ci.review()).not.toHaveProperty("githubCI")
+    expect(upstream).not.toHaveBeenCalled()
+  })
+})
 
 describe("workspace review plaintext summary", () => {
   it("exports only the exact current receipt and selected Work order without mutating state", async () => {

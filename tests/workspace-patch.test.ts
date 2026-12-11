@@ -7,6 +7,8 @@ import { parseWorkspacePatch, workspacePatchHeader } from "../src/workspace-patc
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_LIMIT } from "../src/workspace-review-changes"
 import { invokeWorkspaceSourceCapture } from "../workspace-source-checkpoint"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
+import { workspaceGitHubCIRunURL, type WorkspaceGitHubCIObservation } from "../src/workspace-github-ci"
+import { formatWorkspaceReviewSummary } from "../src/workspace-review-summary"
 
 const scratch: string[] = []
 const repository = "https://github.com/example/patch-fixture"
@@ -25,13 +27,14 @@ function git(root: string, ...args: string[]): string {
   return result.stdout.toString().trim()
 }
 
-function fixture() {
+function fixture(files: Record<string, string> = {}) {
   const workspace = directory(), checkout = directory()
   git(workspace, "init", "-b", "main")
   git(workspace, "remote", "add", "origin", repository)
   writeFileSync(join(workspace, "note.txt"), "old\n")
   writeFileSync(join(workspace, "removed.txt"), "removed\n")
   writeFileSync(join(workspace, "data.bin"), Uint8Array.of(0, 128, 255))
+  for (const [name, contents] of Object.entries(files)) writeFileSync(join(workspace, name), contents)
   git(workspace, "add", ".")
   git(workspace, "commit", "-m", "base")
   const base = git(workspace, "rev-parse", "HEAD")
@@ -82,6 +85,84 @@ it("exports committed bytes and reproduces the exact reviewed tree in an indepen
   expect(git(checkout, "write-tree")).toBe(revision.tree)
   expect(git(checkout, "rev-parse", "HEAD")).toBe(base)
   expect(git(checkout, "diff", "--name-only")).toBe("")
+})
+
+it("reproduces a regression on the base and verifies the revised fix from its exact patch", async () => {
+  const source = "retry-window.ts"
+  const testFile = "retry-window.test.ts"
+  const { workspace, checkout, workspaceRepository, base } = fixture({
+    [source]: "export const retryWindow = (seconds?: number | null) => seconds || 30\n",
+    [testFile]: [
+      'import { expect, test } from "bun:test"',
+      'import { retryWindow } from "./retry-window"',
+      'test("preserves explicit zero", () => expect(retryWindow(0)).toBe(0))',
+      'test("defaults missing values", () => {',
+      "  expect(retryWindow()).toBe(30)",
+      "  expect(retryWindow(null)).toBe(30)",
+      "})",
+    ].join("\n"),
+  })
+  const check = (cwd: string) => Bun.spawnSync([process.execPath, "test", testFile], { cwd })
+  const failure = check(checkout)
+  expect(failure.exitCode).toBe(1)
+  expect(failure.stderr.toString()).toContain("(fail) preserves explicit zero")
+
+  writeFileSync(join(workspace, source), "export const retryWindow = (seconds?: number | null) => seconds == null ? 30 : seconds\n")
+  git(workspace, "commit", "-am", "Preserve explicitly configured zero")
+  const observedRevision = () => ({ base, commit: git(workspace, "rev-parse", "HEAD"), tree: git(workspace, "rev-parse", "HEAD^{tree}") })
+  const initial = observedRevision()
+  expect(check(workspace).exitCode).toBe(0)
+
+  writeFileSync(join(workspace, source), "export const retryWindow = (seconds?: number | null) => seconds ?? 30\n")
+  git(workspace, "commit", "-am", "Simplify the accepted null check")
+  const revision = observedRevision()
+  expect(revision.commit).not.toBe(initial.commit)
+  expect(git(workspace, "diff", base, revision.commit, "--", testFile)).toBe("")
+  await expect(invokeWorkspacePatch({ workspace, workspaceRepository, revision: initial }, command => command))
+    .rejects.toBeInstanceOf(WorkspacePatchStale)
+
+  const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
+  const patch = savePatch(diff, revision)
+  expect(Bun.spawnSync([process.execPath, applyScript, patch, checkout]).exitCode).toBe(0)
+  expect(git(checkout, "rev-parse", "HEAD")).toBe(base)
+  expect(git(checkout, "write-tree")).toBe(revision.tree)
+  expect(check(checkout).exitCode).toBe(0)
+
+  const observedAt = Date.UTC(2026, 11, 11)
+  const observation = (identity: { commit: string; tree: string }, runID: number, conclusion: "failure" | "success"): WorkspaceGitHubCIObservation => {
+    const attempt = { runID, attempt: 1 }
+    return { commit: identity.commit, tree: identity.tree, observedAt, truncated: false, runs: [{
+      ...attempt, workflowID: 1, name: "Retry window regression", status: "completed", conclusion,
+      updatedAt: observedAt, url: workspaceGitHubCIRunURL(repository, attempt),
+    }] }
+  }
+  const before = observation({ commit: base, tree: git(workspace, "rev-parse", `${base}^{tree}`) }, 101, "failure")
+  const after = observation(initial, 102, "success")
+  const revised = observation(revision, 103, "success")
+  const summary = { binding: workspaceRepository, observedAt, order: null, checks: [] }
+  const baseline = formatWorkspaceReviewSummary({
+    ...summary, revision: { base, commit: before.commit, tree: before.tree }, githubCI: { current: "observed", observations: [before] },
+  })
+  expect(baseline).toContain("/runs/101/attempts/1")
+  expect(baseline).toContain("conclusion: failure")
+  const firstHandoff = formatWorkspaceReviewSummary({ ...summary, revision: initial, githubCI: { current: "observed", observations: [after, before] } })
+  expect(firstHandoff).toContain("/runs/102/attempts/1")
+  expect(firstHandoff).toContain("conclusion: success")
+  expect(firstHandoff).not.toContain("/runs/101/attempts/1")
+  const waiting = formatWorkspaceReviewSummary({ ...summary, revision, githubCI: { current: "unverified", observations: [after, before] } })
+  expect(waiting).toContain("No GitHub Actions lookup is recorded for this exact commit.")
+  expect(waiting).not.toContain("/runs/")
+  const empty = formatWorkspaceReviewSummary({ ...summary, revision, githubCI: {
+    current: "unverified", observations: [{ ...revised, runs: [] }, after, before],
+  } })
+  expect(empty).toContain("Provider observation: 2026-12-11T00:00:00.000Z")
+  expect(empty).toContain("The GitHub lookup returned no push runs for this exact commit.")
+  expect(empty).not.toContain("/runs/")
+  const handoff = formatWorkspaceReviewSummary({ ...summary, revision, githubCI: { current: "observed", observations: [revised, after, before] } })
+  expect(handoff).toContain(`Reviewed commit: ${revision.commit}`)
+  expect(handoff).toContain(`Reviewed tree: ${revision.tree}`)
+  expect(handoff).toContain("/runs/103/attempts/1")
+  expect(handoff).not.toMatch(/\/runs\/(?:101|102)\//)
 })
 
 it("refuses a dirty checkout or a different base before applying the patch", async () => {
