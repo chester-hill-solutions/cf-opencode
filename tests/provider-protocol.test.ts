@@ -25,10 +25,10 @@ function denied(kind: ProviderKind, body: object, scope: ProviderTarget = target
 
 describe("OpenAI-compatible provider input", () => {
   test("fixes the provider, token ceiling, store policy and completion count", () => {
-    const input = parse("chat", { messages, max_tokens: 16, temperature: 0, stream: true, stream_options: { include_usage: true } })
+    const input = parse("chat", { messages, max_tokens: 16, stream: true, stream_options: { include_usage: true } })
     expect(input).toEqual({
       stream: true, includeUsage: true, store: false, background: false,
-      upstream: { messages, stream: false, model: "gpt-4o-mini", temperature: 0, n: 1, store: false, max_completion_tokens: 16 },
+      upstream: { messages, stream: false, model: "gpt-6-luna", reasoning_effort: "none", service_tier: "default", n: 1, store: false, max_completion_tokens: 16 },
     })
     expect(parse("responses", { input: "Hello" }).upstream?.max_completion_tokens).toBe(4096)
     expect(parse("responses", { input: "Hello", max_output_tokens: 7 }).upstream?.max_completion_tokens).toBe(7)
@@ -47,7 +47,7 @@ describe("OpenAI-compatible provider input", () => {
 
   test("rejects unsupported options before execution", () => {
     for (const extra of [
-      { n: 2 }, { max_tokens: 4097 }, { max_completion_tokens: 0 }, { max_tokens: 10, max_completion_tokens: 10 },
+      { temperature: 0 }, { top_p: 0.2 }, { n: 2 }, { max_tokens: 4097 }, { max_completion_tokens: 0 }, { max_tokens: 10, max_completion_tokens: 10 },
       { stream_options: { include_usage: true } }, { store: true }, { provider: { proxy: true } },
       { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "fixture" } }] }] },
     ]) expect(denied("chat", { messages, ...extra }).status).toBe(400)

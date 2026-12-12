@@ -32,7 +32,7 @@ function KeyMode({ mode, change, disabled, available, enabled }: {
           <input type="radio" name="api-key-mode" disabled={!enabled.model} value="model" checked={mode === "model"} aria-label="Model only"
             onChange={() => change("model")} />
           <span><strong>Model only</strong>
-            <small>Calls GPT-4o mini using this agent’s OpenAI key, up to 4,096 output tokens. Your client handles tool calls.</small>
+            <small>Calls GPT-6 Luna using this agent’s OpenAI key, up to 4,096 output tokens. Your client handles tool calls.</small>
           </span>
         </label>
         <label>

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
+import { channelModel, providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
 import {
   agentPrompt, chatChoice, chatMessages, chatTools, completeHistory, responseChoice,
   responseInput, responseMessages, responseTools,
@@ -11,8 +11,6 @@ const shared = {
   model: z.string().min(1).max(256),
   stream: z.boolean().default(false),
   parallel_tool_calls: z.boolean().optional(),
-  temperature: z.number().min(0).max(2).optional(),
-  top_p: z.number().min(0).max(1).optional(),
 }
 const chat = z.strictObject({
   ...shared, messages: chatMessages,
@@ -28,7 +26,7 @@ const responses = z.strictObject({
   background: z.boolean().default(false), store: z.boolean().default(true),
   max_output_tokens: outputLimit.optional(),
   previous_response_id: z.null().optional(),
-  // OpenCode requests encrypted reasoning by default. This model has no reasoning output.
+  // OpenCode requests encrypted reasoning by default. This route disables reasoning.
   include: z.array(z.literal("reasoning.encrypted_content")).max(1).optional(),
   text: z.strictObject({ format: chat.shape.response_format }).optional(),
   truncation: z.literal("disabled").optional(),
@@ -68,7 +66,7 @@ function validTools({ tools, choice }: ReturnType<typeof modelOptions>) {
 function agentOptionsAllowed(request: Request) {
   const { tools, choice, format, limit } = modelOptions(request)
   return !tools?.length && (!choice || choice === "none") && !limit && (!format || format.type === "text") &&
-    request.temperature === undefined && request.top_p === undefined && request.parallel_tool_calls === undefined
+    request.parallel_tool_calls === undefined
 }
 
 function forModel(request: Request, messages: Chat["messages"]) {
@@ -76,9 +74,8 @@ function forModel(request: Request, messages: Chat["messages"]) {
   if (!validTools(settings) || !completeHistory(messages)) return invalid("Check function declarations, call IDs and matching results.")
   const { tools, choice, format, limit } = settings
   const upstream = {
-    model: "gpt-4o-mini", stream: false, store: false, n: 1, max_completion_tokens: limit ?? 4096, messages,
-    ...(request.temperature !== undefined && { temperature: request.temperature }),
-    ...(request.top_p !== undefined && { top_p: request.top_p }),
+    model: channelModel, reasoning_effort: "none", service_tier: "default", stream: false, store: false,
+    n: 1, max_completion_tokens: limit ?? 4096, messages,
     ...(format && { response_format: format }),
     ...(tools?.length && { tools, tool_choice: choice, parallel_tool_calls: request.parallel_tool_calls }),
   }

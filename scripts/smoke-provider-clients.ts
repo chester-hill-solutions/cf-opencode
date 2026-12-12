@@ -22,7 +22,7 @@ async function transport(url: RequestInfo | URL, init?: RequestInit) {
   const body = await request.json()
   const input = normalizeProviderRequest(kind, body, { alias: model, mode: "model" })
   if (input instanceof Response) throw new Error(await input.text())
-  assert.equal(input.upstream?.model, "gpt-4o-mini")
+  assert.equal(input.upstream?.model, "gpt-6-luna")
   assert.equal(input.upstream?.stream, false)
   const result: ProviderResult = input.upstream?.tools && !JSON.stringify(input.upstream.messages).includes("tool_call_id")
     ? { content: null, finishReason: "tool_calls", toolCalls: [call] }

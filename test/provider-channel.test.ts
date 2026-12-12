@@ -23,7 +23,7 @@ const url = "https://provider.test"
 const draft = { mode: "model", dailyRequests: 3, expiresDays: 1, name: "Unit", expectedRevision: "initial" }
 type Keys = { secret: string; revision: string; aliases: { model: string; agent: string }; keys: { id: string; usedToday: number }[] }
 const completion = () => Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "done" } }],
-  usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 50 } } })
+  usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } } })
 
 function manage(method = "GET", body?: object, agent = home, scope = "initial") {
   const request = new Request(url + keyPath, { method, body: JSON.stringify(body),
@@ -110,12 +110,12 @@ it("returns one attributed completion across retries, charges once and applies a
   if (!(upstreamRequest instanceof Request)) throw new Error("Expected upstream")
   expect(upstreamRequest.headers.get("authorization")).toBe("Bearer " + upstream)
   expect(upstreamRequest.url).toBe("https://api.openai.com/v1/chat/completions")
-  expect(sent).toMatchObject({ model: "gpt-4o-mini", store: false, messages: input.messages })
-  expect((await send(secret, "chat/completions", { ...input, temperature: 0.5 }, "repeat")).status).toBe(409)
+  expect(sent).toMatchObject({ model: "gpt-6-luna", reasoning_effort: "none", service_tier: "default", store: false, messages: input.messages })
+  expect((await send(secret, "chat/completions", { ...input, max_completion_tokens: 5 }, "repeat")).status).toBe(409)
   expect((await send(secret, "chat/completions", input)).status).toBe(429)
   const usage = await (await settings.fetch("https://settings/usage/today")).json<{ costUSD: number }>()
   expect(usage).toMatchObject({ reservedUSD: 0, input: 100, output: 20 })
-  expect(usage.costUSD).toBeCloseTo(0.00002325, 9)
+  expect(usage.costUSD).toBeCloseTo(0.00001625, 9)
 }, 15_000)
 
 it("limits Response retrieval to the originating key, including background calls", async () => {
@@ -154,7 +154,7 @@ it("retains an uncertain usage hold without repeating the provider call", async 
     expect(JSON.stringify(body)).not.toContain(upstream)
   }
   const usage = await (await settings.fetch("https://settings/usage/today")).json()
-  expect(usage).toMatchObject({ reservedUSD: 0.022, costUSD: 0 })
+  expect(usage).toMatchObject({ reservedUSD: 0.266, costUSD: 0 })
   expect(fetch).toHaveBeenCalledTimes(1)
 }, 10_000)
 
@@ -254,3 +254,21 @@ it("requires explicit operator opt-in for each capability", async () => {
   expect(enabledModes({ PROVIDER_CHANNEL_MODES: "agent" })).toEqual({ model: false, agent: true })
   expect(enabledModes({ PROVIDER_CHANNEL_MODES: "model" })).toEqual({ model: true, agent: false })
 })
+
+it("includes the provider's long-context multiplier and rejects inconsistent cache counts", async () => {
+  const { secret, aliases } = await create()
+  const request = () => send(secret, "responses", { input: "fixture", model: aliases.model })
+  function mockUsage(prompt: number, written: number) {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "fixture" } }],
+      usage: { prompt_tokens: prompt, completion_tokens: 40, total_tokens: prompt + 40,
+        prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: written } },
+    })))
+  }
+  mockUsage(300_000, 10_000)
+  expect(await (await request()).json()).toMatchObject({ status: "completed" })
+  const usage = await (await settings.fetch("https://settings/usage/today")).json<{ costUSD: number }>()
+  expect(usage.costUSD).toBeCloseTo(0.06044, 9)
+  mockUsage(1000, 501)
+  expect(await (await request()).json()).toMatchObject({ status: "failed", error: { code: "usage_unknown" } })
+}, 12_000)

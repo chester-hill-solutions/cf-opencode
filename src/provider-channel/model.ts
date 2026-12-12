@@ -5,10 +5,9 @@ import { readBoundedJsonResponse } from "../http-json"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest } from "../provider-egress"
 import { agentSettingsName } from "../vault"
 import { openAIKey } from "./keys"
-import type { ProviderResult } from "./types"
+import { channelModel as MODEL, type ProviderResult } from "./types"
 
-const MODEL = "gpt-4o-mini"
-const tokens = z.number().int().nonnegative().max(128000)
+const tokens = z.number().int().nonnegative().max(1_050_000)
 const completion = z.object({
   choices: z.tuple([z.object({
     finish_reason: z.enum(["stop", "length", "tool_calls", "content_filter"]),
@@ -22,7 +21,7 @@ const completion = z.object({
   })]),
   usage: z.object({
     prompt_tokens: tokens, completion_tokens: tokens.max(4096), total_tokens: tokens,
-    prompt_tokens_details: z.object({ cached_tokens: tokens.optional() }).nullish(),
+    prompt_tokens_details: z.object({ cached_tokens: tokens.optional(), cache_write_tokens: tokens.optional() }).nullish(),
   }),
 })
 
@@ -35,9 +34,11 @@ function decode(value: unknown, secret: string): Result {
   const { choices: [{ finish_reason, message }], usage } = parsed.data
   const { prompt_tokens: input, completion_tokens: output, total_tokens } = usage
   const cached = usage.prompt_tokens_details?.cached_tokens ?? 0
-  if (cached > input || total_tokens !== input + output) return { outcome: "unknown" }
-  // Standard GPT-4o mini USD per million tokens. No batch, priority or hosted tools.
-  const costUSD = ((input - cached) * 0.15 + cached * 0.075 + output * 0.60) / 1_000_000
+  const written = usage.prompt_tokens_details?.cache_write_tokens ?? 0
+  if (cached + written > input || total_tokens !== input + output) return { outcome: "unknown" }
+  // Standard GPT-6 Luna USD per million tokens. No batch, priority or hosted tools.
+  const prompt = (input - cached - written) * 0.10 + cached * 0.01 + written * 0.125
+  const costUSD = (input > 272_000 ? prompt * 2 + output * 0.75 : prompt + output * 0.50) / 1_000_000
   const result: ProviderResult = {
     content: message.content, finishReason: finish_reason, toolCalls: message.tool_calls,
     usage: { prompt_tokens: input, completion_tokens: output, total_tokens },
@@ -81,8 +82,8 @@ function ledger(env: Env, agent: AgentRef, path: string, data: object) {
 
 export async function reserveModel(env: Env, agent: AgentRef, execution: string): Promise<ModelHold | number> {
   const owner = { conversationID: "provider-" + execution, reservationID: execution }
-  // Reserve above the maximum standard cost of 128k input + 4096 output.
-  const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: 0.022 })
+  // Reserve above the long-context maximum of 1.05M cache writes + 4096 output.
+  const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: 0.266 })
   if (!res.ok) return res.status
   const row = await res.json<{ ok: boolean; date: string; reservationID: string }>()
   if (!row.ok || row.reservationID !== execution || !row.date) throw new Error("Reservation unavailable")

@@ -1,3 +1,4 @@
+export const channelModel = "gpt-6-luna"
 export type ProviderKind = "chat" | "responses"
 export type ProviderTarget = { mode: "agent" | "model"; alias: string }
 export type ProviderInput = {
