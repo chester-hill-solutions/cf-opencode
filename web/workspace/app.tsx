@@ -16,7 +16,7 @@ import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
 import { signOut, useSession, type SessionState } from "../shared/session"
 import { agentKeyPrefix, conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
-import { readWorkTurnLink } from "../../src/work-turn-link"
+import { readWorkLink } from "../shared/work-link"
 import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
 import type { BranchReference } from "../../src/workspace-repository"
@@ -75,7 +75,7 @@ function newConversation(agent: AgentRef) {
 }
 
 function foreignLink(agent: AgentRef) {
-  const link = readWorkTurnLink(window.location.search)
+  const link = readWorkLink(window.location.search)
   const prefix = agentKeyPrefix(agent)
   return link && (!link.conversation.startsWith(prefix) || link.conversation.length === prefix.length)
 }
@@ -84,7 +84,7 @@ function foreignLink(agent: AgentRef) {
 function restoredSelection(entries: WorkSubmission[], agent: AgentRef, autoRecover: boolean): Selection | null {
   const url = new URL(window.location.href)
   const fresh = url.searchParams.getAll("new")
-  const link = readWorkTurnLink(url.search)
+  const link = readWorkLink(url.search)
   if (fresh.length) {
     url.searchParams.delete("new")
     window.history.replaceState(window.history.state, "", url)
@@ -469,7 +469,7 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover }: {
   return (
     <>
       {account}
-      {foreignLink(agent) && <p role="alert">This turn belongs to another workspace. Choose the matching agent or sign in with the account that received the link.</p>}
+      {foreignLink(agent) && <p role="alert">This conversation belongs to another workspace. Choose the matching agent or sign in with the account that received the link.</p>}
       {!bothFailed && (
         <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>

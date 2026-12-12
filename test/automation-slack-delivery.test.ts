@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
+import type { AutomationRun, AutomationStatus } from "../src/workspace-automation"
 
 const origin = "https://harness.test"
 const apiToken = "test-token"
@@ -15,6 +16,7 @@ type Posted = { channel: string; text: string; replyTs: string | undefined }
 type Automations = {
   noteTurnSettled(turnID: string | undefined, text: string): Promise<void>
   deliverPending(): Promise<void>
+  nextDeliveryAt(): Promise<number | undefined>
   markBlockedOwned(runID: string, reason: string): Promise<void>
 }
 
@@ -34,8 +36,8 @@ async function configure(key: string) {
   return workspace.profileID
 }
 
-function installRegistry(key: string, profileID: string) {
-  const registry = { conversationKey: key, profileID, bindingID: null, ...thread }
+function installRegistry(key: string, profileID: string, rootTs = thread.rootTs) {
+  const registry = { conversationKey: key, profileID, bindingID: null, ...thread, rootTs }
   return runInDurableObject(env.CONVERSATION.getByName(key), (instance) => {
     Reflect.set(Reflect.get(instance, "env"), "SLACK_AUTOMATION_DESTINATION", JSON.stringify(registry))
   })
@@ -70,11 +72,11 @@ function withAutomations(key: string, task: (automations: Automations) => Promis
   })
 }
 
-async function saveOptIn(key: string, profileID: string, url: string = rootLink) {
+async function saveOptIn(key: string, profileID: string, url: string | null = rootLink, expectedRevision: number | null = null) {
   return api(key, "automation", { method: "PUT", body: {
-    expectedRevision: null, expectedProfileID: profileID, expectedBindingID: null,
+    expectedRevision, expectedProfileID: profileID, expectedBindingID: null,
     task: "Summarize the workspace status", localTime: "09:00", timeZone: "UTC", enabled: false,
-    slackDelivery: true, expectedSlackDestinationURL: url,
+    slackDelivery: !!url, expectedSlackDestinationURL: url,
   } })
 }
 
@@ -171,5 +173,69 @@ it("refuses Slack opt-in when no destination is configured for the workspace", a
   })
   expect((await saveOptIn(key, profileID)).status).toBe(404)
   expect((await statusOf(key)).slackDelivery).toBe(false)
+})
+
+async function seedPending(key: string, options: { stranded?: boolean; history?: number } = {}) {
+  const profileID = await configure(key)
+  const { rule } = await (await saveOptIn(key, profileID)).json<AutomationStatus>()
+  if (!rule) throw new Error("Missing rule")
+  const receipt: AutomationRun = { runID: crypto.randomUUID(), trigger: "manual", ruleID: rule.ruleID, ruleRevision: rule.revision,
+    status: "blocked", reason: "budget_denied", slackDelivery: "pending", localDate: null, dueAt: null, at: 1 }
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+    const stored = await state.storage.get<{ runs: AutomationRun[]; slackDestination?: unknown }>("conversationAutomation")
+    if (!stored) throw new Error("Missing schedule")
+    if (options.stranded) delete stored.slackDestination
+    stored.runs = [receipt, ...Array.from({ length: options.history ?? 0 }, (_, i) => ({
+      ...receipt, runID: crypto.randomUUID(), at: i + 2, slackDelivery: "delivered" as const,
+    }))]
+    await state.storage.put("conversationAutomation", stored)
+  })
+  return { profileID, receipt, fence: { expectedRuleID: rule.ruleID, expectedRevision: rule.revision } }
+}
+
+it.each(["disable", "replace"])("blocks old Slack notices on destination %s and permits removal", async change => {
+  const key = "automation:slack-transition-" + change
+  const { profileID, fence } = await seedPending(key)
+  const posts = capturePosts()
+  const outbound = mockSlack(true)
+  const url = change === "disable" ? null : rootLink.replace("000100", "000200")
+  if (url) await installRegistry(key, profileID, thread.rootTs.replace("000100", "000200"))
+  expect((await saveOptIn(key, profileID, url, 1)).status).toBe(200)
+  await withAutomations(key, async automation => {
+    await automation.deliverPending()
+    expect(await automation.nextDeliveryAt()).toBeUndefined()
+  })
+  expect(outbound).not.toHaveBeenCalled()
+  expect(posts).toHaveLength(0)
+  expect((await statusOf(key)).runs[0]).toMatchObject({ slackDelivery: "blocked", slackDeliveryReason: "scope_changed" })
+  expect((await api(key, "automation", { method: "DELETE", body: { ...fence, expectedRevision: 2 } })).status).toBe(200)
+})
+
+it.each(["wake", "delete"])("recovers a legacy notice missing its destination on %s", async action => {
+  const key = "automation:slack-stranded-" + action
+  const { fence } = await seedPending(key, { stranded: true })
+  if (action === "wake") {
+    await withAutomations(key, async automation => {
+      await automation.deliverPending()
+      expect(await automation.nextDeliveryAt()).toBeUndefined()
+    })
+    expect((await statusOf(key)).runs[0]).toMatchObject({ slackDelivery: "blocked", slackDeliveryReason: "scope_changed" })
+  }
+  expect((await api(key, "automation", { method: "DELETE", body: fence })).status).toBe(200)
+})
+
+it("keeps pending receipts beyond the history limit and refuses deletion until delivery", async () => {
+  const key = "automation:slack-retained"
+  const { profileID, fence, receipt } = await seedPending(key, { history: 201 })
+  expect((await saveOptIn(key, profileID, rootLink, 1)).status).toBe(200)
+  const { runs } = await statusOf(key)
+  expect(runs).toHaveLength(201)
+  expect(runs.at(-1)).toMatchObject({ runID: receipt.runID, slackDelivery: "pending" })
+  expect((await api(key, "automation", { method: "DELETE", body: fence })).status).toBe(409)
+  mockSlack(true)
+  const posts = capturePosts()
+  await withAutomations(key, async automation => automation.deliverPending())
+  expect(posts).toHaveLength(1)
+  expect((await api(key, "automation", { method: "DELETE", body: fence })).status).toBe(200)
 })
 

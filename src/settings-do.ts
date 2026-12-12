@@ -4,8 +4,10 @@ import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSe
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
 import { updateInternetBounds } from "./agent-internet-route"
 import { withAgentBounds, withOperatorBounds } from "./agent-policy"
+import { automationSources, pruneRecentConversations } from "./automation-index"
 import { conversationRegistry } from "./conversation-registry"
 import { providerStoreRoute } from "./agent-provider-store"
+import { agentNameQuota } from "./agent-name-suggestion"
 import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
@@ -62,7 +64,7 @@ const OAUTH_STATE_TTL_MS = 10 * 60_000
 /** How long a conversation's container lease lasts without a heartbeat. */
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
-const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute]])
+const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
 /** Days of per-day counters, alerts and usage ledger entries to keep. */
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
@@ -344,7 +346,8 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/conversations" || url.pathname === "/conversations/delete") {
+    if (url.pathname === "/automation-sources") return automationSources(this.ctx.storage, request, url)
+    if (["/conversations", "/conversations/delete"].includes(url.pathname)) {
       return conversationRegistry(this.ctx.storage, request, url)
     }
 
@@ -919,15 +922,7 @@ export class Settings extends DurableObject<Env> {
       }
     }
 
-    const registry = await this.ctx.storage.list<{ lastSeenAt?: number }>({
-      prefix: "conversation:",
-    })
-    for (const [key, value] of registry) {
-      if ((value?.lastSeenAt ?? 0) < cutoffMs) {
-        await this.ctx.storage.delete(key)
-        removed++
-      }
-    }
+    removed += await pruneRecentConversations(this.ctx.storage, cutoffMs)
 
     // OAuth state values are short-lived and are deleted on use.
     const oauth = await this.ctx.storage.list<number>({ prefix: "oauth:" })

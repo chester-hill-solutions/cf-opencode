@@ -12,6 +12,14 @@ const missing = () => providerError(404, "not_found", "Unknown provider endpoint
 const invalid = (message: string) => providerError(400, "invalid_request", message)
 const tooLarge = () => providerError(413, "request_too_large", "Limit the request to 64 KiB.")
 const limit = 65_536
+export const providerPath = /^\/v1(?:\/|$)/
+
+export function providerIngressError(url: URL, response: Response) {
+  if (!providerPath.test(url.pathname)) return response
+  if (response.status === 413) return tooLarge()
+  if (response.status === 408) return providerError(408, "request_timeout", "The request body timed out.")
+  return invalid("Invalid request body.")
+}
 
 function models(grant: ProviderGrant, path: string) {
   const model = { id: grant.alias, object: "model", created: Math.floor(grant.createdAt / 1000), owned_by: "aboiteau" }

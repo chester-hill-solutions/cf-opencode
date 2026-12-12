@@ -309,6 +309,33 @@ bun scripts/workspace-patch.ts /path/to/reviewed.patch /path/to/checkout
 The command requires a clean checkout at the recorded base and verifies that
 the staged tree matches the review. The changes are ready for you to inspect and commit.
 
+### Manage an agent
+
+In Work or Settings, choose **Name & automations** next to the active agent.
+A personal agent's owner can rename it without changing the agent ID, credentials,
+or conversations. A shared Slack grant lets you manage schedules but does not
+transfer ownership. Check the tenant and agent IDs when names match.
+
+With an OpenAI API key connected to that agent, you can request a name suggestion.
+Each request may incur provider charges. It uses GPT-4o mini, a fixed instruction
+and at most 16 output tokens. No conversation, current name or repository is sent.
+OpenAI bills these requests separately from workspace turns. The workspace budget
+and usage totals exclude them. The limit is ten attempts per agent per UTC day,
+including failed provider calls. You can edit the suggestion
+before saving, or enter a name manually without connecting a provider.
+
+Each persistent Work conversation supports one daily schedule. Choose a conversation
+to create one, or edit, pause, resume or remove an existing schedule. **Run now**
+uses the saved task even when paused. Removing a schedule also removes the
+schedule's run list. Work conversations and turns remain. Wait for queued or
+active runs and pending Slack deliveries to finish before removing it.
+
+Schedules stay discoverable after Work's 30-day recent conversation window.
+If an older installation already dropped a listing before this feature arrived,
+enter the exact conversation key to recover it. Active legacy schedules also
+rejoin the index when their scheduler wakes. The index keeps only source keys.
+The existing conversation remains responsible for scheduling and admission.
+
 **Daily runs** shows the admission decision, the linked turn's status and, when
 configured, Slack delivery. In `GET /api/conversations/:key/workspace/automation`,
 each run's `status` records admission. Linked runs also return `executionState`
