@@ -1,4 +1,5 @@
-import { brokerAccess, brokerModel, eligibleBroker, isBrokerTurn } from "../provider-channel/broker"
+import { brokerAccess, brokerModel, eligibleBroker } from "../provider-channel/broker"
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { StartupContext } from "./startup-context"
 import { makeClient, portFetch, type ContainerPort } from "../opencode"
 import type { CredentialEntry } from "@opencode/client"

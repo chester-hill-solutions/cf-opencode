@@ -1,5 +1,5 @@
 import { sha256Hex } from "../control-auth"
-import { isBrokerTurn } from "../provider-channel/broker"
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { PROVIDER_PROXY_HOST } from "../provider-egress"
 import { isProviderAccount } from "../agent-provider-store"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"

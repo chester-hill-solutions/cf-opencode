@@ -2,7 +2,7 @@ import { isBranchConversation } from "../conversation-key"
 import type { ConversationState, QueuedMessage } from "../conversation-state"
 import { internetPolicy } from "../internet-policy"
 import { TURN_TIMEOUT_MS } from "../lifecycle"
-import { isBrokerTurn } from "../provider-channel/broker"
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import type { HarnessSettings } from "../settings"
 import { parseConversationKey } from "../tenancy"
 

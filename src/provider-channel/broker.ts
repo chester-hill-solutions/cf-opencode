@@ -2,7 +2,8 @@ import type { Env } from "../env"
 import { internetPolicy } from "../internet-policy"
 import { createProviderProxyGrant, PROVIDER_PROXY_ID, type ProviderProxyScope } from "../provider-egress"
 import type { HarnessSettings } from "../settings"
-import { agentKeyPrefix, conversationKey, parseConversationKey, type AgentRef } from "../tenancy"
+import type { AgentRef } from "../tenancy"
+import { brokerIdentity, brokerKey } from "./broker-key"
 import { agentSettingsName } from "../vault"
 import { brokerEnabled, checkGrant, openAIKey, type ProviderGrant } from "./keys"
 import { channelModel, type ProviderRecord } from "./types"
@@ -10,8 +11,6 @@ import { channelModel, type ProviderRecord } from "./types"
 export const brokerPath = "/internal/provider-broker"
 export const brokerModel = PROVIDER_PROXY_ID + "/" + channelModel
 export const jobPrefix = "provider-job:"
-const prefix = "/broker-turn-"
-const identifier = /^(chatcmpl-[a-f0-9]{64}|resp_[a-f0-9]{64})\.[a-f0-9-]{36}$/
 const maxCalls = 8
 type Broker = { scope: ProviderProxyScope; token: string; revision: number }
 type Job = {
@@ -21,18 +20,13 @@ type Job = {
 type BrokerEnv = Pick<Env, "PROVIDER_CHANNEL_MODES" | "CONTAINER_URL">
 const unavailable = () => new Error("Isolated provider unavailable")
 
-export function isBrokerTurn(key?: string): boolean {
-  const agent = parseConversationKey(key)
-  return Boolean(agent && key?.startsWith(agentKeyPrefix(agent) + prefix))
-}
-
 export function eligibleBroker(env: BrokerEnv, settings: HarnessSettings) {
   return brokerEnabled(env) && !env.CONTAINER_URL && settings.model === "openai/" + channelModel &&
     settings.workspaceRepo === "" && !internetPolicy(settings).length
 }
 
 function keyFor(job: Job) {
-  return conversationKey(job.grant.agent, prefix + job.record.id + "." + job.execution)
+  return brokerKey(job.grant.agent, job.record.id, job.execution)
 }
 
 export async function newBroker(env: Env, job: Job, settings: HarnessSettings) {
@@ -77,14 +71,6 @@ export async function brokerAdmission(request: Request, ctx: DurableObjectState,
   if (!current || !active(current, key) || cancelled || calls >= maxCalls) return denied()
   if (consume) await ctx.storage.put("broker-calls", calls + 1)
   return Response.json(job.broker, { headers: { "cache-control": "no-store" } })
-}
-
-function brokerIdentity(key: string) {
-  const agent = parseConversationKey(key)
-  if (!agent || !isBrokerTurn(key)) throw unavailable()
-  const id = identifier.exec(key.slice(agentKeyPrefix(agent).length + prefix.length))?.[1]
-  if (!id) throw unavailable()
-  return { agent, id }
 }
 
 type Access = Broker & { agent: AgentRef }

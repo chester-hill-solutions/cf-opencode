@@ -1,4 +1,4 @@
-import { isBrokerTurn } from "../provider-channel/broker"
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 import type { ConversationRuntime } from "./runtime"

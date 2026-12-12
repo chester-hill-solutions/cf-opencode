@@ -1,4 +1,4 @@
-import { isBrokerTurn } from "../provider-channel/broker"
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
 import { toMillis, turnMessages, type MessageInfo } from "../messages"
