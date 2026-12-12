@@ -24,7 +24,7 @@ const guidance: Record<Snapshot["state"], string> = {
 
 function SnapshotHeader({ snapshot }: { snapshot: Snapshot }) {
   return <article className="objective-card">
-    <h3>Pilot snapshot · {snapshot.state}</h3>
+    <h3>{snapshot.profile === "pilot" ? "Pilot" : "Execution"} snapshot · {snapshot.state}</h3>
     <p>{snapshot.goal}</p>
     {!snapshot.result && <p>{guidance[snapshot.state]}</p>}
     <p className="objective-note">This file records a point in time. Reopen a newer receipt to check for changes.</p>
@@ -44,7 +44,7 @@ function Instructions() {
   return <div className="objective-intro">
     <span className="objective-symbol"><GitPullRequest size={28} aria-hidden="true" /></span>
     <h3>Review two workers together</h3>
-    <p>Open a local pilot receipt or status file. Compare worker turns, trace blocked checks and inspect the combined revision.</p>
+    <p>Open a local pilot or execution receipt, or a saved status file. Compare worker turns, trace blocked checks and inspect the combined revision.</p>
     <details>
       <summary>How to create a receipt</summary>
       <p>In a trusted Aboiteau checkout with dependencies installed, run this command and save its JSON output to a new file.</p>
@@ -75,7 +75,7 @@ function ReviewContents() {
       <DialogDescription>Local file · Read only · Nothing uploaded</DialogDescription>
     </DialogHeader>
     <div className="objective-body" tabIndex={-1} ref={body}>
-      {view.kind === "invalid" && <p role="alert" className="objective-warning">Couldn’t open this receipt. Choose an unmodified local objective pilot JSON file up to 64 KiB.</p>}
+      {view.kind === "invalid" && <p role="alert" className="objective-warning">Couldn’t open this receipt. Choose an unmodified local objective JSON file up to 64 KiB.</p>}
       {view.kind === "review" ? <>
         {view.result.snapshot && <SnapshotHeader snapshot={view.result.snapshot} />}
         {view.result.review && <Report review={view.result.review} />}

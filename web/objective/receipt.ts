@@ -4,10 +4,10 @@ import { prepareObjective } from "../../src/objective-plan"
 import { reviewObjectiveIntegration, type ObjectiveCheck } from "../../src/objective-integration"
 import { workTurnURL } from "../../src/work-turn-link"
 
+import { digest, execution, recovery, sessionID, toolCallID, turn, validateExecution } from "./execution"
+
 export const fileLimit = 64 * 1024
-const digest = z.string().regex(/^[a-f0-9]{64}$/)
 const revision = z.string().regex(/^[a-f0-9]{40}$/)
-const turn = z.string().regex(/^turn_[a-f0-9-]{36}$/)
 const text = z.string().min(1).max(400).regex(/^[^\u202a-\u202e\u2066-\u2069]+$/)
 const evidence = z.strictObject({
   status: z.enum(["current", "unknown", "stale"]), reason: z.string().regex(/^[a-z_]{1,48}$/),
@@ -29,7 +29,7 @@ const coordination = z.strictObject({
     incorporation: z.literal("unknown"), modelConsumption: z.literal("unknown"),
   }),
 })
-const receipt = z.strictObject({
+const pilot = z.strictObject({
   kind: z.literal("local-objective-pilot"), runID: z.literal(objective.runID),
   repository: z.literal(objective.repository), baseCommit: z.literal(objective.expectedBaseCommit), goal: z.literal(objective.goal),
   workers: z.tuple([worker, worker]), integration: check, history: z.array(check).max(3),
@@ -39,6 +39,12 @@ const receipt = z.strictObject({
   coordination, usage: z.strictObject({ paidUSD: z.literal(0), providerCalls: z.literal(0), spendCeilingUSD: z.literal(0) }).optional(),
   publication: z.literal("simulated-only"), limitations: z.array(text).max(12),
 })
+
+const executedWorker = worker.extend({ sessionID, toolCallID })
+const receipt = z.discriminatedUnion("kind", [pilot, pilot.extend({
+  kind: z.literal("local-objective-execution"), workers: z.tuple([executedWorker, executedWorker]),
+  execution, recoveredSession: recovery,
+})])
 
 export type LocalReceipt = z.infer<typeof receipt>
 export type Check = LocalReceipt["integration"]
@@ -74,10 +80,22 @@ function assess(data: LocalReceipt) {
   })
 }
 
-function blockers(data: LocalReceipt, checks: ReturnType<typeof assess>) {
+function historyProblems(data: LocalReceipt, checks: ReturnType<typeof assess>) {
   const problems: string[] = []
+  const executed = data.kind === "local-objective-execution"
+  if (executed && !validateExecution(data)) problems.push("The execution checker, input or output trees differ from the approved local exercise.")
+  const previous = checks.slice(0, -1)
+  const last = previous.at(-1)?.check
+  if (previous.length !== (executed ? 1 : 3) || previous.some(row => row.recomputed.status !== "stale" || row.check.accepted) ||
+      last?.tree !== data.integration.tree || last.commit !== data.integration.commit) {
+    problems.push("The earlier dependency checks are missing or inconsistent.")
+  }
+  return problems
+}
+
+function blockers(data: LocalReceipt, checks: ReturnType<typeof assess>) {
+  const problems = historyProblems(data, checks)
   const current = checks.at(-1)
-  if (checks.length < 4) problems.push("Part of the pilot check history is missing.")
   if (!data.usage) problems.push("Provider cost and budget are unknown.")
   if (data.workers.some(row => row.observedContractSHA256 !== data.integration.contractSHA256)) {
     problems.push("A worker observed a different contract. Check the dependency before relying on this result.")
@@ -101,7 +119,7 @@ export async function reviewReceipt(value: unknown) {
 
 const timestamp = z.number().int().nonnegative().max(8640000000000000)
 const snapshot = z.strictObject({
-  id: z.uuid(), profile: z.literal("pilot"), planSHA256: digest,
+  id: z.uuid(), profile: z.enum(["pilot", "execution"]), planSHA256: digest,
   state: z.enum(["ready", "running", "stopping", "cancelled", "interrupted", "completed", "failed"]),
   goal: z.literal(objective.goal), baseCommit: z.literal(objective.expectedBaseCommit), spendCeilingUSD: z.literal(0),
   attention: text, startedAt: timestamp.optional(), finishedAt: timestamp.optional(), result: receipt.optional(),
@@ -114,6 +132,7 @@ export async function openObjective(value: unknown) {
     if (state.planSHA256 !== (await prepareObjective(objective)).fingerprint) throw new Error("Plan mismatch")
     if (!state.result) return { snapshot: state }
     if (state.state !== "completed") throw new Error("Premature receipt")
+    if (state.result.kind !== "local-objective-" + state.profile) throw new Error("Profile mismatch")
     return { snapshot: state, review: await reviewReceipt(state.result) }
   }
   return { review: await reviewReceipt(value) }

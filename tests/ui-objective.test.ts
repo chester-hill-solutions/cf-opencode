@@ -76,3 +76,56 @@ test("a status file has no implicit result and cannot claim a premature one", as
   await expect(openObjective({ ...file, result })).rejects.toThrow()
   expect((await openObjective({ ...file, result, state: "completed" })).review?.problems).toEqual([])
 })
+
+async function executed() {
+  const pilot = await example()
+  const digest = "67fcb22eca3395daed33fd2f4e5dfb347a16b0a4e0ca75356df42a65ff19a67e"
+  const consumer = "8282b887d277c69994cebc67c7c9066f648e19c9"
+  const tree = "f6b33aa0ad84aabb17a75c7288f27c3e2166405b"
+  const workers = pilot.workers.map(row => ({
+    ...row, sessionID: "ses_" + row.slot, toolCallID: "edit_" + row.slot, observedContractSHA256: digest,
+    tree: row.slot === "contract" ? "5971fa6932c1777aaf3eca7afa100c9f2fc69254" : consumer,
+  }))
+  const sessions = workers.map(({ slot, turnID, sessionID, toolCallID }) => ({
+    slot, turnID, sessionID, toolCallID, messageID: "msg_" + turnID, originalPrompts: 1, completedEdits: 1,
+    verifiedEvents: 5, coldReplay: "matched", historySHA256: slot === "contract" ? digest : "b".repeat(64),
+  }))
+  const first = sessions[0]
+  if (!first) throw new Error("Missing contract session")
+  const { turnID, sessionID, toolCallID, messageID } = first
+  const contexts = workers.map(({ slot, turnID }) => ({
+    slot, turnID, contextSHA256: digest, gaps: [], inclusion: "observed", modelConsumption: "unknown",
+    ...(slot === "contract" ? { delivery: "none", dependency: "base" } :
+      { delivery: "delivered", deliveryDigest: pilot.coordination.message.digest, dependency: "changed" }),
+  }))
+  const attempts = sessions.map(({ slot, turnID, sessionID }, i) => ({
+    slot, turnID, sessionID, status: "accepted", startedMs: i * 10, finishedMs: i * 10 + 8, durationMs: 8,
+    interruptedMs: i * 10 + 4, resumedMs: i * 10 + 5, recoveryMs: 1, localProviderCalls: 3, externalProviderCalls: 0, paidUSD: 0,
+  }))
+  return {
+    ...pilot, kind: "local-objective-execution", workers,
+    history: pilot.history.slice(0, 1).map(row => ({ ...row, tree, contractSHA256: digest, consumerTree: consumer })),
+    integration: { ...pilot.integration, tree, contractSHA256: digest, consumerTree: consumer, consumerInputSHA256: digest },
+    recoveredSession: { turnID, sessionID, toolCallID, messageID, originalPrompts: 1, completedEdits: 1 },
+    execution: {
+      recoveredSessions: sessions, contexts, status: "accepted", incorporation: "confirmed", findings: [],
+      checkerSHA256: "833e087fd9818dd4db140d7d563dbd263c72926f252ae9374a513e5c8d5f3221",
+      metrics: { attempts, provider: "scripted-loopback", liveModelSuccess: "unmeasured", taskAttempts: 2, successfulTasks: 2,
+        rejectedTasks: 0, unknownTasks: 0, elapsedMs: 18, localProviderCalls: 6, externalProviderCalls: 0, paidUSD: 0 },
+    },
+  }
+}
+
+test("isolates scripted execution receipts and binds both replay histories to their own workers", async () => {
+  const input = await executed()
+  const { execution } = input
+  expect((await reviewReceipt(input)).problems).toEqual([])
+  const changed = (patch: object) => reviewReceipt({ ...input, execution: { ...execution, ...patch } })
+  expect((await changed({ checkerSHA256: "0".repeat(64) })).problems.length).toBeGreaterThan(0)
+  for (const patch of [
+    { recoveredSessions: [...execution.recoveredSessions].reverse() }, { contexts: [...execution.contexts].reverse() },
+    { recoveredSessions: execution.recoveredSessions.map(row => ({ ...row, completedEdits: 2 })) },
+    { metrics: { ...execution.metrics, localProviderCalls: 5 } }, { metrics: { ...execution.metrics, paidUSD: 1 } },
+    { metrics: { ...execution.metrics, attempts: [...execution.metrics.attempts].reverse() } },
+  ]) await expect(changed(patch)).rejects.toThrow()
+})

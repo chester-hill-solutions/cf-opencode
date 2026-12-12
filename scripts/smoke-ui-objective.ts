@@ -3,11 +3,12 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Page, type Route } from "playwright"
-import type { PilotReceipt } from "../integrations/harness/objective-pilot-types"
+import type { LocalReceipt } from "../web/objective/receipt"
 
 const origin = "https://objective-ui.invalid"
 const shots = Bun.env.OBJECTIVE_REVIEW_SCREENSHOTS
-const receipt: PilotReceipt = await Bun.stdin.json()
+const receipt: LocalReceipt = await Bun.stdin.json()
+const execution = receipt.kind === "local-objective-execution"
 const agent = { tenantID: "local", agentID: "default", name: "Cove", personal: true, slack: false }
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
 
@@ -49,6 +50,18 @@ async function open(page: Page, value: unknown) {
   await (await selector).setFiles({ name: "local-only.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)) })
 }
 
+async function replay(page: Page) {
+  if (receipt.kind !== "local-objective-execution" || !receipt.execution.recoveredSessions) return
+  for (const proof of receipt.execution.recoveredSessions) {
+    const name = proof.slot === "contract" ? "Contract receipt" : "Consumer receipt"
+    await page.getByText(name, { exact: true }).press("Enter")
+    const history = page.getByText(proof.historySHA256, { exact: true })
+    await history.scrollIntoViewIfNeeded()
+    await capture(page, proof.slot)
+    await page.getByText(name, { exact: true }).press("Enter")
+  }
+}
+
 async function work(page: Page) {
   await page.goto(origin + "/workspace/")
   const trigger = button(page, "Review objective")
@@ -60,10 +73,17 @@ async function work(page: Page) {
   await open(page, receipt)
   await page.getByText("Local checks passed").waitFor()
   await capture(page, "review")
+  if (execution) {
+    await replay(page)
+    await page.getByText(/local calls · 0 external calls/).waitFor()
+    await page.getByText("Session and checker").press("Enter")
+    await page.getByText("edit_contract", { exact: true }).last().waitFor()
+    await capture(page, "session")
+  }
   await page.getByText("Recovery evidence").press("Enter")
   await page.getByText(receipt.recovered.turnID, { exact: true }).last().waitFor()
   await capture(page, "recovery")
-  await page.getByText("Check 3 · Stale dependency").press("Enter")
+  await page.getByText("Check " + receipt.history.length + " · Stale dependency").press("Enter")
   await page.getByText("Dependency · integration → consumer → contract").first().waitFor()
   await page.getByText("Same commit and tree as the latest check.").waitFor()
   await capture(page, "history")
@@ -74,8 +94,8 @@ async function work(page: Page) {
   await page.getByText("Review blocked").waitFor()
   await capture(page, "blocked")
   await open(page, { id: receipt.runID, goal: receipt.goal, baseCommit: receipt.baseCommit, spendCeilingUSD: 0,
-    state: "running", attention: "Do not display arbitrary instructions", profile: "pilot", planSHA256: receipt.coordination.planSHA256 })
-  await page.getByText("Pilot snapshot · running").waitFor()
+    state: "running", attention: "Do not display arbitrary instructions", profile: execution ? "execution" : "pilot", planSHA256: receipt.coordination.planSHA256 })
+  await page.getByText(/snapshot · running/).waitFor()
   assert(!await page.locator("body").innerText().then(text => text.includes("Do not display arbitrary instructions")))
   await capture(page, "in-progress")
   await open(page, { ...receipt, private: "never-display-or-upload" })
