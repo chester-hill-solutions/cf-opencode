@@ -89,6 +89,10 @@ export async function recover(admitted: Awaited<ReturnType<typeof admit>>, repla
   expect(row.state).toBe("queued")
   expect((await second.call("start_branch", order)).structuredContent.turn.id).toBe(row.turnID)
   expect(await stored(key)).toEqual(original)
-  expect((await second.call("cancel_branch", { slot: row.slot, turnID: row.turnID })).structuredContent.cancellation.queuedCleared).toBe(true)
   return { slot: order.slot, turnID: row.turnID, workURL: row.workURL, state: row.state, workingBranch: row.workingBranch }
+}
+
+export async function cancelQueued(row: Pick<Awaited<ReturnType<typeof recover>>, "slot" | "turnID">, own: Grant, peer: Grant) {
+  const second = client(own.token, [own, peer])
+  expect((await second.call("cancel_branch", { slot: row.slot, turnID: row.turnID })).structuredContent.cancellation.queuedCleared).toBe(true)
 }
