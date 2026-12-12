@@ -131,3 +131,13 @@ export async function processWebhook(context: Context, request: Request): Promis
     })
   })
 }
+
+/** A queued event may wait across account or agent replacement. Recheck before spending or dispatch. */
+export async function verifiedAutomationScope(scope: Promise<AutomationScope | null>, env: HookEnv, key?: string, expected?: string) {
+  const current = await scope
+  if (expected === undefined || !current) return current
+  const agent = parseConversationKey(key)
+  if (!agent || !expected) return null
+  const owner = await ownerIdentity(env, agent).catch(() => undefined)
+  return owner?.hash === expected ? current : null
+}

@@ -79,7 +79,7 @@ import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
-import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
+import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
 import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
@@ -385,9 +385,9 @@ export class Conversation extends DurableObject<Env> {
         () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY)),
       automation: {
         verify: (owner) => verifyDailyAutomation(owner, {
-          scope: () => this.automationScope(), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+          scope: () => verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
         }),
-        scopeMatches: async (owner) => sameAutomationScope(await this.automationScope(), owner.scope),
+        scopeMatches: async (owner) => sameAutomationScope(await verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), owner.scope),
         blockOwned: (runID, reason) => this.automations.markBlockedOwned(runID, reason),
       },
       recovery: {

@@ -1,4 +1,5 @@
 import { processWebhook, isWebhookRoute } from "./webhook-delivery"
+export { verifiedAutomationScope } from "./webhook-delivery"
 import type { SavedHook } from "./webhook-settings"
 import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
 import { z } from "zod"
@@ -672,7 +673,8 @@ export class ConversationAutomations {
       return blocked
     }
     const turn = await this.queuedTurn(task, at)
-    const outcome = await this.options.enqueueOwned(task, turn, { runID, scope: stored.scope })
+    const owner = trigger === "webhook" ? { webhookOwner: stored.webhook?.owner ?? "" } : {}
+    const outcome = await this.options.enqueueOwned(task, turn, { runID, scope: stored.scope, ...owner })
     const receipt = pendingDelivery(receiptForAdmission({ outcome, turn, runID, requestID, trigger, rule: stored.rule,
       localDate: null, dueAt: null, at }), stored)
     if (receipt.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)

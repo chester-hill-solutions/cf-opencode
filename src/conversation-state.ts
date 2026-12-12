@@ -53,6 +53,7 @@ export interface AutomationScope {
 }
 
 export interface AutomationQueueOwner {
+  webhookOwner?: string
   runID: string
   scope: AutomationScope
 }

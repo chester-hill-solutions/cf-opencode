@@ -1,10 +1,12 @@
 import { beforeAll, beforeEach, expect, it, vi } from "vitest"
-import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 // @ts-expect-error The test harness loads the production migration as text.
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { ensureSessionBinding } from "../src/auth-session"
 import { browserWorkBoundary } from "../src/browser-work-scope"
+import type { ConversationAdmissions } from "../src/conversation/admissions"
 import { webhookManagement } from "../src/automation-webhook-route"
+import { verifiedAutomationScope } from "../src/conversation/webhook-delivery"
 import { bytesToHex } from "../src/control-auth"
 import { conversationKey } from "../src/tenancy"
 import type { AutomationStatus, AutomationWebhook } from "../src/workspace-automation"
@@ -223,4 +225,43 @@ it("retains dedupe receipts outside the visible run list and expires them after 
     expect(renewed.replayed).toBe(false)
     expect(renewed.runID).not.toEqual(first.runID)
   } finally { clock.mockRestore() }
+})
+
+it("rechecks a queued webhook's exact authority before spending on a delayed turn", async () => {
+  const issued = await create()
+  expect((await send(issued)).status).toBe(202)
+  const scope = (await status()).scope
+  const owner = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, runtime) => {
+    const state = await runtime.storage.get<{ queue: { automation?: { webhookOwner?: string } }[] }>("state")
+    return state?.queue[0]?.automation?.webhookOwner
+  })
+  expect(owner).toHaveLength(64)
+  expect(await verifiedAutomationScope(Promise.resolve(scope), env, key, owner)).toEqual(scope)
+  await db.prepare("UPDATE agents SET created_at=123 WHERE id='personal'").run()
+  expect(await verifiedAutomationScope(Promise.resolve(scope), env, key, owner)).toBeNull()
+})
+
+it("rolls back a failed receipt commit and accepts a retry just once across eviction", async () => {
+  const issued = await create()
+  const stub = env.CONVERSATION.getByName(key)
+  await runInDurableObject(stub, async instance => {
+    const { admissions } = instance as unknown as { admissions: ConversationAdmissions }
+    const enqueue = admissions.enqueueOwned.bind(admissions)
+    vi.spyOn(admissions, "enqueueOwned").mockImplementationOnce(async (...args) => {
+      await enqueue(...args)
+      throw new Error("simulated receipt failure")
+    })
+  })
+  expect((await send(issued)).status).toBe(503)
+  expect((await status()).runs).toEqual([])
+  await runInDurableObject(stub, async (_instance, runtime) => {
+    const state = await runtime.storage.get<{ queue?: unknown[] }>("state")
+    expect(state?.queue ?? []).toHaveLength(0)
+  })
+  const first = await (await send(issued)).json<{ runID: string; replayed: boolean }>()
+  expect(first.replayed).toBe(false)
+  await evictDurableObject(stub)
+  const duplicate = await send(issued)
+  expect(await duplicate.json()).toMatchObject({ status: "accepted", runID: first.runID, replayed: true })
+  expect((await status()).runs).toHaveLength(1)
 })
