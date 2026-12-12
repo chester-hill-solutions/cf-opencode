@@ -11,6 +11,19 @@ conversation images. Operators must complete the
 [compatibility checks](../../docs/runbook.md#prepare-and-recover-a-branch-in-work)
 and set `WORKSPACE_PINNED_STARTS=true` before the endpoint will accept a grant.
 
+## Try delegated review locally
+
+Before connecting a deployment, run the [local pilot](objective-pilot.md)
+to recover a lost response and check how two independent edits work together.
+It needs no account, endpoint, token or model. From a checkout with dependencies installed:
+
+```sh
+bun --no-env-file scripts/objective-pilot.ts --html > /tmp/aboiteau-review.html
+```
+
+Open the saved file to inspect both receipts, the rejected checks and the
+exact combined revision. The report is read-only and works offline.
+
 ## Connect a harness
 
 Ask the operator for the trusted deployment origin, run ID, repository,
