@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      module_coverage:
+        description: Report Bun and Worker line coverage separately by module
+        required: false
+        type: boolean
+        default: false
       native_handoff:
         description: Transfer an inspected synthetic Stow checkpoint to a second Linux runner
         required: true
@@ -41,6 +46,18 @@ jobs:
         env:
           QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: bun run ci:local
+      - name: Collect module coverage with Bun and Worker V8
+        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
+        run: bun run coverage
+      - name: Attach module coverage report
+        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-coverage
+          path: .wrangler/coverage/modules.md
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify first-run setup, agent settings and Work review
         env:
           AGENT_PREFERENCES_SCREENSHOTS: ${{ runner.temp }}/work-review

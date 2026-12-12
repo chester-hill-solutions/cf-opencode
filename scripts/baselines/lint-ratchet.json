@@ -938,10 +938,7 @@
       "workspace-repository.ts:no-unsafe-finally:Unsafe usage of ThrowStatement.#1",
       "workspace-repository.ts:no-unsafe-finally:Unsafe usage of ThrowStatement.#2"
     ],
-    "no-unused-vars": [
-      "tests/fixtures/gold-quality.mjs:no-unused-vars:'cpSync' is defined but never used.#1",
-      "tests/fixtures/gold-quality.mjs:no-unused-vars:'readFileSync' is defined but never used.#1"
-    ],
+    "no-unused-vars": [],
     "react-hooks/exhaustive-deps": []
   }
 }
