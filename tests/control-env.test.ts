@@ -25,6 +25,9 @@ describe("buildOpencodeEnv", () => {
         LANG: "en_US.UTF-8",
         CONTROL_TOKEN: "control-secret",
         API_TOKEN: "api-secret",
+        OPENAI_API_KEY: "synthetic-upstream-marker",
+        ANTHROPIC_API_KEY: "synthetic-upstream-marker",
+        GITHUB_TOKEN: "synthetic-upstream-marker",
         SLACK_BOT_TOKEN: "xoxb-secret",
         OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: true } }),
       },
@@ -45,6 +48,7 @@ describe("buildOpencodeEnv", () => {
     expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"background":true')
     expect(env.CONTROL_TOKEN).toBeUndefined()
     expect(env.API_TOKEN).toBeUndefined()
+    expect(JSON.stringify(env)).not.toContain("synthetic-upstream-marker")
     expect(env.SLACK_BOT_TOKEN).toBeUndefined()
     expect(env.S3_ENDPOINT).toBe(readiness.endpoint)
     expect(env.S3_REGION).toBe(readiness.region)

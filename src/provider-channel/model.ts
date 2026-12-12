@@ -43,12 +43,12 @@ function decode(value: unknown, secret: string): Result {
     content: message.content, finishReason: finish_reason, toolCalls: message.tool_calls,
     usage: { prompt_tokens: input, completion_tokens: output, total_tokens },
   }
-  if (JSON.stringify(result).includes(secret)) return { outcome: "unknown" }
+  if (JSON.stringify(result).includes(JSON.stringify(secret).slice(1, -1))) return { outcome: "unknown" }
   return { outcome: "reported", result, charge: { costUSD, input, output } }
 }
 
 /** Exactly one fixed-destination request, never a container or a global credential. */
-export async function infer(env: Env, agent: AgentRef & { revision?: number }, id: string, input: Record<string, unknown>): Promise<Result> {
+export async function infer(env: Env, agent: AgentRef & { revision?: number; beforeSend?: () => Promise<boolean> }, id: string, input: Record<string, unknown>): Promise<Result> {
   const signal = AbortSignal.timeout(60_000)
   const key = await openAIKey(env, agent, agent.revision)
   if (!key || signal.aborted) return { outcome: "rejected" }
@@ -61,6 +61,11 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number }, i
   const response = await proxyProviderRequest(request, scope, {
     credential: async () => key,
     fetch: async outbound => {
+      // A host may require a last authority check after the Vault read and hold.
+      if (agent.beforeSend && !await agent.beforeSend().catch(() => false)) {
+        rejected = true
+        return new Response(null, { status: 403 })
+      }
       const reply = await fetch(outbound)
       rejected = [400, 401, 403, 404, 422, 429].includes(reply.status)
       return reply
@@ -73,6 +78,7 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number }, i
   return decode(await readBoundedJsonResponse(response, 65_536, 5000).catch(() => null), key)
 }
 
+export const modelReservationUSD = 0.266
 export type ModelHold = { date: string; reservationID: string; conversationID: string }
 
 function ledger(env: Env, agent: AgentRef, path: string, data: object) {
@@ -83,7 +89,7 @@ function ledger(env: Env, agent: AgentRef, path: string, data: object) {
 export async function reserveModel(env: Env, agent: AgentRef, execution: string): Promise<ModelHold | number> {
   const owner = { conversationID: "provider-" + execution, reservationID: execution }
   // Reserve above the long-context maximum of 1.05M cache writes + 4096 output.
-  const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: 0.266 })
+  const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: modelReservationUSD })
   if (!res.ok) return res.status
   const row = await res.json<{ ok: boolean; date: string; reservationID: string }>()
   if (!row.ok || row.reservationID !== execution || !row.date) throw new Error("Reservation unavailable")
