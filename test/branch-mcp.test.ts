@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test"
 import { beforeAll, describe, expect, it } from "vitest"
 import worker from "../src/index"
+import { inspect } from "../integrations/harness/connect"
 import type { Env } from "../src/env"
 import { agentToolToken } from "../src/agent-tool-token"
 import { containerStartupEnvironment, feedbackPreflightCapability } from "../src/harness-feedback-config"
@@ -153,9 +154,15 @@ describe("scoped branch delegation", () => {
       await store.patch({ turnKeys: {}, checkpointPending: true })
     })
     await expect(runInDurableObject(stub, (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+    const sameSlot = runtime([{ ...grant, slots: ["tests"] }])
+    const original = await inspect("https://harness.test", token, undefined, (url, init) =>
+      worker.fetch(new Request(url, init), sameSlot, ctx))
     const rotated = crypto.randomUUID()
     const bindings = runtime([{ ...grant, slots: ["tests"], tokenSHA256: await sha256Hex(rotated) }])
     expect((await rpc(bindings)).status).toBe(401)
+    const resumed = await inspect("https://harness.test", rotated, original.scope, (url, init) =>
+      worker.fetch(new Request(url, init), bindings, ctx))
+    expect(resumed.branches).toMatchObject([{ slot: "tests", status: "claimed", turnID: turn.id, workURL, recovery: { checkpointPending: true } }])
     const recovered = await call("branch_status", { slot: "tests" }, bindings, rotated)
     expect(recovered.structuredContent).toMatchObject({ workURL, turn: { id: turn.id }, recovery: { checkpointPending: true } })
     expect((await call("start_branch", order, bindings, rotated)).structuredContent.turn.id).toBe(turn.id)
