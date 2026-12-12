@@ -61,7 +61,8 @@ test("routes the installed OpenCode client through the exact isolated model, tok
   if (!settings) throw new Error("missing proxy settings")
   const model = chat.configure(settings).model(channelModel)
   async function transport(url: string | Request | URL, init?: RequestInit) {
-    const body = await authorizeProviderRequest(new Request(url, init), grant.scope)
+    const request = url instanceof Request ? new Request(url, init) : new Request(String(url), init)
+    const body = await authorizeProviderRequest(request, grant.scope)
     if (body instanceof Response) throw new Error(await body.text())
     const input = normalizeProviderRequest("chat", body, { mode: "model", alias: channelModel })
     if (input instanceof Response) throw new Error(await input.text())
