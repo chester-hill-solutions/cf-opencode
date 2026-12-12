@@ -1,3 +1,5 @@
+import { applyMigration } from "./helpers/tenancy-schema"
+import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
 import { ProviderFixture } from "./helpers/agent-providers"
@@ -53,22 +55,8 @@ function d1(): D1Database {
   return env.TENANCY as unknown as D1Database
 }
 
-function statements(sql: string): string[] {
-  return sql
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA"))
-    .join("\n")
-    .split(";")
-    .map((statement) => statement.trim())
-    .filter(Boolean)
-}
-
-async function applyMigration(sql: string): Promise<void> {
-  for (const statement of statements(sql)) await d1().prepare(statement).run()
-}
-
 beforeAll(async () => {
-  await applyMigration(tenancyMigration as string)
+  await applyMigration(d1(), tenancyMigration)
   // Seed the pre-auth tenancy rows so the 0002 rebuild has real children to
   // preserve (D1 always enforces foreign keys; a plain DROP would cascade).
   await d1()
@@ -80,7 +68,7 @@ beforeAll(async () => {
   await d1()
     .prepare("INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES ('T0LEGACY', 'C-LEGACY', 'legacy-agent', 102)")
     .run()
-  await applyMigration(authMigration as string)
+  await applyMigration(d1(), authMigration)
 })
 
 interface SignedIn {
@@ -794,4 +782,14 @@ it("changes only the selected session, fences stale tabs and resumes personal ac
   const { tenantID, agentID } = await provisionTenant(user.userID, null)
   await ensureSessionBinding(authEnv(), { id: user.sessionID, userId: user.userID })
   await exerciseSwitch(authEnv(), user, await signIn(user.email), { tenantID, agentID })
+})
+
+it("accepts an email-bound workspace invitation without Slack and fences role changes", async () => {
+  async function actor(email: string) {
+    const user = await signUp(email)
+    const { tenantID, agentID } = await provisionTenant(user.userID, null)
+    await ensureSessionBinding(authEnv(), { id: user.sessionID, userId: user.userID })
+    return { user, target: { tenantID, agentID } }
+  }
+  await exerciseTeam(authEnv(), await actor("owner@team.invalid"), await actor("member@team.invalid"))
 })

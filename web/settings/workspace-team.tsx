@@ -73,7 +73,7 @@ function InviteForm({ team, disabled, onDirtyChange, send }: Props & { team: Wor
       if (draft.email.trim() && !disabled) send(draft)
     }}>
       <h3>Invite someone to {team.workspaceName}</h3>
-      <p>Members can use Work and view usage. Admins can also change agent settings, manage Slack access and invite or remove members.</p>
+      <p>Invite trusted collaborators only. Members can use Work, view history and usage, and run code that can access runtime credentials on every agent in this workspace. Admins can also change agent settings, manage Slack access and invite or remove members.</p>
       <div className="team-invite-fields">
         <Field>
           <FieldLabel htmlFor="team-email">Invitee email</FieldLabel>

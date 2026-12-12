@@ -1,3 +1,4 @@
+import { slackAccess } from "../slack-access"
 import { createKeyValueVaultStore } from "@chester-hill-solutions/vault/core"
 import { z } from "zod"
 import { workspaceStatusToken } from "../agent-tool-token"
@@ -123,6 +124,7 @@ export class ConversationWorkspaceAccess {
   }
 
   private async readSaved(target: AccessTarget): Promise<SavedWorkspaceStatus> {
+    if (!await this.stillAssigned(target.requester)) return { kind: "unavailable" }
     const owner = workspaceCredentialOwner(this.options.env, this.options.key(), target.requester)
     try {
       const stub = await workspaceCredentialStub(this.options.env, owner)
@@ -159,7 +161,7 @@ export class ConversationWorkspaceAccess {
 
   private async postPrompt(row: AccessRequest) {
     const key = this.options.key()
-    if (!key) return
+    if (!key || !await this.stillAssigned(row.requester)) return
     const claimed = await this.storage.transaction(async txn => {
       const current = await txn.get<AccessRequest>(REQUEST)
       if (current?.resumeID !== row.resumeID || current.outcome || current.prompt?.posted || (current.prompt?.pendingUntil ?? 0) > Date.now()) return false
@@ -207,7 +209,7 @@ export class ConversationWorkspaceAccess {
   private async submit(input: z.infer<typeof submitInput>): Promise<Response> {
     const [hash, row, state] = await Promise.all([sha256Hex(input.capability), this.storage.get<AccessRequest>(REQUEST), this.options.store.get()])
     if (!activeRequest(state, row) || row.turnID !== input.turnID || !hasLiveLink(row, input.origin, hash)) return CLOSED()
-    if (!this.stillConfigured(row)) return CLOSED()
+    if (!this.stillConfigured(row) || !await this.stillAssigned(row.requester)) return CLOSED()
     this.options.waitUntil(privateSlackReply(this.options.env.SLACK_BOT_TOKEN, row.requester,
       "I received your API key through the secure form and am verifying workspace access.",
       row.requester.thread).catch(() => logEvent("workspace_access.submission_receipt_failed")))
@@ -281,7 +283,8 @@ export class ConversationWorkspaceAccess {
       ? reply({ remembered: true }) : reply({ error: "The workspace vault is unavailable." }, 503)
   }
 
-  private async stillAssigned({ team, channel }: SlackAccessRequester): Promise<boolean> {
+  private async stillAssigned({ team, channel, user }: SlackAccessRequester): Promise<boolean> {
+    if (await slackAccess(this.options.env, { team, channel, user }, this.options.key(), "link") !== "allowed") return false
     return channelOwnsConversation(this.options.env, team, channel, this.options.key())
   }
 
@@ -297,7 +300,7 @@ export class ConversationWorkspaceAccess {
       return { ...observed, settled: isSettled(observed.messages, row.resumeID),
         reply: latestAssistantReply(observed.messages, row.resumeID), failure: turnFailure(observed.messages, row.resumeID, state.runStartedAt) }
     }
-    await this.continueWhenReady(row, access?.status)
+    if (!await this.continueWhenReady(row, access?.status)) return observed
     return { ...observed, settled: false, failure: undefined, reply: "" }
   }
 
@@ -322,10 +325,12 @@ export class ConversationWorkspaceAccess {
   private async continueWhenReady(row: AccessRequest, status?: ReadStatus) {
     if (!row.outcome && row.expiresAt > Date.now()) {
       if (!row.prompt?.posted) await this.postPrompt(row).catch(() => {})
-      return
+      return true
     }
+    if (!await this.stillAssigned(row.requester)) return false
     const outcome = row.outcome ?? await this.expire(row)
     if (outcome) await this.resume(row, outcome, status)
+    return true
   }
 
   private async resume(row: AccessRequest, outcome: NonNullable<AccessRequest["outcome"]>, status?: ReadStatus) {

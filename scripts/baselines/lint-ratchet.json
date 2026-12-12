@@ -292,7 +292,6 @@
       "tests/vault.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "tests/workspace-check-snapshot.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "tests/workspace-check-snapshot.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
-      "web/settings.tsx:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "web/ui-kit.tsx:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "web/workspace.tsx:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "workspace-preflight.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",

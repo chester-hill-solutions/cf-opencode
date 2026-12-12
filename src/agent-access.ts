@@ -71,14 +71,27 @@ async function resolve(env: AccessEnv, actor: AuthActor, purpose: Purpose, targe
     currentGrant(env, home, choice, purpose),
     purpose === "home" ? [] : teamOptions({ SETTINGS: env.SETTINGS, TENANCY: env.TENANCY }, home.userID, selector),
   ])
+  return scopeOptions({ grant, options, choice, personal, target })
+}
+
+type TeamOptions = Awaited<ReturnType<typeof teamOptions>>
+type GrantOption = Awaited<ReturnType<typeof currentGrant>>
+function distinctGrant(grant: GrantOption, teams: TeamOptions) {
+  return grant && !teams.some(item => matches(item, DEFAULT_AGENT)) ? grant : undefined
+}
+function scopeOptions({ grant, options, choice, personal, target }: {
+  grant: GrantOption; options: TeamOptions; choice: AgentChoice; personal: AgentOption; target?: AgentRef
+}) {
+  const { agentScope } = choice
   const agents: AgentOption[] = [personal]
-  if (grant) agents.push({ ...DEFAULT_AGENT, role: "legacy", name: grant.name, personal: false, slack: true })
-  const teams = options.filter(option => !agents.some(item => matches(item, option)))
+  const teams = options.filter(option => !matches(personal, option))
   for (const { selector: _selector, ...option } of teams) agents.push(option)
+  const legacy = distinctGrant(grant, teams)
+  if (legacy) agents.push({ ...DEFAULT_AGENT, role: "legacy", name: legacy.name, personal: false, slack: true })
   const member = teams.find(option => option.selector === choice.grantRevision)
-  const active = member ? { tenantID: member.tenantID, agentID: member.agentID } : activeAgent(personal, choice, grant?.revision)
+  const active = member ? { tenantID: member.tenantID, agentID: member.agentID } : activeAgent(personal, choice, legacy?.revision)
   const next = target && teams.find(option => matches(option, target))
-  return { active, agents, agentScope, role: member?.role, grantRevision: next?.selector ?? grant?.revision }
+  return { active, agents, agentScope, role: member?.role, grantRevision: next?.selector ?? legacy?.revision }
 }
 
 /** The login remains bound to its personal agent for revocation, even while using a grant. */
