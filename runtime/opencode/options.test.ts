@@ -1,7 +1,8 @@
+import { Host } from "@opencode/plugin/host"
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { runtimePaths, serverOptions, type RuntimeEnvironment } from "./options.ts"
 
 const base: RuntimeEnvironment = {
@@ -19,8 +20,8 @@ describe("agent capability plugin", () => {
   test("loads only when the scoped tool token is present", () => {
     const enabled: RuntimeEnvironment = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake", ABOITEAU_TOOL_TOKEN: "scoped" }
     const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
-    expect(content).toContain("agent-capabilities/server.ts")
-    expect(enabled.OPENCODE_CONFIG_CONTENT).toContain("agent-capabilities/server.ts")
+    expect(content).toContain("agent-capabilities")
+    expect(enabled.OPENCODE_CONFIG_CONTENT).toContain("agent-capabilities")
     expect(content).not.toContain("CONTROL_TOKEN")
     const missing = { ...base, ABOITEAU_ORIGIN: "https://aboiteau.example", ABOITEAU_CONVERSATION: "ticket-intake" }
     expect(serverOptions(missing, runtimePaths(missing), "2.2.5").config?.content).toBeUndefined()
@@ -32,7 +33,7 @@ describe("secret request plugin", () => {
     const key = "a".repeat(64)
     const enabled: RuntimeEnvironment = { ...base, SECRET_INTAKE: "1", VAULT_MASTER_KEY: key }
     const content = serverOptions(enabled, runtimePaths(enabled), "2.2.5").config?.content
-    expect(content).toContain("secret-request/server.ts")
+    expect(content).toContain("secret-request")
     const noKey: RuntimeEnvironment = { ...base, SECRET_INTAKE: "1" }
     expect(serverOptions(noKey, runtimePaths(noKey), "2.2.5").config?.content).toBeUndefined()
     const notOptedIn: RuntimeEnvironment = { ...base, VAULT_MASTER_KEY: key }
@@ -113,7 +114,7 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
   })
 
-  test("points configured plugins at importable server files", () => {
+  test("resolves configured plugin directories through the pinned plugin host", () => {
     const env: RuntimeEnvironment = {
       ...base,
       WORKSPACE: "/workspace",
@@ -125,11 +126,11 @@ describe("evented runtime options", () => {
       HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
     }
     const content = JSON.parse(serverOptions(env, runtimePaths(env), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }
-    expect(content.plugins).toHaveLength(2)
-    expect(content.plugins?.[0]?.endsWith("repository-inspection/server.ts")).toBe(true)
-    expect(content.plugins?.[1]?.endsWith("harness-feedback/server.ts")).toBe(true)
-    // A directory fails to import and silently empties the provider catalogue.
-    for (const plugin of content.plugins ?? []) expect(statSync(plugin).isFile()).toBe(true)
+    expect(content.plugins?.map(directory => basename(directory))).toEqual(["repository-inspection", "startup", "harness-feedback"])
+    for (const directory of content.plugins ?? []) {
+      expect(statSync(directory).isDirectory()).toBe(true)
+      expect(Host.resolve({ directory }).server).toEndWith("/server.ts")
+    }
   })
 
   test("bundles the crab browser plugin only when a browser binary is configured", () => {
@@ -140,14 +141,14 @@ describe("evented runtime options", () => {
     }
     const plugins = (value: RuntimeEnvironment) =>
       (JSON.parse(serverOptions(value, runtimePaths(value), "2.2.5").config?.content ?? "{}") as { plugins?: string[] }).plugins ?? []
-    expect(plugins(env)).toHaveLength(1)
+    expect(plugins(env)).toHaveLength(2)
     const browser = plugins({
       ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}',
       CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
     })
-    expect(browser).toHaveLength(2)
-    expect(browser[1]?.endsWith("crab-browser/server.ts")).toBe(true)
-    expect(statSync(browser[1] ?? "").isFile()).toBe(true)
+    expect(browser).toHaveLength(3)
+    expect(browser[2]?.endsWith("crab-browser")).toBe(true)
+    expect(statSync(browser[2] ?? "").isDirectory()).toBe(true)
   })
 
   test("keeps the feedback investigator free of the browser plugin", () => {

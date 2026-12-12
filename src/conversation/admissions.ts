@@ -16,6 +16,11 @@ import type { WorkOrder } from "../work-order"
 
 const POLL_MS = 2000
 
+function queuedSource(queued: QueuedMessage) {
+  if (queued.automation) return "automation"
+  return queued.source === "slack" ? "slack" : "http"
+}
+
 /** Everything one queued admission can answer with, including turn identity. */
 export type QueueAdmissionOutcome =
   | (Extract<QueueEnqueueResult, { kind: "enqueued" }> & { duplicate?: boolean; turn?: TurnRecord })
@@ -110,7 +115,7 @@ export interface ConversationAdmissionsOptions {
     pendingMaintenance?(): Promise<boolean>
   }
   jobs(storage: KeyValueStorage): AdmissionJobs
-  prompt(sessionID: string, text: string, operationID: string): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string, source: import("./startup-context").StartupSource): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
@@ -649,7 +654,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text, reservation.reservationID)
+      await this.options.prompt(sessionID, queued.text, reservation.reservationID, queuedSource(queued))
     } catch (error) {
       this.admitting = false
       await this.recordAccepted(baseline, "ambiguous")

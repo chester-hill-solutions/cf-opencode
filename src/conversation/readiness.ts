@@ -1,3 +1,4 @@
+import { StartupContext } from "./startup-context"
 import { makeClient, portFetch, type ContainerPort } from "../opencode"
 import type { CredentialEntry } from "@opencode/client"
 import type { Env } from "../env"
@@ -106,6 +107,7 @@ function sourceRestoreFailureDetail(proof: SourceRestoreResult): Pick<SourceRest
 
 /** Container configuration, archive restore, accounting proof, and onboarding sync. */
 export class ConversationReadiness {
+  readonly startup = new StartupContext()
   private providerSyncAt?: number
 
   constructor(private readonly options: ConversationReadinessOptions) {}
@@ -248,6 +250,7 @@ export class ConversationReadiness {
     const changed = await internetChanged(key, settings, this.options.platform)
     if (changed && upgrading) throw new Error("Internet policy changed during upgrade. Restart the workspace before resuming.")
     const versionChanged = changed || (state.settingsVersion !== undefined && state.settingsVersion !== settings.version)
+    this.startup.observe(key, settings, state, !versionChanged)
     return { busy: this.busy(key, state, changed), versionChanged }
   }
 
