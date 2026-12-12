@@ -24,6 +24,10 @@ bun --no-env-file scripts/objective-pilot.ts --html > /tmp/aboiteau-review.html
 Open the saved file to inspect both receipts, the rejected checks and the
 exact combined revision. The report is read-only and works offline.
 
+To keep a receipt across client sessions, use the [local CLI and stdio MCP
+adapter](objective-client.md). It supports checking progress and stopping the
+run from a second authorized client.
+
 ## Connect a harness
 
 Ask the operator for the trusted deployment origin, run ID, repository,

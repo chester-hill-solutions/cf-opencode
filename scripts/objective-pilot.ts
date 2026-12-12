@@ -10,7 +10,8 @@ import { runLocalWorker } from "../integrations/harness/objective-witness"
 import { renderObjectiveReview } from "./objective-review"
 
 /** A self-contained local exercise. No user-supplied URL, grant, source repository or test command. */
-export async function runObjectivePilot(): Promise<PilotReceipt> {
+export async function runObjectivePilot(signal?: AbortSignal): Promise<PilotReceipt> {
+  signal?.throwIfAborted()
   const scratch = await mkdtemp(join(tmpdir(), "aboiteau-objective-"))
   try {
     const source = join(scratch, "source")
@@ -18,8 +19,11 @@ export async function runObjectivePilot(): Promise<PilotReceipt> {
     if (checkerSHA256 !== objective.checkerSHA256) throw new Error("Independent checker no longer matches the approved plan.")
     const baseCommit = await seed(source)
     if (baseCommit !== pilot.expectedBaseCommit) throw new Error("The starting revision differs from the frozen fixture.")
+    signal?.throwIfAborted()
     const witness = await runLocalWorker(scratch)
+    signal?.throwIfAborted()
     const result = await compose({ scratch, source, checkerSHA256, witness })
+    signal?.throwIfAborted()
     return {
       kind: "local-objective-pilot", runID: pilot.runID, repository: pilot.repository, baseCommit, goal,
       ...result, recovered: witness.recovered, coordination: witness.coordination,
