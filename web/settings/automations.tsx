@@ -2,6 +2,7 @@ import { useState } from "react"
 import { Button, Field, FieldLabel, Input, NativeSelect } from "@aboiteau/ui"
 import { sameBinding, scopeKey } from "../shared/agent-scope"
 import { useSession, type BrowserAgent } from "../shared/session"
+import { describeTiming } from "../workspace/schedule-pattern"
 import { dateTime } from "../workspace/work-data"
 import { executionLabel, ScheduleSummary } from "../workspace/automation-settings"
 import { sourceLink, type Schedule } from "./automation-data"
@@ -35,7 +36,7 @@ function SourceChooser({ actions, keys, disabled }: Controls & { keys: string[] 
             onChange={event => setKey(event.target.value)} />
         </Field>
       )}
-      <p className="agent-automation-meta">Each persistent conversation can have one daily schedule. Checking won’t start a run.</p>
+      <p className="agent-automation-meta">Each persistent conversation can have one automation. Checking won’t start a run.</p>
       <div className="agent-automation-actions">
         <Button type="submit" isDisabled={disabled || !conversation} pending={actions.action === "lookup"} pendingLabel="Checking…">
           Check conversation
@@ -91,7 +92,7 @@ function ScheduleRow(props: Row) {
     <li className="agent-automation-row">
       <strong>{rule.task}</strong>
       <ScheduleSummary rule={rule} nextRun={nextRun} />
-      <p>Daily at {rule.localTime} · {rule.timeZone}{slackDelivery && " · Results sent to Slack"}</p>
+      <p>{describeTiming(rule)} · {rule.timeZone}{slackDelivery && " · Results sent to Slack"}</p>
       <p className="agent-automation-meta">
         {latest ? <>Last run · {dateTime(latest.at)} · {executionLabel(latest) ?? latest.status}</> : "No runs recorded yet."}
       </p>
@@ -115,7 +116,7 @@ function ScheduleList({ actions, disabled }: Controls) {
   return (
     <>
       {index.partial && <p role="status">Some conversations couldn’t be checked. Refresh automations to retry.</p>}
-      {!index.items.length && !index.partial && <p>No daily schedules found for this agent.</p>}
+      {!index.items.length && !index.partial && <p>No automations found for this agent.</p>}
       <p className="agent-automation-meta">
         {index.legacy && "Schedules created before indexing began may be missing. Find one with its exact conversation key. "}Run now uses the saved task, even when paused.
       </p>
@@ -152,7 +153,7 @@ function AutomationPanel({ agent, scope, disabled, onDirtyChange }: Props & { ag
         <h3>Automations</h3>
         <ManagementActions actions={actions} disabled={blocked} />
       </div>
-      {!index && <p className="agent-automation-meta">View and schedule daily tasks for this agent’s Work conversations.</p>}
+      {!index && <p className="agent-automation-meta">View and schedule tasks for this agent’s Work conversations.</p>}
       {index && !agent.personal && <p>Schedule changes affect everyone who uses this agent.</p>}
       {error && <p role="alert">{error}</p>}
       <p role="status" aria-atomic="true" className="agent-automation-notice">{action ? "Working…" : notice}</p>

@@ -3,7 +3,7 @@ import type { AutomationScope } from "./conversation-state"
 import type { SlackAutomationDestination } from "./slack-automation-destination-contract"
 import type { TurnState } from "./turns"
 
-export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy">
+export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy"> & { cron?: string | null; scheduleEnabled?: boolean }
 
 export interface AutomationUpdate extends AutomationDraft {
   expectedRevision: number | null
@@ -17,7 +17,7 @@ export interface AutomationUpdate extends AutomationDraft {
 
 export interface AutomationRun {
   runID: string
-  trigger: "scheduled" | "manual"
+  trigger: "scheduled" | "manual" | "webhook"
   ruleID: string
   ruleRevision: number
   localDate: string | null
@@ -41,4 +41,12 @@ export interface AutomationStatus {
   runs: AutomationRun[]
   slackDestination?: SlackAutomationDestination
   slackDelivery: boolean
+}
+
+export interface AutomationWebhook {
+  version: string
+  path: string
+  enabled: boolean
+  event: string
+  fields: string[]
 }

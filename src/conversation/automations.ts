@@ -1,9 +1,10 @@
+import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
 import { z } from "zod"
 import { pinAutomationSource } from "../automation-index"
 import type { Env } from "../env"
 import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest,
   type TurnRecord, type TurnState } from "../turns"
-import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
+import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
 import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
 import type { AutomationRun, AutomationStatus } from "../workspace-automation"
@@ -68,19 +69,6 @@ interface AutomationOptions {
 }
 
 const uuidSchema = z.string().uuid()
-const saveSchema = z.strictObject({
-  expectedRevision: z.number().int().positive().nullable(),
-  expectedRuleID: uuidSchema.nullable().optional(),
-  expectedProfileID: z.string().min(1),
-  expectedBindingID: z.string().min(1).nullable(),
-  task: z.string().trim().min(1),
-  localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
-  timeZone: z.string().min(1),
-  enabled: z.boolean(),
-  missedRunPolicy: z.enum(["skip", "catch-up-once"]).optional(),
-  slackDelivery: z.boolean().optional(),
-  expectedSlackDestinationURL: z.string().max(512).nullable().optional(),
-})
 const ruleFence = z.strictObject({ expectedRuleID: uuidSchema, expectedRevision: z.number().int().positive() })
 const runSchema = z.union([ruleFence.extend({ requestID: uuidSchema }), z.strictObject({ requestID: uuidSchema })])
 type RuleFence = z.infer<typeof ruleFence>
@@ -89,9 +77,12 @@ function matchesRule(rule: DailyScheduleRule, expected: RuleFence) {
   return rule.ruleID === expected.expectedRuleID && rule.revision === expected.expectedRevision
 }
 
-function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
-const previewSchema = z.strictObject({ localTime: saveSchema.shape.localTime, timeZone: saveSchema.shape.timeZone })
+function staleSchedule(rule: DailyScheduleRule | undefined, input: z.infer<typeof saveSchema>) {
+  if (rule?.schemaVersion === 2 && (input.cron === undefined || input.scheduleEnabled === undefined)) return true
+  return input.expectedRuleID !== undefined && input.expectedRuleID !== (rule?.ruleID ?? null)
+}
 
+function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
 export function isAutomationRead(method: string, path: string): boolean {
   return (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
@@ -147,29 +138,6 @@ function blockPending(run: RunReceipt): RunReceipt {
   return run.slackDelivery === "pending" ? { ...run, slackDelivery: "blocked", slackDeliveryReason: "scope_changed" } : run
 }
 
-function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | undefined, now: number, destinationURL: string | null): DailyScheduleRule {
-  const unchanged = prior !== undefined && savedSettings(input, destinationURL) === JSON.stringify([
-    prior.scope.profileID, prior.scope.bindingID, prior.rule.task, prior.rule.localTime, prior.rule.timeZone,
-    prior.rule.enabled, prior.rule.missedRunPolicy, prior.slackDestination?.url ?? null,
-  ])
-  return parseDailyScheduleRule({
-    schemaVersion: 1,
-    ruleID: prior?.rule.ruleID ?? crypto.randomUUID(),
-    revision: prior ? prior.rule.revision + (unchanged ? 0 : 1) : 1,
-    effectiveAt: unchanged ? prior.rule.effectiveAt : now,
-    task: input.task,
-    localTime: input.localTime,
-    timeZone: input.timeZone,
-    enabled: input.enabled,
-    missedRunPolicy: input.missedRunPolicy ?? "skip",
-  })
-}
-
-function savedSettings(input: z.infer<typeof saveSchema>, destinationURL: string | null): string {
-  return JSON.stringify([input.expectedProfileID, input.expectedBindingID, input.task, input.localTime,
-    input.timeZone, input.enabled, input.missedRunPolicy ?? "skip", destinationURL])
-}
-
 function nextOccurrence(stored: StoredAutomation, now: number): AutomationStatus["nextRun"] {
   if (!stored.rule.enabled) return null
   const plan = planDailySchedule(stored.rule, { now, processedThrough: stored.processedThrough })
@@ -199,6 +167,10 @@ function projectedTurnStates(state: ConversationState): ReadonlyMap<string, Turn
     activeReservationID: state.budgetReservation?.reservationID,
     ...(completion?.turnID === turn.id ? { completion: { at: completion.at, outcome: completion.outcome } } : {}),
   }).state]))
+}
+
+function deliveryFull(stored: StoredAutomation) {
+  return !!stored.slackDestination && stored.runs.filter(item => item.slackDelivery === "pending").length >= RECEIPT_LIMIT
 }
 
 function pendingDelivery(run: RunReceipt, stored: StoredAutomation): RunReceipt {
@@ -315,15 +287,13 @@ export class ConversationAutomations {
   private async preview(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
     const input = previewSchema.safeParse(await request.json().catch(() => null))
-    if (!input.success) return response({ error: "Enter a daily time and an IANA time zone." }, 400)
+    if (!input.success) return response({ error: "Choose at least one day, a local time and an IANA time zone." }, 400)
     const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
     const now = this.now()
     try {
-      const plan = planDailySchedule({ schemaVersion: 1, ruleID: "preview", revision: 1, task: "Preview", enabled: true,
-        effectiveAt: now, ...input.data }, { now, processedThrough: stored?.processedThrough })
-      return response({ nextRun: plan.next })
+      return response(previewRuns(input.data, now, stored?.processedThrough))
     } catch {
-      return response({ error: "Enter a valid IANA time zone, such as America/Toronto." }, 400)
+      return response({ error: "Check the cron expression and time zone. Choose a time that can occur." }, 400)
     }
   }
 
@@ -620,7 +590,8 @@ export class ConversationAutomations {
   private saveFenceError(input: z.infer<typeof saveSchema>, currentScope: AutomationScope, prior: StoredAutomation | undefined): Response | undefined {
     const expected: AutomationScope = { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }
     if (!sameAutomationScope(expected, currentScope)) return response({ error: "The active workspace scope changed." }, 409)
-    if (input.expectedRuleID !== undefined && input.expectedRuleID !== (prior?.rule.ruleID ?? null)) return staleRule()
+    // A legacy editor cannot accidentally restore daily scheduling.
+    if (staleSchedule(prior?.rule, input)) return staleRule()
     if ((prior?.rule.revision ?? null) !== input.expectedRevision) return response({ error: "The automation revision is stale." }, 409)
     return undefined
   }
@@ -661,7 +632,7 @@ export class ConversationAutomations {
       const prior = stored.runs.find((run) => run.trigger === "manual" && run.requestID === requestID)
       if (prior) return response({ run: publicRun(prior) })
       if (expected ? !matchesRule(stored.rule, expected) : await txn.get(REMOVED_RULE)) return staleRule()
-      if (stored.slackDestination && stored.runs.filter(item => item.slackDelivery === "pending").length >= RECEIPT_LIMIT) {
+      if (deliveryFull(stored)) {
         return response({ error: "Wait for pending Slack deliveries before starting another run." }, 409)
       }
       const run = await this.manualReceipt(stored, requestID)
@@ -721,12 +692,12 @@ export class ConversationAutomations {
     if (!plan.due) { await this.arm(stored, plan.next?.dueAt); return }
     const occurrence = plan.due
     const receipt = await this.occurrenceReceipt(stored, occurrence, now)
-    stored.processedThrough = occurrence.localDate
+    stored.processedThrough = occurrenceCursor(stored.rule, occurrence)
     stored.runs = await bounded([...stored.runs, receipt], this.options)
     await txn.put(STORAGE_KEY, stored)
     await this.scheduleReceiptDelivery(receipt, now)
-    const after = planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough })
-    await this.arm(stored, after.next?.dueAt)
+    // A short cron can cross its next minute while admission is in progress.
+    await this.arm(stored)
   }
 
   private async occurrenceReceipt(
@@ -734,6 +705,10 @@ export class ConversationAutomations {
     occurrence: NonNullable<ReturnType<typeof planDailySchedule>["due"]>,
     now: number,
   ): Promise<RunReceipt> {
+    if (deliveryFull(stored)) {
+      return { runID: crypto.randomUUID(), trigger: "scheduled", ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
+        localDate: occurrence.localDate, dueAt: occurrence.dueAt, at: now, status: "blocked", reason: "queue_full" }
+    }
     if (!sameAutomationScope(stored.scope, await this.options.scope())) {
       return this.scheduledReceipt({ stored, localDate: occurrence.localDate, dueAt: occurrence.dueAt,
         at: now, status: "blocked", reason: "scope_changed" })

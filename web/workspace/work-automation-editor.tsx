@@ -1,5 +1,7 @@
 import { useId, useRef, useState, type FormEvent } from "react"
-import { Button, Field, FieldLabel, Input, Textarea } from "@aboiteau/ui"
+import { Button, Field, FieldLabel, Textarea } from "@aboiteau/ui"
+import { ScheduleFields } from "./schedule-fields"
+import { describeTiming } from "./schedule-pattern"
 import type { AutomationDraft } from "../../src/workspace-automation"
 
 type InvalidField = "task" | "zone"
@@ -43,47 +45,8 @@ function MissedRunPolicyField({
         <input id={`${id}-catch-up`} type="radio" name={`${id}-missedRunPolicy`} value="catch-up-once" checked={value === "catch-up-once"} onChange={() => onChange("catch-up-once")} />
         <label htmlFor={`${id}-catch-up`}>Catch up once</label>
       </div>
-      <p id={`${id}-hint`} className="connection-note">Catch up once runs the latest missed occurrence.</p>
+      <p id={`${id}-hint`} className="connection-note">After five minutes, catch up once runs only the latest missed occurrence.</p>
     </fieldset>
-  )
-}
-
-function TaskAndTimingFields({
-  id,
-  draft,
-  taskRef,
-  zoneRef,
-  invalid,
-  onChange,
-}: {
-  id: string
-  draft: AutomationDraft
-  taskRef: React.RefObject<HTMLTextAreaElement | null>
-  zoneRef: React.RefObject<HTMLInputElement | null>
-  invalid: InvalidField | null
-  onChange<K extends keyof AutomationDraft>(key: K, value: AutomationDraft[K]): void
-}) {
-  return (
-    <>
-      <Field>
-        <FieldLabel htmlFor={`${id}-task`}>Task (required)</FieldLabel>
-        <Textarea ref={taskRef} id={`${id}-task`} name="task" value={draft.task} required aria-invalid={invalid === "task" || undefined}
-          aria-describedby={invalid === "task" ? `${id}-error` : undefined} onChange={(event) => onChange("task", event.target.value)} />
-      </Field>
-      <div className="automation-timing">
-        <Field>
-          <FieldLabel htmlFor={`${id}-time`}>Local time (required)</FieldLabel>
-          <Input id={`${id}-time`} name="localTime" type="time" value={draft.localTime} required onChange={(event) => onChange("localTime", event.target.value)} />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor={`${id}-zone`}>IANA time zone (required)</FieldLabel>
-          <Input ref={zoneRef} id={`${id}-zone`} name="timeZone" type="text" value={draft.timeZone} autoCapitalize="none" spellCheck={false}
-            aria-invalid={invalid === "zone" || undefined} aria-describedby={invalid === "zone" ? `${id}-zone-hint ${id}-error` : `${id}-zone-hint`}
-            required onChange={(event) => onChange("timeZone", event.target.value)} />
-          <p id={`${id}-zone-hint`} className="connection-note">For example, America/Toronto.</p>
-        </Field>
-      </div>
-    </>
   )
 }
 
@@ -103,6 +66,7 @@ export function WorkAutomationEditor({
   const zoneRef = useRef<HTMLInputElement>(null)
   const [invalid, setInvalid] = useState<InvalidField | null>(null)
   const locked = disabled || saving
+  const invalidTiming = !describeTiming(draft)
 
   function update<K extends keyof AutomationDraft>(key: K, value: AutomationDraft[K]) {
     setInvalid(null)
@@ -111,6 +75,7 @@ export function WorkAutomationEditor({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (invalidTiming || locked) return
     if (!draft.task.trim()) {
       setInvalid("task")
       taskRef.current?.focus()
@@ -129,10 +94,16 @@ export function WorkAutomationEditor({
   }
 
   return (
-    <form className="work-composer" aria-label="Daily schedule settings" onSubmit={submit}>
+    <form className="work-composer" aria-label="Automation settings" onSubmit={submit}>
       <fieldset className="settings-fieldset" disabled={locked}>
         <legend className="sr-only">Schedule settings</legend>
-        <TaskAndTimingFields id={id} draft={draft} taskRef={taskRef} zoneRef={zoneRef} invalid={invalid} onChange={update} />
+        <Field>
+          <FieldLabel htmlFor={id + "-task"}>Task (required)</FieldLabel>
+          <Textarea ref={taskRef} id={id + "-task"} name="task" value={draft.task} required aria-invalid={invalid === "task" || undefined}
+            aria-describedby={invalid === "task" ? id + "-error" : undefined} onChange={event => update("task", event.target.value)} />
+        </Field>
+        <ScheduleFields draft={draft} id={id} zoneRef={zoneRef} invalidZone={invalid === "zone"}
+          disabled={locked} onChange={next => { setInvalid(null); onChange(next) }} />
         <MissedRunPolicyField
           id={`${id}-policy`}
           value={draft.missedRunPolicy}
@@ -142,11 +113,11 @@ export function WorkAutomationEditor({
       </fieldset>
       {invalid && <p id={`${id}-error`} className="field-error" role="alert">{fieldErrors[invalid]}</p>}
       <div className="work-actions">
-        <Button type="submit" pending={saving} pendingLabel="Saving…" isDisabled={locked}>
-          {isNew ? "Save and enable" : "Save schedule"}
+        <Button type="submit" pending={saving} pendingLabel="Saving…" isDisabled={locked || invalidTiming}>
+          {isNew ? (draft.scheduleEnabled === false ? "Save automation" : "Save and enable") : "Save schedule"}
         </Button>
-        <Button type="button" variant="outline" isDisabled={locked} pending={previewing} pendingLabel="Checking…" onPress={onPreview}>
-          Preview next run
+        <Button type="button" variant="outline" isDisabled={locked || invalidTiming} pending={previewing} pendingLabel="Checking…" onPress={onPreview}>
+          Preview next runs
         </Button>
         {onReset && (
           <Button type="button" variant="outline" isDisabled={locked} onPress={() => { setInvalid(null); onReset() }}>

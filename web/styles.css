@@ -2557,6 +2557,33 @@ html:has(.agent-settings) {
   scroll-margin-block: 6rem;
 }
 
+.automation-frequency,
+.automation-days {
+  display: grid;
+  min-inline-size: 0;
+  margin-block: .5rem;
+  gap: .75rem;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.automation-days {
+  grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr));
+}
+.automation-days legend {
+  font-weight: 600;
+  margin-block-end: .5rem;
+}
+.automation-days label {
+  min-block-size: 2.5rem;
+}
+.automation-frequency select {
+  max-inline-size: 100%;
+}
+.automation-preview ol {
+  padding-inline-start: 1.25rem;
+  list-style: decimal;
+}
+
 /* Slack access and workspace membership share the Settings surface. */
 .slack-access,
 .slack-editor,
