@@ -61,7 +61,12 @@ it("never authorizes from cache, retains fresh data on upstream failure and disc
 it("serializes connect, replace and disconnect with catalogue loads and retains a removal path for missing providers", async () => {
   const { browse, post, runtime, loads } = await fixture()
   const add = { operation: "key", integrationID: "novel", key: "test-key" }
-  const [first, added, second] = await Promise.all([browse(), post(add), browse()])
+  // Concurrent transports may arrive in either order. Only the read after
+  // the acknowledged mutation must observe its new revision.
+  const first = await browse()
+  const [racing, added] = await Promise.all([browse(), post(add)])
+  expect(racing.ok).toBe(true)
+  const second = await browse()
   expect([first.status, added.status, second.status]).toEqual([200, 200, 200])
   expect(loads()).toBe(2)
   expect((await post({ ...add, replace: "cred_1" })).ok).toBe(true)
