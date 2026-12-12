@@ -13,6 +13,7 @@ import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRe
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AutomationBlock, AutomationQueueOwner } from "./automations"
 import type { WorkOrder } from "../work-order"
+import { queuedSource, type StartupSource } from "./startup-context"
 
 const POLL_MS = 2000
 
@@ -110,7 +111,7 @@ export interface ConversationAdmissionsOptions {
     pendingMaintenance?(): Promise<boolean>
   }
   jobs(storage: KeyValueStorage): AdmissionJobs
-  prompt(sessionID: string, text: string, operationID: string): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
@@ -649,7 +650,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text, reservation.reservationID)
+      await this.options.prompt(sessionID, queued.text, reservation.reservationID, queuedSource(queued))
     } catch (error) {
       this.admitting = false
       await this.recordAccepted(baseline, "ambiguous")

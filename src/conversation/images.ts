@@ -58,6 +58,11 @@ function instanceForProfile(profile: string | undefined) {
   }
 }
 
+/** Only forward image selection settings to the runtime image policy. */
+export function imageSettings({ EVENTED_CANARY_KEY, EVENTED_FRESH_CONVERSATIONS, CONTAINER_INSTANCE_PROFILE }: ReturnType<ConversationImagesOptions["env"]>) {
+  return { EVENTED_CANARY_KEY, EVENTED_FRESH_CONVERSATIONS, CONTAINER_INSTANCE_PROFILE }
+}
+
 export interface ConversationImagesOptions {
   storage: DurableObjectStorage
   runtime: ConversationRuntime

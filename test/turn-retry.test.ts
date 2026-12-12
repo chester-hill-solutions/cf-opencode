@@ -79,13 +79,14 @@ function runtimeResponse(
 function fakeContainer(options: {
   beforePrompt: Message[]
   afterPrompt: () => Message[]
-  counters: { prompts: number }
+  counters: { prompts: number; sent?: unknown[] }
 }) {
   let prompted = false
   const runtime = { ...options, prompt: () => { prompted = true } }
   return (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+      if (input instanceof Request && url.pathname.endsWith("/prompt")) options.counters.sent?.push(await input.json())
       const response = port === 4001 ? controlResponse(url) : runtimeResponse(url, prompted, runtime, input)
       return response ?? json({ error: "not found" }, 404)
     },
@@ -123,7 +124,7 @@ describe("turn retries", () => {
   it("resumes the same turn after a retryable failure and settles once", async () => {
     const stub = await prepare("C1:retry-resume")
     const result = await runInDurableObject(stub, async (instance, runtime) => {
-      const counters = { prompts: 0 }
+      const counters = { prompts: 0, sent: [] as unknown[] }
       let messages: Message[] = [user("u0", "start")]
       instance.transport = fakeContainer({ beforePrompt: [user("u0", "start")], afterPrompt: () => messages, counters })
       await admit(instance)
@@ -162,6 +163,8 @@ describe("turn retries", () => {
 
     expect(result.resumed.phase).toBe("running")
     expect(result.resumedPrompts).toBe(2)
+    expect(result.counters.sent[0]).toMatchObject({ metadata: { aboiteau: { source: "http", previous: false } } })
+    expect(result.counters.sent[1]).toMatchObject({ metadata: { aboiteau: { source: "retry", timeoutMinutes: 30 } } })
 
     expect(result.settled.phase).toBe("idle")
     expect(result.settled.budgetReservation).toBeUndefined()
