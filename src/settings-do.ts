@@ -1,3 +1,5 @@
+import { providerKeyStore } from "./provider-channel/keys"
+import { jobPath, providerAlarm, providerJobRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
@@ -75,12 +77,7 @@ export class Settings extends DurableObject<Env> {
     return new WorkspaceCredentialVault(this.env, this.ctx).remember(owner, workspace, key, verifiedAt)
   }
 
-  /**
-   * Serializes request handling. Several routes read the settings record,
-   * validate it, and write it back; without a queue two concurrent saves can
-   * both write the same version and one update is lost. Serializing the whole
-   * fetch also makes lease acquisition and OAuth-state consumption atomic.
-   */
+  /** Serialize read-modify-write routes, including key edits, leases and OAuth consumption. */
   private tail: Promise<unknown> = Promise.resolve()
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -102,11 +99,13 @@ export class Settings extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    await drainSlackIntake(this.ctx.storage, this.env)
+    if (!await providerAlarm(this.ctx.storage, this.env)) await drainSlackIntake(this.ctx.storage, this.env)
   }
 
   private async handle(request: Request): Promise<Response> {
     const url = new URL(request.url)
+    if (url.pathname === jobPath) return providerJobRoute(request, this.ctx, this.env)
+    if (url.pathname.startsWith("/provider-channel/")) return providerKeyStore(request, this.ctx, this.env)
     const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env)
     if (accountingResponse) return accountingResponse
     if (url.pathname === "/slack/canary-thread" && request.method === "POST") return canaryThreadRoute(this.ctx.storage, request)

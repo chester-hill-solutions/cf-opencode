@@ -3,7 +3,7 @@
   "name": "cf-opencode",
   "account_id": "ad5ec479b9a421faa2ed06c3d1c2b23a",
   "main": "src/index.ts",
-  "assets": { "directory": "./public" },
+  "assets": { "directory": "./public", "run_worker_first": ["/v1", "/v1/*"] },
   "build": { "command": "bun run build:ui", "watch_dir": ["web", "packages/ui"] },
   "compatibility_date": "2026-11-05",
   "compatibility_flags": ["nodejs_compat"],

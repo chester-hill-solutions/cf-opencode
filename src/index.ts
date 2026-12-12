@@ -1,5 +1,6 @@
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
+import { providerChannel } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import { annotate, traceId } from "./telemetry"
@@ -59,6 +60,7 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
+    if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) return providerChannel(request, env, url)
     if (url.pathname === "/health") return new Response("ok")
     if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
     if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
