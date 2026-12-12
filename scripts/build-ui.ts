@@ -53,7 +53,7 @@ const pages: Page[] = [
     source: "web/onboarding.html",
     output: "onboarding/index.html",
     title: "Aboiteau · Get started",
-    description: "Choose a model, optionally set a GitHub repository and open your first conversation with Aboiteau.",
+    description: "Connect a provider in Settings, pick your model and start a conversation with Aboiteau.",
     entry: "onboarding",
   },
   { source: "web/settings.html", output: "settings/index.html", title: "Aboiteau · Settings", entry: "settings", robots: true },

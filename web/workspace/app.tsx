@@ -141,7 +141,7 @@ function ConnectedRow({
     <section className="settings-section token-section" aria-labelledby="workspace-connect">
       <div className="section-heading">
         <div>
-          <h2 id="workspace-connect">Account</h2>
+          <h2 id="workspace-connect">Aboiteau account</h2>
           <p>Signed in as {email}.</p>
         </div>
       </div>
@@ -155,6 +155,7 @@ function ConnectedRow({
         <Button variant="outline" onPress={onRefresh} isDisabled={pending}>
           Refresh
         </Button>
+        <LinkButton href="/settings/#providers" variant="outline">Providers &amp; API keys</LinkButton>
         <Button variant="ghost" onPress={onSignOut}>
           Sign out
         </Button>

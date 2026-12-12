@@ -1,10 +1,9 @@
 import { useEffect, useReducer, useRef } from "react"
 import { AGENT_PREFERENCES_PATH, type AgentPreferences } from "../../src/agent-preferences"
-import type { ModelOption } from "../../src/models"
 import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
 import { ApiError, api } from "../shared/api"
 import {
-  DEFAULT_MODEL, initialSettingsState, isDirty, isLoaded, isPending, reduceSettings,
+  initialSettingsState, isDirty, isLoaded, isPending, reduceSettings,
   settingsPresentation, type SettingsDraft, type SettingsError,
 } from "./machine"
 
@@ -23,7 +22,14 @@ function readPreferences(value: AgentPreferences) {
   return value
 }
 
+function isModelError({ details }: ApiError) {
+  return details && typeof details === "object" && "field" in details && details.field === "model"
+}
+
 function requestMessage(error: ApiError, fallback: string) {
+  if (isModelError(error)) {
+    return "Couldn’t verify this model. Refresh models and check your provider connection before saving."
+  }
   switch (error.status) {
     case 401: return "Your session expired. Sign in again."
     case 403: return "We couldn’t verify your agent access. Sign in again or ask your operator to check your account."
@@ -66,7 +72,7 @@ function updateBody(draft: SettingsDraft, saved: AgentPreferences) {
 
 // The shared browser client owns the session cookie and CSRF header.
 const sessionMarker = "session"
-const timeout = () => AbortSignal.timeout(15_000)
+const timeout = (verifyModel = false) => AbortSignal.timeout(verifyModel ? 90_000 : 15_000)
 export function useSettings() {
   const [state, dispatch] = useReducer(reduceSettings, sessionMarker, initialSettingsState)
   const busy = useRef(false)
@@ -82,13 +88,8 @@ export function useSettings() {
     busy.current = true
     dispatch({ type: "load-start" })
     try {
-      const [preferences, catalogue] = await Promise.all([
-        api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { signal: timeout() }).then(readPreferences),
-        api<{ models: ModelOption[]; recommended: string }>("", "/api/models", { signal: timeout() }).catch(() => null),
-      ])
-      const models = Array.isArray(catalogue?.models) ? catalogue.models.filter(model =>
-        model && typeof model.ref === "string" && typeof model.providerID === "string" && typeof model.name === "string") : []
-      dispatch({ type: "load-success", settings: preferences, models, recommended: catalogue?.recommended || DEFAULT_MODEL, token: sessionMarker })
+      const preferences = await api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { signal: timeout() })
+      dispatch({ type: "load-success", settings: readPreferences(preferences), token: sessionMarker })
     } catch (cause) {
       dispatch({ type: "load-failure", error: failure("load", cause) })
     } finally {
@@ -108,7 +109,7 @@ export function useSettings() {
     busy.current = true
     dispatch({ type: "save-start" })
     try {
-      const result = await api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { method: "PUT", body, signal: timeout() })
+      const result = await api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { method: "PUT", body, signal: timeout(saved.model !== draft.model) })
       dispatch({ type: "save-success", settings: readPreferences(result), token: sessionMarker })
     } catch (cause) {
       dispatch({ type: "save-failure", error: failure("save", cause) })
@@ -120,7 +121,7 @@ export function useSettings() {
   /**
    * @effect Read preferences for the session that owns this mounted form.
    * @effect-deps none
-   * @effect-side-effects Fetch the model catalogue and current preferences.
+   * @effect-side-effects Fetch only preferences so a slow provider catalogue cannot block the settings page.
    * @effect-why-not-loader The form mounts after browser session verification.
    */
   useEffect(() => { void load() }, [])

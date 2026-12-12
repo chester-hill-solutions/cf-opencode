@@ -1,3 +1,4 @@
+import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
 import type { AuthActor } from "./auth-session"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
 import { KEY_PATTERN, safeDecode } from "./conversation-key"
@@ -110,7 +111,7 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef): P
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return Response.json({ error: "Send a JSON object up to 4 KiB." }, { status: 400, headers: noStore })
   }
-  return settings.fetch(target, { method: "PUT", body: JSON.stringify(value) })
+  return saveWithLiveModel(env, agent, settings, value)
 }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
@@ -122,6 +123,9 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
     const agent = await verifiedAgent(env, actor)
     if (!agent) return denied()
     if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
+    if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
+      return agentProviderRoute(request, env, agent, actor.sessionID).catch(unavailable)
+    }
     if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
     if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
     return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()

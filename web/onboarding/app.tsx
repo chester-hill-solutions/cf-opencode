@@ -1,36 +1,11 @@
-import { Button, Status } from "@aboiteau/ui"
-import { AgentPage, LoadPreferences, ModelChoice, ReloadChanges, RepositoryChoice, SaveIssue } from "../settings/preferences"
-import { useOnboarding } from "./use-onboarding"
+import { Button } from "@aboiteau/ui"
+import type { SettingsState } from "../settings/use-settings"
 
-function SetupForm({ email }: { email: string }) {
-  const { state, continueSetup } = useOnboarding()
-  if (!state.loaded) return <LoadPreferences state={state} />
+export function SetupAction({ state, editing }: { state: SettingsState; editing: boolean }) {
   return (
-    <form className="settings-section setup-card" onSubmit={event => {
-      event.preventDefault()
-      continueSetup()
-    }}>
-      <div className="section-heading">
-        <div><h2>Conversation defaults</h2><p>{email}</p></div>
-        <Status tone="success">Signed in</Status>
-      </div>
-      <fieldset className="settings-fieldset preference-fields" disabled={state.pending} aria-label="Conversation defaults">
-        <ModelChoice state={state} />
-        <RepositoryChoice state={state} />
-      </fieldset>
-      <div className="preference-actions">
-        <SaveIssue state={state} />
-        {state.error?.conflict ? <ReloadChanges state={state} /> : (
-          <Button type="submit" pending={state.pending} pendingLabel="Saving…">
-            {state.dirty ? "Save and open conversation" : "Open new conversation"} <span aria-hidden="true">→</span>
-          </Button>
-        )}
-        <p>Nothing runs until you send a request. <a href="/settings/#permissions">Review limits and rules</a></p>
-      </div>
-    </form>
+    <Button type="submit" form="settings" pending={state.status === "saving"}
+      pendingLabel="Saving…" isDisabled={state.pending || editing}>
+      {state.dirty ? "Save and open conversation" : "Open new conversation"}
+    </Button>
   )
-}
-
-export function OnboardingApp() {
-  return <AgentPage page="onboarding">{SetupForm}</AgentPage>
 }

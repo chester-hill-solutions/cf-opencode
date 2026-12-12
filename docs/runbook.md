@@ -405,12 +405,12 @@ reply means this literal-path permission check failed; stop and check the contai
 ### Set up a verified agent
 
 After email verification, choose **Continue to Aboiteau** to open
-`/onboarding/`. Keep the current model or choose a catalogue entry, then
+`/settings/?setup=1`. Older `/onboarding/` links redirect there. Keep the current model or choose a live catalogue entry, then
 optionally supply a GitHub repository and base branch. Opening the new
 conversation leaves the request empty. Verify that no work was sent, that
 prior recovery links remain available, and that `/settings/` shows the saved
 defaults. Use `/settings/#permissions` to inspect operator-managed limits and
-rules. The catalogue at `GET /api/models` does not verify provider access.
+rules. The browser uses the agent’s live catalogue. The legacy `GET /api/models` list has no role in selection or validation.
 
 The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
 owner and agent in D1. `GET /api/agent/preferences` returns the editable
@@ -422,7 +422,7 @@ defaults, read-only policy and a version. Send a same-origin, CSRF-protected
 | `expectedVersion` | Version returned by the last read |
 | `workspaceRepo` | Empty string or credential-free `https://github.com/OWNER/REPO` |
 | `workspaceBranch` | Valid base branch such as `main`, retained even with no repository |
-| `model` | Current model or a catalogue reference |
+| `model` | Current model or a live enabled chat model, optionally with `#variant` |
 | `pollSeconds` | Whole number from 2 through 60 |
 | `streaming` | Boolean |
 
@@ -432,6 +432,57 @@ verified owner binding. A 409 preserves the local draft. Copy any edits before
 For 503, check D1, the agent's Settings object and any legacy repository,
 branch or model defaults. Invalid legacy URLs stay out of browser responses.
 Correct them in the affected agent's scope.
+
+### Agent provider connections
+
+Sign in to Aboiteau and open **Settings → Providers & API keys**. Choose a
+native OpenCode provider and add its key, or use the OpenCode account device
+flow. The [native catalogue](https://opencode.ai/docs/providers/#setup)
+supplies the key methods and model list. An OpenCode subscription is optional.
+Only OpenCode device OAuth and key methods requiring no additional form
+answers are supported. Arbitrary URLs, provider packages and command-based
+authentication are unavailable from the browser.
+
+**Trust boundary.** Keys are available to the agent’s workspaces, including
+its delegated work. Use only trusted repositories and collaborators. The
+agent Settings object retains a versioned, encrypted record using
+`VAULT_MASTER_KEY`. A repository running under OpenCode's Linux identity
+can access runtime credentials. Portable state may also include past
+credentials. See the [direct-path check](#verify-direct-path-permission-checks)
+before onboarding a team. Sign-out ends the Aboiteau session. To change a
+provider, use **Replace API key**, **Switch account** or **Disconnect**.
+Disconnect removes the active entry for future use. It cannot recall
+in-flight work or erase historical archives. Revoke credentials at the
+issuer if immediate invalidation is required.
+
+The following routes recheck the verified agent owner on every call.
+Mutations require the same origin and session CSRF token.
+
+| Route under `/api/agent` | Effect |
+|---|---|
+| `GET /integrations` | List supported native methods and this agent’s stored connection IDs and status |
+| `GET /models` | Read chat models and variants from OpenCode's live model API |
+| `POST /integrations/:provider/connect/key` | Save a key, including `replace` with the previous connection ID for replacements |
+| `POST /integrations/opencode/connect/oauth` | Start device login, bound to this session |
+| `POST /integrations/opencode/connect/oauth/:attempt` | Poll with an empty JSON object and accept the verified login |
+| `DELETE /integrations/opencode/connect/oauth/:attempt` | Cancel pending sign-in |
+| `DELETE /integrations/:provider/connections/:id` | Disconnect that exact connection |
+
+The provider runtime uses the agent's container quota. Catalogue reads may
+take a cold start. The runtime releases its slot after requests drain unless
+sign-in is pending. It neither checks out the default repository nor sends a
+prompt. Keep the tab open during sign-in. After interruption or expiry,
+refresh connections and start again if needed. A 409 means another edit
+won. Refresh before replacing it. Changing the model validates it again on
+save. An unavailable catalogue does not prevent keeping the previous model.
+
+At preparation between turns, workspaces reconcile the encrypted selection
+and remove disconnected entries even after restoring an older checkpoint.
+Only the account controller rotates the device grant. Workspaces receive
+an access token without the refresh token. A long turn may outlive its
+access token. Recheck **Settings** and sign in again if authorization
+expires. Shared external `CONTAINER_URL` deployments cannot host this
+agent-isolated flow.
 
 ### Configure provider and GitHub access
 
@@ -468,8 +519,7 @@ The route verifies the token against GitHub (`GET /user`), stores it and the log
 the vault — which also replaces a pre-v2 record that can no longer be decrypted — and never
 returns the token. It is an operator route: it needs the deployment bearer token.
 
-Use the operator proxy under `/api/onboarding/opencode/` for provider
-sign-in. Complete provider OAuth while the onboarding container is warm.
+For legacy operator sign-in only, use `/api/onboarding/opencode/`. Complete provider OAuth while the onboarding container is warm.
 Check `snapshot` in the response to `POST /api/onboarding/finish` before
 relying on an R2 seed. The snapshot contains OpenCode configuration and
 credentials from `/var/lib/aboiteau/state`. Strict mode writes the default

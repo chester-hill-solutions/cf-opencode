@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest"
-import { createExecutionContext, env } from "cloudflare:test"
+import { ProviderFixture } from "./helpers/agent-providers"
+import { providerAccountKey } from "../src/agent-provider-store"
+import { createExecutionContext, env, runInDurableObject } from "cloudflare:test"
 import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 // @ts-expect-error SQL text asset applied by the test harness
 import tenancyMigration from "../migrations/0001_tenancy.sql?raw"
@@ -236,6 +238,9 @@ describe("prepared browser branches", () => {
 async function preferencesClient() {
   const bound = await boundSession()
   const settings = env.SETTINGS.getByName(agentSettingsName(bound))
+  const runtime = new ProviderFixture()
+  const account = providerAccountKey(bound)
+  await runtime.install(account)
   const headers = { cookie: bound.cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, bound.sessionID) }
   const call = (init: RequestInit = {}) => worker.fetch(new Request(ORIGIN + AGENT_PREFERENCES_PATH, {
     headers, ...init,
@@ -243,13 +248,101 @@ async function preferencesClient() {
   const read = async () => (await call()).json<AgentPreferences>()
   const put = (body: unknown) => call({ method: "PUT", body: JSON.stringify(body) })
   const configure = (body: unknown) => settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify(body) })
-  return { bound, settings, call, read, put, configure }
+  const provider = (path: string, body?: object | "delete", sent = headers) => worker.fetch(new Request(ORIGIN + "/api/agent/" + path, {
+    headers: sent, method: body === "delete" ? "DELETE" : body ? "POST" : "GET", body: body && body !== "delete" ? JSON.stringify(body) : undefined,
+  }), authEnv(), createExecutionContext())
+  return { bound, settings, call, read, put, configure, provider, account, runtime, headers }
 }
 
 const preferences = {
   workspaceRepo: "https://github.com/Test/Example.git", workspaceBranch: "release/v2",
   model: "opencode/deepseek-v4-pro", pollSeconds: 8, streaming: false, expectedVersion: 1,
 }
+
+describe("verified agent providers", () => {
+  it("projects the live runtime chat catalogue and checks newly selected models at save time", async () => {
+    const { provider, runtime, put, read } = await preferencesClient()
+    const models = await provider("models")
+    expect(models.headers.get("cache-control")).toContain("no-store")
+    const text = await models.text()
+    expect(text).toContain("novel/v2/model#high")
+    expect(text).not.toMatch(/synthetic-secret|novel\/image/)
+    expect((await put({ ...preferences, model: "novel/disabled" })).status).toBe(400)
+    expect((await put({ ...preferences, model: "novel/v2/model#high" })).status).toBe(200)
+    runtime.offline = true
+    expect((await put({ ...preferences, expectedVersion: 2 })).status).toBe(503)
+    expect((await put({ ...preferences, model: "novel/v2/model#high", expectedVersion: 2, pollSeconds: 7 })).status).toBe(200)
+    expect((await read()).pollSeconds).toBe(7)
+  })
+
+  it("isolates credential writes, handles failed and stale replacements and restores from encrypted storage", async () => {
+    const { provider, runtime, account, settings, headers, configure } = await preferencesClient()
+    const other = await preferencesClient()
+    const path = "integrations/novel/connect/key"
+    const body = { key: "synthetic-secret" }
+    await configure({ workspaceRepo: "https://github.com/test/should-not-clone" })
+    expect((await provider(path, body, { ...headers, "x-csrf-token": "" })).status).toBe(403)
+    expect((await provider(path, { ...body, url: "https://invalid.test" })).status).toBe(400)
+    expect((await provider(path, body)).status).toBe(200)
+    expect(runtime.configured).toMatchObject({ workspaceRepo: "" })
+    expect(runtime.configured).not.toHaveProperty("githubToken")
+    expect((await provider(path, body)).status).toBe(409)
+    expect(await (await provider("integrations")).text()).not.toContain("synthetic-secret")
+    expect(await (await other.provider("integrations")).text()).not.toContain("cred_1")
+    expect(await (await settings.fetch("https://settings/agent-providers")).text()).not.toContain("synthetic-secret")
+    runtime.failKey = true
+    const failed = await provider(path, { ...body, replace: "cred_1" })
+    expect(failed.status).toBe(503)
+    expect(await failed.text()).not.toContain("synthetic-secret")
+    const stub = env.CONVERSATION.getByName(account)
+    expect((await stub.fetch("https://conversation/messages", { method: "POST", body: "{}" })).status).toBe(403)
+    await expect(runInDurableObject(stub, (_, state) => state.abort())).rejects.toThrow(/abort/i)
+    runtime.credentials = []
+    await runtime.install(account)
+    expect(await (await provider("integrations")).text()).toContain("cred_1")
+    expect(runtime.credentials).toMatchObject([{ value: body }])
+    runtime.failKey = false
+    expect((await provider(path, { key: "new-value", replace: "cred_1" })).status).toBe(200)
+    expect((await provider("integrations/novel/connections/cred_1", "delete")).status).toBe(409)
+    expect((await provider("integrations/novel/connections/cred_3", "delete")).status).toBe(200)
+    expect(await (await provider("integrations")).text()).not.toContain("cred_3")
+    expect(runtime.credentials).toEqual([])
+  })
+
+  it("requires owner and CSRF through OAuth, and only replicates current access to an agent runtime", async () => {
+    const { bound, provider, headers, settings } = await preferencesClient()
+    const other = await preferencesClient()
+    const path = "integrations/opencode/connect/oauth"
+    const poll = path + "/att_1"
+    expect((await provider(path, { methodID: "device", answer: { server: "http://localhost" } })).status).toBe(400)
+    expect((await provider(path, { methodID: "device" })).status).toBe(200)
+    expect((await provider(poll, "delete")).status).toBe(200)
+    expect(await (await provider(poll, {})).json()).toEqual({ status: "expired" })
+    expect((await provider(path, { methodID: "device" })).status).toBe(200)
+    expect((await provider(poll, {}, { ...headers, "x-csrf-token": "" })).status).toBe(403)
+    expect(await (await other.provider(poll, {})).json()).toEqual({ status: "expired" })
+    const second = await signIn(bound.email)
+    await ensureSessionBinding(authEnv(), { id: second.sessionID, userId: second.userID })
+    const alternate = { cookie: second.cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, second.sessionID) }
+    expect(await (await provider(poll, {}, alternate)).json()).toEqual({ status: "expired" })
+    expect(await (await provider(poll, {})).json()).toEqual({ status: "complete" })
+    expect(await (await provider("integrations")).text()).not.toMatch(/synthetic-|hidden@test/)
+    expect(await (await settings.fetch("https://settings/get")).json()).toMatchObject({ version: 1 })
+    const work = conversationKey(bound, "work-oauth")
+    const workspace = new ProviderFixture()
+    await workspace.install(work)
+    const open = () => env.CONVERSATION.getByName(work).fetch("https://conversation/onboarding/models")
+    expect((await open()).status).toBe(200)
+    expect(workspace.credentials).toMatchObject([{ value: { access: "synthetic-access", refresh: "", expires: 0 } }])
+    expect(JSON.stringify(workspace.credentials)).not.toMatch(/hidden@test|synthetic-refresh/)
+    expect((await provider("integrations/opencode/connections/cred_login", "delete")).status).toBe(200)
+    expect((await open()).status).toBe(200)
+    expect(workspace.credentials).toEqual([])
+    await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(bound.userID).run()
+    expect((await provider("models")).status).toBe(403)
+    expect((await provider(path, { methodID: "device" })).status).toBe(403)
+  })
+})
 
 describe("browser agent preferences", () => {
   it("saves only the verified agent’s editable defaults and projects a private, credential-free response", async () => {

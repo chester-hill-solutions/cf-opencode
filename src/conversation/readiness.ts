@@ -8,8 +8,9 @@ import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationLease } from "./lease"
 import type { HarnessSettings } from "../settings"
 import { AccountingPolicyError, ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
-import { accountStateKey } from "../tenancy"
-import { seedAgent } from "../vault"
+import { AgentProviderStore, isProviderAccount, providerAccountKey, reconcileProviders, refreshMargin } from "../agent-provider-store"
+import { accountStateKey, parseConversationKey } from "../tenancy"
+import { seedAgent, agentSettingsName } from "../vault"
 import { parseRuntimeUpgradePending, verifyRestoredRuntimeUpgrade, type RuntimeUpgradePending } from "../runtime-upgrade"
 import { logEvent } from "../log"
 import { parseWorkspaceRepositoryBinding, repositoryConflictFrom, parseWorkspaceRepositoryReceipt, WorkspaceRepositoryConflictError } from "../workspace-repository"
@@ -47,7 +48,7 @@ function missingEventPersistence(
 
 type RuntimeContainer = NonNullable<DurableObjectState["container"]>
 type OpenCodeClient = ReturnType<typeof makeClient>
-type ReadinessEnv = Pick<Env,
+type ReadinessEnv = Partial<Pick<Env, "SETTINGS">> & Pick<Env,
   "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
   "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY" | "TENANCY_MODE">
 
@@ -174,9 +175,49 @@ export class ConversationReadiness {
     return durationMs
   }
 
-  async prepare(): Promise<ContainerPort> {
-    const key = this.options.identity.key()
-    if (!key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
+  private async renewAccount(key: string, settings: HarnessSettings) {
+    const agent = parseConversationKey(key)
+    const expires = settings.onboarding.providerExpiresAt
+    if (!agent || !expires || expires > Date.now() + refreshMargin || isProviderAccount(key)) return settings
+    const account = providerAccountKey(agent)
+    const response = await this.options.env().CONVERSATION.getByName(account).fetch("https://conversation/agent-providers", {
+      method: "POST", headers: { "x-conversation-key": account }, body: JSON.stringify({ operation: "refresh" }),
+    })
+    if (!response.ok) throw new Error("Account refresh unavailable")
+    const { revision } = await response.json<{ revision: number }>()
+    if (expires <= Date.now()) this.providerSyncAt = undefined
+    return revision === settings.onboarding.providerRevision ? settings : this.options.configuration.settings()
+  }
+
+  private async providerSettings(key: string) {
+    const account = isProviderAccount(key)
+    const agent = parseConversationKey(key)
+    const defaults = await this.renewAccount(key, await this.options.configuration.settings())
+    const settings = account ? { ...defaults, workspaceRepo: "", version: 1 } : defaults
+    const providerSyncAt = agent ? settings.onboarding.providerRevision : settings.onboarding.opencodeConnectedAt
+    if ((account || (agent && providerSyncAt)) && this.options.env().CONTAINER_URL) throw new Error("agent providers need an isolated container")
+    return { account, settings, providerSyncAt }
+  }
+
+  private async syncProviders(opencode: OpenCodeClient, key: string, providerSyncAt: number) {
+    const agent = parseConversationKey(key)
+    if (agent) {
+      try {
+        const env = this.options.env()
+        if (!env.SETTINGS) throw new Error("agent settings unavailable")
+        const store = new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(agent)), agent, env.VAULT_MASTER_KEY)
+        const snapshot = await store.load()
+        if (snapshot.revision !== providerSyncAt) throw new Error("providers changed during startup")
+        await reconcileProviders(opencode, snapshot)
+      } catch { throw new Error("Agent provider synchronization failed. Check Settings and retry.") }
+    } else await this.syncOnboardingCredentials(opencode)
+  }
+
+  private eventedImage(container: RuntimeContainer | undefined) {
+    return container?.images?.evented
+  }
+
+  private async prepareContainer() {
     const upgradePending = await this.options.upgrade.pending()
     if (upgradePending && !this.options.activity.upgradeResuming()) {
       throw new Error("runtime upgrade is pending; an operator must resume verification before this conversation can run")
@@ -188,11 +229,18 @@ export class ConversationReadiness {
     if (container?.running) this.options.runtime.applyInactivity(container)
     await this.options.images.loadContainerImageVariant(container)
     await this.options.adoptLeaseIfNeeded()
-    if (upgradePending && container?.images?.evented !== upgradePending.targetImage) {
+    const image = this.eventedImage(container)
+    if (upgradePending && image !== upgradePending.targetImage) {
       throw new Error("configured evented image does not match the pending upgrade")
     }
-    const settings = await this.options.configuration.settings()
-    const state = await this.options.store.get()
+    return { container, upgradePending }
+  }
+
+  async prepare(): Promise<ContainerPort> {
+    const key = this.options.identity.key()
+    if (!key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
+    const { container, upgradePending } = await this.prepareContainer()
+    const [{ account, settings, providerSyncAt }, state] = await Promise.all([this.providerSettings(key), this.options.store.get()])
     const repositoryConflict = () => {
       this.options.runtime.pauseServer()
       return new WorkspaceRepositoryConflictError()
@@ -214,8 +262,7 @@ export class ConversationReadiness {
       state.budgetReservation !== undefined ||
       state.phase === "running" ||
       state.phase === "settling"
-    const providerSyncAt = settings.onboarding.opencodeConnectedAt
-    const providerSyncEligible = Boolean(providerSyncAt && key && key !== ONBOARDING_KEY)
+    const providerSyncEligible = Boolean(providerSyncAt && key !== ONBOARDING_KEY && !account)
     if (!providerSyncEligible) this.providerSyncAt = undefined
     const providerSyncNeeded = providerSyncEligible && this.providerSyncAt !== providerSyncAt
     let deferSettingsRestart = false
@@ -290,7 +337,7 @@ export class ConversationReadiness {
           })
         }
         await this.options.store.patch({ checkpointFingerprint: undefined, checkpointStateFingerprint: undefined })
-      } else if (!upgradePending) {
+      } else if (!upgradePending && !account) {
         // A fresh conversation inherits the account provider credentials. A
         // namespaced agent never falls back to the legacy global account seed.
         const env = this.options.env()
@@ -314,7 +361,7 @@ export class ConversationReadiness {
       // control server's Git runner, and the general default clone does the same.
       // It is never written into the checkout or handed to the agent's shell, so
       // repository-controlled code cannot read it.
-      const githubToken = await this.options.configuration.githubToken()
+      const githubToken = account ? undefined : await this.options.configuration.githubToken()
       const { workspaceRepo: _defaultRepo, workspaceBranch: _defaultBranch, ...boundSettings } = settings
       // Restore/re-observation can need the trusted binding even while accepted
       // work is unresolved. Do not change its live model/permission configuration.
@@ -397,7 +444,7 @@ export class ConversationReadiness {
     }
     if (providerSyncEligible && providerSyncAt && runtimeChanged && busy) this.providerSyncAt = undefined
     if (providerSyncEligible && providerSyncAt && !busy && (providerSyncNeeded || runtimeChanged)) {
-      await this.syncOnboardingCredentials(opencode)
+      await this.syncProviders(opencode, key, providerSyncAt)
       this.providerSyncAt = providerSyncAt
     }
     await this.options.store.increment("containerStarts")

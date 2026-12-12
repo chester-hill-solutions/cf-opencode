@@ -17,15 +17,24 @@ import "@aboiteau/ui/theme.css"
 
 The host compiles Tailwind v4 and includes this package in its source scan. Aboiteau’s build does this in `web/styles.css`. `data-style="aboiteau"` scopes the theme when embedding alongside other themes. The host serves the assets under `/brand/`; `scripts/build-ui.ts` provides that setup here.
 
+## Non-login secrets
+
+Use `SecretInput` with a labelled field for API keys, authorization codes and vault secrets. It masks the value and asks the browser to disable autocomplete, automatic corrections, capitalization and spell checking. Browser extensions and password managers may override autocomplete. The form owns validation, submission, clearing and storage. Login and reset forms keep their password manager hints.
+
 ## Ownership
 
 - `src/components/ui/` contains the complete component set vendored unmodified from CHS UI kit 0.4.0, including React Aria behaviour, the i18n foundation and the optional chart, carousel, drawer and resizer primitives. The registry manifest is `.chs-ui.json`.
 - `src/styles/base.css` and `foundation.css` are the shared CHS foundation. Update them from upstream, not by adding Aboiteau-specific rules.
 - `src/styles/aboiteau.css` owns Aboiteau’s colours, typography, spacing, control dimensions, borders and slot treatments. Change the theme before changing a primitive.
-- `src/components/brand.tsx`, `status.tsx` and `src/brand.ts` are Aboiteau compositions. They add brand/display behaviour without replacing control semantics.
+- `src/components/brand.tsx`, `status.tsx`, `secret-input.tsx` and `src/brand.ts` are Aboiteau compositions. They add brand/display behaviour without replacing control semantics.
 - Product layout and API logic stay in `web/`, outside the kit.
 
 Upstream: [CHS UI kit](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/ui-kit). Add new primitives through its registry/CLI, then export the public API from `src/index.ts`. There are no behaviour forks in this version. `StatusTone` is exported from the Aboiteau `Status`; the CHS status-badge tone is re-exported as `StatusBadgeTone` to avoid the collision.
+
+## Candidates for the CHS UI kit
+
+- Consider a masked secret input alongside `PasswordField` for products accepting provider keys and other non-login secrets. Keep validation and submission in the consuming product. Aboiteau exercises this in Work and Settings.
+- The shared save bar could expose its measured height for page scroll padding. Aboiteau currently accounts for wrapping actions and status messages in its own stylesheet. A focused field must stay visible above the bar on narrow screens.
 
 ## Brand accents
 

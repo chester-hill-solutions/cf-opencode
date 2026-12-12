@@ -1,68 +1,59 @@
 import type { ReactNode } from "react"
 import {
   Alert, AlertDescription, AlertTitle, Button, Field, FieldDescription, FieldError,
-  FieldLabel, Input, NativeSelect, Status,
+  FieldLabel, Input, Status,
 } from "@aboiteau/ui"
 import { useSession } from "../shared/session"
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
 import type { SettingsState } from "./use-settings"
 
-type Page = "settings" | "onboarding"
-
-function Introduction({ page }: { page: Page }) {
-  const setup = page === "onboarding"
-  return (
-    <div className="welcome-intro">
-      <p className="eyebrow">{setup ? "Getting started" : "Agent settings"}</p>
-      <h1>{setup ? "Set up your workspace" : "Manage your agent"}</h1>
-      <p className="lead">{setup
-        ? "Choose how your agent starts each conversation. You can change these defaults later in Settings."
-        : "Sign in to manage workspace defaults, review command rules and check your limits."}</p>
-      <ol className="welcome-steps">
-        <li data-accent="ultramarine"><span className="section-number">01</span>
-          <div><strong>Choose a model</strong><p>Keep your agent’s current model or select another.</p></div>
-        </li>
-        <li data-accent="vermilion"><span className="section-number">02</span>
-          <div><strong>Pick a starting point</strong><p>Use a GitHub repository or start without code.</p></div>
-        </li>
-        <li data-accent="yellow"><span className="section-number">03</span>
-          <div><strong>Start a conversation</strong><p>Review your request in Work before sending it.</p></div>
-        </li>
-      </ol>
-    </div>
-  )
-}
-
-function Welcome({ page, children }: { page: Page; children: ReactNode }) {
+function Welcome({ children }: { children: ReactNode }) {
   return (
     <main id="main" className="welcome-layout">
-      <Introduction page={page} />
+      <div className="welcome-intro">
+        <p className="eyebrow">Aboiteau settings</p>
+        <h1>Manage your agent</h1>
+        <p className="lead">Sign in to Aboiteau to manage this workspace. You can bring your own API key without an OpenCode account.</p>
+        <ol className="welcome-steps">
+          <li data-accent="ultramarine"><span className="section-number">01</span>
+            <div><strong>Connect a provider</strong><p>Add an API key or sign in to OpenCode.</p></div>
+          </li>
+          <li data-accent="vermilion"><span className="section-number">02</span>
+            <div><strong>Choose your model</strong><p>Pick from the models OpenCode lists for your agent.</p></div>
+          </li>
+          <li data-accent="yellow"><span className="section-number">03</span>
+            <div><strong>Open Work</strong><p>Start with a GitHub repository or an empty workspace.</p></div>
+          </li>
+        </ol>
+      </div>
       <div className="welcome-panel">{children}</div>
     </main>
   )
 }
 
-/** A change of session unmounts every draft and pending request handler. */
-export function AgentPage({ page, children: Content }: {
-  page: Page
-  children: (props: { email: string }) => ReactNode
-}) {
+function AccountGate() {
   const session = useSession()
-  const body = session.status === "signed-in"
-    ? <Content key={session.session.session.id} email={session.session.user.email} />
-    : session.status === "loading" ? <Status role="status" tone="busy">Checking your account…</Status>
-    : session.status === "error" ? (
-      <Alert variant="destructive" role="alert">
-        <AlertTitle>Couldn’t check your account</AlertTitle>
-        <AlertDescription>{session.message}</AlertDescription>
-        <Button variant="outline" onPress={() => void session.refresh(true)}>Try again</Button>
-      </Alert>
-    ) : <AuthForm />
+  if (session.status === "loading") return <Status role="status" tone="busy">Checking your account…</Status>
+  if (session.status === "error") return (
+    <Alert variant="destructive" role="alert">
+      <AlertTitle>Couldn’t check your account</AlertTitle>
+      <AlertDescription>{session.message}</AlertDescription>
+      <Button variant="outline" onPress={() => void session.refresh(true)}>Try again</Button>
+    </Alert>
+  )
+  return <AuthForm />
+}
+
+/** A change of session or agent unmounts the entire form, including all secrets. */
+export function AgentPage({ children: Content }: { children: (props: { email: string }) => ReactNode }) {
+  const session = useSession()
   return (
     <>
-      <SiteHeader page={page} />
-      {page === "settings" && session.status === "signed-in" ? body : <Welcome page={page}>{body}</Welcome>}
+      <SiteHeader page="settings" />
+      {session.status === "signed-in"
+        ? <Content key={JSON.stringify([session.session.session.id, session.session.binding])} email={session.session.user.email} />
+        : <Welcome><AccountGate /></Welcome>}
     </>
   )
 }
@@ -80,38 +71,6 @@ export function LoadPreferences({ state }: { state: SettingsState }) {
         <a href="/workspace/">Return to Work</a>
       </div>
     </section>
-  )
-}
-
-export function ModelChoice({ state }: { state: SettingsState }) {
-  const { models, draft, saved } = state
-  const providers = [...new Set(models.map(model => model.providerID))]
-  const current = saved?.model
-  return (
-    <div className="model-choice">
-      <Field>
-        <FieldLabel htmlFor="modelSelect">Default model</FieldLabel>
-        <NativeSelect id="modelSelect" value={draft.model} disabled={!models.length}
-          aria-describedby="model-hint" onChange={event => state.update("model", event.target.value)}>
-          {current && !models.some(model => model.ref === current) && <option value={current}>{current} · current</option>}
-          {providers.map(provider => (
-            <optgroup key={provider} label={provider}>
-              {models.filter(model => model.providerID === provider).map(model => (
-                <option key={model.ref} value={model.ref}>
-                  {model.name}{model.ref === state.recommended ? " · Recommended" : ""}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </NativeSelect>
-        <FieldDescription id="model-hint">
-          {models.length ? "Choose a provider your operator has connected. The catalogue doesn’t verify access."
-            : "Model catalogue unavailable. You can keep the saved model and edit other settings."}
-        </FieldDescription>
-      </Field>
-      {!models.length && <Button variant="outline" isDisabled={state.dirty || state.pending}
-        onPress={() => void state.load()}>Retry catalogue</Button>}
-    </div>
   )
 }
 

@@ -8,6 +8,7 @@ import {
 } from "./settings"
 import { settingsVaultWorkspace } from "./vault"
 import { conversationRegistry } from "./conversation-registry"
+import { providerStoreRoute } from "./agent-provider-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
@@ -137,6 +138,7 @@ export class Settings extends DurableObject<Env> {
       if (owner && sameCheckCollectorOwner(owner, candidate)) await this.ctx.storage.delete("checkCollectorOwner")
       return Response.json({ ok: true })
     }
+    if (url.pathname === "/agent-providers") return providerStoreRoute(request, this.ctx, await this.current())
     if (url.pathname === "/get") return Response.json(await this.current())
 
     if (url.pathname === "/preferences") {
@@ -420,11 +422,9 @@ export class Settings extends DurableObject<Env> {
 
   async current(): Promise<HarnessSettings> {
     const stored = await this.ctx.storage.get<HarnessSettings>("settings")
-    // Records written before a field existed need defaults filled in.
     return normalizeSettings(stored, defaultSettings(this.env))
   }
 
-  /** Merge onboarding metadata without bumping the settings version (no restart). */
   private async patchOnboarding(patch: Partial<OnboardingState>): Promise<Response> {
     const current = await this.current()
     const onboarding: OnboardingState = { ...current.onboarding, ...patch }

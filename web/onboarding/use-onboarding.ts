@@ -1,25 +1,25 @@
 import { useEffect } from "react"
-import { useSettings } from "../settings/use-settings"
+import type { SettingsState } from "../settings/use-settings"
 
 const newConversation = "/workspace/?new=1"
 
-/** Navigation happens only after the save is acknowledged and the dirty guard is released. */
-export function useOnboarding() {
-  const state = useSettings()
+/** Use the same settings editor, with a one-time handoff to a new conversation. */
+export function useOnboarding(state: SettingsState) {
+  const setup = new URLSearchParams(window.location.search).get("setup") === "1"
   /**
-   * @effect Open an empty conversation after a successful settings save.
-   * @effect-deps state.status, state.dirty
+   * @effect Open an empty conversation after a successful setup save.
+   * @effect-deps setup, state.status, state.dirty
    * @effect-side-effects Navigate once after the unsaved changes guard is removed.
    * @effect-why-not-loader Navigation depends on the response to the submitted form.
    */
   useEffect(() => {
-    if (state.status === "saved" && !state.dirty) window.location.assign(newConversation)
-  }, [state.status, state.dirty])
+    if (setup && state.status === "saved" && !state.dirty) window.location.assign(newConversation)
+  }, [setup, state.status, state.dirty])
 
-  function continueSetup() {
+  function submit() {
     if (!state.loaded || state.pending || state.error?.conflict) return
     if (state.dirty) void state.save()
-    else window.location.assign(newConversation)
+    else if (setup) window.location.assign(newConversation)
   }
-  return { state, continueSetup }
+  return { setup, submit }
 }

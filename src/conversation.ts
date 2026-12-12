@@ -56,7 +56,7 @@ import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
-import { hasConnectedProvider } from "./onboarding"
+import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
 import { settleMissingSession } from "./conversation/missing-session"
 import { ConversationScheduler } from "./conversation/scheduler"
@@ -89,7 +89,6 @@ function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-const OPENCODE_PORT = 4000
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
 /** Delay before retrying a checkpoint that failed after a turn. */
@@ -137,6 +136,7 @@ export class Conversation extends DurableObject<Env> {
   private readonly deliveryControls: ConversationDeliveryControls
   private messages?: ConversationMessagePipeline
   private readonly slackAdapter: ConversationSlackAdapter
+  private providerAccount?: AgentProviderAccount
   private readonly providerOnboarding: ConversationProviderOnboarding
   private readonly providerRepair: ConversationProviderRepair
   private readonly finalReplies: ConversationFinalReplies
@@ -657,6 +657,9 @@ export class Conversation extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
+    this.providerAccount ??= AgentProviderAccount.create(this.ctx.id.name, this.env, fn => this.withClient(fn, false),
+      () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
+    if (this.providerAccount) return this.providerAccount.fetch(request)
     const path = new URL(request.url).pathname
     if (path === HARNESS_FEEDBACK_INTAKE_PATH && this.key === HARNESS_FEEDBACK_INTAKE_KEY) return receiveHarnessFeedback(request, this.ctx.storage, this.env)
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
@@ -791,15 +794,7 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
     if (url.pathname === "/health") return Response.json({ ok: true })
     if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
-    if (url.pathname === "/provider-status") {
-      if (this.key !== ONBOARDING_KEY || request.method !== "GET") return Response.json({ error: "forbidden" }, { status: 403 })
-      try {
-        const providers = await this.withClient((client) => client.integration.list(), false)
-        return Response.json({ connected: hasConnectedProvider(providers.data) })
-      } catch {
-        return Response.json({ error: "provider status unavailable", retryable: true }, { status: 503 })
-      }
-    }
+    if (url.pathname === "/provider-status") return this.providerOnboarding.providerStatus(request)
     if (url.pathname.startsWith("/onboarding")) return this.providerOnboarding.onboarding(url.pathname, request)
     if (url.pathname === "/reset" && request.method === "POST") return this.onReset()
     if (url.pathname === "/recycle" && request.method === "POST") return this.onRecycle(url.searchParams.get("restart") === "1")

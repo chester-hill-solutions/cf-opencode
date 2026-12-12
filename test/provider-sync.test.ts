@@ -170,7 +170,7 @@ describe("legacy provider credential synchronization", () => {
     expect(response.status).toBe(403)
   })
 
-  it("syncs into a namespaced conversation once its own agent records the connection", async () => {
+  it("refuses to copy a global credential even when a namespaced agent has a legacy connection timestamp", async () => {
     const agent = { tenantID: "tenant-sync", agentID: "agent-sync" }
     const settings = env.SETTINGS.getByName(agentSettingsName(agent))
     await settings.fetch("https://settings/onboarding", {
@@ -192,8 +192,8 @@ describe("legacy provider credential synchronization", () => {
 
     const response = await openModels(target, targetKey)
     expect(response.status).toBe(200)
-    expect(sourceListCalls).toHaveLength(1)
-    expect(created).toHaveLength(1)
+    expect(sourceListCalls).toEqual([])
+    expect(created).toEqual([])
     await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   })
 

@@ -1,5 +1,5 @@
 import type { AgentPreferences } from "./agent-preferences"
-import { findModel } from "./models"
+import { liveModelHeader } from "./agent-provider-route"
 import type { HarnessSettings } from "./settings"
 import { isTurnModel } from "./turn-model"
 import { settingsAgent } from "./vault"
@@ -41,18 +41,18 @@ function repositoryDefaults(body: Record<string, unknown>) {
   }
 }
 
-function parseUpdate(body: Record<string, unknown>, current: AgentPreferences) {
+function parseUpdate(body: Record<string, unknown>, current: AgentPreferences, approved: string | null) {
   if (Object.keys(body).length !== editable.length + 1 || !editable.every(key => Object.hasOwn(body, key)) ||
     !Number.isSafeInteger(body.expectedVersion)) return invalid("Send the five editable preferences and their original version.")
   if (body.expectedVersion !== current.version) {
     return Response.json({ error: "These settings changed elsewhere. Reload the latest version before saving." }, { status: 409, headers })
   }
-  return editablePreferences(body, current.model)
+  return editablePreferences(body, current.model, approved)
 }
 
-function editablePreferences(body: Record<string, unknown>, currentModel: string) {
+function editablePreferences(body: Record<string, unknown>, currentModel: string, approved: string | null) {
   const { model, pollSeconds, streaming } = body
-  if (typeof model !== "string" || (model !== currentModel && !findModel(model))) {
+  if (!isTurnModel(model) || (model !== currentModel && model !== approved)) {
     return invalid("Choose a model from the catalogue.", "model")
   }
   if (typeof streaming !== "boolean") return invalid("Choose whether to stream progress.", "streaming")
@@ -73,7 +73,7 @@ export async function agentPreferencesRoute(request: Request, name: string | und
   if (request.method !== "PUT") return new Response(null, { status: 405, headers })
   const body = await request.json<Record<string, unknown>>().catch(() => null)
   if (!body || typeof body !== "object" || Array.isArray(body)) return invalid("Expected a JSON object.")
-  const patch = parseUpdate(body, view)
+  const patch = parseUpdate(body, view, request.headers.get(liveModelHeader))
   if (patch instanceof Response) return patch
   if (editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
   const version = current.version + 1
