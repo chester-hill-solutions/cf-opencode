@@ -61,10 +61,10 @@ temporary secret was deleted. The reusable fixture is retained locally.
 
 | Owner | Checkpoint and boundaries | Next required step |
 | --- | --- | --- |
-| Security and runtime EM | Local codex/ordinary-json-bound 58c469b on #314. Ordinary API and MCP requests get a 1 MiB byte cap, deadline and cancellation before parsing or forwarding. Dedicated webhook and collector limits remain separate. | Complete integrated CI and route coverage, then independent PR. Keep provider /v1 inputs independently bounded. |
-| Security and runtime EM with Experience EM | Local codex/slack-access ce450e1 on #314. Workspace means tenant. Includes membership and invitation work, optional Slack UI and two browser fixtures. More UI tests in progress. | Verify email-bound acceptance, expiry, cancellation, privilege reduction, switching, zero-Slack operation and revocation. Complete inbound Slack runtime checks and enforce operator restrictions at start, replay, steering, decisions and access redemption. |
+| Security and runtime EM | Local codex/ordinary-json-bound 58c469b on #314. Ordinary API and MCP requests get a 1 MiB byte cap, deadline and cancellation before parsing or forwarding. Dedicated webhook and collector limits remain separate. | Local CI passed 2,382 tests. Complete remote checks for #316. Keep provider /v1 inputs independently bounded. |
+| Security and runtime EM with Experience EM | Local codex/slack-access ce450e1 on #314. Workspace means tenant. Includes membership and invitation work, optional Slack UI and two browser fixtures. Follow-up afd13be contains the additional browser tests. Thirty-six authentication and access tests passed, including a verified non-Slack acceptance, promotion and removal. | Verify email-bound acceptance, expiry, cancellation, privilege reduction, switching, zero-Slack operation and revocation. Complete inbound Slack runtime checks and enforce operator restrictions at start, replay, steering, decisions and access redemption. |
 | Operating model EM | Local codex/agent-recurrence 4be9e79 on candidate 16fbcaf. Twelve planner tests passed for selected days, DST, save checks and preview. | Resume after provider protocol handoff. Integrate Work and Settings, show three future occurrences, run Worker and browser tests. Reconcile current main and workspace roles first. |
-| Operating model EM | #314 name suggestion uses the owner's OpenAI key with GPT-4o mini and ten attempts per UTC day outside the workspace budget. | Deliver bounded auxiliary model choice, explicit payer and quota checks. Assess richer scheduling separately. |
+| Operating model EM | #314 name suggestion uses the owner's OpenAI key with GPT-4o mini and ten attempts per UTC day outside the workspace budget. | Deliver bounded auxiliary model choice, explicit payer and quota checks. Deliver standard cron and webhook ingestion as triggers on the same automation, retaining provider-specific URL and signature verification. |
 | Quality and evidence EM | Local codex/quality-evidence 3367820 on #311. Worker V8 capture ran 1,058 tests. The contract probe measured eight spans and 38 events. | Resume after provider backend integration. Add regression fixtures, opt-in CI reporting and an explicitly cost-bounded restore and task-success acceptance plan. No paid evaluation authorized. |
 | Provider integration EM with Operating model EM, UI specialist and Experience EM | Local codex/provider-channel on #311. Protocol, agent, model and key modules, client smoke and UI files are still uncommitted at capture. | Checkpoint each owned slice. Integrate latest Settings and membership boundaries. Verify model-only and explicit agent execution, streaming, cancellation, key scopes, revocation, SDK compatibility and budgets. Require an independently verified workspace owner for key issuance. |
 
@@ -84,7 +84,7 @@ cold catalogue reproduction distinguishes incomplete startup from confirmed
 availability. The Code Mode proposal evaluates a fixed read-only changed-head
 check before daily admission and leaves manual Run now explicit. No external
 upstream submission, programmable scheduler, custom provider protocol, new
-repository host or unrestricted cron engine is implied by these findings.
+repository host or unrestricted execution engine is implied by these findings.
 
 ## Reconciliation
 
