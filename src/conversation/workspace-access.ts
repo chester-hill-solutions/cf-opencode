@@ -340,8 +340,20 @@ export class ConversationWorkspaceAccess {
     if (current.slack?.replyTs !== thread) await this.options.store.patch({ slack: { channel, replyTs: thread } })
     const text = outcome === "verified" ? await this.resumeWithStatus(row, status) :
       "The workspace access request expired. Tell the requester in Slack and invite them to ask again if they still want the check-in."
-    await this.options.withClient(client => client.session.synthetic({ sessionID: row.sessionID, id: row.resumeID,
-      text, delivery: "queue", resume: true }, { signal: AbortSignal.timeout(8_000) }))
+    await this.options.withClient(async client => {
+      // Credential reads and acquiring a runtime can both outlive the original
+      // turn. Recheck ownership at the last await before sending the continuation.
+      if (!await this.canResume(row, outcome)) return
+      await client.session.synthetic({ sessionID: row.sessionID, id: row.resumeID,
+        text, delivery: "queue", resume: true }, { signal: AbortSignal.timeout(8_000) })
+    })
+  }
+
+  private async canResume(row: AccessRequest, outcome: NonNullable<AccessRequest["outcome"]>): Promise<boolean> {
+    if (!await this.stillAssigned(row.requester)) return false
+    const [state, latest] = await Promise.all([this.options.store.get(), this.storage.get<AccessRequest>(REQUEST)])
+    return scopeFor(state, row.sessionID)?.turnID === row.turnID && latest?.resumeID === row.resumeID &&
+      latest.outcome === outcome && !latest.deliveredByTool
   }
 
   private async resumeWithStatus(row: AccessRequest, known?: ReadStatus): Promise<string> {

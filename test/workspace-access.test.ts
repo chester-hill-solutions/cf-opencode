@@ -12,7 +12,7 @@ import { ConversationStore } from "../src/state"
 import { accountVault, workspaceID } from "../src/vault"
 import { workspaceCredentialOwner, workspaceCredentialStub } from "../src/workspace-credential-vault"
 import { runAlarmToRest } from "./helpers/alarms"
-import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
 
 const WORKSPACE = "outreach-team"
@@ -214,15 +214,40 @@ describe("workspace status from a natural Slack message", () => {
     },
   )
 
-  it("asks privately and continues the original turn after restart", async () => {
+  it("does not resume verified work stopped while the runtime client is being acquired", async () => {
+    serviceFixture()
+    const thread = "1760000000.000071", user = "USTOPPED"
+    const { stub, turn } = await queueOriginalSlackTurn(thread, { user })
+    const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${thread}`, { user, team: TEAM })
+    const vault = await workspaceCredentialStub(env as Env, owner)
+    expect(await vault.rememberSlackWorkspaceCredential(owner, `metrics/${WORKSPACE}`, API_KEY, Date.now())).toBe(true)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const { execution, resumes } = mockResumedOpenCode(instance, [])
+      const options = Reflect.get(workspaceAccess(instance), "options")
+      const acquire = options.withClient
+      options.withClient = async (call: unknown) => {
+        expect(await store.markTurnStopRequested(turn)).toBe(true)
+        return acquire(call)
+      }
+      await execution.pumpOnce()
+      expect((await store.getTurn(turn))?.cancellation?.requested).toBe(true)
+      expect(resumes).toHaveLength(0)
+    })
+  })
+
+  it.each([
+    { observer: "idle", thread: THREAD, user: USER },
+    { observer: "abandoned", thread: "1760000000.000072", user: "UABANDONED" },
+  ])("asks privately and continues the original turn after restart with an $observer observer", async ({ observer, thread, user }) => {
     let finishVerification!: () => void
     const verification = new Promise<void>(resolve => { finishVerification = resolve })
     const service = serviceFixture(async key => { if (key === API_KEY) await verification })
-    const { stub, turn } = await queueOriginalSlackTurn()
+    const { stub, turn } = await queueOriginalSlackTurn(thread, { user })
     service.posted.length = 0
-    expect((await statusTool(THREAD, WORKSPACE, "other-session")).status).toBe(409)
-    expect(await (await statusTool()).json()).toMatchObject({ workspaces: [{ workspace: WORKSPACE }] })
-    expect((await statusTool(THREAD, "https://other.example.test/workspaces/outreach-team")).status).toBe(404)
+    expect((await statusTool(thread, WORKSPACE, "other-session")).status).toBe(409)
+    expect(await (await statusTool(thread)).json()).toMatchObject({ workspaces: [{ workspace: WORKSPACE }] })
+    expect((await statusTool(thread, "https://other.example.test/workspaces/outreach-team")).status).toBe(404)
     const messages: MessageInfo[] = [
       { id: "msg_original", type: "user" },
       { id: "msg_wait", type: "assistant", finish: "stop", content: [{ type: "text", text: "Send a key in Slack." }] },
@@ -232,26 +257,27 @@ describe("workspace status from a natural Slack message", () => {
       expect(await execution.pumpOnce()).toBe(false)
       expect((await new ConversationStore(runtime.storage).get()).lastReply).toBeUndefined()
     })
-    expect((await statusTool(THREAD, WORKSPACE_LINK)).status).toBe(202)
+    expect((await statusTool(thread, WORKSPACE_LINK)).status).toBe(202)
     expect(service.posted).toHaveLength(1)
     const action = connectAction(service.posted[0])
     expect(JSON.parse(action)).toMatchObject({ turnID: turn })
-    expect(service.posted[0]).toMatchObject({ channel: CHANNEL, thread_ts: THREAD })
+    expect(service.posted[0]).toMatchObject({ channel: CHANNEL, thread_ts: thread })
     expect(JSON.stringify(service.posted[0])).not.toContain("/connect/workspace")
-    expect((await click(action, USER, "wrong signing secret")).status).toBe(401)
+    expect((await click(action, user, "wrong signing secret")).status).toBe(401)
     await click(action, "UOTHER")
     expect(service.ephemeral[0]).toMatchObject({ user: "UOTHER", text: expect.stringContaining("Only the person") })
-    await click(action)
+    await click(action, user)
     const link = privateLink(service.ephemeral[1])
-    expect(service.ephemeral[1]).toMatchObject({ user: USER, channel: CHANNEL, thread_ts: THREAD })
+    expect(service.ephemeral[1]).toMatchObject({ user, channel: CHANNEL, thread_ts: thread })
     await runInDurableObject(stub, async (instance, runtime) => {
       const opencode = mockResumedOpenCode(instance, messages)
       expect(await opencode.execution.pumpOnce()).toBe(false)
       expect((await new ConversationStore(runtime.storage).getTurn(turn))?.state).toBe("running")
       expect(JSON.stringify([...await runtime.storage.list()])).not.toContain(link.hash.slice(1))
+      await waitForConversationJobs(runtime.storage)
     })
     await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
-    const restarted = env.CONVERSATION.getByName(`${CHANNEL}:${THREAD}`)
+    const restarted = env.CONVERSATION.getByName(`${CHANNEL}:${thread}`)
 
     const page = await workerFetch(new Request(`${link.origin}${link.pathname}`))
     expect(page.status).toBe(200)
@@ -265,11 +291,19 @@ describe("workspace status from a natural Slack message", () => {
     expect(await refused.text()).not.toContain(BAD_KEY)
 
     const continuations: { id: string; text: string }[] = []
-    await runInDurableObject(restarted, (instance) => { mockResumedOpenCode(instance, messages, continuations) })
+    // Reproduce eviction after an observer retained a durable claim. A wake
+    // arriving before that claim expires cannot dispatch a continuation yet.
+    const claim = { epoch: 1, claimID: crypto.randomUUID(), until: Date.now() + 120_000 }
+    await runInDurableObject(restarted, async (instance, runtime) => {
+      mockResumedOpenCode(instance, messages, continuations)
+      if (observer === "idle") return
+      claim.epoch = await runtime.storage.get<number>("conversationJobEpoch") ?? 1
+      await runtime.storage.put("conversationJobClaims", { "turn:observe": claim })
+    })
     const pending = submit(link, API_KEY)
     try {
       await vi.waitFor(() => expect(service.ephemeral[3]).toMatchObject({
-        user: USER, channel: CHANNEL, thread_ts: THREAD,
+        user, channel: CHANNEL, thread_ts: thread,
         text: "I received your API key through the secure form and am verifying workspace access.",
       }))
       expect(service.checks).toEqual([BAD_KEY, API_KEY])
@@ -285,6 +319,18 @@ describe("workspace status from a natural Slack message", () => {
     expect(service.ephemeral).toHaveLength(4)
     await runInDurableObject(restarted, async (instance, runtime) => {
       mockResumedOpenCode(instance, messages, continuations)
+      const jobs = runtime.storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = ? AND capability = ?", "turn:observe", "conversation-jobs")
+      expect(jobs.toArray()).toHaveLength(1)
+      if (observer === "abandoned") {
+        const first = await startConversationJobs(instance, runtime.storage, ["turn:observe"])
+        await first.completion
+        expect(continuations).toHaveLength(0)
+        expect(await runtime.storage.get("workspaceAccessRequest")).toMatchObject({ turnID: turn, sessionID: SESSION, outcome: "verified" })
+        expect(await runtime.storage.get("conversationJobClaims")).toMatchObject({ "turn:observe": claim })
+        await runtime.storage.put("conversationJobClaims", { "turn:observe": { ...claim, until: Date.now() - 1 } })
+      }
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(continuations).toHaveLength(1)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(continuations).toHaveLength(1)
       const match = messages.find(message => message.type === "synthetic")
@@ -297,7 +343,7 @@ describe("workspace status from a natural Slack message", () => {
       expect(rows.size).toBe(0)
       expect(JSON.stringify([...await runtime.storage.list()])).not.toContain(API_KEY)
     })
-    expect(await (await statusTool(THREAD, `metrics/${WORKSPACE}`)).json()).toMatchObject({ status: { status: "on track", echo: "[redacted]" } })
+    expect(await (await statusTool(thread, `metrics/${WORKSPACE}`)).json()).toMatchObject({ status: { status: "on track", echo: "[redacted]" } })
     const summary = "Workspace access confirmed. December outreach is on track."
     messages.push({ id: "msg_done", type: "assistant", finish: "stop", content: [{ type: "text", text: summary }] })
     await runInDurableObject(restarted, async (instance, runtime) => {
@@ -308,16 +354,18 @@ describe("workspace status from a natural Slack message", () => {
       expect(state.turns).toMatchObject([{ id: turn, state: "completed" }])
     })
     expect(service.posted).toHaveLength(2)
-    expect(service.posted[1]).toMatchObject({ channel: CHANNEL, thread_ts: THREAD, markdown_text: summary })
+    expect(service.posted[1]).toMatchObject({ channel: CHANNEL, thread_ts: thread, markdown_text: summary })
     expect(service.checks).toEqual([BAD_KEY, API_KEY, API_KEY, API_KEY])
 
-    const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${THREAD}`, { user: USER, team: TEAM })
+    const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${thread}`, { user, team: TEAM })
     await runInDurableObject(await workspaceCredentialStub(env as Env, owner), async (_instance, runtime) => {
       const rows = await runtime.storage.list({ prefix: '["vault:",' })
       expect([...rows.values()]).toMatchObject([{ encryptedValue: expect.any(String) }])
       expect(JSON.stringify([...rows])).not.toContain(API_KEY)
     })
 
+    // The idle case also exercises the original requester's later threads.
+    if (observer !== "idle") return
     const nextThread = "1760000000.000041"
     const next = await queueOriginalSlackTurn(nextThread)
     const resumed: { id: string; text: string }[] = []
