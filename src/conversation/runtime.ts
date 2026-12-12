@@ -19,7 +19,7 @@ export interface ConversationRuntimePorts {
   startup: {
     start(): Promise<boolean>
     prepareImage(container: RuntimeContainer): Promise<void>
-    options(): ContainerStartupOptions
+    options(container: RuntimeContainer): ContainerStartupOptions | Promise<ContainerStartupOptions>
   }
   snapshots: {
     snapshotHandle(): Promise<ContainerSnapshot | undefined>
@@ -160,8 +160,8 @@ export class ConversationRuntime {
     try {
       return await withSpan("container.start", async (span) => {
         await this.ports.startup.prepareImage(container)
-        const options = this.ports.startup.options()
-        const snapshot = await this.ports.snapshots.snapshotHandle()
+        const [initial, snapshot] = await Promise.all([this.ports.startup.options(container), this.ports.snapshots.snapshotHandle()])
+        let options = initial
         if (snapshot) {
           try {
             container.start({ ...options, image: undefined, containerSnapshot: snapshot } as ContainerStartupOptions)
@@ -178,6 +178,7 @@ export class ConversationRuntime {
             this.ports.observations.snapshotStale()
             span.setAttribute("container.snapshot_stale", true)
             await this.ports.snapshots.clearSnapshot()
+            options = await this.ports.startup.options(container)
           }
         }
         container.start(options)

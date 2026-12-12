@@ -1340,3 +1340,48 @@ access. It does not cancel accepted work, undo changes, or remove previous
 copies of data. An invalidated grant leaves the selected scope unavailable
 until the user explicitly switches back. No tenant reassignment, channel
 rebinding, storage migration or provider-key copy is involved.
+
+### Set workspace Internet access
+
+Open **Settings → Limits & rules → Internet access** for the active agent.
+The selected mode also applies to its scheduled and Slack work. A saved mode
+is the policy requested for the next sandbox start. Existing running work
+can keep its previous access until a successful checkpoint and restart. A
+more restrictive Filtered policy can also stop requests sooner because the
+interceptor rechecks the current policy. Save and reload to confirm the
+requested mode. A failed safety check prevents the next workload.
+
+| Mode | Effect inside a workspace |
+|---|---|
+| On | Retain existing Internet access, subject to deployment and operator restrictions. |
+| Off | Start without Internet access. Model calls and Git fetches inside the sandbox cannot reach external services. |
+| Regex filtered | Start without general Internet access and allow matching HTTP and HTTPS requests only on ports 80 and 443. Include provider and repository hosts as needed. |
+
+Use one whole-host pattern per line, up to 32 lines of 200 ASCII characters.
+Match a literal dot with `\.`. For example, `api\.example\.com` matches
+one host and `[a-z0-9-]+\.example\.com` matches one subdomain. The matcher
+accepts character classes and ranges, wildcard dots, single-token
+quantifiers `*`, `+` and `?`, top-level alternation, and optional outer
+anchors. Comparisons ignore case. The preview checks the local draft. It
+does not send traffic, inspect paths, or prove a network connection.
+
+The API operator may GET or PUT
+`/api/tenants/{tenantID}/agents/{agentID}/internet`. A PUT includes
+`expectedVersion` and `internetBounds`. The owner preference uses the same
+object shape under `internet` in the normal versioned preference save.
+The object contains `mode` (`on`, `off`, or `filtered`) and `hosts` (a
+pattern array, empty for On and Off). Either layer can block a request.
+Owner saves cannot change the operator layer.
+
+[Cloudflare container outbound controls](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+disable direct networking and public DNS lookups for restricted starts.
+Filtered mode uses placeholder DNS answers, rechecks redirects at each
+destination and forwards allowed requests using the public Worker fetch
+path. IP literals, single-label names and reserved local names are rejected.
+SSH and arbitrary TCP/UDP are unavailable. Some clients use independent
+trust stores and may reject the temporary Cloudflare HTTPS certificate.
+Before wider use, verify application-specific certificate trust, Git and
+provider connectivity on an isolated hosted canary. Restricted modes refuse
+unsupported sandbox transports. Worker control-plane calls and the separate
+Settings account for provider discovery and sign-in stay outside the
+workspace Internet policy.

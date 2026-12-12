@@ -6,6 +6,8 @@ import { ConversationStore, type BudgetReservation } from "./state"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
 import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
+import { assertWarmInternet, workspaceStartupOptions } from "./conversation/internet"
+import { workspaceSettings } from "./workspace-egress"
 import { ConversationRuntime } from "./conversation/runtime"
 import { ConversationIdleClose, IdleClosePendingError, parseIdleCloseMs } from "./conversation/idle-close"
 import { ConversationRuntimeAccess } from "./conversation/runtime-access"
@@ -154,14 +156,17 @@ export class Conversation extends DurableObject<Env> {
     this.key = ctx.id.name
     this.store = new ConversationStore(ctx.storage)
     if (embedded) this.nativeUsage = new NativeExecutionUsage(ctx.storage)
+    const platform = { container: () => this.ctx.container, transportEnabled: () => Boolean(this.transport || this.env.CONTAINER_URL || embedded) }
+    const workspace = () => ({ key: this.key, settings: () => this.settings(), platform })
+    const verifyInternet = () => assertWarmInternet(workspace())
     this.host = sessionOperations(embedded, {
       ...(embedded ? { prepareWorkspaceRepository: repositoryImportPreparation({ importer: env.WORKSPACE_IMPORTER, peerToken: env.WORKSPACE_IMPORTER_PEER_TOKEN, store: this.store, tenantID: workspaceID(env), conversationID: ctx.id.toString() }) } : {}),
       use: (fn, recover) => this.withClient(fn, recover),
       warm: fn => this.runtimeAccess.useWarm(port => withPortClient(port, fn)),
       prepare: () => prepareNativeSession(() => this.ensureReady(), this.leases, this.runtime),
-      beforeDispatch: () => this.leases.ensureHeld(),
+      beforeDispatch: async () => { await verifyInternet(); await this.leases.ensureHeld() },
       available: () => this.runtimeAccess.warm,
-    })
+    }, verifyInternet)
     this.usage = new ConversationUsage({
       conversationID: ctx.id.toString(),
       store: this.store,
@@ -174,13 +179,11 @@ export class Conversation extends DurableObject<Env> {
         transport: () => this.transport,
         containerURL: () => this.env.CONTAINER_URL,
       },
-      binding: {
-        get: () => this.runtimeContainer(),
-      },
+      binding: { get: () => this.runtimeContainer() },
       startup: {
         start: () => this.startContainer(),
         prepareImage: (container) => this.images.prepareContainerImageVariant(container),
-        options: () => this.startOptions(),
+        options: container => workspaceStartupOptions(ctx, container, workspace(), this.startOptions()),
       },
       snapshots: {
         snapshotHandle: () => this.snapshotHandle(),
@@ -198,6 +201,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.runtimeAccess = new ConversationRuntimeAccess({
       assertAvailable: async () => { if (await this.workspaceLifecycle.hasPending()) throw new WorkspaceMaintenanceError() },
+      assertWarm: verifyInternet,
       prepareOwned: () => this.ensureReadyOwned(),
       onUseComplete: () => this.idleClose.touch().then(() => undefined).catch(() => {}),
       identity: () => ({
@@ -324,10 +328,7 @@ export class Conversation extends DurableObject<Env> {
       checkpoints: this.checkpoints,
       leases: this.leases,
       identity: { id: ctx.id.toString(), key: () => this.key },
-      platform: {
-        container: () => this.ctx.container,
-        transportEnabled: () => Boolean(this.transport),
-      },
+      platform,
       env: () => this.env,
       configuration: {
         settings: () => this.settings(),
@@ -969,10 +970,7 @@ export class Conversation extends DurableObject<Env> {
     return projectTurnObservation(await this.store.get(), Date.now(), await this.ctx.storage.get<PersistedTurnTimeout>("turnTimeout"))
   }
   private get settingsDO() { return conversationSettings(this.env, this.key ?? this.ctx.id.name) }
-  private async settings(): Promise<HarnessSettings> {
-    const res = await this.settingsDO.fetch("https://settings/get")
-    return (await res.json()) as HarnessSettings
-  }
+  private settings(): Promise<HarnessSettings> { return workspaceSettings(this.settingsDO) }
 
   /** Hard reset: drop the container and this conversation's stored state. */
   private async onReset(): Promise<Response> { return this.workspaceLifecycle.legacyCleanup("reset") }

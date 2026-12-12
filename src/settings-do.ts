@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
+import { updateInternetBounds } from "./agent-internet-route"
 import { withAgentBounds, withOperatorBounds } from "./agent-policy"
 import { conversationRegistry } from "./conversation-registry"
 import { providerStoreRoute } from "./agent-provider-store"
@@ -52,8 +53,7 @@ import {
   operatorReceiptKey,
   operatorReconciliationDigest,
   parseOperatorReconciliationProposal, type OperatorReconciliationProposal,
-  type OperatorReconciliationReceipt,
-  type OperatorReconciliationSource,
+  type OperatorReconciliationReceipt, type OperatorReconciliationSource,
 } from "./operator-reconciliation"
 
 /** How long a GitHub OAuth state value stays usable. */
@@ -61,6 +61,7 @@ const OAUTH_STATE_TTL_MS = 10 * 60_000
 /** How long a conversation's container lease lasts without a heartbeat. */
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
+const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute]])
 /** Days of per-day counters, alerts and usage ledger entries to keep. */
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
@@ -134,11 +135,10 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
     if (url.pathname.startsWith("/agent-access/")) return agentAccessStore(request, this.ctx, this.env.TENANCY)
-    if (url.pathname === "/agent-providers") return providerStoreRoute(request, this.ctx, await this.current())
+    const agentRoute = agentRoutes.get(url.pathname)
+    if (agentRoute) return agentRoute(request, this.ctx, await this.current())
     if (url.pathname === "/get") return Response.json(await this.current())
-    if (url.pathname === "/preferences") {
-      return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
-    }
+    if (url.pathname === "/preferences") return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
     if (`${request.method} ${url.pathname}` === "POST /put") return this.putSettings(request)
     if (url.pathname === "/onboarding" && request.method === "POST") {
       return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)

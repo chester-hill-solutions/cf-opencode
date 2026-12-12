@@ -414,3 +414,20 @@ Desktop and mobile Chrome exercised explicit switching in both directions,
 cross-tab changes, dirty draft guards and unavailable choices. A live grant
 requires a separate operator action after the exact deployed version and
 both mappings have been verified. No recipient identifiers are stored here.
+
+## Workspace Internet access
+
+The [network policy](../runbook.md#set-workspace-internet-access) uses
+Cloudflare container startup controls and a typed Worker entrypoint. Tests
+cover restrictive startup options for new and restored containers, failed
+registration, stale handlers, unsupported transports, changed warm policy,
+private destinations, manual redirects, independent operator constraints and
+a loopback denied request in Miniflare. The matcher evaluates a bounded
+regular language without passing untrusted patterns to JavaScript RegExp.
+Chrome exercised all three modes, the offline destination preview and
+agent switching at 1280, 375 and 320 pixels.
+
+These are synthetic boundary checks. Live enforcement and client trust of
+the temporary CA require a separate native Cloudflare canary. Existing
+agents keep the original On default. No existing account's Internet mode,
+image pin or deployment network configuration was changed by these tests.

@@ -31,7 +31,7 @@ interface SessionOperations {
   available(): boolean
 }
 
-export function sessionOperations(embedded: EmbeddedSessionHost | undefined, native: Omit<SessionOperations, "submit">): SessionOperations {
+export function sessionOperations(embedded: EmbeddedSessionHost | undefined, native: Omit<SessionOperations, "submit">, checkInternet: () => Promise<void>): SessionOperations {
   if (!embedded) return {
     ...native,
     async submit(sessionID, text, operationID) {
@@ -39,19 +39,17 @@ export function sessionOperations(embedded: EmbeddedSessionHost | undefined, nat
     },
   }
   const { harness } = embedded
-  const use: UseSession = fn => harness.use(fn)
+  const use: UseSession = async fn => { await checkInternet(); return harness.use(fn) }
   const verify = () => use(async client => verifyAccountingPolicy(client))
   const prepare = async () => {
-    await native.prepareWorkspaceRepository?.()
-    await verify()
-  }
-  const beforeDispatch = async () => {
+    await checkInternet()
     await native.prepareWorkspaceRepository?.()
     await verify()
   }
   return {
-    use, warm: use, prepare, beforeDispatch,
+    use, warm: use, prepare, beforeDispatch: prepare,
     async submit(sessionID, text, operationID) {
+      await checkInternet()
       const receipt = await harness.submit(text, { session: sessionID, operationId: operationID })
       if (receipt.session !== sessionID || receipt.operationId !== operationID) {
         throw new Error("OpenCode acknowledged a different session or operation")
