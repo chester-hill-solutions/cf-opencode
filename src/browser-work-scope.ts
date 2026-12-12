@@ -147,8 +147,7 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
 }) {
   if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
   if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
-    if (request.headers.get("x-aboiteau-session-id") !== actor.sessionID) return denied()
-    if (request.headers.get("x-aboiteau-agent-scope") !== agentScope) return denied()
+    if (!matchesSelection(request, actor, agentScope)) return denied()
     return webhookManagement(request, env, agent, actor.userID).catch(unavailable)
   }
   if (operation === "GET /api/agent/automations") return agentAutomations(env, url, agent).catch(unavailable)
@@ -159,6 +158,11 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
   if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
   if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
   return authorizedWork(request, url, actor, agent)
+}
+
+function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
+  return request.headers.get("x-aboiteau-session-id") === actor.sessionID &&
+    request.headers.get("x-aboiteau-agent-scope") === agentScope
 }
 
 function authorizedWork(request: Request, url: URL, actor: BrowserActor, agent: AgentRef) {
