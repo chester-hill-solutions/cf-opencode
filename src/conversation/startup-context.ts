@@ -1,13 +1,20 @@
 import { isBranchConversation } from "../conversation-key"
-import type { ConversationState } from "../conversation-state"
+import type { ConversationState, QueuedMessage } from "../conversation-state"
 import { internetPolicy } from "../internet-policy"
 import { TURN_TIMEOUT_MS } from "../lifecycle"
 import type { HarnessSettings } from "../settings"
 import { parseConversationKey } from "../tenancy"
 
-export type StartupSource = "http" | "slack" | "automation" | "retry"
+export type StartupSource = "http" | "slack" | "automation" | "webhook" | "retry"
 type Metadata = { aboiteau: Record<string, string | number | boolean> }
 export type StartupMetadata = (session: string, operation: string, source: StartupSource) => Metadata
+
+/** Use queue ownership, never a label or instructions in the supplied task text. */
+export function queuedSource(queued: Pick<QueuedMessage, "automation" | "source">): StartupSource {
+  if (queued.automation?.webhookOwner !== undefined) return "webhook"
+  if (queued.automation) return "automation"
+  return queued.source === "slack" ? "slack" : "http"
+}
 
 function network(key: string, settings: HarnessSettings, unchanged: boolean) {
   if (!unchanged || !parseConversationKey(key)) return "unknown"

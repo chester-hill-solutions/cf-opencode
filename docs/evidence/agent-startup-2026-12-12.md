@@ -4,7 +4,7 @@ The [native runtime plugin](../../runtime/opencode/startup/server.ts) adds a sho
 
 ## What goes into the brief
 
-- **Task** — Work/API, Slack, automation or a retry. Manual automation runs and scheduled runs share the same guidance for unattended work. A delegated branch carries additional scope guidance.
+- **Task** — Work/API, Slack, signed webhook, automation or a retry. Webhook ownership selects additional guidance for untrusted event data. Manual automation runs and scheduled runs share the same guidance for unattended work. A delegated branch carries additional scope guidance.
 - **Workspace** — Repository binding status, earlier assistant context, pending or recorded checkpoints and any restore recorded for this turn. A checkpoint receipt alone never implies that files were restored.
 - **Limits** — Internet mode at dispatch when verified for an agent, whether daily spending is capped, and the host's stall threshold. These are snapshots. Remaining money and time are unknown.
 - **Tools** — Known binaries located on PATH without running them, guidance for direct tools and OpenCode's native Code Mode catalog, and scoped actions selected from the current request. A tool listing grants no authority.

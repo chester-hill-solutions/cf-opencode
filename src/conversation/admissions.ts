@@ -13,13 +13,9 @@ import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRe
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AutomationBlock, AutomationQueueOwner } from "./automations"
 import type { WorkOrder } from "../work-order"
+import { queuedSource, type StartupSource } from "./startup-context"
 
 const POLL_MS = 2000
-
-function queuedSource(queued: QueuedMessage) {
-  if (queued.automation) return "automation"
-  return queued.source === "slack" ? "slack" : "http"
-}
 
 /** Everything one queued admission can answer with, including turn identity. */
 export type QueueAdmissionOutcome =
@@ -115,7 +111,7 @@ export interface ConversationAdmissionsOptions {
     pendingMaintenance?(): Promise<boolean>
   }
   jobs(storage: KeyValueStorage): AdmissionJobs
-  prompt(sessionID: string, text: string, operationID: string, source: import("./startup-context").StartupSource): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
