@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { createElement as h, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { logoSvgMarkup } from "../packages/ui/src/brand"
+import { handoff } from "../integrations/harness/objective-witness"
 import type { PilotCheck, PilotReceipt, PilotWorker } from "../integrations/harness/objective-pilot-types"
 
 type Field = [string, string | undefined]
@@ -63,9 +64,25 @@ function missingRecovery(receipt: PilotReceipt) {
     recovered.originalAdmissionCount !== 1 || recovered.oldGrantRejected !== true
 }
 
+function scopedHandoff({ coordination, workers }: PilotReceipt) {
+  if (!handoff.safeParse(coordination).success) return false
+  const { turns, message } = coordination
+  return turns[0] !== turns[1] && message.turnID === turns[1] &&
+    slots.every((slot, i) => workers.find(row => row.slot === slot)?.turnID === turns[i])
+}
+
+function currentConsumer(receipt: PilotReceipt) {
+  const consumer = receipt.workers.find(worker => worker.slot === "consumer")
+  return !!consumer && consumer.tree === receipt.integration.consumerTree && receipt.integration.evidence?.status === "current"
+}
+
 function incompletePilot(receipt: PilotReceipt) {
   const problems: string[] = []
   if (missingRecovery(receipt)) problems.push("Original admission and recovery need verification.")
+  if (!scopedHandoff(receipt)) problems.push("The plan, worker turns or consumer handoff need verification.")
+  if (!currentConsumer(receipt)) {
+    problems.push("Dependency evidence is missing or stale for the current consumer.")
+  }
   if (receipt.workers.length !== slots.length) problems.push("Expected exactly two worker receipts.")
   if (receipt.usage?.paidUSD !== 0 || receipt.usage.providerCalls !== 0 || receipt.usage.spendCeilingUSD !== 0) {
     problems.push("The zero-spend pilot boundary is unverified.")
@@ -127,12 +144,14 @@ function workerCard(receipt: PilotReceipt, slot: PilotWorker["slot"]) {
 
 function checkFields(check: PilotCheck): Field[] {
   return [["Commit", check.commit], ["Tree", check.tree], ["Contract SHA-256", check.contractSHA256],
-    ["Consumer input SHA-256", check.consumerInputSHA256], ["Checker SHA-256", check.checkerSHA256]]
+    ["Consumer input SHA-256", check.consumerInputSHA256], ["Checker SHA-256", check.checkerSHA256],
+    ["Consumer tree", check.consumerTree], ["Dependency status", check.evidence?.status],
+    ["Reason", check.evidence?.reason], ["Dependency path", check.evidence?.path?.join(" → ") || "None recorded"]]
 }
 
 function integrationCard(check: PilotCheck) {
   const verdict = !completeCheck(check) ? badge("Evidence incomplete", "hold")
-    : check.accepted && !staleDependency(check) && !check.findings.length ? badge("Check passed", "pass") : badge("Check failed", "hold")
+    : check.evidence?.status === "current" && check.accepted && !staleDependency(check) && !check.findings.length ? badge("Check passed", "pass") : badge("Check failed", "hold")
   return h("article", { className: "integration" },
     line(h("h3", { id: "combined" }, "Combined revision"), verdict),
     h("p", null, "Independent local check of the contract and consumer together."),
@@ -168,6 +187,10 @@ function recovery(receipt: PilotReceipt) {
     h("p", null, "Contract turn ", code(recovered.turnID)),
     h("p", null, "Original admissions · ", recovered.originalAdmissionCount),
     h("p", null, recovered.oldGrantRejected ? "Previous grant rejected." : "Previous grant rejection unconfirmed."),
+    scopedHandoff(receipt) && h("div", null,
+      h("p", null, "One message reached the consumer after restart. Incorporation and model consumption remain unknown."),
+      disclosure("Handoff evidence", ["Plan SHA-256", receipt.coordination.planSHA256],
+        ["Consumer turn", receipt.coordination.message.turnID], ["Message digest", receipt.coordination.message.digest])),
     caption("A turn receipt identifies the queued request. No sandbox checkpoint or live resume is verified here."))
 }
 

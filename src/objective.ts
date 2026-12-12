@@ -124,6 +124,22 @@ export class ObjectiveControl {
     })
   }
 
+  /** Release only the exact parent identities for independent review. These
+   * prove admission, never completion, settlement or permission to publish. */
+  async reviewInputs() {
+    return this.storage.transaction(async txn => {
+      await this.require(txn, "contract", "recover")
+      await this.require(txn, "consumer", "recover")
+      const { cancelled, fingerprint, contract, consumer } = read(await txn.get(key), this.plan)
+      if (cancelled) throw new Error("objective_cancelled")
+      if (contract.status !== "recorded" || consumer.status !== "recorded" ||
+        contract.turnID === consumer.turnID || contract.bindingID === consumer.bindingID) {
+        throw new Error("objective_incomplete")
+      }
+      return { planSHA256: fingerprint, turns: [contract.turnID, consumer.turnID] as const }
+    })
+  }
+
   /** Stop further claims. A caller still needs the original per-turn
    * cancellation and settlement receipts for claims already made. */
   async stopClaims() {

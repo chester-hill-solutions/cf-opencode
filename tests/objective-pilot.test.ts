@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { compose } from "../integrations/harness/objective-composition"
 import { freezeChecker, verifyCandidate } from "../integrations/harness/objective-oracle"
 import { git, observeContract, seed } from "../integrations/harness/objective-git"
-import { origin, pilot } from "../integrations/harness/objective-spec"
+import { prepareObjective } from "../src/objective-plan"
+import { objective, origin, pilot } from "../integrations/harness/objective-spec"
 import { offlineManifest, verifiedWitness } from "../integrations/harness/objective-witness"
 import { branchScope } from "../src/branch-grant"
 import { workTurnURL } from "../src/work-turn-link"
@@ -18,14 +19,18 @@ async function example() {
     return { slot: target.slot, turnID, workingBranch: target.selection.workingBranch, state: "queued",
       workURL: workTurnURL(new URL(origin), target.key, turnID) }
   }))
-  return { ...pilot, receipts, providerCalls: 0,
+  const coordination = {
+    planSHA256: (await prepareObjective(objective)).fingerprint, turns: receipts.map(row => row.turnID),
+    message: { turnID: receipts[1]?.turnID, digest: "a".repeat(64), deliveries: 1, incorporation: "unknown", modelConsumption: "unknown" },
+  }
+  return { ...pilot, receipts, coordination, providerCalls: 0,
     recovered: { slot: "contract", turnID: receipts[0]?.turnID, originalAdmissionCount: 1, oldGrantRejected: true } }
 }
 
 test("an assignment needs both exact scoped Work receipts and recovery evidence", async () => {
   const sample = await example()
   const [first, second] = sample.receipts
-  const recovered = sample.recovered
+  const { recovered, coordination } = sample
   for (const change of [
     { runID: crypto.randomUUID() }, { expectedBaseCommit: "a".repeat(40) },
     { receipts: [first] }, { receipts: [second, first] }, { receipts: [first, first] },
@@ -34,6 +39,10 @@ test("an assignment needs both exact scoped Work receipts and recovery evidence"
     { receipts: [{ ...first, state: "completed" }, second] },
     { recovered: undefined }, { recovered: { ...recovered, originalAdmissionCount: 2 } },
     { recovered: { ...recovered, oldGrantRejected: false } }, { recovered: { ...recovered, turnID: second?.turnID } },
+    { coordination: undefined }, { coordination: { ...coordination, planSHA256: "b".repeat(64) } },
+    { coordination: { ...coordination, turns: [...coordination.turns].reverse() } },
+    { coordination: { ...coordination, message: { ...coordination.message, turnID: first?.turnID } } },
+    { coordination: { ...coordination, message: { ...coordination.message, deliveries: 2 } } },
     { providerCalls: 1 }, { token: "unexpected" },
   ]) await expect(verifiedWitness({ ...sample, ...change })).rejects.toThrow()
 })
@@ -45,13 +54,21 @@ test("disjoint edits fail independently, a bounded correction passes only after 
     expect(await seed(source)).toBe(pilot.expectedBaseCommit)
     const checkerSHA256 = await freezeChecker()
     const witness = await verifiedWitness(await example())
-    const { workers, integration, history } = await compose({ scratch, source, checkerSHA256, witness })
+    const plan = { scratch, source, checkerSHA256, witness }
+    await expect(compose({ ...plan, checkerSHA256: "5".repeat(64) })).rejects.toThrow("Unapproved checker")
+    const bad = structuredClone(witness)
+    bad.coordination.turns.reverse()
+    await expect(compose({ ...plan, witness: bad })).rejects.toThrow("Objective receipt mismatch")
+    const { workers, integration, history } = await compose(plan)
     expect(workers.map(worker => worker.paths)).toEqual([["contract.json"], ["consumer.json"]])
     expect(integration).toMatchObject({
       accepted: true, checkerSHA256, findings: [], commit: "40c3285fd0c33c2c2ee3db9aaae4d70ec07a622a",
       tree: "f6b33aa0ad84aabb17a75c7288f27c3e2166405b",
     })
     expect(history).toHaveLength(3)
+    expect(history.map(check => check.evidence.status)).toEqual(["stale", "stale", "stale"])
+    expect(history[0]?.evidence.path).toEqual(["integration", "consumer", "contract"])
+    expect(integration.evidence.status).toBe("current")
     const [stale, incompatible, refreshed] = history
     expect(history.every(check => !check.accepted)).toBe(true)
     if (!stale || !incompatible || !refreshed) throw new Error("Missing historical evidence")

@@ -5,7 +5,7 @@ import { compose } from "../integrations/harness/objective-composition"
 import { seed } from "../integrations/harness/objective-git"
 import { freezeChecker } from "../integrations/harness/objective-oracle"
 import type { PilotReceipt } from "../integrations/harness/objective-pilot-types"
-import { goal, pilot } from "../integrations/harness/objective-spec"
+import { goal, pilot, objective } from "../integrations/harness/objective-spec"
 import { runLocalWorker } from "../integrations/harness/objective-witness"
 import { renderObjectiveReview } from "./objective-review"
 
@@ -15,18 +15,20 @@ export async function runObjectivePilot(): Promise<PilotReceipt> {
   try {
     const source = join(scratch, "source")
     const checkerSHA256 = await freezeChecker()
+    if (checkerSHA256 !== objective.checkerSHA256) throw new Error("Independent checker no longer matches the approved plan.")
     const baseCommit = await seed(source)
     if (baseCommit !== pilot.expectedBaseCommit) throw new Error("The starting revision differs from the frozen fixture.")
     const witness = await runLocalWorker(scratch)
     const result = await compose({ scratch, source, checkerSHA256, witness })
     return {
       kind: "local-objective-pilot", runID: pilot.runID, repository: pilot.repository, baseCommit, goal,
-      ...result, recovered: witness.recovered,
+      ...result, recovered: witness.recovered, coordination: witness.coordination,
       usage: { providerCalls: witness.providerCalls, paidUSD: 0, spendCeilingUSD: 0 },
       publication: "simulated-only",
       limitations: [
-        "Local Worker receipts show admission, recovery and replay. Both queued turns were cancelled before execution.",
-        "Deterministic Git fixtures produced the changes. No model consumed the orders and no hosted image was checked.",
+        "Both queued turns were cancelled before execution. Local Git fixtures produced the changes.",
+        "One message reached a cold recipient once. Incorporation and model consumption remain unknown.",
+        "The local Worker verified admission and recovery. No hosted image was checked.",
         "Work links refer to the isolated test deployment. The temporary repositories and Worker state are discarded.",
         "No publication or remote-head check occurred. Approval, hosted recovery and external use remain unproven.",
       ],

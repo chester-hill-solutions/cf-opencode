@@ -84,6 +84,12 @@ jobs:
           bun scripts/smoke-work-setup-evidence.ts
           bun scripts/smoke-work-github-ci.ts
           bun scripts/smoke-work-run-claim.ts
+      - name: Recover both delegated turns and verify the offline review
+        env:
+          OBJECTIVE_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
+        run: |
+          bun --no-env-file scripts/objective-pilot.ts > "$RUNNER_TEMP/objective.json"
+          bun --no-env-file scripts/smoke-objective-review.ts < "$RUNNER_TEMP/objective.json"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
