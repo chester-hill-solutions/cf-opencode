@@ -1,3 +1,4 @@
+import { ObjectivePanel } from "../objective/panel"
 import { useCallback, useEffect, useReducer, useRef, useState } from "react"
 import {
   Alert,
@@ -482,6 +483,7 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
       {!bothFailed && (
         <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
+          <ObjectivePanel />
           <BranchRecovery active={Boolean(selection)} attempts={attempts} conversations={conversations} open={openConversation} />
           <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
         </div>

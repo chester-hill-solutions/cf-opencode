@@ -1,3 +1,4 @@
+import { ObjectivePanel } from "../objective/panel"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronDown, History, MessageSquare, Plus, RefreshCw, X } from "lucide-react"
 import { Button } from "@aboiteau/ui"
@@ -153,7 +154,10 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
         <h2>Recent conversations</h2>
         <HistoryList rows={chatHistory(rows, props.recovery.entries, props.agent)} selected={choice.key}
           pending={props.recovery.entries} disabled={disabled} select={select} titles={titles} />
-        <a href="/workspace/">All conversations in Work →</a>
+        <div className="objective-entry">
+          <ObjectivePanel />
+          <a href="/workspace/">All conversations in Work →</a>
+        </div>
       </aside>
       <section className="chat-room" aria-label="Chat">
         <div className="chat-toolbar">

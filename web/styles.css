@@ -2,6 +2,7 @@
 @import "../packages/ui/src/styles/aboiteau.css";
 @import "./settings/openai-channel.css";
 @import "./chat/chat.css";
+@import "./objective/objective.css";
 @source "../packages/ui/src";
 @source "./";
 
