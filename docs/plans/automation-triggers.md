@@ -17,3 +17,12 @@ Agent management shipped in #314. Each saved Work automation owns a task, worksp
 ## Follow-through
 
 Retain explicit free manual naming and user-initiated suggestions. Restrict model choice to available low-cost options with payer, quota and budget visibility. Preserve existing paid limits. Assess opt-in sandboxed checks before model execution separately, with no code from webhook bodies. Keep deployment and live provider actions outside the verification plan.
+
+## Preflight design after trigger delivery
+
+Both triggers can save work before inference. Today the webhook event filter and field checks make a deterministic decision before any turn exists. For scheduled work, a useful next option is **Only run when the base branch changes**. The design below is a proposal. The scheduler currently submits the saved task for each eligible time.
+
+- Require a verified repository binding. Use the already authorized remote-head reader against the exact saved repository and branch. Keep network reads outside the storage transaction and pass no provider key, repository credential, or raw event to a script.
+- Save a pending decision keyed by the rule ID, revision, profile, repository binding and occurrence. A cron occurrence uses its local minute. A webhook uses its delivery ID. A manual run uses its request UUID. On restart, retry unfinished reads and reuse committed outcomes.
+- Compare the observed commit to the last successfully completed run for that binding. Under the admission lock, revalidate the rule, trigger, grant and scope. Commit the skip reason or one queue admission alongside the cursor and replay receipt. Fail closed on uncertain authority or unavailable data. Preserve the existing approval and budget checks at dispatch.
+- Introduce programmable checks only after a fixed check proves useful. Evaluate the pinned [OpenCode executor](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/codemode/src/codemode/codemode.ts) in isolation with approved programs, read-only facts, no network, no secrets and explicit CPU, memory and output limits. Accept a decision and bounded explanation only. Test termination, replay, scope changes and crash recovery before enabling the option.
