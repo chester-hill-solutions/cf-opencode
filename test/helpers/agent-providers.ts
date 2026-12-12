@@ -13,6 +13,7 @@ export class ProviderFixture {
   offline = false
   incomplete = 0
   extraModel = false
+  namingModels: string[] = []
   missingIntegration = false
   failKey = false
   private label = ""
@@ -65,6 +66,7 @@ export class ProviderFixture {
     if (this.incomplete-- > 0) return Response.json({ data: [] })
     if (this.offline) return new Response("synthetic-secret", { status: 503 })
     return Response.json({ data: [
+      ...this.namingModels.map(id => ({ providerID: "openai", id, name: id, enabled: true })),
       ...(this.extraModel ? [{ providerID: "novel", name: "Available", id: "available-now", enabled: true }] : []),
       { providerID: "opencode", name: "Existing", id: "deepseek-v4-pro", enabled: true },
       { providerID: "novel", name: "New", id: "v2/model", enabled: true, variants: [{ id: "high" }], headers: { token: "synthetic-secret" } },
