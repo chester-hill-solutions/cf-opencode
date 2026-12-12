@@ -1,3 +1,4 @@
+import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
@@ -82,10 +83,10 @@ export default {
       return handleGithubCallback(request, env, url)
     }
 
-    if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
-
     if (API_OR_MCP.test(url.pathname)) {
-      return apiRoute(request, env, url, ctx)
+      const input = await boundApiRequest(request)
+      if (input instanceof Response) return input
+      return apiRoute(input, env, url, ctx)
     }
 
     return publicIngress(request, env, ctx, url)
@@ -123,6 +124,7 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)
@@ -345,7 +347,7 @@ async function handleApi(
   }
 
   if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
-    // The DO owns strict routing and bounded parsing; preserve the body stream.
+    // The DO applies operation-specific schemas and tighter payload limits.
     const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
       method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI), body: request.body,
     })
