@@ -1,6 +1,6 @@
 # Delivery continuity · 12 December 2026
 
-Snapshot taken at 20:01 UTC. Commit IDs below identify specific local or merged
+Snapshot taken at 20:01 UTC and updated at 20:20 UTC. Commit IDs below identify specific local or merged
 checkpoints. A local branch still needs review and CI before it is a release.
 See [production readiness](production-readiness-2026-12-12.md) for earlier
 acceptance evidence and [the roadmap](../roadmap.md) for release gates.
@@ -13,7 +13,12 @@ acceptance evidence and [the roadmap](../roadmap.md) for release gates.
 | #308 cac94d6 | Live model discovery, bounded cache, effort variants and effective owner limits within operator policy. The live catalogue remains authoritative for selection. |
 | #309 466b4a8 | Revocable shared-agent browser access and per-request shared reply reads. A previously authorized grant was verified with the existing two mappings. Preserve its narrower scope and the personal login default. |
 | #311 052fce4 | Hosted Worker rollout verified at 100%, strict tenancy, matching Settings assets and paired 86d9b9d79f image pins. Main CI 49014050216 and Image 49014050128 passed. See the isolated rehearsal below. |
-| #314 060efe4 | Merged from 16fbcaf with identical trees. Includes names, daily schedules, recovery, pending Slack notice handling and billing disclosure. Image 49019104238 passed. Main CI 49019104415 was running at capture. The management lead owns deployment verification. |
+| #314 060efe4 | Merged from 16fbcaf with identical trees. Includes names, daily schedules, recovery, pending Slack notice handling and billing disclosure. Image 49019104238 passed. Main CI 49019104415 passed. The management lead owns deployment verification. |
+
+#316 merged as 12c94e7 with the same tree as 58c469b after both jobs in
+49019996534 passed, including native upgrade and rollback. Main CI 49021466480
+and Image 49021466406 started. This is a source checkpoint, with no deployment
+verification implied.
 
 **Runtime release hold.** The #307 source rehearsal in run 49009067116 covered
 the upgrade and rollback from 166432d and a native checkpoint handoff. The
@@ -61,12 +66,12 @@ temporary secret was deleted. The reusable fixture is retained locally.
 
 | Owner | Checkpoint and boundaries | Next required step |
 | --- | --- | --- |
-| Security and runtime EM | Local codex/ordinary-json-bound 58c469b on #314. Ordinary API and MCP requests get a 1 MiB byte cap, deadline and cancellation before parsing or forwarding. Dedicated webhook and collector limits remain separate. | Local CI passed 2,382 tests. Complete remote checks for #316. Keep provider /v1 inputs independently bounded. |
-| Security and runtime EM with Experience EM | Local codex/slack-access ce450e1 on #314. Workspace means tenant. Includes membership and invitation work, optional Slack UI and two browser fixtures. Follow-up afd13be contains the additional browser tests. Thirty-six authentication and access tests passed, including a verified non-Slack acceptance, promotion and removal. | Verify email-bound acceptance, expiry, cancellation, privilege reduction, switching, zero-Slack operation and revocation. Complete inbound Slack runtime checks and enforce operator restrictions at start, replay, steering, decisions and access redemption. |
-| Operating model EM | Local codex/agent-recurrence 4be9e79 on candidate 16fbcaf. Twelve planner tests passed for selected days, DST, save checks and preview. | Resume after provider protocol handoff. Integrate Work and Settings, show three future occurrences, run Worker and browser tests. Reconcile current main and workspace roles first. |
+| Security and runtime EM | Merged codex/ordinary-json-bound 58c469b on #314. Ordinary API and MCP requests get a 1 MiB byte cap, deadline and cancellation before parsing or forwarding. Dedicated webhook and collector limits remain separate. | Local CI passed 2,382 tests. Verify main checks for #316. Keep provider /v1 inputs independently bounded. |
+| Security and runtime EM with Experience EM | Local codex/slack-access ce450e1 on #314. Workspace means tenant. Includes membership and invitation work, optional Slack UI and two browser fixtures. Follow-up afd13be contains the additional browser tests. 70d4bee adds the optional Slack runtime filters, operator-only bootstrap on ownerless workspaces, revocation and invitation recovery. The 48 targeted Worker tests and synthetic desktop and mobile browser checks passed. | Run full qualification after #316 integration at 797ce18. Verify merged membership constraints with inbound provider and webhook controls. |
+| Operating model EM | Local codex/agent-recurrence 4be9e79 on candidate 16fbcaf, followed by 8a3e84f and 1f4d6c2 for standard cron and three-run previews. Twelve planner tests passed for selected days, DST, save checks and preview. | Confirm remote qualification of Work and Settings. Preserve three future occurrences, Worker and browser tests. Reconcile current main and workspace roles first. |
 | Operating model EM | #314 name suggestion uses the owner's OpenAI key with GPT-4o mini and ten attempts per UTC day outside the workspace budget. | Deliver bounded auxiliary model choice, explicit payer and quota checks. Deliver standard cron and webhook ingestion as triggers on the same automation, retaining provider-specific URL and signature verification. |
 | Quality and evidence EM | Local codex/quality-evidence 3367820 on #311. Worker V8 capture ran 1,058 tests. The contract probe measured eight spans and 38 events. | Resume after provider backend integration. Add regression fixtures, opt-in CI reporting and an explicitly cost-bounded restore and task-success acceptance plan. No paid evaluation authorized. |
-| Provider integration EM with Operating model EM, UI specialist and Experience EM | Local codex/provider-channel on #311. Protocol, agent, model and key modules, client smoke and UI files are still uncommitted at capture. | Checkpoint each owned slice. Integrate latest Settings and membership boundaries. Verify model-only and explicit agent execution, streaming, cancellation, key scopes, revocation, SDK compatibility and budgets. Require an independently verified workspace owner for key issuance. |
+| Provider integration EM with Operating model EM, UI specialist and Experience EM | Local codex/provider-channel 91777f3 and 9d3a9ee. The protocol, agent, model and key modules, client smoke and UI have checkpoints. Twelve synthetic backend cases passed. Deployment modes default to off. | Reconcile main and integrate latest Settings and membership boundaries. Verify model-only and explicit agent execution, streaming, cancellation, key scopes, revocation, SDK compatibility and budgets. Require an independently verified workspace owner for key issuance. |
 
 ## Decisions and proposals
 
@@ -94,6 +99,6 @@ overlay path exists in its integrated candidate, which also includes the newer
 #309 session changes. The #314 worktree was clean and its merged tree matched
 the reviewed commit. Avoid reapplying those earlier overlays. The workspace
 and request branches were fast-forwarded to #314 with their edits preserved.
-The provider and quality branches still need that integration. Keep the
+The provider and quality branches are integrating those changes separately. Keep the
 existing private drafts and unrelated untracked files separate. Earlier
 offline setup PRs #292–295 remain open on their own stacked bases.
