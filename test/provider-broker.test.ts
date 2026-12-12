@@ -140,7 +140,7 @@ it("caps parallel grants independently of usage reported by the sandbox", async 
   expect(fetch).toHaveBeenCalledTimes(8)
 })
 
-async function prepare(key: string, supported: boolean, snapshot: boolean) {
+async function prepare(key: string, supported: boolean, snapshot: boolean, requiredBrowser = false) {
   await env.CHECKPOINTS.put(accountStateKey(home), "synthetic-seeded-secret")
   return runInDurableObject(env.CONVERSATION.getByName(key), async (instance, ctx) => {
     setMode(instance)
@@ -172,7 +172,13 @@ async function prepare(key: string, supported: boolean, snapshot: boolean) {
       }),
     }
     Object.defineProperty(ctx, "container", { configurable: true, value: container })
-    const internal = instance as unknown as { readiness: { prepare(): Promise<unknown> } }
+    const internal = instance as unknown as { readiness: { prepare(): Promise<unknown> }; startOptions(): ContainerStartupOptions }
+    const start = internal.startOptions.bind(internal)
+    internal.startOptions = () => {
+      const options = start()
+      return { ...options, env: { ...options.env, CRAB_BROWSER_REQUIRED: requiredBrowser ? "1" : "0",
+        CRAB_BROWSER_ENABLED: "1", CRAB_BROWSER_ACCESS_CLIENT_SECRET: "synthetic-browser" } }
+    }
     const failure = await internal.readiness.prepare().then(() => null, (error: Error) => error.message)
     return { failure, startup, config, calls }
   })
@@ -237,4 +243,12 @@ it("refuses unsupported models, repositories, transports, restricted policies an
   expect(eligibleBroker(isolated, { ...defaults, internet: { mode: "off", hosts: [] } })).toBe(false)
   expect(eligibleBroker({ ...isolated, PROVIDER_CHANNEL_MODES: "brokered-unknown" }, defaults)).toBe(false)
   expect(eligibleBroker({ ...isolated, CONTAINER_URL: "https://fixture.invalid" }, defaults)).toBe(false)
+})
+
+it("refuses to start when the operator requires an external browser", async () => {
+  const { key } = await fixture()
+  const blocked = await prepare(key, true, false, true)
+  expect(blocked.failure).toContain("required Crab browser")
+  expect(blocked.calls).not.toContain("start")
+  expect(fetch).not.toHaveBeenCalled()
 })
