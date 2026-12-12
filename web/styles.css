@@ -1404,6 +1404,8 @@
 .model-tools [data-slot="button"],
 .save-actions [data-slot="button"],
 .policy-restore [data-slot="button"],
+.agent-name [data-slot="button"],
+.agent-automations [data-slot="button"],
 .conversation-list :is(.button, [data-slot="button"]),
 .content-layout > .work-actions > [data-slot="button"] {
   max-inline-size: 100%;
@@ -2366,4 +2368,120 @@ html:has(.agent-settings) {
 .agent-error [role="alert"] {
   flex: 1 1 14rem;
   color: var(--destructive);
+}
+
+/* Agent identity and scheduled work */
+.agent-manage-link,
+.agent-automations a {
+  color: var(--primary);
+  font-size: 0.875rem;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.agent-manage-link {
+  display: inline-flex;
+  align-items: center;
+  inline-size: fit-content;
+  min-block-size: 2.25rem;
+}
+.agent-manage-link[aria-disabled="true"] {
+  color: var(--muted-foreground);
+  text-decoration: none;
+}
+.agent-name,
+.agent-name-form,
+.agent-suggestion,
+.agent-automations,
+.agent-automation-list,
+.agent-automation-row,
+.agent-automation-edit {
+  display: grid;
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.agent-name-heading,
+.agent-name-actions,
+.agent-automation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem;
+}
+.agent-name-heading {
+  justify-content: space-between;
+}
+.agent-settings .agent-name h3,
+.agent-settings .agent-automations h3 {
+  margin: 0;
+}
+.agent-name-heading > div {
+  min-inline-size: 0;
+  flex: 1 1 15rem;
+}
+.agent-name-heading p,
+.agent-suggestion p,
+.agent-automation-meta {
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.agent-suggestion,
+.agent-automation-row {
+  padding: clamp(0.75rem, 2cqi, 1rem);
+  border-radius: var(--radius);
+  background: var(--background);
+}
+.agent-name [role="alert"],
+.agent-automations [role="alert"] {
+  color: var(--destructive);
+}
+.agent-automations {
+  padding-block-start: 1.25rem;
+  margin-block-start: 1.25rem;
+  border-block-start: 1px solid var(--border);
+}
+.agent-automation-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.agent-automation-edit .work-composer {
+  min-inline-size: 0;
+  margin-block: 0;
+}
+.agent-automations :is(input:not([type="radio"]), textarea, select),
+.agent-name input {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  font-size: max(1rem, 1em);
+}
+.agent-automations :is(fieldset, pre, code) {
+  min-inline-size: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 30rem) {
+  .agent-automation-actions [data-slot="button"],
+  .agent-name-actions [data-slot="button"] {
+    flex: 1 1 auto;
+  }
+}
+.agent-automation-notice:empty {
+  display: none;
+}
+.agent-automation-edit .work-composer > .settings-fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.agent-automation-edit .review-sync-option {
+  min-block-size: 2.5rem;
+}
+.agent-automation-edit h4 {
+  font-weight: 700;
+  scroll-margin-block: 6rem;
 }

@@ -36,13 +36,31 @@ function reopenPage() {
   window.location.replace(window.location.pathname.startsWith("/settings") ? "/settings/" : "/workspace/")
 }
 
-function CurrentAgent({ agent }: { agent?: Agent }) {
+function ManageAgent({ disabled, dirty, confirmDiscard }: SwitchProps) {
+  const local = typeof window !== "undefined" && /^\/settings\/?$/.test(window.location.pathname)
+  const blocked = !local && (disabled || (dirty && !confirmDiscard))
+  const href = local ? "#agent" : "/settings/#agent"
+  if (blocked) return <span className="agent-manage-link" aria-disabled="true">Name &amp; automations</span>
+  return (
+    <a className="agent-manage-link" href={href}
+      onClick={event => {
+        if (!local && dirty && !window.confirm("Open agent settings and close this conversation? Unsaved edits will be lost.")) {
+          event.preventDefault()
+        }
+      }}>
+      Name &amp; automations
+    </a>
+  )
+}
+
+function CurrentAgent({ agent, ...props }: SwitchProps & { agent?: Agent }) {
   if (!agent) return <p role="alert">Your previous agent is no longer available. Choose an agent to continue.</p>
   return (
     <div className="agent-current">
       <div><span>Current agent</span><Status tone={agent.personal && !agent.slack ? "neutral" : "warning"}>{scope(agent)}</Status></div>
       <strong>{agent.name}</strong>
       <code>{agentKey(agent)}</code>
+      <ManageAgent {...props} />
     </div>
   )
 }
@@ -135,12 +153,13 @@ export function AgentSwitcher(props: SwitchProps) {
   const { agents, agentScope } = state.session
   if (!agents?.length || !agentScope) return null
   const current = agents.find(agent => sameBinding(state.session, agent))
+  const disabled = props.disabled || writing
   return (
     <div role="group" aria-label="Agent access" className="agent-switcher">
-      <CurrentAgent agent={current} />
+      <CurrentAgent agent={current} {...props} disabled={disabled} />
       {(!current || agents.length > 1) && (
         <SwitchControl key={scopeKey(state.session)} current={current} agents={agents} {...props}
-          disabled={props.disabled || writing} />
+          disabled={disabled} />
       )}
       {current?.slack && (
         <p className="agent-shared">This agent’s settings and provider connections also apply to Slack work.</p>
