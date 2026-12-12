@@ -11,7 +11,7 @@ function canRetry(cause: unknown): boolean {
   return !(cause instanceof ApiError && [401, 403, 404].includes(cause.status))
 }
 
-function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: boolean, revision: number) {
+export function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: boolean, revision: number) {
   const [view, setView] = useState(initial)
 
   /**

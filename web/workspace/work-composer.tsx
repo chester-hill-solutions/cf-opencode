@@ -1,6 +1,7 @@
 import { useRef, useState, type FormEvent, type Ref } from "react"
 import { Button, FieldError } from "@aboiteau/ui"
 import type { WorkOrderDetails } from "../../src/work-order"
+import { ChatInput } from "../chat/composer"
 import { ApiError } from "../shared/api"
 import { scopeKey, trackWrite } from "../shared/agent-scope"
 import { sessionSnapshot } from "../shared/session"
@@ -18,7 +19,8 @@ interface ComposerProps {
   promptRef: Ref<HTMLTextAreaElement>
   bindingSaving: boolean
   onSubmissions(entries: WorkSubmission[]): void
-  onAccepted(turnID: string): void
+  onAccepted(turnID: string, text: string): void
+  chat?: { onDirty(value: boolean): void; queued: boolean }
 }
 
 function activeScope() {
@@ -39,7 +41,8 @@ async function prepareSubmission(
   }
   const key = crypto.randomUUID()
   const fingerprint = await workPromptFingerprint(key, text, workOrder)
-  return { kind: "pending", conversation, key, fingerprint, startedAt: Date.now() }
+  return { kind: "pending", conversation, key, fingerprint, startedAt: Date.now(),
+    ...workOrder && "retainGoal" in workOrder ? { chat: true } : {} }
 }
 
 function recoveryInstructions(submission: WorkSubmission): string {
@@ -94,7 +97,20 @@ function WorkSubmitActions({
   </>
 }
 
-export function WorkComposer({ token, conversation, scope, submission, promptRef, bindingSaving, onSubmissions, onAccepted }: ComposerProps) {
+function otherComposer(submission: WorkSubmission | undefined, chat: boolean) {
+  if (submission?.kind !== "pending" || !!submission.chat === chat) return
+  const target = chat ? "/workspace/" : "/chat/"
+  return <p role="status">A previous request needs review.{" "}
+    <a href={target + "?" + new URLSearchParams({ conversation: submission.conversation })}>Recover in {chat ? "Work" : "Chat"} →</a></p>
+}
+
+function chatRecovery(submission: WorkSubmission | undefined) {
+  if (!submission) return
+  if (submissionCanReplay(submission)) return "Retry the same message to check its receipt without sending twice."
+  return recoveryInstructions(submission)
+}
+
+export function WorkComposer({ token, conversation, scope, submission, promptRef, bindingSaving, onSubmissions, onAccepted, chat }: ComposerProps) {
   const [draft, setDraft] = useState("")
   const [details, setDetails] = useState<WorkOrderDetails>({})
   const [pending, setPending] = useState(false)
@@ -103,9 +119,8 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
   const sending = useRef(false)
   const recovering = submission && submission.kind !== "receipt" ? submission : undefined
 
-  function save(current: WorkSubmission | undefined, next: WorkSubmission | undefined) {
+  const save = (current: WorkSubmission | undefined, next: WorkSubmission | undefined) =>
     onSubmissions(replaceWorkSubmission(scope, conversation, current, next))
-  }
 
   async function dispatch(request: WorkRequestDraft, attempt: PendingSubmission, replayOnly: boolean) {
     let result: Awaited<ReturnType<typeof submitWork>>
@@ -117,19 +132,20 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
       setError(submitError(cause, next))
       return
     }
+    chat?.onDirty(false)
     setDraft("")
     setDetails({})
     setNotice(result.unconfirmed ? "Request recorded. Dispatch is unconfirmed. Check the selected turn." : "Request accepted.")
     try {
       save(attempt, { kind: "receipt", conversation, key: attempt.key, startedAt: attempt.startedAt, turnID: result.turnID })
     } finally {
-      onAccepted(result.turnID)
+      onAccepted(result.turnID, request.text)
     }
   }
 
   async function send(asNew: boolean) {
     if (sending.current || bindingSaving) return
-    const { request, problem } = normalizeWorkRequest(draft, details)
+    const { request, problem } = normalizeWorkRequest(draft, chat ? { retainGoal: true } : details)
     if (!request) {
       setError(problem)
       document.getElementById("workspace-prompt")?.focus()
@@ -157,11 +173,19 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     }
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     void send(false)
   }
 
+  const redirect = otherComposer(recovering, Boolean(chat))
+  if (redirect) return redirect
+  if (chat) return (
+    <ChatInput draft={draft} change={value => { setDraft(value); setError(""); chat.onDirty(!!value) }}
+      locked={bindingSaving} pending={pending} queued={chat.queued} error={error} notice={notice}
+      prompt={promptRef} submit={submit} recovering={chatRecovery(recovering)}
+      canRetry={!!recovering && submissionCanReplay(recovering)} sendNew={() => void send(true)} />
+  )
   return (
     <form className="work-composer" onSubmit={submit}>
       {recovering && <p id="work-submit-recovery" className="connection-note" aria-live="polite">{recoveryInstructions(recovering)}</p>}

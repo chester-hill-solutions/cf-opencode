@@ -1,6 +1,6 @@
 import { Field, FieldLabel, Textarea } from "@aboiteau/ui"
 import type { Ref } from "react"
-import { parseWorkOrder, WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT, type WorkOrderDetails } from "../../src/work-order"
+import { parseWorkOrder, WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT, type WorkOrderDetails, type WorkOrderInput } from "../../src/work-order"
 
 export const workOrderFields = [
   { key: "context", label: "Context or source" },
@@ -8,9 +8,9 @@ export const workOrderFields = [
   { key: "constraints", label: "Constraints" },
 ] as const satisfies readonly { key: keyof WorkOrderDetails; label: string }[]
 
-export interface WorkRequestDraft { text: string; workOrder?: WorkOrderDetails }
+export interface WorkRequestDraft { text: string; workOrder?: WorkOrderInput }
 
-export function normalizeWorkRequest(draft: string, details: WorkOrderDetails):
+export function normalizeWorkRequest(draft: string, details: WorkOrderInput):
   { request: WorkRequestDraft; problem?: never } | { request?: never; problem: string } {
   const text = draft.trim()
   if (!text) return { problem: "Enter a request to send." }
@@ -19,6 +19,7 @@ export function normalizeWorkRequest(draft: string, details: WorkOrderDetails):
     return { problem: `Shorten the request to ${WORK_ORDER_GOAL_LIMIT} characters when adding work order details.` }
   }
   if (parsed.error) return { problem: `Keep each work order detail within ${WORK_ORDER_DETAIL_LIMIT} characters.` }
+  if ("retainGoal" in details) return { request: { text, workOrder: details } }
   if (!parsed.order) return { request: { text } }
   const { goal, ...workOrder } = parsed.order
   return { request: { text: goal, workOrder } }

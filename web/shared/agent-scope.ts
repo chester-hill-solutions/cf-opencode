@@ -99,7 +99,7 @@ export function watchTabs(check: () => void) {
 
 
 export function clearAgentIntent() {
-  if (tab && /^\/(workspace|settings)\/?$/.test(tab.location.pathname)) {
+  if (tab && /^\/(workspace|settings|chat)\/?$/.test(tab.location.pathname)) {
     tab.history.replaceState(null, "", tab.location.pathname)
   }
 }

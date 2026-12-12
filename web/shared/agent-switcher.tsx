@@ -35,7 +35,8 @@ function failure(error: unknown) {
 
 function reopenPage() {
   // Drop any previous agent's turn links, setup intent and conversation parameters.
-  window.location.replace(window.location.pathname.startsWith("/settings") ? "/settings/" : "/workspace/")
+  const route = window.location.pathname
+  window.location.replace(/^\/(chat|settings)\/?$/.test(route) ? route : "/workspace/")
 }
 
 function ManageAgent({ disabled, dirty, confirmDiscard }: SwitchProps) {

@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "../packages/ui/src/styles/aboiteau.css";
 @import "./settings/openai-channel.css";
+@import "./chat/chat.css";
 @source "../packages/ui/src";
 @source "./";
 

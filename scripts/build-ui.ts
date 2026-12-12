@@ -60,6 +60,7 @@ const pages: Page[] = [
     entry: "onboarding",
   },
   { source: "web/settings.html", output: "settings/index.html", title: "Aboiteau · Settings", entry: "settings", robots: true },
+  { source: "web/chat.html", output: "chat/index.html", title: "Aboiteau · Chat", entry: "workspace", robots: true },
   { source: "web/workspace.html", output: "workspace/index.html", title: "Aboiteau · Work", entry: "workspace", robots: true },
   { source: "web/ui-kit.html", output: "ui-kit/index.html", title: "Aboiteau · Design system", entry: "ui-kit" },
   { source: "web/verify-email.html", output: "verify-email/index.html", title: "Aboiteau · Verify email", entry: "verify-email", robots: true },
@@ -121,6 +122,7 @@ await mkdir(resolve(output, "brand"), { recursive: true })
 await mkdir(resolve(output, "onboarding"), { recursive: true })
 await mkdir(resolve(output, "ui-kit"), { recursive: true })
 await mkdir(resolve(output, "settings"), { recursive: true })
+await mkdir(resolve(output, "chat"), { recursive: true })
 await mkdir(resolve(output, "workspace"), { recursive: true })
 await mkdir(resolve(output, "verify-email"), { recursive: true })
 await mkdir(resolve(output, "reset-password"), { recursive: true })

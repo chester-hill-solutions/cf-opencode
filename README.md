@@ -222,7 +222,9 @@ Queued messages can include `workOrder` with `context`, `constraints` and
 `acceptanceCriteria`. The message `text` supplies the goal. The optional details
 are retained with the exact turn and included in the idempotency comparison.
 Each detail accepts up to 1,200 characters. A structured goal accepts up to
-2,000 characters. The MCP `submit` tool accepts the same fields.
+2,000 characters. The MCP `submit` tool accepts the same fields. For a
+goal without extra instructions, HTTP clients can use `"workOrder": {"retainGoal": true}`
+alone, as Chat does. Omitting `workOrder` keeps plain-message behavior.
 
 `steer` requires a running, dispatched turn and accepts guidance without a new
 hold. Acknowledgement is admission, with `consumed: null`: if the run finishes
@@ -422,6 +424,15 @@ browser can open the link, connect to the deployment, and read the selected
 turn after it leaves the recent list.
 
 ### Browser workspace
+
+Open `/chat/` after signing in to start a conversation or revisit recent
+browser work with the selected agent. Each message (up to 2,000 characters)
+is saved as a Work order goal, visible to people with access to the
+conversation. Keep secrets out of messages. Chat shows recent turns and
+retained replies. Older Work requests without a saved goal show a placeholder.
+Use **Open in Work** to answer questions, approve tools, inspect changes or
+recover a workspace. Chat uses the same agent permissions, usage budget and
+queue as Work. It needs no client API key or OpenAI-compatible channel.
 
 Open `/workspace/` and sign in. Choose **New
 conversation** to start general work, or open an existing conversation to view
