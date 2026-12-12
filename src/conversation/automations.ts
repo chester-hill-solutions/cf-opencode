@@ -1,3 +1,5 @@
+import { processWebhook, isWebhookRoute } from "./webhook-delivery"
+import type { SavedHook } from "./webhook-settings"
 import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
 import { z } from "zod"
 import { pinAutomationSource } from "../automation-index"
@@ -32,13 +34,14 @@ export interface AutomationWakeFence {
 
 export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_unavailable" | "session_unavailable"
 
-interface RunReceipt extends AutomationRun {
+export interface RunReceipt extends AutomationRun {
   requestID?: string
   deliveryText?: string
   deliveryAttempts?: number
 }
 
-interface StoredAutomation {
+export interface StoredAutomation {
+  webhook?: SavedHook
   rule: DailyScheduleRule
   scope: AutomationScope
   processedThrough?: string
@@ -47,6 +50,7 @@ interface StoredAutomation {
 }
 
 interface AutomationOptions {
+  env?: Pick<Env, "TENANCY" | "VAULT_MASTER_KEY">
   storage: DurableObjectStorage
   withLock: <T>(task: () => Promise<T>) => Promise<T>
   scope: () => Promise<AutomationScope | null>
@@ -83,8 +87,8 @@ function staleSchedule(rule: DailyScheduleRule | undefined, input: z.infer<typeo
 }
 
 function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
-export function isAutomationRead(method: string, path: string): boolean {
-  return (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
+export function isAutomationControl(method: string, path: string): boolean {
+  return isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
 }
 
@@ -153,6 +157,7 @@ function publicRun(run: RunReceipt): AutomationRun {
     localDate: run.localDate,
     dueAt: run.dueAt,
     at: run.at,
+    ...(run.webhookDuplicates ? { webhookDuplicates: run.webhookDuplicates, webhookLastDuplicateAt: run.webhookLastDuplicateAt } : {}),
     status: run.status,
     ...(run.turnID ? { turnID: run.turnID } : {}),
     ...(run.reason ? { reason: run.reason } : {}),
@@ -235,12 +240,22 @@ export class ConversationAutomations {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname
-    if (path === "/workspace/automation/index" && request.method === "GET") return this.indexSummary()
+    if (isWebhookRoute(path)) return processWebhook({
+      storage: this.options.storage, storageKey: STORAGE_KEY, env: this.options.env, key: this.options.conversationKey,
+      scope: this.options.scope, matches: sameAutomationScope, withLock: this.options.withLock,
+      accept: (stored, task, id) => this.explicitReceipt(stored, id, "webhook", task),
+      bounded: runs => bounded(runs, this.options),
+    }, request)
+    if (path === "/workspace/automation/index") return request.method === "GET" ? this.indexSummary() : new Response(null, { status: 405 })
     if (path === "/workspace/automation/preview") return this.preview(request)
     if (path === GITHUB_REVIEW_PREVIEW_PATH) return this.previewReview(request)
     if (path === SLACK_DESTINATION_VERIFY_PATH) return this.verifyDestination(request)
     if (path === "/workspace/automation/run") return this.manualRunRequest(request)
     if (path !== "/workspace/automation") return new Response("not found", { status: 404 })
+    return this.action(request)
+  }
+
+  private action(request: Request) {
     if (request.method === "GET") return this.read()
     if (request.method === "DELETE") return this.remove(request)
     return this.saveRequest(request)
@@ -583,6 +598,7 @@ export class ConversationAutomations {
     const { currentScope, prior, rule, slackDestination } = prepared
     const stored: StoredAutomation = { rule, scope: currentScope, ...(prior?.processedThrough ? { processedThrough: prior.processedThrough } : {}),
       ...(slackDestination ? { slackDestination } : {}),
+      ...(prior?.webhook && sameAutomationScope(currentScope, prior.scope) ? { webhook: prior.webhook } : {}),
       runs: [] }
     return { rule, stored }
   }
@@ -635,25 +651,29 @@ export class ConversationAutomations {
       if (deliveryFull(stored)) {
         return response({ error: "Wait for pending Slack deliveries before starting another run." }, 409)
       }
-      const run = await this.manualReceipt(stored, requestID)
+      const run = await this.explicitReceipt(stored, requestID, "manual", stored.rule.task)
       stored.runs = await bounded([...stored.runs, run], this.options)
       await txn.put(STORAGE_KEY, stored)
       return response({ run: publicRun(run) })
     })
   }
 
-  private async manualReceipt(stored: StoredAutomation, requestID: string): Promise<RunReceipt> {
+  private async explicitReceipt(stored: StoredAutomation, requestID: string, trigger: "manual" | "webhook", task: string): Promise<RunReceipt> {
     const at = this.now()
     const runID = crypto.randomUUID()
+    if (deliveryFull(stored)) {
+      return { runID, requestID, at, trigger, ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
+        localDate: null, dueAt: null, status: "blocked", reason: "queue_full" }
+    }
     if (!sameAutomationScope(stored.scope, await this.options.scope())) {
-      const blocked = pendingDelivery({ runID, requestID, at, trigger: "manual", ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
+      const blocked = pendingDelivery({ runID, requestID, at, trigger, ruleID: stored.rule.ruleID, ruleRevision: stored.rule.revision,
         localDate: null, dueAt: null, status: "blocked", reason: "scope_changed" }, stored)
       if (blocked.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)
       return blocked
     }
-    const turn = await this.queuedTurn(stored.rule.task, at)
-    const outcome = await this.options.enqueueOwned(stored.rule.task, turn, { runID, scope: stored.scope })
-    const receipt = pendingDelivery(receiptForAdmission({ outcome, turn, runID, requestID, trigger: "manual", rule: stored.rule,
+    const turn = await this.queuedTurn(task, at)
+    const outcome = await this.options.enqueueOwned(task, turn, { runID, scope: stored.scope })
+    const receipt = pendingDelivery(receiptForAdmission({ outcome, turn, runID, requestID, trigger, rule: stored.rule,
       localDate: null, dueAt: null, at }), stored)
     if (receipt.slackDelivery === "pending") await this.options.scheduleDelivery?.(at)
     return receipt
@@ -737,7 +757,7 @@ export class ConversationAutomations {
 
 export interface AutomationWiringDeps {
   storage: DurableObjectStorage
-  env: SlackDestinationBindings["env"] & Pick<Env, "SETTINGS">
+  env: SlackDestinationBindings["env"] & Pick<Env, "SETTINGS" | "TENANCY" | "VAULT_MASTER_KEY">
   key: () => string | undefined
   withLock: AutomationOptions["withLock"]
   scope: AutomationOptions["scope"]
@@ -754,7 +774,7 @@ export interface AutomationWiringDeps {
 
 export function createConversationAutomations(deps: AutomationWiringDeps): ConversationAutomations {
   return new ConversationAutomations({
-    storage: deps.storage, withLock: deps.withLock, scope: deps.scope,
+    storage: deps.storage, env: deps.env, withLock: deps.withLock, scope: deps.scope,
     slackDestination: () => ({ key: deps.key(), env: deps.env }),
     review: { binding: deps.binding, token: deps.token },
     enqueueOwned: deps.enqueueOwned, schedule: deps.schedule, cancel: deps.cancel,

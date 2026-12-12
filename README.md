@@ -351,6 +351,36 @@ and, while their turn is retained, a `turnHistoryPath`. A missing turn returns
 `unknown` without a history path. A retained turn can itself have an unknown
 execution outcome.
 
+### Trigger an automation from a webhook
+
+A verified workspace owner can add a webhook to the saved automation. The webhook
+uses the same saved task, conversation queue, approval policy and budget checks.
+Turn off the schedule for webhook-only runs. **Test sample** previews the exact
+event filter and mapped top-level fields without running the task.
+
+Copy the URL and one-time secret into the sending service. Send an HTTPS POST
+with an `application/json` object up to 64 KiB and an `event` string. Configure
+up to eight scalar fields. Each selected field must be present. Strings are
+limited to 1,024 characters. Avoid secrets and personal data. Selected values
+enter the agent prompt and Work history as untrusted data. Use a trusted sender
+and review the automation’s tool permissions.
+
+| Request header | Value |
+| --- | --- |
+| `X-Aboiteau-Timestamp` | Unix seconds within five minutes of the receiver |
+| `X-Aboiteau-Delivery` | Unique event ID using 1–128 letters, numbers, dots, colons, hyphens or underscores |
+| `X-Aboiteau-Signature` | `sha256=` plus the lowercase hex HMAC-SHA256 digest of `timestamp.deliveryID.rawBody`, including the two periods, using the literal secret as a UTF-8 key |
+
+Retries use the same delivery ID and exact request bytes. Refresh the timestamp
+and signature if needed. A response with `accepted` records a queued turn.
+Inspect Work for the execution result. A paused or unmatched delivery is
+`skipped`. An invalid mapping or blocked admission is `failed`. During the
+seven-day replay window, repeat IDs return the first receipt and a different
+body with the same ID returns HTTP 409. After HTTP 429 or a transport error,
+back off and retry the same delivery. Each automation accepts up to 30 signed
+requests per minute including retries. Rotation replaces both URL and secret.
+Revocation stops future deliveries. Previously queued work remains in Work.
+
 ## Slack adapter
 
 Optional. Set `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` and `SLACK_BOT_USER_ID`, then point the Slack app at:

@@ -1,3 +1,4 @@
+import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
@@ -123,6 +124,7 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)

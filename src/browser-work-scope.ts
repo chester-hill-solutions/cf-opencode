@@ -1,3 +1,4 @@
+import { webhookManagement } from "./automation-webhook-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
@@ -126,6 +127,11 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
   request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
 }) {
   if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
+  if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
+    if (request.headers.get("x-aboiteau-session-id") !== actor.sessionID) return denied()
+    if (request.headers.get("x-aboiteau-agent-scope") !== agentScope) return denied()
+    return webhookManagement(request, env, agent, actor.userID).catch(unavailable)
+  }
   if (operation === "GET /api/agent/automations") return agentAutomations(env, url, agent).catch(unavailable)
   if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {

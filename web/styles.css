@@ -2512,3 +2512,13 @@ html:has(.agent-settings) {
   padding-inline-start: 1.25rem;
   list-style: decimal;
 }
+
+.webhook-editor {
+  overflow-wrap: anywhere;
+  & summary { cursor: pointer; font-weight: 600; padding-block: .5rem; }
+  & ul { list-style: disc; padding-inline-start: 1.25rem; }
+  & li { margin-block: .5rem; }
+  & h5 { font-weight: 700; }
+  & input { min-width: 0; width: 100%; }
+  & p:empty { display: none; }
+}

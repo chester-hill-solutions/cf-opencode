@@ -1,3 +1,5 @@
+import { WebhookEditor } from "./webhook-editor"
+import { hookOwner } from "./webhook-data"
 import { useState } from "react"
 import { Button, Field, FieldLabel, Input, NativeSelect } from "@aboiteau/ui"
 import { sameBinding, scopeKey } from "../shared/agent-scope"
@@ -10,7 +12,7 @@ import { ScheduleEditor, focusHeading } from "./schedule-editor"
 import { useAutomations, type Automations } from "./use-automations"
 
 type Props = { disabled: boolean; onDirtyChange(value: boolean): void }
-type Controls = { actions: Automations; disabled: boolean }
+type Controls = { actions: Automations & { owner: boolean }; disabled: boolean }
 type Row = Controls & { item: Schedule }
 
 function SourceChooser({ actions, keys, disabled }: Controls & { keys: string[] }) {
@@ -50,10 +52,10 @@ function SourceChooser({ actions, keys, disabled }: Controls & { keys: string[] 
 function ConfirmRemove({ actions, item, disabled }: Row) {
   return (
     <div className="agent-automation-edit">
-      <h4 tabIndex={-1} ref={focusHeading}>Remove this schedule?</h4>
-      <p>This permanently removes the schedule and its recorded run list. The conversation and Work turns will stay.</p>
+      <h4 tabIndex={-1} ref={focusHeading}>Remove this automation?</h4>
+      <p>This permanently removes the schedule, webhook and recorded run list. The conversation and Work turns will stay.</p>
       <div className="agent-automation-actions">
-        <Button variant="outline" isDisabled={disabled} onPress={() => actions.open()}>Keep schedule</Button>
+        <Button variant="outline" isDisabled={disabled} onPress={() => actions.open()}>Keep automation</Button>
         <Button variant="destructive" isDisabled={disabled} pending={actions.action === "remove"} pendingLabel="Removing…"
           onPress={() => void actions.remove(item)}>Confirm removal</Button>
       </div>
@@ -62,21 +64,28 @@ function ConfirmRemove({ actions, item, disabled }: Row) {
 }
 
 function ScheduleActions({ actions, item, disabled }: Row) {
-  const { rule, scope } = item.status
+  const { rule } = item.status
   if (!rule) return null
   const panel = actions.panel
   if (panel && panel.kind !== "lookup" && panel.item.conversation === item.conversation) {
+    if (panel.kind === "webhook") return <WebhookEditor item={panel.item} initial={panel.hook}
+      scope={panel.scope} disabled={disabled} close={() => actions.open()} />
     return panel.kind === "edit"
       ? <ScheduleEditor item={panel.item} actions={actions} disabled={disabled} />
       : <ConfirmRemove item={item} actions={actions} disabled={disabled} />
   }
-  const locked = disabled || !!panel
-  const readOnly = locked || !scope
+  return <ScheduleButtons item={item} actions={actions} disabled={disabled || !!panel} enabled={rule.enabled} />
+}
+
+function ScheduleButtons({ item, actions, disabled: locked, enabled }: Row & { enabled: boolean }) {
+  const readOnly = locked || !item.status.scope
   return (
     <div className="agent-automation-actions">
       <Button variant="outline" size="sm" isDisabled={readOnly} onPress={() => void actions.edit(item)}>Edit schedule</Button>
+      {actions.owner && <Button variant="outline" size="sm" isDisabled={readOnly}
+        onPress={() => void actions.webhook(item)}>Webhook</Button>}
       <Button variant="outline" size="sm" isDisabled={readOnly} onPress={() => void actions.toggle(item)}>
-        {rule.enabled ? "Pause" : "Resume"}
+        {enabled ? "Pause" : "Resume"}
       </Button>
       <Button variant="outline" size="sm" isDisabled={readOnly} onPress={() => void actions.run(item)}>Run now</Button>
       <Button variant="ghost" size="sm" isDisabled={locked} onPress={() => actions.open({ kind: "remove", item })}>Remove</Button>
@@ -118,7 +127,7 @@ function ScheduleList({ actions, disabled }: Controls) {
       {index.partial && <p role="status">Some conversations couldn’t be checked. Refresh automations to retry.</p>}
       {!index.items.length && !index.partial && <p>No automations found for this agent.</p>}
       <p className="agent-automation-meta">
-        {index.legacy && "Schedules created before indexing began may be missing. Find one with its exact conversation key. "}Run now uses the saved task, even when paused.
+        {index.legacy && "Schedules created before indexing began may be missing. Find one with its exact conversation key. "}Pausing stops scheduled and webhook runs. Run now uses the saved task, even when paused.
       </p>
       <SourcePanel actions={actions} disabled={disabled} />
       <ul className="agent-automation-list">
@@ -138,23 +147,24 @@ function ManagementActions({ actions, disabled }: Controls) {
         {index || error ? "Refresh automations" : "Manage automations"}
       </Button>
       {index && <Button size="sm" isDisabled={locked} onPress={() => void actions.chooseSource()}
-        pending={action === "sources"} pendingLabel="Loading…">Create or find schedule</Button>}
+        pending={action === "sources"} pendingLabel="Loading…">Create or find automation</Button>}
     </div>
   )
 }
 
 function AutomationPanel({ agent, scope, disabled, onDirtyChange }: Props & { agent: BrowserAgent; scope: string }) {
-  const actions = useAutomations(agent, scope, onDirtyChange)
+  const actions = { ...useAutomations(agent, scope, onDirtyChange), owner: hookOwner(scope) }
   const { action, index, error, notice } = actions
   const blocked = disabled || !!action
+  if (actions.panel?.kind === "webhook" && !actions.owner) return <p role="alert">Access changed. Reload to review your current permissions.</p>
   return (
     <div className="agent-automations">
       <div className="agent-name-heading">
         <h3>Automations</h3>
         <ManagementActions actions={actions} disabled={blocked} />
       </div>
-      {!index && <p className="agent-automation-meta">View and schedule tasks for this agent’s Work conversations.</p>}
-      {index && !agent.personal && <p>Schedule changes affect everyone who uses this agent.</p>}
+      {!index && <p className="agent-automation-meta">Create tasks for Work conversations. Run them manually, on a schedule or with a signed webhook managed by the workspace owner.</p>}
+      {index && !agent.personal && <p>Automation changes affect everyone who uses this agent.</p>}
       {error && <p role="alert">{error}</p>}
       <p role="status" aria-atomic="true" className="agent-automation-notice">{action ? "Working…" : notice}</p>
       <ScheduleList actions={actions} disabled={blocked} />

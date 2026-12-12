@@ -67,7 +67,7 @@ export function ScheduleEditor({ item, actions, disabled }: Props) {
 
   return (
     <div className="agent-automation-edit">
-      <h4 tabIndex={-1} ref={focusHeading}>{rule ? "Edit schedule" : "New schedule"}</h4>
+      <h4 tabIndex={-1} ref={focusHeading}>{rule ? "Edit schedule" : "New automation"}</h4>
       {!rule && <p className="agent-automation-meta">{conversation}</p>}
       {status.slackDestination && (
         <Checkbox isSelected={deliver} onChange={setDeliver} isDisabled={locked}>
