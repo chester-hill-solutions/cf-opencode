@@ -2,6 +2,7 @@ import { isBranchConversation } from "../conversation-key"
 import type { ConversationState, QueuedMessage } from "../conversation-state"
 import { internetPolicy } from "../internet-policy"
 import { TURN_TIMEOUT_MS } from "../lifecycle"
+import { isBrokerTurn } from "../provider-channel/broker"
 import type { HarnessSettings } from "../settings"
 import { parseConversationKey } from "../tenancy"
 
@@ -18,6 +19,7 @@ export function queuedSource(queued: Pick<QueuedMessage, "automation" | "source"
 
 function network(key: string, settings: HarnessSettings, unchanged: boolean) {
   if (!unchanged || !parseConversationKey(key)) return "unknown"
+  if (isBrokerTurn(key)) return "off"
   const restrictions = internetPolicy(settings)
   if (restrictions.some(policy => policy.mode === "off")) return "off"
   return restrictions.length ? "filtered" : "on"

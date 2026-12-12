@@ -55,6 +55,12 @@ describe("dispatch snapshot", () => {
     expect(metadata(context)).toEqual(minimal)
   })
 
+  test("reports the offline container boundary for brokered jobs", () => {
+    const context = new StartupContext()
+    context.observe("tenant:example:agent:alpha:/broker-turn-sensitive", defaultSettings({}), state, true)
+    expect(metadata(context).network).toBe("off")
+  })
+
   test("never infers network access from changed or unscoped settings", () => {
     const context = new StartupContext()
     context.observe(key, settings, { ...state, checkpointPending: true }, false)
