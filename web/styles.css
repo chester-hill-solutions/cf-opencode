@@ -2691,7 +2691,6 @@ html:has(.agent-settings) {
   grid-template-columns: minmax(0, 1fr);
   gap: .25rem;
   padding-block-end: .625rem;
-  border-bottom: 1px solid var(--border);
 }
 .workspace-identity b {
   color: var(--foreground);

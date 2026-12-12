@@ -9,9 +9,9 @@ export function parseInvitation(hash: string): Invitation | undefined {
   return { workspaceID: parts[1], invitationID: parts[2], token: parts[3] }
 }
 
-export function invitationLink(invitation: Invitation) {
+export function invitationLink(invitation: Invitation, origin: string) {
   const { workspaceID, invitationID, token } = invitation
   const fragment = "#invite=" + workspaceID + "." + invitationID + "." + token
   if (!parseInvitation(fragment)) throw new Error("This invitation link could not be prepared.")
-  return window.location.origin + "/settings/" + fragment
+  return origin + "/settings/" + fragment
 }

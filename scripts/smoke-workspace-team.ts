@@ -65,6 +65,9 @@ function membership() {
       state.epoch++
       return { json: { ok: true } }
     }
+    return defaults(path)
+  }
+  function defaults(path: string): Reply {
     if (path === "/api/agent/preferences" && state.active.role !== "member") return { json: {
       workspaceRepo: "", workspaceBranch: "main", model: "fixture/model", streaming: true, pollSeconds: 3,
       dailyBudgetUSD: 4, maxContainers: 2, version: 1, permissions: { allow: [], ask: [], deny: [] },
@@ -131,6 +134,24 @@ async function people(page: Page, state: State) {
   await button(page, "Close people").click()
 }
 
+async function boundaries(page: Page, state: State) {
+  state.active = { ...personal, role: "admin" }
+  await page.reload()
+  await button(page, "Manage people").click()
+  assert(await page.getByLabel("Invitation role").isDisabled())
+  assert.equal(await button(page, "Make " + other.email + " a member").count(), 0)
+  await page.locator("#team-email").fill("private-draft@example.invalid")
+  state.active = { ...personal, role: "member" }
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+  await page.getByText(/You’re a member/).waitFor()
+  assert.equal(await page.locator("#team-email").count(), 0)
+  state.active = { ...personal, role: "legacy" }
+  await page.reload()
+  await page.getByText(/Ask a workspace owner or admin/).waitFor()
+  assert.equal(await button(page, "Manage people").count(), 0)
+  state.active = personal
+}
+
 async function join(page: Page, state: State) {
   const url = origin + "/settings/#invite=group.test." + token
   await page.goto(origin + "/workspace/")
@@ -176,6 +197,7 @@ try {
     try {
       await people(page, state)
       await exerciseSlack(page, inspect)
+      await boundaries(page, state)
       await join(page, state)
       assert.deepEqual(state.unexpected, [])
       console.log("PASS workspace membership, Slack and invite journey at " + width + "px")

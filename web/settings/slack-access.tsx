@@ -26,7 +26,7 @@ function Summary({ view, draft, title }: { view: EditableView; draft: SlackPolic
       {policy.mode !== "disabled" && (
         <>
           <p>Selected · {policy.channelIDs.join(", ") || "None"}</p>
-          <p>After operator limits · {channels} channels and {direct} direct messages eligible</p>
+          <p>Eligible channels · {channels} · Direct messages · {direct}</p>
           {channels + direct === 0 && <p className="policy-caution">No Slack conversations can send work or approvals.</p>}
         </>
       )}

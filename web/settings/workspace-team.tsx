@@ -160,7 +160,7 @@ function People({ disabled, onDirtyChange, workspaceID, viewer }: Props & Scope)
       }}
         send={invite => void request(async () => {
           const result = await issueInvitation(team, invite)
-          return { kind: "invited", link: { email: invite.email.trim(), url: invitationLink(result), expiresAt: result.expiresAt } }
+          return { kind: "invited", link: { email: invite.email.trim(), url: invitationLink(result, window.location.origin), expiresAt: result.expiresAt } }
         }, "sending")} />
       {inviteIssue && <p role="alert">{inviteIssue}</p>}
       {change && <ConfirmChange change={change} disabled={locked} cancel={reset}
