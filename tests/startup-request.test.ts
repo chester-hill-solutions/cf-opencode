@@ -5,7 +5,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ACCOUNTING_POLICY_CONFIG } from "../src/accounting-policy"
 import { buildPermissionRules } from "../src/permissions"
+import { isSettled, latestAssistantReply, type MessageInfo } from "../src/messages"
 import { defaultSettings } from "../src/settings"
+import { prepareExecutionContext, observeExecutionContext } from "../integrations/harness/objective-context"
+import { contextInput } from "./objective-fixture"
 import { StartupContext } from "../src/conversation/startup-context"
 
 const runtime = join(import.meta.dir, "../runtime/opencode")
@@ -29,6 +32,7 @@ function launch(root: string, port: number, password: string, profile: Record<st
   const workspace = join(root, "workspace")
   const config = { ...ACCOUNTING_POLICY_CONFIG, model: "local-startup/synthetic", plugins: [fixture],
     permissions: buildPermissionRules(defaultSettings({}).permissions, workspace, home) }
+  if (profile.STARTUP_OBJECTIVE) config.permissions.push({ action: "read", resource: "contract.json", effect: "ask" })
   return Bun.spawn([process.execPath, "--no-env-file", "--no-install", join(runtime, "server.ts")], {
     cwd: workspace, stdout: "ignore", stderr: "ignore",
     env: {
@@ -58,29 +62,43 @@ function profileMetadata(sessionID: string) {
   return startup.metadata(sessionID, "operation", "automation")
 }
 
-async function firstRequest(root: string, profile: Record<string, string>) {
+interface Session {
+  sessionID: string
+  connect(): ReturnType<typeof OpenCode.make>
+  child: Bun.Subprocess
+  password: string
+}
+
+async function withSession<T>(root: string, profile: Record<string, string>, run: (session: Session) => Promise<T>) {
   const location = { directory: join(root, "workspace") }
   await mkdir(location.directory)
   const port = await loopbackPort()
   const password = crypto.randomUUID()
   const child = launch(root, port, password, profile)
   try {
-    const client = OpenCode.make({ baseUrl: `http://127.0.0.1:${port}`, headers: { authorization: "Basic " + btoa("opencode:" + password) } })
+    const connect = () => OpenCode.make({ baseUrl: `http://127.0.0.1:${port}`, headers: { authorization: "Basic " + btoa("opencode:" + password) } })
+    const client = connect()
     await waitUntil(child, () => client.session.list().then(() => true, () => false), "server")
     await waitUntil(child, async () => (await client.model.list({ location })).data.some(x => x.providerID === "local-startup"), "model")
     const session = await client.session.create({ location, title: "Startup test", model: { providerID: "local-startup", id: "synthetic" } })
-    await client.session.prompt({ sessionID: session.id, text: "Check the repository.", metadata: profileMetadata(session.id) })
-    const report = join(root, "report")
-    await waitUntil(child, () => Bun.file(report).exists(), "first model request")
-    const data = await Bun.file(report).json() as { names: string[]; system: string; bytes: number }
-    expect(data.system).not.toContain(password)
-    return data
+    return await run({ sessionID: session.id, connect, child, password })
   } finally {
     child.kill()
     const kill = setTimeout(() => child.kill("SIGKILL"), 3000)
     await child.exited
     clearTimeout(kill)
   }
+}
+
+function firstRequest(root: string, profile: Record<string, string>) {
+  return withSession(root, profile, async ({ connect, sessionID, child, password }) => {
+    await connect().session.prompt({ sessionID, text: "Check the repository.", metadata: profileMetadata(sessionID) })
+    const report = join(root, "report")
+    await waitUntil(child, () => Bun.file(report).exists(), "first model request")
+    const data = await Bun.file(report).json() as { names: string[]; system: string; bytes: number }
+    expect(data.system).not.toContain(password)
+    return data
+  })
 }
 
 describe("first request at the pinned runtime's synthetic streaming provider", () => {
@@ -109,3 +127,50 @@ describe("first request at the pinned runtime's synthetic streaming provider", (
     }, 90_000)
   }
 })
+
+test("one consumer prompt carries the same scoped evidence through a permission pause and reconnect", async () => {
+  const root = await mkdtemp(join(tmpdir(), "objective-startup-"))
+  try {
+    await withSession(root, { STARTUP_OBJECTIVE: "1" }, async ({ connect, sessionID, child }) => {
+      const input = await contextInput()
+      const context = await prepareExecutionContext(input)
+      await Bun.write(join(root, "workspace", "contract.json"), '{"unit":"cent","scale":100}\n')
+      const text = "Check the consumer.\n" + context.text
+      await connect().session.prompt({ sessionID, text })
+      const second = connect()
+      const requests = () => second.permission.list({ sessionID })
+      await waitUntil(child, async () => {
+        if (await Bun.file(join(root, "report.2")).exists()) throw new Error("Unexpected provider continuation")
+        return (await requests()).length === 1
+      }, "read approval")
+      const [read] = await requests()
+      expect(read?.resources).toEqual(["contract.json"])
+      if (!read || read.sessionID !== sessionID || read.action !== "read") throw new Error("Missing scoped read.")
+      const report = async (step: number) => {
+        const path = join(root, "report." + step)
+        await waitUntil(child, () => Bun.file(path).exists(), "provider request " + step)
+        const observation = await Bun.file(path).json() as { user: string; system: string; toolsSeen: number }
+        expect(observation.toolsSeen).toBe(step - 1)
+        expect(observation.system).not.toContain(input.delivery.text)
+        expect(observation.system).not.toContain(input.contractSHA256)
+        expect(observation.user).toContain(input.contractSHA256)
+        expect(observation.user).toContain("consumer output unchecked")
+        expect(observation.user).toContain(input.delivery.text)
+        return observeExecutionContext(context, observation.user)
+      }
+      const first = await report(1)
+      expect(first.inclusion).toBe("observed")
+      expect(await Bun.file(join(root, "report.2")).exists()).toBe(false)
+      await second.permission.reply({ sessionID, requestID: read.id, decision: "once" })
+      expect(await report(2)).toEqual(first)
+      const history = () => second.session.context({ sessionID }) as Promise<MessageInfo[]>
+      await waitUntil(child, async () => isSettled(await history()), "completed reply")
+      const messages = await history()
+      expect(messages.filter(row => row.type === "user")).toHaveLength(1)
+      expect(latestAssistantReply(messages)).toBe("done")
+      expect(await Bun.file(join(root, "report.3")).exists()).toBe(false)
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}, 90_000)
