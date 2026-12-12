@@ -66,14 +66,12 @@ function readTurns() {
   return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/turns`, { headers: api })
 }
 
-function loseFirstCommittedUsageAck(instance: object) {
+function loseFirstCommittedUsageAck(instance: object, evidence: { reports: number; committedReceipt?: unknown }) {
   type SettingsStub = { fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> }
   type SettingsNamespace = { getByName(name: string): SettingsStub }
   const holder = instance as { env: { SETTINGS: SettingsNamespace } }
   const originalEnv = holder.env
   const original = originalEnv.SETTINGS
-  let reports = 0
-  let committedReceipt: unknown
   const wrapped: SettingsNamespace = {
     getByName(name) {
       const stub = original.getByName(name)
@@ -83,10 +81,10 @@ function loseFirstCommittedUsageAck(instance: object) {
         if (url.pathname !== "/usage" || (input instanceof Request ? input.method : init?.method ?? "GET") !== "POST") {
           return stub.fetch(input, init)
         }
-        reports++
+        evidence.reports++
         const response = await stub.fetch(input, init)
-        if (reports === 1) {
-          committedReceipt = await response.clone().json()
+        if (evidence.reports === 1) {
+          evidence.committedReceipt = await response.clone().json()
           return Response.json({ error: "synthetic lost usage acknowledgement" }, { status: 503 })
         }
         return response
@@ -94,7 +92,6 @@ function loseFirstCommittedUsageAck(instance: object) {
     },
   }
   holder.env = Object.assign(Object.create(originalEnv), { SETTINGS: wrapped })
-  return { reports: () => reports, committedReceipt: () => committedReceipt }
 }
 
 it("keeps long-turn activity, approval, queue and settlement distinct across reconnect", async () => {
@@ -102,7 +99,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
   const globalSettings = env.SETTINGS.getByName("global")
   const originalSettings = await (await globalSettings.fetch("https://settings/get")).json() as { streaming?: boolean }
   await globalSettings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
-  const conversation = env.CONVERSATION.getByName(key)
+  let conversation = env.CONVERSATION.getByName(key)
   let prompts = 0
   let toolActivityAt = Date.now()
   let nextToolActivityAt: number | undefined
@@ -117,7 +114,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
   const replies: string[] = []
   const history: RuntimeMessage[] = []
   const transportCalls: string[] = []
-  let usageReceipt: ReturnType<typeof loseFirstCommittedUsageAck> | undefined
+  const usageReceipt: { reports: number; committedReceipt?: unknown } = { reports: 0 }
   async function observeTurn() {
     await runInDurableObject(conversation, async (instance, state) => {
       const current = await new ConversationStore(state.storage).get()
@@ -221,6 +218,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     [`${longSession}/prompt`, promptTurn],
     [`${longSession}/context`, readContext],
     [`${longSession}/permission`, permissionList],
+    [`${longSession}/permission/req_long_tool`, () => json({ data: { id: "req_long_tool", sessionID: "ses_long_turn", action: "shell" } })],
     [`${longSession}/permission/req_long_tool/reply`, permissionReply],
     [`${longSession}/form`, () => json({ data: [] })],
     ["/api/experimental/session/ses_long_turn/log", usageLog],
@@ -237,17 +235,22 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
   } })
 
   Object.defineProperty(Conversation.prototype, "transport", { configurable: true, writable: true, value: container })
+  const connectRuntime = () => runInDurableObject(conversation, async (instance) => {
+    instance.transport = container
+    Object.assign(Reflect.get(instance, "env"), { SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user,
+      SLACK_BOT_TOKEN: slackToken, SLACK_BOT_USER_ID: "UBOT" })
+    const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
+    adapter.postChunked = async (_target, text) => { replies.push(text) }
+    runtimeCache(instance).markVerified(container(4000), "long-turn-recovery", true)
+    loseFirstCommittedUsageAck(instance, usageReceipt)
+  })
+  async function interrupt() {
+    await expect(runInDurableObject(conversation, (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+    conversation = env.CONVERSATION.getByName(key)
+    await connectRuntime()
+  }
   try {
-    await runInDurableObject(conversation, async (instance) => {
-      instance.transport = container
-      Object.assign(Reflect.get(instance, "env"), { SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user,
-        SLACK_BOT_TOKEN: slackToken, SLACK_BOT_USER_ID: "UBOT" })
-      const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
-      adapter.postChunked = async (_target, text) => { replies.push(text) }
-      runtimeCache(instance).markVerified(container(4000), "long-turn-recovery", true)
-      usageReceipt = loseFirstCommittedUsageAck(instance)
-    })
-
+    await connectRuntime()
     const firstEventID = `Ev-long-first-${crypto.randomUUID()}`
     await sendMention(firstEventID, "Run the long tool operation")
     await deliverSlackEvent(firstEventID)
@@ -336,6 +339,16 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     expect(action).toBeDefined()
     const button = JSON.parse(String(action?.value)) as { key: string; requestID: string; channel: string }
 
+    // Kill the owner while a tool is blocked and a second turn waits behind it.
+    const originalHold = await runInDurableObject(conversation, async (_instance, state) =>
+      (await new ConversationStore(state.storage).get()).budgetReservation)
+    expect(originalHold?.dispatched).toBe(true)
+    await interrupt()
+    const restored = await runInDurableObject(conversation, (_instance, state) => new ConversationStore(state.storage).get())
+    expect(restored.budgetReservation).toEqual(originalHold)
+    expect(restored.queue).toHaveLength(1)
+    expect(prompts).toBe(1)
+    expect(permissionReplies).toHaveLength(0)
     // A new authenticated client request after the outage recovers the same pending approval.
     const questions = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/questions`, { headers: api })
     expect(questions.status).toBe(200)
@@ -364,8 +377,8 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
       expect(status.settlementBlocked).toBe(true)
       expect(status.turns).toContainEqual(expect.objectContaining({ id: turnID, state: "completed", accounting: { state: "held" } }))
     }, { timeout: 5_000 })
-    expect(usageReceipt?.reports()).toBe(1)
-    expect(usageReceipt?.committedReceipt()).toMatchObject({ ok: true })
+    expect(usageReceipt.reports).toBe(1)
+    expect(usageReceipt.committedReceipt).toMatchObject({ ok: true })
     const settings = env.SETTINGS.getByName("global")
     const conversationID = await runInDurableObject(conversation, async (_instance, state) => state.id.toString())
     const reservationID = await runInDurableObject(conversation, async (_instance, state) =>
@@ -383,6 +396,10 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     expect(firstTurnLedger.sources).toHaveLength(1)
     expect(firstTurnLedger.retirement).toBeUndefined()
 
+    // Interrupt again after the ledger committed but before its acknowledgement.
+    await interrupt()
+    expect(prompts).toBe(1)
+    expect(permissionReplies).toHaveLength(1)
     runtimeUnavailable = true
     const outageQuestions = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/questions`, { headers: api })
     expect(outageQuestions.status).toBe(503)
@@ -424,7 +441,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     expect(finalPosts[0]).toMatchObject({ channel, thread_ts: thread, link_names: false, unfurl_links: false, unfurl_media: false })
     expect(finalPosts[0]).not.toHaveProperty("text")
     expect(finalPosts[0]).not.toHaveProperty("blocks")
-    expect(usageReceipt?.reports()).toBe(2)
+    expect(usageReceipt.reports).toBe(2)
   } finally {
     vi.setSystemTime(originalNow())
     await globalSettings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: originalSettings.streaming }) })
