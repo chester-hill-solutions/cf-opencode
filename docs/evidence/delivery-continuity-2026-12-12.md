@@ -1,6 +1,6 @@
 # Delivery continuity · 12 December 2026
 
-Snapshot taken at 20:01 UTC and updated at 20:46 UTC. Commit IDs below identify specific local or merged
+Snapshot taken at 20:01 UTC with recovery acceptance added at 21:37 UTC. Commit IDs below identify specific local or merged
 checkpoints. A local branch still needs review and CI before it is a release.
 See [production readiness](production-readiness-2026-12-12.md) for earlier
 acceptance evidence and [the roadmap](../roadmap.md) for release gates.
@@ -19,11 +19,15 @@ acceptance evidence and [the roadmap](../roadmap.md) for release gates.
 | #321 5b8d78f | Workspace access and Slack controls. PR CI 49022007158 passed. Image 49023145427 and Workers Builds 150789638736 passed. Main CI 49023145469 passed, including Linux upgrade, rollback and offline restored-commit verification. No direct deployment check, live invitation, real Slack call, owner reassignment or channel mapping change. |
 | #320 475165e | Separate Bun and Worker coverage reporting and telemetry guard. Quality EM owns main follow-up. |
 | #322 16aee3e | Owner controls for bounded agent naming. Operating model EM owns verification. |
+| #325 b32d881 | Owner-scoped inbound provider API. Deployment modes default to off. |
+| #317 b59f910, #326 aa6c409 | Cron and signed webhook ingestion on the same automation. Retain existing workspace roles and bounded ingress. |
+| #330 ebb3fcf | Startup brief and native tool discovery require an image with the startup plugin. Image 49027679965 produced #336 with both digests 1f32f5fbd8. |
+| #332 d404401 | Interrupted permission reconciliation and an independently verified synthetic native handoff. See the recovery record below. |
 
 **Runtime release hold.** The #307 source rehearsal in run 49009067116 covered
 the upgrade and rollback from 166432d and a native checkpoint handoff. The
 registry manifest itself was inaccessible. Subsequent automated repin PRs
-superseded it. #327 7aa93456 is the open paired image review at capture.
+superseded it.
 Check the current candidate, both exact digests, forward and reverse
 transitions, handoff and a fresh hosted canary before separately authorizing
 a rollout. Keep exact starting commits disabled until a compatible pair is
@@ -62,7 +66,7 @@ removed that exact app separately. Independent inventory checks found Worker
 404, zero namespaces, zero applications and zero matching snapshots. The
 temporary secret was deleted. The reusable fixture is retained locally.
 
-## Active handoffs
+## Handoffs at 20:46 UTC
 
 | Owner | Checkpoint and boundaries | Next required step |
 | --- | --- | --- |
@@ -88,6 +92,60 @@ availability. The Code Mode proposal evaluates a fixed read-only changed-head
 check before daily admission and leaves manual Run now explicit. No external
 upstream submission, programmable scheduler, custom provider protocol, new
 repository host or unrestricted execution engine is implied by these findings.
+
+## Recovery acceptance
+
+The Durability and Release EM first exercised the previously skipped handoff
+on b59f910 in CI 49025894573. The sender restarted after SIGKILL, the fresh
+runner recovered the fixtures and both image transitions preserved session
+events. The comparison used the source commit 166432da that built the current
+86d9b9d79f image pair.
+
+PR #332 passed normal CI 49026641362 and opt-in CI 49026651033 on 3ee3376.
+Local CI passed 1,292 Bun, 50 runtime and 1,122 Worker tests after an unrelated
+Git fixture timeout under load. No timeouts or baselines were changed. The
+combined tree 89200d8 from #330 and #332 also passed 57 focused Worker and
+nine startup tests before merge. This matches the final tree on d404401.
+
+The opt-in receipt reported manifest SHA-256
+`139f629e326a6c15bb340dbe148ad4f01257f6fd19d3bd6155fad99699b64de4`
+and the pinned Stow binary. Both Linux runners passed restart checks after
+SIGKILL. The receiving runner verified a distinct boot, exact source, fixed
+manifest and allowlisted records before restore. It checked workspace identity,
+file bytes, S3 reads and saved content type after cold restore and restart.
+
+Worker fixtures separately aborted the conversation owner during a pending
+approval and again after usage committed without acknowledgement. The original
+hold and queued successor survived. A lost permission response did not cause
+a second decision. Exactly one usage source and retirement were observed.
+These tests retain the synthetic runtime. They cannot establish survival of
+a paid provider operation or a live approval in a terminated sandbox.
+No customer traffic, user credentials or paid inference were used.
+
+The merged d404401 passed main CI 49028003877 including 1,301 Bun, 50 runtime
+and 1,122 Worker tests and both transitions with ebb3fcf. Workers Builds
+150805215661 and Image 49028003890 passed. The integrated rehearsal
+[49028039736](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49028039736)
+passed both transitions against 166432da. Its independently downloaded
+receipt for d404401 confirmed both restarts, distinct Linux boots, identity,
+bytes and content type with manifest SHA-256
+`2075486d052a324d93d9a7c0bc6668ad0659e773ffd702c61b24c830ddd973a8`.
+The Stow binary digest was
+`ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212`.
+The workflow retains synthetic fixtures for three days and receipts for
+fourteen. Rehearse again using the [runbook](../runbook.md#rehearse-recovery-on-a-different-host)
+for a different candidate.
+
+These source builds do not verify the optional browser bridge or exact
+registry images. The #332 build produced #337 with matching 3ae28f1bff pins.
+After #333 and #334, Image 49028865590 superseded it with #339 from 81a92aa.
+Its patch changes only the two image references to
+`sha256:66caf6a7fabd2d4e11fbcfab1b710cab3a4e0c57a7e0d09b87817675ece3be6a`.
+The later source changes browser attachment and Internet behavior. Recheck
+its precise pair, the optional bridge and a hosted canary before any rollout.
+The bot PR requires CI approval. No approval, pin merge, feature activation
+or manual deployment was performed. Workers Builds status alone is not a
+check of live runtime behavior.
 
 ## Reconciliation
 
