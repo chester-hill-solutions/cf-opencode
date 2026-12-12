@@ -12,6 +12,8 @@ export interface PilotWorker {
 }
 
 export interface PilotCheck {
+  consumerTree?: string
+  evidence?: ReturnType<typeof import("../../src/objective-integration").reviewObjectiveIntegration>
   commit: string
   tree: string
   checkerSHA256: string
@@ -30,6 +32,7 @@ export interface PilotReceipt {
   workers: PilotWorker[]
   integration: PilotCheck
   history: PilotCheck[]
+  coordination: import("./objective-witness").Witness["coordination"]
   recovered: { slot: "contract"; turnID: string; originalAdmissionCount: number; oldGrantRejected: boolean }
   usage: { providerCalls: 0; paidUSD: 0; spendCeilingUSD: 0 }
   publication: "simulated-only"

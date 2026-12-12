@@ -1,10 +1,11 @@
 import { rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { reviewObjectiveIntegration, type ObjectiveCheck } from "../../src/objective-integration"
 import { reviewBranches } from "./review"
 import { exportChange, change, checkout, git, observeContract } from "./objective-git"
 import { verifyCandidate } from "./objective-oracle"
-import { pilot, slots } from "./objective-spec"
-import { offlineManifest, type Witness } from "./objective-witness"
+import { objective, pilot, slots } from "./objective-spec"
+import { offlineManifest, verifiedWitness, type Witness } from "./objective-witness"
 
 interface Exercise {
   scratch: string
@@ -31,7 +32,7 @@ async function prepare({ scratch, source, witness }: Exercise) {
 type Files = Awaited<ReturnType<typeof prepare>>
 type Patch = Awaited<ReturnType<typeof exportChange>>
 
-async function combine(plan: Exercise, files: Files, patches: Patch[]) {
+async function combine(plan: Exercise, files: Files, patches: Patch[], history: ObjectiveCheck[]) {
   const review = await reviewBranches(files.manifest, plan.source, patches.map(patch => patch.slot + "=" + patch.file))
   try {
     const workers = plan.witness.receipts.map((row, index) => {
@@ -46,30 +47,45 @@ async function combine(plan: Exercise, files: Files, patches: Patch[]) {
     await git(review.root, "commit", "-m", "Check the combined fixture")
     const commit = await git(review.root, "rev-parse", "HEAD")
     const candidate = { commit, tree: review.tree, checkerSHA256: plan.checkerSHA256, contractInput: files.currentInput }
-    const stale = await verifyCandidate(review.root, { ...candidate, consumerInput: files.priorInput })
-    const refresh = async () => {
-      const consumerInput = await observeContract(review.root)
-      const integration = await verifyCandidate(review.root, { ...candidate, consumerInput })
-      return { workers, integration }
+    const consumerTree = patches.find(row => row.slot === "consumer")?.tree
+    if (!consumerTree) throw new Error("No reviewed consumer revision.")
+    const check = async (consumerInput: string) => {
+      const observed = await verifyCandidate(review.root, { ...candidate, consumerInput })
+      const receipt = { ...observed, consumerTree }
+      history.push(receipt)
+      const evidence = reviewObjectiveIntegration({ ...candidate, consumerTree, contractSHA256: files.currentInput }, history)
+      return { ...receipt, evidence }
     }
-    return { stale, refreshed: await refresh() }
+    const stale = await check(files.priorInput)
+    const integration = await check(await observeContract(review.root))
+    return { stale, refreshed: { workers, integration } }
   } finally {
     await rm(review.root, { recursive: true, force: true })
   }
 }
 
+function requireCurrent({ stale, refreshed }: Awaited<ReturnType<typeof combine>>) {
+  const { integration } = refreshed
+  if (stale.accepted || !integration.accepted || stale.tree !== integration.tree ||
+    stale.commit !== integration.commit || integration.evidence.status !== "current") {
+    throw new Error("The repaired tree lacks current evidence.")
+  }
+}
+
 export async function compose(plan: Exercise) {
+  if (plan.checkerSHA256 !== objective.checkerSHA256) throw new Error("Unapproved checker.")
+  await verifiedWitness(plan.witness)
   const files = await prepare(plan)
   const provider = await exportChange(files.contract, "contract", plan.scratch)
   const consumer = () => exportChange(files.consumer, "consumer", plan.scratch)
-  const initial = await combine(plan, files, [provider, await consumer()])
+  const history: ObjectiveCheck[] = []
+  const initial = await combine(plan, files, [provider, await consumer()], history)
   if (initial.stale.accepted || initial.refreshed.integration.accepted) throw new Error("Stale consumer passed the independent check.")
   // One bounded local rewrite. No worker order, inference or retry of a failed external operation.
   await change(files.consumer, "consumer", "repair")
-  const repaired = await combine(plan, files, [provider, await consumer()])
+  const repaired = await combine(plan, files, [provider, await consumer()], history)
   const { integration, workers } = repaired.refreshed
-  if (repaired.stale.accepted || !integration.accepted || repaired.stale.tree !== integration.tree ||
-    repaired.stale.commit !== integration.commit) throw new Error("The repaired tree lacks current evidence.")
+  requireCurrent(repaired)
   for (const [index, slot] of slots.entries()) {
     if (await git(files[slot], "rev-parse", "HEAD") !== workers[index]?.commit) throw new Error("Worker moved before review completed.")
   }

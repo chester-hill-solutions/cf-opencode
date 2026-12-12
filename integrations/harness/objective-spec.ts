@@ -15,3 +15,9 @@ export const orders = {
   contract: { goal: "Change contract.json to mills.", acceptanceCriteria: "One dollar equals 1000 mills." },
   consumer: { goal: "Update consumer.json to format USD values.", acceptanceCriteria: "Render 1250 mills as USD 1.250." },
 }
+
+// Frozen before branch admission and checked against the independent source on disk.
+export const objective = {
+  ...pilot, subjectID: "fixture-owner", policyRevision: "local-v1", goal, orders, spendCeilingUSD: 0 as const,
+  checkerSHA256: "0d4f4102663a850fdba5d8059881d33bcb1e683ddec31dc8f36e0fa3ee2d3018",
+}

@@ -1,7 +1,7 @@
 import { z } from "zod"
-import { branchGrant, branchSlot, type BranchScope } from "./branch-grant"
+import { branchGrant, branchSlot, branchTargets, type BranchScope } from "./branch-grant"
 import { sha256Hex } from "./control-auth"
-import { conversationKey, type AgentRef } from "./tenancy"
+import type { AgentRef } from "./tenancy"
 import { parseWorkspaceRepositorySelection, sameWorkspaceRepositorySelection } from "./workspace-repository"
 
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/)
@@ -100,17 +100,19 @@ async function scopeReason({ actor, parent, grant, now }: Facts, scope: z.infer<
   const { runID, repository, baseBranch, expectedBaseCommit } = parent
   if (scope.runID !== runID || scope.repository !== repository || scope.baseBranch !== baseBranch ||
     scope.expectedBaseCommit !== expectedBaseCommit) return "resource_mismatch"
-  const targets = scope.branches.filter(item => item.slot === grant.slot)
+  return matchSlot(scope, actor, grant.slot)
+}
+
+async function matchSlot(scope: BranchScope, actor: AgentRef, slot: string) {
+  const { runID, repository, baseBranch, expectedBaseCommit } = scope
+  const targets = scope.branches.filter(item => item.slot === slot)
   const target = targets[0]
   if (targets.length !== 1 || !target) return "slot_denied"
-  // Match branchScope's token-independent resource ID, plus the separate
-  // commit pin. A rotated single-slot credential may recover the same slot.
-  const hash = await sha256Hex(JSON.stringify([runID, actor.tenantID, actor.agentID, repository, baseBranch]))
-  if (target.key !== conversationKey(actor, "branch:" + hash + ":" + grant.slot)) return "actor_mismatch"
+  const { branches } = await branchTargets({ runID, ...actor, repository, baseBranch, expectedBaseCommit, slots: [slot] })
+  const expected = branches[0]
+  if (target.key !== expected?.key) return "actor_mismatch"
   const selection = parseWorkspaceRepositorySelection(target.selection)
-  if (!sameWorkspaceRepositorySelection(selection, {
-    repository, baseBranch, expectedBaseCommit, workingBranch: "aboiteau/" + hash + "/" + grant.slot,
-  })) return "resource_mismatch"
+  if (!sameWorkspaceRepositorySelection(selection, expected.selection)) return "resource_mismatch"
   return undefined
 }
 

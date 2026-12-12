@@ -40,6 +40,9 @@ async function check(page: Page) {
   await page.getByText("Check evidence", { exact: true }).press("Enter")
   assert((await current.innerText()).includes(receipt.integration.checkerSHA256))
   await page.getByText("Historical evidence", { exact: true }).first().press("Enter")
+  await page.getByText("integration → consumer → contract", { exact: true }).first().waitFor()
+  await page.getByText("Handoff evidence", { exact: true }).press("Enter")
+  await page.getByText(receipt.coordination.planSHA256, { exact: true }).waitFor()
   await capture(page, "expanded")
   const previous = receipt.history.find(check => !check.accepted && check.commit === receipt.integration.commit &&
     check.tree === receipt.integration.tree)
