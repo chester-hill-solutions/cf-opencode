@@ -178,9 +178,11 @@ describe("GET /questions", () => {
 })
 
 describe("POST /questions/:id", () => {
+  const get = async ({ requestID, sessionID }: { requestID: string; sessionID: string }) => ({ id: requestID, sessionID, action: "shell" })
   function clientWith(calls: { replies: number; forms: number }, formResult: () => Promise<Form | never>, replyError?: Error): Client {
     return {
       permission: {
+        get,
         reply: async () => { calls.replies++ },
         list: async () => [],
       },
@@ -228,12 +230,72 @@ describe("POST /questions/:id", () => {
     expect(result.replies).toBe(1)
   })
 
+  it("checks the live decision before retry after an acknowledgement was lost and the owner restarted", async () => {
+    const key = "questions:lost-answer"
+    const sessionID = "ses_retry"
+    const requestID = "perm-retry"
+    const stub = () => env.CONVERSATION.getByName(key)
+    let replies = 0
+    let readable = true
+    const client = { permission: {
+      async get() {
+        if (!readable) throw new Error("Synthetic disconnect")
+        if (replies) throw Object.assign(new Error("Already answered"), { _tag: "PermissionNotFoundError", requestID })
+        return { id: requestID, sessionID, action: "shell" }
+      },
+      async reply() {
+        replies++
+        throw new Error("Receipt lost after runtime applied the decision")
+      },
+    } } as unknown as Client
+    const answer = () => runInDurableObject(stub(), async (_instance, runtime) => {
+      const control = controlPlane(runtime, client)
+      const response = await control.answerQuestion(requestID, { decision: "once", turnID: "turn_1" })
+      const pending = await new ConversationStore(runtime.storage).peekPermission(requestID)
+      return { status: response.status, pending }
+    })
+    await runInDurableObject(stub(), (_instance, runtime) => new ConversationStore(runtime.storage).patch({
+      phase: "running", sessionID, turnID: "turn_1", pending: { [requestID]: sessionID },
+    }))
+    expect(await answer()).toEqual({ status: 503, pending: sessionID })
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    readable = false
+    expect(await answer()).toEqual({ status: 503, pending: sessionID })
+    readable = true
+    expect(await answer()).toEqual({ status: 409, pending: undefined })
+    expect(await answer()).toEqual({ status: 409, pending: undefined })
+    expect(replies).toBe(1)
+  })
+
+  it("refuses permanent approval when the scoped permission cannot be proved", async () => {
+    const stub = env.CONVERSATION.getByName("questions:unverifiable")
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      let replies = 0
+      const sessionID = "ses_safe"
+      const requestID = "perm-safe"
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ phase: "running", sessionID, pending: { [requestID]: sessionID } })
+      const live = { id: requestID, sessionID, action: "repository_inspection" }
+      const client = { permission: { get: async () => live, reply: async () => { replies++ } } } as unknown as Client
+      const control = controlPlane(runtime, client)
+      const answer = () => control.answerQuestion(requestID, { decision: "always" })
+      expect((await answer()).status).toBe(409)
+      live.sessionID = "ses_wrong"
+      live.action = "shell"
+      expect((await answer()).status).toBe(503)
+      await store.clearPermission(requestID, live.sessionID)
+      expect(await store.peekPermission(requestID)).toBe(sessionID)
+      expect(replies).toBe(0)
+    })
+  })
+
   it("denies a permission with feedback so the runtime continues the turn", async () => {
     const stub = env.CONVERSATION.getByName("questions:deny-feedback")
     const result = await runInDurableObject(stub, async (_instance, runtime) => {
       const replies: Array<Record<string, unknown>> = []
       const client = {
         permission: {
+          get,
           reply: async (input: Record<string, unknown>) => { replies.push(input) },
           list: async () => [],
         },

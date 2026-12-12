@@ -6,6 +6,13 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
 /** The approval path must reach OpenCode and only then clear the request. */
 
 function fakeContainer(replies: Array<Record<string, unknown>>) {
+  async function permission(request: Request, path: string) {
+    const requestPath = "/api/session/ses_1/permission/req_1"
+    if (path === requestPath) return Response.json({ data: { id: "req_1", sessionID: "ses_1", action: "shell" } })
+    if (path !== requestPath + "/reply") return new Response(null, { status: 404 })
+    replies.push(await request.json<Record<string, unknown>>())
+    return new Response(null, { status: 204 })
+  }
   return (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
       const request = input instanceof Request ? input : new Request(input)
@@ -32,11 +39,7 @@ function fakeContainer(replies: Array<Record<string, unknown>>) {
       if (url.pathname === "/api/session/ses_1/permission" && request.method !== "POST") {
         return json({ data: [{ id: "req_1", action: "shell", resources: ["rm -rf /"] }] })
       }
-      if (url.pathname === "/api/session/ses_1/permission/req_1/reply") {
-        const body = (await request.json()) as Record<string, unknown>
-        replies.push(body)
-        return new Response(null, { status: 204 })
-      }
+      if (url.pathname.startsWith("/api/session/ses_1/permission/")) return permission(request, url.pathname)
       if (url.pathname === "/api/event") return new Response("", { status: 200 })
       return json({ error: "not found" }, 404)
     },

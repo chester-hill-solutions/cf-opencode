@@ -257,14 +257,26 @@ native_host_marker() {
 }
 
 receive_handoff() {
-  local bundle="$STOW_HANDOFF_IMPORT"
-  (cd "$bundle" && sha256sum --check --strict SHA256SUMS)
-  [[ "$(cat "$bundle/source-host.txt")" != "$(native_host_marker)" ]] || fail "recipient reused source host"
+  local bundle="$WORK/verified-handoff"
+  local revision
+  revision="$(git -C "$ROOT" rev-parse HEAD)"
+  python3 "$ROOT/scripts/stage-native-handoff.py" --receive "$STOW_HANDOFF_IMPORT" "$bundle" "$(native_host_marker)" "$revision"
   WS_ARCHIVE="$bundle/workspace.tar.gz"
   STATE_ARCHIVE="$bundle/state.tar.gz"
   source_workspace_id="$(cat "$bundle/workspace-id.txt")"
   [[ -n "$source_workspace_id" ]] || fail "handoff has no workspace identity"
   verify_cold_restore
+  restart_native_fixture recipient
+  [[ "$(exec_in jq -er .workspace_id /var/lib/aboiteau/state/stow/identity.json)" == "$source_workspace_id" ]] \
+    || fail "recipient restart replaced the workspace identity"
+  if [[ -n "${STOW_HANDOFF_EVIDENCE:-}" ]]; then
+    jq -n --arg revision "$revision" \
+      --arg manifest "$(sha256sum "$STOW_HANDOFF_IMPORT/SHA256SUMS" | awk '{print $1}')" \
+      --arg stow "$EXPECTED_STOW_SHA256" \
+      '{schemaVersion:1, fixture:"synthetic-stow", sourceRevision:$revision, manifestSHA256:$manifest,
+        stowSHA256:$stow, distinctBoots:true, senderRestart:true, recipientRestart:true,
+        workspaceIdentity:true, fileAndObjectContent:true, metadata:true}' >"$STOW_HANDOFF_EVIDENCE"
+  fi
   ok "separate native runner restored the synthetic checkpoint"
 }
 
@@ -273,10 +285,11 @@ export_handoff() {
   python3 "$ROOT/scripts/stage-native-handoff.py" "$WS_ARCHIVE" "$STATE_ARCHIVE" "$bundle" "$source_workspace_id"
   printf '%s\n' "$source_workspace_id" >"$bundle/workspace-id.txt"
   native_host_marker >"$bundle/source-host.txt"
-  (cd "$bundle" && sha256sum workspace.tar.gz state.tar.gz workspace-id.txt source-host.txt > SHA256SUMS)
+  git -C "$ROOT" rev-parse HEAD >"$bundle/source-revision.txt"
+  (cd "$bundle" && sha256sum workspace.tar.gz state.tar.gz workspace-id.txt source-host.txt source-revision.txt > SHA256SUMS)
 }
 
-restart_native_sender() {
+restart_native_fixture() {
   docker kill --signal KILL "$NAME" >/dev/null
   docker start "$NAME" >/dev/null
   wait_for_control
@@ -285,7 +298,7 @@ restart_native_sender() {
   run_agent_probe workspace-root-native-restarted | jq -e \
     '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
     >/dev/null || fail "native workspace bytes were lost on interruption"
-  ok "sender resumed its saved files and S3 objects after SIGKILL"
+  ok "$1 resumed its saved files and S3 objects after SIGKILL"
 }
 
 finish() {
@@ -420,7 +433,7 @@ ok "OpenCode proxy reachable"
 
 # Workspace marker + checkpoint.
 exec_in sh -c 'printf "smoke\n" > /workspace/smoke.txt && chmod 0644 /workspace/smoke.txt'
-if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then restart_native_sender; fi
+if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then restart_native_fixture sender; fi
 curl -fsS "${AUTH[@]}" -D "$HEADERS" "${BASE}/checkpoint?part=workspace" -o "$WS_ARCHIVE"
 [[ -s "$WS_ARCHIVE" ]] || fail "workspace checkpoint empty"
 tar tzf "$WS_ARCHIVE" | grep -q 'smoke.txt' || fail "workspace archive does not contain smoke.txt"
