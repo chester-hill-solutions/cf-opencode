@@ -67,9 +67,24 @@ receive a token for one slot. The operator must first
 and [issue a scoped grant](integrations/harness/README.md#provision-a-run-as-the-operator).
 The grant fixes the repository, base branch and starting commit.
 
-For Codex, store the branch token in your client's secret store as
-`ABOITEAU_BRANCH_TOKEN` and replace the example hostname. The client needs
-no Aboiteau checkout. Keep operator credentials and tokens out of prompts.
+**Connect for one session.** Save [connect.ts](integrations/harness/connect.ts)
+from a trusted release. It needs Node.js 24.2+ and your installed client.
+Use your host secret store to supply `ABOITEAU_BRANCH_TOKEN`. Run from a
+trusted directory and replace the example origin with your deployment.
+
+```sh
+node connect.ts codex https://your-worker.example.com
+```
+
+Check the destination before allowing access, then confirm the repository,
+commit and assigned slots. For Claude Code, see the
+[client options](integrations/harness/README.md#connect-a-harness). Save the printed `scope` to
+[reconnect or check access without launching](integrations/harness/README.md#check-access-and-reconnect).
+Closing the session removes the temporary MCP configuration. The client,
+its plugins and local commands may inherit the token. Keep it out of prompts.
+
+**Persistent Codex setup.** To save a connector instead, use the following
+command once. See the [removal instructions](integrations/harness/README.md#persistent-configuration).
 
 ```sh
 codex mcp add aboiteau-branches \
