@@ -1,3 +1,5 @@
+import type { AutomationWebhook } from "../../src/workspace-automation"
+import { readHook } from "./webhook-data"
 import { useRef, useState } from "react"
 import type { AgentRef } from "../../src/tenancy"
 import { ApiError } from "../shared/api"
@@ -7,14 +9,15 @@ import { reasonText, settings, scheduleUpdate } from "../workspace/automation-se
 import { agentApi } from "./agent-api"
 import { accessDenied, agentConversation, completeSchedule, loadSchedules, validStatus, type Schedule, type ScheduleIndex } from "./automation-data"
 
-type Action = "list" | "edit" | "sources" | "lookup" | "toggle" | "remove" | "run"
-type Panel = { kind: "lookup"; keys: string[] } | { kind: "edit" | "remove"; item: Schedule }
+type Action = "webhook" | "list" | "edit" | "sources" | "lookup" | "toggle" | "remove" | "run"
+type Panel = { kind: "webhook"; item: Schedule; hook: AutomationWebhook | null; scope: string } | { kind: "lookup"; keys: string[] } | { kind: "edit" | "remove"; item: Schedule }
 
 function problem(action: Action, cause: unknown) {
   if (accessDenied(cause)) return "Check your active agent and sign in again to manage automations."
   if (cause instanceof ApiError && cause.status === 409) return action === "remove"
     ? "This schedule changed or still has work in progress. Cancel and refresh before trying again."
     : "This schedule may have changed. Refresh automations and review the saved task."
+  if (action === "webhook") return "Couldn’t load the webhook. Retry or refresh automations."
   if (action === "edit") return "Couldn’t load the schedule. Refresh automations and try again."
   if (action === "list") return "Couldn’t load automations. Refresh to try again."
   if (action === "lookup") return "Use a persistent conversation key from this agent’s Work history."
@@ -89,6 +92,13 @@ export function useAutomations(agent: AgentRef, scope: string, onDirtyChange: (v
     open({ kind: "edit", item: await completeSchedule(item, scope) })
   })
 
+  const webhook = (item: Schedule) => perform("webhook", async () => {
+    const current = await completeSchedule(item, scope)
+    const hook = await readHook(current, scope)
+    setIndex(index => index && { ...index, items: index.items.map(row => row.conversation === current.conversation ? current : row) })
+    open({ kind: "webhook", item: current, hook, scope })
+  })
+
   const toggle = (item: Schedule) => perform("toggle", async () => {
     const { conversation, status } = await completeSchedule(item, scope)
     const { rule, scope: workspace, slackDelivery, slackDestination } = status
@@ -96,7 +106,7 @@ export function useAutomations(agent: AgentRef, scope: string, onDirtyChange: (v
     const input = { draft: settings(rule), ruleID: rule.ruleID, revision: rule.revision, scope: workspace }
     const next = await saveAutomation("", conversation, scheduleUpdate(input, !rule.enabled, slackDelivery, slackDestination?.url))
     if (!validStatus(next) || !next.rule) throw new Error()
-    replace({ conversation, status: next }, next.rule.enabled ? "Schedule resumed." : "Schedule paused.")
+    replace({ conversation, status: next }, next.rule.enabled ? "Automation resumed." : "Automation paused.")
   })
 
   const run = ({ conversation, status }: Schedule) => perform("run", async () => {
@@ -116,10 +126,10 @@ export function useAutomations(agent: AgentRef, scope: string, onDirtyChange: (v
     const body = { expectedRuleID: status.rule.ruleID, expectedRevision: status.rule.revision }
     const result = await agentApi<{ ok: true }>(automationPath(conversation), { method: "DELETE", body })
     if (!result.ok) throw new Error()
-    replace({ conversation, status: { ...status, rule: null } }, "Schedule and run list removed. Work history is unchanged.")
+    replace({ conversation, status: { ...status, rule: null } }, "Automation and run list removed. Work history is unchanged.")
   })
 
-  return { ...view, refresh, open, chooseSource, lookup, replace, edit, toggle, run, remove }
+  return { ...view, webhook, refresh, open, chooseSource, lookup, replace, edit, toggle, run, remove }
 }
 
 export type Automations = ReturnType<typeof useAutomations>

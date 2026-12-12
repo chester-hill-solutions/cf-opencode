@@ -2,6 +2,7 @@ import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
+import { webhookManagement } from "./automation-webhook-route"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
 import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
@@ -147,6 +148,10 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
 }) {
   if (url.pathname === keyPath) return manageProviderKeys(request, env, actor, { agent, scope: agentScope }).catch(unavailable)
   if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
+  if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
+    if (!matchesSelection(request, actor, agentScope)) return denied()
+    return webhookManagement(request, env, agent, actor.userID).catch(unavailable)
+  }
   if (operation === "GET /api/agent/automations") return agentAutomations(env, url, agent).catch(unavailable)
   if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
@@ -155,6 +160,11 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
   if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
   if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
   return authorizedWork(request, url, actor, agent)
+}
+
+function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
+  return request.headers.get("x-aboiteau-session-id") === actor.sessionID &&
+    request.headers.get("x-aboiteau-agent-scope") === agentScope
 }
 
 function authorizedWork(request: Request, url: URL, actor: BrowserActor, agent: AgentRef) {
