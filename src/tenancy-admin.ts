@@ -6,6 +6,7 @@
  * tokens. It writes identity only; agent configuration stays in Settings.
  */
 
+import { operatorInternetRoute } from "./agent-internet-route"
 import { createAuth, type AuthEnv } from "./auth"
 import { adminGrantRoute } from "./agent-access-grant"
 import { defaultAgentID } from "./auth-session"
@@ -158,10 +159,11 @@ async function tenantDetailRoute(
   target: { tenantID: string; suffix: string[] },
 ): Promise<Response> {
   const { tenantID, suffix } = target
-  if (suffix.length === 3 && suffix[0] === "agents" && suffix[2] === "budget") {
+  if (suffix.length === 3 && suffix[0] === "agents") {
     const agentID = safeDecode(suffix[1] ?? "")
     if (!validTenantID(agentID)) return badRequest("invalid agent id")
-    return agentBudgetRoute(request, env, db, { tenantID, agentID })
+    if (suffix[2] === "internet") return operatorInternetRoute(request, env, db, { tenantID, agentID })
+    if (suffix[2] === "budget") return agentBudgetRoute(request, env, db, { tenantID, agentID })
   }
   if (suffix.length === 1 && suffix[0] === "secrets") return tenantSecretsRoute(request, env, db, tenantID)
   if (suffix.join("/") === "owner/password-reset") {

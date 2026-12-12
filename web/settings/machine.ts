@@ -1,8 +1,9 @@
 import type { AgentPreferences } from "../../src/agent-preferences"
 
+import { internetDraft, type InternetDraft } from "./internet-draft"
 import { policyDraft, type PolicyDraft } from "./policy-draft"
 
-export type SettingsDraft = PolicyDraft & {
+export type SettingsDraft = PolicyDraft & InternetDraft & {
   workspaceRepo: string
   workspaceBranch: string
   model: string
@@ -47,6 +48,7 @@ export type SettingsState = {
 
 
 export const emptyDraft: SettingsDraft = {
+  internetMode: "on", internetHosts: "",
   dailyBudgetUSD: "", maxContainers: "", allow: "", ask: "", deny: "",
   workspaceRepo: "",
   workspaceBranch: "",
@@ -59,6 +61,7 @@ export const emptyDraft: SettingsDraft = {
 export function toDraft(settings: AgentPreferences): SettingsDraft {
   return {
     ...policyDraft(settings),
+    ...internetDraft(settings),
     workspaceRepo: settings.workspaceRepo,
     workspaceBranch: settings.workspaceBranch,
     model: settings.model,
@@ -185,7 +188,8 @@ export function isDirty(state: SettingsState): boolean {
   // Remember an optional checkout when switching modes, but compare only what will be sent.
   const draft = state.draft.repositoryMode === "choose"
     ? { ...state.draft, workspaceRepo: "", workspaceBranch: saved.workspaceBranch } : state.draft
-  return JSON.stringify(draft) !== JSON.stringify(saved)
+  const effective = draft.internetMode === "filtered" ? draft : { ...draft, internetHosts: saved.internetHosts }
+  return JSON.stringify(effective) !== JSON.stringify(saved)
 }
 
 export function isAuthenticated(state: SettingsState): boolean {

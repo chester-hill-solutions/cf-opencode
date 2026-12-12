@@ -1,3 +1,4 @@
+import { openInternet } from "./internet-policy"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 import { DENY_COMMANDS } from "./permissions"
 import { MAX_PERMISSION_PATTERNS, MAX_PATTERN_LENGTH, type HarnessSettings, type PermissionLists } from "./settings"
@@ -16,7 +17,8 @@ export function withAgentBounds(settings: HarnessSettings, stored: boolean): Har
     permissions: stored ? settings.permissions : { allow: null, ask: [], deny: [] },
     mandatoryDeny: [...DENY_COMMANDS],
   }
-  return { ...settings, policyBounds: { ...policyBounds, mandatoryDeny: [...DENY_COMMANDS] } }
+  return { ...settings, internet: settings.internet === undefined ? openInternet() : settings.internet, internetBounds: settings.internetBounds === undefined ? openInternet() : settings.internetBounds,
+    policyBounds: { ...policyBounds, mandatoryDeny: [...DENY_COMMANDS] } }
 }
 
 function constrain(list: PermissionLists, locks: AgentPolicyBounds["permissions"]) {
@@ -38,7 +40,7 @@ export function withOperatorBounds(next: HarnessSettings, current: HarnessSettin
   const policyBounds = updateBounds(next, previous, body)
   const ownerPolicy = current.ownerPolicy
   return {
-    ...next, policyBounds, ownerPolicy,
+    ...next, policyBounds, ownerPolicy, internet: current.internet, internetBounds: current.internetBounds,
     dailyBudgetUSD: lowerBudget(ownerPolicy?.dailyBudgetUSD ?? next.dailyBudgetUSD, policyBounds.dailyBudgetUSD),
     maxContainers: Math.min(ownerPolicy?.maxContainers ?? next.maxContainers, policyBounds.maxContainers),
     permissions: constrain(ownerPolicy?.permissions ?? next.permissions, policyBounds.permissions),

@@ -1,3 +1,4 @@
+import { parseInternetPolicy } from "./internet-policy"
 import type { AgentPreferences } from "./agent-preferences"
 import { changedPolicy, parseOwnerPolicy } from "./agent-policy"
 import { liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
@@ -7,6 +8,7 @@ import { settingsAgent } from "./vault"
 import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "./workspace-repository"
 
 const editable = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming"] as const
+const allowed = new Set<string>([...editable, "expectedVersion", "policy", "internet"])
 const headers = { "cache-control": "private, no-store" }
 
 function invalid(error: string, field?: string): Response {
@@ -22,7 +24,8 @@ function snapshot(current: HarnessSettings): AgentPreferences | Response {
     const workspaceBranch = parseWorkspaceBranch(current.workspaceBranch)
     if (!isTurnModel(model)) throw new Error("invalid model")
     return { workspaceRepo, workspaceBranch, model, pollSeconds, streaming, dailyBudgetUSD, maxContainers,
-      permissions: { allow, ask, deny }, version, policyBounds: current.policyBounds }
+      permissions: { allow, ask, deny }, version, policyBounds: current.policyBounds,
+      internet: current.internet, internetBounds: current.internetBounds }
   } catch {
     return Response.json({ error: "Ask your operator to check this agent’s repository and model defaults." }, { status: 503, headers })
   }
@@ -43,12 +46,16 @@ function repositoryDefaults(body: Record<string, unknown>) {
 }
 
 function parseUpdate(body: Record<string, unknown>, current: AgentPreferences, approved: string | null) {
-  if (Object.keys(body).length !== editable.length + (Object.hasOwn(body, "policy") ? 2 : 1) || !editable.every(key => Object.hasOwn(body, key)) ||
+  if (Object.keys(body).some(key => !allowed.has(key)) || !editable.every(key => Object.hasOwn(body, key)) ||
     !Number.isSafeInteger(body.expectedVersion)) return invalid("Send the five editable preferences and their original version.")
   if (body.expectedVersion !== current.version) {
     return Response.json({ error: "These settings changed elsewhere. Reload the latest version before saving." }, { status: 409, headers })
   }
-  return editablePreferences(body, current.model, approved)
+  const selection = editablePreferences(body, current.model, approved)
+  if (selection instanceof Response) return selection
+  const internet = body.internet === undefined ? current.internet : parseInternetPolicy(body.internet)
+  if (internet && "error" in internet) return invalid(internet.error, "internet")
+  return { ...selection, internet }
 }
 
 function editablePreferences(body: Record<string, unknown>, currentModel: string, approved: string | null) {
@@ -86,7 +93,8 @@ async function applyUpdate(request: Request, { current, view }: { current: Harne
   const parsed = body.policy === undefined ? view : parseOwnerPolicy(body.policy, view.policyBounds)
   if ("error" in parsed) return invalid(parsed.error, parsed.field)
   const policy = changedPolicy(parsed, view)
-  if (!Object.keys(policy).length && editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
+  const sameNetwork = JSON.stringify(view.internet) === JSON.stringify(patch.internet)
+  if (sameNetwork && !Object.keys(policy).length && editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
   const version = current.version + 1
   await save({ ...current, ...patch, ...policy, ownerPolicy: { ...current.ownerPolicy, ...policy }, version, updatedAt: Date.now() })
   return Response.json({ ...view, ...patch, ...policy, version }, { headers })

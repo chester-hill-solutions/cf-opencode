@@ -1,7 +1,7 @@
 import { makeClient, portFetch, type ContainerPort } from "../opencode"
 import type { CredentialEntry } from "@opencode/client"
 import type { Env } from "../env"
-import { ConversationStore } from "../state"
+import { ConversationStore, type ConversationState } from "../state"
 import type { ConversationRuntime } from "./runtime"
 import type { ConversationImages } from "./images"
 import type { ConversationCheckpoints } from "./checkpoints"
@@ -16,6 +16,7 @@ import { logEvent } from "../log"
 import { parseWorkspaceRepositoryBinding, repositoryConflictFrom, parseWorkspaceRepositoryReceipt, WorkspaceRepositoryConflictError } from "../workspace-repository"
 import { parseSourceRestore, sourceRestoreFailureMessage, sourceRestoreFailureRecord, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord, type SourceRestoreResult } from "../workspace-source-checkpoint"
+import { internetChanged } from "./internet"
 import { SourceCheckpointReadError } from "./source-checkpoint"
 
 const OPENCODE_PORT = 4000
@@ -236,6 +237,20 @@ export class ConversationReadiness {
     return { container, upgradePending }
   }
 
+  private busy(key: string, state: ConversationState, networkChanged: boolean) {
+    // Only a dispatched admission keeps its original network policy through settlement.
+    const held = networkChanged ? state.budgetReservation?.dispatched : Boolean(state.budgetReservation)
+    return this.options.activity.pumping() || (key === ONBOARDING_KEY && this.options.activity.onboardingOperations() > 0) ||
+      held || state.phase === "running" || state.phase === "settling"
+  }
+
+  private async changes(key: string, settings: HarnessSettings, state: ConversationState, upgrading: boolean) {
+    const changed = await internetChanged(key, settings, this.options.platform)
+    if (changed && upgrading) throw new Error("Internet policy changed during upgrade. Restart the workspace before resuming.")
+    const versionChanged = changed || (state.settingsVersion !== undefined && state.settingsVersion !== settings.version)
+    return { busy: this.busy(key, state, changed), versionChanged }
+  }
+
   async prepare(): Promise<ContainerPort> {
     const key = this.options.identity.key()
     if (!key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
@@ -253,15 +268,7 @@ export class ConversationReadiness {
       throw new Error("no container bound")
     }
 
-    const versionChanged = state.settingsVersion !== undefined && state.settingsVersion !== settings.version
-    // A warm event stream can stay open across idle turns; only a live turn
-    // should protect the container from a settings-driven restart.
-    const busy =
-      this.options.activity.pumping() ||
-      (this.options.identity.key() === ONBOARDING_KEY && this.options.activity.onboardingOperations() > 0) ||
-      state.budgetReservation !== undefined ||
-      state.phase === "running" ||
-      state.phase === "settling"
+    const { versionChanged, busy } = await this.changes(key, settings, state, Boolean(upgradePending))
     const providerSyncEligible = Boolean(providerSyncAt && key !== ONBOARDING_KEY && !account)
     if (!providerSyncEligible) this.providerSyncAt = undefined
     const providerSyncNeeded = providerSyncEligible && this.providerSyncAt !== providerSyncAt
@@ -298,6 +305,9 @@ export class ConversationReadiness {
     }
 
     const control = await this.options.runtime.port(CONTROL_PORT)
+    if (!deferSettingsRestart && await internetChanged(key, settings, this.options.platform)) {
+      throw new Error("Running workspace Internet policy was not verified")
+    }
     const status = await (await control.fetch("http://container/status", {
       signal: AbortSignal.timeout(10_000),
     })).json() as { initialized?: boolean }

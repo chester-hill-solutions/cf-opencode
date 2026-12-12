@@ -40,6 +40,7 @@ function fixture() {
       workspaceRepo: "", workspaceBranch: "main", model: state.active.tenantID + "/small", streaming: true,
       pollSeconds: isShared() ? 12 : 3, dailyBudgetUSD: isShared() ? 21 : 5, maxContainers: 2, version: 2,
       permissions: { allow: [], ask: [], deny: [state.active.tenantID + "-private-rule"] },
+      internet: { mode: "filtered", hosts: [state.active.tenantID + "\\.example\\.com"] },
       policyBounds: { dailyBudgetUSD: 0, maxContainers: 3, permissions: { allow: null, ask: [], deny: [] }, mandatoryDeny: [] },
     } })
   }
@@ -97,6 +98,8 @@ async function verify(page: Page, agent: typeof personal) {
   await page.locator("#model-status strong").getByText(agent.tenantID + "/small").waitFor()
   assert.equal(await page.locator("#deny").inputValue(), agent.tenantID + "-private-rule")
   assert.equal(await page.locator("#pollSeconds").inputValue(), agent === personal ? "3" : "12")
+  assert.equal(await page.locator("#internet").inputValue(), agent.tenantID + "\\.example\\.com")
+  assert.equal(await page.locator("#internet-destination").inputValue(), "")
   assert(!await page.locator("#provider-secret").count())
 }
 
@@ -113,6 +116,11 @@ async function switching(context: BrowserContext, state: State) {
   await page.locator("#pollSeconds").fill("19")
   assert(await picker(page).isDisabled())
   await button(page, "Discard changes").click()
+  await page.locator("#internet-destination").fill("mine.example.com")
+  await page.getByText("Allowed by draft").waitFor()
+  await page.locator("#internet").fill("unsaved-host\\.example\\.com")
+  await page.getByText("Blocked by draft").waitFor()
+  assert(await picker(page).isDisabled())
   await page.locator("#provider").selectOption("fixture")
   await button(page, "Add API key").click()
   await page.locator("#provider-secret").fill("unsubmitted-test-key")
@@ -150,6 +158,7 @@ async function recovery(page: Page, state: State) {
   await verify(page, personal)
   // A second client switches between a draft and submission. Never replay its PUT.
   await page.locator("#pollSeconds").fill("8")
+  await page.locator("#internet").fill("another-host\\.example\\.com")
   state.active = shared
   state.version++
   await button(page, "Save settings").click()

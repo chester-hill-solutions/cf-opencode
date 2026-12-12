@@ -1,3 +1,4 @@
+import type { InternetPolicy } from "./internet-policy"
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
 import { DENY_COMMANDS, SAFE_COMMANDS } from "./permissions"
@@ -29,6 +30,8 @@ export interface HarnessSettings {
   permissions: PermissionLists
   policyBounds?: AgentPolicyBounds
   ownerPolicy?: Partial<AgentPolicy>
+  internet?: InternetPolicy
+  internetBounds?: InternetPolicy
   /** First-run connection state; written by the onboarding API, never by PUT. */
   onboarding: OnboardingState
   /** Bumped on every save; conversation DOs restart when it changes. */

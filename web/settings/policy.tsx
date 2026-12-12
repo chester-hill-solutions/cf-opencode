@@ -1,5 +1,7 @@
 import { Button, Field, FieldDescription, FieldLabel, Input, Status, Textarea } from "@aboiteau/ui"
 import type { AgentPolicyBounds } from "../../src/agent-preferences"
+import { internetChanged, internetDraft } from "./internet-draft"
+import { InternetAccess } from "./internet"
 import { policyDraft, type PolicyDraft } from "./policy-draft"
 import type { SettingsState } from "./use-settings"
 
@@ -90,7 +92,10 @@ export function Policy({ state }: { state: SettingsState }) {
   if (!state.saved || !bounds) return null
   const limits = policyLimits(bounds)
   const saved = policyDraft(state.saved)
+  const internet = internetDraft(state.saved)
+  const changeInternet = internetChanged(state.draft, state.saved)
   const edited = [...limits, ...rules].filter(({ key }) => state.draft[key] !== saved[key])
+  const count = edited.length + Number(changeInternet)
   return (
     <>
       <div className="policy-limits">
@@ -106,6 +111,7 @@ export function Policy({ state }: { state: SettingsState }) {
           </Field>
         ))}
       </div>
+      <InternetAccess state={state} />
       <h3>Shell command rules</h3>
       <p className="section-description">
         Changes apply on the next run. Deny takes priority over Ask, then Allow. Unmatched commands require approval.
@@ -121,11 +127,15 @@ export function Policy({ state }: { state: SettingsState }) {
       <div className="policy-rules">
         {rules.map(rule => <CommandList key={rule.key} rule={rule} saved={saved[rule.key]} state={state} bounds={bounds} />)}
       </div>
-      {edited.length > 0 && (
+      {count > 0 && (
         <div className="policy-restore">
-          <p>{edited.length} {edited.length === 1 ? "field changed" : "fields changed"} in this section</p>
+          <p>{count} {count === 1 ? "field changed" : "fields changed"} in this section</p>
           <Button type="button" variant="outline" size="sm" isDisabled={state.pending}
-            onPress={() => { for (const { key } of edited) state.update(key, saved[key]) }}>
+            onPress={() => {
+              for (const { key } of edited) state.update(key, saved[key])
+              state.update("internetMode", internet.internetMode)
+              state.update("internetHosts", internet.internetHosts)
+            }}>
             Restore saved limits and rules
           </Button>
         </div>

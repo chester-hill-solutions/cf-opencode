@@ -3,6 +3,7 @@ import { AGENT_PREFERENCES_PATH, type AgentPreferences } from "../../src/agent-p
 import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
+import { internetError, internetPatch, validInternet } from "./internet-draft"
 import { invalidPolicy, policyPatch } from "./policy-draft"
 import {
   initialSettingsState, isDirty, isLoaded, isPending, reduceSettings,
@@ -23,7 +24,7 @@ function validBounds({ policyBounds: bounds }: AgentPreferences) {
 function validPolicy(value: AgentPreferences) {
   return Number.isFinite(value.dailyBudgetUSD) && Number.isInteger(value.maxContainers) &&
     Boolean(value.permissions) && [value.permissions.allow, value.permissions.ask, value.permissions.deny].every(validRules) &&
-    validBounds(value)
+    validBounds(value) && validInternet(value)
 }
 
 function readPreferences(value: AgentPreferences) {
@@ -56,6 +57,7 @@ function requestMessage(error: ApiError, fallback: string) {
 function errorField({ details }: ApiError): SettingsError["field"] {
   if (!details || typeof details !== "object" || !("field" in details)) return
   const { field } = details
+  if (field === "internet") return field
   if (field === "dailyBudgetUSD" || field === "maxContainers" || field === "allow" || field === "ask" || field === "deny") return field
   return undefined
 }
@@ -68,6 +70,8 @@ function failure(scope: SettingsError["scope"], cause: unknown): SettingsError {
 }
 
 function invalidDraft(draft: SettingsDraft, saved: AgentPreferences): SettingsError | undefined {
+  const internet = internetError(draft)
+  if (internet) return { scope: "save", offline: false, field: "internet", message: internet }
   const policy = invalidPolicy(draft, saved)
   if (policy) return { scope: "save", offline: false, ...policy }
   if (draft.repositoryMode === "choose") return
@@ -84,6 +88,7 @@ function updateBody(draft: SettingsDraft, saved: AgentPreferences) {
   const useRepo = draft.repositoryMode === "default"
   return {
     ...policyPatch(draft, saved),
+    ...internetPatch(draft, saved),
     expectedVersion: saved.version,
     workspaceRepo: useRepo ? draft.workspaceRepo.trim() : "",
     workspaceBranch: useRepo ? draft.workspaceBranch.trim() : saved.workspaceBranch,

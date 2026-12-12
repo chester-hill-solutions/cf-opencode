@@ -95,6 +95,8 @@ async function intercept(context: BrowserContext) {
   const state = { signedIn: false, bound: false, conflict: true, unavailable: false, catalogue: true, providers: true, writes: [] as unknown[], unexpected: [] as string[] }
   let prefs: AgentPreferences = {
     workspaceRepo: "", workspaceBranch: "main", model: "fixture/small", streaming: true, pollSeconds: 2,
+    internet: { mode: "on", hosts: [] },
+    internetBounds: { mode: "filtered", hosts: ["[a-z0-9-]+\\.example\\.com"] },
     policyBounds: { dailyBudgetUSD: 20, maxContainers: 5, permissions: { allow: ["pwd"], ask: [], deny: [] }, mandatoryDeny: ["locked"] },
     version: 7, dailyBudgetUSD: 10, maxContainers: 3, permissions: { allow: [], ask: [], deny: ["private-rule"] },
   }
@@ -130,7 +132,7 @@ async function intercept(context: BrowserContext) {
     owner = route.request().postDataJSON().email
     state.signedIn = true
     if (owner === secondEmail) prefs = {
-      ...prefs, model: "fixture/small", pollSeconds: 4, version: 1,
+      ...prefs, model: "fixture/small", pollSeconds: 4, version: 1, internet: { mode: "on", hosts: [] },
       permissions: { allow: [], ask: [], deny: ["another-rule"] },
     }
     return route.fulfill({ json: {} })
@@ -463,6 +465,62 @@ async function editPolicy(page: Page, fixture: Fixture) {
   assert.equal(await page.locator("#allow").inputValue(), "pwd")
 }
 
+const mode = (page: Page, name: string) => page.getByRole("radio", { name, exact: true })
+
+async function internetAccess(page: Page, fixture: Fixture) {
+  const save = button(page, "Save settings")
+  const host = page.getByLabel("Test a destination")
+  const rules = page.getByLabel("Allowed host patterns")
+  const preview = page.locator("#destination-result")
+  assert(await mode(page, "On").isChecked())
+  await mode(page, "On").press("ArrowRight")
+  assert(await mode(page, "Off").isChecked())
+  await save.click()
+  await page.getByText("saved", { exact: true }).first().waitFor()
+  await page.reload()
+  assert(await mode(page, "Off").isChecked())
+  await mode(page, "Regex filtered").check()
+  const requests: string[] = []
+  const capture = (request: { url(): string }) => { requests.push(request.url()) }
+  await page.locator("#model-status").filter({ hasText: "Cached" }).waitFor()
+  page.on("request", capture)
+  const before = fixture.writes.length
+  await rules.fill("[invalid")
+  await save.click()
+  assert.equal(await rules.getAttribute("aria-invalid"), "true")
+  assert.equal(fixture.writes.length, before)
+  const patterns = "api\\.example\\.com\nother\\.example\\.org"
+  await rules.fill(patterns)
+  await host.fill("API.EXAMPLE.COM")
+  await host.press("Enter")
+  await preview.getByText("Allowed by draft").waitFor()
+  await host.fill("other.example.org")
+  await preview.getByText("Blocked by draft").waitFor()
+  await host.fill("api.example.com.org")
+  await preview.getByText("Blocked by draft").waitFor()
+  await host.fill("https://api.example.com/private")
+  await preview.getByText(/without a scheme/).waitFor()
+  await host.fill("api.example.com")
+  await preview.getByText("Allowed by draft").waitFor()
+  page.off("request", capture)
+  assert.deepEqual(requests, [])
+  await inspectLayout(page, "internet")
+  await button(page, "Restore saved limits and rules").click()
+  assert(await mode(page, "Off").isChecked())
+  await mode(page, "Regex filtered").check()
+  await rules.fill(patterns)
+  await save.click()
+  await page.getByText("saved", { exact: true }).first().waitFor()
+  assert.equal(fixture.writes.length, before + 1)
+  const write = fixture.writes.at(-1) as Record<string, unknown>
+  assert.deepEqual(write.internet, { mode: "filtered", hosts: patterns.split("\n") })
+  assert(!Object.hasOwn(write, "policy"))
+  await page.reload()
+  assert(await mode(page, "Regex filtered").isChecked())
+  assert.equal(await rules.inputValue(), patterns)
+  assert.equal(await host.inputValue(), "")
+}
+
 async function manage(page: Page, fixture: Fixture) {
   fixture.catalogue = false
   await page.goto(origin + "/settings/")
@@ -495,6 +553,7 @@ async function manage(page: Page, fixture: Fixture) {
   assert.deepEqual(fixture.writes.slice(2), [body, body])
   await githubDefault(page, fixture)
   await editPolicy(page, fixture)
+  await internetAccess(page, fixture)
   await page.locator(".account-menu summary").click()
   await button(page, "Sign out").click()
   await page.getByLabel("Email", { exact: true }).waitFor()
@@ -508,6 +567,7 @@ async function switchOwner(page: Page, fixture: Fixture) {
   await page.locator("#connection").getByText(secondEmail).waitFor()
   assert.equal(await page.locator("#pollSeconds").inputValue(), "4")
   assert.equal(await page.locator("#deny").inputValue(), "another-rule")
+  assert(await mode(page, "On").isChecked())
   fixture.bound = false
   await page.goto(origin + "/workspace/")
   await page.getByRole("alert").filter({ hasText: "Workspace access unavailable" }).waitFor()

@@ -371,7 +371,7 @@ describe("browser agent preferences", () => {
     const saved = await client.put({ ...values, expectedVersion })
     expect(saved.status).toBe(200)
     expect(saved.headers.get("cache-control")).toBe("private, no-store")
-    const result = { ...values, workspaceRepo: "https://github.com/test/example", ...policy, policyBounds: current.policyBounds, version: expectedVersion + 1 }
+    const result = { ...values, workspaceRepo: "https://github.com/test/example", ...policy, policyBounds: current.policyBounds, internet: current.internet, internetBounds: current.internetBounds, version: expectedVersion + 1 }
     expect(await saved.json()).toEqual(result)
     expect(await client.read()).toEqual(result)
     expect(await (await client.settings.fetch("https://settings/get")).json()).toMatchObject({ ...result, onboarding })

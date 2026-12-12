@@ -50,6 +50,7 @@ import { accountStateKey } from "./tenancy"
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
 export { ProviderEgress } from "./provider-egress-entrypoint"
+export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 
 // Tenancy-namespaced keys can exceed 128 chars: `tenant:{64}:agent:{64}:{legacy}`
 // where legacy is a Slack `channel:thread` pair (thread_ts has a dot).

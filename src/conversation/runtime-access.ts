@@ -10,6 +10,7 @@ export interface RuntimeIdentity {
 
 export interface ConversationRuntimeAccessOptions {
   assertAvailable?(): Promise<void>
+  assertWarm?(): Promise<void>
   prepareOwned(): Promise<ContainerPort>
   identity(): RuntimeIdentity
   onUseComplete?(): Promise<void> | void
@@ -84,6 +85,7 @@ export class ConversationRuntimeAccess {
       if (!identity.ready || !identity.running || !identity.port || !identity.generation) {
         throw new Error("warm runtime unavailable")
       }
+      await this.options.assertWarm?.()
       return operation(identity.port)
     })
   }
