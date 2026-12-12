@@ -17,8 +17,9 @@ export const branchGrant = z.strictObject({
   slots: z.array(branchSlot).min(1).max(8).refine(values => new Set(values).size === values.length),
 })
 
-export async function branchScope(grant: z.infer<typeof branchGrant>) {
-  const { runID, tenantID, agentID, expiresAt, slots, expectedBaseCommit } = grant
+/** Deterministic identities only. A target never substitutes for the live grant. */
+export async function branchTargets(grant: Omit<z.infer<typeof branchGrant>, "tokenSHA256" | "expiresAt">) {
+  const { runID, tenantID, agentID, slots, expectedBaseCommit } = grant
   const { repository, baseBranch } = parseWorkspaceRepositorySelection({
     repository: grant.repository, baseBranch: grant.baseBranch, workingBranch: `aboiteau/${runID}/${slots[0]}`,
   })
@@ -28,7 +29,11 @@ export async function branchScope(grant: z.infer<typeof branchGrant>) {
     slot, key: conversationKey(grant, `branch:${scope}:${slot}`),
     selection: parseWorkspaceRepositorySelection({ repository, baseBranch, expectedBaseCommit, workingBranch: `aboiteau/${scope}/${slot}` }),
   }))
-  return { runID, expiresAt, repository, baseBranch, expectedBaseCommit, branches }
+  return { runID, repository, baseBranch, expectedBaseCommit, branches }
+}
+
+export async function branchScope(grant: z.infer<typeof branchGrant>) {
+  return { ...await branchTargets(grant), expiresAt: grant.expiresAt }
 }
 
 export type BranchScope = Awaited<ReturnType<typeof branchScope>>
