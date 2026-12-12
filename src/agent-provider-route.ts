@@ -111,3 +111,11 @@ export async function saveWithLiveModel(env: Env, agent: AgentRef, settings: Set
   }
   return settings.fetch(target, { method: "PUT", headers: approval, body: JSON.stringify(update) })
 }
+
+/** Live model checks carry the provider revision through the Settings write. */
+export async function liveAgentModels(env: Env, agent: AgentRef, revision: number) {
+  const result = await send(env, agent, { operation: "models" })
+  if (!result.ok || result.headers.get(providerRevisionHeader) !== String(revision)) return []
+  const { models } = await result.json<{ models: AgentModel[] }>()
+  return models.filter(item => item.enabled).map(item => item.ref)
+}

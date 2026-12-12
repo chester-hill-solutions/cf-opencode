@@ -4,12 +4,13 @@ import { MAX_AGENT_NAME_LENGTH, normalizeAgentName } from "../../src/agent-name"
 import { notifyTabs, sameBinding, scopeKey } from "../shared/agent-scope"
 import { ApiError } from "../shared/api"
 import { refreshSession, useSession, type BrowserAgent } from "../shared/session"
+import { NameSuggestions, type NamePreferences } from "./name-suggestions"
 import { agentApi } from "./agent-api"
 
 type Props = { disabled: boolean; onDirtyChange(dirty: boolean): void }
 type NameInfo = { name: string; canRename: boolean; suggestionAvailable: boolean }
-type Operation = "load" | "save" | "suggest"
-type Draft = { name: string; suggestion: string | null }
+type Operation = "load" | "save" | "suggest" | "preferences" | "configure"
+type Draft = { name: string; suggestion: string | null; policy?: NamePreferences }
 const endpoint = "/api/agent/name"
 
 function readInfo(value: NameInfo) {
@@ -23,10 +24,17 @@ function failure(operation: Operation, cause: unknown) {
     switch (cause.status) {
       case 401: return "Your session expired. Sign in again."
       case 403: return "You don’t have permission to change this agent’s name."
-      case 409: return "The name changed elsewhere. Copy your draft, cancel and reopen Rename agent to see the latest name."
-      case 429: return "This agent has used all 10 attempts. Enter a name or try again after midnight UTC."
+      case 409: return operation === "save" ? "The name changed elsewhere. Copy your draft, cancel and reopen Rename agent to see the latest name."
+        : "Suggestion settings changed. Discard any unsaved suggestion settings and refresh to see the latest values."
+      case 429: return "This agent reached its daily limit. Enter a name or try again after midnight UTC."
     }
   }
+  return fallback(operation)
+}
+
+function fallback(operation: Operation) {
+  if (operation === "preferences") return "Can’t load suggestion settings. Try again or enter a name yourself."
+  if (operation === "configure") return "Can’t confirm your suggestion settings. Check the saved limits before requesting a name."
   if (operation === "suggest") return "Couldn’t suggest a name. Try again or enter one yourself."
   if (operation === "load") return "Couldn’t load the current name. Try Rename agent again."
   return "Couldn’t confirm the save. Your draft is still here. Check the current name before retrying."
@@ -42,7 +50,7 @@ function useAgentName(onDirtyChange: Props["onDirtyChange"]) {
   function edit(next: Draft) {
     setDraft(next)
     setFeedback(undefined)
-    onDirtyChange(next.name !== info?.name || next.suggestion !== null)
+    onDirtyChange(next.name !== info?.name || next.suggestion !== null || !!next.policy)
   }
 
   function close() {
@@ -72,15 +80,9 @@ function useAgentName(onDirtyChange: Props["onDirtyChange"]) {
     setInfo(current)
   })
 
-  const suggest = () => run("suggest", async () => {
-    const result = await agentApi<{ name: string }>(endpoint + "/suggest", { body: {} })
-    if (!normalizeAgentName(result?.name)) throw new Error("Invalid suggestion")
-    edit({ ...draft, suggestion: result.name })
-  })
-
   const save = () => run("save", async () => {
     const name = normalizeAgentName(draft.name)
-    if (!info?.canRename || !name || draft.suggestion !== null) return
+    if (!info?.canRename || !name || draft.suggestion !== null || draft.policy) return
     const body = { name, expectedName: info.name }
     const result = readInfo(await agentApi<NameInfo>(endpoint, { method: "PUT", body }))
     if (result.name !== body.name) throw new Error("Unexpected saved name")
@@ -90,53 +92,16 @@ function useAgentName(onDirtyChange: Props["onDirtyChange"]) {
     setFeedback({ kind: "saved" })
   })
 
-  return { info, draft, pending, feedback, edit, open, close, suggest, save }
+  return { info, draft, pending, feedback, edit, open, close, run, save }
 }
 
-type Editor = ReturnType<typeof useAgentName>
-
-function Suggestion({ editor, blocked }: { editor: Editor; blocked: boolean }) {
-  const { draft, edit, pending, suggest } = editor
-  const preview = draft.suggestion
-  return (
-    <div className="agent-suggestion">
-      <p id="suggestion-cost">
-        GPT-4o mini uses the agent owner’s connected OpenAI API key. <strong>OpenAI may bill these requests separately.</strong>{" "}
-        Workspace budgets don’t limit them, and workspace spend totals exclude them. No workspace data is sent.
-      </p>
-      {preview !== null && (
-        <Field>
-          <FieldLabel htmlFor="suggested-name">Suggested name</FieldLabel>
-          <Input id="suggested-name" autoComplete="off" disabled={blocked} value={preview}
-            onChange={event => edit({ ...draft, suggestion: event.target.value })} />
-          <FieldDescription>Use this suggestion to replace your draft, then save the name.</FieldDescription>
-        </Field>
-      )}
-      <div className="agent-name-actions">
-        {preview !== null && (
-          <Button type="button" size="sm" isDisabled={blocked || !normalizeAgentName(preview)}
-            onPress={() => edit({ name: preview.trim(), suggestion: null })}>Use suggestion</Button>
-        )}
-        <Button type="button" size="sm" variant="outline" isDisabled={blocked} pending={pending === "suggest"}
-          aria-describedby="suggestion-cost suggestion-limit"
-          pendingLabel="Suggesting…" onPress={() => void suggest()}>
-          {preview === null ? "Suggest a name" : "Regenerate"}
-        </Button>
-        {preview !== null && (
-          <Button type="button" size="sm" variant="ghost" isDisabled={blocked}
-            onPress={() => edit({ ...draft, suggestion: null })}>Cancel suggestion</Button>
-        )}
-      </div>
-      <p id="suggestion-limit">Each agent gets 10 attempts per day, including failed requests. The limit resets at midnight UTC.</p>
-    </div>
-  )
-}
+export type Editor = ReturnType<typeof useAgentName>
 
 function Rename({ editor, info, disabled }: { editor: Editor; info: NameInfo; disabled: boolean }) {
   const { draft, edit, pending, save, close } = editor
   const blocked = disabled || !!pending
   const name = normalizeAgentName(draft.name)
-  const canSave = !blocked && !!name && name !== info.name && draft.suggestion === null
+  const canSave = !blocked && !!name && name !== info.name && draft.suggestion === null && !draft.policy
   return (
     <form className="agent-name-form" onSubmit={event => { event.preventDefault(); if (canSave) void save() }}>
       <Field>
@@ -144,10 +109,10 @@ function Rename({ editor, info, disabled }: { editor: Editor; info: NameInfo; di
         <Input id="agent-name" autoComplete="off" disabled={blocked} value={draft.name} aria-invalid={!name} aria-describedby="agent-name-hint"
           onChange={event => edit({ ...draft, name: event.target.value })} />
         <FieldDescription id="agent-name-hint">
-          Use 1–{MAX_AGENT_NAME_LENGTH} characters with at least one letter, number or emoji. The agent ID stays the same.
+          Use 1–{MAX_AGENT_NAME_LENGTH} characters with at least one letter, number or emoji. The agent ID stays the same. Typing a name is free.
         </FieldDescription>
       </Field>
-      {info.suggestionAvailable ? <Suggestion editor={editor} blocked={blocked} /> :
+      {info.suggestionAvailable ? <NameSuggestions editor={editor} blocked={blocked} /> :
         <p>Suggestions require a supported OpenAI key. You can always enter a name yourself.</p>}
       <div className="agent-name-actions">
         <Button type="submit" size="sm" pending={pending === "save"} pendingLabel="Saving…" isDisabled={!canSave}>Save name</Button>

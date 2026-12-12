@@ -315,12 +315,17 @@ or conversations. A shared Slack grant lets you manage schedules but does not
 transfer ownership. Check the tenant and agent IDs when names match.
 
 With an OpenAI API key connected to that agent, you can request a name suggestion.
-Each request may incur provider charges. It uses GPT-4o mini, a fixed instruction
-and at most 16 output tokens. No conversation, current name or repository is sent.
+Open the suggestion controls to see available models and today’s usage. Choose
+GPT-4o mini or GPT-6 Luna when the agent’s model catalog enables them. A missing
+selection blocks generation until you choose an available model. Each explicit
+request may incur provider charges. It uses a fixed instruction and at most 16
+output tokens. No conversation, current name or repository is sent.
 OpenAI bills these requests separately from workspace turns. The workspace budget
-and usage totals exclude them. The limit is ten attempts per agent per UTC day,
-including failed provider calls. You can edit the suggestion
-before saving, or enter a name manually without connecting a provider.
+and usage totals exclude them. Owners can limit each agent to zero through ten
+attempts per UTC day. Zero disables generation. A slot is reserved before
+dispatch, including for failed or interrupted calls. Changing models or limits
+preserves usage until midnight UTC. Review or edit a suggestion before saving,
+or enter a name manually for free without connecting a provider.
 
 Each persistent Work conversation supports one daily schedule. Choose a conversation
 to create one, or edit, pause, resume or remove an existing schedule. **Run now**

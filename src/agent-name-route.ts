@@ -1,5 +1,5 @@
 import { normalizeAgentName } from "./agent-name"
-import { suggestAgentName, suggestionAvailable } from "./agent-name-suggestion"
+import { nameSuggestions, suggestionAvailable } from "./agent-name-suggestion"
 import type { AuthActor } from "./auth-session"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
@@ -62,9 +62,10 @@ async function dispatch(request: Request, env: Env, actor: Actor, agent: AgentRe
   }, { headers })
   if (operation === "GET /api/agent/name") return view(current)
   if (!current.canRename) return denied()
+  if (operation === "GET /api/agent/name/suggest") return nameSuggestions(env, agent, "GET", {})
   const body = await readBody(request)
   if (!body) return error(400, "Send a JSON object.")
-  if (operation === "POST /api/agent/name/suggest" && !Object.keys(body).length) return suggestAgentName(env, agent)
+  if (["POST /api/agent/name/suggest", "PUT /api/agent/name/suggest"].includes(operation)) return nameSuggestions(env, agent, request.method, body)
   if (operation !== "PUT /api/agent/name") return error(400, "Unsupported name request.")
   const result = await rename(db, actor, agent, body)
   return result instanceof Response ? result : view(result)

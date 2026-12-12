@@ -1,3 +1,4 @@
+import { checkNames, configureNames, suggestionRoutes } from "./smoke-name-controls"
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import type { Page, Route } from "playwright"
@@ -62,7 +63,6 @@ function scheduleFixture() {
 
 export function managementFixture(active: () => { personal: boolean; name: string }) {
   const schedules = scheduleFixture()
-  let suggestions = 0
   const profile = () => ({ name: active().name, canRename: active().personal, suggestionAvailable: true })
   const routes: Record<string, (route: Route) => Promise<void>> = {
     "GET /api/agent/name": route => route.fulfill({ json: profile() }),
@@ -73,11 +73,7 @@ export function managementFixture(active: () => { personal: boolean; name: strin
       active().name = name
       return route.fulfill({ json: profile() })
     },
-    "POST /api/agent/name/suggest": route => {
-      assert.deepEqual(route.request().postDataJSON(), {})
-      if (++suggestions === 1) return route.fulfill({ status: 503, json: {} })
-      return route.fulfill({ json: { name: "Suggested " + suggestions } })
-    },
+    ...suggestionRoutes(active),
     "GET /api/agent/automations": route => schedules.index(route, active().personal),
     ["GET " + source]: schedules.update,
     ["GET " + source.replace("work-automation", "work-automation-legacy")]: schedules.update,
@@ -105,8 +101,10 @@ async function naming(page: Page) {
   const preview = page.getByLabel("Suggested name")
   await button(page, "Rename agent").press("Enter")
   await draft.fill("My manual draft")
+  await configureNames(page)
   await button(page, "Suggest a name").click()
   await page.getByText(/Couldn’t suggest/).waitFor()
+  await page.getByText(/3 attempts left/).waitFor()
   await button(page, "Suggest a name").click()
   await preview.waitFor()
   assert.equal(await draft.inputValue(), "My manual draft")
@@ -126,6 +124,7 @@ async function naming(page: Page) {
   await page.locator(".agent-current strong").getByText("Team assistant").waitFor()
   await page.locator(".agent-manage-link").press("Enter")
   await button(page, "Rename agent").click()
+  await checkNames(page)
   await draft.fill("Personal assistant")
   await button(page, "Save name").click()
   await page.getByText("Agent name saved.").waitFor()
