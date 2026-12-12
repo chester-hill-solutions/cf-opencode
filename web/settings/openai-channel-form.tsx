@@ -95,7 +95,7 @@ export function KeyForm({ list, disabled, create, mark }: FormProps) {
           <FieldDescription>1–90 days</FieldDescription>
         </Field>
       </div>
-      <p>Both modes can incur charges. Request limits don’t cap the cost of each request.</p>
+      <p>Both modes can incur charges. Request limits don’t cap the cost of each request. Replies remain available internally for retries for up to 24 hours.</p>
       {draft.mode === "agent" && (
         <div className="channel-warning">
           <p>Anyone with this key can run work with the agent’s permissions, spend funds and make external changes.</p>

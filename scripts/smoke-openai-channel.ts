@@ -12,10 +12,10 @@ const screenshots = Bun.env.CHANNEL_SCREENSHOTS
 const agent = { tenantID: "mine", agentID: "one", personal: true, slack: false, role: "owner", name: "Script", workspaceName: "Home" }
 
 function fixture() {
-  const state = { role: "owner", allowed: true, model: false, stale: false, calls: 0, unexpected: [] as string[] }
+  const state = { enabled: { agent: true, model: true }, role: "owner", allowed: true, model: false, stale: false, calls: 0, unexpected: [] as string[] }
   const keys: { id: string; name: string; mode: string; createdAt: number; expiresAt: number; usedToday: number; dailyRequests: number; alias: string }[] = []
   let revision = 1
-  const list = () => ({ revision: String(revision), keys, aliases, enabled: { agent: true, model: true }, modelAvailable: state.model })
+  const list = () => ({ revision: String(revision), keys, aliases, enabled: state.enabled, modelAvailable: state.model })
   function access(route: Route) {
     const request = route.request()
     state.calls++
@@ -142,6 +142,17 @@ async function run(page: Page, { state, keys }: ReturnType<typeof fixture>) {
   await create(page)
   assert.equal(keys[0]?.mode, "model")
   await inspect(page, "keys")
+  state.enabled = { agent: true, model: false }
+  await button(page, "Reload keys").click()
+  await page.getByText("This deployment has disabled this access mode.").waitFor()
+  assert(await radio(page, "Model only").isDisabled())
+  assert(await radio(page, "Agent access").isEnabled())
+  assert(!(await page.locator(".channel-examples").textContent())?.includes(aliases.model))
+  state.enabled.agent = false
+  await button(page, "Reload keys").click()
+  await page.getByText(/API access is disabled on this deployment/).waitFor()
+  assert.equal(await submit.count(), 0)
+  assert(await button(page, "Revoke Model client").isEnabled())
   state.allowed = false
   await button(page, "Reload keys").click()
   await page.getByText(/Only a verified workspace owner/).waitFor()

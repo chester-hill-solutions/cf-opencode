@@ -13,7 +13,7 @@ type View = { binding: AgentRef | null; agentScope: string; agents: AgentRef[]; 
 const switchPath = "/api/session/agent"
 const operatorPath = "/api/tenants/default/agents/default/browser-access"
 
-function browser(env: Env, login: Login) {
+export function browser(env: Env, login: Login) {
   const origin = env.APP_ORIGIN ?? ""
   const send = (path: string, init: RequestInit) => worker.fetch(new Request(origin + path, init), env, createExecutionContext())
   const read = async () => (await send("/api/session", { headers: { cookie: login.cookie } })).json<View>()

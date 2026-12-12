@@ -34,6 +34,14 @@ describe("ordinary request limits", () => {
     expect(stalled.cancelled()).toBe(true)
   })
 
+  test.each([
+    ["workspace/invitations/preview", 4096], ["workspace/accept", 4096],
+    ["tenants/team/workspace/invitations", 4096], ["agent/slack-access", 16_384],
+  ] as const)("enforces the tighter %s limit before routing", async (path, limit) => {
+    const request = new Request("https://example.test/api/" + path, { method: "POST", body: " ".repeat(limit + 1) })
+    expect((await boundApiRequest(request) as Response).status).toBe(413)
+  })
+
   test("direct object readers cannot opt out via content type", async () => {
     const input = new Request("https://example.test/rpc", { method: "POST", body: "{}".padEnd(MAX_JSON_BYTES + 1) })
     expect(await parseObjectJson(input)).toEqual({ ok: false, error: "request body too large" })

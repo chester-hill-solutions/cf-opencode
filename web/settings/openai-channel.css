@@ -118,21 +118,6 @@
   border-radius: var(--radius);
   cursor: pointer;
 }
-.channel-modes label:has(:checked) {
-  border-color: var(--primary);
-  background: var(--accent);
-}
-.channel-modes input {
-  flex: none;
-  inline-size: 1.125rem;
-  block-size: 1.125rem;
-  margin-block-start: 0.125rem;
-  accent-color: var(--primary);
-}
-.channel-modes label:has(:focus-visible) {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
 .channel-modes a {
   text-decoration: underline;
 }

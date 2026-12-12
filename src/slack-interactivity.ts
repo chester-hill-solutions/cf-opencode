@@ -1,3 +1,4 @@
+import { slackAccess, type ActorEnv } from "./slack-access"
 import type { SlackInteractionPayload } from "./adapters/slack"
 import { mrkdwnEscape } from "./adapters/slack"
 import type { Env } from "./env"
@@ -7,7 +8,7 @@ import { channelOwnsConversation } from "./workspace-access-ingress"
 
 const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject", oc_perm_inspect: "allow_repository_inspection", oc_perm_tools: "use_repository_tools" } as const
 type Options = {
-  env: Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY" | "TENANCY_MODE">
+  env: ActorEnv & Pick<Env, "TENANCY" | "TENANCY_MODE">
   dispatch(key: string, path: "/form" | "/permission", body: Record<string, unknown>): Promise<Response>
 }
 
@@ -44,7 +45,7 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
   }
 
   try {
-    if (!await channelOwnsConversation(options.env, payload?.team?.id, channel, parsed.key)) {
+    if (!await canAnswer(options.env, payload?.team?.id, { user, channel }, parsed.key)) {
       logEvent("permission.tenant_mismatch", { channel })
       await notify("This response belongs to another agent.")
       return
@@ -105,4 +106,9 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload | 
     logEvent("slack.interaction.update_failed", { action: action.action_id })
     await notify("Your response was recorded, but I couldn't remove the old buttons. Don't submit it again.")
   }
+}
+
+async function canAnswer(env: Options["env"], team: string | undefined, actor: { user?: string; channel?: string }, key: string) {
+  if (!await channelOwnsConversation(env, team, actor.channel, key)) return false
+  return await slackAccess(env, { ...actor, team }, key, "approval") === "allowed"
 }

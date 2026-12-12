@@ -76,7 +76,7 @@ function KeyManager({ scope, disabled, onDirtyChange }: Props & { scope: string 
 
 function Access({ list }: { list: KeyList }) {
   if (!list.enabled.agent && !list.enabled.model) return <p>API access is disabled on this deployment. You can still revoke existing keys.</p>
-  return <Connection aliases={list.aliases} />
+  return <Connection aliases={list.aliases} enabled={list.enabled} />
 }
 
 function Editor({ panel, disabled, request, close, onDirtyChange }: Props & {

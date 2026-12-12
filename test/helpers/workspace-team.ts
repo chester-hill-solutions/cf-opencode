@@ -1,0 +1,71 @@
+import { expect } from "vitest"
+import { browser } from "./agent-switch"
+import type { Env } from "../../src/env"
+import type { WorkspaceTeam } from "../../src/workspace-team"
+import type { AgentRef } from "../../src/tenancy"
+
+const people = "/api/workspace/members"
+const send = "/api/workspace/invitations"
+const accept = "/api/workspace/accept"
+const select = "/api/session/agent"
+type Signed = Parameters<typeof browser>[1]
+type Actor = { user: Signed; target: AgentRef }
+type Offer = { invitationID: string; workspaceID: string; token: string }
+export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
+  const host = browser(env, owner.user)
+  const invitee = browser(env, guest.user)
+  const [own, personal] = await Promise.all([host.read(), invitee.read()])
+  const directory = async () => (await host.call(own, people)).json<WorkspaceTeam>()
+  const initial = await directory()
+  expect(initial).toMatchObject({ role: "owner", workspaceID: owner.target.tenantID })
+  const issue = { email: guest.user.email.toUpperCase(), role: "member", expectedRevision: initial.revision }
+  expect((await host.call(own, send, { ...issue, role: "owner" })).status).toBe(403)
+  const response = await host.call(own, send, issue)
+  expect(response.status).toBe(200)
+  const { invitationID, workspaceID, token } = await response.json<Offer>()
+  const invitation = { invitationID, workspaceID, token }
+  expect(JSON.stringify(await directory())).not.toContain(token)
+  expect((await host.call(own, send, issue)).status).toBe(409)
+  expect((await host.call(own, accept, invitation)).status).toBe(403)
+  expect((await invitee.call(personal, accept, { ...invitation, token: "wrong" })).status).toBe(403)
+  expect(await (await invitee.call(personal, send + "/preview", invitation)).json()).toMatchObject({ workspaceID, role: "member" })
+  expect((await invitee.read()).agents).toHaveLength(1)
+  const join = () => invitee.call(personal, accept, invitation)
+  expect((await join()).ok).toBe(true)
+  expect((await join()).ok).toBe(true)
+  // The invite remains safely reviewable if acceptance succeeded but the reply was lost.
+  expect(await (await invitee.call(personal, send + "/preview", invitation)).json()).toMatchObject({ workspaceID, role: "member" })
+  const linked = await invitee.read()
+  expect(linked.binding).toMatchObject(guest.target)
+  expect(linked.agents).toContainEqual(expect.objectContaining({ ...owner.target, role: "member" }))
+  expect((await invitee.call(personal, select, owner.target)).status).toBe(200)
+  const shared = await invitee.read()
+  expect(shared.binding).toEqual(owner.target)
+  expect((await invitee.call(shared, "/api/conversations")).ok).toBe(true)
+  expect((await invitee.call(shared, "/api/agent/preferences")).status).toBe(403)
+  expect((await invitee.call(shared, "/api/agent/provider-keys")).status).toBe(403)
+  expect((await invitee.call(shared, send, issue)).status).toBe(403)
+  expect((await invitee.call(personal, people)).status).toBe(409)
+  const manage = async (role?: string) => host.call(own, people, {
+    userID: guest.user.userID, expectedRevision: (await directory()).revision, ...role ? { role } : {},
+  }, role ? "PATCH" : "DELETE")
+  expect((await manage("admin")).status).toBe(200)
+  expect((await invitee.read()).binding).toBeNull()
+  expect((await invitee.call(shared, select, owner.target)).status).toBe(200)
+  const admin = await invitee.read()
+  expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(200)
+  expect((await invitee.call(admin, "/api/agent/provider-keys")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/agent/provider-keys", {
+    expectedRevision: "initial", mode: "agent", dailyRequests: 1, expiresDays: 1, name: "Shared",
+  })).status).toBe(403)
+  const directoryState = await directory()
+  const adminInvite = { email: "colleague@example.invalid", expectedRevision: directoryState.revision }
+  expect((await invitee.call(admin, send, { ...adminInvite, role: "admin" })).status).toBe(403)
+  expect((await invitee.call(admin, send, { ...adminInvite, role: "member" })).status).toBe(200)
+  expect((await manage()).ok).toBe(true)
+  expect((await directory()).invitations).toHaveLength(0)
+  expect((await invitee.call(admin, "/api/conversations")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(403)
+  expect((await invitee.call(admin, select, guest.target)).status).toBe(200)
+  expect((await invitee.call(await invitee.read(), accept, invitation)).status).toBe(403)
+}

@@ -1,11 +1,19 @@
 import { useSyncExternalStore } from "react"
+import type { TeamRole } from "../../src/workspace-team"
 import type { BrowserSession } from "./session"
 
-export type BrowserAgent = { tenantID: string; agentID: string; name: string; personal: boolean; slack: boolean }
+export type BrowserAgent = { tenantID: string; agentID: string; name: string; personal: boolean; slack: boolean; role?: TeamRole; workspaceName?: string }
+
+function workspaceFields(fields: Partial<BrowserAgent>) {
+  if (fields.workspaceName !== undefined && typeof fields.workspaceName !== "string") return false
+  if (fields.role !== undefined && !["admin", "owner", "member", "legacy"].includes(fields.role)) return false
+  return true
+}
 
 function isAgent(value: unknown): value is BrowserAgent {
   if (!value || typeof value !== "object") return false
   const fields = value as Partial<BrowserAgent>
+  if (!workspaceFields(fields)) return false
   return typeof fields.agentID === "string" && typeof fields.tenantID === "string" &&
     typeof fields.name === "string" && typeof fields.personal === "boolean" && typeof fields.slack === "boolean"
 }
@@ -22,8 +30,12 @@ export function sameBinding(session: BrowserSession, target: Pick<BrowserAgent, 
     binding.agentID === target.agentID && binding.tenantID === target.tenantID
 }
 
+export function activeAgent(session: BrowserSession) {
+  return session.agents?.find(option => sameBinding(session, option))
+}
+
 export function scopeKey(session: BrowserSession) {
-  return JSON.stringify([session.user.id, session.session.id, session.agentScope, session.binding])
+  return JSON.stringify([session.user.id, session.session.id, session.agentScope, session.binding, activeAgent(session)?.role])
 }
 
 const writes = new Set<() => void>()

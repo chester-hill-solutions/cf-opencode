@@ -39,7 +39,7 @@ function RequestExample({ alias, kind }: { alias: string; kind: "chat" | "respon
   )
 }
 
-export function Connection({ aliases }: Pick<KeyList, "aliases">) {
+export function Connection({ aliases, enabled }: Pick<KeyList, "aliases" | "enabled">) {
   const address = typeof location === "undefined" ? "/v1" : location.origin + "/v1"
   return (
     <details className="channel-examples">
@@ -47,13 +47,13 @@ export function Connection({ aliases }: Pick<KeyList, "aliases">) {
       <p>Use this base URL, select the model ID for the key’s mode and put the key in your client’s secret store.</p>
       <dl>
         <dt>Base URL</dt><dd><code>{address}</code></dd>
-        <dt>Model only</dt><dd><code>{aliases.model}</code></dd>
-        <dt>Agent access</dt><dd><code>{aliases.agent}</code></dd>
+        {enabled.model && <><dt>Model only</dt><dd><code>{aliases.model}</code></dd></>}
+        {enabled.agent && <><dt>Agent access</dt><dd><code>{aliases.agent}</code></dd></>}
       </dl>
-      <p>Example request bodies for a client that handles authentication</p>
-      <RequestExample alias={aliases.model} kind="chat" />
-      <RequestExample alias={aliases.agent} kind="responses" />
-      <p>Responses are retrievable for up to 24 hours by default. Set <code>store</code> to <code>false</code> to prevent retrieval.</p>
+      <p>Match the example’s model ID to your key. Your client supplies authentication.</p>
+      <RequestExample alias={enabled.model ? aliases.model : aliases.agent} kind="chat" />
+      <RequestExample alias={enabled.agent ? aliases.agent : aliases.model} kind="responses" />
+      <p>Responses are retrievable for up to 24 hours by default. Setting <code>store</code> to <code>false</code> disables retrieval. A private copy of each reply remains for retries for up to 24 hours.</p>
     </details>
   )
 }

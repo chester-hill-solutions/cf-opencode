@@ -1,3 +1,4 @@
+import { bootstrapRoute } from "./workspace-team-route"
 /**
  * Operator provisioning for tenants, agents and Slack channel bindings.
  *
@@ -138,6 +139,7 @@ async function tenantsRoute(
   if (parts.join("/") === "api/tenants/default/agents/default/browser-access") return adminGrantRoute(request, env.SETTINGS)
   const tenantID = safeDecode(parts[2] ?? "")
   if (!tenantID || !validTenantID(tenantID)) return badRequest("invalid tenant id")
+  if (parts[3] === "workspace") return bootstrapRoute(request, env.SETTINGS, tenantID, parts.slice(4).join("/"))
   return tenantDetailRoute(request, env, db, { tenantID, suffix: parts.slice(3) })
 }
 
