@@ -147,6 +147,21 @@ test("pre-start preferences are preserved and malformed retained bindings fail c
   expect(storage.writes).toBe(writes)
 })
 
+test("old images reject pins before selection and still accept a separate unpinned branch", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  const put = (body: unknown) => workspaceRepositoryRoute(new Request("https://conversation/workspace/repository", {
+    method: "PUT", body: JSON.stringify(body),
+  }), {
+    store, storage: { list: async () => new Map(storage.values) },
+    settings: async () => ({ workspaceRepo: "", workspaceBranch: "main" }),
+    withLock: operation => operation(), exclusive: operation => operation(), runtimeBusy: async () => false,
+  })
+  expect((await put({ ...selection, expectedBaseCommit: "a".repeat(40) })).status).toBe(422)
+  expect((await store.get()).workspaceRepository).toBeUndefined()
+  expect((await put(selection)).status).toBe(201)
+  expect((await store.get()).workspaceRepository).not.toHaveProperty("expectedBaseCommit")
+})
+
 test("fresh embedded owner metadata permits repository selection only with the exact marker", async () => {
   for (const marker of [{ schemaVersion: 1, owner: "embedded" }, { schemaVersion: 2, owner: "embedded" }]) {
     const storage = new MemoryStorage(), store = new ConversationStore(storage)
@@ -344,4 +359,20 @@ test("benign tombstone allowlist refuses mixed legacy rows and malformed provena
   storage.values.set(key, { help: unknownTimestamp })
   await store.markTombstone("help", "help")
   expect((await storage.get<Record<string, unknown>>(key))?.help).toBe(unknownTimestamp)
+})
+
+test("pinned bindings reject malformed, missing or mismatched commit evidence", async () => {
+  const expectedBaseCommit = receipt.baseCommit
+  for (const invalid of [null, undefined, "HEAD", "0".repeat(40), "a".repeat(39), "A".repeat(40)]) {
+    expect(() => parseWorkspaceRepositorySelection({ ...selection, expectedBaseCommit: invalid })).toThrow()
+  }
+  const store = new ConversationStore(new MemoryStorage())
+  const pinned = { ...selection, expectedBaseCommit }
+  expect((await store.selectWorkspaceRepository(pinned, firstID)).kind).toBe("selected")
+  expect((await store.selectWorkspaceRepository(selection, secondID)).kind).toBe("conflict")
+  expect((await store.selectWorkspaceRepository({ ...pinned, expectedBaseCommit: "b".repeat(40) }, secondID)).kind).toBe("conflict")
+  expect(await store.acknowledgeWorkspaceRepository(receipt)).toBe(false)
+  expect(await store.acknowledgeWorkspaceRepository({ ...receipt, expectedBaseCommit, baseCommit: "b".repeat(40) })).toBe(false)
+  expect((await store.get()).workspaceRepository).toEqual({ ...pending, expectedBaseCommit })
+  expect(await store.acknowledgeWorkspaceRepository({ ...receipt, expectedBaseCommit })).toBe(true)
 })

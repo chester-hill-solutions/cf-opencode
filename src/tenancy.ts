@@ -7,8 +7,8 @@
  * storage by name, so namespacing the conversation key isolates state,
  * checkpoints and account seeds without changing the container model.
  *
- * Without `TENANCY` bound, keys stay in the legacy single-tenant form and the
- * caller logs that mode explicitly. With it bound, resolution is strict: an
+ * Deployments with neither D1 nor a mode keep their single-tenant keys.
+ * With D1 bound or strict mode configured, resolution is strict: an
  * unknown, invalid or unavailable binding fails closed instead of falling back.
  */
 
@@ -55,6 +55,15 @@ export function validTenantID(value: string | undefined): value is string {
 
 export function validAgentRef(agent: AgentRef | undefined): agent is AgentRef {
   return Boolean(agent && validTenantID(agent.tenantID) && validTenantID(agent.agentID))
+}
+
+/** Check the current agent owner before opening a scoped Settings or conversation handle. */
+export async function agentBelongsToTenant(db: TenancyDatabase, agent: AgentRef): Promise<boolean> {
+  if (!validAgentRef(agent)) return false
+  const row = await db.prepare(
+    "SELECT a.id FROM agents a JOIN tenants t ON t.id = a.tenant_id WHERE t.id = ?1 AND a.id = ?2",
+  ).bind(agent.tenantID, agent.agentID).first()
+  return Boolean(row)
 }
 
 /** Prefix that identifies every conversation belonging to one agent. */
@@ -108,9 +117,9 @@ export type TenancyMode = "legacy" | "strict"
  * bounded backfill window: an operator setting, never an error fallback, and it
  * only affects channels with no binding. A D1 failure still fails closed.
  */
-export function tenancyMode(env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">): TenancyMode {
-  if (!env.TENANCY) return "legacy"
-  return env.TENANCY_MODE === "legacy" ? "legacy" : "strict"
+export function tenancyMode(env: TenancyEnv): TenancyMode {
+  const { TENANCY_MODE = env.TENANCY ? "strict" : "legacy" } = env
+  return TENANCY_MODE === "legacy" ? "legacy" : "strict"
 }
 
 /** Explicit outcome of resolving one Slack channel; callers must handle each. */
@@ -127,17 +136,20 @@ export type TenancyResolution =
  * `undefined` that a caller could mistake for "tenancy off".
  */
 export async function resolveChannelAgent(
-  env: Pick<TenancyEnv, "TENANCY">,
+  env: TenancyEnv,
   teamId: string | undefined,
   channelId: string | undefined,
 ): Promise<TenancyResolution> {
-  if (!env.TENANCY) return { state: "legacy" }
+  if (!env.TENANCY) return tenancyMode(env) === "strict"
+    ? { state: "unavailable", cause: new Error("TENANCY binding is missing in strict mode") }
+    : { state: "legacy" }
   if (!teamId || !channelId) return { state: "unbound" }
   try {
     const row = await env.TENANCY.prepare(
-      `SELECT b.agent_id AS agent_id, a.tenant_id AS tenant_id
+      `SELECT b.agent_id AS agent_id, t.id AS tenant_id
          FROM channel_bindings b
          LEFT JOIN agents a ON a.id = b.agent_id
+         LEFT JOIN tenants t ON t.id = a.tenant_id AND t.slack_team_id = b.slack_team_id
         WHERE b.slack_team_id = ?1 AND b.channel_id = ?2`,
     )
       .bind(teamId, channelId)
@@ -161,7 +173,7 @@ export async function resolveChannelAgent(
  * unknown or invalid is undefined, and a D1 failure is rethrown.
  */
 export async function resolveAgentForChannel(
-  env: Pick<TenancyEnv, "TENANCY">,
+  env: TenancyEnv,
   teamId: string | undefined,
   channelId: string | undefined,
 ): Promise<AgentRef | undefined> {
@@ -214,10 +226,10 @@ export function selectAgents(agents: Iterable<AgentRef>): AgentSelection {
 /**
  * Every agent registered in D1, validated and deduplicated, with the
  * malformed rows counted. A D1 failure is thrown, never flattened to an empty
- * list: "no agents" would silently turn the alert fan-out off. No binding
- * means legacy mode, where the registry does not exist yet.
+ * list: "no agents" would silently turn the alert fan-out off.
  */
-export async function enumerateAgents(env: Pick<TenancyEnv, "TENANCY">): Promise<AgentSelection> {
+export async function enumerateAgents(env: TenancyEnv): Promise<AgentSelection> {
+  if (!env.TENANCY && tenancyMode(env) === "strict") throw new Error("TENANCY binding is missing in strict mode")
   if (!env.TENANCY) return { agents: [], rejected: 0 }
   const { results } = await env.TENANCY.prepare(
     "SELECT id, tenant_id FROM agents ORDER BY created_at, id",
@@ -229,7 +241,7 @@ export async function enumerateAgents(env: Pick<TenancyEnv, "TENANCY">): Promise
  * The validated, deduplicated agent list. Malformed rows are logged with their
  * count before being left out; {@link enumerateAgents} returns the count.
  */
-export async function listAgents(env: Pick<TenancyEnv, "TENANCY">): Promise<AgentRef[]> {
+export async function listAgents(env: TenancyEnv): Promise<AgentRef[]> {
   const { agents, rejected } = await enumerateAgents(env)
   if (rejected > 0) logEvent("tenancy.agents.rejected", { rejected })
   return agents

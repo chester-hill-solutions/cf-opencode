@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test"
 import { beforeAll, describe, expect, it } from "vitest"
-import { resolveAgentForChannel, type TenancyDatabase } from "../src/tenancy"
+import { resolveAgentForChannel, resolveChannelAgent, type TenancyDatabase } from "../src/tenancy"
 import { applyTenancySchema, type TenancyTestDatabase } from "./helpers/tenancy-schema"
 
 /**
@@ -14,7 +14,7 @@ const now = 1_700_000_000_000
 
 async function insertBinding(tenant: string, agent: string, team: string, channel: string) {
   await db().prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
-    .bind(tenant, `${team}-owner`, tenant, now).run()
+    .bind(tenant, team, tenant, now).run()
   await db().prepare("INSERT INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(agent, tenant, agent, now).run()
   await db().prepare("INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
@@ -29,7 +29,13 @@ describe("tenancy D1 test binding (R1-5 S1)", () => {
     expect(await resolveAgentForChannel(env, "T1", "C1")).toEqual({ tenantID: "tenant-1", agentID: "agent-1" })
   })
 
-  it("leaves unknown channels and teams in legacy mode", async () => {
+  it("rejects a stale channel binding when its tenant no longer owns the Slack team", async () => {
+    await insertBinding("tenant-old", "agent-old", "TOLD", "COLD")
+    await db().prepare("UPDATE tenants SET slack_team_id = 'TNEW' WHERE id = 'tenant-old'").bind().run()
+    expect(await resolveChannelAgent(env, "TOLD", "COLD")).toMatchObject({ state: "invalid" })
+  })
+
+  it("returns no agent for unknown channels and teams", async () => {
     expect(await resolveAgentForChannel(env, "T1", "C-unknown")).toBeUndefined()
     expect(await resolveAgentForChannel(env, "T-unknown", "C1")).toBeUndefined()
     expect(await resolveAgentForChannel({}, "T1", "C1")).toBeUndefined()

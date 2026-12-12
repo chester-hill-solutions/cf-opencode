@@ -1,7 +1,24 @@
 import { describe, expect, test } from "bun:test"
-import { LIFECYCLE_TEST_ENTRY, normalizeLifecycleTestBoundary } from "../scripts/config-test-boundary"
+import { LIFECYCLE_TEST_ENTRY, normalizeLifecycleTestBoundary, runtimeBindingProblems } from "../scripts/config-test-boundary"
 
 const runtime = { name: "CONVERSATION", class_name: "Conversation" }
+const bindings = (id: string) => ({
+  durable_objects: { bindings: [runtime, { name: "SETTINGS", class_name: "Settings" }] },
+  d1_databases: [{ binding: "TENANCY", database_id: id }],
+  send_email: [{ name: "EMAIL" }],
+})
+
+test("requires verification and tenancy bindings and distinct fixture storage", () => {
+  const prod = bindings("live")
+  const local = bindings("fixture")
+  expect(runtimeBindingProblems(prod, local)).toEqual([])
+  expect(runtimeBindingProblems(prod, prod)).toHaveLength(1)
+  expect(runtimeBindingProblems({}, {})).toHaveLength(2)
+  expect(runtimeBindingProblems(prod, { ...local, d1_databases: [], send_email: [] })).toHaveLength(2)
+  const swapped = [{ name: "SETTINGS", class_name: "Conversation" }, { name: "CONVERSATION", class_name: "Settings" }]
+  expect(runtimeBindingProblems(prod, { ...local, durable_objects: { bindings: swapped } })).toHaveLength(1)
+})
+
 const exportShape = { type: "durable-object", storage: "sqlite" }
 const production = {
   main: "src/index.ts",

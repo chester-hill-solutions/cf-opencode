@@ -140,6 +140,8 @@ export interface ConversationState {
   stateVersion?: typeof STATE_VERSION
   /** Opt-in immutable task identity; global defaults never overwrite it. */
   workspaceRepository?: WorkspaceRepositoryBinding
+  /** One delegated order per repository binding, independent of turn-key retention. */
+  branchTask?: { bindingID: string; turnID: string; digest: string }
   /** Verified Stow root for the selected Git binding, recorded before dispatch. */
   workspaceRepositoryImport?: WorkspaceRepositoryImportIdentity
   /** Lifecycle phase; absent means "idle" for conversations from older builds. */

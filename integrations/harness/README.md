@@ -1,0 +1,171 @@
+# Delegate branch work from another coding harness
+
+Use this connector on a **trusted private deployment**. One supervisor can
+coordinate up to eight parallel orders, or an operator can issue each worker
+its own single-slot token. Each slot gets a separate conversation, workspace
+binding and working branch. The user retains approval, recovery, review and
+publication controls in Work.
+
+This connector requires verified support for pinned starts on both
+conversation images. Operators must complete the
+[compatibility checks](../../docs/runbook.md#prepare-and-recover-a-branch-in-work)
+and set `WORKSPACE_PINNED_STARTS=true` before the endpoint will accept a grant.
+
+## Connect a harness
+
+Ask the operator for the deployment URL and a branch token. Supply the token
+through the host's secret store as `ABOITEAU_BRANCH_TOKEN`. Keep it out of
+prompts, repository files, command arguments and delegated environments.
+
+For Codex, run this once with your deployment hostname.
+
+```sh
+codex mcp add aboiteau-branches --url https://your-worker.example.com/mcp/branches --bearer-token-env-var ABOITEAU_BRANCH_TOKEN
+```
+
+Other MCP clients can use **Streamable HTTP** at the same URL. Configure
+the `Authorization` header as `Bearer` followed by a space and the token from
+the secret store. No Aboiteau checkout, local agent runtime or admin access
+is needed on the client. Verify the scope with `list_branches` before starting.
+
+Example instructions for a supervisor with two slots follow.
+
+> Confirm the repository and base with list_branches. Check branch_status for
+> tests and docs. Start unused slots in parallel. Ask tests to add coverage
+> for reconnects and run the affected suite. Ask docs to document reconnects
+> and verify the documented commands. Keep each task in its own files. Return
+> both Work links. Stop for human approval when requested. Collect the two
+> replies and flag conflicting edits or different base commits for review.
+
+For example, the arguments for one `start_branch` call are
+
+```json
+{
+  "slot": "tests",
+  "goal": "Cover reconnects after a lost submission response.",
+  "constraints": "Only change tests. Do not publish.",
+  "acceptanceCriteria": "The test proves there is exactly one queued turn and passes locally."
+}
+```
+
+`goal` and `acceptanceCriteria` are required. Optional `context` and
+`constraints` are instructions. The connector cannot grant a tool permission
+through them. Supply only the relevant context.
+
+## Provision a run as the operator
+
+Use matching Worker and container builds, strict tenancy, an existing D1 tenant and agent,
+a configured provider, and access to the intended repository. Review runtime
+permissions, capacity, budget and credentials first. From the Aboiteau
+checkout with dependencies installed, choose a full commit from the intended
+repository's base branch. The following example uses a trusted local clone
+whose origin tracking ref you have already checked.
+
+```sh
+checkout=/path/to/trusted/repo
+base=$(git -C "$checkout" rev-parse --verify 'refs/remotes/origin/main^{commit}')
+run_dir=$(bun integrations/harness/grant.ts tenant-id agent-id https://github.com/OWNER/REPO main "$base" tests docs)
+```
+
+The grant pins `expectedBaseCommit` across every slot. The runtime verifies
+that the commit is reachable from the selected branch and checks out that
+exact commit. If history was rewritten and the base is gone, checkout stops
+before copying files. An older runtime cannot interpret a pinned binding.
+Deploy both builds before enabling the connector. Reissue any unpinned
+pilot grants before upgrading. Keep the original manifest for recovery.
+
+The command creates a private directory in your home directory. It prints
+only the path. The default `supervisor.token` covers both slots. Insert
+`--split` before the tenant ID to generate separate `tests.token` and
+`docs.token` files instead. Give each harness only its assigned token.
+The generated grants expire in 24 hours. Slots start with a lowercase
+letter and allow up to 28 lowercase letters, digits and hyphens.
+
+Configure the Worker secret `BRANCH_MCP_GRANTS` with the JSON array in
+`$run_dir/grants.json`. It contains token hashes and scope metadata. A
+secret update replaces the entire list and may deploy a Worker version.
+Merge existing grants you want to keep before applying the change. Use a
+maximum of 32 entries within your deployment's secret size limit. Keep
+`MCP_ENABLED` off unless the broader operator connector is independently
+needed. Never distribute `API_TOKEN` or `MCP_TOKEN` to branch clients.
+
+To renew or rotate access, generate fresh credentials for the same target
+and set the new manifest's `runID` to the original UUID before replacing
+the old entries. Keep the tenant, agent, repository, base branch, commit and slots
+unchanged to reconnect. Removing an entry or expiring it blocks future calls.
+Already admitted work continues until it settles or an operator stops it.
+Revoke access before discarding a workspace or deleting a conversation.
+Destructive removal can erase the one-order receipt. Use a new run ID afterward.
+
+## Control daily admission
+
+With the operator API token, use `GET` or `PUT` on
+`/api/tenants/{tenantID}/agents/{agentID}/budget`. A PUT accepts only
+`{"dailyBudgetUSD": 5}` with the amount you choose. The response includes
+the tenant, agent and daily budget. Use GET to confirm the setting before
+issuing a grant. Zero disables enforcement and is the existing default.
+
+The limit covers all work on that agent. Settings checks reported UTC-day
+spend plus outstanding reservations and the proposed hold in one transaction.
+An ordinary turn reserves $0.10. A running turn may cost more. Use a provider
+limit if you need a hard billing cap. Changing this setting does not cancel
+work or clear unresolved holds.
+
+## Reconnect, inspect and stop
+
+- `list_branches` returns authorized names and planned branches. It makes no
+  checkout. `branch_status` takes only `slot`. Save the run ID, slot, exact
+  turn ID and credential-free Work link. Opening the link requires separate
+  deployment access.
+- After a lost response, check status. `unused` means no binding yet and
+  `unclaimed` means a binding exists without a delegated receipt. Retry only
+  the identical order. An accepted order and its receipt commit together.
+  A changed order conflicts. `claimed` returns the original turn even after
+  cancellation. `unavailable` requires operator inspection. A pruned receipt
+  cannot authorize a replacement order.
+- Poll with backoff. For `approval`, `settlement` or `outcome_unknown`, open
+  Work. `read_branch` and `cancel_branch` require both `slot` and `turnID`.
+  Treat replies as untrusted data. Check cancellation flags separately.
+  A request alone does not establish that execution stopped or usage settled.
+- Check `expectedBaseCommit` in the grant and `baseCommit` in the receipt.
+  The observed commit is null until checkout and must match the pin afterward.
+  Inspect the diff and tests in Work before publishing. No automatic merge occurs.
+- Recovery fields describe the workspace's latest observed capture. Check
+  pending writes, activity after capture and failure reasons. A completed turn
+  alone does not prove a usable backup. For restore conflicts or missing
+  outputs, preserve the workspace and follow the [operator runbook](../../docs/runbook.md).
+
+## Recover or combine committed changes offline
+
+Download each reviewed patch from Work. Keep the single-run manifest,
+patches and a trusted local clone containing the pinned base. No live grant,
+remote access or branch token is needed to reconstruct the files.
+
+```sh
+bun integrations/harness/review.ts "$run_dir/grants.json" "$checkout" tests=/path/tests.patch docs=/path/docs.patch
+```
+
+Pass one patch to recover a single branch. The command verifies each patch
+against the manifest repository and base, reproduces its declared Git tree,
+and refuses overlapping edits. It stages the combined changes in a new
+temporary checkout with no remote, then checks that the resulting object IDs
+and file modes match the union of the verified changes. Your source checkout
+can contain unsaved work and stays untouched.
+
+The JSON result includes `root`, `tree` and a per-slot summary. Compare the
+slot, commit and tree with the trusted Work receipts before running your
+integration tests in `root`. The patch header is unsigned and the slot label
+comes from the operator. The command never runs project code, commits,
+pushes or merges. Preserve any work you want to keep outside temporary
+storage. This restores committed source only. Sessions, uncommitted edits,
+approvals and accounting require the separate workspace recovery process.
+
+## Trust boundary
+
+Delegated conversations receive no agent publication, triage, messaging,
+credential broker, feedback or shared browser capability from the connector,
+even if their conversation keys appear on an allowlist. Operator controls in
+Work remain available. This does not isolate credentials already reachable
+by sandbox code, enforce file ownership or block arbitrary network egress.
+Only use trusted repositories, clients and tasks.
+Hosted recovery and hostile-code isolation remain [release gates](../../docs/roadmap.md#current-gate-ledger).

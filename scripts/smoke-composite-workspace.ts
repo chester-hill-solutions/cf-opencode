@@ -90,7 +90,7 @@ async function seedRepository(name: string, origin: string) {
     "git commit -qm candidate",
   ].join("\n"))
   const [base, commit, tree, baseTree] = (await asAgent(name, "git", "rev-parse", "HEAD^", "HEAD", "HEAD^{tree}", "HEAD~1^{tree}")).split("\n")
-  const binding = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, bindingID: runID, repository, baseBranch: "main", workingBranch, status: "bound", baseCommit: base })
+  const binding = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, bindingID: runID, repository, baseBranch: "main", workingBranch, expectedBaseCommit: base, status: "bound", baseCommit: base })
   // Seed the synthetic binding mirror instead of cloning from a live repository.
   await asAgent(name, "bun", "-e", 'await Bun.write("/var/lib/aboiteau/state/workspace-repository.json", process.argv[1])', JSON.stringify(binding))
   await control(origin, "/configure", JSON.stringify({ workspaceRepository: binding }))

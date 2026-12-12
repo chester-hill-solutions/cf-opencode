@@ -145,7 +145,11 @@ async function recipientRoute(route: RecipientRoute, request: Request, env: Tran
   if (route.kind === "offer") return offerFor(await store.recipientOffer(scope))
   if (route.kind === "result") return resultFor(await store.recipientOffer(scope), recipient)
   if (request.body || recipientSHA256 === null) return json({ error: "invalid_transfer_claim" }, 400)
-  return resultFor(await store.claim({ ...scope, recipientSHA256 }), recipient)
+  const offer = await store.recipientOffer(scope)
+  if (!offer) return unavailable()
+  const snapshot = await verifiedResultSnapshot(offer)
+  if (!snapshot) return unavailable()
+  return resultFor(await store.claim({ ...scope, now: Date.now(), recipientSHA256, snapshot }), recipient)
 }
 
 function isRecipientRoute(route: Route): route is RecipientRoute { return route.kind !== "preview" && route.kind !== "create" }

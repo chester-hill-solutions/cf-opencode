@@ -5,6 +5,8 @@ export interface WorkspaceRepositorySelection {
   repository: string
   baseBranch: string
   workingBranch: string
+  /** Optional immutable starting point that must be reachable from baseBranch. */
+  expectedBaseCommit?: string
 }
 
 export interface WorkspaceRepositoryBinding extends WorkspaceRepositorySelection {
@@ -102,28 +104,61 @@ function repository(value: unknown): string {
   return `https://github.com/${match[1].toLowerCase()}/${name.toLowerCase()}`
 }
 
-export function parseWorkspaceRepositorySelection(value: unknown): WorkspaceRepositorySelection {
-  const record = fields(value, selectionFields)
-  const selection = { repository: repository(record.repository), baseBranch: branch(record.baseBranch), workingBranch: branch(record.workingBranch) }
+export { branch as parseWorkspaceBranch, repository as parseWorkspaceRepositoryURL }
+
+function repositoryFields(value: unknown, required: string[]) {
+  const pinned = value !== null && typeof value === "object" && Object.hasOwn(value, "expectedBaseCommit")
+  const record = fields(value, pinned ? [...required, "expectedBaseCommit"] : required)
+  if (pinned && !validBaseCommit(record.expectedBaseCommit)) throw new WorkspaceRepositoryValidationError()
+  return record
+}
+
+export function validBaseCommit(value: unknown): value is string {
+  return typeof value === "string" && commit.test(value) && !/^0+$/.test(value)
+}
+
+function selectionFrom(record: Record<string, unknown>): WorkspaceRepositorySelection {
+  const selection: WorkspaceRepositorySelection = {
+    repository: repository(record.repository), baseBranch: branch(record.baseBranch), workingBranch: branch(record.workingBranch),
+  }
+  if (typeof record.expectedBaseCommit === "string") selection.expectedBaseCommit = record.expectedBaseCommit
   if (selection.baseBranch.toLowerCase() === selection.workingBranch.toLowerCase()) throw new WorkspaceRepositoryValidationError()
   return selection
 }
 
+/** A browser list needs only this label and the immutable receipt identity. */
+export type BranchReference = Pick<WorkspaceRepositoryBinding, "workingBranch" | "bindingID">
+
+export function branchReference(value: unknown): BranchReference {
+  const record = value as Partial<BranchReference> | null
+  if (typeof record?.bindingID !== "string" || !uuid.test(record.bindingID)) throw new WorkspaceRepositoryValidationError()
+  return { bindingID: record.bindingID, workingBranch: branch(record.workingBranch) }
+}
+
+export function parseWorkspaceRepositorySelection(value: unknown): WorkspaceRepositorySelection {
+  return selectionFrom(repositoryFields(value, selectionFields))
+}
+
 export function sameWorkspaceRepositorySelection(left: WorkspaceRepositorySelection, right: WorkspaceRepositorySelection): boolean {
-  return left.repository === right.repository && left.baseBranch === right.baseBranch && left.workingBranch === right.workingBranch
+  return left.repository === right.repository && left.baseBranch === right.baseBranch && left.workingBranch === right.workingBranch &&
+    left.expectedBaseCommit === right.expectedBaseCommit
+}
+
+function validResolution(record: Record<string, unknown>): boolean {
+  if (record.status === "pending") return record.baseCommit === null
+  return record.status === "bound" && typeof record.baseCommit === "string" && commit.test(record.baseCommit) &&
+    (record.expectedBaseCommit === undefined || record.baseCommit === record.expectedBaseCommit)
 }
 
 /** Persisted bindings and control receipts must already carry canonical identity. */
 export function parseWorkspaceRepositoryBinding(value: unknown): WorkspaceRepositoryBinding {
-  const record = fields(value, bindingFields)
-  const selection = parseWorkspaceRepositorySelection(Object.fromEntries(selectionFields.map(key => [key, record[key]])))
+  const record = repositoryFields(value, bindingFields)
+  const selection = selectionFrom(record)
   if (record.schemaVersion !== 1 || typeof record.bindingID !== "string" || !uuid.test(record.bindingID) ||
-    record.repository !== selection.repository ||
-    (record.status !== "pending" && record.status !== "bound") ||
-    (record.status === "pending" ? record.baseCommit !== null : typeof record.baseCommit !== "string" || !commit.test(record.baseCommit))) {
+    record.repository !== selection.repository || !validResolution(record)) {
     throw new WorkspaceRepositoryValidationError()
   }
-  return { ...selection, schemaVersion: 1, bindingID: record.bindingID, status: record.status, baseCommit: record.baseCommit as string | null }
+  return { ...selection, schemaVersion: 1, bindingID: record.bindingID, status: record.status as WorkspaceRepositoryBinding["status"], baseCommit: record.baseCommit as string | null }
 }
 
 export function parseWorkspaceRepositoryReceipt(value: unknown): WorkspaceRepositoryReceipt {

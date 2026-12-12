@@ -11,7 +11,7 @@
  * is validated before normalizing its one probe out of those comparisons.
  */
 import { readFileSync } from "node:fs"
-import { LIFECYCLE_TEST_ENTRY, normalizeLifecycleTestBoundary } from "./config-test-boundary.ts"
+import { LIFECYCLE_TEST_ENTRY, normalizeLifecycleTestBoundary, runtimeBindingProblems } from "./config-test-boundary.ts"
 
 const PROD = "wrangler.jsonc"
 const TEST = "wrangler.test.jsonc"
@@ -24,6 +24,7 @@ const ALLOWED_DIFFERENCES = [
   "containers",
   "observability",
   "r2_buckets[].bucket_name",
+  "d1_databases[].database_name and database_id",
 ]
 
 function parse(path) {
@@ -53,18 +54,7 @@ const { config: test, problems } = normalizeLifecycleTestBoundary(prod, testSour
 
 compare("main", prod.main, test.main, problems)
 compare("compatibility_flags", [...(prod.compatibility_flags ?? [])].sort(), [...(test.compatibility_flags ?? [])].sort(), problems)
-compare(
-  "durable_objects.bindings",
-  names(prod.durable_objects?.bindings, "name"),
-  names(test.durable_objects?.bindings, "name"),
-  problems,
-)
-compare(
-  "durable_objects.bindings class_name",
-  names(prod.durable_objects?.bindings, "class_name"),
-  names(test.durable_objects?.bindings, "class_name"),
-  problems,
-)
+problems.push(...runtimeBindingProblems(prod, test))
 compare("r2_buckets bindings", names(prod.r2_buckets, "binding"), names(test.r2_buckets, "binding"), problems)
 const rateLimits = (config) =>
   (config.ratelimits ?? [])

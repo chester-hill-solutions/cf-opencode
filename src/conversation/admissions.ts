@@ -31,7 +31,20 @@ interface EnqueuePlan {
   queueLimit: number
 }
 
+function existingBranchTask(state: ConversationState, turn: TurnRecord, bindingID: string): QueueAdmissionOutcome | undefined {
+  const task = state.branchTask
+  if (task) {
+    if (task.bindingID !== bindingID) return { kind: "expired" }
+    if (task.digest !== turn.digest) return { kind: "conflict", turnID: task.turnID }
+    const prior = state.turns?.find(record => record.id === task.turnID)
+    return prior ? { kind: "replayed", turn: prior } : { kind: "expired" }
+  }
+  if (state.turns?.length || state.queue?.length) return { kind: "expired" }
+  return undefined
+}
+
 interface EnqueueOptions {
+  branchBindingID?: string
   replace?: boolean
   idempotencyKey?: string
   turn?: TurnRecord
@@ -211,9 +224,29 @@ export class ConversationAdmissions {
   ): Promise<QueueAdmissionOutcome> {
     const blocked = await this.blocked(options, plan, scope.store)
     if (blocked) return blocked
+    if (options.branchBindingID) return this.enqueueBranch(entry, options, plan, scope)
     const waiting = await this.waiting(options, plan, scope.store)
     if (waiting) return waiting
     return this.beginAndEnqueue(entry, options, plan, scope)
+  }
+
+  /** Persist the original receipt in the same transaction as the turn, queue and retry job. */
+  private async enqueueBranch(
+    entry: QueuedMessage,
+    options: EnqueueOptions,
+    plan: EnqueuePlan,
+    scope: AdmissionMutation,
+  ): Promise<QueueAdmissionOutcome> {
+    const { turn, branchBindingID: bindingID } = options
+    const state = await scope.store.get()
+    if (!turn || !bindingID || state.workspaceRepository?.bindingID !== bindingID) return { kind: "expired" }
+    const existing = existingBranchTask(state, turn, bindingID)
+    if (existing) return existing
+    const result = await this.beginAndEnqueue(entry, options, plan, scope)
+    if (result.kind === "enqueued") {
+      await scope.store.patch({ branchTask: { bindingID, turnID: turn.id, digest: turn.digest } })
+    }
+    return result
   }
 
   /** Refusals that outrank a new entry: maintenance, or a replace mid-admission. */

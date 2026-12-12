@@ -19,6 +19,7 @@ type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepositor
 interface RepositoryStorage { list(): Promise<Map<string, unknown>> }
 
 export interface WorkspaceRepositoryRouteOptions {
+  pinnedStarts?: boolean
   store: RepositoryStore
   storage: RepositoryStorage
   settings(): Promise<RepositoryDefaults>
@@ -43,7 +44,7 @@ function conflict(): Response {
 
 function hasValidSelectionBody(value: unknown): value is UnknownRecord & { workingBranch: string; repository?: string; baseBranch?: string } {
   if (!isRecord(value)) return false
-  if (Object.keys(value).some((key) => !["repository", "baseBranch", "workingBranch"].includes(key))) return false
+  if (Object.keys(value).some((key) => !["repository", "baseBranch", "workingBranch", "expectedBaseCommit"].includes(key))) return false
   return typeof value.workingBranch === "string" &&
     (value.repository === undefined || typeof value.repository === "string") &&
     (value.baseBranch === undefined || typeof value.baseBranch === "string")
@@ -57,6 +58,7 @@ function selectionInput(
     repository: body.repository ?? defaultRepository(defaults),
     baseBranch: body.baseBranch ?? defaultBranch(defaults),
     workingBranch: body.workingBranch,
+    ...(Object.hasOwn(body, "expectedBaseCommit") ? { expectedBaseCommit: body.expectedBaseCommit } : {}),
   })
 }
 
@@ -117,6 +119,9 @@ async function putWorkspaceRepository(request: Request, options: WorkspaceReposi
     return reply({ error: "repository selection requires a workingBranch and optional repository/baseBranch" }, 400)
   }
 
+  if (Object.hasOwn(input, "expectedBaseCommit") && !options.pinnedStarts) {
+    return reply({ error: "Exact starting commits are unavailable on this runtime.", code: "PINNED_STARTS_UNAVAILABLE" }, 422)
+  }
   return options.withLock(async () => {
     let selection: WorkspaceRepositorySelection
     try {

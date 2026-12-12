@@ -1,4 +1,4 @@
-import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryImportIdentity, parseWorkspaceRepositoryReceipt,
+import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryImportIdentity, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError, type WorkspaceRepositoryImportIdentity } from "../workspace-repository"
 import type { ConversationStore } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
@@ -146,8 +146,7 @@ async function verifiedReceipt(options: {
 function matchesImportScope(imported: ImportResponse, binding: ReturnType<typeof parseWorkspaceRepositoryBinding>, tenantID: string, conversationID: string): boolean {
   return imported.tenantID === tenantID && imported.conversationID === conversationID &&
     imported.bindingID === binding.bindingID && imported.binding.bindingID === binding.bindingID &&
-    imported.binding.repository === binding.repository && imported.binding.baseBranch === binding.baseBranch &&
-    imported.binding.workingBranch === binding.workingBranch && imported.binding.baseCommit === imported.commit &&
+    sameWorkspaceRepositorySelection(imported.binding, binding) && imported.binding.baseCommit === imported.commit &&
     (binding.status !== "bound" || imported.commit === binding.baseCommit)
 }
 

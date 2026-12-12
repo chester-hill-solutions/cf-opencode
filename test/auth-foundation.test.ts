@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest"
-import { env } from "cloudflare:test"
+import { createExecutionContext, env } from "cloudflare:test"
 import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 // @ts-expect-error SQL text asset applied by the test harness
 import tenancyMigration from "../migrations/0001_tenancy.sql?raw"
@@ -23,6 +23,7 @@ import {
   type AuthBinding,
 } from "../src/auth-session"
 import { authRoute } from "../src/auth-routes"
+import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER, type AgentPreferences } from "../src/agent-preferences"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { agentKeyPrefix, conversationKey } from "../src/tenancy"
@@ -162,6 +163,170 @@ function request(cookie: string, init: { method?: string; path?: string; headers
     headers: { cookie, ...init.headers },
   })
 }
+
+async function branchClient() {
+  const owner = await boundSession()
+  const key = conversationKey(owner, "work-" + crypto.randomUUID())
+  const headers = { cookie: owner.cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, owner.sessionID) }
+  const call = (path: string, init?: RequestInit, overrides?: Partial<Env>) =>
+    worker.fetch(new Request(ORIGIN + "/api/conversations" + path, { headers, ...init }), authEnv(overrides), createExecutionContext())
+  const path = (name: string) => "/" + encodeURIComponent(name) + "/workspace/repository"
+  const selection = { repository: "https://github.com/Example/Project", baseBranch: "release",
+    workingBranch: "aboiteau/update", expectedBaseCommit: "c".repeat(40) }
+  const write = { method: "PUT", body: JSON.stringify(selection) }
+  const list = async () => (await call("")).json<{ conversations: Array<{ key: string }> }>()
+  return { key, owner, path, call, write, selection, list }
+}
+
+describe("prepared browser branches", () => {
+  it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {
+    const a = await branchClient()
+    const b = await branchClient()
+    const route = a.path(a.key)
+    const sibling = conversationKey({ ...a.owner, agentID: "another" }, "work-sibling")
+    expect((await a.call(a.path(sibling), a.write)).status).toBe(403)
+    expect((await b.call(route, a.write)).status).toBe(403)
+    expect((await b.call(route)).status).toBe(403)
+    expect((await a.call(route, { ...a.write, headers: { cookie: a.owner.cookie, origin: ORIGIN } })).status).toBe(403)
+    expect((await a.call(route, { ...a.write, body: JSON.stringify({ ...a.selection, expectedBaseCommit: "abc" }) })).status).toBe(400)
+    expect(await (await a.call(route)).json()).toEqual({ workspaceRepository: null })
+    expect(await a.list()).toEqual({ conversations: [] })
+    const [first, second] = await Promise.all([a.call(route, a.write), a.call(route, a.write)])
+    expect([first.status, second.status].sort()).toEqual([200, 201])
+    const receipt = await first.json<{ workspaceRepository: { bindingID: string } }>()
+    expect(receipt.workspaceRepository).toMatchObject({ status: "pending", baseCommit: null, expectedBaseCommit: a.selection.expectedBaseCommit })
+    expect(await second.json()).toEqual(receipt)
+    const conflict = { ...a.write, body: JSON.stringify({ ...a.selection, expectedBaseCommit: "a".repeat(40) }) }
+    expect((await a.call(route, conflict)).status).toBe(409)
+    const otherSession = await signIn(a.owner.email)
+    await ensureSessionBinding(authEnv(), { id: otherSession.sessionID, userId: otherSession.userID })
+    const reread = { headers: { cookie: otherSession.cookie } }
+    expect(await (await a.call(route, reread)).json()).toEqual(receipt)
+    const row = { key: a.key, lastSeenAt: expect.any(Number),
+      branch: { bindingID: receipt.workspaceRepository.bindingID, workingBranch: a.selection.workingBranch } }
+    expect(await (await a.call("", reread)).json()).toEqual({ conversations: [row] })
+    expect(await b.list()).toEqual({ conversations: [] })
+    const global = env.SETTINGS.getByName("global")
+    await global.fetch("https://settings/conversations", { method: "POST", body: JSON.stringify({ key: a.key }) })
+    expect(await a.list()).toEqual({ conversations: [row] })
+    expect(await (await global.fetch("https://settings/conversations")).json()).toEqual({
+      conversations: [{ key: a.key, lastSeenAt: expect.any(Number) }],
+    })
+  })
+
+  it("surfaces a failed index and repairs it on the same PUT without another selection or prompt", async () => {
+    const a = await branchClient()
+    const route = a.path(a.key)
+    const broken = { getByName: (name: string) => name === "global"
+      ? { fetch: async () => new Response(null, { status: 503 }) } : env.SETTINGS.getByName(name) } as unknown as Env["SETTINGS"]
+    const failed = await a.call(route, a.write, { SETTINGS: broken })
+    expect(failed.status).toBe(503)
+    const stored = await (await a.call(route)).json()
+    expect(stored).toMatchObject({ workspaceRepository: { status: "pending" } })
+    expect(await a.list()).toEqual({ conversations: [] })
+    const retry = await a.call(route, a.write)
+    expect(retry.status).toBe(200)
+    expect(await retry.json()).toEqual(stored)
+    expect((await a.list()).conversations).toHaveLength(1)
+    const turns = await a.call("/" + encodeURIComponent(a.key) + "/turns")
+    expect(await turns.json()).toMatchObject({ turns: [], phase: "idle", queueDepth: 0 })
+  })
+})
+
+async function preferencesClient() {
+  const bound = await boundSession()
+  const settings = env.SETTINGS.getByName(agentSettingsName(bound))
+  const headers = { cookie: bound.cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, bound.sessionID) }
+  const call = (init: RequestInit = {}) => worker.fetch(new Request(ORIGIN + AGENT_PREFERENCES_PATH, {
+    headers, ...init,
+  }), authEnv(), createExecutionContext())
+  const read = async () => (await call()).json<AgentPreferences>()
+  const put = (body: unknown) => call({ method: "PUT", body: JSON.stringify(body) })
+  const configure = (body: unknown) => settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify(body) })
+  return { bound, settings, call, read, put, configure }
+}
+
+const preferences = {
+  workspaceRepo: "https://github.com/Test/Example.git", workspaceBranch: "release/v2",
+  model: "opencode/deepseek-v4-pro", pollSeconds: 8, streaming: false, expectedVersion: 1,
+}
+
+describe("browser agent preferences", () => {
+  it("saves only the verified agent’s editable defaults and projects a private, credential-free response", async () => {
+    const client = await preferencesClient()
+    const other = await preferencesClient()
+    const before = await other.read()
+    const policy = { dailyBudgetUSD: 5, maxContainers: 3, permissions: { allow: [], ask: ["git *"], deny: ["rm *"] } }
+    await client.configure(policy)
+    const onboarding = { githubLogin: "private-login", completedAt: 123 }
+    await client.settings.fetch("https://settings/onboarding", { method: "POST", body: JSON.stringify(onboarding) })
+    const loaded = await client.call()
+    expect(loaded.headers.get("cache-control")).toContain("no-store")
+    expect(loaded.headers.get(PINNED_STARTS_HEADER)).toBe("1")
+    const olderRuntime = await worker.fetch(request(client.bound.cookie, { path: AGENT_PREFERENCES_PATH }),
+      authEnv({ WORKSPACE_PINNED_STARTS: undefined }), createExecutionContext())
+    expect(olderRuntime.status).toBe(200)
+    expect(olderRuntime.headers.has(PINNED_STARTS_HEADER)).toBe(false)
+    const current = await loaded.json<AgentPreferences>()
+    expect(current).not.toHaveProperty("onboarding")
+    const { expectedVersion, ...values } = { ...preferences, expectedVersion: current.version }
+    const saved = await client.put({ ...values, expectedVersion })
+    expect(saved.status).toBe(200)
+    expect(saved.headers.get("cache-control")).toBe("private, no-store")
+    const result = { ...values, workspaceRepo: "https://github.com/test/example", ...policy, version: expectedVersion + 1 }
+    expect(await saved.json()).toEqual(result)
+    expect(await client.read()).toEqual(result)
+    expect(await (await client.settings.fetch("https://settings/get")).json()).toMatchObject({ ...result, onboarding })
+    expect(await other.read()).toEqual(before)
+    const withoutRepo = await client.put({ ...preferences, expectedVersion: result.version, workspaceRepo: "" })
+    expect(await withoutRepo.json()).toMatchObject({ workspaceRepo: "", version: result.version + 1 })
+  })
+
+  it("serializes competing edits and protects intervening operator updates", async () => {
+    const client = await preferencesClient()
+    const attempts = await Promise.all([client.put(preferences), client.put({ ...preferences, pollSeconds: 12 })])
+    expect(attempts.map(response => response.status).sort()).toEqual([200, 409])
+    const saved = await client.read()
+    expect(saved.version).toBe(2)
+    const retry = { ...preferences, pollSeconds: saved.pollSeconds, expectedVersion: saved.version }
+    expect(await (await client.put(retry)).json()).toEqual(saved)
+    await client.configure({ dailyBudgetUSD: 1 })
+    expect((await client.put({ ...retry, streaming: true })).status).toBe(409)
+    expect(await client.read()).toEqual({ ...saved, dailyBudgetUSD: 1, version: 3 })
+  })
+
+  it("rejects extra fields, invalid defaults and unbounded input without a write", async () => {
+    const client = await preferencesClient()
+    const before = await client.read()
+    const changes = [
+      { dailyBudgetUSD: 0 }, { permissions: {} }, { maxContainers: 10 }, { agentID: "other" }, { onboarding: {} },
+      { workspaceRepo: "https://user:credential@github.com/org/private" }, { workspaceRepo: "https://elsewhere.invalid/a/b" },
+      { workspaceBranch: "branch/../other" }, { model: "unlisted/private" }, { pollSeconds: 1 }, { streaming: null },
+      { expectedVersion: undefined }, { expectedVersion: "1" }, { workspaceRepo: "x".repeat(5000) },
+    ]
+    const responses = await Promise.all(changes.map(change => client.put({ ...preferences, ...change })))
+    for (const response of responses) expect(response.status).toBe(400)
+    expect(await responses[5]?.json()).toMatchObject({ field: "workspaceRepo" })
+    expect(await client.read()).toEqual(before)
+  })
+
+  it("requires an owner session and CSRF and refuses to disclose legacy credential URLs", async () => {
+    const client = await preferencesClient()
+    const headers = { cookie: client.bound.cookie, origin: ORIGIN }
+    expect((await client.call({ method: "PUT", headers, body: JSON.stringify(preferences) })).status).toBe(403)
+    expect((await client.call({ headers: {} })).status).toBe(401)
+    expect((await client.call({ headers: { authorization: "Bearer test-token" } })).status).toBe(404)
+    expect((await client.call({ method: "POST" })).status).toBe(403)
+    expect((await client.read()).version).toBe(1)
+    await client.configure({ workspaceRepo: "https://user:private-value@github.com/org/repo" })
+    const withheld = await client.call()
+    expect(withheld.status).toBe(503)
+    expect(await withheld.text()).not.toContain("private-value")
+    await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(client.bound.userID).run()
+    expect((await client.call()).status).toBe(403)
+    expect((await client.put(preferences)).status).toBe(403)
+  })
+})
 
 describe("AUTH-1 foundation", () => {
   it("applies 0001 and 0002 and makes tenants.slack_team_id nullable", async () => {

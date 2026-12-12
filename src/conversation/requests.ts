@@ -50,6 +50,8 @@ function hasPathPrefixConflict(paths: string[]): boolean {
 }
 
 export interface MessageRequest {
+  /** Internal only. Issued by the branch connector after selecting a workspace. */
+  branchBindingID?: string
   text: string
   /** Optional context, constraints and acceptance for one independent turn. */
   workOrder?: unknown

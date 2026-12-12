@@ -183,7 +183,7 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
     legacy: "tenancyMode",
     description: "The single read of TENANCY_MODE.",
     sites: [
-      { file: "src/tenancy.ts", line: 'return env.TENANCY_MODE === "legacy" ? "legacy" : "strict"',
+      { file: "src/tenancy.ts", line: 'return TENANCY_MODE === "legacy" ? "legacy" : "strict"',
         reason: "tenancyMode() is the one place the raw setting is interpreted" },
     ],
   },

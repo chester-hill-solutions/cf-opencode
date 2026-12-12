@@ -10,6 +10,7 @@ set -euo pipefail
 #
 #   scripts/smoke-container.sh
 #   RUNTIME=container scripts/smoke-container.sh   # Apple container
+#   SMOKE_PLATFORM=linux/arm64 bash scripts/smoke-container.sh  # native ARM Docker
 #
 # A real provider turn is measured separately by bench/measure.ts against a
 # deployed harness (HARNESS_URL + API_TOKEN).
@@ -66,21 +67,26 @@ case "$RUNTIME" in
   docker)
     need docker
     daemon_arch="$(docker info --format '{{.Architecture}}')"
-    case "$daemon_arch" in
-      arm64|aarch64) EXPECTED_KERNEL_EXECUTABLE="/usr/bin/qemu-x86_64" ;;
-      amd64|x86_64) EXPECTED_KERNEL_EXECUTABLE="/usr/local/bin/stow-s3" ;;
-      *) fail "unsupported Docker daemon architecture for pinned linux/amd64 image: ${daemon_arch}" ;;
+    SMOKE_PLATFORM="${SMOKE_PLATFORM:-linux/amd64}"
+    case "$SMOKE_PLATFORM:$daemon_arch" in
+      linux/arm64:arm64|linux/arm64:aarch64)
+        # Binary from Dockerfile's SHA-512 verified Stow v0.4.4 linux-arm64 archive.
+        EXPECTED_STOW_SHA256="22f32d86d19e49a0b9b086b188dc07d8ad8789acef86c3e6d8eafe14fba016bd"
+        ;;
+      linux/amd64:arm64|linux/amd64:aarch64) EXPECTED_KERNEL_EXECUTABLE="/usr/bin/qemu-x86_64" ;;
+      linux/amd64:amd64|linux/amd64:x86_64) ;;
+      *) fail "unsupported smoke platform $SMOKE_PLATFORM on Docker daemon $daemon_arch" ;;
     esac
-    build_image() { docker build --platform linux/amd64 -t "$IMAGE" "$ROOT"; }
+    build_image() { docker build --platform "$SMOKE_PLATFORM" -t "$IMAGE" "$ROOT"; }
     run_container() {
-      docker run --platform linux/amd64 -d --name "$NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
+      docker run --platform "$SMOKE_PLATFORM" -d --name "$NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
         -p "127.0.0.1:${CONTROL_PORT}:4001" \
         "$IMAGE" >/dev/null
     }
     copy_to_main() { docker cp "$1" "$NAME:$2"; }
     copy_from_main() { docker cp "$NAME:$1" "$2"; }
     run_second_container() {
-      docker run --platform linux/amd64 -d --name "$SECOND_NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
+      docker run --platform "$SMOKE_PLATFORM" -d --name "$SECOND_NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
         -p "127.0.0.1:${SECOND_CONTROL_PORT}:4001" "$IMAGE" >/dev/null
     }
     exec_in() { docker exec "$NAME" "$@"; }
@@ -301,14 +307,14 @@ finish() {
 trap finish EXIT
 
 if [[ -n "${STOW_HANDOFF_EXPORT:-}${STOW_HANDOFF_IMPORT:-}" ]]; then
-  [[ "$RUNTIME" == docker && "$EXPECTED_KERNEL_EXECUTABLE" == /usr/local/bin/stow-s3 &&
+  [[ "$RUNTIME" == docker && "$SMOKE_PLATFORM" == linux/amd64 && "$EXPECTED_KERNEL_EXECUTABLE" == /usr/local/bin/stow-s3 &&
     "$(uname -sm)" == "Linux x86_64" ]] || fail "native handoff requires Linux x64 Docker"
 fi
 echo "building ${IMAGE}…"
 build_image
 if [ "$RUNTIME" = docker ]; then
   image_bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
-  echo "image size: $(( image_bytes / 1024 / 1024 )) MB"
+  echo "image size: $image_bytes bytes ($(( image_bytes / 1024 / 1024 )) MiB)"
   if [ "$image_bytes" -gt "${IMAGE_MAX_BYTES:-600000000}" ]; then
     fail "image exceeds ${IMAGE_MAX_BYTES:-600000000} byte budget"
   fi
@@ -326,6 +332,21 @@ copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
 
 wait_for_control
 ok "control server healthy"
+
+# Exercise dependencies pruned in the image build, including lazy imports.
+# Run without package auto-install so a missing file fails even with networking.
+exec_agent env -u CONTROL_TOKEN bun --cwd /app/runtime/opencode --no-env-file --no-install -e '
+  import "bun-pty"
+  import "openai"
+  import "@anthropic-ai/sdk"
+  import { z } from "zod"
+  import { Parser } from "web-tree-sitter"
+  z.string().parse("ready")
+  await Parser.init()
+  new Parser().delete()
+'
+exec_agent env -u CONTROL_TOKEN python3 -B -c 'import csvkit, openpyxl; openpyxl.Workbook().close()'
+ok "agent can load terminal, parser, provider SDKs and data tools"
 
 # Every operation except /health must require the per-container token.
 code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/status")"

@@ -7,6 +7,8 @@ import {
   type OnboardingState,
 } from "./settings"
 import { settingsVaultWorkspace } from "./vault"
+import { conversationRegistry } from "./conversation-registry"
+import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
 import { credentialUse, readNamedSecret } from "./settings-credentials"
@@ -137,16 +139,15 @@ export class Settings extends DurableObject<Env> {
     }
     if (url.pathname === "/get") return Response.json(await this.current())
 
-    if (url.pathname === "/put" && request.method === "POST") {
+    if (url.pathname === "/preferences") {
+      return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
+    }
+    if (`${request.method} ${url.pathname}` === "POST /put") {
       const current = await this.current()
       const result = validateSettings(await request.json(), current)
       if (!result.ok) return Response.json({ error: result.error }, { status: 400 })
 
-      const next: HarnessSettings = {
-        ...result.value,
-        version: current.version + 1,
-        updatedAt: Date.now(),
-      }
+      const next: HarnessSettings = { ...result.value, version: current.version + 1, updatedAt: Date.now() }
       await this.ctx.storage.put("settings", next)
       return Response.json(next)
     }
@@ -359,28 +360,8 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    // Conversation registry: DOs cannot be listed, so the Worker records each
-    // key it touches. This is the only way to answer "what exists?".
-    if (url.pathname === "/conversations" && request.method === "POST") {
-      const body = (await request.json()) as { key?: string }
-      if (!body.key) return Response.json({ error: "key is required" }, { status: 400 })
-      await this.ctx.storage.put(`conversation:${body.key}`, { key: body.key, lastSeenAt: Date.now() })
-      return Response.json({ ok: true })
-    }
-
-    if (url.pathname === "/conversations" && request.method === "GET") {
-      const stored = await this.ctx.storage.list<{ key: string; lastSeenAt: number }>({
-        prefix: ["conversation:", url.searchParams.get("agentPrefix")].join(""),
-      })
-      const conversations = [...stored.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-      return Response.json({ conversations })
-    }
-
-    if (url.pathname === "/conversations/delete" && request.method === "POST") {
-      const body = (await request.json()) as { key?: string }
-      if (!body.key) return Response.json({ error: "key is required" }, { status: 400 })
-      await this.ctx.storage.delete(`conversation:${body.key}`)
-      return Response.json({ ok: true })
+    if (url.pathname === "/conversations" || url.pathname === "/conversations/delete") {
+      return conversationRegistry(this.ctx.storage, request, url)
     }
 
     // Secrets are encrypted with the CHS vault. Values never leave the DO

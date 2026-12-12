@@ -4,6 +4,7 @@
  * this module only decides exposure; it holds no secret.
  */
 
+import { isBranchConversation } from "./conversation-key"
 import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
 
 export interface AgentToolEnv {
@@ -23,6 +24,6 @@ export function workspaceStatusEnvironment(env: AgentToolEnv, key: string | unde
 export function agentToolEnvironment(env: AgentToolEnv, key: string | undefined, controlToken: string | undefined): Record<string, string> {
   if (!key || !controlToken || !env.AGENT_TOOLS_ORIGIN || !/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(env.AGENT_TOOLS_ORIGIN)) return {}
   const allowed = (env.AGENT_TOOLS_CONVERSATIONS ?? "").split(",").map(value => value.trim()).filter(Boolean)
-  if (!allowed.includes(key)) return {}
+  if (isBranchConversation(key) || !allowed.includes(key)) return {}
   return { ABOITEAU_ORIGIN: env.AGENT_TOOLS_ORIGIN, ABOITEAU_CONVERSATION: key, ABOITEAU_TOOL_TOKEN: agentToolToken(controlToken) }
 }

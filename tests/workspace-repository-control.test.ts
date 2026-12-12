@@ -150,6 +150,44 @@ describe("trusted workspace repository materialization", () => {
     } finally { f.close() }
   })
 
+  test("uses a shared pinned commit after the branch advances and verifies it after cold adoption", async () => {
+    const f = fixture()
+    try {
+      writeFileSync(join(f.source, "new.txt"), "after the run started")
+      f.command(["add", "new.txt"])
+      f.command(["commit", "-m", "new tip"])
+      f.command(["push", f.bare, "main"])
+      const host = f.host()
+      host.configure({ ...f.pending, expectedBaseCommit: f.baseCommit })
+      const receipt = await host.prepare()
+      expect(receipt.baseCommit).toBe(f.baseCommit)
+      expect(f.command(["rev-parse", "HEAD"], f.workspace)).toBe(f.baseCommit)
+      expect(f.command(["rev-parse", "origin/main"], f.workspace)).not.toBe(f.baseCommit)
+      expect(existsSync(join(f.workspace, "new.txt"))).toBe(false)
+      expect(() => host.configure(f.pending)).toThrow()
+      rmSync(f.runDir, { recursive: true, force: true })
+      const cold = f.host()
+      cold.configure(receipt)
+      expect(await cold.prepare()).toEqual(receipt)
+      expect(f.clones()).toBe(1)
+    } finally { f.close() }
+  })
+
+  test("refuses a commit lost after a branch rewrite before copying any checkout", async () => {
+    const f = fixture()
+    try {
+      f.command(["checkout", "--orphan", "replaced"])
+      f.command(["commit", "-m", "unrelated root"])
+      f.command(["push", f.bare, "+HEAD:main"])
+      const host = f.host()
+      host.configure({ ...f.pending, expectedBaseCommit: f.baseCommit })
+      await expect(host.prepare()).rejects.toThrow()
+      expect(existsSync(join(f.workspace, ".git"))).toBe(false)
+      expect(existsSync(join(f.workspace, "README.md"))).toBe(false)
+      expect(existsSync(join(f.stateRoot, "workspace-repository.json"))).toBe(false)
+    } finally { f.close() }
+  })
+
   test("clones a private repository with a one-shot header and leaves no credential behind", async () => {
     const f = fixture()
     try {

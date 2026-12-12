@@ -38,6 +38,7 @@ if (action === "verify-fixture") {
 }
 
 if (action === "create-events") {
+  const before = await readDurableRows(client, fixture.sessionID)
   await client.session.switchModel({
     sessionID: fixture.sessionID,
     model: { providerID: "unroutable-local-probe", id: "unroutable-local-probe" },
@@ -45,14 +46,14 @@ if (action === "create-events") {
   try {
     await client.session.prompt({ sessionID: fixture.sessionID, text: "Local archive smoke check; do not use tools." })
   } catch {
-    // The intentionally unroutable model may fail before enqueue; logs below
-    // still must show that the selected-model mutation is event-persisted.
+    // The intentionally unroutable model can fail before the client returns.
   }
   await client.session.wait({ sessionID: fixture.sessionID })
   const rows = await readDurableRows(client, fixture.sessionID)
   assert.ok(rows.some((row) => row.type === "session.model.selected"))
-  assert.ok(rows.some((row) => row.type === "session.execution.failed"))
-  await writeFile(`${root}/event-ids.json`, JSON.stringify(rows.map(({ id, type }) => ({ id, type })), null, 2), { mode: 0o600 })
+  assert.deepEqual(rows.slice(0, before.length), before, "writing new events changed prior history")
+  assert.ok(rows.slice(before.length).some((row) => row.type === "session.execution.failed"), "missing new execution failure")
+  await writeFile(`${root}/event-ids.json`, JSON.stringify(rows, null, 2), { mode: 0o600 })
   console.log("deliberately unroutable local execution produced persisted events")
   process.exit(0)
 }
@@ -60,8 +61,9 @@ if (action === "create-events") {
 if (action === "verify-events") {
   const expected = JSON.parse(await readFile(`${root}/event-ids.json`, "utf8")) as Array<{ id: string; type: string }>
   const rows = await readDurableRows(client, fixture.sessionID)
-  const actual = new Set(rows.map((row) => row.id))
-  for (const row of expected) assert.ok(actual.has(row.id), `persisted event missing: ${row.type}`)
+  assert.ok(expected.length > 0, "expected event log is empty")
+  // A restart may append rows. The checkpointed prefix must replay in order.
+  assert.deepEqual(rows.slice(0, expected.length), expected, "persisted event IDs, types or order changed")
   console.log(`restored archive replayed ${expected.length} durable event rows`)
   process.exit(0)
 }

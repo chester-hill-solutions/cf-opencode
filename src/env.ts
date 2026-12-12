@@ -39,6 +39,8 @@ export interface Env extends BrowserContainerSource {
   SETTINGS: DurableObjectNamespace<import("./settings-do").Settings>
   WORKSPACE_REPO?: string
   WORKSPACE_BRANCH?: string
+  /** Enable only after both deployed conversation images support exact starting commits. */
+  WORKSPACE_PINNED_STARTS?: string
   /** Optional trusted host that imports selected repositories into durable Stow. */
   WORKSPACE_IMPORTER?: Fetcher
   /** Dedicated private peer credential for WORKSPACE_IMPORTER; never a public API token. */
@@ -66,6 +68,8 @@ export interface Env extends BrowserContainerSource {
   MCP_ENABLED?: string
   /** MCP bearer token; falls back to API_TOKEN so it can be revoked alone. */
   MCP_TOKEN?: string
+  /** Optional JSON secret containing expiring, scoped branch delegations. */
+  BRANCH_MCP_GRANTS?: string
   /** Better Auth signing secret, at least 32 characters. Never commit a value. */
   BETTER_AUTH_SECRET?: string
   /** Kill switch for public sign-up: exactly "false" disables it. */

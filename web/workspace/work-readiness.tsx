@@ -74,7 +74,9 @@ function Suggestions({ report }: { report: WorkspacePreflight }) {
 }
 
 function RepositorySelection({ binding }: { binding?: WorkspaceRepositoryBinding | null }) {
-  if (binding === null) return <p className="connection-note">No repository is selected for this conversation. Work can continue without one.</p>
+  if (binding === null) return <p className="connection-note">
+    No repository override. New workspaces use the default in <a href="/settings/#repository">Settings</a> if one is set.
+  </p>
   if (binding) return <p className="connection-note">Selected repository: {binding.repository} · {binding.workingBranch}.</p>
   return <p className="connection-note">Repository selection has not been verified.</p>
 }

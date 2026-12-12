@@ -11,6 +11,10 @@ on:
         required: true
         type: boolean
         default: false
+      transition_base:
+        description: Previous evented build's full commit SHA for upgrade and rollback checks
+        required: false
+        type: string
 
 jobs:
   check:
@@ -37,8 +41,10 @@ jobs:
         env:
           QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: bun run ci:local
-      - name: Verify the rendered Work review
+      - name: Verify first-run setup, agent settings and Work review
         env:
+          AGENT_PREFERENCES_SCREENSHOTS: ${{ runner.temp }}/work-review
+          WORK_BRANCH_SCREENSHOTS: ${{ runner.temp }}/work-review
           WORK_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
           SETUP_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
           GITHUB_CI_SCREENSHOTS: ${{ runner.temp }}/work-review
@@ -46,6 +52,8 @@ jobs:
         run: |
           bunx --no-install playwright install chromium
           mkdir -p "$WORK_REVIEW_SCREENSHOTS"
+          bun scripts/smoke-agent-preferences.ts
+          bun scripts/smoke-work-branch.ts
           bun scripts/smoke-work-publish.ts
           bun scripts/smoke-work-setup-evidence.ts
           bun scripts/smoke-work-github-ci.ts
@@ -64,6 +72,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -74,6 +84,35 @@ jobs:
           test "$(uname -sm)" = "Linux x86_64"
           test "$(docker info --format '{{.OSType}} {{.Architecture}}')" = "linux x86_64"
           bash scripts/smoke-container.sh
+      - name: Restore sessions across an image upgrade and rollback
+        if: github.event_name != 'workflow_dispatch' || inputs.transition_base
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before || inputs.transition_base }}
+          SOURCE_EVENTED: "1"
+        shell: bash
+        run: |
+          [[ "$BASE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$BASE_REVISION" == 0000000000000000000000000000000000000000 ]]; then
+            echo "Initial push has no previous image"
+            exit 0
+          fi
+          git cat-file -e "$BASE_REVISION^{commit}"
+          if git diff --quiet "$BASE_REVISION" HEAD -- Dockerfile .dockerignore entrypoint.sh \
+            'control-*.ts' 'workspace-*.ts' stow-workspace.ts src runtime/opencode vendor/crab-mcp \
+            scripts/smoke-evented-runtime.sh; then
+            echo "No conversation image or replay changes"
+            exit 0
+          fi
+          git archive --format=tar "$BASE_REVISION" | docker build --platform linux/amd64 -t cf-opencode:previous -
+          previous="$(docker image inspect cf-opencode:previous --format '{{.Id}}')"
+          candidate="$(docker image inspect cf-opencode:smoke --format '{{.Id}}')"
+          if [[ "$previous" == "$candidate" ]]; then
+            echo "Both revisions produced the same image $candidate"
+            exit 0
+          fi
+          bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
+          LEGACY_IMAGE="$previous" EVENTED_IMAGE="$candidate" bash scripts/smoke-evented-runtime.sh
+          LEGACY_IMAGE="$candidate" EVENTED_IMAGE="$previous" bash scripts/smoke-evented-runtime.sh
       - name: Verify a restored commit with the offline checker
         env:
           AGENT_IMAGE: cf-opencode:smoke

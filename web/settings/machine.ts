@@ -1,7 +1,5 @@
-import type { HarnessSettings } from "../../src/settings"
+import type { AgentPreferences } from "../../src/agent-preferences"
 import type { ModelOption } from "../../src/models"
-
-export type PermissionKind = "allow" | "ask" | "deny"
 
 export type SettingsDraft = {
   workspaceRepo: string
@@ -9,15 +7,15 @@ export type SettingsDraft = {
   model: string
   pollSeconds: string
   streaming: boolean
-  dailyBudgetUSD: string
-  maxContainers: string
-  permissions: Record<PermissionKind, string>
+  repositoryMode: "choose" | "default"
 }
 
 export type SettingsError = {
   scope: "load" | "save"
   message: string
   offline: boolean
+  field?: string
+  conflict?: boolean
 }
 
 export type SettingsTone = "neutral" | "success" | "warning" | "error" | "busy"
@@ -41,7 +39,7 @@ export type SettingsState = {
   token: string
   activeToken: string
   draft: SettingsDraft
-  saved: HarnessSettings | null
+  saved: AgentPreferences | null
   error: SettingsError | null
   models: ModelOption[]
   recommended: string
@@ -57,25 +55,17 @@ export const emptyDraft: SettingsDraft = {
   model: DEFAULT_MODEL,
   pollSeconds: "2",
   streaming: true,
-  dailyBudgetUSD: "0",
-  maxContainers: "2",
-  permissions: { allow: "", ask: "", deny: "" },
+  repositoryMode: "choose",
 }
 
-export function toDraft(settings: HarnessSettings): SettingsDraft {
+export function toDraft(settings: AgentPreferences): SettingsDraft {
   return {
     workspaceRepo: settings.workspaceRepo,
     workspaceBranch: settings.workspaceBranch,
     model: settings.model,
     pollSeconds: String(settings.pollSeconds),
     streaming: settings.streaming,
-    dailyBudgetUSD: String(settings.dailyBudgetUSD ?? 0),
-    maxContainers: String(settings.maxContainers ?? 2),
-    permissions: {
-      allow: settings.permissions.allow.join("\n"),
-      ask: settings.permissions.ask.join("\n"),
-      deny: settings.permissions.deny.join("\n"),
-    },
+    repositoryMode: settings.workspaceRepo ? "default" : "choose",
   }
 }
 
@@ -98,34 +88,47 @@ export type SettingsEvent =
   | { type: "token"; token: string }
   | { type: "patch-draft"; patch: Partial<SettingsDraft> }
   | { type: "load-start" }
+  | { type: "discard" }
   | {
       type: "load-success"
-      settings: HarnessSettings
+      settings: AgentPreferences
       models: ModelOption[]
       recommended: string
       token: string
     }
   | { type: "load-failure"; error: SettingsError }
   | { type: "save-start" }
-  | { type: "save-success"; settings: HarnessSettings; token: string }
+  | { type: "save-success"; settings: AgentPreferences; token: string }
   | { type: "save-failure"; error: SettingsError }
   | { type: "storage-unavailable" }
 
-export function reduceSettings(state: SettingsState, event: SettingsEvent): SettingsState {
+type SaveEvent = Extract<SettingsEvent, { type: "save-start" | "save-success" | "save-failure" }>
+type LoadEvent = Extract<SettingsEvent, { type: "load-start" | "load-success" | "load-failure" }>
+
+function onSave(state: SettingsState, event: SaveEvent): SettingsState {
+  if (!state.saved || state.error?.conflict) return state
   switch (event.type) {
-    case "token":
-      return { ...state, token: event.token }
-    case "patch-draft":
+    case "save-start":
+      return isPending(state) ? state : { ...state, status: "saving", error: null }
+    case "save-success":
+      if (state.status !== "saving") return state
       return {
         ...state,
-        draft: { ...state.draft, ...event.patch },
-        ...(state.status === "save-error"
-          ? { status: "ready" as const, error: null }
-          : {}),
+        status: "saved",
+        activeToken: event.token,
+        draft: toDraft(event.settings),
+        saved: event.settings,
+        error: null,
       }
+    case "save-failure":
+      return { ...state, status: "save-error", error: event.error }
+  }
+}
+
+function onLoad(state: SettingsState, event: LoadEvent): SettingsState {
+  switch (event.type) {
     case "load-start":
-      if (state.status === "loading" || state.status === "saving") return state
-      return { ...state, status: "loading", error: null }
+      return isPending(state) ? state : { ...state, status: "loading", error: null }
     case "load-success":
       return {
         ...state,
@@ -139,33 +142,42 @@ export function reduceSettings(state: SettingsState, event: SettingsEvent): Sett
         catalogueAvailable: event.models.length > 0,
       }
     case "load-failure":
+      if (state.saved) return { ...state, status: "save-error", error: { ...event.error, scope: "save", conflict: true } }
       return { ...state, status: "load-error", error: event.error }
-    case "save-start":
-      if (state.saved === null) return state
-      if (state.status === "loading" || state.status === "saving") return state
-      return { ...state, status: "saving", error: null }
-    case "save-success":
-      if (state.status !== "saving") return state
-      return {
-        ...state,
-        status: "saved",
-        activeToken: event.token,
-        draft: toDraft(event.settings),
-        saved: event.settings,
-        error: null,
-      }
-    case "save-failure":
-      if (state.saved === null) return state
-      return { ...state, status: "save-error", error: event.error }
-    case "storage-unavailable":
-      return { ...state, storageAvailable: false }
-    default:
-      return assertNever(event)
   }
 }
 
-function assertNever(value: never): never {
-  throw new Error(`Unhandled settings event: ${JSON.stringify(value)}`)
+function edit(state: SettingsState, patch: Partial<SettingsDraft>): SettingsState {
+  if (isPending(state)) return state
+  const draft = { ...state.draft, ...patch }
+  if ((state.status === "save-error" && !state.error?.conflict) || state.status === "saved") {
+    return { ...state, draft, status: "ready", error: null }
+  }
+  return { ...state, draft }
+}
+
+function discard(state: SettingsState): SettingsState {
+  if (!state.saved || isPending(state) || state.error?.conflict) return state
+  return { ...state, draft: toDraft(state.saved), status: "ready", error: null }
+}
+
+export function reduceSettings(state: SettingsState, event: SettingsEvent): SettingsState {
+  switch (event.type) {
+    case "token":
+      return { ...state, token: event.token }
+    case "storage-unavailable":
+      return { ...state, storageAvailable: false }
+    case "discard":
+      return discard(state)
+    case "patch-draft":
+      return edit(state, event.patch)
+    case "load-start":
+    case "load-success":
+    case "load-failure":
+      return onLoad(state, event)
+    default:
+      return onSave(state, event)
+  }
 }
 
 export function isPending(state: SettingsState): boolean {
@@ -178,7 +190,11 @@ export function isLoaded(state: SettingsState): boolean {
 
 export function isDirty(state: SettingsState): boolean {
   if (!isLoaded(state) || state.saved === null) return false
-  return JSON.stringify(state.draft) !== JSON.stringify(toDraft(state.saved))
+  const saved = toDraft(state.saved)
+  // Remember an optional checkout when switching modes, but compare only what will be sent.
+  const draft = state.draft.repositoryMode === "choose"
+    ? { ...state.draft, workspaceRepo: "", workspaceBranch: saved.workspaceBranch } : state.draft
+  return JSON.stringify(draft) !== JSON.stringify(saved)
 }
 
 export function isAuthenticated(state: SettingsState): boolean {
@@ -194,6 +210,12 @@ export type SettingsPresentation = {
   tone: SettingsTone
 }
 
+function errorPresentation(error: SettingsError): SettingsPresentation {
+  if (error.conflict) return { label: "reload needed", tone: "warning" }
+  if (error.offline) return { label: "connection unavailable", tone: "error" }
+  return { label: error.scope === "save" ? "save failed" : "load failed", tone: "error" }
+}
+
 /** The single state → presentation mapping. No if-chain over flags in components. */
 export function settingsPresentation(state: SettingsState): SettingsPresentation {
   if (isPending(state)) {
@@ -202,16 +224,7 @@ export function settingsPresentation(state: SettingsState): SettingsPresentation
       tone: "busy",
     }
   }
-  if (state.error) {
-    return {
-      label: state.error.offline
-        ? "connection unavailable"
-        : state.error.scope === "save"
-          ? "save failed"
-          : "load failed",
-      tone: "error",
-    }
-  }
+  if (state.error) return errorPresentation(state.error)
   if (isTokenChanged(state)) return { label: "token changed", tone: "warning" }
   if (isDirty(state)) return { label: "unsaved changes", tone: "warning" }
   if (state.status === "saved") return { label: "saved", tone: "success" }

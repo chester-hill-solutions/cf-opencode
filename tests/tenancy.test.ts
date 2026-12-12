@@ -3,6 +3,7 @@ import {
   accountStateKey,
   agentKeyPrefix,
   conversationKey,
+  enumerateAgents,
   parseConversationKey,
   resolveAgentForChannel,
   resolveChannelAgent,
@@ -74,6 +75,15 @@ describe("conversation namespacing", () => {
 describe("explicit channel resolution", () => {
   test("reports legacy only when D1 is not bound", async () => {
     expect(await resolveChannelAgent({}, "T1", "C1")).toEqual({ state: "legacy" })
+  })
+
+  test("losing D1 in strict mode never selects legacy routing or an empty alert registry", async () => {
+    const strict = { TENANCY_MODE: "strict" }
+    expect(tenancyMode(strict)).toBe("strict")
+    expect(await resolveChannelAgent(strict, "T1", "C1")).toMatchObject({ state: "unavailable" })
+    await expect(resolveAgentForChannel(strict, "T1", "C1")).rejects.toThrow(/TENANCY/)
+    await expect(enumerateAgents(strict)).rejects.toThrow(/TENANCY/)
+    expect(await resolveChannelAgent({ TENANCY_MODE: "legacy" }, "T1", "C1")).toEqual({ state: "legacy" })
   })
 
   test("resolves a bound channel and binds the Slack team and channel", async () => {

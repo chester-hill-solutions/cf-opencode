@@ -2,7 +2,7 @@ import type { ConversationStore, ConversationState, KeyValueStorage } from "../s
 import type { ConversationTransactionStorage } from "./mutation"
 import type { TurnRecord } from "../turns"
 import type { WorkspaceCheckIntent } from "../workspace-check"
-import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt } from "../workspace-repository"
+import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection } from "../workspace-repository"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 import { parseNativeCheckGrant, NATIVE_CHECK_WRITE_SCOPE, type NativeCheckGrantRequest } from "./requests"
 import type { WorkspaceCheckTurnOwner, EmbeddedWorkspaceCheckSource } from "./workspace-checks"
@@ -48,8 +48,7 @@ export interface OperatorNativeCheckGrantsOptions {
 function grantKey(turnID: string): string { return `${GRANT_PREFIX}${turnID}` }
 
 function sameSelection(left: WorkspaceRepositoryBinding, right: WorkspaceRepositoryBinding): boolean {
-  return left.bindingID === right.bindingID && left.repository === right.repository &&
-    left.baseBranch === right.baseBranch && left.workingBranch === right.workingBranch
+  return left.bindingID === right.bindingID && sameWorkspaceRepositorySelection(left, right)
 }
 
 function sameBinding(left: WorkspaceRepositoryBinding, right: WorkspaceRepositoryBinding): boolean {

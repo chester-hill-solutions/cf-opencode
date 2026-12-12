@@ -66,6 +66,13 @@ client closes. ChatGPT and other AI surfaces delegate through explicitly selecte
 context and an authenticated handle (§5.9). R2-9.7 adds owner-configured agent
 runs on a schedule or when an authorized event matches a saved rule (§5.7.1).
 
+**User control across harnesses.** An existing coding harness should be able
+to connect once, delegate independent branch work and reconnect after losing
+its local state. Aboiteau keeps the order, decisions and workspace durable
+across disposable execution environments. The user chooses who can spend,
+read, write, stop, restore or publish, and can inspect each action in Work.
+The same contract should work on Cloudflare and an operator-owned host.
+
 **Team workflow.** Aboiteau acts from the tools the team already uses. Slack
 carries the request, the result and any decision the thread participant can
 make. GitHub carries the diff, revision-specific evidence and code review.
@@ -407,7 +414,7 @@ supporting receipts do not schedule separate work.
 | E1 | **The credential boundary is not enforced by the OS.** The agent UID owns `$HOME`/`XDG_*` at `/var/lib/aboiteau/state` (`entrypoint.sh:20-42`), and the allowlist grants `find *`. With OpenCode's own anchored matcher, `find / -name opencode.json -exec cat {} \;` evaluates **allow**, while a literal `cat /var/lib/.../opencode.json` evaluates **deny**. Repo-controlled code run via allowed `bun test` can read the same files. | `src/permissions.ts:71-115`; `@opencode/core/dist/util/wildcard.js`; `.../chunks/location-nw8h2gm9.js:100`; `Dockerfile:70-74`; `docs/design/r1-agent-boundary.md` §3.2–3.4 already records the residual | **R0-19 recorded** the [current-image synthetic exposure](evidence/r0-19-2026-11-14.json); **R1-7a/R1-7** own the fix. No G1 claim until the real-container proof passes. |
 | E2 | **A Slack failure while announcing a question aborts the turn before settlement.** `pumpOnce` awaits `pollQuestions` before `finishTurn`; the Slack client throws on `ok:false`. Reproduced in a disposable DO test: `pumpOnce` rejected with `missing_scope`, phase stayed `running`, no `settled` event. Permanent Slack errors wedge the conversation with a retained hold. | `src/conversation/turn-execution.ts:241-246,387-416`; `src/conversation/slack-adapter.ts:331-345` | **R0-17 DONE locally**; [passing fault regressions and gate](evidence/w0-correctness-2026-11-14.md). Deployment still owed. |
 | E3 | **Historical HTTP parity gaps.** The November 14 checkout lacked turn-scoped cancellation and a question/form route. | [Current turn routes](../src/worker-routes.ts) · [Questions and answers](../test/questions.test.ts) · [Work reply stream](#live-work-updates) | **R1-4b/R1-4c implemented these routes.** Hosted parity remains open under G1-C. Work streams reply snapshots. |
-| E4 | **Tenancy is implemented but inert.** D1 is not bound, there is no provisioning surface, provider sync is disabled for namespaced keys, and Settings/vault/budget remain global. | `src/tenancy.ts`; `wrangler.jsonc` (no `d1_databases`); `migrations/0001_tenancy.sql`; `src/conversation/readiness.ts:99`; `src/vault.ts:22-24` | **R1-5**: provision it (binding + admin/CLI + scoped settings/seeds/keys) or delete the dormant claim before G1. |
+| E4 | **Strict tenancy was initially dormant.** Production now has D1, three migrations and two verified channel bindings. | [December 12 checks](evidence/production-readiness-2026-12-12.md) | **R1-5.** Local regressions cover missing D1, stale Slack team ownership and simultaneous provisioning. Verify these changes on the candidate deployment and complete the R1-9 matrix. |
 | E5 | **Dispatched-turn timeout escapes alerting; stale settlement state can persist.** The dispatched timeout path does not count/log `turn.timedout` although it is an alert counter; paused settlement re-polls indefinitely; `settlementError` is cleared only in the reservation branch. | `src/conversation.ts:1041-1046`; `src/alerts.ts:20-26`; `turn-execution.ts:257-272,321-331` | **R0-18 DONE locally**; [timeout/paused/success-path regressions](evidence/w0-correctness-2026-11-14.md). Deployment still owed. |
 | E6 | **The local container smoke's observer timeout is an environment limit.** Native CI has passed the same gate. | §4.1; sandbox evidence note 2026-11-14 | No product ticket. Record the environment in evidence; do not claim a local full pass. |
 | E7 | **A failed permission notification can suppress later retries.** `pollPermissions` records every fresh request before delivery, then filters recorded IDs on subsequent polls. With two pending permissions and a transient first-send failure, service recreation plus another poll produced one attempt, zero successful deliveries and both IDs still pending. | `src/conversation/turn-execution.ts:387-400`; `src/conversation.ts:976-980`; [local diagnostic](evidence/code-assessment-2026-11-14.md#approval-delivery) | **R0-21 DONE locally, rollout owed** — [five new fault regressions and the full local gate pass](evidence/r0-21-permission-delivery-2026-11-14.md); ownership, durable delivery acknowledgement/backoff and failure isolation are separate. Bounded deployed Slack verification remains owed. This is distinct from R0-17 question cards. |
@@ -443,6 +450,11 @@ for `d47364ef`. [Native result](evidence/code-assessment-2026-12-03.md#native-am
 
 <a id="current-gate-ledger"></a>
 ### 4.3 Current gate ledger
+
+[December 12 readiness review](evidence/production-readiness-2026-12-12.md).
+The serving Worker passed its existing health checks. The local candidate adds
+D1 readiness, checks Slack team ownership, and verifies transferred replies
+before claiming them. G0, G1 and G1-C remain open.
 
 | Gate | Question | Status | Remaining evidence | Owner |
 |---|---|---|---|---|
@@ -519,7 +531,7 @@ approved scope.
 | **W2** | **R1-7a** | Disposable credential/egress feasibility proof using inspected external-injection patterns | M | R0-19 | Evaluate Cloudflare runner/Exo patterns first; synthetic provider/git credentials outside the sandbox; scoped default-deny egress proven for provider HTTP/SSE, clone/fetch, packages; unsupported paths rejected; OpenCode self-approval residual recorded |
 | **W2** | **R1-1/R1-2** | Stable checkpoint keys and deployed `durable_object` policy cutover | S+M | R0-10 | One supported checkpoint layout; legacy copy only with a named retained-data requirement; deployed policy and replacement cutover verified |
 | **W2** | **R1-3** | Deployed per-conversation lifecycle and isolation inspection | M | R1-1, R1-2 | Runtime generation, active turn and last verified recovery point inspectable; per-conversation start/snapshot/inactivity/lease behavior verified in deployment |
-| **W2** | **R1-5** | Strict tenancy and scoped configuration | L | R1-2 | D1 bound; tenant/agent/binding provisioning exists; absent/unknown/invalid/unavailable resolution fails closed with no legacy/global fallback; per-agent settings + account seed; or dormant tenancy is deleted before any claim |
+| **W2** | **R1-5** | Strict tenancy and scoped configuration | L | R1-2 | [Live binding and local checks](evidence/production-readiness-2026-12-12.md). Verify scoped settings and account seeds, missing or unavailable D1, stale teams and unbound channels during staged operation. |
 | **W2** | **R1-6** | Per-tenant API keys | M | R1-5 | Hashed, revocable keys; shared `API_TOKEN` retired for tenant routes; revocation cannot steer new or existing work |
 | **W2** | **R1-8** | Tenant quotas and concurrency caps | M | R1-5 | Container/minutes/storage limits named in rejection and status; no tenant can exhaust the account |
 | **W2** | **R1-7** | Egress and credential enforcement | L | R1-7a, R1-3 | Credentials live only in the egress proxy; repository-controlled code cannot read them via files, child env, process state or clone args; direct credential-bearing fallback fails |
@@ -774,13 +786,11 @@ accessible internal APIs. Separately record OpenCode's API self-approval residua
 A proxy failure must stop work, not fall back to direct credentials. No production
 change and no spend.
 
-**R1-5 — decide the tenancy shape.**
-Either provision what exists (add the D1 binding, a bounded admin/CLI surface for
-tenants/agents/bindings, per-agent settings and account seeds, and a strict mode
-that never falls back on resolver error) or remove the dormant tenant code before
-any isolation claim. Do not leave `tenant:` keys reachable while Settings, the
-vault and budget stay global. Acceptance includes absent/unknown/invalid/unavailable
-resolution, a resolver outage, and the cross-tenant matrix in R1-9.
+**R1-5 — verify strict tenant routing.**
+The serving deployment uses strict mode. The [December 12 checks](evidence/production-readiness-2026-12-12.md)
+cover the live schema and local failure cases. Before expanding access,
+verify per-agent settings, vault, budget and seed isolation during a resolver
+outage and complete the R1-9 matrix.
 
 **Publish, share or transfer completed Work runs.** Give owners control over
 who can read a selected result and where it lives. Cover runs retained before
@@ -1403,7 +1413,7 @@ composite-workspace checks.
 | **Now 1** | **Continue Slack work after granting workspace access — E27, R1-4b/c, R1-7, R2-9.8; connector + runtime maintainers** | Accept an ordinary Slack request about a named workspace. Ask for access in the originating thread as needed, collect the key in the browser, verify it and continue the same turn. Add delegated sign-in for operations that require a user session. | Following credential submission and eviction, the verified key wakes exactly one continuation on the original turn and OpenCode session. Reproduce consistently in the full Workers suite and verify the hosted restart scenario when qualified. [Slack workspace access](#slack-workspace-access). |
 | **Now 2** | **Align permission behavior — E19/E20 / R1-7a/7, R1-4b/c, #142; security + caller maintainers** | Repair workspace secret-file shell guardrails and expose the existing scoped decisions in Work. Preserve the deny floor, server-owned grants and current public routes. | Installed-parser/evaluator regressions plus rendered/browser and Worker conformance; exact expected choices, protected-file denial, ownership, expiry, audited use and reconnect. G1 stays open. |
 | **Now 3** | **Qualify the hybrid path before native-first expansion — PORT-5b/4a/7a; runtime + storage maintainers** | The authenticated edit, host restart, one dedicated VM check and return to Stow now pass locally. An operator-dispatched VM writer also passed against a concurrent public editor, and standalone Stow preserved the same Git tree across five forced process stops. The public repository selector leads to a verified private Git import and CodeMode edit with zero task VMs. A public message can now grant one native writer exact paths. Revocation before claim prevented launch, and revocation during execution discarded the guest changes and released a subsequent lightweight edit. Revocation after a lost Stow reservation reply now releases an unissued writer and lets editing continue. The importer provisions a private scope from the repository selection. Turn receipts now report confirmed VM starts and active milliseconds. The standalone installer now starts the pinned Stow service, pairs it with the selected workspace and serves file tools through the same private peer. Standalone OpenCode recovered the edit receipt on macOS and Linux. The macOS product route replayed one turn and settled a lost usage acknowledgement once. The product route and automatic wake processing now pass on standalone Linux and macOS. The standalone native collector now passes local recovery after a lost proof acknowledgement. Qualify interrupted machine ownership, pricing, whole-system installation, upgrade and rollback. Freeze matched run manifests before the comparative measurements. | No VM starts for supported light tasks; same session/turn and one authoritative workspace revision across restart/escalation/return; durable effect/job receipts and explicit interrupted-program recovery. Full interpreter resume follows under R0-24. [Hybrid handoffs](#hybrid-execution). |
-| **Now 4** | **Exact-commit checker compatibility — E24 / R2-9.2; repository maintainers** | Workers recovery fixtures and the native amd64 smoke passed on `d47364ef`. The checker used Docker API 1.51. | Fix checker compatibility with omitted `Config.Cmd` under Docker API 1.52 and later. [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result). |
+| **Now 4** | **Exact-commit checker compatibility — E24 / R2-9.2** | Complete for omitted, null and empty Docker command fields. | [Docker API 1.52 evidence](evidence/now4-docker-api-152.md). Continue the native amd64 smoke in CI. |
 | **Next 1** | **Exercise one repo-to-draft-PR workflow locally — R2-9; repository + connector maintainers** | Completed in [PR #209](https://github.com/chester-hill-solutions/cf-opencode/pull/209) with synthetic Slack and GitHub fixtures. | Signed retry retains the original turn. One revision updates the same draft, preserves the historical check and produces a current check for the revised commit and tree. [Repository handoff](#reviewed-repository-handoff). |
 | **Next 2** | **Verify targeted Slack delivery and recovery — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Hosted #148 and the production Slack Markdown delivery checks passed. The live Slack approval click and isolated hosted controller restart used separate runs. | Production evidence covers ordered formatted segments, the complete original reply in Work, one accounting retirement, successor progress and one above-limit notice. The restart used signed Slack fixtures and real OpenCode. [Hosted #148 verification](#hosted-148-verification) · [Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md) · [E17](#slack-delivery-settlement). |
 | **Conditional** | **Complete repository handoff — E13–E16, E25, R2-9; repository + connector maintainers** | **Hosted publication remains on hold.** Continue local signed-intake, Work and Slack fixtures. Qualify explicit restore from cold Review locally. After the hold is lifted and the candidate and credentials qualify, exercise cold reviewed publication and interrupted-write recovery. | A reviewer can return after idle close, verify the restored commit and tree, request an exact check and prepare publication. Both callers preserve the remote-head fence, one draft PR, recoverable receipts and revision-specific evidence. [Handoff](#reviewed-repository-handoff). |
@@ -4291,6 +4301,42 @@ availability; a handoff is not a guarantee of uninterrupted execution.
 - **G1/G1-C are still open.** Operator-only prototyping may use the current
   scoped environment, but external plugin installation requires verified
   per-principal authorization, tenant separation and least-privilege operations.
+
+**Branch delegation pilot (2026-12-12).** The [scoped MCP connector](../integrations/harness/README.md)
+uses the existing repository binding and queue. One expiring grant covers a
+supervisor or a single worker. The original turn receipt commits with the
+order. A fresh client can recover it by slot, check the observed base and
+checkpoint evidence, and request a stop. Local tests cover receipt loss,
+rotation, concurrent admission, cancellation and isolation between slots.
+A grant now pins the starting commit. The operator can limit daily agent
+admission. The [offline review command](../integrations/harness/README.md#recover-or-combine-committed-changes-offline)
+combines disjoint reviewed trees in a fresh checkout and refuses overlap.
+Separate [local recovery checks](evidence/production-readiness-2026-12-12.md#recovery-evidence)
+verified the restored pinned base, ARM64 upgrade and rollback between
+image builds, and approval replay across a Worker restart. Both local
+image sizes passed the default limit. Native AMD64 qualification and
+hosted evidence remain open.
+This is a trusted operator pilot. It does not close G1 or G1-C.
+
+The [browser setup walkthrough](evidence/production-readiness-2026-12-12.md#browser-onboarding-and-agent-settings)
+covers the verified owner's model, optional repository and progress settings.
+Operator credentials, command rules and limits stay outside the editable
+preferences. [Branch preparation in Work](evidence/production-readiness-2026-12-12.md#branch-preparation-in-work)
+now supports explicit pinned starts and recovery before the first request.
+The next check is a hosted, agent-scoped run and reconnect.
+
+For a broader rollout, prove three workflows in order.
+
+1. A user can issue, narrow and revoke per-principal access in Work with
+   enforced cost, tool, credential and network limits. Revocation shows which
+   jobs continue and provides an explicit stop action.
+2. Parallel orders start from one verified commit. The owner can compare
+   patches, spot overlapping paths, run integration checks in a fresh
+   workspace and authorize publication of exactly the reviewed result.
+3. After losing the client and runtime, restore the selected checkpoint into
+   a clean workspace. Verify the source tree, session, pending approvals,
+   accounting and replay behavior through upgrade and rollback. Record the
+   recovery time and any work after the last verified capture.
 
 **R1-4f — structured handoff contract.** Work, the reference CLI, HTTP and MCP
 now share an optional work order on the existing queued submit contract. The

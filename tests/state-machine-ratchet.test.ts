@@ -62,6 +62,7 @@ const events: SettingsEvent[] = [
   { type: "token", token: "next-token" },
   { type: "patch-draft", patch: { pollSeconds: "5" } },
   { type: "load-start" },
+  { type: "discard" },
   { type: "load-success", settings: base, models: [model], recommended: base.model, token: "token" },
   { type: "load-failure", error: { scope: "load", message: "offline", offline: true } },
   { type: "save-start" },
@@ -105,6 +106,37 @@ describe("settings state machine", () => {
     expect(reduceSettings(loadError, { type: "save-start" })).toBe(loadError)
     expect(reduceSettings(ready, { type: "save-success", settings: base, token: "token" })).toBe(ready)
     expect(reduceSettings(empty, { type: "save-failure", error: { scope: "save", message: "x", offline: false } })).toBe(empty)
+  })
+
+  test("preserves edits through stale saves and failed reloads until a fresh response arrives", () => {
+    const edited = reduceSettings(ready, { type: "patch-draft", patch: { pollSeconds: "6" } })
+    const conflict = reduceSettings(edited, {
+      type: "save-failure", error: { scope: "save", message: "conflict", offline: false, conflict: true },
+    })
+    const reload = reduceSettings(conflict, { type: "load-start" })
+    const failed = reduceSettings(reload, { type: "load-failure", error: { scope: "load", message: "offline", offline: true } })
+    expect(failed.draft).toEqual(edited.draft)
+    expect(settingsPresentation(failed).label).toBe("reload needed")
+    expect(reduceSettings(failed, { type: "discard" })).toBe(failed)
+    expect(reduceSettings(failed, { type: "save-start" })).toBe(failed)
+    const next = reduceSettings(failed, { type: "load-success", settings: { ...base, version: 2 },
+      models: [], recommended: base.model, token: "token" })
+    expect(isDirty(next)).toBe(false)
+    expect(next.saved?.version).toBe(2)
+    expect(next.error).toBeNull()
+  })
+
+  test("only active repository edits trigger saves and pending saves retain the submitted draft", () => {
+    const withoutRepo = reduceSettings(loading, { type: "load-success", settings: { ...base, workspaceRepo: "" },
+      models: [], recommended: base.model, token: "token" })
+    const draft = reduceSettings(withoutRepo, { type: "patch-draft", patch: { workspaceRepo: base.workspaceRepo } })
+    expect(isDirty(draft)).toBe(false)
+    const active = reduceSettings(draft, { type: "patch-draft", patch: { repositoryMode: "default" } })
+    expect(isDirty(active)).toBe(true)
+    const sending = reduceSettings(active, { type: "save-start" })
+    expect(reduceSettings(sending, { type: "patch-draft", patch: { workspaceRepo: "" } })).toBe(sending)
+    expect(reduceSettings(sending, { type: "discard" })).toBe(sending)
+    expect(reduceSettings(active, { type: "discard" })).toEqual(withoutRepo)
   })
 
   test("load, save and error transitions are explicit", () => {
