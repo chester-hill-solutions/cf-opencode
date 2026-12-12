@@ -783,8 +783,9 @@ export class ConversationStore {
   }
 
   /** Remove a permission only after the decision was recorded. */
-  async clearPermission(requestID: string): Promise<void> {
+  async clearPermission(requestID: string, sessionID?: string): Promise<void> {
     await this.transact((state) => {
+      if (sessionID && state.pending[requestID] !== sessionID) return { result: undefined }
       if (!state.pending[requestID] && !state.permissionNotifications?.[requestID]) return { result: undefined }
       const pending = { ...state.pending }
       delete pending[requestID]

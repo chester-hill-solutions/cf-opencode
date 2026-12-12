@@ -79,7 +79,7 @@ interface QuestionOwner {
   turnID?: string
 }
 
-type Conflict = "stale" | "not_pending" | "foreign_turn"
+type Conflict = "stale" | "not_pending" | "foreign_turn" | "repository_inspection_requires_turn_grant"
 
 class QuestionConflict extends Error {
   constructor(readonly code: Conflict, message: string = code) { super(message) }
@@ -387,13 +387,34 @@ export class ConversationControlPlane {
     return pending
   }
 
-  /** A persistent OpenCode rule would bypass the audited, expiring turn-scoped
-   * inspection grant (#142); inspection approvals must use
-   * allow_repository_inspection through ConversationRepositoryInspection. */
-  private async alwaysInspectionRefused(requestID: string, sessionID: string, owner?: QuestionOwner): Promise<boolean> {
-    const request = await this.options.withClient((client) =>
-      client.permission.get({ sessionID, requestID }), owner === undefined).catch(() => undefined)
-    return request?.action === REPOSITORY_INSPECTION
+  /** A local pending entry may outlive the runtime's reply acknowledgement.
+   * Check the exact request on the same borrowed runtime before sending any
+   * decision. Only a typed missing request is authoritative after a failure. */
+  private async replyIfPending(input: PermissionRequest, sessionID: string): Promise<Response | undefined> {
+    const { requestID, decision } = input
+    if (decision !== "once" && decision !== "always" && decision !== "reject") return questionConflict("stale")
+    try {
+      return await this.options.withClient(async client => {
+        const signal = AbortSignal.timeout(10_000)
+        const live = await client.permission.get({ sessionID, requestID }, { signal })
+        if (live?.sessionID !== sessionID || live.id !== requestID || !live.action) return questionsUnavailable()
+        if (decision === "always" && live.action === REPOSITORY_INSPECTION) {
+          this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
+          return questionConflict("repository_inspection_requires_turn_grant")
+        }
+        // A bare reject would end the turn instead of reporting a denied tool result.
+        const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
+        await client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
+        return undefined
+      }, false)
+    } catch (error) {
+      if (isPermissionNotFoundError(error) && error.requestID === requestID) {
+        await this.options.store.clearPermission(requestID, sessionID)
+        return questionConflict("not_pending")
+      }
+      this.emitPermissionTelemetry("permission.reply.failed", "failed", "upstream_rejected")
+      return questionsUnavailable()
+    }
   }
 
   async onPermission(input: PermissionRequest, owner?: QuestionOwner): Promise<Response> {
@@ -421,40 +442,17 @@ export class ConversationControlPlane {
       const resolved = await this.permissionSessionOrRefusal(input, owner)
       if ("response" in resolved) return resolved.response
       const sessionID = resolved.sessionID
-      if (input.decision === "always" && await this.alwaysInspectionRefused(input.requestID, sessionID, owner)) {
-        this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
-        return Response.json({ error: "repository_inspection_requires_turn_grant" }, { status: 409 })
-      }
-      // Scoped inspection decisions returned above, before this locked path.
-      const decision = input.decision as "once" | "always" | "reject"
+      const refusal = await this.replyIfPending(input, sessionID)
+      if (refusal) return refusal
       try {
-        // Every denial carries feedback so the runtime reports a denied tool
-        // result and continues the step. A bare reject ends the turn.
-        const feedback = decision === "reject"
-          ? denialFeedback(input.message) ?? DENIED_FEEDBACK
-          : undefined
-        await this.options.withClient((client) =>
-          client.permission.reply({
-            sessionID,
-            requestID: input.requestID,
-            decision,
-            ...(feedback ? { message: feedback } : {}),
-          }),
-          owner === undefined,
-        )
-      } catch (error) {
-        this.emitPermissionTelemetry("permission.reply.failed", "failed", "upstream_rejected")
-        throw error
-      }
-      try {
-        await this.options.store.clearPermission(input.requestID)
+        await this.options.store.clearPermission(input.requestID, sessionID)
       } catch (error) {
         this.emitPermissionTelemetry("permission.reply.failed", "failed", "local_clear_failed")
         throw error
       }
       this.emitPermissionTelemetry(
         "permission.resolved",
-        decision === "reject" ? "denied" : "approved",
+        input.decision === "reject" ? "denied" : "approved",
       )
       return Response.json({ ok: true })
     })
