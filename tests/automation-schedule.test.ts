@@ -87,15 +87,16 @@ describe("daily schedule rules", () => {
 
 describe("selected local weekdays", () => {
   function weekly(weekdays: number[], overrides: Partial<DailyScheduleRule> = {}) {
-    return rule({ schemaVersion: 2, weekdays, ...overrides })
+    const [hour, minute] = (overrides.localTime ?? "09:00").split(":")
+    return rule({ schemaVersion: 2, cron: [minute, hour, "*", "*", weekdays.join(",")].join(" "), ...overrides })
   }
 
-  test("canonicalizes ISO weekdays only on v2 rules", () => {
-    expect(parseDailyScheduleRule(weekly([7, 1, 5])).weekdays).toEqual([1, 5, 7])
+  test("validates cron weekdays only on v2 rules", () => {
+    expect(parseDailyScheduleRule(weekly([7, 1, 5])).cron).toBe("00 09 * * 7,1,5")
     expect(parseDailyScheduleRule(rule())).toEqual(rule())
-    expect(() => parseDailyScheduleRule(rule({ weekdays: [1] }))).toThrow()
+    expect(() => parseDailyScheduleRule(rule({ cron: "0 9 * * 1" }))).toThrow()
     expect(() => parseDailyScheduleRule(rule({ schemaVersion: 2 }))).toThrow()
-    for (const weekdays of [[], [0], [8], [1, 1], [3.5]]) {
+    for (const weekdays of [[], [-1], [8], [3.5]]) {
       expect(() => parseDailyScheduleRule(weekly(weekdays))).toThrow()
     }
   })
@@ -128,5 +129,58 @@ describe("selected local weekdays", () => {
     expect(planDailySchedule(fold, { now, processedThrough: "2026-11-01" })).toEqual({
       due: null, next: { localDate: "2026-11-08", dueAt: instant("2026-11-08T06:30:00Z") },
     })
+  })
+})
+
+describe("five-field cron planner", () => {
+  const cron = (expression: string) => rule({ schemaVersion: 2, cron: expression })
+
+  test("rejects malformed fields, macros, seconds and non-calendar syntax", () => {
+    for (const expression of [
+      "", "@daily", "* * * *", "* * * * * *", "0 24 * * *", "60 0 * * *", "0 */0 * * *", "0 9 0 * *",
+      "0 9 * 13 *", "0 9 * * 8", "0 9 * JAN MON-FR", "0 9 * * FRI-MON", "0 9 * * 1,,3", "0 9 * * 1#2",
+    ]) expect(() => parseDailyScheduleRule(cron(expression))).toThrow()
+  })
+
+  test("handles ranges, lists, steps, preferred weekdays and traditional OR semantics", () => {
+    const now = instant("2026-01-15T14:00:01Z")
+    const combined = cron("0,15-45/15 9-17 * JAN,MAR MON-FRI")
+    expect(planDailySchedule(combined, { now }).next?.dueAt).toBe(instant("2026-01-15T14:15:00Z"))
+    const either = cron("0 9 16 JAN MON")
+    expect(planDailySchedule(either, { now }).next?.localDate).toBe("2026-01-16")
+    expect(planDailySchedule(either, { now: instant("2026-01-16T15:00:00Z") }).next?.localDate).toBe("2026-01-19")
+    expect(planDailySchedule(cron("0 9 * * 0"), { now })).toEqual(planDailySchedule(cron("0 9 * * 7"), { now }))
+  })
+
+  test("bounds impossible dates and crosses non-leap centuries", () => {
+    const now = instant("2096-03-01T00:00:00Z")
+    expect(planDailySchedule(cron("0 9 29 FEB *"), { now }).next?.localDate).toBe("2104-02-29")
+    expect(planDailySchedule(cron("0 9 31 FEB *"), { now })).toEqual({ next: null, due: null })
+  })
+
+  test("skips gaps and every repeated minute while admitting the next distinct minute", () => {
+    const schedule = cron("* * * * *")
+    const spring = planDailySchedule(schedule, { now: instant("2026-03-08T06:59:00Z") })
+    expect(spring.next?.dueAt).toBe(instant("2026-03-08T07:00:00Z"))
+    const now = instant("2026-11-01T06:15:00Z")
+    const fall = planDailySchedule(schedule, { now })
+    expect(fall.due?.dueAt).toBe(instant("2026-11-01T05:59:00Z"))
+    expect(fall.next?.dueAt).toBe(instant("2026-11-01T07:00:00Z"))
+    const after = planDailySchedule(schedule, { now, processedThrough: "2026-11-01T01:59" })
+    expect(after.due).toBeNull()
+    expect(after.next).toEqual(fall.next)
+    expect(() => planDailySchedule(schedule, { now, processedThrough: "2026-11-01T24:01" })).toThrow()
+  })
+
+  test("accepts a previous daily cursor and preserves skip, catch-up and schedule-only pause", () => {
+    const now = instant("2026-01-15T14:47:00Z")
+    const schedule = cron("*/15 * * * *")
+    expect(planDailySchedule(schedule, { now, processedThrough: "2026-01-15" }).next?.localDate).toBe("2026-01-16")
+    expect(planDailySchedule({ ...schedule, scheduleEnabled: false }, { now })).toEqual({ next: null, due: null })
+    const later = now + 5 * 60_000
+    expect(planDailySchedule(schedule, { now: later }).due?.disposition).toBe("missed")
+    const catchUp = planDailySchedule({ ...schedule, missedRunPolicy: "catch-up-once" }, { now: later })
+    expect(catchUp.due).toMatchObject({ dueAt: instant("2026-01-15T14:45:00Z"), disposition: "catch-up" })
+    expect(planDailySchedule(schedule, { now: later, processedThrough: "2026-01-15T09:45" }).due).toBeNull()
   })
 })

@@ -33,6 +33,7 @@ async function profile(key: string) {
 }
 
 async function save(key: string, scope: { profileID: string; revision: number }, input: Partial<{
+  cron: string | null; scheduleEnabled: boolean; expectedRuleID: string;
   expectedRevision: number | null; expectedBindingID: string | null; task: string; localTime: string; timeZone: string; enabled: boolean;
 }>) {
   return api(key, "automation", { method: "PUT", body: {
@@ -337,5 +338,58 @@ describe("workspace automation durable admission", () => {
     } finally {
       clock.mockRestore()
     }
+  })
+})
+
+describe("cron scheduling on the existing conversation alarm", () => {
+  it("previews three local runs, migrates daily only when requested, and fences legacy rewrites", async () => {
+    const key = "automation:cron-preview"
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2030, 0, 4, 13))
+    try {
+      const current = await profile(key)
+      const timing = { localTime: "09:00", timeZone: "America/Toronto", cron: "0 9 * * MON-FRI" }
+      const preview = await api(key, "automation/preview", { method: "POST", body: { ...timing, count: 3 } })
+      expect(await preview.json()).toEqual({
+        description: "09:00 · weekdays", nextRun: { localDate: "2030-01-04", dueAt: Date.UTC(2030, 0, 4, 14) },
+        nextRuns: [4, 7, 8].map(day => ({ localDate: "2030-01-0" + day, dueAt: Date.UTC(2030, 0, day, 14) })),
+      })
+      expect(await (await api(key, "automation")).json()).toMatchObject({ rule: null, nextRun: null, runs: [] })
+      expect((await save(key, current, { cron: "0 0 31 FEB *" })).status).toBe(400)
+      const initial = await (await save(key, current, {})).json() as { rule: { ruleID: string; schemaVersion: number } }
+      expect(initial.rule.schemaVersion).toBe(1)
+      const update = { ...timing, expectedRuleID: initial.rule.ruleID, expectedRevision: 1, enabled: true, scheduleEnabled: true }
+      const migrated = await (await save(key, current, update)).json() as { rule: { revision: number } }
+      expect(migrated.rule).toMatchObject({ revision: 2, schemaVersion: 2, cron: timing.cron })
+      expect((await save(key, current, { expectedRevision: 2 })).status).toBe(409)
+      const same = await save(key, current, { ...update, expectedRevision: 2, cron: " 0  9 * * mon-fri " })
+      expect(await same.json()).toMatchObject({ rule: migrated.rule })
+      const paused = await save(key, current, { ...update, expectedRevision: 2, scheduleEnabled: false })
+      expect(await paused.json()).toMatchObject({ rule: { enabled: true, scheduleEnabled: false, revision: 3 }, nextRun: null })
+      const restored = await save(key, current, { ...update, expectedRevision: 3, cron: null })
+      expect(await restored.json()).toMatchObject({ rule: { revision: 4, schemaVersion: 1, ruleID: initial.rule.ruleID } })
+    } finally { clock.mockRestore() }
+  })
+
+  it("admits each minute once through duplicate wakes and persistent queue storage", async () => {
+    const key = "automation:cron-wakes"
+    const anchor = futureAnchor()
+    const clock = vi.spyOn(Date, "now").mockReturnValue(anchor.at + 1)
+    try {
+      const current = await profile(key)
+      const created = await save(key, current, { cron: "*/5 * * * *", enabled: true })
+      const { rule } = await created.json() as { rule: { ruleID: string; revision: number } }
+      const wake = { automationRuleID: rule.ruleID, automationRevision: rule.revision }
+      for (const minute of [5, 10]) {
+        clock.mockReturnValue(anchor.at + minute * 60_000)
+        await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+          const automations = Reflect.get(instance, "automations") as { automatic(wake: unknown): Promise<void> }
+          await Promise.all([automations.automatic(wake), automations.automatic(wake)])
+          expect((await state.storage.get<{ queue?: unknown[] }>("state"))?.queue).toHaveLength(minute / 5)
+        })
+      }
+      const status = await (await api(key, "automation")).json() as { runs: { dueAt: number }[]; nextRun: { dueAt: number } }
+      expect(status.runs.map(run => run.dueAt).sort()).toEqual([anchor.at + 300_000, anchor.at + 600_000])
+      expect(status.nextRun.dueAt).toBe(anchor.at + 900_000)
+    } finally { clock.mockRestore() }
   })
 })

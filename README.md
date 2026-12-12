@@ -322,11 +322,21 @@ and usage totals exclude them. The limit is ten attempts per agent per UTC day,
 including failed provider calls. You can edit the suggestion
 before saving, or enter a name manually without connecting a provider.
 
-Each persistent Work conversation supports one daily schedule. Choose a conversation
+Each persistent Work conversation supports one automation. Choose a conversation
 to create one, or edit, pause, resume or remove an existing schedule. **Run now**
 uses the saved task even when paused. Removing a schedule also removes the
 schedule's run list. Work conversations and turns remain. Wait for queued or
 active runs and pending Slack deliveries to finish before removing it.
+
+Choose a daily time, selected weekdays or a five-field cron expression. For example,
+`0 9 * * MON-FRI` runs at 09:00 on weekdays in the selected IANA time zone.
+Preview the next three runs before saving. Lists, steps, ranges and three-letter
+month and day names work. If both day fields are restricted, either one matches.
+Schedules skip nonexistent local times and use the first occurrence of repeated
+clock times. After a delay of more than five minutes, skip the latest missed run
+or catch up once. Runs queue serially in their conversation. A full queue blocks
+admission and records a reason. Pause the schedule independently or pause the
+whole automation. The same workspace and budget policies apply to every run.
 
 Schedules stay discoverable after Work's 30-day recent conversation window.
 If an older installation already dropped a listing before this feature arrived,
@@ -334,7 +344,7 @@ enter the exact conversation key to recover it. Active legacy schedules also
 rejoin the index when their scheduler wakes. The index keeps only source keys.
 The existing conversation remains responsible for scheduling and admission.
 
-**Daily runs** shows the admission decision, the linked turn's status and, when
+**Automations** shows the admission decision, the linked turn's status and, when
 configured, Slack delivery. In `GET /api/conversations/:key/workspace/automation`,
 each run's `status` records admission. Linked runs also return `executionState`
 and, while their turn is retained, a `turnHistoryPath`. A missing turn returns
