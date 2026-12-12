@@ -19,7 +19,7 @@ export interface TurnRetryOptions {
     patch(patch: Partial<ConversationState>): Promise<unknown>
     getTurn(id: string): Promise<{ cancellation?: { requested?: boolean } } | undefined>
   }
-  runtime: { withClient<T>(fn: (client: OpenCodeClient) => Promise<T>): Promise<T> }
+  runtime: { startup?: import("./startup-context").StartupMetadata; withClient<T>(fn: (client: OpenCodeClient) => Promise<T>): Promise<T> }
   delivery: {
     count(name: string): Promise<void>
     event(event: ConversationEvent): Promise<void>
@@ -98,6 +98,7 @@ export class ConversationTurnRetry {
     try {
       await this.options.runtime.withClient((client) => client.session.prompt({
         sessionID,
+        metadata: this.options.runtime.startup?.(sessionID, state.budgetReservation?.reservationID ?? "", "retry"),
         text: `The previous step ended with a transient failure (${retry.reason}). Continue the original task from where it stopped. Do not repeat completed work.`,
         delivery: "queue",
       }))

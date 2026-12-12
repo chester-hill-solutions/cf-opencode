@@ -49,7 +49,7 @@ async function save(key: string, scope: { profileID: string; revision: number },
 }
 
 function fakeContainer() {
-  const counters = { prompts: 0 }
+  const counters = { prompts: 0, bodies: [] as unknown[] }
   const json = (body: unknown, status = 200) => Response.json(body, { status })
   const notFound = () => json({ error: "not found" }, 404)
   const controlRoutes = new Map<string, () => Response>([
@@ -72,7 +72,11 @@ function fakeContainer() {
       const request = input instanceof Request ? input : new Request(input)
       const path = new URL(request.url).pathname
       if (port === 4001) return controlRoutes.get(path)?.() ?? notFound()
-      if (path === "/api/session/ses_automation/prompt") { counters.prompts++; return json({ data: {} }) }
+      if (path === "/api/session/ses_automation/prompt") {
+        counters.prompts++
+        counters.bodies.push(await request.json())
+        return json({ data: {} })
+      }
       if (path === "/api/experimental/session/ses_automation/log") return usageLogResponse(input, "ses_automation", [])
       return apiRoutes.get(path)?.() ?? notFound()
     },
@@ -295,6 +299,7 @@ describe("workspace automation durable admission", () => {
       })
       const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
       expect(fake.counters.prompts).toBe(1)
+      expect(fake.counters.bodies[0]).toMatchObject({ metadata: { aboiteau: { v: 1, source: "automation", branch: false, timeoutMinutes: 30 } } })
       expect(usage.reservedUSD).toBe(0.1)
     } finally {
       clock.mockRestore()

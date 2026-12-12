@@ -15,7 +15,7 @@ import { ConversationUsage } from "./conversation/usage"
 import { NativeExecutionUsage } from "./conversation/native-execution-usage"
 import { ConversationRecoveryActions } from "./conversation/recovery-actions"
 import { ConversationControlPlane, type PermissionRequest, type SlackFormRequest } from "./conversation/control-plane"
-import { ConversationImages } from "./conversation/images"
+import { ConversationImages, imageSettings } from "./conversation/images"
 import { ConversationLease } from "./conversation/lease"
 import { renewConversationLease } from "./conversation/lease-renewal"
 import { ConversationBudgetReservations, type BudgetReservationResult } from "./conversation/budget-reservations"
@@ -159,10 +159,12 @@ export class Conversation extends DurableObject<Env> {
     const platform = { container: () => this.ctx.container, transportEnabled: () => Boolean(this.transport || this.env.CONTAINER_URL || embedded) }
     const workspace = () => ({ key: this.key, settings: () => this.settings(), platform })
     const verifyInternet = () => assertWarmInternet(workspace())
+    const startup: import("./conversation/startup-context").StartupMetadata = (...args) => this.readiness.startup.metadata(...args)
     this.host = sessionOperations(embedded, {
       ...(embedded ? { prepareWorkspaceRepository: repositoryImportPreparation({ importer: env.WORKSPACE_IMPORTER, peerToken: env.WORKSPACE_IMPORTER_PEER_TOKEN, store: this.store, tenantID: workspaceID(env), conversationID: ctx.id.toString() }) } : {}),
       use: (fn, recover) => this.withClient(fn, recover),
       warm: fn => this.runtimeAccess.useWarm(port => withPortClient(port, fn)),
+      metadata: startup,
       prepare: () => prepareNativeSession(() => this.ensureReady(), this.leases, this.runtime),
       beforeDispatch: async () => { await verifyInternet(); await this.leases.ensureHeld() },
       available: () => this.runtimeAccess.warm,
@@ -240,11 +242,7 @@ export class Conversation extends DurableObject<Env> {
       runtime: this.runtime,
       container: () => this.ctx.container,
       key: () => this.key,
-      env: () => ({
-        EVENTED_CANARY_KEY: this.env.EVENTED_CANARY_KEY,
-        EVENTED_FRESH_CONVERSATIONS: this.env.EVENTED_FRESH_CONVERSATIONS,
-        CONTAINER_INSTANCE_PROFILE: this.env.CONTAINER_INSTANCE_PROFILE,
-      }),
+      env: () => imageSettings(this.env),
       startupEnvironment: () => containerStartupEnvironment(this.env, this.key, this.controlPlane.cachedToken),
       count: (name) => this.count(name),
     })
@@ -297,6 +295,7 @@ export class Conversation extends DurableObject<Env> {
       checkpoints: embedded ? { verify: state => embedded.capture(state) } : this.checkpoints,
       controlPlane: this.controlPlane,
       runtime: {
+        startup,
         openStream: embedded ? undefined : open => this.runtimeAccess.useReady(open),
         withClient: this.host.use,
       },
@@ -528,6 +527,7 @@ export class Conversation extends DurableObject<Env> {
       recovery: this.recoveryActions,
       runtimeWarm: this.host.available,
       withWarmClient: this.host.warm,
+      startup,
       withClient: this.host.use,
       withUsageLifecycle: (cleanup) => this.withUsageLifecycle(cleanup),
       settings: () => this.settings(),

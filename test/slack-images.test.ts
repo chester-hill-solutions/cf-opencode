@@ -166,6 +166,7 @@ describe("Slack image routing", () => {
     const prompt = result.calls.find((call) => call.path.endsWith("/prompt"))?.body as { text?: string; files?: Array<{ uri: string; name?: string }> } | undefined
     expect(result.status).toBe(200)
     expect(prompt?.text).toContain("What is in this picture?")
+    expect(prompt).toMatchObject({ metadata: { aboiteau: { v: 1, source: "slack", branch: false, timeoutMinutes: 30 } } })
     expect(prompt?.files).toHaveLength(1)
     expect(prompt?.files?.[0]?.uri.startsWith("data:image/png;base64,")).toBe(true)
     expect(result.fetches).toEqual([{ url: "https://files.slack.com/f/image", authorization: "Bearer xoxb-test-image-token" }])

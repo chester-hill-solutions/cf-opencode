@@ -51,6 +51,7 @@ type OpenCodeClient = ReturnType<typeof makeClient>
 export type { SlackEventRequest } from "./requests"
 
 export interface ConversationSlackAdapterOptions {
+  startup?: import("./startup-context").StartupMetadata
   store: ConversationStore
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   admissions: Pick<ConversationAdmissions,
@@ -359,9 +360,9 @@ export class ConversationSlackAdapter {
     }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID,
-        text: prompt,
+        sessionID, text: prompt,
         delivery: "queue",
+        metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
       }))
     } catch (error) {
