@@ -1,18 +1,150 @@
 # Aboiteau
 
-> **Aboiteau** is the product; `cf-opencode` is the current code and deployment identifier until the
-> v2 rename lands (see [docs/roadmap.md](docs/roadmap.md#naming)).
+Run [OpenCode](https://opencode.ai) in your Cloudflare account. Give each task a
+workspace, close your laptop and come back to the files and conversation.
+Start in a browser, connect a coding harness over MCP or use Slack if your
+operator has enabled it.
 
-Run [OpenCode](https://opencode.ai) as a harness on Cloudflare: **one Durable Object per conversation**, a **local S3 workspace** (stow-s3) inside the container, and **R2 for cold checkpoints**. The core speaks HTTP/SSE; Slack is just one adapter.
+For a reconnect bug, you could ask one worker to fix the retry and another
+to document recovery. Start them from the same commit on separate branches.
+In Work, review each result against its own checks before taking a patch or
+publishing a draft pull request.
 
-**Using another coding harness?** [Connect a branch client](integrations/harness/README.md)
-to delegate independent work through MCP. Give a supervisor several branch
-slots or issue each worker a separate token. Reconnect by slot and review
-the original turn in Work.
+| I want to… | Start here |
+| --- | --- |
+| Try a task on an existing deployment | [First run in the browser](#first-run-in-the-browser) |
+| Delegate parallel tasks from a coding harness | [Connect a branch client](#connect-a-branch-client) |
+| Run Aboiteau in my Cloudflare account | [Deployment checklist](#deploy-workers-builds-no-local-docker) |
+| Build an integration | [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
 
-**Rollout scope.** Keep execution limited to trusted teams and repositories.
-The [release gates](docs/roadmap.md#current-gate-ledger) still require proof of
-credential isolation, tenant limits, and recovery across upgrades.
+**Use trusted repositories and collaborators.** Separate workspaces keep
+changes apart, but code running in a sandbox can access provider credentials.
+The [release gates](docs/roadmap.md#current-gate-ledger) track credential
+isolation, tenant limits and upgrade recovery. The code and deployment
+identifier is still `cf-opencode`.
+
+## First run in the browser
+
+You need a configured deployment and access to a model. GitHub, Slack and
+an OpenCode subscription are optional. Provider usage can incur charges.
+
+1. Open `/onboarding/` on your deployment. It opens Settings in setup mode.
+   Sign in, or create an account if registration is enabled. Verify your email
+   and choose **Continue to Aboiteau**.
+2. Under **Providers & API keys**, choose your provider and **Add API key**,
+   or use a provider already connected to this agent. Choose an available
+   model under **Model & progress**. Leave the repository blank.
+3. Choose **Save and open conversation**, or **Open new conversation** if
+   your defaults are unchanged. No request has been sent yet.
+4. Send this in Work and review any permission requests before approving them.
+
+   > Write a small script that counts duplicate lines. Test it with a sample
+   > file and tell me which lines were repeated.
+
+5. After the turn finishes, reopen that conversation and ask the agent to
+   explain the saved script. A new conversation starts a separate workspace.
+
+**For a repository task**, choose **Set up a branch** before the first
+request. Enter a credential-free GitHub HTTPS URL, base and working branch.
+**Save branch** records the selection. The first request starts checkout.
+Ask the agent to commit its changes. Open **Review workspace** to compare
+recorded checks with the observed commit and tree. [Download a patch](#browser-workspace)
+or [publish a draft pull request](docs/runbook.md#publishing-a-bound-branch)
+when publishing is configured.
+
+**For recurring work**, open **Name & automations** to give a persistent
+conversation a [daily schedule](#manage-an-agent). In **Limits & rules** you
+can adjust the daily budget, container limit, command policies and Internet
+access within operator limits. A budget can block new requests. Running work
+can still exceed it.
+
+## Connect a branch client
+
+The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
+each with its own conversation and working branch. A worker can instead
+receive a token for one slot. The operator must first
+[verify pinned starts](docs/runbook.md#prepare-and-recover-a-branch-in-work)
+and [issue a scoped grant](integrations/harness/README.md#provision-a-run-as-the-operator).
+The grant fixes the repository, base branch and starting commit.
+
+For Codex, store the branch token in your client's secret store as
+`ABOITEAU_BRANCH_TOKEN` and replace the example hostname. The client needs
+no Aboiteau checkout. Keep operator credentials and tokens out of prompts.
+
+```sh
+codex mcp add aboiteau-branches \
+  --url https://your-worker.example.com/mcp/branches \
+  --bearer-token-env-var ABOITEAU_BRANCH_TOKEN
+```
+
+<details>
+<summary>Claude Code and OpenCode configuration</summary>
+
+Use the same scoped token and substitute the hostname of your trusted
+deployment. Review the destination before enabling a project configuration.
+These examples reference a variable. Keep its value out of files and prompts.
+
+For [Claude Code](https://code.claude.com/docs/en/mcp),
+merge this server into `.mcp.json`.
+
+```json
+{
+  "mcpServers": {
+    "aboiteau-branches": {
+      "type": "http",
+      "url": "https://your-worker.example.com/mcp/branches",
+      "headers": { "Authorization": "Bearer ${ABOITEAU_BRANCH_TOKEN}" }
+    }
+  }
+}
+```
+
+For [OpenCode v2](https://opencode.ai/docs/mcp-servers/), merge the server
+into `mcp.servers` in `opencode.jsonc`.
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "aboiteau-branches": {
+        "type": "remote",
+        "url": "https://your-worker.example.com/mcp/branches",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:ABOITEAU_BRANCH_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+</details>
+
+Ask your harness to call `list_branches` and confirm the repository and commit.
+Use `branch_status` before starting each slot and after a disconnect. For a
+grant with an unused `tests` slot, send these arguments to `start_branch`.
+
+```json
+{
+  "slot": "tests",
+  "goal": "Cover reconnects after a lost submission response.",
+  "constraints": "Only change tests. Do not publish.",
+  "acceptanceCriteria": "A passing test proves exactly one request was queued."
+}
+```
+
+The scope limits the connector's tools. Written constraints are instructions
+to the agent. Handle approvals, review and publication in Work. See the
+[branch guide](integrations/harness/README.md) for other MCP clients, parallel
+orders, reconnects and offline recovery.
+
+## How work survives a restart
+
+Each conversation has a Cloudflare Durable Object for the queue, session and
+approval state. A container runs OpenCode against a native Stow workspace.
+After a turn settles, Aboiteau checkpoints files and OpenCode state to R2.
+A cold container can restore the last successful checkpoint. Changes since
+then may be lost in a crash. See [held-turn recovery](docs/runbook.md#held-turn-recovery)
+before retrying a request with an uncertain outcome.
 
 ```
 Client (HTTP/SSE, Slack, anything)
@@ -44,25 +176,38 @@ for verification and rollout status.
 
 ## HTTP/SSE API
 
+These examples use the deployment operator's `API_TOKEN`. Keep that token
+private. Set `CF_OPENCODE_URL` to your deployment origin without a trailing
+slash. Use an unused conversation key for each independent task. The first
+request below can incur provider charges.
+
 ```sh
-# start a turn
-curl -X POST https://<worker>/api/conversations/demo/messages \
-  -H "authorization: Bearer $API_TOKEN" \
+# Feed the header on stdin to keep the token out of curl arguments.
+aboiteau_request() {
+  curl -fsS -H @- "$@" <<EOF
+Authorization: Bearer ${API_TOKEN:?Set the operator token}
+EOF
+}
+conversation="${CF_OPENCODE_URL:?Set the deployment origin}/api/conversations/demo"
+aboiteau_request "$conversation/messages" \
   -H "content-type: application/json" \
-  -d '{"text":"what does this repo do?"}'
+  -d '{"text":"Describe the current workspace.","idempotencyKey":"demo-inspect-1"}'
 
-# stream events
-curl -N https://<worker>/api/conversations/demo/events \
-  -H "authorization: Bearer $API_TOKEN"
+# Stream events. Stop the stream with Ctrl+C.
+aboiteau_request -N "$conversation/events"
 
-# answer a permission request (a rejection may carry a note)
-curl -X POST https://<worker>/api/conversations/demo/permissions/<requestID> \
-  -H "authorization: Bearer $API_TOKEN" \
+# Inspect state before retrying a submission.
+aboiteau_request "$conversation"
+```
+
+If a permission event arrives, inspect the command and resources. To approve
+that request once, set `REQUEST_ID` from the event and run the following in
+the same shell. Use `reject` to decline.
+
+```sh
+aboiteau_request "$conversation/permissions/${REQUEST_ID:?Set the permission request ID}" \
   -H "content-type: application/json" \
   -d '{"decision":"once"}'
-
-# inspect state
-curl https://<worker>/api/conversations/demo -H "authorization: Bearer $API_TOKEN"
 ```
 
 Message bodies accept `delivery: "queue" | "steer" | "interrupt"` (default
@@ -228,18 +373,16 @@ Tools: `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`.
 when available. Opening the link requires access to the deployment. `wait`
 polls for at most 45 seconds. Every tool takes the conversation key explicitly.
 
-```sh
-claude mcp add --transport http cf-opencode https://<worker>/mcp \
-  --header "Authorization: Bearer <MCP_TOKEN>"
-```
-
-OpenCode uses the same shape under `mcp` in `opencode.json` (`"type": "remote"`,
-`"url": "https://<worker>/mcp"`, and an `Authorization` header).
+In Claude Code or OpenCode, configure a remote HTTP server at
+`https://your-worker.example.com/mcp`. Supply its bearer token through your
+client’s secret configuration. Use the [branch connector](#connect-a-branch-client)
+when a worker only needs access to assigned tasks.
 
 ### Reference CLI
 
-`bun run cli -- <command>` is the non-Slack reference client (R1-4c). It uses
-only the public HTTP surface; set `CF_OPENCODE_URL` and `API_TOKEN`.
+The reference CLI uses the deployment operator’s HTTP API. Set
+`CF_OPENCODE_URL` and `API_TOKEN`. The commands below are independent examples.
+Substitute the turn ID from a submit response where shown.
 
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
@@ -252,7 +395,7 @@ bun run cli -- link   --conversation demo --turn turn_…
 bun run cli -- read   --conversation demo --turn turn_…
 bun run cli -- cancel --conversation demo --turn turn_…
 bun run cli -- questions --conversation demo
-bun run cli -- answer --conversation demo --question <id> --decision once
+bun run cli -- answer --conversation demo --question "${QUESTION_ID:?Set the question ID}" --decision once
 ```
 
 Output is JSON on stdout; a contract error exits non-zero with its status and code.
@@ -386,7 +529,7 @@ and rollout evidence, and the [runbook](docs/runbook.md) for the live connection
 "Smart allow" rules are written into the container's OpenCode config (`entrypoint.sh`):
 
 - allow reads/edits inside `/workspace`, web access
-- allow a safe command list (`ls`, `cat`, `rg`, `git status|diff|log`, `bun test`, …)
+- allow a safe command list (`ls`, `cat`, `rg`, `git status\|diff\|log`, `bun test`, …)
 - ask for everything else (Slack buttons or the SSE permission event)
 - deny `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `.ssh`, `.env`, cloud metadata
 
@@ -413,7 +556,7 @@ reason, prompted }`, and `!status` reports the same.
 
 ## Settings UI
 
-`/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` includes first-run setup. Old `/onboarding/` links open that same page. `/ui-kit/` is the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
+`/` is the marketing overview, server-rendered from `web/home.tsx` at build time with a small browser script that updates navigation after sign-in. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` includes first-run setup. Old `/onboarding/` links open that same page. `/ui-kit/` is the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
 
 The kit carries the complete CHS UI set — actions, forms, navigation, overlays, data display and conversation surfaces — plus an accent system that codes settings, onboarding and gallery sections with the same brand palette. Colour is always paired with a number or written label; see [`packages/ui/README.md`](packages/ui/README.md#brand-accents).
 
@@ -455,8 +598,9 @@ unconfirmed attempts. [Recovery steps](docs/runbook.md#prepare-and-recover-a-bra
 explain retries and conflicts. Unsent prompt drafts stay in memory.
 
 Use `/settings/` to change those defaults, set the progress polling interval
-(2–60 seconds) and toggle streaming. Under **Limits & rules**, review the daily
-budget, container limit and command rules set by the operator.
+(2–60 seconds) and toggle streaming. Under **Limits & rules**, adjust admission limits, command rules and
+[Internet access](docs/runbook.md#set-workspace-internet-access) within the
+operator’s bounds.
 
 Settings uses `GET` and `PUT /api/agent/preferences` for the verified owner's
 agent. Failed saves keep the draft. If a second tab saves first, copy any edits
@@ -468,8 +612,8 @@ Sane defaults:
 
 | List | Default |
 |---|---|
-| allow | read-only and build commands (`ls`, `cat`, `rg`, `git status|diff|log`, `bun test`, …) |
-| ask | `git push|commit|merge|rebase`, package installs, `curl`/`wget`/`ssh`, `docker`/`kubectl`/`terraform`, `ffmpeg`, `python`/`node` |
+| allow | read-only and build commands (`ls`, `cat`, `rg`, `git status\|diff\|log`, `bun test`, …) |
+| ask | `git push\|commit\|merge\|rebase`, package installs, `curl`/`wget`/`ssh`, `docker`/`kubectl`/`terraform`, `ffmpeg`, `python`/`node` |
 | deny | `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `dd`, `mkfs`, `shutdown`, `reboot`, `chmod 777` |
 | poll seconds | 2 |
 | streaming | on |
@@ -491,8 +635,15 @@ operator API for deployment administration and keep its bearer token out of the 
 
 ## Deploy (Workers Builds, no local Docker)
 
-1. Confirm the account, origin, R2 bucket, D1 database, email sender and both
-   container image digests in `wrangler.jsonc`. Use separate resources for staging.
+This repository targets an existing Cloudflare account. To self-host, start
+with a separate staging deployment. The frontend preview alone cannot run
+agents. Install the [local dependencies](#local-development) before the checks.
+
+1. Provision your own Cloudflare Workers, Containers, R2, D1 and email resources.
+   Replace the account ID, origins, storage bindings, sender and both container
+   image references in [wrangler.jsonc](wrangler.jsonc). The site build uses
+   `APP_ORIGIN` for canonical and sharing URLs. Review optional integration settings. Point Workers Builds and the [image workflow](.github/workflows/image.yml)
+   at your own resources.
 2. Review [tenancy cutover](docs/runbooks/tenancy-cutover.md) for legacy data.
    Apply pending [migrations](migrations/) in order after recording a recovery point.
    Strict Slack routing needs a valid team and channel binding.
@@ -557,7 +708,7 @@ the test layers are in [docs/testing.md](docs/testing.md).
 - The reply pump uses a warm event stream while the container is up, with a 2s alarm poll as fallback.
 - One container per conversation, with a global `maxContainers` cap; extra
   conversations queue on alarms.
-- Checkpoints are per settled prompt; a crash mid-turn loses that turn.
+- Checkpoints follow settled turns. A crash can lose changes made since the last successful checkpoint.
 - Channel-level engagement (`!leave`) lives in the Slack adapter and is not ported.
 - Uploads and clip rendering are deferred; `slack_upload_file` lives in the container-side plugin.
 
