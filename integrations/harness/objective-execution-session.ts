@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { digest } from "./objective-git"
 import type { Slot } from "./objective-spec"
 import { startRuntime } from "./objective-execution-runtime"
 import { localProvider } from "./objective-execution-provider"
@@ -116,10 +117,14 @@ export async function runSession(input: Run) {
     const { sessionID, messageID, toolCallID, recovery, events } = result
     const cold = await launch()
     const replay = await persisted(cold.client, sessionID).finally(cold.close)
-    const same = events.every((event, index) => replay[index]?.id === event.id)
-    if (!same || verifyExecutionHistory(replay, slot, messageID) !== toolCallID) throw new Error("Lost original session evidence")
+    const historySHA256 = digest(JSON.stringify(events.map(event => event.id)))
+    const restored = digest(JSON.stringify(replay.slice(0, events.length).map(event => event.id)))
+    if (restored !== historySHA256 || verifyExecutionHistory(replay, slot, messageID) !== toolCallID) {
+      throw new Error("Lost original session evidence")
+    }
+    const recovered = { turnID, sessionID, messageID, toolCallID, originalPrompts: 1, completedEdits: 1 } as const
     return {
-      recovered: { turnID, sessionID, messageID, toolCallID, originalPrompts: 1, completedEdits: 1 },
+      recovered, proof: { slot, ...recovered, verifiedEvents: events.length, historySHA256, coldReplay: "matched" as const },
       attempt: { slot, turnID, sessionID, startedMs, ...recovery, finishedMs: performance.now(),
         localProviderCalls: provider.count(), paidUSD: 0, externalProviderCalls: 0 },
     }
