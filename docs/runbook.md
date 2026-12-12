@@ -348,6 +348,36 @@ prior commit SHA in `transition_base`. These images come from source.
 Separately qualify the exact registry digests with any optional browser
 bridge present before a hosted rollout.
 
+### Rehearse recovery on a different host
+
+Use the CI workflow on the reviewed source branch. Enable `native_handoff`
+and set `transition_base` to the full commit that built the serving image.
+Confirm the run used the expected candidate SHA and inspect both transition
+directions in the logs. A skipped handoff or skipped image comparison does
+not qualify the release.
+
+The sender restarts after SIGKILL and exports only the synthetic Stow files,
+identity, index, manifest and registry entry. The receiver checks the fixed
+manifest, source revision and distinct Linux boot identity. It reconstructs
+the allowlisted files before handing them to a fresh native runtime, then
+restarts the recipient too. Check the `native-handoff-evidence` artifact
+for the revision, manifest digest, Stow digest, workspace identity match and
+file, S3 and content-type checks. CI retains the receipt for fourteen days
+and the disposable fixture for three. Never upload a real workspace here.
+Run `python3 -B scripts/test-native-handoff.py` to exercise the offline
+negative cases without Docker.
+
+The separate Worker tests abort the conversation while a tool awaits approval
+and after a usage commit whose acknowledgement was lost. Check the original
+reservation and queued turn, one decision, one usage source and one retirement.
+These fixtures keep the simulated runtime alive during owner replacement.
+They do not establish that a pending provider operation survives container
+loss. Read the current turn and pending questions before responding. If a
+decision is uncertain, a retry checks the exact live session and request.
+An unavailable runtime leaves the question unresolved. A missing permission
+cannot prove which decision was applied. Never resend the task to discover
+its outcome.
+
 ### Verify a pinned repository restore
 
 For a pinned Git restore on a native Docker host, build the agent and

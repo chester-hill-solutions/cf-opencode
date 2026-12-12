@@ -6,11 +6,11 @@
  * `crab-headless` instance per conversation and exports the four attachment
  * values. This module validates that endpoint before OpenCode starts, waits for
  * its discovery record, and refuses to load a half-configured or stale browser.
- * A missing browser disables the capability; it never blocks admission.
+ * Operators can require a managed attachment during startup.
  */
 
-import { accessSync, constants, lstatSync, readFileSync } from "node:fs"
-import { isAbsolute, join, relative, resolve } from "node:path"
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 export const BROWSER_DISCOVERY_FILE = "rust-agent-headless.json"
 export const BROWSER_PROTOCOL_VERSION = 1
@@ -66,6 +66,7 @@ type Environment = Record<string, string | undefined>
 export function browserAttachmentConfig(env: Environment): BrowserAttachmentConfig | BrowserAttachmentDisabled {
   if (env.CRAB_BROWSER_ENABLED !== "1") return { enabled: false, reason: "disabled" }
   const mcp = requireMcp(env)
+  if (!mcp && env.CRAB_BROWSER_REQUIRED === "1") throw new Error("CRAB_BROWSER_MCP is required")
   if (!mcp) return { enabled: false, reason: "CRAB_BROWSER_MCP is not set" }
   return {
     enabled: true,
@@ -113,8 +114,8 @@ export function readBrowserDiscovery(supportDir: string): BrowserDiscovery {
   const root = resolve(supportDir)
   const record = discoveryRecord(join(root, BROWSER_DISCOVERY_FILE))
   requireProtocol(record)
-  const socket = discoverySocket(root, record.socket)
   const pid = discoveryPid(record.pid)
+  const socket = discoverySocket(root, record.socket, pid)
   return Object.freeze({
     protocolVersion: BROWSER_PROTOCOL_VERSION,
     scope: BROWSER_SCOPE,
@@ -207,15 +208,27 @@ function requireProtocol(record: Record<string, unknown>): void {
   if (record.scope !== BROWSER_SCOPE) throw new Error("browser discovery scope is not headless-agent-browser")
 }
 
-function discoverySocket(root: string, value: unknown): string {
-  if (typeof value !== "string" || !isAbsolute(value)) {
-    throw new Error("browser discovery socket must be an absolute path")
-  }
-  const socket = resolve(value)
-  const inside = relative(root, socket)
+// The browser container publishes its mount path. crab-mcp first tries the
+// original path, so accept a remap only if that path is absent here.
+function mountedSocket(root: string, value: string, pid: number): string {
+  const tail = `run-${pid}/read.sock`
+  if (value !== `/data/${tail}` || existsSync(value)) return resolve(value)
+  return join(root, tail)
+}
+
+function insideSupport(root: string, path: string) {
+  const inside = relative(root, path)
   if (!inside || inside.startsWith("..") || isAbsolute(inside)) {
     throw new Error("browser discovery socket is outside the support directory")
   }
+}
+
+function discoverySocket(root: string, value: unknown, pid: number): string {
+  if (typeof value !== "string" || !isAbsolute(value)) {
+    throw new Error("browser discovery socket must be an absolute path")
+  }
+  const socket = mountedSocket(root, value, pid)
+  insideSupport(root, socket)
   let stat
   try {
     stat = lstatSync(socket)
@@ -223,6 +236,7 @@ function discoverySocket(root: string, value: unknown): string {
     throw new Error("browser discovery socket does not exist")
   }
   if (!stat.isSocket() || stat.isSymbolicLink()) throw new Error("browser discovery socket is not a Unix socket")
+  insideSupport(realpathSync(root), join(realpathSync(dirname(socket)), basename(socket)))
   return socket
 }
 

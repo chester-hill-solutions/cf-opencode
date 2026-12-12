@@ -39,6 +39,15 @@ function installRuntime(instance: Conversation, options: Options = {}) {
   let destroys = 0
   let promptCalls = 0
   const images: Record<string, string> = { base: BASE_IMAGE, evented: EVENTED_IMAGE }
+  async function permission(path: string) {
+    const requestPath = `/api/session/${SESSION}/permission/req-upgrade`
+    if (path === requestPath) return json({ data: { id: "req-upgrade", sessionID: SESSION, action: "shell" } })
+    if (path !== requestPath + "/reply") return json({ error: "not found" }, 404)
+    notifyPermissionStarted()
+    if (options.gatedPermissionReply) await permissionReplyGate
+    permissionReplyResolved = true
+    return new Response(null, { status: 204 })
+  }
   const container = {
     images,
     running: true,
@@ -115,12 +124,7 @@ function installRuntime(instance: Conversation, options: Options = {}) {
               (options.inboxAfterPermissionReply && permissionReplyResolved && generation === "runtime-base-generation")
               ? [{ id: "pending-inbox-item" }] : [],
           })
-          if (path === `/api/session/${SESSION}/permission/req-upgrade/reply`) {
-            notifyPermissionStarted()
-            if (options.gatedPermissionReply) await permissionReplyGate
-            permissionReplyResolved = true
-            return new Response(null, { status: 204 })
-          }
+          if (path.startsWith(`/api/session/${SESSION}/permission/`)) return permission(path)
           if (path === `/api/session/${SESSION}/form` || path === "/api/permission/request") return json({ data: [] })
           if (path === `/api/session/${SESSION}/prompt`) {
             promptCalls++

@@ -32,9 +32,11 @@ describe("browser container environment", () => {
     ).toBe("/opt/crab-mcp")
   })
 
-  test("does not invent a bridge path for a disabled browser", () => {
-    expect(
-      browserContainerEnvironment({ CRAB_BROWSER_TUNNEL_HOSTNAME: "browser-dev.example.com" }),
-    ).toEqual({ CRAB_BROWSER_TUNNEL_HOSTNAME: "browser-dev.example.com" })
+  test("never sends stale browser endpoints or secrets to a disabled container", () => {
+    expect(browserContainerEnvironment({
+      CRAB_BROWSER_TUNNEL_HOSTNAME: "browser-dev.example.com",
+      CRAB_BROWSER_MCP: "/browser",
+      CRAB_BROWSER_TCP_TOKEN: "disabled",
+    })).toEqual({})
   })
 })

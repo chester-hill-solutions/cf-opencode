@@ -2,6 +2,7 @@ import { sha256Hex } from "../control-auth"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { PROVIDER_PROXY_HOST } from "../provider-egress"
 import { isProviderAccount } from "../agent-provider-store"
+import { BROWSER_CONTAINER_ENV } from "../browser-mcp"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"
 import type { HarnessSettings } from "../settings"
 import { parseConversationKey } from "../tenancy"
@@ -66,6 +67,17 @@ async function verifyBroker(key: string, settings: HarnessSettings, platform: Pl
   return false
 }
 
+/** Chromium runs outside the workspace interceptor, so the same host rules cannot be guaranteed. */
+function withoutExternalBrowser(options: ContainerStartupOptions): ContainerStartupOptions {
+  if (!options.env) return options
+  if (options.env.CRAB_BROWSER_REQUIRED === "1") {
+    throw new Error("A required Crab browser is incompatible with restricted workspace Internet")
+  }
+  const env = { ...options.env }
+  for (const name of BROWSER_CONTAINER_ENV) delete env[name]
+  return { ...options, env }
+}
+
 /** Called for every native start, including boot from a filesystem snapshot. */
 export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exports">, container: Container,
   workspace: Workspace, options: ContainerStartupOptions): Promise<ContainerStartupOptions> {
@@ -73,12 +85,12 @@ export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exp
   if (!agent) return options
   const policies = internetPolicy(await workspace.settings())
   if (workspace.key && isBrokerTurn(workspace.key)) {
-    return installBroker(ctx, container, options, { key: workspace.key, policies, hosted: workspace.platform.transportEnabled() })
+    return installBroker(ctx, container, withoutExternalBrowser(options), { key: workspace.key, policies, hosted: workspace.platform.transportEnabled() })
   }
   if (!policies.length) return options
   checkSupport(container, workspace.platform.transportEnabled())
   const hash = await policyHash(policies)
-  const restricted = { ...options, enableInternet: false, labels: { ...options.labels, [label]: hash } }
+  const restricted = { ...withoutExternalBrowser(options), enableInternet: false, labels: { ...options.labels, [label]: hash } }
   if (policies.some(policy => policy.mode === "off")) return restricted
   await installFilter(ctx, container, { agent, policyHash: hash })
   return { ...restricted, entrypoint: filteredEntrypoint }
