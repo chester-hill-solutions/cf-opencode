@@ -1,0 +1,63 @@
+# OpenAI-compatible client access
+
+This optional channel connects a client to one Aboiteau agent. The default deployment has it **off**. Operators can set `PROVIDER_CHANNEL_MODES` to `model`, `agent`, or `both`. Every other value disables issuance and use. Owners can still revoke keys. Re-enabling a mode reactivates its unexpired, unrevoked keys.
+
+Before enabling a hosted integration, verify the upstream agreement covers the account, credential custody, application and downstream users. Review [OpenAI Services Agreement §§2–3](https://openai.com/policies/services-agreement/), including its API key transfer restrictions. Verify the configured agent provider and any auxiliary services separately. Treat a paid passthrough or hosted customer-key arrangement as a separate approval decision. Enabling this channel does not grant upstream rights.
+
+## Connect a client
+
+1. In **Settings → Channels → OpenAI-compatible API**, select **Manage API keys** as the verified workspace owner. A shared workspace role or delegated Slack agent cannot issue keys.
+2. Choose a mode and set a request limit and expiration. Copy the new key once into the client's secret store. Create one key per client. If creation was interrupted, reload the list, revoke the unknown key and start again.
+3. Set the base URL to `https://<your-host>/v1`. Authenticate with `Authorization: Bearer <Aboiteau key>`. Use the exact alias returned by `GET /v1/models`. Neither the upstream credential nor a browser cookie or admin token authorizes this endpoint.
+
+This JavaScript example uses the OpenAI SDK. Set the environment variables only in a trusted process. Persist the operation ID before submitting and reuse it only for the same logical request.
+
+```js
+import OpenAI from "openai"
+
+const api = new OpenAI({
+  apiKey: process.env.ABOITEAU_CLIENT_KEY,
+  baseURL: process.env.ABOITEAU_BASE_URL,
+  maxRetries: 0,
+})
+const { data: [target] } = await api.models.list()
+const operation = crypto.randomUUID()
+const answer = await api.responses.create(
+  { model: target.id, input: "Summarize the supplied text.", background: true },
+  { headers: { "Idempotency-Key": operation } },
+)
+console.log(answer.id, answer.status)
+// Poll at a reasonable interval with api.responses.retrieve(answer.id).
+// To request cancellation call api.responses.cancel(answer.id).
+```
+
+## Capabilities
+
+| Mode | What a request authorizes |
+| --- | --- |
+| Model only | A single GPT-4o mini request through the fixed OpenAI endpoint and this agent's active OpenAI API key. There is no global or subscription fallback. The caller executes any declared functions and returns results by call ID. No Aboiteau workspace starts. |
+| Agent access | A separate queued turn in a new private conversation, using the agent’s configured model and tools. It can incur charges or make external changes under the agent’s existing permissions. It cannot select an existing conversation, run client-defined functions or override generation settings. An approval or question requests a stop and surfaces an error. The channel never supplies an answer or permission. |
+
+Each call is independent. Supply any history explicitly. For agent access, prior text becomes quoted context and the last user message is the task. The channel does not grant the caller control over the system prompt.
+
+| Method and path under `/v1` | Behavior |
+| --- | --- |
+| `GET /models`, `GET /models/{alias}` | Return the one alias for this agent and mode. |
+| `POST /chat/completions` | Text messages, one choice, JSON or SSE. The stream ends with `[DONE]`. Use `stream_options.include_usage` to request usage when reported. |
+| `POST /responses` | Text or supported message items, optional instructions, JSON or SSE. For asynchronous work use `background: true` with storage enabled and streaming disabled. |
+| `GET /responses/{id}` | Read a stored response with the exact key that created it. |
+| `POST /responses/{id}/cancel` | Request cancellation of a background response. Poll until terminal. A provider already executing may finish and bill before cancellation takes effect. |
+
+Streaming delivers the settled reply in protocol events. It does not expose live token timing. Model-only requests accept plain function declarations, calls and matching outputs, text or JSON-object format, temperature and top-p. Output is limited to 4,096 tokens. Hosted tools, multimedia, previous-response chaining, structured schemas and unknown fields are unsupported. The [request schemas](../src/provider-channel/protocol.ts) define the accepted subset. Client support for custom endpoints alone cannot guarantee compatible options.
+
+## Limits, recovery and privacy
+
+- Maximum 10 unexpired keys per agent, 1–90 days to expiration, 1–100 new submissions per UTC day per key. Accepted submissions consume the request allowance even if execution fails. Existing IP limits also apply. Limit JSON to 64 KiB, including the normalized request.
+- Use a unique `Idempotency-Key` of 1–128 visible ASCII characters for every new operation. Identical retries on the same endpoint and key share a receipt for up to 24 hours. A changed payload with the same key returns 409. A new key, an expired receipt or a missing idempotency header can start new work. A synchronous request waits up to two minutes. Disconnecting does not cancel work. Agent stop requests begin after five minutes.
+- Responses default to retrievable. `store: false` disables retrieval. Chat has no retrieval endpoint. **All modes keep a private replay receipt, including the reply, for up to 24 hours** even when retrieval is disabled. Pending inputs are stored until dispatch or terminal failure. The model request sets upstream `store: false`. Existing provider, operational logging and accounting policies still apply. Agent cleanup uses the guarded workspace deletion path. Active or unsettled work can outlive a receipt.
+- Limits count requests, not dollars. Agent mode uses normal turn admission and accounting. Model mode reserves $0.022 before dispatch against the agent's daily admission budget. It computes standard cost from provider-reported tokens at [GPT-4o mini rates](https://developers.openai.com/api/docs/models/gpt-4o-mini) of $0.15 per million uncached input, $0.075 cached input and $0.60 output. Recheck rates and reservation sizing before enabling. These figures are estimates, separate from the provider invoice. Missing usage after an uncertain dispatch keeps the hold for reconciliation and never automatically resends inference.
+- Revoke a compromised key immediately. Revocation blocks future use and retrieval and requests a stop on active agent work. It cannot undo external actions. Review upstream charges and rotate upstream credentials separately if they were exposed.
+
+## Local compatibility evidence
+
+With the project and pinned runtime dependencies installed, run `bun test tests/provider-protocol.test.ts`, `bun --no-env-file scripts/smoke-provider-clients.ts` and `bunx vitest run test/provider-channel.test.ts`. These tests use an in-process synthetic transport for OpenAI SDK and OpenCode clients, plus the Worker pool with mocked upstream and agent execution. They exercise both APIs, matching function IDs, replay, cancellation, revocation and scope. They do not establish live provider billing or compatibility with every coding harness.

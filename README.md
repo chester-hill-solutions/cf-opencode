@@ -44,6 +44,8 @@ for verification and rollout status.
 
 ## HTTP/SSE API
 
+For an external coding client, see [OpenAI-compatible client access](docs/provider-channel.md). It uses a dedicated per-agent key and is disabled by default.
+
 ```sh
 # start a turn
 curl -X POST https://<worker>/api/conversations/demo/messages \
