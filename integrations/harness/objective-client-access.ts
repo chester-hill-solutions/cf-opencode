@@ -10,8 +10,9 @@ import { decideObjectiveAuthority, type ObjectiveParent } from "../../src/object
 import { prepareObjective } from "../../src/objective-plan"
 import { objective, pilot, slots } from "./objective-spec"
 
+export const profiles = z.enum(["pilot", "execution"])
 const local = z.strictObject({
-  id: z.uuid(), profile: z.literal("pilot"), planSHA256: z.string().regex(/^[a-f0-9]{64}$/),
+  id: z.uuid(), profile: profiles, planSHA256: z.string().regex(/^[a-f0-9]{64}$/),
   grant: branchGrant,
 })
 type Permission = z.infer<typeof local>
@@ -31,12 +32,12 @@ function read(directory: string, file: string) {
 }
 
 /** CLI-only issuance for one trusted local owner. No credential travels through MCP. */
-export async function issueObjectiveClient(home = homedir()) {
+export async function issueObjectiveClient(home = homedir(), profile: z.infer<typeof profiles> = "pilot") {
   const plan = await prepareObjective(objective)
   const token = randomBytes(32).toString("hex")
   const expiresAt = new Date(Date.now() + 86_400_000).toISOString()
   const permit = local.parse({
-    id: crypto.randomUUID(), profile: "pilot", planSHA256: plan.fingerprint,
+    id: crypto.randomUUID(), profile, planSHA256: plan.fingerprint,
     grant: { ...pilot, slots: [...slots], expiresAt, tokenSHA256: sha(token) },
   })
   const directory = mkdtempSync(join(home, ".aboiteau-objective-"))

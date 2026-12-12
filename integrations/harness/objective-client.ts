@@ -2,18 +2,20 @@ import { Database } from "bun:sqlite"
 import { z } from "zod"
 import { constantTimeEqual } from "../../src/control-auth"
 import type { ObjectiveAccess } from "./objective-client-access"
+import type { ObjectiveExecutionReceipt } from "./objective-execution"
 import type { PilotReceipt } from "./objective-pilot-types"
 import { objective } from "./objective-spec"
 
 export const commands = {
-  create: "Prepare the approved zero-spend local pilot. Returns its ID without running anything.",
+  create: "Prepare the approved zero-spend local goal. Returns its ID without running anything.",
   status: "Read the local objective, state and next action. Does not return the receipt.",
   run: "Run this exact local objective once in the foreground. Another client may check status or cancel.",
   recover: "Recover the original local receipt by ID. Never resubmits the objective.",
   cancel: "Stop this local objective before execution or at the next safe boundary.",
 }
 export type Command = keyof typeof commands
-type Runner = (signal: AbortSignal) => Promise<PilotReceipt>
+type LocalReceipt = PilotReceipt | ObjectiveExecutionReceipt
+type Runner = (signal: AbortSignal) => Promise<LocalReceipt>
 
 const attention = {
   ready: "Review the fixed goal and base. Run by ID or cancel.",
@@ -30,7 +32,7 @@ interface Entry {
   updatedAt: number
   startedAt?: number
   finishedAt?: number
-  result?: PilotReceipt
+  result?: LocalReceipt
 }
 
 const lease = 30_000
@@ -102,8 +104,39 @@ function monitor(db: Journal, access: ObjectiveAccess, stop: AbortController) {
   return () => clearInterval(timer)
 }
 
-function checked(result: PilotReceipt) {
-  if (result.kind !== "local-objective-pilot" || result.runID !== objective.runID ||
+function verifyProfile(access: ObjectiveAccess, result: LocalReceipt) {
+  if (result.kind !== "local-objective-" + access.profile) throw new Error("Profile mismatch.")
+  if (result.kind !== "local-objective-execution") return
+  const { status, metrics, incorporation } = result.execution
+  if (status !== "accepted" || incorporation !== "confirmed" || metrics.provider !== "scripted-loopback" || metrics.externalProviderCalls !== 0 ||
+    metrics.paidUSD !== 0) throw new Error("Unverified execution.")
+  verifyRecovery(result)
+}
+
+function sameSession(worker: ObjectiveExecutionReceipt["workers"][number] | undefined, proof: ObjectiveExecutionReceipt["execution"]["recoveredSessions"][number]) {
+  return worker && worker.slot === proof.slot && worker.turnID === proof.turnID &&
+    worker.sessionID === proof.sessionID && worker.toolCallID === proof.toolCallID
+}
+
+function distinctWorkers(workers: ObjectiveExecutionReceipt["workers"]) {
+  const [first, second] = workers
+  return workers.length === 2 && first?.slot === "contract" && second?.slot === "consumer" &&
+    first.sessionID !== second.sessionID && first.turnID !== second.turnID
+}
+
+function verifyRecovery({ execution, workers }: ObjectiveExecutionReceipt) {
+  if (!distinctWorkers(workers) || execution.recoveredSessions.length !== workers.length) throw new Error("Missing session receipt.")
+  for (const [index, proof] of execution.recoveredSessions.entries()) {
+    const worker = workers[index]
+    if (!sameSession(worker, proof) || proof.originalPrompts !== 1 || proof.completedEdits !== 1 || proof.coldReplay !== "matched") {
+      throw new Error("Unverified recovery.")
+    }
+  }
+}
+
+function checked(access: ObjectiveAccess, result: LocalReceipt) {
+  verifyProfile(access, result)
+  if (result.runID !== objective.runID ||
     result.goal !== objective.goal || result.baseCommit !== objective.expectedBaseCommit ||
     result.publication !== "simulated-only" || result.usage.providerCalls !== 0 || result.usage.paidUSD !== 0 ||
     result.usage.spendCeilingUSD !== 0 || !result.integration.accepted) throw new Error("Unexpected pilot result.")
@@ -113,8 +146,8 @@ function checked(result: PilotReceipt) {
 async function execute(db: Journal, access: ObjectiveAccess, run: Runner) {
   const stop = new AbortController()
   const close = monitor(db, access, stop)
-  let result: PilotReceipt | undefined
-  try { result = checked(await run(stop.signal)) }
+  let result: LocalReceipt | undefined
+  try { result = checked(access, await run(stop.signal)) }
   catch { /* Never persist runner diagnostics or propagate them over the transport. */ }
   finally { close() }
   await access.require("recover")
