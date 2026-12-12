@@ -31,7 +31,7 @@ function hasPendingWork(work: ConversationTurnList) {
   return work.queueDepth > 0 && !work.settlementBlocked
 }
 
-function useWork(token: string, conversation: string) {
+export function useWork(token: string, conversation: string, enabled = true) {
   const [snapshot, setSnapshot] = useState<{ work: ConversationTurnList; revision: number } | null>(null)
   const [error, setError] = useState("")
   const [revision, setRevision] = useState(0)
@@ -40,11 +40,12 @@ function useWork(token: string, conversation: string) {
 
   /**
    * @effect Refresh durable turn status while the selected conversation has active work.
-   * @effect-deps token, conversation, revision
+   * @effect-deps token, conversation, revision, enabled
    * @effect-side-effects Abort the in-flight GET and clear the next poll on cleanup.
    * @effect-why-not-loader The selection and refresh action live in this workspace.
    */
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     async function refresh() {
@@ -56,6 +57,10 @@ function useWork(token: string, conversation: string) {
         polling.current = hasPendingWork(result)
       } catch (cause) {
         if (controller.signal.aborted) return
+        if (cause instanceof ApiError && [401, 403, 409].includes(cause.status)) {
+          setSnapshot(null)
+          polling.current = false
+        }
         setError(errorMessage(cause))
       }
       if (polling.current) timer = setTimeout(() => void refresh(), 5000)
@@ -65,7 +70,7 @@ function useWork(token: string, conversation: string) {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [token, conversation, revision])
+  }, [token, conversation, revision, enabled])
 
   const refresh = useCallback(() => {
     const nextRevision = ++latestRevision.current

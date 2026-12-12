@@ -1,7 +1,7 @@
 import { KEY_PATTERN } from "../../src/conversation-key"
 import { agentKeyPrefix, parseConversationKey, type AgentRef } from "../../src/tenancy"
 import { TURN_KEY_WINDOW_MS } from "../../src/turns"
-import type { WorkOrderDetails } from "../../src/work-order"
+import type { WorkOrderInput } from "../../src/work-order"
 
 const STORAGE_PREFIX = "aboiteau.work.submissions."
 const MAX_SAVED_SUBMISSIONS = 20
@@ -15,7 +15,7 @@ interface SubmissionIdentity {
   startedAt: number
 }
 
-export type PendingSubmission = SubmissionIdentity & { kind: "pending"; fingerprint: string }
+export type PendingSubmission = SubmissionIdentity & { kind: "pending"; fingerprint: string; chat?: true }
 type FinishedSubmission = SubmissionIdentity & { kind: "receipt"; turnID: string }
 type RefusedSubmission = SubmissionIdentity & { kind: "conflict" | "expired" | "missing" }
 export type WorkSubmission = PendingSubmission | FinishedSubmission | RefusedSubmission
@@ -34,9 +34,10 @@ export async function workSubmissionScope(token: string): Promise<string | null>
   }
 }
 
-export function workPromptFingerprint(key: string, text: string, workOrder?: WorkOrderDetails): Promise<string> {
+export function workPromptFingerprint(key: string, text: string, workOrder?: WorkOrderInput): Promise<string> {
   const parts = ["queued prompt", key, text]
-  if (workOrder) parts.push(workOrder.context ?? "", workOrder.constraints ?? "", workOrder.acceptanceCriteria ?? "")
+  if (workOrder && "retainGoal" in workOrder) parts.push("chat-goal")
+  else if (workOrder) parts.push(workOrder.context ?? "", workOrder.constraints ?? "", workOrder.acceptanceCriteria ?? "")
   return fingerprint(parts)
 }
 

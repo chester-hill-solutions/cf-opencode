@@ -1,10 +1,11 @@
 import { BrandLockup } from "@aboiteau/ui"
 import { signOut, useSession, type SessionState } from "./session"
 
-export type Page = "home" | "workspace" | "onboarding" | "settings" | "ui-kit"
+export type Page = "home" | "chat" | "workspace" | "onboarding" | "settings" | "ui-kit"
 
 const pages = [
   { id: "home", href: "/", label: "Overview", public: true },
+  { id: "chat", href: "/chat/", label: "Chat", public: false },
   { id: "workspace", href: "/workspace/", label: "Work", public: false },
   { id: "onboarding", href: "/onboarding/", label: "Get started", public: true },
   { id: "settings", href: "/settings/", label: "Settings", public: false },
@@ -30,6 +31,7 @@ export function AccountMenu({ email, onSignOut }: { email: string; onSignOut(): 
       </summary>
       <div className="account-menu-panel">
         <p className="account-menu-email">{email}</p>
+        <a href="/chat/">Chat</a>
         <a href="/workspace/">Work</a>
         <a href="/settings/">Settings</a>
         <a href="/settings/#providers">Providers &amp; API keys</a>

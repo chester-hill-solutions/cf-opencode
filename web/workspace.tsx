@@ -19,6 +19,7 @@ function WorkspaceEntry() {
     return () => window.removeEventListener("hashchange", readTarget)
   }, [])
 
+  if (/^\/chat\/?$/.test(window.location.pathname)) return <WorkspaceApp chat />
   return target ? <WorkRunClaim key={`${target.kind}:${target.id}`} target={target} /> : <WorkspaceApp />
 }
 

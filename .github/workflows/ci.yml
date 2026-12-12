@@ -67,12 +67,14 @@ jobs:
           SETUP_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
           GITHUB_CI_SCREENSHOTS: ${{ runner.temp }}/work-review
           CHANNEL_SCREENSHOTS: ${{ runner.temp }}/work-review
+          CHAT_SCREENSHOTS: ${{ runner.temp }}/work-review
           WORK_CLAIM_SCREENSHOTS: ${{ runner.temp }}/work-review
         run: |
           bunx --no-install playwright install chromium
           mkdir -p "$WORK_REVIEW_SCREENSHOTS"
           bun scripts/smoke-agent-preferences.ts
           bun scripts/smoke-agent-switch.ts
+          bun scripts/smoke-chat.ts
           bun --no-env-file scripts/smoke-provider-clients.ts
           bun scripts/smoke-openai-channel.ts
           bun --no-env-file scripts/smoke-mcp-app.ts

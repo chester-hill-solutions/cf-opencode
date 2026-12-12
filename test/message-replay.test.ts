@@ -99,3 +99,23 @@ it("retains one exact structured order, with normalized replay and legacy plain-
   })
   expect(runtimeBorrows).toBe(0)
 })
+
+it("keeps a chat goal on one turn without changing ordinary message retention", async () => {
+  const key = "chat-replay"
+  await runInDurableObject(env.CONVERSATION.getByName(key), instance => {
+    instance.transport = () => { throw new Error("The chat receipt must not borrow a runtime") }
+  })
+  const request = (path: string, body?: unknown) => SELF.fetch(`https://harness.test/api/conversations/${key}${path}`, {
+    method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  })
+  const input = { text: "Chat goal", delivery: "queue", idempotencyKey: "chat-key", workOrder: { retainGoal: true } }
+  expect((await request("/messages", { ...input, workOrder: { retainGoal: true, context: "ambiguous" } })).status).toBe(400)
+  const accepted = await request("/messages", input)
+  expect(accepted.status).toBe(202)
+  const { turn } = await accepted.json<{ turn: { id: string } }>()
+  expect(await (await request(`/turns/${turn.id}`)).json()).toMatchObject({ turn: { workOrder: { goal: input.text } } })
+  expect(await (await request("/turns")).text()).not.toContain(input.text)
+  expect(await (await request("/messages/replay", input)).json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
+  expect((await request("/messages/replay", { ...input, workOrder: undefined })).status).toBe(409)
+})

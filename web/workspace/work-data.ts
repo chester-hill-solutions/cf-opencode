@@ -2,7 +2,7 @@ import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import type { PendingQuestion } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/workspace-review"
-import type { WorkOrder, WorkOrderDetails } from "../../src/work-order"
+import type { WorkOrder, WorkOrderInput } from "../../src/work-order"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_REVIEW_CHANGES_PATH } from "../../src/workspace-review-changes"
 import { WORKSPACE_GITHUB_CI_PATH, type WorkspaceGitHubCIReview } from "../../src/workspace-github-ci"
@@ -174,7 +174,7 @@ function submissionReceipt(value: unknown, unconfirmed = false) {
 }
 
 export async function submitWork(token: string, key: string, submission: {
-  text: string; idempotencyKey: string; replayOnly?: boolean; workOrder?: WorkOrderDetails
+  text: string; idempotencyKey: string; replayOnly?: boolean; workOrder?: WorkOrderInput
 }) {
   try {
     const response = await api<unknown>(token, `${conversationPath(key)}/messages${submission.replayOnly ? "/replay" : ""}`, {

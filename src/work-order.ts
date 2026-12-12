@@ -3,19 +3,26 @@ export const WORK_ORDER_GOAL_LIMIT = 2000
 
 const detailFields = ["context", "constraints", "acceptanceCriteria"] as const
 export type WorkOrderDetails = Partial<Record<typeof detailFields[number], string>>
+/** Explicit opt-in for a transcript without extra prompt instructions. */
+export type WorkOrderInput = WorkOrderDetails | { retainGoal: true }
 export type WorkOrder = WorkOrderDetails & { goal: string }
 
 export type WorkOrderError = "invalid_work_order" | "work_order_goal_too_long"
 
 type WorkOrderParse = { order?: WorkOrder; error?: never } | { error: WorkOrderError; order?: never }
 
+function goalOnly(value: object) {
+  return "retainGoal" in value && value.retainGoal === true && Object.keys(value).length === 1
+}
+
 /** Only caller-selected text enters the handoff. No field carries a capability. */
 export function parseWorkOrder(value: unknown, goal: string): WorkOrderParse {
   if (value === undefined) return {}
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "invalid_work_order" }
-  const details = readWorkOrderDetails(value)
+  const retain = goalOnly(value)
+  const details = retain ? {} : readWorkOrderDetails(value)
   if (!details) return { error: "invalid_work_order" }
-  if (Object.keys(details).length === 0) return {}
+  if (!retain && Object.keys(details).length === 0) return {}
   const normalizedGoal = goal.trim()
   if (normalizedGoal.length > WORK_ORDER_GOAL_LIMIT) return { error: "work_order_goal_too_long" }
   return { order: { goal: normalizedGoal, ...details } }

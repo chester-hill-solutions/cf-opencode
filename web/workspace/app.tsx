@@ -21,6 +21,7 @@ import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
 import type { BranchReference } from "../../src/workspace-repository"
 import { pendingBranches, type BranchAttempt } from "./branch-recovery"
+import { ChatWorkspace } from "../chat/app"
 import { WorkPanel } from "./work-panel"
 import { ClaimedWorkResults } from "./work-run-claimed-results"
 import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
@@ -430,7 +431,12 @@ function BranchRecovery({ attempts, conversations, open, active }: {
     </Button>)
 }
 
-function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover }: {
+function overviewFailed(data: Overview) {
+  return data.conversations.kind === "error" && data.usage.kind === "error"
+}
+
+function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat }: {
+  chat: boolean
   agent: AgentRef; userID: string; email: string; disconnect(): void; autoRecover: boolean
 }) {
   const { data, checkedAt, pending, load, selection, select, recovery, setRecovery, dispatchLoad } = useWorkspaceOverview(userID, agent, autoRecover)
@@ -460,12 +466,15 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover }: {
     setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
   }
 
+  if (chat) return <ChatWorkspace agent={agent} overview={data} reload={load} blocked={pending}
+    foreign={Boolean(foreignLink(agent))} selection={selection} select={select} recovery={recovery}
+    onSubmissions={recordSubmissions} onAccepted={recordAccepted} />
   const account = <ConnectedRow data={data} email={email} pending={pending} checkedAt={checkedAt} onRefresh={() => void load()}
     onSignOut={disconnect} conversationOpen={Boolean(selection)} switching={switching} onSwitching={setSwitching} />
   if (!data) return account
   const conversations = data.conversations.kind === "ready" ? data.conversations.data : null
   const attempts = pendingBranches(recoveryScope, agentKeyPrefix(agent))
-  const bothFailed = data.conversations.kind === "error" && data.usage.kind === "error"
+  const bothFailed = overviewFailed(data)
   return (
     <>
       {account}
@@ -494,7 +503,11 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover }: {
   )
 }
 
-function WorkspaceSession() {
+function shouldRecover(chat: boolean, scope?: string) {
+  return !chat && (!scope || scope === "initial")
+}
+
+function WorkspaceSession({ chat }: { chat: boolean }) {
   const session = useSession()
   if (session.status === "loading") return <Status role="status" tone="busy">Checking your account…</Status>
   if (session.status === "signed-out") return <>
@@ -517,12 +530,18 @@ function WorkspaceSession() {
     </Alert>
     <ClaimedWorkResults />
   </>
-  return <SignedInWorkspace key={scopeKey(session.session)} agent={agent} userID={session.session.user.id}
-    autoRecover={!session.session.agentScope || session.session.agentScope === "initial"}
+  return <SignedInWorkspace chat={chat} key={scopeKey(session.session)} agent={agent} userID={session.session.user.id}
+    autoRecover={shouldRecover(chat, session.session.agentScope)}
     email={session.session.user.email} disconnect={() => void signOut().catch(() => session.refresh(true))} />
 }
 
-export function WorkspaceApp() {
+export function WorkspaceApp({ chat = false }: { chat?: boolean }) {
+  if (chat) return <div className="chat-page">
+    <SiteHeader page="chat" />
+    <main id="main" className="chat-main">
+      <WorkspaceSession chat />
+    </main>
+  </div>
   return <>
     <SiteHeader page="workspace" />
     <main id="main" className="content-layout">
@@ -530,7 +549,7 @@ export function WorkspaceApp() {
         <h1>Workspace</h1>
         <p className="lead">Start agent work, return to a conversation, and review its replies.</p>
       </div>
-      <WorkspaceSession />
+      <WorkspaceSession chat={false} />
     </main>
   </>
 }
