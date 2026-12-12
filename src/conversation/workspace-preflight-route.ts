@@ -8,7 +8,7 @@ type PreflightPorts = {
   controlToken(): string | undefined
   control(token: string): ContainerPort
   useWarm<T>(task: () => Promise<T>): Promise<T>
-  feedback(): WorkspacePreflightFeedback
+  feedback(): WorkspacePreflightFeedback | null
 }
 
 const notRunning = () => Response.json({

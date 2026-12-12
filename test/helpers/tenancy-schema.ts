@@ -17,8 +17,12 @@ export interface TenancyTestDatabase {
  */
 export async function applyTenancySchema(db: unknown): Promise<boolean> {
   if (!db || typeof db !== "object" || !("prepare" in db)) return false
-  const database = db as TenancyTestDatabase
-  const statements = String(tenancySchema)
+  await applyMigration(db as TenancyTestDatabase, tenancySchema)
+  return true
+}
+
+export async function applyMigration(database: TenancyTestDatabase, migration: unknown): Promise<void> {
+  const statements = String(migration)
     .split("\n")
     .filter(line => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA"))
     .join("\n")
@@ -26,5 +30,4 @@ export async function applyTenancySchema(db: unknown): Promise<boolean> {
     .map(statement => statement.trim())
     .filter(Boolean)
   for (const statement of statements) await database.prepare(statement).run()
-  return true
 }

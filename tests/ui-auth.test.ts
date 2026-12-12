@@ -245,10 +245,12 @@ describe("public auth config", () => {
     expect(JSON.stringify(body)).not.toContain("slack/callback")
   })
 
-  test("signup opens only with the signing, storage, and origin prerequisites", async () => {
-    const ready = { TENANCY: {}, BETTER_AUTH_SECRET: "configured-auth-fixture-0123456789", APP_ORIGIN: "https://app.test" }
+  test("signup opens only with signing, storage, origin and verification mail configured", async () => {
+    const ready = { TENANCY: {}, BETTER_AUTH_SECRET: "configured-auth-fixture-0123456789", APP_ORIGIN: "https://app.test",
+      EMAIL: {}, EMAIL_FROM: "test@example.test" }
     expect(await config(ready)?.json()).toEqual({ slack: false, signup: true })
     for (const missing of [{}, { ...ready, TENANCY: undefined }, { ...ready, APP_ORIGIN: undefined },
+      { ...ready, EMAIL: undefined }, { ...ready, EMAIL_FROM: " " }, { ...ready, SIGNUP_ENABLED: "false" },
       { ...ready, BETTER_AUTH_SECRET: "short" }, { ...ready, APP_ORIGIN: "http://app.test" }]) {
       expect(await config(missing)?.json()).toEqual({ slack: false, signup: false })
     }
@@ -384,6 +386,9 @@ describe("verify-email page", () => {
     const phases: string[] = []
     await runVerifyEmail("verify-token", (state) => phases.push(state.phase))
     expect(phases).toEqual(["pending", "done"])
+    const markup = renderToStaticMarkup(createElement(VerifyEmailView, { state: { phase: "done", message: "Verified" } }))
+    expect(markup).toContain('href="/onboarding/"')
+    expect(markup).toContain("Continue to Aboiteau")
   })
 
   test("a verification redirect that leaves the browser signed out is an error", async () => {

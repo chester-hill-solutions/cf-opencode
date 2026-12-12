@@ -5,6 +5,15 @@
 
 Run [OpenCode](https://opencode.ai) as a harness on Cloudflare: **one Durable Object per conversation**, a **local S3 workspace** (stow-s3) inside the container, and **R2 for cold checkpoints**. The core speaks HTTP/SSE; Slack is just one adapter.
 
+**Using another coding harness?** [Connect a branch client](integrations/harness/README.md)
+to delegate independent work through MCP. Give a supervisor several branch
+slots or issue each worker a separate token. Reconnect by slot and review
+the original turn in Work.
+
+**Rollout scope.** Keep execution limited to trusted teams and repositories.
+The [release gates](docs/roadmap.md#current-gate-ledger) still require proof of
+credential isolation, tenant limits, and recovery across upgrades.
+
 ```
 Client (HTTP/SSE, Slack, anything)
         │  POST /api/conversations/:key/messages
@@ -197,7 +206,18 @@ or the exact `HARNESS_FEEDBACK_REPORTERS` opt-in location when it cannot.
 [Enable harness feedback](docs/runbooks/harness-feedback.md) ·
 [Workspace preflight](docs/runbooks/workspace-preflight.md#feedback-capability).
 
-### MCP connector (optional)
+### MCP connectors (optional)
+
+For parallel work, use [scoped branch delegation](integrations/harness/README.md)
+at `/mcp/branches`. The operator grants a repository, base branch, pinned
+commit, tenant, agent and slots. Only listing, starting, checking, reading and cancelling granted
+work are available. This endpoint requires both `BRANCH_MCP_GRANTS` and
+[compatible pinned-start images](docs/runbook.md#prepare-and-recover-a-branch-in-work).
+Operators can [set the agent’s daily admission limit](integrations/harness/README.md#control-daily-admission)
+and [reconstruct reviewed changes offline](integrations/harness/README.md#recover-or-combine-committed-changes-offline).
+
+**Operator connector.** The broader connector below can access arbitrary
+conversations and answer approval requests. Keep its credentials private.
 
 Set `MCP_ENABLED=1` to expose the caller contract as a stateless MCP server at
 `POST /mcp`. It is off by default; `MCP_TOKEN` falls back to `API_TOKEN` so the
@@ -366,27 +386,42 @@ reason, prompted }`, and `!status` reports the same.
 
 ## Settings UI
 
-`/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` is the settings page, `/onboarding/` the first-run wizard, and `/ui-kit/` the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
+`/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` is the settings page, `/onboarding/` the first-run setup page, and `/ui-kit/` the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
 
-The kit carries the complete CHS UI set — actions, forms, navigation, overlays, data display and conversation surfaces — plus an accent system that codes settings sections, onboarding steps and gallery sections with the same brand palette. Colour is always paired with a number or written label; see [`packages/ui/README.md`](packages/ui/README.md#brand-accents).
+The kit carries the complete CHS UI set — actions, forms, navigation, overlays, data display and conversation surfaces — plus an accent system that codes settings, onboarding and gallery sections with the same brand palette. Colour is always paired with a number or written label; see [`packages/ui/README.md`](packages/ui/README.md#brand-accents).
 
-Onboarding connects a model provider through the running OpenCode instance (OAuth where the
-provider offers it, API key otherwise), connects GitHub through an OAuth App, and sets the
-workspace repository, branch and model. Completing it snapshots the OpenCode state to R2 so
-new conversations start connected. Account snapshots omit conversation-specific Stow identity
-and initialization state; each new conversation creates its own Workspace. Credentials live in the Settings Durable Object encrypted
-by `@chester-hill-solutions/vault`'s Worker-safe `/core` entry; see
-[`docs/runbook.md`](docs/runbook.md#onboarding) for the required secrets and callback URL.
+After verifying your email, open **Continue to Aboiteau** or visit `/onboarding/`.
+Keep your agent's current model or choose another from the catalogue. Leave the
+repository blank to start without code, or choose a GitHub HTTPS URL and a base
+branch for new workspaces. Never put a token in the URL. A repository selected
+in Work overrides that default for the conversation.
 
-Settings (`/settings/`) covers:
+Choose **Open new conversation** to focus an empty request in Work. If you
+edited the defaults, **Save and open conversation** waits for confirmation.
+Neither action starts a checkout or submits work. Pending requests remain
+available for recovery. Model and private repository access depend on the
+[operator's configuration](docs/runbook.md#onboarding).
 
-- workspace repo + branch, model, poll seconds, streaming toggle
-- **model selector**: a curated catalogue grouped by provider, with a recommended default
-  (`opencode/deepseek-v4.1-flash`) and a `Custom…` option for anything the deployment exposes
-- permission lists: allow / ask / deny shell patterns (one per line)
-- API token entry, `Load settings`, `Save settings`
+To work on a separate branch, choose **Set up a branch** before your first
+request. Review the GitHub URL and base, keep or edit the suggested working
+branch, and pin a full starting commit if the deployment supports it. **Save branch** records
+the selection without fetching code, running a task or publishing. With no
+pin, checkout uses the latest base commit when the first request starts.
 
-The page uses the approved A mark, warm paper surfaces, ultramarine actions and a restrained screenprint accent. The save bar stays visible; loading, saved, unsaved, rejected-token, catalogue fallback and network-error states are explicit. Failed saves retain the draft. Reloading is disabled while edits are unsaved.
+Find the working branch or conversation key in Work and choose **Resume branch**
+to reopen it, including in another signed-in browser before sending a prompt.
+Work prunes inactive list entries after 30 days. If a save is uncertain, keep
+the tab open and choose **Check saved branch**. Only this tab remembers
+unconfirmed attempts. [Recovery steps](docs/runbook.md#prepare-and-recover-a-branch-in-work)
+explain retries and conflicts. Unsent prompt drafts stay in memory.
+
+Use `/settings/` to change those defaults, set the progress polling interval
+(2–60 seconds) and toggle streaming. Under **Limits & rules**, review the daily
+budget, container limit and command rules set by the operator.
+
+Both pages use `GET` and `PUT /api/agent/preferences` for the verified owner's
+agent. Failed saves keep the draft. If a second tab saves first, copy any edits
+you need before choosing **Discard edits and reload**.
 
 `bun run build:ui` builds React and Tailwind assets into `public/`; Wrangler runs it automatically before development and deployment. `bun run dev:ui` starts a frontend preview at `http://127.0.0.1:4173`. Set `ABOITEAU_API_ORIGIN` to proxy a running API. `bun test tests` also checks the UI kit registry, exports and theme contract.
 
@@ -402,28 +437,35 @@ Sane defaults:
 
 `GET /api/models` returns the catalogue plus the recommended reference.
 
-Settings are **global**, stored in the `Settings` Durable Object and versioned.
-Saving bumps the version; a conversation restarts its container on the next turn
-and restores the workspace checkpoint, so the change applies without losing work.
+The deployment settings endpoint uses the global `Settings` Durable Object.
+Namespaced conversations use their agent's Settings object. Saving bumps the
+version for that scope.
 
 ```
 GET  /api/settings   → current settings
 PUT  /api/settings   → validate, bump version, return settings
 ```
 
-The panel is a demo surface: the token lives in `localStorage`. For shared
-deployments put Cloudflare Access in front (or add a session endpoint) instead of
-handing the shared bearer token to the browser.
+Work authenticates with a session cookie. The [browser access policy](src/browser-work-scope.ts)
+denies deployment settings and onboarding calls from those sessions. Use the
+operator API for deployment administration and keep its bearer token out of the browser.
 
 ## Deploy (Workers Builds, no local Docker)
 
-1. Connect the repo in **Workers & Pages**.
-2. **Settings → Builds**: root directory `.`, build command `bun install`, deploy command `npx wrangler deploy`.
-3. Secrets: `API_TOKEN`, and optionally `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_BOT_USER_ID`.
-4. Create the bucket: `bunx wrangler r2 bucket create cf-opencode-checkpoints`.
-5. Push to `main` — Cloudflare builds the image, publishes it, and rolls out the container.
-
-Non-production branches upload Worker code only (no image rollout). Use a staging Worker for image changes.
+1. Confirm the account, origin, R2 bucket, D1 database, email sender and both
+   container image digests in `wrangler.jsonc`. Use separate resources for staging.
+2. Review [tenancy cutover](docs/runbooks/tenancy-cutover.md) for legacy data.
+   Apply pending [migrations](migrations/) in order after recording a recovery point.
+   Strict Slack routing needs a valid team and channel binding.
+3. Set `API_TOKEN`, `VAULT_MASTER_KEY` and `BETTER_AUTH_SECRET` in the Worker
+   secret store. Configure [email verification](docs/runbook.md#verify-browser-sign-up)
+   and any enabled integrations.
+4. Run `bun run ci:local` and `bunx --no-install wrangler deploy --dry-run`.
+   Check the [release procedure](docs/runbook.md#deploy) before merging. The
+   production branch triggers Workers Builds. Container images ship through
+   a separate digest update.
+5. Verify [readiness](docs/runbook.md#health-checks) and the intended workflow
+   on the deployed revision. Retain the previous Worker version and image pair for rollback.
 
 ## Local development
 

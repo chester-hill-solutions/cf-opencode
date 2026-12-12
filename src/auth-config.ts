@@ -17,6 +17,8 @@ export type AuthConfigEnv = {
   SLACK_CLIENT_ID?: string
   SLACK_REDIRECT_URI?: string
   SIGNUP_ENABLED?: string
+  EMAIL?: unknown
+  EMAIL_FROM?: string
   TENANCY?: unknown
   BETTER_AUTH_SECRET?: string
   APP_ORIGIN?: string
@@ -26,23 +28,29 @@ export type AuthConfigEnv = {
 export interface AuthConfig {
   /** Slack sign-in has both a client id and a redirect URI. */
   slack: boolean
-  /** Sign-up is open unless the deployment turned it off. */
+  /** Registration requires a configured verification sender. */
   signup: boolean
+}
+
+export function signupEnabled(env: Pick<AuthConfigEnv, "EMAIL" | "EMAIL_FROM" | "SIGNUP_ENABLED">, sender = env.EMAIL): boolean {
+  return env.SIGNUP_ENABLED !== "false" && Boolean(sender && env.EMAIL_FROM?.trim())
+}
+
+export function authConfigured(env: AuthConfigEnv): boolean {
+  if (!env.TENANCY || !env.APP_ORIGIN || !env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32) return false
+  try {
+    trustedAuthOrigins(env)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Non-secret configuration answer; presence only, never the values. */
 export function authConfig(env: AuthConfigEnv): AuthConfig {
-  let authReady = Boolean(env.TENANCY && env.APP_ORIGIN && env.BETTER_AUTH_SECRET && env.BETTER_AUTH_SECRET.length >= 32)
-  if (authReady) {
-    try {
-      trustedAuthOrigins(env)
-    } catch {
-      authReady = false
-    }
-  }
   return {
     slack: Boolean(env.SLACK_CLIENT_ID?.trim() && env.SLACK_REDIRECT_URI?.trim()),
-    signup: env.SIGNUP_ENABLED !== "false" && authReady,
+    signup: signupEnabled(env) && authConfigured(env),
   }
 }
 

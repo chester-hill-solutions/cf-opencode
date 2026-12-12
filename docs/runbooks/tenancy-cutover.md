@@ -1,6 +1,11 @@
 # R1-5 tenancy cutover runbook
 
-Status: **prepared, not executed**. The [roadmap](../roadmap.md) owns scheduling
+**Legacy deployments only.** The [December 12 deployment check](../evidence/production-readiness-2026-12-12.md)
+found strict mode active. It did not establish a historical backfill receipt.
+Do not reopen the migration window on an already strict deployment as part
+of a routine release.
+
+The [roadmap](../roadmap.md) owns scheduling
 and the G1 gate. This runbook moves one deployment from the pre-tenancy scope to
 the default agent and then turns strict tenancy on. It is a one-time, reversible
 procedure for the default tenant/agent mapping only.
@@ -22,9 +27,8 @@ procedure for the default tenant/agent mapping only.
 | Conversation DO state under legacy keys | **Not migrated.** A bound channel now addresses a namespaced conversation, so an old thread starts a fresh DO with no history. The legacy DO is retained for rollback. |
 | R2 checkpoint prefixes `workspaces/<uuid>/` | **Not migrated.** Out of scope for this cut; checkpoint keys are per conversation and legacy conversations are not re-addressed. |
 
-Rollback is a configuration flip, not a data deletion: the legacy scope is never
-modified, so a rollback loses only the target scope's later writes, which
-legacy mode does not read.
+Backfill leaves the legacy scope intact. Changing the mode alone keeps
+bound channels on the target scope. See [rollback](#5-rollback).
 
 ## 1. Provision bindings and identity
 
@@ -84,12 +88,13 @@ window it opened.
 
 ```sh
 grep -n '"TENANCY_MODE"' wrangler.jsonc   # "legacy" for the window
-cf deploy
-curl -sS -f "$DEPLOYMENT_URL/api/health" >/dev/null && echo healthy
+# Wait for Workers Builds to deploy the reviewed configuration change.
+curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+  jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
-What this proves: the backfill and the section 3 end-to-end check run against
-one known mode, and section 5 can return to exactly this state.
+Check the serving version's `TENANCY_MODE` in Workers Builds before proceeding.
+The readiness response checks dependencies and does not report the active mode.
 
 ### Quiesce
 
@@ -202,8 +207,9 @@ invalid or unavailable binding into a closed refusal instead of a fallback.
 
 ```sh
 grep -n '"TENANCY_MODE"' wrangler.jsonc    # must be "strict"
-cf deploy
-curl -sS -f "$DEPLOYMENT_URL/api/health" >/dev/null && echo healthy
+# Wait for Workers Builds to deploy the reviewed configuration change.
+curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+  jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
 Then exercise one bound channel in Slack (a mention in a bound channel starts a
@@ -214,12 +220,15 @@ an unbound channel fails closed with no fallback. Watch the Worker log for
 
 ## 5. Rollback
 
-Rollback is one variable and one deploy. It never deletes data.
+Changing the mode affects unbound channels. Existing channel bindings
+continue to route to their agents. Inventory and reconcile those bindings
+before treating legacy settings as authoritative.
 
 ```sh
 # Set TENANCY_MODE to "legacy" in wrangler.jsonc, then:
-cf deploy
-curl -sS -f "$DEPLOYMENT_URL/api/health" >/dev/null && echo healthy
+# Wait for Workers Builds to deploy the reviewed configuration change.
+curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+  jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
 Then repeat the Slack check: a thread in a previously working channel answers
@@ -229,8 +238,8 @@ scope, which the backfill never modified. The Worker log shows
 
 Rollback consequences, stated up front:
 
-- Writes made to the target scope while strict mode was on stay in the target DO;
-  legacy mode does not read them. The legacy scope is authoritative again.
+- Writes made to the target scope stay in the target DO. Bound channels keep
+  using that scope. Unbound channels do not receive its later writes.
 - Do not delete the target DO, the copied seed or the legacy objects. A retry
   after a fix is safe: identical entries are a no-op and differing entries refuse.
 - If the backfill was interrupted, read the last report, fix the named failure,

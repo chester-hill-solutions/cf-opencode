@@ -1,3 +1,4 @@
+import { isBranchConversation } from "../conversation-key"
 import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_ADMISSION_PATH, HARNESS_FEEDBACK_DEFER_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "../harness-feedback-contract"
 import { currentFeedbackApproval, type FeedbackApproval, type FeedbackIssue, type FeedbackLookup } from "../harness-feedback-github"
 import { handleTicketIntake, isTicketIntakePath } from "./ticket-intake-work"
@@ -55,6 +56,9 @@ export function isIssueWorkPath(path: string): boolean {
 export function handleIssueWork(request: Request, ports: VerificationPorts): Promise<Response> {
   const path = new URL(request.url).pathname
   if (isTicketIntakePath(path)) return handleTicketIntake(request, ports)
+  if (isAgentToolPath(path) && isBranchConversation(ports.key)) {
+    return Promise.resolve(Response.json({ error: "branch_agent_tools_disabled" }, { status: 403 }))
+  }
   if (isAgentToolPath(path)) return ports.agent ? handleAgentTool(request, path, ports.agent) : Promise.resolve(new Response(null, { status: 503 }))
   return handleHarnessFeedbackWork(request, ports)
 }

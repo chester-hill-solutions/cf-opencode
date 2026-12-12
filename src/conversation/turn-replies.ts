@@ -1,3 +1,4 @@
+import { branchReceipt } from "./branch-receipt"
 import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
 import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
@@ -192,6 +193,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   const directRoutes: Record<string, () => Promise<Response>> = {
     [SLACK_ENGAGEMENT_PATH]: async () => new Response(null, { status: (await store.get()).slackEngaged ? 204 : 404 }),
     "/questions": () => control.questions(),
+    "/branch-receipt": async () => Response.json(branchReceipt(await store.get())),
   }
   const directRoute = directRoutes[pathname]
   if (directRoute) return directRoute()

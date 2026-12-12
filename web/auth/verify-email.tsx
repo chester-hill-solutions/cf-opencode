@@ -4,7 +4,7 @@
  * Neutral copy: the page never says whether an address exists. The one-time
  * token is read from the query, dropped from the address bar, and spent once.
  */
-import { useEffect, useReducer } from "react"
+import { useEffect, useReducer, useState } from "react"
 import { Alert, AlertDescription, AlertTitle, Button, LinkButton, Status } from "@aboiteau/ui"
 import { verifyEmail } from "../shared/session"
 
@@ -80,7 +80,7 @@ export function VerifyEmailView({
           )}
         </div>
         <div className="setup-actions">
-          {state.phase === "done" && <LinkButton href="/workspace/">Continue to Aboiteau</LinkButton>}
+          {state.phase === "done" && <LinkButton href="/onboarding/">Continue to Aboiteau</LinkButton>}
           {state.phase === "error" && (
             <>
               {onRetry && (
@@ -105,7 +105,7 @@ export function VerifyEmailView({
 /** Connected page: reads the token once and removes it from the address bar. */
 export function VerifyEmailPage() {
   const [state, dispatch] = useReducer(reduceVerify, initialVerifyState)
-  const token = new URLSearchParams(window.location.search).get("token") ?? ""
+  const [token] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "")
   /**
    * @effect Verify the link token once and drop it from the address bar.
    * @effect-deps token

@@ -20,6 +20,7 @@ import { AuthConfigError, withSecureAuthDefaults } from "@chester-hill-solutions
 import { drizzleAdapter } from "@chester-hill-solutions/auth-d1/drizzle-adapter"
 import { authSchema } from "@chester-hill-solutions/auth-d1/schema"
 import { localDevelopmentOrigin, trustedAuthOrigins } from "./auth-origins"
+import { signupEnabled } from "./auth-config"
 import type { Env } from "./env"
 import { emailSender, passwordResetEmail, verificationEmail, type EmailSender } from "./email"
 import { logEvent } from "./log"
@@ -131,8 +132,9 @@ export function isTrustedAuthOrigin(
 /** Delivery and token policy for the verification and reset flows. */
 function emailOptions(
   env: AuthEnv,
-  sender: EmailSender,
+  override?: EmailSender,
 ): Pick<BetterAuthOptions, "emailAndPassword" | "emailVerification"> {
+  const sender = override ?? emailSender(env)
   return {
     emailAndPassword: {
       enabled: true,
@@ -146,7 +148,7 @@ function emailOptions(
       // A reset is the recovery path: it must not leave old sessions alive.
       revokeSessionsOnPasswordReset: true,
       resetPasswordTokenExpiresIn: RESET_PASSWORD_TOKEN_SECONDS,
-      ...(env.SIGNUP_ENABLED === "false" ? { disableSignUp: true } : {}),
+      disableSignUp: !signupEnabled(env, override),
       sendResetPassword: async ({ user, token }) => {
         try {
           await sender.send(passwordResetEmail(env, { to: user.email, token, name: user.name ?? undefined }))
@@ -229,7 +231,6 @@ export function createAuth(env: AuthEnv, hooks: AuthHooks = {}) {
   }
   const development = localDevelopmentOrigin(env.APP_ORIGIN)
   const trustedOrigins = trustedAuthOrigins(env)
-  const sender = hooks.emailSender ?? emailSender(env)
   const hooksForDatabase = databaseHooks(hooks)
 
   // The structural TenancyDatabase is the subset the resolver needs; the
@@ -239,7 +240,7 @@ export function createAuth(env: AuthEnv, hooks: AuthHooks = {}) {
   const options: BetterAuthOptions = {
     appName: "Aboiteau",
     database: drizzleAdapter(db, { provider: "sqlite", schema: authSchema }),
-    ...emailOptions(env, sender),
+    ...emailOptions(env, hooks.emailSender),
     rateLimit: limiterOptions(env),
     session: {
       expiresIn: SESSION_IDLE_SECONDS,

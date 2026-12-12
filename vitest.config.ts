@@ -7,6 +7,7 @@ export default defineConfig({
       wrangler: { configPath: "./wrangler.test.jsonc" },
       miniflare: {
         bindings: {
+          WORKSPACE_PINNED_STARTS: "true",
           API_TOKEN: "test-token",
           PROVIDER_PROXY_API_KEY: "R1_7A_UPSTREAM_TEST_ONLY",
           GITHUB_REVIEW_WEBHOOK_KEY: "synthetic-github-review-webhook-key-32-bytes-minimum",

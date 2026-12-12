@@ -13,10 +13,12 @@ import {
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
 import { signOut, useSession, type SessionState } from "../shared/session"
-import { conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
+import { agentKeyPrefix, conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
 import { readWorkTurnLink } from "../../src/work-turn-link"
 import { loadOverview, type Conversation, type Overview } from "./data"
 import { dateTime } from "./work-data"
+import type { BranchReference } from "../../src/workspace-repository"
+import { pendingBranches, type BranchAttempt } from "./branch-recovery"
 import { WorkPanel } from "./work-panel"
 import { ClaimedWorkResults } from "./work-run-claimed-results"
 import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
@@ -30,7 +32,7 @@ type LoadEvent =
   | { type: "start" }
   | { type: "loaded"; data: Overview; at: number }
   | { type: "reset" }
-  | { type: "accepted"; key: string; at: number }
+  | { type: "accepted"; key: string; at: number; branch?: BranchReference }
 
 const initialLoadState: LoadState = { kind: "empty" }
 
@@ -47,14 +49,15 @@ function reduceLoad(state: LoadState, event: LoadEvent): LoadState {
       if (state.kind !== "loaded" || state.data.conversations.kind !== "ready") return state
       const previous = state.data.conversations
       const data = [
-        { key: event.key, lastSeenAt: event.at },
+        { ...previous.data.find(item => item.key === event.key), key: event.key, lastSeenAt: event.at,
+          ...(event.branch && { branch: event.branch }) },
         ...previous.data.filter((item) => item.key !== event.key),
       ]
       return { ...state, data: { ...state.data, conversations: { ...previous, data } } }
     }
   }
 }
-type Selection = { key: string; fresh: boolean; turnID?: string }
+type Selection = { key: string; fresh: boolean; turnID?: string; focusPrompt?: boolean }
 type Recovery = { scope: string | null; entries: WorkSubmission[] }
 const emptyRecovery: Recovery = { scope: null, entries: [] }
 const money = (amount: number) =>
@@ -65,9 +68,34 @@ const money = (amount: number) =>
     maximumFractionDigits: 4,
   }).format(amount)
 
-function restoredSelection(entries: WorkSubmission[]): Selection | null {
+function newConversation(agent: AgentRef) {
+  return conversationKey(agent, `work-${crypto.randomUUID()}`)
+}
+
+// A signed-in account may have changed agents since a request was recorded.
+// Keep the previous agent's receipts on disk without surfacing them in this view.
+function agentSubmissions(entries: WorkSubmission[], agent: AgentRef) {
+  const prefix = agentKeyPrefix(agent)
+  return entries.filter(entry => entry.conversation.startsWith(prefix))
+}
+
+function foreignLink(agent: AgentRef) {
   const link = readWorkTurnLink(window.location.search)
+  return link && !link.conversation.startsWith(agentKeyPrefix(agent))
+}
+
+/** Consume the one-shot onboarding intent only after a verified overview read. */
+function restoredSelection(entries: WorkSubmission[], agent: AgentRef): Selection | null {
+  const url = new URL(window.location.href)
+  const fresh = url.searchParams.getAll("new")
+  const link = readWorkTurnLink(url.search)
+  if (fresh.length) {
+    url.searchParams.delete("new")
+    window.history.replaceState(window.history.state, "", url)
+  }
+  if (foreignLink(agent)) return null
   if (link) return { key: link.conversation, fresh: false, turnID: link.turnID }
+  if (fresh.length === 1 && fresh[0] === "1") return { key: newConversation(agent), fresh: true, focusPrompt: true }
   const entry = entries.find(value => value.kind !== "receipt") ?? entries[0]
   return entry ? { key: entry.conversation, fresh: true } : null
 }
@@ -143,8 +171,8 @@ function UsageSection({ data }: { data: Overview }) {
         <div>
           <h2 id="usage-heading">Today’s reported usage</h2>
         </div>
-        <LinkButton href="/settings/#model-runtime" variant="outline">
-          Manage limits
+        <LinkButton href="/settings/#permissions" variant="outline">
+          Review limits
         </LinkButton>
       </div>
       {data.usage.kind === "error" ? (
@@ -232,7 +260,7 @@ function ConversationList({
       </div>
     )
   }
-  const matches = (item: Conversation) => item.key.toLowerCase().includes(filter.toLowerCase())
+  const matches = (item: Conversation) => [item.key, item.branch?.workingBranch].some(value => value?.toLowerCase().includes(filter.toLowerCase()))
   return (
     <>
       <Field className="conversation-filter">
@@ -242,22 +270,23 @@ function ConversationList({
           type="search"
           value={filter}
           onChange={(event) => onFilter(event.target.value)}
-          placeholder="Filter by conversation key"
+          placeholder="Filter by key or branch"
         />
       </Field>
       <ul className="conversation-list">
         {conversations.filter(matches).map((item) => (
           <li key={item.key}>
             <div>
-              <strong>{item.key}</strong>
+              <strong>{item.branch?.workingBranch ?? item.key}</strong>
+              {item.branch && <span className="conversation-key">{item.key}</span>}
               <span>Last API activity {dateTime(item.lastSeenAt)}</span>
             </div>
             <Button
               variant="outline"
               onPress={(event) => onOpen(item.key, false, pressTarget(event))}
-              aria-label={`Open conversation ${item.key}`}
+              aria-label={item.branch ? "Resume branch " + item.branch.workingBranch : `Open conversation ${item.key}`}
             >
-              Open
+              {item.branch ? "Resume branch" : "Open"}
             </Button>
           </li>
         ))}
@@ -325,22 +354,13 @@ function agentForSession(session: SessionState): AgentRef | undefined {
   return validAgentRef(agent) ? agent : undefined
 }
 
-function openNewSessionConversation(session: SessionState, target: Element, open: (key: string, fresh: boolean, target: Element) => void) {
-  const agent = agentForSession(session)
-  if (agent) open(conversationKey(agent, `work-${crypto.randomUUID()}`), true, target)
-}
-
-export function WorkspaceApp() {
-  const { refresh, ...session } = useSession()
-  const userID = session.status === "signed-in" ? session.session.user.id : ""
+function useWorkspaceOverview(userID: string, agent: AgentRef) {
   const [state, dispatchLoad] = useReducer(reduceLoad, initialLoadState)
   const [refreshing, setRefreshing] = useState(false)
   const [selection, select] = useState<Selection | null>(null)
   const [recovery, setRecovery] = useState<Recovery>(emptyRecovery)
-  const [filter, setFilter] = useState("")
   const request = useRef<AbortController | null>(null)
-  const opener = useRef<HTMLElement | null>(null)
-  const restoredScope = useRef<string | null>(null)
+  const restoredScope = useRef<string | null | undefined>(undefined)
   // The last successful overview survives a refresh so the connection row does
   // not collapse back into its loading state while the next request is in flight.
   const lastLoaded = useRef<{ data: Overview; at: number } | null>(null)
@@ -348,15 +368,7 @@ export function WorkspaceApp() {
   const latest = state.kind === "loaded" ? { data: state.data, at: state.at } : lastLoaded.current
   const data = latest?.data ?? null
   const checkedAt = latest?.at ?? null
-  const conversations = data?.conversations.kind === "ready" ? data.conversations.data : null
-  const bothFailed = data?.conversations.kind === "error" && data?.usage.kind === "error"
-  const authFailed = !!data && [data.conversations, data.usage].some(
-    resource => resource.kind === "error" && rejectedToken(resource.message)
-  )
-  const connected = !!data && !authFailed
-
   const load = useCallback(async () => {
-    if (!userID) return
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
@@ -370,152 +382,132 @@ export function WorkspaceApp() {
       lastLoaded.current = { data: next, at }
       dispatchLoad({ type: "loaded", data: next, at })
       if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
-      const entries = readWorkSubmissions(scope)
+      const entries = agentSubmissions(readWorkSubmissions(scope), agent)
       setRecovery({ scope, entries })
       if (restoredScope.current !== scope) {
         restoredScope.current = scope
-        select(current => current ?? restoredSelection(entries))
+        const initial = restoredSelection(entries, agent)
+        select(current => current ?? initial)
       }
     } finally {
       if (request.current === controller) setRefreshing(false)
     }
-  }, [userID])
+  }, [userID, agent])
 
-  function recordAccepted(key: string) {
-    dispatchLoad({ type: "accepted", key, at: Date.now() })
+  /**
+   * @effect Load only the current agent's overview and local recovery entries.
+   * @effect-deps load
+   * @effect-side-effects Abort work when signing out or switching sessions.
+   * @effect-why-not-loader The session is resolved by the browser.
+   */
+  useEffect(() => {
+    void load()
+    return () => request.current?.abort()
+  }, [load])
+  return { data, checkedAt, pending, load, selection, select, recovery, setRecovery, dispatchLoad }
+}
+
+function BranchRecovery({ attempts, conversations, open, active }: {
+  active: boolean
+  attempts: BranchAttempt[]; conversations: Conversation[] | null
+  open(key: string, fresh: boolean, target: Element): void
+}) {
+  if (active) return null
+  return attempts.filter(entry => !conversations?.some(row => row.key === entry.conversation && row.branch)).map(entry =>
+    <Button variant="outline" key={entry.conversation} onPress={event => open(entry.conversation, false, pressTarget(event))}>
+      Resume branch {entry.selection.workingBranch}
+    </Button>)
+}
+
+function SignedInWorkspace({ agent, userID, email, disconnect }: {
+  agent: AgentRef; userID: string; email: string; disconnect(): void
+}) {
+  const { data, checkedAt, pending, load, selection, select, recovery, setRecovery, dispatchLoad } = useWorkspaceOverview(userID, agent)
+  const [filter, setFilter] = useState("")
+  const opener = useRef<HTMLElement | null>(null)
+  function recordAccepted(key: string, branch?: BranchReference) {
+    dispatchLoad({ type: "accepted", key, at: Date.now(), branch })
   }
 
   function openConversation(key: string, fresh: boolean, target: Element) {
+    if (selection && selection.key !== key && !window.confirm("Close the current conversation? Unsaved edits will be lost.")) return
     opener.current = target instanceof HTMLElement ? target : null
     select({ key, fresh })
   }
 
   const startConversation = (target: Element) =>
-    openNewSessionConversation(session, target, openConversation)
+    openConversation(newConversation(agent), true, target)
 
   function closeConversation() {
     select(null)
     opener.current?.focus()
   }
 
-  function disconnect() {
-    request.current?.abort()
-    lastLoaded.current = null
-    setRefreshing(false)
-    dispatchLoad({ type: "reset" })
-    restoredScope.current = null
-    setRecovery(emptyRecovery)
-    select(null)
-    void signOut().catch(() => refresh(true))
-  }
-
   const recoveryScope = recovery.scope
   function recordSubmissions(entries: WorkSubmission[]) {
-    setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
+    setRecovery(current => current.scope === recoveryScope ? { ...current, entries: agentSubmissions(entries, agent) } : current)
   }
 
-  /**
-   * @effect Load the overview once the server says this browser has a session.
-   * @effect-deps load, session.status
-   * @effect-side-effects Abort the overview request on unmount or sign-out.
-   * @effect-why-not-loader The session arrives asynchronously from /api/session.
-   */
-  useEffect(() => {
-    if (session.status === "signed-in") {
-      void load()
-    } else {
-      lastLoaded.current = null
-      dispatchLoad({ type: "reset" })
-      setRecovery(emptyRecovery)
-      select(null)
-    }
-    return () => request.current?.abort()
-  }, [load, session.status])
-
+  if (!data) return <Status role="status" tone="busy">Loading your workspace…</Status>
+  const conversations = data.conversations.kind === "ready" ? data.conversations.data : null
+  const attempts = pendingBranches(recoveryScope, agentKeyPrefix(agent))
+  const bothFailed = data.conversations.kind === "error" && data.usage.kind === "error"
   return (
     <>
-      <SiteHeader page="workspace" />
-      <main id="main" className="content-layout">
-        <div className="page-heading">
-          <h1>Workspace</h1>
-          <p className="lead">
-            Start agent work, return to a conversation, and review its replies.
-          </p>
+      <ConnectedRow data={data} email={email} pending={pending} checkedAt={checkedAt} onRefresh={() => void load()} onSignOut={disconnect} />
+      {foreignLink(agent) && <p role="alert">This turn belongs to another workspace. Sign in with the account that received the link.</p>}
+      {!bothFailed && (
+        <div className="work-actions">
+          <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
+          <BranchRecovery active={Boolean(selection)} attempts={attempts} conversations={conversations} open={openConversation} />
+          <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
         </div>
-        {session.status !== "signed-in" ? (
-          <AuthForm />
-        ) : connected && data ? (
-          <ConnectedRow
-            data={data}
-            email={session.session.user.email}
-            pending={pending}
-            checkedAt={checkedAt}
-            onRefresh={() => void load()}
-            onSignOut={disconnect}
-          />
-        ) : (
-          <section className="settings-section token-section" aria-labelledby="workspace-connect">
-            <div className="section-heading">
-              <div>
-                <h2 id="workspace-connect">Workspace</h2>
-                <p>
-                  {pending
-                    ? "Loading your workspace…"
-                    : authFailed
-                      ? "Your session expired. Sign in again."
-                      : "Preparing your workspace…"}
-                </p>
-              </div>
-            </div>
-            {!pending && (
-              <div className="setup-actions">
-                <Button variant="outline" onPress={() => void load()}>
-                  Try again
-                </Button>
-              </div>
-            )}
-          </section>
-        )}
-        {connected && data && !bothFailed && (
-          <div className="work-actions">
-            <Button onPress={(event) => startConversation(pressTarget(event))}>
-              New conversation
-            </Button>
-            <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
-          </div>
-        )}
-        {selection && (
-          <WorkPanel
-            key={selection.key}
-            token=""
-            conversation={selection.key}
-            fresh={selection.fresh} initialTurnID={selection.turnID}
-              recoveryScope={recoveryScope}
-              submission={recovery.entries.find(entry => entry.conversation === selection.key)}
-              onSubmissions={recordSubmissions}
-            onAccepted={recordAccepted}
-            onClose={closeConversation}
-          />
-        )}
-        {connected && data && (
-          <>
-            <ConversationsSection
-              data={data}
-              conversations={conversations}
-              filter={filter}
-              onFilter={setFilter}
-              onOpen={openConversation}
-              onCreate={startConversation}
-            />
-            <UsageSection data={data} />
-          </>
-        )}
-        {!connected && !pending && (
-          <p className="connection-note">
-            New here? <a href="/onboarding/">Connect a provider →</a>
-          </p>
-        )}
-      </main>
+      )}
+      {selection && (
+        <WorkPanel key={selection.key} token="" conversation={selection.key} fresh={selection.fresh}
+          branch={{ onSaved: recordAccepted, listed: conversations?.find(item => item.key === selection.key)?.branch,
+            attempt: attempts.find(item => item.conversation === selection.key) }}
+          focusPrompt={selection.focusPrompt} initialTurnID={selection.turnID} recoveryScope={recoveryScope}
+          submission={recovery.entries.find(entry => entry.conversation === selection.key)}
+          onSubmissions={recordSubmissions} onAccepted={recordAccepted} onClose={closeConversation} />
+      )}
+      <ConversationsSection data={data} conversations={conversations} filter={filter} onFilter={setFilter}
+        onOpen={openConversation} onCreate={startConversation} />
+      <UsageSection data={data} />
     </>
   )
+}
+
+function WorkspaceSession() {
+  const session = useSession()
+  if (session.status === "loading") return <Status role="status" tone="busy">Checking your account…</Status>
+  if (session.status === "signed-out") return <>
+    <AuthForm />
+    <p className="connection-note">New here? <a href="/onboarding/">Set up your workspace →</a></p>
+  </>
+  const agent = agentForSession(session)
+  if (session.status === "error" || !agent) return <>
+    <Alert role="alert" variant="destructive">
+      <AlertTitle>Workspace access unavailable</AlertTitle>
+      <AlertDescription>{session.status === "error" ? session.message
+        : "Sign in again or ask your operator to check your agent access."}</AlertDescription>
+      <Button variant="outline" onPress={() => void session.refresh(true)}>Try again</Button>
+    </Alert>
+    <ClaimedWorkResults />
+  </>
+  return <SignedInWorkspace key={agentKeyPrefix(agent) + session.session.session.id} agent={agent} userID={session.session.user.id}
+    email={session.session.user.email} disconnect={() => void signOut().catch(() => session.refresh(true))} />
+}
+
+export function WorkspaceApp() {
+  return <>
+    <SiteHeader page="workspace" />
+    <main id="main" className="content-layout">
+      <div className="page-heading">
+        <h1>Workspace</h1>
+        <p className="lead">Start agent work, return to a conversation, and review its replies.</p>
+      </div>
+      <WorkspaceSession />
+    </main>
+  </>
 }

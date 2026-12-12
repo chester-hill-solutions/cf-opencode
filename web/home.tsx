@@ -166,9 +166,9 @@ export function MarketingPage() {
 
         <section className="control-section" aria-labelledby="control-title">
           <div>
-            <h2 id="control-title" className="text-balance">Set the rules for each deployment</h2>
+            <h2 id="control-title" className="text-balance">Review your agent’s settings</h2>
             <p>
-              Decide how much independence the agent should have before you hand off a task.
+              Choose your defaults and check what the agent can do before you hand off a task.
             </p>
             <LinkButton href="/settings/" variant="outline">
               Explore settings <span aria-hidden="true">→</span>
@@ -177,14 +177,14 @@ export function MarketingPage() {
           <dl className="control-list">
             <div data-accent="ultramarine">
               <dt>Choose the model</dt>
-              <dd>Connect your provider account and select a model.</dd>
+              <dd>Pick a model from the catalogue or keep your current one.</dd>
             </div>
             <div data-accent="vermilion">
-              <dt>Decide what needs approval</dt>
-              <dd>Set which shell commands run, ask for approval, or are blocked.</dd>
+              <dt>Review command rules</dt>
+              <dd>Check which shell commands run, ask for approval, or are blocked.</dd>
             </div>
             <div data-accent="yellow">
-              <dt>Set a daily budget for new work</dt>
+              <dt>Check your daily budget</dt>
               <dd>The budget governs new turns. A running turn can exceed it.</dd>
             </div>
             <div data-accent="pink">
@@ -195,10 +195,10 @@ export function MarketingPage() {
         </section>
 
         <section className="marketing-section marketing-start" aria-labelledby="start-title">
-          <h2 id="start-title" className="text-balance">Set up your deployment</h2>
+          <h2 id="start-title" className="text-balance">Set up your workspace</h2>
           <p>
-            Already deployed? Connect a model provider, then open Work. Connect GitHub to work with
-            private repositories.
+            Sign in, choose a starting point and open a conversation. Your agent starts work when you
+            send the first request.
           </p>
           <LinkButton href="/onboarding/" size="touch">
             Get started <span aria-hidden="true">→</span>

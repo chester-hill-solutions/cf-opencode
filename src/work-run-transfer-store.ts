@@ -1,6 +1,6 @@
 /** Durable, recipient-bound offers for transferring a completed Work run. */
 
-import { WORK_RUN_TRANSFER_REPLY_LIMIT, type WorkRunTransferListItem, type WorkRunTransferRecord } from "./work-run-transfer"
+import { WORK_RUN_TRANSFER_REPLY_LIMIT, type WorkRunTransferListItem, type WorkRunTransferRecord, type WorkRunTransferSnapshot } from "./work-run-transfer"
 import type { TenancyDatabase } from "./tenancy"
 
 interface TransferRow {
@@ -123,7 +123,8 @@ export class WorkRunTransferStore {
 
   /**
    * Claim atomically only for a verified account that owns the supplied tenant
-   * and agent. A retry by the same account and tenant returns its accepted row.
+   * and agent. Match the exact snapshot verified before the write so a changed
+   * reply cannot consume the offer. Concurrent retries return the accepted row.
    */
   async claim(input: {
     id: string
@@ -133,13 +134,15 @@ export class WorkRunTransferStore {
     tenantID: string
     agentID: string
     email: string
+    snapshot: WorkRunTransferSnapshot
   }): Promise<WorkRunTransferRecord | undefined> {
     const normalizedEmail = normalizeEmailASCII(input.email)
     await this.db.prepare(
       `UPDATE work_run_transfers
        SET claimed_at = ?2, claimed_tenant_id = ?5, claimed_user_id = ?4
        WHERE id = ?1 AND claimed_at IS NULL AND expires_at > ?2
-         AND reply IS NOT NULL AND recipient_sha256 = ?3
+         AND recipient_sha256 = ?3 AND reply = ?8 AND source_reply_sha256 = ?9
+         AND source_turn_id = ?10 AND source_finished_at = ?11
          AND EXISTS (
            SELECT 1 FROM "user" u
            WHERE u.id = ?4 AND u.email_verified = 1
@@ -161,6 +164,10 @@ export class WorkRunTransferStore {
       input.tenantID,
       input.agentID,
       normalizedEmail,
+      input.snapshot.reply,
+      input.snapshot.source.replySHA256,
+      input.snapshot.source.turnID,
+      input.snapshot.source.finishedAt,
     ).run()
 
     const row = fromRow(await this.db.prepare(

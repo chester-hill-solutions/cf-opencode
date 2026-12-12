@@ -2,13 +2,15 @@
 
 > Operational reference. Gate status and sequencing live in [the canonical plan](roadmap.md); this file covers deploy, recovery, rollback and onboarding procedures.
 
-Operational notes for the current single-tenant harness.
+Operational notes for the Cloudflare deployment with strict tenant routing.
 
 ## Deploy
 
-After deploying an image change, long-lived Durable Objects and their containers
-keep the code and image they were created with. Current conversations must be
-recycled before they pick up new container routes:
+Before release, record the serving Worker version, paired image digests and
+database recovery point. Check the [gate ledger](roadmap.md#current-gate-ledger)
+for the intended audience. Use trusted repositories while G1 remains open.
+After an image change, recycle idle conversations that still run the old
+container before using new container routes.
 
 ```sh
 curl -X POST https://<worker>/api/conversations/<key>/recycle \
@@ -122,6 +124,7 @@ Secrets:
 ```sh
 cf workers secrets update cf-opencode --name API_TOKEN --text "$VALUE" --type secret_text
 cf workers secrets update cf-opencode --name VAULT_MASTER_KEY --text "$VALUE" --type secret_text  # 64 hex
+cf workers secrets update cf-opencode --name BETTER_AUTH_SECRET --text "$VALUE" --type secret_text  # independent, at least 32 characters
 cf workers secrets update cf-opencode --name GITHUB_CLIENT_ID --text "$VALUE" --type secret_text
 cf workers secrets update cf-opencode --name GITHUB_CLIENT_SECRET --text "$VALUE" --type secret_text
 # optional: SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN, SLACK_BOT_USER_ID
@@ -129,8 +132,9 @@ cf workers secrets update cf-opencode --name GITHUB_CLIENT_SECRET --text "$VALUE
 
 Secrets survive a Workers Builds deploy, so setting them once is enough.
 
-The local API token is kept in the gitignored `.dev.vars` at the repo root (0600). Treat it as a shared
-admin credential until onboarding grows real users.
+Keep the local API token in the gitignored `.dev.vars` at the repo root (0600).
+The deployment bearer is an operator credential. Browser sessions only
+authorize the [allowed Work operations](../src/browser-work-scope.ts).
 
 `VAULT_MASTER_KEY` is required for persistence: without it, workspace checkpoints and account seeds are
 refused rather than written to R2 in plaintext, and `/api/health` returns 503. Set
@@ -151,19 +155,35 @@ superseded; each carries a later commit's image. A repin for a commit that chang
 
 ## Health checks
 
+Use `/health` for liveness. For release readiness, use the operator endpoint
+with the intended deployment origin and its operator token. Check the identity
+result explicitly so an older Worker cannot pass this check by omitting it.
+
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' https://<worker>/            # UI
-curl -s https://<worker>/health                                       # "ok"
-curl -s -H "authorization: Bearer $TOKEN" https://<worker>/api/settings
-curl -s -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations/<key>
+curl -fsS "$DEPLOYMENT_URL/health"
+curl -fsS "$DEPLOYMENT_URL/api/auth/config" | jq .
+curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+  jq -e '.ok == true and .checks.identity.ok == true'
 ```
+
+HTTP 503 means a required check failed. Inspect the response without `-f` for
+the failing check. Verify storage access, the vault configuration and the
+Settings binding. For `identity`, confirm the `TENANCY` binding, pending D1
+migrations and account configuration. The probe validates routing columns
+and, for deployments configured for accounts, the identity and result-transfer
+columns using `LIMIT 0`. It starts no container. Missing D1 in strict mode
+blocks Slack routing. Keep strict mode enabled while repairing the binding.
+
+Compare the reported signup state with the intended policy. When enabled,
+verify [email delivery](#verify-browser-sign-up) and the
+[result claim](#offer-a-retained-work-result) using a controlled recipient.
+These require a separate end-to-end check. GitHub OAuth is optional.
 
 ### Who may use the agent
 
-Slack proves an event came from Slack. It does not decide whether the person behind
-it may spend this deployment's money and act on its repositories — and by default
-**any member of any channel the bot is invited to can start a turn**. Approval
-buttons already require channel membership (`slack-auth.ts`); messages had no check.
+Strict mode resolves an incoming Slack team and channel to an agent and
+checks that the tenant still owns the team. Within a bound channel, restrict
+who can start work explicitly. Approval buttons also require channel membership.
 
 Three opt-in allow-lists close that, each unset by default so existing deployments
 keep their behaviour:
@@ -285,13 +305,65 @@ host credentials, and excludes namespaced agents.
 ## Container smoke test
 
 ```sh
-bun run smoke:container                       # Docker (default)
+bun run smoke:container                       # Docker (linux/amd64)
+SMOKE_PLATFORM=linux/arm64 bun run smoke:container  # Native ARM64 Docker
 RUNTIME=container bun run smoke:container     # Apple container
 ```
 
-Builds the image and proves the control plane the Durable Object depends on: token enforcement,
-OpenCode configuration (including the credential denials), local S3, the OpenCode proxy, and
-workspace/state checkpoint and restore round-trips. It never calls a model provider, so it is safe in CI.
+This builds the image and checks token enforcement, OpenCode configuration
+and credential denials, local S3, the proxy and recovery from both archives.
+The agent also loads the terminal library, parser, SDKs and Python data tools
+with automatic package installation disabled. No model provider is called.
+
+The default image limit is 600,000,000 bytes. If a diagnostic uses a
+different `IMAGE_MAX_BYTES`, record the measured size and keep the release
+size check open. Native handoff qualification still requires Linux x86-64.
+Use a native runner for release checks even if a cross-build passes. The
+builder installs locked prebuilt dependencies for the target CPU without
+running package scripts. Execution still depends on the target runtime.
+
+### Test an upgrade and rollback
+
+Use two distinct, locally built evented images. The commands below use the
+previous revision as the source, then reverse the direction with a fresh
+fixture. Each run stops the source before restoring into a new container.
+
+```sh
+bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
+SOURCE_EVENTED=1 LEGACY_IMAGE=cf-opencode:previous EVENTED_IMAGE=cf-opencode:smoke \
+  bash scripts/smoke-evented-runtime.sh
+SOURCE_EVENTED=1 LEGACY_IMAGE=cf-opencode:smoke EVENTED_IMAGE=cf-opencode:previous \
+  bash scripts/smoke-evented-runtime.sh
+```
+
+Check for the same workspace ID, readable marker, session, synthetic
+credential and ordered event IDs and types. The restored runtime must
+append new events and replay them after a second restart. The probe uses
+an unroutable model to generate a recorded failure. Leave `SOURCE_EVENTED`
+unset only for the older stock CLI state migration probe.
+
+Linux CI compares the pull request base or previous main commit with the
+candidate when image inputs change. For a manual CI run, enter the full
+prior commit SHA in `transition_base`. These images come from source.
+Separately qualify the exact registry digests with any optional browser
+bridge present before a hosted rollout.
+
+### Verify a pinned repository restore
+
+For a pinned Git restore on a native Docker host, build the agent and
+checker for that host. Use temporary local tags and an unused evidence path.
+
+```sh
+docker build -t cf-opencode:local-recovery .
+docker build -f runtime/check/Dockerfile -t cf-opencode:local-checker .
+AGENT_IMAGE=cf-opencode:local-recovery CHECK_IMAGE=cf-opencode:local-checker \
+  bun --no-env-file scripts/smoke-composite-workspace.ts
+```
+
+The script reports the evidence directory. Confirm the restored commit,
+recorded base and offline setup receipts in `summary.json`. The separate
+`bun --no-env-file scripts/smoke-work-cli-recovery.ts` checks a synthetic
+approval and usage settlement across a local Worker restart.
 
 ## First turn (once the image exists)
 
@@ -330,7 +402,42 @@ reply means this literal-path permission check failed; stop and check the contai
 
 ## Onboarding
 
-First-run setup lives at `/onboarding/`. It connects a model provider, GitHub, and the workspace.
+### Set up a verified agent
+
+After email verification, choose **Continue to Aboiteau** to open
+`/onboarding/`. Keep the current model or choose a catalogue entry, then
+optionally supply a GitHub repository and base branch. Opening the new
+conversation leaves the request empty. Verify that no work was sent, that
+prior recovery links remain available, and that `/settings/` shows the saved
+defaults. Use `/settings/#permissions` to inspect operator-managed limits and
+rules. The catalogue at `GET /api/models` does not verify provider access.
+
+The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
+owner and agent in D1. `GET /api/agent/preferences` returns the editable
+defaults, read-only policy and a version. Send a same-origin, CSRF-protected
+`PUT` to the same route with exactly these fields.
+
+| Field | Value |
+|---|---|
+| `expectedVersion` | Version returned by the last read |
+| `workspaceRepo` | Empty string or credential-free `https://github.com/OWNER/REPO` |
+| `workspaceBranch` | Valid base branch such as `main`, retained even with no repository |
+| `model` | Current model or a catalogue reference |
+| `pollSeconds` | Whole number from 2 through 60 |
+| `streaming` | Boolean |
+
+A 400 indicates invalid input. For 403, check the session, CSRF header and
+verified owner binding. A 409 preserves the local draft. Copy any edits before
+**Discard edits and reload**, then review the latest version and reapply them.
+For 503, check D1, the agent's Settings object and any legacy repository,
+branch or model defaults. Invalid legacy URLs stay out of browser responses.
+Correct them in the affected agent's scope.
+
+### Configure provider and GitHub access
+
+Only the deployment operator can use `/api/onboarding/*` and `/api/settings`.
+Keep the bearer credential out of the browser. Browser preferences do not
+provision account credentials.
 
 Required secrets:
 
@@ -361,15 +468,15 @@ The route verifies the token against GitHub (`GET /user`), stores it and the log
 the vault — which also replaces a pre-v2 record that can no longer be decrypted — and never
 returns the token. It is an operator route: it needs the deployment bearer token.
 
-The wizard calls the running container's OpenCode API (`/api/integration`) for provider
-sign-in, so provider OAuth must complete while the onboarding container is warm. Completing
-the wizard snapshots the OpenCode config and credential database from
-`/var/lib/aboiteau/state` to R2 as `account/state.tar.gz`; new conversations seed that
-state before cloning, so onboarding is performed once. It is stored outside `/workspace`.
-
-Provider credentials and the GitHub token are stored in the Settings Durable Object through
-`@chester-hill-solutions/vault`, encrypted with `VAULT_MASTER_KEY`. They never appear in
-`GET /api/settings`.
+Use the operator proxy under `/api/onboarding/opencode/` for provider
+sign-in. Complete provider OAuth while the onboarding container is warm.
+Check `snapshot` in the response to `POST /api/onboarding/finish` before
+relying on an R2 seed. The snapshot contains OpenCode configuration and
+credentials from `/var/lib/aboiteau/state`. Strict mode writes the default
+agent's seed. Namespaced conversations use [their own agent's seed](../src/tenancy.ts)
+without falling back to the global archive. Verify provider access separately
+for the intended agent. Confirm GitHub connection status through the
+authenticated `GET /api/onboarding/status` after the OAuth redirect.
 
 ### Verify browser sign-up
 
@@ -417,18 +524,18 @@ the source turn ID, completion time and reply digest.
 
 ### Workspace default and GitHub access
 
-A new conversation starts in a general workspace. `WORKSPACE_REPO` and
-`WORKSPACE_BRANCH` are optional deployment defaults, and the Settings Durable
-Object stores the live pair, which overrides them. Leaving the repository empty
-is the normal shape for an agent that works across repositories: a checkout is
-selected per conversation, not pinned for the installation.
+A conversation without a repository binding uses the agent's default for a
+new checkout. A blank default starts a general workspace. Changing defaults
+does not rebind existing workspaces. `WORKSPACE_REPO` and `WORKSPACE_BRANCH`
+supply initial deployment defaults. The examples below update global Settings.
+Namespaced agents have separate Settings objects.
 
 ```sh
 # repo-free default (the usual choice for a team-wide agent)
 curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
   -H "content-type: application/json" -d '{"workspaceRepo":""}'
 
-# or pin a default repository for every new conversation
+# or set the global default for new conversations
 curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
   -H "content-type: application/json" \
   -d '{"workspaceRepo":"https://github.com/OWNER/REPO","workspaceBranch":"main"}'
@@ -440,6 +547,61 @@ clone as an HTTP header. It is never written into the checkout or `.git/config`,
 and the agent's own Git commands stay unauthenticated, so repository-controlled
 code cannot read it. Use the authorized publication operation below to push the
 bound working branch.
+
+### Prepare and recover a branch in Work
+
+**Release compatibility.** The initial paired images predate exact starting
+commits. Leave `WORKSPACE_PINNED_STARTS` unset until both image references
+point at a verified compatible build and older warm containers are drained.
+First run the [pinned restore check](#verify-a-pinned-repository-restore)
+against the candidate and verify a fresh checkout on an isolated deployment.
+Only then enable `WORKSPACE_PINNED_STARTS=true` in the Worker configuration.
+Until enabled, Work offers base-branch checkout, an explicit pin returns 422
+before storing a selection, and `/mcp/branches` stays unavailable even with
+grants configured. Never remove a pin to retry. Before rolling back, account
+for existing pinned conversations and keep a compatible image for their
+recovery.
+
+1. Sign in as the verified owner and open a fresh conversation. Choose
+   **Set up a branch**. The optional form loads this agent's defaults.
+   Another GitHub URL or base applies only here. Leave the form closed to
+   send a normal request.
+2. Keep the suggested working branch or choose a distinct name. For an exact
+   start, enter a full nonzero 40- or 64-character hexadecimal commit reachable
+   from the base. With no pin, the first checkout resolves the base branch.
+3. Choose **Save branch**. The selection is immutable for the conversation.
+   **Checkout pending** confirms that Work has the selection. Only an explicit
+   request starts checkout. Choose **Check saved branch** after checkout to see
+   the actual starting commit. Credentials, provider setup and publication are
+   separate operations.
+4. In another signed-in browser, search **Conversations** by working branch
+   or conversation key and choose **Resume branch**. Two conversations may
+   use the same name. Match the key, verify the repository, base and pin,
+   then decide whether to send. Inactive registry entries are pruned after
+   30 days. This retention applies to discovery, independently of backups.
+
+A successful browser `PUT /api/conversations/:key/workspace/repository`
+waits for the conversation binding and the scoped list entry. Alongside the
+key and activity timestamp, Work lists only the working branch name and
+binding ID. The operator list retains its original shape. Bearer repository
+selection and passive reads leave the registry unchanged.
+
+If the connection drops, keep the original tab open. Work records up to 20
+unconfirmed selections in session storage per account and agent. These
+survive a same-tab reload or navigation and disappear when the tab session
+ends or storage is cleared. The tab retains no prompt or credential in this
+record. If storage cannot accept another attempt, the form stops before PUT.
+
+- Choose **Check saved branch**, or close the panel and use **Resume branch**.
+  Work reads the original conversation. An exact match confirms the save.
+  If the selection or its list entry is missing, **Retry saving branch**
+  repeats only the original selection. It can repair a failed registry write.
+- A different binding, branch or pin blocks requests. Review the actual
+  selection. A 409 means the conversation cannot accept this selection.
+  Open a new conversation in another tab to keep the original draft available.
+- Check the agent binding and sign-in session for a 403. Until the selection
+  is confirmed, requests and Daily runs are unavailable. Daily runs stay
+  unavailable until checkout is verified.
 
 ### Publishing a bound branch
 
@@ -532,6 +694,14 @@ produces the same comment from both writers, then delete the Action in the same
 change as the cutover.
 
 ## Usage and budget
+
+For an agent-scoped daily limit, the operator API token can read or update
+`/api/tenants/{tenantID}/agents/{agentID}/budget`. Use `GET` to check the
+current amount. A `PUT` accepts only `{"dailyBudgetUSD": 5}` with a number
+from 0 through 100000. Zero disables enforcement. Verify both returned IDs.
+This changes reservation admission for the whole agent, including branch
+orders. It leaves existing runs and holds in place. Provider billing can
+exceed the admitted amount. See [branch setup](../integrations/harness/README.md).
 
 `GET /api/usage` returns measured actual spend (`costUSD`), active reservations
 (`reservedUSD`), their conservative sum (`admittedUSD`), tokens and the configured budget:
@@ -836,8 +1006,8 @@ and `capacity.rejected` counts refusals.
 
 Leases are refreshed on every request and on every turn poll, released on
 recycle/reset/delete and when a container fails to start, or they expire after
-10 minutes. Onboarding is exempt: it never takes a slot, so `/onboarding/` works
-even when every conversation is warm.
+10 minutes. The operator onboarding container is exempt from the lease cap.
+Browser setup uses the agent’s Settings object and needs no container.
 
 Containers stay warm for `IDLE_CLOSE_SECONDS` after a conversation goes quiet
 (production: 300 s; code default: 30 s), so quick follow-up turns skip the cold
@@ -948,11 +1118,11 @@ cannot be exported over OTLP.
 | Slack `401 invalid signature` | Wrong signing secret, or a proxy rewriting the body | Re-check the secret and request URL |
 | `202 queued` repeatedly, then an SSE `error` | Container capacity or a broken image | Check `queue.failed`, container logs |
 | `error: workspace checkpoint failed` | R2/tar failure | Check R2 binding and disk; the turn is not durable |
-| SSE `error` with `Model unavailable: <ref>` | Provider has no credential for that model | Connect the provider in `/onboarding/`, or change the model |
+| SSE `error` with `Model unavailable: <ref>` | Provider has no credential for that model | Ask the operator to check credentials for the agent, or choose another model in `/settings/` |
 | SSE `error` with `Insufficient account funds` (402) | Provider account out of credit | Top up the provider account; turns keep failing until then |
 | A turn ends with no reply and no error | Should not happen: failed steps now carry their error | Check `lastTurnError` and `GET /api/conversations/:key/debug/messages` |
 | `VAULT_MASTER_KEY is not configured` | Missing secret | `wrangler secret put VAULT_MASTER_KEY` (64 hex chars) |
-| `Stored secret uses the pre-v2 ciphertext format` | The record predates the current vault format | Reconnect the account in `/onboarding/`; the old record cannot be decrypted and the clone runs unauthenticated until it is replaced |
+| `Stored secret uses the pre-v2 ciphertext format` | The record predates the current vault format | Have the operator replace the credential in the affected scope. The old record cannot be decrypted |
 | `GitHub OAuth is not configured` | OAuth App secrets missing | Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` |
 | `workspace clone failed … Could not resolve host` | Container egress disabled | Ensure `container.start({ enableInternet: true })` |
 | Slack replies duplicated | At-least-once delivery after a failed post | Expected on failure; check for 429s |

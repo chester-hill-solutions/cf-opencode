@@ -1,0 +1,82 @@
+import type { AgentPreferences } from "./agent-preferences"
+import { findModel } from "./models"
+import type { HarnessSettings } from "./settings"
+import { isTurnModel } from "./turn-model"
+import { settingsAgent } from "./vault"
+import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "./workspace-repository"
+
+const editable = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming"] as const
+const headers = { "cache-control": "private, no-store" }
+
+function invalid(error: string, field?: typeof editable[number]): Response {
+  return Response.json({ error, field }, { status: 400, headers })
+}
+
+/** Project explicitly. Older deployment defaults may include a Git credential in the URL. */
+function snapshot(current: HarnessSettings): AgentPreferences | Response {
+  const { model, pollSeconds, streaming, dailyBudgetUSD, maxContainers, version } = current
+  const { allow, ask, deny } = current.permissions
+  try {
+    const workspaceRepo = current.workspaceRepo === "" ? "" : parseWorkspaceRepositoryURL(current.workspaceRepo)
+    const workspaceBranch = parseWorkspaceBranch(current.workspaceBranch)
+    if (!isTurnModel(model)) throw new Error("invalid model")
+    return { workspaceRepo, workspaceBranch, model, pollSeconds, streaming, dailyBudgetUSD, maxContainers,
+      permissions: { allow, ask, deny }, version }
+  } catch {
+    return Response.json({ error: "Ask your operator to check this agent’s repository and model defaults." }, { status: 503, headers })
+  }
+}
+
+function repositoryDefaults(body: Record<string, unknown>) {
+  let workspaceRepo: string
+  try {
+    workspaceRepo = body.workspaceRepo === "" ? "" : parseWorkspaceRepositoryURL(body.workspaceRepo)
+  } catch {
+    return invalid("Enter a GitHub HTTPS URL without credentials or leave the repository blank.", "workspaceRepo")
+  }
+  try {
+    return { workspaceRepo, workspaceBranch: parseWorkspaceBranch(body.workspaceBranch) }
+  } catch {
+    return invalid("Enter a branch name such as main or feature/docs.", "workspaceBranch")
+  }
+}
+
+function parseUpdate(body: Record<string, unknown>, current: AgentPreferences) {
+  if (Object.keys(body).length !== editable.length + 1 || !editable.every(key => Object.hasOwn(body, key)) ||
+    !Number.isSafeInteger(body.expectedVersion)) return invalid("Send the five editable preferences and their original version.")
+  if (body.expectedVersion !== current.version) {
+    return Response.json({ error: "These settings changed elsewhere. Reload the latest version before saving." }, { status: 409, headers })
+  }
+  return editablePreferences(body, current.model)
+}
+
+function editablePreferences(body: Record<string, unknown>, currentModel: string) {
+  const { model, pollSeconds, streaming } = body
+  if (typeof model !== "string" || (model !== currentModel && !findModel(model))) {
+    return invalid("Choose a model from the catalogue.", "model")
+  }
+  if (typeof streaming !== "boolean") return invalid("Choose whether to stream progress.", "streaming")
+  if (typeof pollSeconds !== "number" || !Number.isInteger(pollSeconds) || pollSeconds < 2 || pollSeconds > 60) {
+    return invalid("Enter a whole number of seconds from 2 to 60.", "pollSeconds")
+  }
+  const defaults = repositoryDefaults(body)
+  if (defaults instanceof Response) return defaults
+  return { ...defaults, model, streaming, pollSeconds }
+}
+
+/** Run in the Settings DO's serialized fetch queue alongside operator saves. */
+export async function agentPreferencesRoute(request: Request, name: string | undefined, current: HarnessSettings, save: (next: HarnessSettings) => Promise<void>) {
+  if (!settingsAgent(name)) return new Response(null, { status: 403, headers })
+  const view = snapshot(current)
+  if (view instanceof Response) return view
+  if (request.method === "GET") return Response.json(view, { headers })
+  if (request.method !== "PUT") return new Response(null, { status: 405, headers })
+  const body = await request.json<Record<string, unknown>>().catch(() => null)
+  if (!body || typeof body !== "object" || Array.isArray(body)) return invalid("Expected a JSON object.")
+  const patch = parseUpdate(body, view)
+  if (patch instanceof Response) return patch
+  if (editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
+  const version = current.version + 1
+  await save({ ...current, ...patch, version, updatedAt: Date.now() })
+  return Response.json({ ...view, ...patch, version }, { headers })
+}

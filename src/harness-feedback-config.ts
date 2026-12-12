@@ -1,6 +1,6 @@
 import { agentToolEnvironment, workspaceStatusEnvironment } from "./agent-tool-config"
 import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp"
-import { KEY_PATTERN } from "./conversation-key"
+import { isBranchConversation, KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
 import { parseWorkspaceRepositorySelection } from "./workspace-repository"
@@ -46,7 +46,7 @@ function feedbackOrigin(value: string | undefined): string | undefined {
 }
 
 function reporterAllowed(key: string | undefined, allowlist: string | undefined): boolean {
-  if (!key || !KEY_PATTERN.test(key) || key === HARNESS_FEEDBACK_INTAKE_KEY || key.startsWith(HARNESS_FEEDBACK_WORK_PREFIX)) return false
+  if (!key || isBranchConversation(key) || !KEY_PATTERN.test(key) || key === HARNESS_FEEDBACK_INTAKE_KEY || key.startsWith(HARNESS_FEEDBACK_WORK_PREFIX)) return false
   return Boolean(allowlist?.split(",").some(item => item.trim() === key))
 }
 
@@ -63,7 +63,7 @@ export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerS
     ...feedbackRuntimeEnvironment(env, key),
     ...agentToolEnvironment(env, key, controlToken),
     ...workspaceStatusEnvironment(env, key, controlToken),
-    ...browserContainerEnvironment(env),
+    ...(isBranchConversation(key) ? {} : browserContainerEnvironment(env)),
     ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}),
   }
 }
@@ -92,7 +92,8 @@ function supervisorFallback(env: FeedbackEnv): WorkspacePreflightFeedback["super
 }
 
 /** Read-only view of the same configuration gate that provisions the reporting tool. */
-export function feedbackPreflightCapability(env: FeedbackEnv, key: string | undefined): WorkspacePreflightFeedback {
+export function feedbackPreflightCapability(env: FeedbackEnv, key: string | undefined): WorkspacePreflightFeedback | null {
+  if (isBranchConversation(key)) return null
   if (Object.keys(feedbackToolEnvironment(env, key)).length > 0) {
     return { reporting: "available", reason: "enabled", supervisor: null, optIn: null }
   }

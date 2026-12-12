@@ -1,8 +1,11 @@
 import type { AuthActor } from "./auth-session"
+import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
 import { KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
+import { readBoundedJsonResponse } from "./http-json"
 import { agentKeyPrefix, parseConversationKey, validAgentRef, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
+import { branchReference, parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { settingsDo } from "./worker-routes"
 
 type BrowserActor = Extract<AuthActor, { kind: "session" }>
@@ -46,7 +49,27 @@ function scopedConversation(request: Request, parts: string[], agent: AgentRef):
   return Boolean(key && isAgentKey(key, agent) && allowed?.some(pattern => pattern.test(parts.slice(3).join("/"))))
 }
 
-interface RegistryItem { key: string; lastSeenAt: number }
+interface RegistryItem { key: string; lastSeenAt: number; branch?: unknown }
+
+function registryItem({ key, lastSeenAt, branch }: RegistryItem) {
+  return branch === undefined ? { key, lastSeenAt } : { key, lastSeenAt, branch: branchReference(branch) }
+}
+
+/** Only acknowledge a browser save once another signed-in device can find it.
+ * An identical retry reads the existing binding and repairs a missing index row. */
+export async function indexBrowserBranch(env: Env, key: string, browser: boolean, saved: Response): Promise<Response> {
+  if (!browser || !saved.ok) return saved
+  try {
+    const body = await saved.json<{ workspaceRepository: unknown }>()
+    const workspaceRepository = parseWorkspaceRepositoryBinding(body.workspaceRepository)
+    const indexed = await settingsDo(env, "/conversations", { key, branch: branchReference(workspaceRepository) })
+    if (indexed.ok) return Response.json({ workspaceRepository }, { status: saved.status, headers: noStore })
+  } catch {
+    // An interrupted registry write must not turn into a false acknowledgement.
+  }
+  return Response.json({ error: "Could not confirm this branch in Work. Check the saved branch." },
+    { status: 503, headers: noStore })
+}
 
 function isScopedRegistryItem(value: unknown, agent: AgentRef): value is RegistryItem {
   if (!value || typeof value !== "object") return false
@@ -59,7 +82,7 @@ async function scopedRegistry(env: Env, agent: AgentRef): Promise<Response> {
   if (!response.ok) return unavailable()
   const { conversations } = await response.json() as { conversations?: unknown }
   if (!Array.isArray(conversations)) return unavailable()
-  return Response.json({ conversations: conversations.filter(item => isScopedRegistryItem(item, agent)).map(({ key, lastSeenAt }) => ({ key, lastSeenAt })) },
+  return Response.json({ conversations: conversations.filter(item => isScopedRegistryItem(item, agent)).map(registryItem) },
     { headers: noStore })
 }
 
@@ -71,6 +94,25 @@ async function scopedUsage(env: Env, agent: AgentRef): Promise<Response> {
   return Response.json({ ...totals, budgetUSD: dailyBudgetUSD ?? 0 }, { headers: noStore })
 }
 
+async function scopedPreferences(request: Request, env: Env, agent: AgentRef): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "PUT") return denied()
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const target = "https://settings/preferences"
+  if (request.method === "GET") {
+    const current = await settings.fetch(target)
+    if (env.WORKSPACE_PINNED_STARTS !== "true") return current
+    const response = new Response(current.body, current)
+    response.headers.set(PINNED_STARTS_HEADER, "1")
+    return response
+  }
+  // Never hold the agent's serialized Settings queue open for a client upload.
+  const value = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return Response.json({ error: "Send a JSON object up to 4 KiB." }, { status: 400, headers: noStore })
+  }
+  return settings.fetch(target, { method: "PUT", body: JSON.stringify(value) })
+}
+
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | undefined> {
   if (actor.kind === "bearer") return undefined
@@ -79,6 +121,7 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
   try {
     const agent = await verifiedAgent(env, actor)
     if (!agent) return denied()
+    if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
     if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
     if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
     return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()

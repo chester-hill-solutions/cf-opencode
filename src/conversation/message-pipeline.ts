@@ -221,6 +221,7 @@ export class ConversationMessagePipeline {
   private async queuedReceipt(message: TurnMessage): Promise<Response> {
     const queuedTurn = this.messageTurn(message, "queued")
     const result = await this.options.admissions.enqueue(message.prompt, undefined, {
+      ...(message.input.branchBindingID ? { branchBindingID: message.input.branchBindingID } : {}),
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,

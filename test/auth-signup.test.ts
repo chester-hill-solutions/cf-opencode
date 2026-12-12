@@ -8,7 +8,8 @@ import transferMigration from "../migrations/0003_work_run_transfers.sql?raw"
 import { SESSION_COOKIE_NAME, createAuth } from "../src/auth"
 import { authenticateRequest, defaultAgentID, sessionCSRFToken, type AuthActor } from "../src/auth-session"
 import { handleEmailAuthRoute } from "../src/auth-email"
-import type { EmailMessage, EmailSender } from "../src/email"
+import { mailbox, tokenFromMailbox, type Mailbox } from "./helpers/auth-mailbox"
+import { applyMigration } from "./helpers/tenancy-schema"
 import type { Env } from "../src/env"
 import { SLACK_CLIENT_SECRET_KEY, decideSecretRead } from "../src/secret-read-policy"
 import { defaultAgentIDFor, ensureTenantForUser, validDefaultAgentTenantID } from "../src/tenant-provisioning"
@@ -19,6 +20,7 @@ import worker from "../src/index"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
 import { WORK_RUN_TRANSFER_PATH, type WorkRunTransferSnapshot } from "../src/work-run-transfer"
+import { WorkRunTransferStore } from "../src/work-run-transfer-store"
 
 /**
  * AUTH-2: sign-up is pending until the address is verified, verification is
@@ -52,47 +54,10 @@ function d1(): D1Database {
   return env.TENANCY as unknown as D1Database
 }
 
-/** Apply 0002 over the 0001 schema the shared setup already installed. */
-async function applyAuthMigration(migration: unknown): Promise<void> {
-  const sql = String(migration)
-  const statements = sql
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA"))
-    .join("\n")
-    .split(";")
-    .map((statement) => statement.trim())
-    .filter(Boolean)
-  for (const statement of statements) await d1().prepare(statement).run()
-}
-
 beforeAll(async () => {
-  await applyAuthMigration(authMigration)
-  await applyAuthMigration(transferMigration)
+  await applyMigration(d1(), authMigration)
+  await applyMigration(d1(), transferMigration)
 })
-
-// ── Mailbox ───────────────────────────────────────────────────────
-
-interface Mailbox extends EmailSender {
-  messages: EmailMessage[]
-}
-
-function mailbox(): Mailbox {
-  const messages: EmailMessage[] = []
-  return { messages, async send(message) { messages.push(message) } }
-}
-
-/** The newest link token for one app path, from the captured messages. */
-function tokenFromMailbox(box: Mailbox, path: "/verify-email" | "/reset-password"): string {
-  for (const message of [...box.messages].reverse()) {
-    const link = message.text?.match(/https?:\/\/\S+/)?.[0]
-    if (!link) continue
-    const url = new URL(link)
-    if (url.pathname !== path) continue
-    const token = url.searchParams.get("token")
-    if (token) return token
-  }
-  throw new Error(`no ${path} token in mailbox`)
-}
 
 // ── Requests ─────────────────────────────────────────────────────
 
@@ -314,6 +279,26 @@ it("claims one older settled Work reply after actual signup and verification, wi
   expect(rows?.count).toBe(1)
 })
 
+it("does not spend a Work offer on a reply that fails integrity verification", async () => {
+  const recipient = await signUpVerified("claim-integrity@test.invalid")
+  const { receipt, snapshot, offerInput } = await createTransferFixture(recipient.email)
+  const id = receipt.offer.id, headers = await transferSessionHeaders(recipient.cookie)
+  const store = new WorkRunTransferStore(db())
+  const offer = await store.offerByRequest(offerInput.requestID)
+  if (!offer) throw new Error("missing Work offer")
+  const claim = () => transferAPI(`/offers/${id}/claim`, { method: "POST", headers })
+  const setReply = (reply: string) => d1().prepare("UPDATE work_run_transfers SET reply = ?1 WHERE id = ?2").bind(reply, id).run()
+  await setReply("Partial reply")
+  expect((await claim()).status).toBe(404)
+  // A write racing a change after verification must also leave the offer intact.
+  const { userID, tenantID, agentID, email } = recipient
+  expect(await store.claim({ id, userID, tenantID, agentID, email, now: Date.now(),
+    recipientSHA256: offer.recipientSHA256, snapshot })).toBeUndefined()
+  expect(await (await transferAPI("/results", { headers })).json()).toEqual({ results: [] })
+  await setReply(snapshot.reply)
+  expect(await (await claim()).json()).toMatchObject({ result: { id, ...snapshot } })
+})
+
 it("keeps unclaimed expired results and revoked account access private", async () => {
   const recipient = await signUpVerified("claim-expiry@test.invalid")
   const f = await createTransferFixture(recipient.email)
@@ -412,6 +397,17 @@ describe("AUTH-2 signup and verification", () => {
       .bind(userID)
       .first<{ n: number }>()
     expect(count?.n).toBe(1)
+  })
+
+  it("refuses a Slack channel binding for an email-only tenant", async () => {
+    const { agentID } = await signUpVerified("email-only@test.invalid")
+    const url = new URL(`/api/agents/${agentID}/channels`, ORIGIN)
+    const request = new Request(url, { method: "PUT", headers: {
+      authorization: "Bearer test-token", "content-type": "application/json",
+    }, body: JSON.stringify({ channelID: "CTEST" }) })
+    const response = await tenancyAdminRoute(request, authEnv(), url)
+    expect(response?.status).toBe(409)
+    expect(await response?.json()).toEqual({ error: "tenant has no Slack team" })
   })
 
   it("repairs a tenant whose default agent was lost", async () => {
@@ -568,6 +564,15 @@ describe("AUTH-2 signup and verification", () => {
     })
     expect(response.status).toBe(400)
     expect(await response.json()).toMatchObject({ code: "PASSWORD_TOO_SHORT" })
+  })
+
+  it("does not create an unverifiable account without a mail transport or sender", async () => {
+    const email = "no-mail@test.invalid"
+    for (const missing of [{ EMAIL: undefined }, { EMAIL_FROM: " " }]) {
+      const response = await signUp(email, undefined, missing)
+      expect(await response.json()).toMatchObject({ code: "EMAIL_PASSWORD_SIGN_UP_DISABLED" })
+      expect(await db().prepare('SELECT id FROM "user" WHERE email = ?1').bind(email).first()).toBeNull()
+    }
   })
 
   it("honours the sign-up kill switch", async () => {

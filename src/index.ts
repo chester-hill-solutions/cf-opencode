@@ -15,8 +15,9 @@ import { validateOpencodeKey } from "./opencode-key-validation"
 import { logEvent } from "./log"
 import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
+import { identityHealth } from "./identity-health"
 import { workRunTransferRoute } from "./work-run-transfer-route"
-import { browserWorkBoundary } from "./browser-work-scope"
+import { browserWorkBoundary, indexBrowserBranch } from "./browser-work-scope"
 import {
   authenticateRequest,
   requestTenantID,
@@ -34,6 +35,7 @@ import {
   alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
+import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
@@ -108,7 +110,7 @@ function ticketIntakeConversation(env: Env): string {
  * Conversation DO handle that carries the key with every call. The DO checks
  * this forwarded value against its canonical id name before routing or seeding.
  */
-const API_OR_MCP = new RegExp("^(?:/api/|/mcp$)")
+const API_OR_MCP = new RegExp("^(?:/api/|/mcp(?:/branches)?$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
@@ -121,6 +123,7 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)
   if (config) return config
@@ -362,10 +365,9 @@ async function handleApi(
     if (request.method === "GET") return conversation.fetch("https://conversation/workspace/repository")
     const parsed = await parseObjectJson(request)
     if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    // Selection records intent only; it never registers or starts execution.
-    return conversation.fetch("https://conversation/workspace/repository", {
+    return indexBrowserBranch(env, key, browser, await conversation.fetch("https://conversation/workspace/repository", {
       method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
-    })
+    }))
   }
 
   if (suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "preflight") {
@@ -741,13 +743,6 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
   return back("connected")
 }
 
-// ---------------------------------------------------------------------- health
-
-function detail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/** Deep health: configuration and bindings, without starting a container. */
 /** Route shape for span attributes, e.g. `messages` or `debug/messages`. */
 function suffixLabel(parts: string[]): string {
   const suffix = parts.slice(3)
@@ -755,7 +750,9 @@ function suffixLabel(parts: string[]): string {
   return suffix.map((part, index) => (index === 0 ? part : "{value}")).join("/")
 }
 
+/** Operator readiness check. Never start a container or return raw binding errors. */
 async function healthCheck(env: Env): Promise<Response> {
+  const github = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
   const checks: Record<string, { ok: boolean; detail?: string }> = {
     apiToken: { ok: Boolean(env.API_TOKEN) },
     vault: {
@@ -767,19 +764,14 @@ async function healthCheck(env: Env): Promise<Response> {
               "VAULT_MASTER_KEY is not set; checkpoints and account seeds are disabled (set ALLOW_PLAINTEXT_ARCHIVES=1 to override)",
           }),
     },
-    github: {
-      ok: Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
-      ...(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
-        ? {}
-        : { detail: "GitHub OAuth is not configured" }),
-    },
+    github: github ? { ok: true } : { ok: false, detail: "GitHub OAuth is not configured" },
   }
 
   try {
     await env.CHECKPOINTS.list({ limit: 1 })
     checks.checkpoints = { ok: true }
-  } catch (error) {
-    checks.checkpoints = { ok: false, detail: detail(error) }
+  } catch {
+    checks.checkpoints = { ok: false, detail: "checkpoint storage unavailable" }
   }
 
   try {
@@ -787,11 +779,13 @@ async function healthCheck(env: Env): Promise<Response> {
     checks.settings = response.ok
       ? { ok: true }
       : { ok: false, detail: `status ${response.status}` }
-  } catch (error) {
-    checks.settings = { ok: false, detail: detail(error) }
+  } catch {
+    checks.settings = { ok: false, detail: "settings unavailable" }
   }
 
-  const ok = checks.apiToken.ok && checks.vault.ok && checks.checkpoints.ok && checks.settings.ok
+  checks.identity = await identityHealth(env)
+  const ok = checks.apiToken.ok && checks.vault.ok && checks.checkpoints.ok && checks.settings.ok && checks.identity.ok
   const trace = traceId()
-  return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) }, { status: ok ? 200 : 503 })
+  return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) },
+    { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } })
 }

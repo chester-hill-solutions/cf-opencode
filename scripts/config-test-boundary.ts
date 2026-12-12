@@ -5,8 +5,34 @@ type Export = { type: string; storage?: string; [key: string]: unknown }
 interface RuntimeConfig {
   main?: string
   durable_objects?: { bindings?: Binding[]; [key: string]: unknown }
+  d1_databases?: { binding: string; database_id?: string }[]
+  send_email?: { name: string }[]
   exports?: Record<string, Export>
   [key: string]: unknown
+}
+
+/** Compare the name-to-class mapping, not just the two sets of names. */
+export function runtimeBindingProblems(prod: RuntimeConfig, test: RuntimeConfig): string[] {
+  const problems: string[] = []
+  const bindings = (config: RuntimeConfig) => ({
+    durable_objects: (config.durable_objects?.bindings ?? []).map(b => `${b.name}=${b.class_name}`).sort(),
+    d1_databases: (config.d1_databases ?? []).map(b => b.binding).sort(),
+    send_email: (config.send_email ?? []).map(b => b.name).sort(),
+  })
+  const actual = bindings(prod)
+  const fixture = bindings(test)
+  for (const kind of ["durable_objects", "d1_databases", "send_email"] as const) {
+    if (JSON.stringify(actual[kind]) !== JSON.stringify(fixture[kind])) {
+      problems.push(`${kind} bindings differ (prod ${actual[kind].join(", ")}, test ${fixture[kind].join(", ")})`)
+    }
+  }
+  const tenancy = prod.d1_databases?.find(db => db.binding === "TENANCY")
+  if (!tenancy?.database_id) problems.push("production requires a TENANCY database id")
+  else if (test.d1_databases?.some(db => db.database_id === tenancy.database_id)) {
+    problems.push("tests must not target the production TENANCY database")
+  }
+  if (!actual.send_email.includes("EMAIL")) problems.push("production requires the EMAIL binding for verification")
+  return problems
 }
 
 const WRAPPER_LINES = [

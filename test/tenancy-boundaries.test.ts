@@ -79,6 +79,10 @@ function channelBoundTo(agent: AgentRef): TenancyDatabase {
 }
 
 describe("channel ownership ingress", () => {
+  it("refuses legacy keys if the strict deployment loses its D1 binding", async () => {
+    expect(await channelOwnsConversation({ TENANCY_MODE: "strict" }, "T1", "C1", "CA:1")).toBe(false)
+  })
+
   it("denies A's conversation from B's channel, and a legacy key from any strict channel", async () => {
     const bChannel = { TENANCY: channelBoundTo(AGENT_B) }
     expect(await channelOwnsConversation(bChannel, "T1", "C1", KEY_A)).toBe(false)

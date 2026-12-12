@@ -1,0 +1,85 @@
+{
+  "scope": "Local Docker synthetic restore on the 2026-12-12 working tree",
+  "baseRevision": "445bc0161c29608b0d4a1975de56ef31c360a1db",
+  "platform": "linux/arm64",
+  "agent": {
+    "id": "sha256:b74e43a4056017a273fb90aabc7a89f0937fbca8db6f527a3e4ad1081efd4f75",
+    "platform": "linux/arm64",
+    "bytes": 597474086
+  },
+  "checker": {
+    "id": "sha256:2e9c87480c9000bdc5c4f0f31a4c2cfd92ea89a626af1ce0307b265e62b98386",
+    "platform": "linux/arm64",
+    "bytes": 211729886
+  },
+  "fixture": {
+    "binding": {
+      "repository": "https://github.com/example/composite-smoke",
+      "baseBranch": "main",
+      "workingBranch": "aboiteau/check",
+      "expectedBaseCommit": "34141e09f00f0f8d6de090296d3af6b8171b07fd",
+      "schemaVersion": 1,
+      "bindingID": "2c675877-1491-4c5f-a19c-aa960cfca7d0",
+      "status": "bound",
+      "baseCommit": "34141e09f00f0f8d6de090296d3af6b8171b07fd"
+    },
+    "base": "34141e09f00f0f8d6de090296d3af6b8171b07fd",
+    "commit": "7c7613c055cfbff0d6ede6fddc04bae57128bbb9",
+    "tree": "9b5275c6d265e143ff60b1246df91a3be25e48f1",
+    "baseTree": "c6709a8c763631016fdf414792f92f8584c8fe0b"
+  },
+  "workspaceArchiveSHA256": "f486e04c142abdebd03836c2330f4ab396669d725b3207506281b9812498c159",
+  "stateArchiveSHA256": "24149367ddc53b12da70e5446553615df0271ddfb08165542750ec007cb5bbb4",
+  "sourcePatchSHA256": "cd8ae2aeff7b7b21938d50cb06b0b8365093bd7966c008780cde5f451c7623ec",
+  "reconciliation": {
+    "status": "reconciled",
+    "created": 1,
+    "updated": 0,
+    "removed": 0,
+    "unchanged": 0
+  },
+  "restoredCommit": {
+    "outcome": "passed",
+    "platform": "linux/arm64",
+    "exitCode": 0,
+    "cleanupConfirmed": true,
+    "freshness": {
+      "before": "matched",
+      "after": "matched"
+    },
+    "treeOID": "9b5275c6d265e143ff60b1246df91a3be25e48f1",
+    "sourceSHA256": "1cd60627d99e73abf98d02bb4904d80b0c07c77a3e675d7e06ac11782b1fdf8d",
+    "commit": "7c7613c055cfbff0d6ede6fddc04bae57128bbb9"
+  },
+  "recordedBase": {
+    "outcome": "passed",
+    "platform": "linux/arm64",
+    "exitCode": 0,
+    "cleanupConfirmed": true,
+    "freshness": {
+      "before": "matched",
+      "after": "matched"
+    },
+    "treeOID": "c6709a8c763631016fdf414792f92f8584c8fe0b",
+    "sourceSHA256": "508ff59ea8655506d2c2577721f91db42edc49335451a5edc5b9ffb370726ee7",
+    "commit": "34141e09f00f0f8d6de090296d3af6b8171b07fd"
+  },
+  "offlineSetup": {
+    "outcome": "passed",
+    "platform": "linux/arm64",
+    "exitCode": 0,
+    "cleanupConfirmed": true,
+    "freshness": {
+      "before": "matched",
+      "after": "matched"
+    },
+    "treeOID": "f3c23cb12affd35856a944d0fc97cd2c758c238b",
+    "sourceSHA256": "74a689891ab68d7274bad8c78527331b2edb3a7528e36ab5fcad6ee90c3e7827",
+    "commit": "4418a7b7110065ecb4b16b08dab6318e7cab98bc"
+  },
+  "setupPolicy": {
+    "network": "disabled",
+    "lifecycleHooks": "disabled",
+    "filesystem": "disposable"
+  }
+}

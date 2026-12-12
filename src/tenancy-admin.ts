@@ -11,7 +11,7 @@ import { defaultAgentID } from "./auth-session"
 import { parseObjectJson } from "./http-json"
 import { logEvent } from "./log"
 import { SLACK_CLIENT_SECRET_KEY } from "./secret-read-policy"
-import { validTenantID, type TenancyDatabase } from "./tenancy"
+import { agentBelongsToTenant, changedRows, validTenantID, type AgentRef, type TenancyDatabase } from "./tenancy"
 import { validDefaultAgentTenantID } from "./tenant-provisioning"
 import { agentSettingsName, type SettingsEnv } from "./vault"
 import { authorizeApiToken, safeDecode } from "./worker-routes"
@@ -34,7 +34,7 @@ const OPERATOR_WRITABLE_SECRET_KEYS: ReadonlySet<string> = new Set([SLACK_CLIENT
 
 interface TenantRow {
   id: string
-  slack_team_id: string
+  slack_team_id: string | null
   name: string
   created_at: number
 }
@@ -156,11 +156,43 @@ async function tenantDetailRoute(
   target: { tenantID: string; suffix: string[] },
 ): Promise<Response> {
   const { tenantID, suffix } = target
+  if (suffix.length === 3 && suffix[0] === "agents" && suffix[2] === "budget") {
+    const agentID = safeDecode(suffix[1] ?? "")
+    if (!validTenantID(agentID)) return badRequest("invalid agent id")
+    return agentBudgetRoute(request, env, db, { tenantID, agentID })
+  }
   if (suffix.length === 1 && suffix[0] === "secrets") return tenantSecretsRoute(request, env, db, tenantID)
-  if (suffix.length === 2 && suffix[0] === "owner" && suffix[1] === "password-reset") {
+  if (suffix.join("/") === "owner/password-reset") {
     return ownerPasswordResetRoute(request, env, db, tenantID)
   }
   return notFound()
+}
+
+/** Expose only the daily reservation limit. Settings serializes updates with holds. */
+async function agentBudgetRoute(request: Request, env: TenancyAdminEnv, db: TenancyDatabase, agent: AgentRef) {
+  if (!["GET", "PUT"].includes(request.method)) return methodNotAllowed("GET, PUT")
+  if (!await agentBelongsToTenant(db, agent)) return notFound()
+  if (!env.SETTINGS) return Response.json({ error: "settings unavailable" }, { status: 503 })
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const update = request.method === "PUT" ? await budgetUpdate(request) : undefined
+  if (update instanceof Response) return update
+  const response = await settings.fetch(update ? "https://settings/put" : "https://settings/get", update)
+  if (!response.ok) return Response.json({ error: "agent budget unavailable" }, { status: 503 })
+  const { dailyBudgetUSD } = await response.json<{ dailyBudgetUSD: number }>()
+  if (!Number.isFinite(dailyBudgetUSD)) return Response.json({ error: "invalid agent budget" }, { status: 503 })
+  if (update) logEvent("tenancy.admin.budget", { ...agent, dailyBudgetUSD })
+  return Response.json({ ...agent, dailyBudgetUSD }, { headers: { "cache-control": "no-store" } })
+}
+
+async function budgetUpdate(request: Request): Promise<RequestInit | Response> {
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return badRequest(parsed.error)
+  const { dailyBudgetUSD } = parsed.value
+  if (Object.keys(parsed.value).length !== 1 || typeof dailyBudgetUSD !== "number" ||
+    !Number.isFinite(dailyBudgetUSD) || dailyBudgetUSD < 0 || dailyBudgetUSD > 100_000) {
+    return badRequest("Supply only dailyBudgetUSD as a number between 0 and 100000.")
+  }
+  return { method: "POST", body: JSON.stringify({ dailyBudgetUSD }), headers: { "content-type": "application/json" } }
 }
 
 /**
@@ -293,16 +325,15 @@ async function createTenant(request: Request, db: TenancyDatabase): Promise<Resp
   const name = text(parsed.value.name)
   if (!slackTeamID) return badRequest("slackTeamID is required")
   if (!name) return badRequest("name is required")
-  const existing = await db.prepare(
-    "SELECT id, slack_team_id, name, created_at FROM tenants WHERE id = ?1 OR slack_team_id = ?2",
-  ).bind(id, slackTeamID).first<TenantRow>()
-  if (existing) {
-    const same = existing.id === id && existing.slack_team_id === slackTeamID && existing.name === name
-    return same ? Response.json({ tenant: tenantView(existing), created: false }) : conflict("tenant id or Slack team already exists")
-  }
   const createdAt = Date.now()
-  await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+  const inserted = await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING")
     .bind(id, slackTeamID, name, createdAt).run()
+  if (!changedRows(inserted)) {
+    const existing = await db.prepare(
+      "SELECT id, slack_team_id, name, created_at FROM tenants WHERE id = ?1 AND slack_team_id = ?2 AND name = ?3",
+    ).bind(id, slackTeamID, name).first<TenantRow>()
+    return existing ? Response.json({ tenant: tenantView(existing), created: false }) : conflict("tenant id or Slack team already exists")
+  }
   logEvent("tenancy.admin.tenant", { action: "create", tenantID: id })
   return Response.json({ tenant: { id, slackTeamID, name, createdAt }, created: true }, { status: 201 })
 }
@@ -375,22 +406,22 @@ async function createAgent(request: Request, db: TenancyDatabase): Promise<Respo
   if (input instanceof Response) return input
   const tenant = await db.prepare("SELECT id FROM tenants WHERE id = ?1").bind(input.tenantID).first<{ id: string }>()
   if (!tenant) return Response.json({ error: "tenant not found" }, { status: 404 })
-  const existing = await db.prepare(
-    "SELECT id, tenant_id, name, workspace_repo, workspace_branch, model, created_at FROM agents WHERE id = ?1",
-  ).bind(input.id).first<AgentRow>()
-  if (existing) {
-    return sameAgent(existing, input)
-      ? Response.json({ agent: agentView(existing), created: false })
-      : conflict("agent id already exists")
-  }
   const row: AgentRow = {
     id: input.id, tenant_id: input.tenantID, name: input.name,
     workspace_repo: input.workspaceRepo ?? null, workspace_branch: input.workspaceBranch ?? null,
     model: input.model ?? null, created_at: Date.now(),
   }
-  await db.prepare(`INSERT INTO agents (id, tenant_id, name, workspace_repo, workspace_branch, model, created_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`)
+  const inserted = await db.prepare(`INSERT INTO agents (id, tenant_id, name, workspace_repo, workspace_branch, model, created_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO NOTHING`)
     .bind(row.id, row.tenant_id, row.name, row.workspace_repo, row.workspace_branch, row.model, row.created_at).run()
+  if (!changedRows(inserted)) {
+    const existing = await db.prepare(
+      "SELECT id, tenant_id, name, workspace_repo, workspace_branch, model, created_at FROM agents WHERE id = ?1",
+    ).bind(input.id).first<AgentRow>()
+    return existing && sameAgent(existing, input)
+      ? Response.json({ agent: agentView(existing), created: false })
+      : conflict("agent id already exists")
+  }
   logEvent("tenancy.admin.agent", { action: "create", agentID: input.id })
   return Response.json({ agent: agentView(row), created: true }, { status: 201 })
 }
@@ -414,19 +445,23 @@ async function bindChannel(request: Request, db: TenancyDatabase, agentID: strin
   const agent = await db.prepare(
     `SELECT a.id AS agent_id, t.slack_team_id AS slack_team_id
        FROM agents a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = ?1`,
-  ).bind(agentID).first<{ agent_id: string; slack_team_id: string }>()
+  ).bind(agentID).first<{ agent_id: string; slack_team_id: string | null }>()
   if (!agent) return notFound()
-  const existing = await db.prepare(
-    "SELECT agent_id, created_at FROM channel_bindings WHERE slack_team_id = ?1 AND channel_id = ?2",
-  ).bind(agent.slack_team_id, channelID).first<{ agent_id: string; created_at: number }>()
-  if (existing) {
-    return existing.agent_id === agentID
-      ? Response.json({ channel: { slackTeamID: agent.slack_team_id, channelID, agentID, createdAt: existing.created_at }, created: false })
-      : conflict("Slack channel is already bound to another agent")
-  }
+  if (!agent.slack_team_id) return conflict("tenant has no Slack team")
   const createdAt = Date.now()
-  await db.prepare("INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
+  const inserted = await db.prepare(`INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at)
+      SELECT t.slack_team_id, ?2, a.id, ?4 FROM agents a JOIN tenants t ON t.id = a.tenant_id
+      WHERE a.id = ?3 AND t.slack_team_id = ?1
+      ON CONFLICT(slack_team_id, channel_id) DO NOTHING`)
     .bind(agent.slack_team_id, channelID, agentID, createdAt).run()
+  if (!changedRows(inserted)) {
+    const existing = await db.prepare(
+      "SELECT * FROM channel_bindings WHERE slack_team_id = ?1 AND channel_id = ?2",
+    ).bind(agent.slack_team_id, channelID).first<ChannelRow>()
+    return existing?.agent_id === agentID
+      ? Response.json({ channel: channelView(existing), created: false })
+      : conflict("Slack channel binding changed or belongs to another agent")
+  }
   logEvent("tenancy.admin.channel", { action: "bind", agentID })
   return Response.json({ channel: { slackTeamID: agent.slack_team_id, channelID, agentID, createdAt }, created: true }, { status: 201 })
 }

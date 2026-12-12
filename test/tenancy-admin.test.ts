@@ -1,5 +1,5 @@
 import { env, SELF } from "cloudflare:test"
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it } from "vitest"
 import { tenancyAdminRoute, type TenancyAdminEnv } from "../src/tenancy-admin"
 
 const BASE = "https://harness.test"
@@ -29,6 +29,49 @@ async function provisionTenantAndAgents() {
 }
 
 describe("tenancy admin provisioning", () => {
+  // The Miniflare database is shared by the tests in this file.
+  beforeEach(async () => {
+    await adminEnv.TENANCY?.prepare("DELETE FROM tenants").bind().run()
+  })
+
+  it("returns the same tenant and agent on concurrent provisioning retries", async () => {
+    const tenant = { id: "race", slackTeamID: "TRACE", name: "Race" }
+    const agent = { id: "race-agent", tenantID: tenant.id, name: "Race agent" }
+    for (const [resource, input] of [["tenants", tenant], ["agents", agent]] as const) {
+      const create = () => call("POST", `/api/${resource}`, input)
+      const results = await Promise.all([create(), create()])
+      expect(results.map(r => r.status).sort()).toEqual([200, 201])
+      const [a, b] = await Promise.all(results.map(r => r.json<Record<string, unknown>>()))
+      expect(a).toEqual({ ...b, created: !b?.created })
+      expect((await call("POST", `/api/${resource}`, { ...input, name: "Other" })).status).toBe(409)
+    }
+  })
+
+  it("limits concurrent admissions for one verified agent without changing its sibling or exposing other settings", async () => {
+    await provisionTenantAndAgents()
+    const path = "/api/tenants/tenant-ch/agents/agent-ch-a/budget"
+    const limit = { dailyBudgetUSD: 0.1 }
+    expect((await call("PUT", path, limit, "wrong")).status).toBe(401)
+    expect((await call("PUT", path.replace("tenant-ch", "other"), limit)).status).toBe(404)
+    expect((await call("PUT", path, { ...limit, model: "other/model" })).status).toBe(400)
+    expect((await call("PUT", path, { dailyBudgetUSD: -1 })).status).toBe(400)
+    const updated = await call("PUT", path, limit)
+    expect(updated.status).toBe(200)
+    const expected = { tenantID: "tenant-ch", agentID: "agent-ch-a", ...limit }
+    expect(await updated.json()).toEqual(expected)
+    expect(await (await call("GET", path)).json()).toEqual(expected)
+    expect(await (await call("GET", path.replace("ch-a", "ch-b"))).json()).toMatchObject({ dailyBudgetUSD: 0 })
+    const reserve = (id: string, agent = "agent-ch-a") =>
+      env.SETTINGS.getByName(`tenant:tenant-ch:agent:${agent}`).fetch("https://settings/usage/reserve", {
+        method: "POST", body: JSON.stringify({ conversationID: id, reservationID: id, costUSD: 0.1 }),
+      })
+    const holds = await Promise.all([reserve("first"), reserve("second")])
+    expect(holds.map(r => r.status).sort()).toEqual([200, 429])
+    expect((await reserve("third", "agent-ch-b")).status).toBe(200)
+    expect((await call("PUT", path, { dailyBudgetUSD: 0 })).status).toBe(200)
+    expect((await reserve("fourth")).status).toBe(200)
+  })
+
   it("creates, lists and idempotently re-creates a tenant", async () => {
     const created = await call("POST", "/api/tenants", { id: "tenant-a", slackTeamID: "T1", name: "Alpha" })
     expect(created.status).toBe(201)
@@ -77,6 +120,15 @@ describe("tenancy admin provisioning", () => {
 
     expect((await call("POST", "/api/agents", { id: "agent-missing", tenantID: "missing", name: "B" })).status).toBe(404)
     expect((await call("GET", "/api/agents?tenantID=bad/id")).status).toBe(400)
+  })
+
+  it("settles simultaneous Slack channel claims without overwriting the winner", async () => {
+    await provisionTenantAndAgents()
+    const bind = (agent: string) => call("PUT", `/api/agents/agent-ch-${agent}/channels`, { channelID: "CRACE" })
+    const responses = await Promise.all([bind("a"), bind("a"), bind("b"), bind("b")])
+    expect(responses.map(r => r.status).sort()).toEqual([200, 201, 409, 409])
+    const successes = await Promise.all(responses.filter(r => r.ok).map(r => r.json<{ channel: unknown }>()))
+    expect(successes[0]?.channel).toEqual(successes[1]?.channel)
   })
 
   it("binds a Slack channel once per agent", async () => {

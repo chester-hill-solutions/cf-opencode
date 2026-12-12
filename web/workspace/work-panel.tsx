@@ -14,9 +14,8 @@ import { WorkReview } from "./work-review"
 import { WorkTurns, type WorkTurnSelection } from "./work-turns"
 import { WorkAutomation } from "./work-automation"
 import { WorkGitHubReviewPreview } from "./work-github-review-preview"
-import { WorkRepositoryBinding } from "./work-repository-binding"
+import { useBranchSetup, WorkRepositoryBinding, type BranchSource } from "./work-repository-binding"
 import { WorkReadiness } from "./work-readiness"
-import type { WorkspaceRepositoryBinding } from "../../src/workspace-repository"
 import type { WorkSubmission } from "./work-submissions"
 
 const phaseLabels: Record<ConversationTurnList["phase"], string> = {
@@ -218,9 +217,11 @@ function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & 
 }
 
 interface WorkPanelProps {
+  branch: Pick<BranchSource, "listed" | "attempt" | "onSaved">
   token: string
   conversation: string
   fresh: boolean
+  focusPrompt?: boolean
   initialTurnID?: string
   recoveryScope: string | null
   submission: WorkSubmission | undefined
@@ -292,6 +293,7 @@ function RecentTurns({ snapshot, error, token, conversation, refresh, prompt, se
 }
 
 interface WorkspaceToolsProps {
+  locked: boolean
   token: string
   conversation: string
   recoveryScope: string | null
@@ -304,10 +306,10 @@ interface WorkspaceToolsProps {
   onViewTurn(turnID: string): void
 }
 
-function WorkspaceTools({ token, conversation, recoveryScope, work, canSend, selectedTurnID, slackConnected,
+function WorkspaceTools({ locked, token, conversation, recoveryScope, work, canSend, selectedTurnID, slackConnected,
   onSaved, onWorkChanged, onViewTurn }: WorkspaceToolsProps) {
   return (
-    <section aria-labelledby="workspace-tools-heading">
+    <section hidden={locked} inert={locked} aria-labelledby="workspace-tools-heading">
       <h3 id="workspace-tools-heading">Workspace tools</h3>
       {work && <WorkSourceRecovery recovery={work.sourceRecovery} token={token} conversation={conversation} />}
       <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected}
@@ -331,7 +333,7 @@ function WorkDiagnostics({ work, error }: { work: ConversationTurnList | undefin
 }
 
 export function WorkPanel({
-  token, conversation, fresh, initialTurnID, recoveryScope, submission, onSubmissions, onAccepted, onClose,
+  branch, token, conversation, fresh, focusPrompt, initialTurnID, recoveryScope, submission, onSubmissions, onAccepted, onClose,
 }: WorkPanelProps) {
   const { snapshot, error, refresh } = useWork(token, conversation)
   const work = snapshot?.work
@@ -339,9 +341,9 @@ export function WorkPanel({
   const prompt = useRef<HTMLTextAreaElement>(null)
   const [selection, setSelection] = useState<WorkTurnSelection | null>(() =>
     initialTurnID ? { turnID: initialTurnID, request: 0, openReply: true } : null)
-  const [bindingSaving, setBindingSaving] = useState(false)
-  const [repositoryBinding, setRepositoryBinding] = useState<WorkspaceRepositoryBinding | null>()
-  const onRepositoryBinding = useCallback((binding: WorkspaceRepositoryBinding | null) => setRepositoryBinding(binding), [])
+  const setup = useBranchSetup({ ...branch, token, conversation, scope: recoveryScope })
+  const bindingSaving = setup.state.phase !== "ready"
+  const repositoryBinding = setup.state.phase === "ready" ? setup.state.binding : undefined
 
   function viewTurn(turnID: string) {
     setSelection(current => ({ turnID, request: (current?.request ?? 0) + 1 }))
@@ -349,11 +351,11 @@ export function WorkPanel({
 
   /**
    * @effect Move keyboard focus to the conversation the user opened.
-   * @effect-deps none
-   * @effect-side-effects Focus the panel heading once per selection.
+   * @effect-deps focusPrompt
+   * @effect-side-effects Focus the composer for setup and the heading for other selections.
    * @effect-why-not-loader Focus belongs to the rendered element.
    */
-  useEffect(() => { heading.current?.focus() }, [])
+  useEffect(() => { (focusPrompt ? prompt.current : heading.current)?.focus() }, [focusPrompt])
 
   const slackConnected = Boolean(work?.slackConnected)
   const canSend = work ? !work.slackConnected : fresh
@@ -369,8 +371,7 @@ export function WorkPanel({
       {/* Anything waiting on the user comes before anything they can start. */}
       <WorkAttentionSection work={work} token={token} conversation={conversation} refresh={refresh} />
 
-      <FreshWorkRepository work={work} submission={submission} token={token} conversation={conversation}
-        onSaving={setBindingSaving} onBinding={onRepositoryBinding} />
+      <FreshWorkRepository work={work} submission={submission} setup={setup} />
       <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
 
       {/* The request the user is most likely here to send. */}
@@ -388,7 +389,7 @@ export function WorkPanel({
         prompt={prompt} selection={selection} submission={submission} />
 
       {/* Everything that acts on the durable workspace rather than a single turn. */}
-      <WorkspaceTools token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
+      <WorkspaceTools locked={bindingSaving || repositoryBinding?.status === "pending"} token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
         canSend={canSend} selectedTurnID={selectedWorkTurn(selection, submission)?.turnID} slackConnected={slackConnected}
         onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
 

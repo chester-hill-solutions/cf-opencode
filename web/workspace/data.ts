@@ -1,3 +1,4 @@
+import { branchReference, type BranchReference } from "../../src/workspace-repository"
 import { api } from "../shared/api"
 
 export type Usage = {
@@ -9,7 +10,7 @@ export type Usage = {
   historicalUsageUnreconciled?: boolean
   unknownReconciliationCount?: number
 }
-export type Conversation = { key: string; lastSeenAt: number }
+export type Conversation = { key: string; lastSeenAt: number; branch?: BranchReference }
 export type Resource<T> = { kind: "ready"; data: T } | { kind: "error"; message: string }
 export type Overview = {
   usage: Resource<Usage>
@@ -46,7 +47,9 @@ export function parseConversations(value: unknown): Conversation[] {
   ) {
     throw new Error("The conversation list could not be read. Refresh to try again.")
   }
-  return [...data.conversations].sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+  return data.conversations.map(({ key, lastSeenAt, branch }) => ({ key, lastSeenAt,
+    ...(branch !== undefined && { branch: branchReference(branch) }),
+  })).sort((a, b) => b.lastSeenAt - a.lastSeenAt)
 }
 
 function resource<T>(result: PromiseSettledResult<T>): Resource<T> {

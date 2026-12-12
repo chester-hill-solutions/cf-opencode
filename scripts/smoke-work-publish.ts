@@ -92,7 +92,11 @@ function fixture() {
     if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent } })
     if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], csrfToken)
     if (path === "/api/usage") return route.fulfill({ json: { date: "2026-11-24", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 } })
-    if (path === "/api/conversations") return route.fulfill({ json: { conversations: [{ key: conversation, lastSeenAt: 1 }] } })
+    if (path === "/api/agent/preferences") return route.fulfill({ json: { workspaceRepo: "", workspaceBranch: "main" } })
+    if (path === "/api/conversations") return route.fulfill({ json: { conversations: [
+      { key: conversation, lastSeenAt: 1 },
+      ...[...chosen].map(([key, { bindingID, workingBranch }]) => ({ key, lastSeenAt: 2, branch: { bindingID, workingBranch } })),
+    ] } })
     const key = decodeURIComponent(path.split("/")[3] ?? "")
     if (path.startsWith("/api/conversations/")) assert(key.startsWith(agentKeyPrefix(agent)), "Work used a conversation outside its session binding.")
     return conversationRoute(route, path, key)
@@ -170,11 +174,13 @@ async function recoverPublication(page: Page, set: Fixture) {
 
 async function newBinding(page: Page, set: Fixture) {
   await button(page, "New conversation").click()
-  await page.getByText("Repository binding (optional)", { exact: true }).click()
+  await button(page, "Set up a branch").click()
+  await page.getByText(/Exact commit selection is unavailable/).waitFor()
+  assert(await page.getByLabel("Starting commit (optional)").isHidden())
   await page.getByLabel("GitHub repository URL").fill("https://github.com/EXAMPLE/review-fixture.git")
   await page.getByLabel("Working branch").fill(combination.workingBranch)
-  await button(page, "Save repository binding").click()
-  await page.getByText(/repository selected|selected repository/i).first().waitFor()
+  await button(page, "Save branch").click()
+  await page.getByText("Checkout pending", { exact: true }).waitFor()
   assert.deepEqual(set.bindings, [combination])
   assert.equal(set.workRequests.length, 0, "Binding must not send work.")
   assert(await button(page, "Send request").isEnabled())

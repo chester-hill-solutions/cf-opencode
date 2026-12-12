@@ -266,9 +266,13 @@ async function cloneRepository(input: Action, binding: WorkspaceRepositoryBindin
   await run(cloneArguments(binding, staging), dirname(staging), cloneEnvironment(input, binding))
   // Keep the canonical credential-free URL even when a test transport is used.
   await run(["-C", staging, "remote", "set-url", "origin", binding.repository], staging)
-  const baseCommit = await run(["-C", staging, "rev-parse", "--verify", `refs/remotes/origin/${binding.baseBranch}`], staging)
+  const tip = await run(["-C", staging, "rev-parse", "--verify", `refs/remotes/origin/${binding.baseBranch}`], staging)
+  const baseCommit = binding.expectedBaseCommit ?? tip
+  // Use the original commit across staggered starts. A rewritten or unrelated branch must fail before copy.
+  if (baseCommit !== tip) await run(["-C", staging, "merge-base", "--is-ancestor", baseCommit, tip], staging)
   const receipt = parseWorkspaceRepositoryReceipt({ ...binding, status: "bound", baseCommit })
   await run(["-C", staging, "checkout", "--no-recurse-submodules", "--no-track", "-b", binding.workingBranch, receipt.baseCommit], staging)
+  if (await run(["-C", staging, "rev-parse", "--verify", "HEAD"], staging) !== baseCommit) throw conflict()
   await safeCheckout(staging)
   await verifyCheckout(staging, receipt, run)
   return { baseCommit }
