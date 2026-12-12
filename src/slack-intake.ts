@@ -1,3 +1,4 @@
+import { slackAccess } from "./slack-access"
 import { z } from "zod"
 import { KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
@@ -201,7 +202,8 @@ async function dispatchAllowed(env: Env, input: Intake): Promise<DispatchAuthori
     return "retry"
   }
   if (resolution.state === "invalid") return "denied"
-  return keyMatchesResolution(env, input, resolution)
+  if (keyMatchesResolution(env, input, resolution) !== "allowed") return "denied"
+  return slackAccess(env, { ...source, team: input.teamID }, input.key, "dispatch")
 }
 
 type UsableResolution = Extract<TenancyResolution, { state: "legacy" | "resolved" | "unbound" }>

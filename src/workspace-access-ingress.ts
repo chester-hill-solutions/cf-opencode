@@ -5,7 +5,7 @@ import { WORKSPACE_ACCESS_ACTION, validWorkspaceKey, WORKSPACE_ACCESS_CAPABILITY
 import type { Env } from "./env"
 import { readBoundedResponseBytes } from "./http-json"
 import { logEvent } from "./log"
-import { admitSlackActor } from "./slack-actor"
+import { slackAccess } from "./slack-access"
 import { agentKeyPrefix, parseConversationKey, resolveChannelAgent, tenancyMode } from "./tenancy"
 import { conversationStub, KEY_PATTERN, safeDecode } from "./worker-routes"
 import { privateSlackReply } from "./workspace-access-slack"
@@ -93,7 +93,7 @@ export async function handleWorkspaceAccessAction(payload: SlackInteractionPaylo
 }
 
 async function canConnect(env: Env, actor: SlackActor, target: ConnectTarget): Promise<boolean> {
-  if (!admitSlackActor(env, actor, actor.team)) return false
+  if (await slackAccess(env, actor, target.key, "link") !== "allowed") return false
   return channelOwnsConversation(env, actor.team, actor.channel, target.key)
 }
 

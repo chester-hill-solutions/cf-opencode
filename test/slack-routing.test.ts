@@ -140,7 +140,7 @@ describe("signed Slack event routing", () => {
   it("namespaces the conversation when the channel is bound", async () => {
     const state = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
     const response = await worker.fetch(
-      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", text: "bound" }, { eventID: "bound" }),
+      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", user: "U1", text: "bound" }, { eventID: "bound" }),
       state.env, state.ctx,
     )
     await state.settle()
@@ -150,6 +150,14 @@ describe("signed Slack event routing", () => {
       path: "/slack/intake",
       body: { key: "tenant:tenant-a:agent:agent-a:C1:20" },
     }])
+  })
+
+  it("does not enqueue a bound Slack mention without a user identity", async () => {
+    const state = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
+    const request = await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", text: "missing identity" })
+    expect((await worker.fetch(request, state.env, state.ctx)).status).toBe(200)
+    await state.settle()
+    expect(state.calls).toEqual([])
   })
 
   it("refuses an unbound channel in strict mode without creating a legacy conversation", async () => {
@@ -191,7 +199,7 @@ describe("signed Slack event routing", () => {
 
   it("keeps tenant lookup failures retryable without writing a legacy receipt", async () => {
     const f = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
-    const request = await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "10", text: "read this" })
+    const request = await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "10", user: "U1", text: "read this" })
     const retry = request.clone()
     retry.headers.set("x-slack-retry-num", "1")
     const failed = await worker.fetch(request, {

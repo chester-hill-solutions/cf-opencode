@@ -1,3 +1,4 @@
+import { slackAccess } from "./slack-access"
 import { parseInteractionBody, verifySlackSignature, type SlackEventEnvelope } from "./adapters/slack"
 import type { SlackEventRequest } from "./conversation"
 import type { Env } from "./env"
@@ -204,6 +205,8 @@ async function persistSlackEvent(
 ): Promise<string | Response> {
   try {
     const key = await resolveConversationKey(env, teamID, channel, legacyKey)
+    const result = await slackAccess(env, { ...dispatch.event, team: teamID }, key, "intake")
+    if (result !== "allowed") return result === "denied" ? ok() : intakeUnavailable()
     const response = await slackIntakeStub(env, key).fetch(`https://settings${SLACK_INTAKE_PATH}`, {
       method: "POST", body: JSON.stringify({ key, teamID, dispatch }), signal: AbortSignal.timeout(2_500),
     })

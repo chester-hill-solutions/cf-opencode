@@ -7,6 +7,9 @@ const bounded = new WeakSet<Request>()
 const limits: readonly [RegExp, number][] = [
   [/^\/api\/automations\/webhooks\//, 65_536],
   [/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/, 65_536],
+  [/^\/api\/workspace\/(?:members|invitations(?:\/preview)?|accept)$/, 4096],
+  [/^\/api\/tenants\/[^/]+\/workspace\/(?:members|invitations)$/, 4096],
+  [/^\/api\/agent\/slack-access$/, 16_384],
   [/^\/api\/agent\/preferences$/, 512 * 1024],
   [/^\/api\/agent\/integrations(?:\/|$)/, 12_288],
   [/^\/api\/agent\/commit$/, 32 * 1024],

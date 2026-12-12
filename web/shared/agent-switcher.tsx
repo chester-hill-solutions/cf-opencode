@@ -1,5 +1,6 @@
 import { Button, Field, FieldLabel, NativeSelect, Status } from "@aboiteau/ui"
 import { useId, useRef, useState } from "react"
+import { WorkspaceIdentity, WorkspacePicker, workspaceOptions } from "./workspace-picker"
 import { sameBinding, scopeKey } from "./agent-scope"
 import { SessionError, switchAgent, usePendingWorkRequests, useSession, type BrowserAgent as Agent } from "./session"
 
@@ -15,6 +16,7 @@ function agentKey({ tenantID, agentID }: Agent) {
 }
 
 function scope(agent: Agent) {
+  if (agent.role) return agent.personal ? "Personal" : "Shared"
   if (agent.slack) return "Shared with Slack"
   return agent.personal ? "Personal" : "Shared"
 }
@@ -57,10 +59,11 @@ function CurrentAgent({ agent, ...props }: SwitchProps & { agent?: Agent }) {
   if (!agent) return <p role="alert">Your previous agent is no longer available. Choose an agent to continue.</p>
   return (
     <div className="agent-current">
+      <WorkspaceIdentity agent={agent} />
       <div><span>Current agent</span><Status tone={agent.personal && !agent.slack ? "neutral" : "warning"}>{scope(agent)}</Status></div>
       <strong>{agent.name}</strong>
       <code>{agentKey(agent)}</code>
-      <ManageAgent {...props} />
+      {agent.role === "member" ? <a href="/settings/">Workspace settings</a> : <ManageAgent {...props} />}
     </div>
   )
 }
@@ -88,6 +91,10 @@ function optionName(agent: Agent, agents: Agent[]) {
   return duplicate ? agent.name + " · " + agentKey(agent) : agent.name
 }
 
+function switchLabel(grouped: boolean, current?: Agent, target?: Agent) {
+  return grouped && target && target.tenantID !== current?.tenantID ? "Switch workspace" : "Switch agent"
+}
+
 function SwitchControl({ current, agents, ...props }: SwitchProps & { current?: Agent; agents: Agent[] }) {
   const id = useId()
   const [selection, setSelection] = useState(current ? agentKey(current) : "")
@@ -95,6 +102,7 @@ function SwitchControl({ current, agents, ...props }: SwitchProps & { current?: 
   const [error, setError] = useState("")
   const lock = useRef(false)
   const target = agents.find(agent => agent !== current && agentKey(agent) === selection)
+  const workspace = workspaceOptions(agents, selection)
   const guard = guardMessage(props)
   const blocked = Boolean(guard || pending || error)
 
@@ -115,13 +123,15 @@ function SwitchControl({ current, agents, ...props }: SwitchProps & { current?: 
 
   return (
     <div className="agent-picker">
+      {workspace.grouped && <WorkspacePicker id={id + "-workspace"} choices={workspace.choices} workspaceID={workspace.workspaceID}
+        change={setSelection} locked={blocked} />}
       <div className="agent-controls">
         <Field>
           <FieldLabel htmlFor={id}>Choose agent</FieldLabel>
           <NativeSelect id={id} value={selection} disabled={blocked} aria-describedby={id + "-note"}
             onChange={event => setSelection(event.target.value)}>
             {!current && <option value="" disabled>Select an agent</option>}
-            {agents.map(agent => (
+            {workspace.agents.map(agent => (
               <option value={agentKey(agent)} key={agentKey(agent)} title={scope(agent) + " · " + agentKey(agent)}>
                 {optionName(agent, agents)}
               </option>
@@ -130,7 +140,7 @@ function SwitchControl({ current, agents, ...props }: SwitchProps & { current?: 
         </Field>
         <Button type="button" size="sm" variant="outline" isDisabled={blocked || !target}
           onPress={() => void changeAgent()}>
-          {pending ? "Switching…" : "Switch agent"}
+          {pending ? "Switching…" : switchLabel(workspace.grouped, current, target)}
         </Button>
       </div>
       <p id={id + "-note"} role="status">{switchNote(pending, guard, target)}</p>

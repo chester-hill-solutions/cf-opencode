@@ -14,7 +14,7 @@ export interface SlackMembersPage {
 export async function fetchChannelMembers(
   channel: string,
   token: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch,
   maxPages = 10,
 ): Promise<Set<string> | undefined> {
   if (!token) return undefined
