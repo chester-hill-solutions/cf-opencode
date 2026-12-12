@@ -215,6 +215,34 @@ evidence. The Nov 11 assessment could not rerun this layer because the Docker
 daemon was unavailable. The existence of the CI job is not evidence of its latest
 run status; that status was not checked.
 
+### Verify an image repin before release
+
+Use an isolated Linux x64 host, a local Docker socket with read access to both
+Cloudflare repositories, Bun, Git, Node, jq, curl and OpenSSL. Use a clean
+checkout of the current trusted main branch. Verify the PR author, its source
+commit and successful Image workflow independently before running candidate
+bytes. Fetch the PR without checking out or executing scripts from its branch.
+
+```bash
+bun install --frozen-lockfile --ignore-scripts
+bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
+pr=358  # replace with the current reviewed repin
+git fetch --no-tags origin "refs/pull/$pr/head" &&
+  bun --no-env-file --no-install scripts/qualify-conversation-images.ts "$(git rev-parse FETCH_HEAD)" > /tmp/image-qualification.json
+```
+
+Require exit code zero, a current PR head matching the receipt's `commit`,
+and all three results (`coldRestore`, `upgrade`, `rollback`) before accepting
+the local proof. A newer image input or pin requires a refreshed proposal.
+The gate compares the proposal to its sole source parent, checks both exact
+repository digests for each revision, then runs the fixtures against the
+resolved IDs without rebuilding. It fails on a missing registry pull, mixed
+pair, wrong platform, image size violation or failed transition. It leaves the
+pulled images in Docker's local cache. It does not approve workflows, change
+pins, deploy or verify which image is live. The
+[December 12 run](evidence/image-recovery-2026-12-12.md) distinguishes source
+recovery from registry qualification.
+
 <a id="candidate-image-and-composite-workspace-regressions"></a>
 ### Container and composite workspace regressions
 

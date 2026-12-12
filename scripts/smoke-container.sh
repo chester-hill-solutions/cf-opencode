@@ -9,6 +9,7 @@ set -euo pipefail
 # denial rules. No model provider is called, so this is safe for CI.
 #
 #   scripts/smoke-container.sh
+#   bash scripts/smoke-container.sh --existing-image sha256:<full-local-Docker-ID>
 #   RUNTIME=container scripts/smoke-container.sh   # Apple container
 #   SMOKE_PLATFORM=linux/arm64 bash scripts/smoke-container.sh  # native ARM Docker
 #
@@ -79,14 +80,14 @@ case "$RUNTIME" in
     esac
     build_image() { docker build --platform "$SMOKE_PLATFORM" -t "$IMAGE" "$ROOT"; }
     run_container() {
-      docker run --platform "$SMOKE_PLATFORM" -d --name "$NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
+      docker run --pull=never --platform "$SMOKE_PLATFORM" -d --name "$NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
         -p "127.0.0.1:${CONTROL_PORT}:4001" \
         "$IMAGE" >/dev/null
     }
     copy_to_main() { docker cp "$1" "$NAME:$2"; }
     copy_from_main() { docker cp "$NAME:$1" "$2"; }
     run_second_container() {
-      docker run --platform "$SMOKE_PLATFORM" -d --name "$SECOND_NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
+      docker run --pull=never --platform "$SMOKE_PLATFORM" -d --name "$SECOND_NAME" --env "CONTROL_TOKEN=${CONTROL_TOKEN}" \
         -p "127.0.0.1:${SECOND_CONTROL_PORT}:4001" "$IMAGE" >/dev/null
     }
     exec_in() { docker exec "$NAME" "$@"; }
@@ -323,8 +324,17 @@ if [[ -n "${STOW_HANDOFF_EXPORT:-}${STOW_HANDOFF_IMPORT:-}" ]]; then
   [[ "$RUNTIME" == docker && "$SMOKE_PLATFORM" == linux/amd64 && "$EXPECTED_KERNEL_EXECUTABLE" == /usr/local/bin/stow-s3 &&
     "$(uname -sm)" == "Linux x86_64" ]] || fail "native handoff requires Linux x64 Docker"
 fi
-echo "building ${IMAGE}…"
-build_image
+if [[ "$#" == 0 ]]; then
+  echo "building ${IMAGE}…"
+  build_image
+else
+  [[ "$RUNTIME" == docker && "$#" == 2 && "$1" == --existing-image && "$2" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    fail "expected --existing-image with a full local Docker image ID"
+  IMAGE="$2"
+  actual="$(docker image inspect "$IMAGE" --format '{{.Id}} {{.Os}}/{{.Architecture}}')"
+  [[ "$actual" == "$IMAGE $SMOKE_PLATFORM" ]] || fail "local image identity or platform mismatch"
+  echo "testing existing image ${IMAGE} on $SMOKE_PLATFORM"
+fi
 if [ "$RUNTIME" = docker ]; then
   image_bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
   echo "image size: $image_bytes bytes ($(( image_bytes / 1024 / 1024 )) MiB)"
