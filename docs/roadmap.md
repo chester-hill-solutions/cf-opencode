@@ -790,7 +790,8 @@ change and no spend.
 
 **R1-5 — verify strict tenant routing.**
 The serving deployment uses strict mode. The [December 12 checks](evidence/production-readiness-2026-12-12.md)
-cover the live schema and local failure cases. Before expanding access,
+cover the live schema and local failure cases. The [December 12 delivery record](evidence/delivery-continuity-2026-12-12.md)
+tracks workspace membership, hosted egress checks and release holds. Before expanding access,
 verify per-agent settings, vault, budget and seed isolation during a resolver
 outage and complete the R1-9 matrix.
 
