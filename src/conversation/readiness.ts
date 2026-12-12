@@ -250,7 +250,7 @@ export class ConversationReadiness {
     const changed = await internetChanged(key, settings, this.options.platform)
     if (changed && upgrading) throw new Error("Internet policy changed during upgrade. Restart the workspace before resuming.")
     const versionChanged = changed || (state.settingsVersion !== undefined && state.settingsVersion !== settings.version)
-    this.startup.observe(key, settings, state, !versionChanged)
+    this.startup.observe(key, settings, state, !versionChanged && !isProviderAccount(key))
     return { busy: this.busy(key, state, changed), versionChanged }
   }
 

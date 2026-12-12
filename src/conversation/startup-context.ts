@@ -1,4 +1,3 @@
-import { isProviderAccount } from "../agent-provider-store"
 import { isBranchConversation } from "../conversation-key"
 import type { ConversationState } from "../conversation-state"
 import { internetPolicy } from "../internet-policy"
@@ -11,7 +10,7 @@ type Metadata = { aboiteau: Record<string, string | number | boolean> }
 export type StartupMetadata = (session: string, operation: string, source: StartupSource) => Metadata
 
 function network(key: string, settings: HarnessSettings, unchanged: boolean) {
-  if (!unchanged || !parseConversationKey(key) || isProviderAccount(key)) return "unknown"
+  if (!unchanged || !parseConversationKey(key)) return "unknown"
   const restrictions = internetPolicy(settings)
   if (restrictions.some(policy => policy.mode === "off")) return "off"
   return restrictions.length ? "filtered" : "on"
