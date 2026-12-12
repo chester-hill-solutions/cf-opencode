@@ -74,6 +74,7 @@ export async function exerciseSwitch(env: Env, user: Login, second: Login, home:
   expect((await call(initial, switchPath, home)).status).toBe(409)
   expect((await call({ ...team, csrfToken: initial.csrfToken }, switchPath, home)).status).toBe(403)
   await editShared(team, call, home)
+  await verifyManagement(call, team, initial, home)
   await ensureSessionBinding(env, { id: second.sessionID, userId: second.userID })
   const other = browser(env, second)
   const personal = await other.read()
@@ -81,10 +82,37 @@ export async function exerciseSwitch(env: Env, user: Login, second: Login, home:
   expect(await (await other.call(personal, AGENT_PREFERENCES_PATH)).json()).toMatchObject({ dailyBudgetUSD: 0 })
   expect((await admin("DELETE", { expectedRevision: receipt.revision })).ok).toBe(true)
   expect((await call(team, AGENT_PREFERENCES_PATH)).status).toBe(403)
+  expect((await call(team, "/api/agent/automations")).status).toBe(403)
+  expect((await call(team, "/api/agent/name")).status).toBe(403)
   const shared = encodeURIComponent(conversationKey(DEFAULT_AGENT, "work-existing"))
   expect((await call(team, "/api/conversations/" + shared + "/turns/example/reply")).status).toBe(403)
   expect((await read()).binding).toBeNull()
   expect((await call(team, switchPath, home)).status).toBe(200)
   expect((await read()).binding).toMatchObject(home)
   expect((await call(initial, AGENT_PREFERENCES_PATH)).status).toBe(409)
+}
+
+async function verifyManagement(call: ReturnType<typeof browser>["call"], team: View, initial: View, home: AgentRef) {
+  const label = "/api/agent/name"
+  const schedules = "/api/agent/automations"
+  const rename = { name: "New agent", expectedName: "Shared agent" }
+  expect((await call(initial, schedules)).status).toBe(409)
+  expect((await call(initial, label, rename, "PUT")).status).toBe(409)
+  expect(await (await call(team, label)).json()).toEqual({ name: "Shared agent", canRename: false, suggestionAvailable: false })
+  expect((await call(team, label, rename, "PUT")).status).toBe(403)
+  expect((await call(team, label + "/suggest", {})).status).toBe(403)
+  const key = conversationKey(DEFAULT_AGENT, "work-schedule")
+  const path = (key: string) => "/api/conversations/" + encodeURIComponent(key) + "/workspace/automation"
+  const { scope } = await (await call(team, path(key))).json<{ scope: { profileID: string } }>()
+  const draft = { task: "Check changes", expectedProfileID: scope.profileID, expectedBindingID: null,
+    expectedRevision: null, expectedRuleID: null, enabled: false, timeZone: "UTC", localTime: "12:00" }
+  const created = await call(team, path(key), draft, "PUT")
+  expect(created.status).toBe(200)
+  const { rule } = await created.json<{ rule: { ruleID: string; revision: number } }>()
+  expect(await (await call(team, schedules)).json()).toMatchObject({ items: [{ conversation: key }] })
+  const fence = { expectedRevision: rule.revision, expectedRuleID: rule.ruleID }
+  expect((await call(team, path(conversationKey(home, "other")), fence, "DELETE")).status).toBe(403)
+  expect((await call(initial, path(key), fence, "DELETE")).status).toBe(409)
+  expect((await call({ ...team, csrfToken: "" }, path(key), fence, "DELETE")).status).toBe(403)
+  expect((await call(team, path(key), fence, "DELETE")).status).toBe(200)
 }

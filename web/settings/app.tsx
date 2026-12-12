@@ -1,5 +1,7 @@
 import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
+import { AgentName } from "./agent-name"
+import { AgentAutomations } from "./automations"
 import { Policy } from "./policy"
 import { useSession, usePendingWorkRequests } from "../shared/session"
 import { AgentSwitcher } from "../shared/agent-switcher"
@@ -17,10 +19,11 @@ import { useSettings, type SettingsState } from "./use-settings"
 
 const sections = [
   { id: "connection", number: "01", accent: "ultramarine", title: "Aboiteau account" },
-  { id: "providers", number: "02", accent: "vermilion", title: "Providers & API keys" },
-  { id: "model-runtime", number: "03", accent: "yellow", title: "Model & progress" },
-  { id: "repository", number: "04", accent: "pink", title: "Workspace" },
-  { id: "permissions", number: "05", accent: "ultramarine", title: "Limits & rules" },
+  { id: "agent", number: "02", accent: "pink", title: "Name & automations" },
+  { id: "providers", number: "03", accent: "vermilion", title: "Providers & API keys" },
+  { id: "model-runtime", number: "04", accent: "yellow", title: "Model & progress" },
+  { id: "repository", number: "05", accent: "pink", title: "Workspace" },
+  { id: "permissions", number: "06", accent: "ultramarine", title: "Limits & rules" },
 ] as const
 
 function SectionLinks() {
@@ -106,7 +109,7 @@ function SaveFooter({ state, setup, editing, reviewModel }: { state: SettingsSta
       <div className="save-footer-inner">
         <div className="save-feedback" role="status" aria-atomic="true">
           <Status id="status" tone={tone}>{label}</Status>
-          {!state.error && <span className="save-hint">{editing ? "Finish or cancel the provider change first." : "Defaults apply to future requests."}</span>}
+          {!state.error && <span className="save-hint">{editing ? "Finish or cancel the open edit first." : "Defaults apply to future requests."}</span>}
         </div>
         <div className="save-actions">
           {state.error?.conflict ? <ReloadChanges state={state} /> : (
@@ -130,7 +133,9 @@ function SaveFooter({ state, setup, editing, reviewModel }: { state: SettingsSta
 }
 
 function Preferences({ email }: { email: string }) {
-  const state = useSettings()
+  const [nameDirty, setNameDirty] = useState(false)
+  const [scheduleDirty, setScheduleDirty] = useState(false)
+  const state = useSettings(nameDirty || scheduleDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
       <div className="page-heading"><h1>Settings</h1></div>
@@ -138,17 +143,23 @@ function Preferences({ email }: { email: string }) {
       <LoadPreferences state={state} />
     </main>
   )
-  return <Editor state={state} email={email} />
+  return <Editor state={state} email={email} setNameDirty={setNameDirty} setScheduleDirty={setScheduleDirty} />
 }
 
-function Editor({ state, email }: { state: SettingsState; email: string }) {
+function editFlags(state: SettingsState, switching: boolean, provider: boolean) {
+  return { inactive: state.pending || switching, editing: provider || switching || state.managing, dirty: state.dirty || state.managing }
+}
+
+function Editor({ state, email, setNameDirty, setScheduleDirty }: {
+  state: SettingsState; email: string
+  setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
+}) {
   const { setup, submit } = useOnboarding(state)
   const models = useModels()
   const providers = useProviders(models.refresh)
   const [switching, setSwitching] = useState(false)
   const writing = usePendingWorkRequests()
-  const inactive = state.pending || switching
-  const editing = providers.editing || switching
+  const { inactive, editing, dirty } = editFlags(state, switching, providers.editing)
   const reviewModel = setup && models.status === "ready" && !selectedModel(models, state.draft.model)
   return (
     <>
@@ -171,22 +182,26 @@ function Editor({ state, email }: { state: SettingsState; email: string }) {
           </div>
           <Section section={sections[0]}>
             <Account email={email} />
-            <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={state.dirty} onPendingChange={setSwitching} />
+            <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
-          <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
+          <Section section={sections[1]} description="Save name and schedule changes here, separately from agent defaults.">
+            <AgentName disabled={inactive} onDirtyChange={setNameDirty} />
+            <AgentAutomations disabled={inactive} onDirtyChange={setScheduleDirty} />
+          </Section>
+          <Section section={sections[2]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
             <Providers providers={providers} disabled={inactive} />
           </Section>
           <form id="settings" onSubmit={event => { event.preventDefault(); if (!editing && !reviewModel) submit() }}>
             <fieldset className="settings-fieldset" disabled={inactive} aria-busy={inactive}>
               <legend className="sr-only">Agent settings</legend>
-              <Section section={sections[2]}>
+              <Section section={sections[3]}>
                 <ModelChoice state={state} catalogue={models} />
                 <Progress state={state} />
               </Section>
-              <Section section={sections[3]} description="Existing workspaces keep their files and branches.">
+              <Section section={sections[4]} description="Existing workspaces keep their files and branches.">
                 <RepositoryChoice state={state} />
               </Section>
-              <Section section={sections[4]} description="Set limits for new requests and decide which commands need approval.">
+              <Section section={sections[5]} description="Set limits for new requests and decide which commands need approval.">
                 {state.saved?.policyBounds ? <Policy state={state} /> : <p>Ask your operator to enable policy editing for this agent.</p>}
               </Section>
             </fieldset>

@@ -101,7 +101,7 @@ function updateBody(draft: SettingsDraft, saved: AgentPreferences) {
 // The shared browser client owns the session cookie and CSRF header.
 const sessionMarker = "session"
 const timeout = (verifyModel = false) => AbortSignal.timeout(verifyModel ? 90_000 : 15_000)
-export function useSettings() {
+export function useSettings(managing = false) {
   const [state, dispatch] = useReducer(reduceSettings, sessionMarker, initialSettingsState)
   const busy = useRef(false)
   const { draft, saved, error } = state
@@ -161,19 +161,19 @@ export function useSettings() {
   useEffect(() => { void load() }, [])
   /**
    * @effect Ask before leaving a page with unsaved changes.
-   * @effect-deps dirty
+   * @effect-deps dirty, managing
    * @effect-side-effects Attach and remove the beforeunload event listener.
    * @effect-why-not-loader The browser owns navigation prompts.
    */
   useEffect(() => {
-    if (!dirty) return
+    if (!dirty && !managing) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener("beforeunload", warn)
     return () => window.removeEventListener("beforeunload", warn)
-  }, [dirty])
+  }, [dirty, managing])
 
   return {
-    ...state, update, loaded: isLoaded(state), pending: isPending(state), dirty,
+    ...state, update, managing, loaded: isLoaded(state), pending: isPending(state), dirty,
     presentation: settingsPresentation(state), load, save,
     discard: () => dispatch({ type: "discard" }),
   }

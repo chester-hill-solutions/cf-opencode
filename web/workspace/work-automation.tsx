@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type RefObject } from "react"
 import { Button, FieldError, LinkButton, Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
-import type { AutomationScope } from "../../src/conversation-state"
+import { defaults, executionLabel, reasonText, settings, ScheduleSummary, ScheduleTime, scheduleUpdate, type Edit } from "./automation-settings"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
 import { automationReasonAdvice } from "../../src/automation-delivery"
 import { dateTime, errorMessage, previewAutomation, readAutomation, runAutomation, saveAutomation } from "./work-data"
@@ -17,27 +17,10 @@ interface WorkAutomationProps {
   onViewTurn(turnID: string): void
 }
 
-interface Edit {
-  draft: AutomationDraft
-  revision: number | null
-  scope: AutomationScope
-}
-
 type Action = "save" | "toggle" | "preview" | "run"
 
 const runStatus: Record<AutomationRun["status"], string> = {
   queued: "Admission accepted", skipped: "Admission skipped", blocked: "Admission blocked",
-}
-
-const executionStatus: Record<NonNullable<AutomationRun["executionState"]>, string> = {
-  queued: "Turn queued", accepted: "Turn accepted", dispatched: "Turn starting", running: "Turn running",
-  completed: "Turn completed", failed: "Turn failed", cancelled: "Turn cancelled", unknown: "Execution state unknown",
-}
-
-function executionLabel(run: AutomationRun): string | null {
-  if (!run.executionState) return null
-  if (run.executionState === "unknown" && !run.turnHistoryPath) return "Turn history unavailable"
-  return executionStatus[run.executionState]
 }
 
 function TurnHistoryAction({ run, onViewTurn }: { run: AutomationRun; onViewTurn(turnID: string): void }) {
@@ -45,15 +28,6 @@ function TurnHistoryAction({ run, onViewTurn }: { run: AutomationRun; onViewTurn
   if (run.turnHistoryPath) return <LinkButton size="sm" variant="outline" href={run.turnHistoryPath}>View turn</LinkButton>
   if (run.executionState === "unknown") return null
   return <Button size="sm" variant="outline" onPress={() => onViewTurn(run.turnID ?? "")}>View turn</Button>
-}
-
-const nextRunLabel: Record<NonNullable<AutomationStatus["nextRun"]>["disposition"], string> = {
-  scheduled: "Next run", due: "Due now", "catch-up": "Catch-up due", missed: "Missed occurrence",
-}
-
-function reasonText(run: AutomationRun): string {
-  const advice = automationReasonAdvice[run.reason ?? ""]
-  return advice ? advice.reason + " " + advice.next : "This run could not start. Open this run in Work for details."
 }
 
 function deliveryText(run: AutomationRun): string | null {
@@ -64,15 +38,6 @@ function deliveryText(run: AutomationRun): string | null {
     return "Slack delivery blocked. " + (advice?.next ?? "Open this run in Work for details.")
   }
   return null
-}
-
-function defaults(): AutomationDraft {
-  return { task: "", localTime: "09:00", timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, missedRunPolicy: "skip" }
-}
-
-function settings(rule: AutomationDraft): AutomationDraft {
-  const { task, localTime, timeZone, missedRunPolicy } = rule
-  return { task, localTime, timeZone, missedRunPolicy }
 }
 
 function useAutomationRead(
@@ -109,20 +74,6 @@ function useAutomationRead(
   return { status, loadError, acceptStatus, refresh }
 }
 
-function ScheduleTime({ run, timeZone }: { run: DailyOccurrence; timeZone: string }) {
-  const date = new Date(run.dueAt)
-  return <time dateTime={date.toISOString()}>{date.toLocaleString("en-CA", { timeZone, dateStyle: "medium", timeStyle: "short" })} ({timeZone})</time>
-}
-
-function ScheduleSummary({ rule, nextRun }: { rule: DailyScheduleRule; nextRun: AutomationStatus["nextRun"] }) {
-  return (
-    <div className="work-actions automation-summary">
-      <Status>{rule.enabled ? "Enabled" : "Paused"}</Status>
-      {nextRun && <span>{nextRunLabel[nextRun.disposition]} <ScheduleTime run={nextRun} timeZone={rule.timeZone} /></span>}
-    </div>
-  )
-}
-
 function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(turnID: string): void }) {
   const [limit, setLimit] = useState(10)
   return (
@@ -151,21 +102,25 @@ function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(tu
   )
 }
 
+function scheduleIdentity(status: AutomationStatus | null) {
+  return { ruleID: status?.rule?.ruleID ?? null, revision: status?.rule?.revision ?? null }
+}
+
 function useScheduleDraft(status: AutomationStatus | null) {
   const [edit, setEdit] = useState<Edit | null>(null)
   const [emptyDraft] = useState(defaults)
   const rule = status?.rule
   const scope = status?.scope
-  const revision = rule?.revision ?? null
+  const { ruleID, revision } = scheduleIdentity(status)
   const draft = edit?.draft ?? (rule ? settings(rule) : emptyDraft)
-  const input = edit ?? (scope ? { draft, revision, scope } : null)
+  const input = edit ?? (scope ? { draft, ruleID, revision, scope } : null)
 
   function change(next: AutomationDraft) {
-    if (scope) setEdit((current) => ({ draft: next, revision: current ? current.revision : revision, scope: current?.scope ?? scope }))
+    if (scope) setEdit((current) => ({ ...(current ?? { ruleID, revision, scope }), draft: next }))
   }
 
   function rebase(previous: number, next: DailyScheduleRule | null) {
-    setEdit((current) => current?.revision === previous && next ? { ...current, revision: next.revision } : current)
+    setEdit((current) => current?.revision === previous && next && current.ruleID === next.ruleID ? { ...current, revision: next.revision } : current)
   }
 
   return { input, hasEdits: edit !== null, draft, change, rebase, reset: () => setEdit(null) }
@@ -212,7 +167,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   const toggle = () => perform("toggle", async () => {
     if (!status?.rule || !status.scope) return
     const { rule, scope } = status
-    const next = await saveAutomation(token, conversation, scheduleUpdate({ draft: settings(rule), revision: rule.revision, scope }, !rule.enabled, slackDelivery, status.slackDestination?.url))
+    const next = await saveAutomation(token, conversation, scheduleUpdate({ draft: settings(rule), ruleID: rule.ruleID, revision: rule.revision, scope }, !rule.enabled, slackDelivery, status.slackDestination?.url))
     acceptStatus(next)
     schedule.rebase(rule.revision, next.rule)
     setNotice(next.rule?.enabled ? "Schedule enabled." : "Schedule paused.")
@@ -226,9 +181,9 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   })
 
   const runNow = () => perform("run", async () => {
-    if (!status) return
+    if (!status?.rule) return
     const requestID = attempt.current ??= crypto.randomUUID()
-    const { run } = await runAutomation(token, conversation, requestID)
+    const { run } = await runAutomation(token, conversation, requestID, status.rule)
     attempt.current = null
     acceptStatus({ ...status, runs: [run, ...status.runs.filter((item) => item.runID !== run.runID)] })
     read.refresh()
@@ -242,11 +197,6 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     change: (next: AutomationDraft) => { schedule.change(next); clearDraftFeedback() },
     reset: () => { schedule.reset(); clearDraftFeedback() },
   }
-}
-
-function scheduleUpdate({ draft, revision, scope }: Edit, enabled: boolean, slackDelivery: boolean, slackURL: string | undefined) {
-  return { ...draft, enabled, expectedRevision: revision, expectedProfileID: scope.profileID, expectedBindingID: scope.bindingID,
-    slackDelivery, expectedSlackDestinationURL: slackDelivery ? slackURL ?? null : null }
 }
 
 type AutomationActions = ReturnType<typeof useAutomationActions>

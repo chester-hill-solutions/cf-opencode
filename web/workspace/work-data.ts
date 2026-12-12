@@ -51,7 +51,7 @@ export function readTurn(token: string, key: string, turnID: string, signal: Abo
   return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder } }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
 }
 
-function automationPath(key: string) {
+export function automationPath(key: string) {
   return `${conversationPath(key)}/workspace/automation`
 }
 
@@ -71,8 +71,8 @@ export function verifySlackDestination(token: string, key: string, body: SlackDe
   return api<{ destination: SlackAutomationDestination }>(token, `${conversationPath(key)}${SLACK_DESTINATION_VERIFY_PATH}`, { body, signal })
 }
 
-export function runAutomation(token: string, key: string, requestID: string) {
-  return api<{ run: AutomationRun }>(token, `${automationPath(key)}/run`, { body: { requestID } })
+export function runAutomation(token: string, key: string, requestID: string, rule: NonNullable<AutomationStatus["rule"]>) {
+  return api<{ run: AutomationRun }>(token, `${automationPath(key)}/run`, { body: { requestID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision } })
 }
 
 export function previewGitHubReview(token: string, key: string, body: GitHubReviewPreviewInput, signal: AbortSignal) {

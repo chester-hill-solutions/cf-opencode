@@ -1,4 +1,6 @@
 import { z } from "zod"
+import { pinAutomationSource } from "../automation-index"
+import type { Env } from "../env"
 import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest,
   type TurnRecord, type TurnState } from "../turns"
 import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
@@ -18,6 +20,7 @@ import { workTurnPath } from "../work-turn-link"
 
 const STORAGE_KEY = "conversationAutomation"
 const RECEIPT_LIMIT = 200
+const REMOVED_RULE = "removedAutomationRule"
 
 export type { AutomationQueueOwner, AutomationScope } from "../conversation-state"
 
@@ -56,6 +59,7 @@ interface AutomationOptions {
   turnOutcome?: (turnID: string) => Promise<"terminal" | "active" | "missing">
   turnStates?: () => Promise<ReadonlyMap<string, TurnState>>
   conversationKey?: string
+  pinSource?: () => Promise<void>
   enqueueOwned: (text: string, turn: TurnRecord, automation: AutomationQueueOwner) => Promise<QueueAdmissionOutcome>
   queuedRunIDs?: () => Promise<readonly string[]>
   schedule: (at: number, fence: AutomationWakeFence) => Promise<void>
@@ -66,6 +70,7 @@ interface AutomationOptions {
 const uuidSchema = z.string().uuid()
 const saveSchema = z.strictObject({
   expectedRevision: z.number().int().positive().nullable(),
+  expectedRuleID: uuidSchema.nullable().optional(),
   expectedProfileID: z.string().min(1),
   expectedBindingID: z.string().min(1).nullable(),
   task: z.string().trim().min(1),
@@ -76,11 +81,19 @@ const saveSchema = z.strictObject({
   slackDelivery: z.boolean().optional(),
   expectedSlackDestinationURL: z.string().max(512).nullable().optional(),
 })
-const runSchema = z.strictObject({ requestID: uuidSchema })
+const ruleFence = z.strictObject({ expectedRuleID: uuidSchema, expectedRevision: z.number().int().positive() })
+const runSchema = z.union([ruleFence.extend({ requestID: uuidSchema }), z.strictObject({ requestID: uuidSchema })])
+type RuleFence = z.infer<typeof ruleFence>
+
+function matchesRule(rule: DailyScheduleRule, expected: RuleFence) {
+  return rule.ruleID === expected.expectedRuleID && rule.revision === expected.expectedRevision
+}
+
+function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
 const previewSchema = z.strictObject({ localTime: saveSchema.shape.localTime, timeZone: saveSchema.shape.timeZone })
 
 export function isAutomationRead(method: string, path: string): boolean {
-  return (method === "GET" && path === "/workspace/automation") ||
+  return (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
 }
 
@@ -114,11 +127,24 @@ export async function verifyDailyAutomation(owner: AutomationQueueOwner, options
   } catch { return "repository_unavailable" }
 }
 
-function bounded(runs: RunReceipt[], queuedRunIDs: readonly string[] = []): RunReceipt[] {
-  const queued = new Set(queuedRunIDs)
-  const live = runs.filter((run) => queued.has(run.runID))
+async function liveReceipts(runs: RunReceipt[], options: AutomationOptions) {
+  const [queued, states] = await Promise.all([options.queuedRunIDs?.(), options.turnStates?.()])
+  const active = new Set(queued)
+  return runs.filter(run => {
+    const state = run.turnID && states?.get(run.turnID)
+    return run.slackDelivery === "pending" || active.has(run.runID) || (state && !isTerminalTurn(state))
+  })
+}
+
+async function bounded(runs: RunReceipt[], options: AutomationOptions): Promise<RunReceipt[]> {
+  if (runs.length <= RECEIPT_LIMIT) return runs
+  const live = await liveReceipts(runs, options)
   const liveIDs = new Set(live.map((run) => run.runID))
   return [...runs.filter((run) => !liveIDs.has(run.runID)).slice(-RECEIPT_LIMIT), ...live]
+}
+
+function blockPending(run: RunReceipt): RunReceipt {
+  return run.slackDelivery === "pending" ? { ...run, slackDelivery: "blocked", slackDeliveryReason: "scope_changed" } : run
 }
 
 function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | undefined, now: number, destinationURL: string | null): DailyScheduleRule {
@@ -142,6 +168,12 @@ function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | 
 function savedSettings(input: z.infer<typeof saveSchema>, destinationURL: string | null): string {
   return JSON.stringify([input.expectedProfileID, input.expectedBindingID, input.task, input.localTime,
     input.timeZone, input.enabled, input.missedRunPolicy ?? "skip", destinationURL])
+}
+
+function nextOccurrence(stored: StoredAutomation, now: number): AutomationStatus["nextRun"] {
+  if (!stored.rule.enabled) return null
+  const plan = planDailySchedule(stored.rule, { now, processedThrough: stored.processedThrough })
+  return plan.due ?? (plan.next ? { ...plan.next, disposition: "scheduled" } : null)
 }
 
 function publicRun(run: RunReceipt): AutomationRun {
@@ -226,29 +258,48 @@ function matchesDestinationFence(
 
 export class ConversationAutomations {
   private delivering = false
+  private sourcePinned = false
   constructor(private readonly options: AutomationOptions) {}
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname
+    if (path === "/workspace/automation/index" && request.method === "GET") return this.indexSummary()
     if (path === "/workspace/automation/preview") return this.preview(request)
     if (path === GITHUB_REVIEW_PREVIEW_PATH) return this.previewReview(request)
     if (path === SLACK_DESTINATION_VERIFY_PATH) return this.verifyDestination(request)
     if (path === "/workspace/automation/run") return this.manualRunRequest(request)
     if (path !== "/workspace/automation") return new Response("not found", { status: 404 })
     if (request.method === "GET") return this.read()
-    if (request.method === "PUT") {
-      const input = saveSchema.safeParse(await request.json().catch(() => null))
-      if (!input.success) return response({ error: "Invalid automation settings." }, 400)
-      return this.options.withLock(() => this.save(input.data))
-    }
-    return new Response("method not allowed", { status: 405, headers: { allow: "GET, PUT" } })
+    if (request.method === "DELETE") return this.remove(request)
+    return this.saveRequest(request)
+  }
+
+  private async saveRequest(request: Request) {
+    if (request.method !== "PUT") return new Response("method not allowed", { status: 405, headers: { allow: "GET, PUT, DELETE" } })
+    const input = saveSchema.safeParse(await request.json().catch(() => null))
+    if (!input.success) return response({ error: "Invalid automation settings." }, 400)
+    return this.options.withLock(() => this.save(input.data))
   }
 
   private async manualRunRequest(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
     const input = runSchema.safeParse(await request.json().catch(() => null))
     if (!input.success) return response({ error: "A UUID requestID is required." }, 400)
-    return this.options.withLock(() => this.runNow(input.data.requestID))
+    const data = input.data
+    return this.options.withLock(() => this.runNow(data.requestID, "expectedRuleID" in data ? data : undefined))
+  }
+
+  private async remove(request: Request) {
+    const input = ruleFence.safeParse(await readBoundedJsonResponse(new Response(request.body), 1024, 5000).catch(() => null))
+    if (!input.success) return response({ error: "Choose the current schedule and revision." }, 400)
+    return this.options.withLock(async () => {
+      const stored = await this.deliveryState()
+      if (!stored || !matchesRule(stored.rule, input.data)) return staleRule()
+      const busy = await liveReceipts(stored.runs, this.options)
+      if (busy.length) return response({ error: "Wait for pending runs and deliveries before removing the automation." }, 409)
+      await this.clear(true)
+      return response({ ok: true })
+    })
   }
 
   private previewReview(request: Request): Promise<Response> {
@@ -280,6 +331,8 @@ export class ConversationAutomations {
     return this.options.withLock(async () => {
       // Publish the queue entry, receipt, processed date, and next wake together.
       await this.options.storage.transaction((txn) => this.processWake(txn, wake))
+      // A very old schedule may predate every surviving registry row.
+      await this.repairSource().catch(() => undefined)
       return undefined
     })
   }
@@ -292,9 +345,12 @@ export class ConversationAutomations {
     return at === undefined ? undefined : { at, ...fence(stored.rule) }
   }
 
-  async clear(): Promise<void> {
+  async clear(removed = false): Promise<void> {
     await this.options.storage.transaction(async (txn) => {
       await txn.delete(STORAGE_KEY)
+      // Older clients supplied only a revision. A replacement starts at 1
+      // again, so require rule identity after the first explicit removal.
+      if (removed) await txn.put(REMOVED_RULE, true)
       await this.options.cancel()
     })
   }
@@ -307,10 +363,10 @@ export class ConversationAutomations {
     const current = stored.runs[index]
     if (!current) return
     if (current.status !== "queued") return
-    stored.runs[index] = { ...current, status: "blocked", reason,
-      ...(stored.slackDestination ? { slackDelivery: "pending" as const } : {}) }
+    // A later opt-in cannot authorize a notice for an earlier run.
+    stored.runs[index] = { ...current, status: "blocked", reason }
     await this.options.storage.put(STORAGE_KEY, stored)
-    if (stored.slackDestination) await this.options.scheduleDelivery?.(this.now())
+    if (current.slackDelivery === "pending") await this.options.scheduleDelivery?.(this.now())
   }
 
   /** Settlement hook: retain the public reply for the receipt's one Slack notice. */
@@ -349,12 +405,24 @@ export class ConversationAutomations {
     return stored?.runs.some((run) => run.slackDelivery === "pending") ? this.now() : undefined
   }
 
+  /** Older saves could remove the destination while leaving undeliverable notices pending. */
+  private deliveryState() {
+    return this.options.storage.transaction(async txn => {
+      const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
+      if (stored && !stored.slackDestination && stored.runs.some(run => run.slackDelivery === "pending")) {
+        stored.runs = stored.runs.map(blockPending)
+        await txn.put(STORAGE_KEY, stored)
+      }
+      return stored
+    })
+  }
+
   /** Post each pending receipt once; re-verifies the destination before posting. */
   async deliverPending(): Promise<void> {
     if (this.delivering || !this.options.postSlack) return
     this.delivering = true
     try {
-      const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+      const stored = await this.deliveryState()
       if (!stored?.slackDestination) return
       const verified = new Map<string, boolean>()
       let chain = Promise.resolve()
@@ -372,6 +440,9 @@ export class ConversationAutomations {
     if (!ready.ready || !post || !destination) return
     const verdict = await this.destinationVerdict(stored, destination, verified)
     if (verdict !== "ok") { await this.markDelivery(run.runID, "blocked", verdict); return }
+    // Verification may have raced an opt-out, including a subsequent opt-in.
+    const latest = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+    if (!latest?.runs.some(item => item.runID === run.runID && item.slackDelivery === "pending")) return
     try {
       await post(destination.channelID, destination.rootTs, formatAutomationSlackDelivery(run, ready.text))
       await this.markDelivery(run.runID, "delivered")
@@ -431,6 +502,24 @@ export class ConversationAutomations {
     return resolveSlackDestination(this.options.slackDestination?.(), scope)?.view
   }
 
+  private async indexSummary() {
+    try {
+      const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
+      if (!stored) return response(null)
+      parseDailyScheduleRule(stored.rule)
+      return await this.view(stored, undefined, true)
+    } catch {
+      return response({ error: "Could not read the automation." }, 503)
+    }
+  }
+
+  private async repairSource(stored?: StoredAutomation) {
+    if (this.sourcePinned || !this.options.pinSource || !this.options.conversationKey) return
+    if (!stored && !await this.options.storage.get(STORAGE_KEY)) return
+    await this.options.pinSource()
+    this.sourcePinned = true
+  }
+
   private async read(): Promise<Response> {
     const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
     if (!stored) {
@@ -438,6 +527,8 @@ export class ConversationAutomations {
       const destination = this.destinationView(scope)
       return response({ rule: null, scope, nextRun: null, runs: [], slackDelivery: false, ...(destination ? { slackDestination: destination } : {}) })
     }
+    // Opening an exact pre-index Work key also makes its paused schedule discoverable again.
+    await this.repairSource(stored).catch(() => undefined)
     const target = this.destinationView(stored.scope)
     const destination = target && sameAutomationScope(stored.scope, await this.options.scope()) ? target : undefined
     return this.view(stored, destination)
@@ -473,14 +564,13 @@ export class ConversationAutomations {
     })
   }
 
-  private async view(stored: StoredAutomation, destination?: SlackAutomationDestination): Promise<Response> {
-    const plan = stored.rule.enabled
-      ? planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough }) : null
+  private async view(stored: StoredAutomation, destination?: SlackAutomationDestination, index = false): Promise<Response> {
+    const nextRun = nextOccurrence(stored, this.now())
     const turnStates = await this.options.turnStates?.() ?? new Map<string, TurnState>()
     const status: AutomationStatus = {
       rule: stored.rule,
       scope: stored.scope,
-      nextRun: plan?.due ?? (plan?.next ? { ...plan.next, disposition: "scheduled" } : null),
+      nextRun,
       ...(destination ? { slackDestination: destination } : {}),
       slackDelivery: Boolean(stored.slackDestination),
       runs: [...stored.runs].sort((left, right) => right.at - left.at).map((run) => {
@@ -492,14 +582,24 @@ export class ConversationAutomations {
         }
       }),
     }
-    return response(status)
+    return response(index ? { ...status, runs: status.runs.slice(0, 1) } : status)
   }
 
   private async save(input: z.infer<typeof saveSchema>): Promise<Response> {
+    if (input.expectedRuleID === undefined && await this.options.storage.get(REMOVED_RULE)) return staleRule()
     const prepared = await this.prepareSave(input)
     if (prepared instanceof Response) return prepared
     const { rule, stored } = prepared
+    try { await this.repairSource(stored) }
+    catch { return response({ error: "Could not register the automation. No changes saved." }, 503) }
     await this.options.storage.transaction(async (txn) => {
+      // Re-read after indexing so a racing delivery acknowledgement cannot be lost.
+      const previous = await txn.get<StoredAutomation>(STORAGE_KEY)
+      if (previous) {
+        const same = previous.slackDestination && previous.slackDestination.url === stored.slackDestination?.url &&
+          sameAutomationScope(previous.scope, stored.scope)
+        stored.runs = await bounded(same ? previous.runs : previous.runs.map(blockPending), this.options)
+      }
       await txn.put(STORAGE_KEY, stored)
       if (rule.enabled) await this.arm(stored)
       else await this.options.cancel()
@@ -513,13 +613,14 @@ export class ConversationAutomations {
     const { currentScope, prior, rule, slackDestination } = prepared
     const stored: StoredAutomation = { rule, scope: currentScope, ...(prior?.processedThrough ? { processedThrough: prior.processedThrough } : {}),
       ...(slackDestination ? { slackDestination } : {}),
-      runs: bounded(prior?.runs ?? [], await this.options.queuedRunIDs?.() ?? []) }
+      runs: [] }
     return { rule, stored }
   }
 
   private saveFenceError(input: z.infer<typeof saveSchema>, currentScope: AutomationScope, prior: StoredAutomation | undefined): Response | undefined {
     const expected: AutomationScope = { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }
     if (!sameAutomationScope(expected, currentScope)) return response({ error: "The active workspace scope changed." }, 409)
+    if (input.expectedRuleID !== undefined && input.expectedRuleID !== (prior?.rule.ruleID ?? null)) return staleRule()
     if ((prior?.rule.revision ?? null) !== input.expectedRevision) return response({ error: "The automation revision is stale." }, 409)
     return undefined
   }
@@ -553,14 +654,18 @@ export class ConversationAutomations {
     return { currentScope, prior, rule, slackDestination }
   }
 
-  private async runNow(requestID: string): Promise<Response> {
+  private async runNow(requestID: string, expected?: RuleFence): Promise<Response> {
     return this.options.storage.transaction(async (txn) => {
       const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
       if (!stored) return response({ error: "Save an automation before running it." }, 409)
       const prior = stored.runs.find((run) => run.trigger === "manual" && run.requestID === requestID)
       if (prior) return response({ run: publicRun(prior) })
+      if (expected ? !matchesRule(stored.rule, expected) : await txn.get(REMOVED_RULE)) return staleRule()
+      if (stored.slackDestination && stored.runs.filter(item => item.slackDelivery === "pending").length >= RECEIPT_LIMIT) {
+        return response({ error: "Wait for pending Slack deliveries before starting another run." }, 409)
+      }
       const run = await this.manualReceipt(stored, requestID)
-      stored.runs = bounded([...stored.runs, run], await this.options.queuedRunIDs?.() ?? [])
+      stored.runs = await bounded([...stored.runs, run], this.options)
       await txn.put(STORAGE_KEY, stored)
       return response({ run: publicRun(run) })
     })
@@ -617,7 +722,7 @@ export class ConversationAutomations {
     const occurrence = plan.due
     const receipt = await this.occurrenceReceipt(stored, occurrence, now)
     stored.processedThrough = occurrence.localDate
-    stored.runs = bounded([...stored.runs, receipt], await this.options.queuedRunIDs?.() ?? [])
+    stored.runs = await bounded([...stored.runs, receipt], this.options)
     await txn.put(STORAGE_KEY, stored)
     await this.scheduleReceiptDelivery(receipt, now)
     const after = planDailySchedule(stored.rule, { now: this.now(), processedThrough: stored.processedThrough })
@@ -657,8 +762,8 @@ export class ConversationAutomations {
 
 export interface AutomationWiringDeps {
   storage: DurableObjectStorage
-  env: SlackDestinationBindings["env"]
-  key: string | undefined
+  env: SlackDestinationBindings["env"] & Pick<Env, "SETTINGS">
+  key: () => string | undefined
   withLock: AutomationOptions["withLock"]
   scope: AutomationOptions["scope"]
   binding: AutomationOptions["review"]["binding"]
@@ -675,7 +780,7 @@ export interface AutomationWiringDeps {
 export function createConversationAutomations(deps: AutomationWiringDeps): ConversationAutomations {
   return new ConversationAutomations({
     storage: deps.storage, withLock: deps.withLock, scope: deps.scope,
-    slackDestination: () => ({ key: deps.key, env: deps.env }),
+    slackDestination: () => ({ key: deps.key(), env: deps.env }),
     review: { binding: deps.binding, token: deps.token },
     enqueueOwned: deps.enqueueOwned, schedule: deps.schedule, cancel: deps.cancel,
     queuedRunIDs: deps.queuedRunIDs, scheduleDelivery: deps.scheduleDelivery, postSlack: deps.postSlack,
@@ -684,6 +789,6 @@ export function createConversationAutomations(deps: AutomationWiringDeps): Conve
       return turn ? (isTerminalTurn(turn.state) ? "terminal" : "active") : "missing"
     },
     turnStates: async () => projectedTurnStates(await deps.state()),
-    conversationKey: deps.key,
+    get conversationKey() { return deps.key() }, pinSource: () => pinAutomationSource(deps.env, deps.key()),
   })
 }
