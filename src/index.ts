@@ -148,13 +148,18 @@ async function authorizedApi(request: Request, env: Env, url: URL, ctx: Executio
   if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
     return Response.json({ error: "operator authorization required" }, { status: 403 })
   }
-  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && isConversationInteractionRequest(request, url)) {
+  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && restrictedInteraction(request, url)) {
     return Response.json({ error: "unauthorized" }, { status: 401 })
   }
   const response = url.pathname === "/api/session" && request.method === "GET"
     ? await browserSessionContext(env, auth.actor)
     : await handleScopedApi(request, env, url, { ctx, actor: auth.actor })
   return withSessionCookies(response, auth.actor)
+}
+
+function restrictedInteraction(request: Request, url: URL) {
+  return isConversationInteractionRequest(request, url) ||
+    (request.method === "DELETE" && url.pathname.split("/").filter(Boolean).slice(3).join("/") === "workspace/automation")
 }
 
 async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {

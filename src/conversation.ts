@@ -407,7 +407,7 @@ export class Conversation extends DurableObject<Env> {
       startStream: sessionID => this.turnExecution.startStream(sessionID),
       waitUntil: (promise) => ctx.waitUntil(promise),
     })
-    this.automations = createConversationAutomations({ storage: ctx.storage, env, key: this.key,
+    this.automations = createConversationAutomations({ storage: ctx.storage, env, key: () => this.key,
       withLock: (task) => this.admissions.withLock(task), scope: () => this.automationScope(),
       binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
       enqueueOwned: (text, turn, automation) => this.admissions.enqueueOwned(text, undefined, { turn, automation }),

@@ -7,6 +7,7 @@ export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "ti
 
 export interface AutomationUpdate extends AutomationDraft {
   expectedRevision: number | null
+  expectedRuleID?: string | null
   expectedProfileID: string
   expectedBindingID: string | null
   enabled: boolean

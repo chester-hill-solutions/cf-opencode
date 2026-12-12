@@ -1,3 +1,5 @@
+import { agentNameRoute } from "./agent-name-route"
+import { agentAutomations } from "./agent-automations"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
 import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
@@ -23,6 +25,7 @@ const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
     /^workspace\/(?:discard|sync|publish|review\/(?:restore|github-ci))$/,
     /^workspace\/automation\/(?:preview|run|github\/preview|slack-destination\/verify)$/,
   ],
+  DELETE: [/^workspace\/automation$/],
   PUT: [/^workspace\/(?:automation|profile|repository|sync)$/],
 }
 
@@ -122,6 +125,8 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
 function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
   request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
 }) {
+  if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
+  if (operation === "GET /api/agent/automations") return agentAutomations(env, url, agent).catch(unavailable)
   if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
     return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope])).catch(unavailable)

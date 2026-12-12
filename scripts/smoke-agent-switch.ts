@@ -3,6 +3,8 @@ import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type BrowserContext, type Page, type Route } from "playwright"
 
+import { management, managementFixture } from "./smoke-agent-management"
+
 const origin = "https://agent-switch.invalid"
 const screenshots = Bun.env.AGENT_SWITCH_SCREENSHOTS
 const personal = { tenantID: "mine", agentID: "default", name: "Personal assistant", personal: true, slack: false }
@@ -44,7 +46,9 @@ function fixture() {
       policyBounds: { dailyBudgetUSD: 0, maxContainers: 3, permissions: { allow: null, ask: [], deny: [] }, mandatoryDeny: [] },
     } })
   }
+  const { routes: managementRoutes, checks } = managementFixture(() => state.active)
   const routes: Record<string, (route: Route) => Promise<void>> = {
+    ...managementRoutes,
     "POST /api/session/agent": activate,
     "GET /api/agent/preferences": preferences,
     "GET /api/agent/models": route => route.fulfill({ json: { models: [
@@ -81,7 +85,7 @@ function fixture() {
     state.unexpected.push(key)
     return route.fulfill({ status: 403, json: {} })
   }
-  return { state, handle }
+  return { state, handle, checks }
 }
 
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
@@ -125,15 +129,27 @@ async function switching(context: BrowserContext, state: State) {
   await button(page, "Add API key").click()
   await page.locator("#provider-secret").fill("unsubmitted-test-key")
   assert(await picker(page).isDisabled())
+  await button(page, "Rename agent").click()
+  await page.locator("#agent-name").fill("Private rename draft")
+  await button(page, "Manage automations").click()
+  await button(page, "Edit schedule").click()
+  await page.getByLabel("Task (required)").fill("Private automation draft")
   const other = await context.newPage()
   await other.goto(origin + "/settings/?setup=1")
   await verify(other, personal)
   await change(other, shared)
   await verify(other, shared)
+  await button(other, "Rename agent").click()
+  await other.getByText(/name is read-only/).waitFor()
+  await button(other, "Manage automations").click()
+  await other.getByText(/No daily schedules/).waitFor()
   await check(other, "shared")
   assert.equal(other.url(), origin + "/settings/")
   await page.bringToFront()
   await verify(page, shared)
+  assert.equal(await page.locator("#agent-name").count(), 0)
+  assert.equal(await page.getByLabel("Task (required)").count(), 0)
+  assert(!await page.evaluate(() => /Private (rename|automation) draft/.test(JSON.stringify([sessionStorage, localStorage]))))
   assert(!await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]).includes("unsubmitted-test-key")))
   await other.close()
   await page.goto(origin + "/workspace/")
@@ -148,6 +164,7 @@ async function switching(context: BrowserContext, state: State) {
 }
 
 async function recovery(page: Page, state: State) {
+  const writes = state.writes
   state.reject = true
   await picker(page).selectOption("group/default")
   await button(page, "Switch agent").click()
@@ -164,7 +181,7 @@ async function recovery(page: Page, state: State) {
   await button(page, "Save settings").click()
   await verify(page, shared)
   assert(state.stale > 0)
-  assert.equal(state.writes, 0)
+  assert.equal(state.writes, writes)
   state.revoked = true
   await page.reload()
   await page.getByText(/previous agent is no longer available/).waitFor()
@@ -182,13 +199,14 @@ try {
   for (const width of [1280, 375, 320]) {
     const context = await browser.newContext({ viewport: { width, height: 840 }, serviceWorkers: "block" })
     context.setDefaultTimeout(7000)
-    const { state, handle } = fixture()
+    const { state, handle, checks } = fixture()
     context.on("page", page => page.on("pageerror", error => state.unexpected.push(error.message)))
     await context.route("**/*", handle)
     try {
       const page = await switching(context, state)
+      await management(page, checks)
       await recovery(page, state)
-      console.log("PASS agent switching, cross-tab invalidation and revoked access at " + width + "px")
+      console.log("PASS agent naming, automation lifecycle, switching and revoked access at " + width + "px")
     } finally {
       await context.close()
     }
