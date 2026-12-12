@@ -129,7 +129,10 @@ async function join(ctx: Context, preview: boolean) {
   if (target instanceof Response) return target
   const { who, workspace, directory, role } = ctx.authority
   const receipt = { workspaceID: workspace.workspaceID, workspaceName: workspace.workspaceName }
-  if (target.recipient) return target.recipient === who.userID && role ? accessResponse(receipt) : denied()
+  if (target.recipient) {
+    if (target.recipient !== who.userID || role !== target.role) return denied()
+    return accessResponse(preview ? { ...receipt, role, expiresAt: target.expiresAt } : receipt)
+  }
   if (role || directory.members.length >= 100) return stale()
   if (preview) return accessResponse({ ...receipt, role: target.role, expiresAt: target.expiresAt })
   // An index is only a discovery hint. Write before the authoritative commit to

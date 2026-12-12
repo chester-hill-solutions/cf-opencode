@@ -33,6 +33,8 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   const join = () => invitee.call(personal, accept, invitation)
   expect((await join()).ok).toBe(true)
   expect((await join()).ok).toBe(true)
+  // The invite remains safely reviewable if acceptance succeeded but the reply was lost.
+  expect(await (await invitee.call(personal, send + "/preview", invitation)).json()).toMatchObject({ workspaceID, role: "member" })
   const linked = await invitee.read()
   expect(linked.binding).toMatchObject(guest.target)
   expect(linked.agents).toContainEqual(expect.objectContaining({ ...owner.target, role: "member" }))
