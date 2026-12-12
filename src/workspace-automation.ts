@@ -30,6 +30,8 @@ export interface AutomationRun {
   /** Exact Work history path, present only while the linked turn is retained. */
   turnHistoryPath?: string
   reason?: string
+  webhookDuplicates?: number
+  webhookLastDuplicateAt?: number
   slackDelivery?: "pending" | "delivered" | "blocked"
   slackDeliveryReason?: string
 }
@@ -50,3 +52,7 @@ export interface AutomationWebhook {
   event: string
   fields: string[]
 }
+
+export const reservedWebhookFields = new Set(["__proto__", "prototype", "constructor", "event", "authorization", "cookie", "password", "secret", "token", "api_key", "apikey"])
+export const webhookEventPattern = /^[a-zA-Z0-9_.:-]{1,64}$/
+export const webhookFieldPattern = /^[A-Za-z][A-Za-z0-9_-]{0,47}$/

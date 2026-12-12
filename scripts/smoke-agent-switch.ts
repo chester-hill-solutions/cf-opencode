@@ -7,8 +7,8 @@ import { management, managementFixture } from "./smoke-agent-management"
 
 const origin = "https://agent-switch.invalid"
 const screenshots = Bun.env.AGENT_SWITCH_SCREENSHOTS
-const personal = { tenantID: "mine", agentID: "default", name: "Personal assistant", personal: true, slack: false }
 const shared = { tenantID: "group", agentID: "default", name: "Team assistant", personal: false, slack: true }
+const personal: typeof shared & { role?: "owner" | "admin" } = { tenantID: "mine", agentID: "default", name: "Personal assistant", personal: true, slack: false }
 
 function fixture() {
   const state = {
@@ -204,7 +204,15 @@ try {
     await context.route("**/*", handle)
     try {
       const page = await switching(context, state)
-      await management(page, checks)
+      await management(page, checks, () => { personal.role = "owner" })
+      personal.role = "admin"
+      await page.reload()
+      await button(page, "Manage automations").click()
+      await page.getByText("New daily task").waitFor()
+      assert.equal(await button(page, "Webhook").count(), 0)
+      delete personal.role
+      await page.reload()
+      await verify(page, personal)
       await recovery(page, state)
       console.log("PASS agent naming, automation lifecycle, switching and revoked access at " + width + "px")
     } finally {
