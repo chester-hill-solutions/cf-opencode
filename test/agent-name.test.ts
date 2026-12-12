@@ -4,7 +4,9 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest"
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { normalizeAgentName } from "../src/agent-name"
 import { agentNameRoute } from "../src/agent-name-route"
-import { AgentProviderStore } from "../src/agent-provider-store"
+import { ProviderFixture } from "./helpers/agent-providers"
+import { providerRevisionHeader, liveModelHeader } from "../src/agent-provider-route"
+import { AgentProviderStore, providerAccountKey } from "../src/agent-provider-store"
 import { agentSettingsName, DEFAULT_AGENT } from "../src/vault"
 import { applyMigration } from "./helpers/tenancy-schema"
 
@@ -26,11 +28,15 @@ function send(method = "GET", body?: object, target = home, suffix = "") {
 }
 
 async function connect() {
+  const runtime = new ProviderFixture()
+  runtime.namingModels = ["gpt-4o-mini", "gpt-6-luna", "large-model"]
+  await runtime.install(providerAccountKey(home))
   const store = new AgentProviderStore(stub, home, env.VAULT_MASTER_KEY)
   await store.save(await store.load(), "openai", {
     id: "cred_synthetic", integrationID: "openai", active: true, label: "Private provider",
     value: { type: "key", key: secret },
   })
+  return runtime
 }
 
 beforeAll(async () => {
@@ -113,7 +119,8 @@ it("rejects unsafe and unbounded replies and hides authentication errors while p
 
 it("serializes prepaid daily slots per agent and rejects global quota calls", async () => {
   const url = "https://settings/agent-name-quota"
-  const init = { method: "POST" }
+  const init = { method: "POST", body: JSON.stringify({ model: "gpt-4o-mini", expectedVersion: 0 }),
+    headers: { [providerRevisionHeader]: "0", [liveModelHeader]: "gpt-4o-mini" } }
   const runs = await Promise.all(Array.from({ length: 12 }, () => stub.fetch(url, init)))
   expect(runs.filter(result => result.status === 204)).toHaveLength(10)
   expect(runs.filter(result => result.status === 429)).toHaveLength(2)
@@ -123,4 +130,71 @@ it("serializes prepaid daily slots per agent and rejects global quota calls", as
   const other = env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
   expect((await other.fetch(url, init)).status).toBe(204)
   expect((await env.SETTINGS.getByName("global").fetch(url, init)).status).toBe(403)
+})
+
+const controls = () => send("GET", undefined, home, "/suggest")
+const update = (model: string, limit: number, expectedVersion: number) =>
+  send("PUT", { model, limit, expectedVersion }, home, "/suggest")
+const generate = (model: string, expectedVersion: number) =>
+  send("POST", { model, expectedVersion }, home, "/suggest")
+
+it("lists only live low-cost models on demand, persists the exact choice and charges only explicit attempts", async () => {
+  const runtime = await connect()
+  expect((await send()).ok).toBe(true)
+  expect(runtime.requests).toEqual([])
+  const initial = await (await controls()).json<{ models: { id: string }[]; resetAt: number }>()
+  expect(initial.models.map(item => item.id)).toEqual(["gpt-4o-mini", "gpt-6-luna"])
+  expect(initial.resetAt % 86_400_000).toBe(0)
+  expect(initial).toMatchObject({ model: "gpt-4o-mini", used: 0, limit: 10, version: 0 })
+  expect((await update("large-model", 1, 0)).status).toBe(400)
+  expect((await update("gpt-6-luna", 11, 0)).status).toBe(400)
+  expect(await (await update("gpt-6-luna", 1, 0)).json()).toMatchObject({ model: "gpt-6-luna", limit: 1, version: 1 })
+  expect((await update("gpt-4o-mini", 2, 0)).status).toBe(409)
+  expect((await suggestion()).status).toBe(409)
+  expect((await generate("gpt-4o-mini", 1)).status).toBe(409)
+  expect(fetch).not.toHaveBeenCalled()
+  const outbound = vi.fn(async (_request: Request) => completion("River"))
+  vi.stubGlobal("fetch", outbound)
+  expect(await (await generate("gpt-6-luna", 1)).json()).toEqual({ name: "River" })
+  expect(await outbound.mock.calls[0]?.[0]?.json()).toMatchObject({
+    model: "gpt-6-luna", reasoning_effort: "none", max_completion_tokens: 16, stream: false,
+  })
+  expect((await generate("gpt-6-luna", 1)).status).toBe(429)
+  expect(outbound).toHaveBeenCalledTimes(1)
+  expect(await (await controls()).json()).toMatchObject({ used: 1, limit: 1 })
+})
+
+it("never substitutes unavailable models, permits disabling during outages and keeps manual naming free", async () => {
+  const runtime = await connect()
+  runtime.namingModels = ["gpt-6-luna"]
+  expect((await generate("gpt-4o-mini", 0)).status).toBe(503)
+  expect((await update("gpt-4o-mini", 0, 0)).ok).toBe(true)
+  expect((await update("gpt-4o-mini", 10, 1)).status).toBe(503)
+  expect((await update("gpt-6-luna", 1, 1)).status).toBe(200)
+  runtime.offline = true
+  expect((await generate("gpt-6-luna", 2)).status).toBe(503)
+  expect(await (await update("gpt-6-luna", 0, 2)).json()).toMatchObject({ used: 0, limit: 0, models: [] })
+  expect((await send("PUT", { name: "Atlas", expectedName: "Original" })).ok).toBe(true)
+  runtime.offline = false
+  expect((await generate("gpt-6-luna", 3)).status).toBe(429)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it("migrates existing counts and preserves spent slots after edits, uncertain outcomes and midnight", async () => {
+  await connect()
+  const now = Date.now()
+  const day = Math.floor(now / 86_400_000)
+  await runInDurableObject(stub, (_instance, ctx) => ctx.storage.put("agent-name-suggestions", { day, count: 2 }))
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now)
+  try {
+    expect(await (await controls()).json()).toMatchObject({ limit: 10, used: 2, version: 0 })
+    const outbound = vi.fn(async () => new Response("failure", { status: 503 }))
+    vi.stubGlobal("fetch", outbound)
+    expect((await suggestion()).status).toBe(503)
+    expect(await (await update("gpt-6-luna", 3, 0)).json()).toMatchObject({ used: 3, limit: 3 })
+    expect((await generate("gpt-6-luna", 1)).status).toBe(429)
+    expect(outbound).toHaveBeenCalledTimes(1)
+    clock.mockReturnValue((day + 1) * 86_400_000)
+    expect(await (await controls()).json()).toMatchObject({ model: "gpt-6-luna", used: 0, limit: 3, version: 1 })
+  } finally { clock.mockRestore() }
 })
