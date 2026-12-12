@@ -6,10 +6,13 @@ reference; none of them schedules work. If another document disagrees with this
 one, this one wins. The reconciliation record in §8 says what each former plan
 became.
 
-Last reconciled 2026-12-03. Previous planning authorities folded in here include
+Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
+
+See the [delegated work review](#delegated-work-review) for the December 12
+proposal, its scope decisions and what remains conditional.
 
 Start with the [current product sequence](#current-product-sequence). The
 [gate ledger](#current-gate-ledger) records release prerequisites, and
@@ -1277,6 +1280,90 @@ workspace recovery. Record what ran so a failure can be reproduced. Reserve
 release freezes and staged upgrade and rollback rehearsals for wider rollout
 or changes that migrate retained user state.
 
+<a id="delegated-work-review"></a>
+**Delegated work review · 12 December 2026**
+
+**Decision.** Keep the [current order](#product-work-order) and the
+[gate ledger](#current-gate-ledger). The integrated competitive and engineering
+review supplies a candidate test for the existing contract. Can a small
+engineering team delegate work, close its client and recover independently
+checked changes, decisions and costs from another client? CHS can supply the
+trusted internal case. External validation belongs to G2.
+
+Only reconciliation is approved. Product and the Chief of Staff decide whether
+to fund the [bounded exercise](#delegated-work-exercise), approve limits and
+freeze pilot targets. The Engineering Manager coordinates owners and a separate
+reviewer on the integrated revision. The proposed twelve weeks, staffing,
+priority labels and sprint list confer no delivery dates, assignments or
+authority for experiments. [Package and review decisions](#integrated-review-map)
+map to existing work. The non-goals in §9, decisions in §10 and gate status stand.
+
+**Source checkpoint.** Last reviewed [main at ed74d1a](https://github.com/chester-hill-solutions/cf-opencode/tree/ed74d1a10e451c0d115c6031f02fe55063d02af8).
+Separate merged source, deterministic fixtures, exact native artifacts, hosted
+behavior and independent external use. Record environment, command, revision,
+result and reviewer. Keep proposals and missing evidence explicit.
+
+| Already available in source | What still needs proof |
+| --- | --- |
+| #296 offline checks, #330 startup context, #333 [harness setup](../integrations/harness/README.md), #334 [browser attachment](runbooks/agent-browser.md), #338 [MCP branch status](mcp-apps.md) and [#340 signed-in Chat](https://github.com/chester-hill-solutions/cf-opencode/pull/340) merged. | Reuse Work, Chat, the launcher, status card, CLI and original branch receipts. A status read or successful connection cannot certify runtime compatibility, task completion or independent installation. |
+| [#332 recovery drill](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49028039736) at `d404401` checked synthetic Stow identity, files, S3 data and metadata across Linux hosts after both restarts. Source builds preserved session events in both directions with `166432da`. Separate Worker fixtures retained the runtime through interrupted approval and usage settlement. | Repeat on the exact Worker and both proposed images, including optional components, before rollout. A killed sandbox with a paid request in flight remains unproved. [Recovery procedure](runbook.md#rehearse-recovery-on-a-different-host). |
+| [#335 private agent broker](provider-channel.md#isolated-private-agent-runs) merged at `45f5170`. Its opt-in path requires a fresh repository-free run, a fixed model and native interception. | Keep it off pending native qualification. It cannot isolate the repository workers below. Ordinary Work and Slack retain their credential exposure. Keep the one-operator, trusted-repository boundary. |
+| [Configuration](../wrangler.jsonc) still pins both images to `86d9b9d79f…`. #342 closed unmerged. [#343](https://github.com/chester-hill-solutions/cf-opencode/pull/343) proposed `20f5c54148…` for both at review. | Recheck the latest candidate and serving versions independently. Keep [pinned starts](runbook.md#prepare-and-recover-a-branch-in-work) disabled until both images qualify, old warm instances drain and a fresh checkout passes. Never silently follow a moving base. |
+
+**Order and entry criteria**
+
+1. **A · Existing correctness work.** Keep W0 first. Reproduce [E25–E27](evidence/code-assessment-2026-12-10.md)
+   on the current revision. Recover cold Review without claiming fresh evidence,
+   test lost replies below, at and beyond eviction after 200 newer keys, and
+   continue the original Slack turn after credential verification and restart.
+   Require the original receipt or an explicit recovery choice before new work.
+   Preserve Now 1–3, including E19/E20, R1-7a before R1-7 and the independent
+   hybrid PORT-4a/5b/7a track. Inventory callers, recovery and setup first.
+2. **B · Conditional single recipient.** After the scoped identity and caller
+   prerequisites, demonstrate one cold recipient, one deduplicated delivery and
+   recovery by a second authorized client. Require a recorded decision, known
+   settlement or retained uncertainty, and explicit evidence gaps.
+3. **C · Conditional integration.** Only after B and the required checker,
+   isolation and base-commit support qualify in the test environment, consider
+   the exercise below. Use controlled fixtures while hosted actions are held.
+4. **D · Operate and measure.** Keep R0-1/R0-15 upgrade, restore and backout,
+   [matched comparisons](#delegated-work-measures) and install qualification
+   with their existing owners. PORT proceeds under its own gates. Broad W5
+   expansion requires C0, G1 and G1-C. G2 still requires five independent
+   own-account teams, later repeat use, unaided upgrade and rollback/restore
+   and a public-API repo-to-draft integration. G3 still requires demand.
+
+<a id="delegated-work-exercise"></a>
+**Proposed minimum exercise · R1-4, R2-9, G0/G1-C**
+
+1. Run read-only setup diagnostics. From a supported client freeze the goal,
+   base commit, policy, independent acceptance test and cost ceiling. Keep
+   repository-free single tasks available. Choose two explicit worker tasks and
+   one dependent integration task. Start both workers at that exact commit in
+   separate workspaces with one writer per tree, narrowed grants and atomic
+   claims. Reject prerequisite cycles. A claim alone cannot unlock integration.
+2. Submit through existing admission. Disconnect and redeliver one direct
+   message during a cold restart. Recover the original task and turn IDs.
+   Distinguish acceptance, delivery, harness incorporation and model consumption.
+   Report context gaps without revealing withheld data. Show expired, blocked
+   or budget-limited work.
+3. Change a contract or data input without overlapping edits. Show which
+   downstream result became stale and why. Bound transitive traversal even for
+   cyclic evidence. Keep historical receipts and distinguish declarations,
+   observations, missing inputs and verified checks. Refresh evidence for
+   unchanged bytes without inventing a new revision. Limit regeneration by
+   attempts and cost. Neither a declaration nor a disjoint diff proves correctness.
+4. Block on conflicting edits, failed prerequisites or missing required proof.
+   Check the exact combined commit and tree in a separate integration workspace
+   with an independent checker and sealed dependencies. Recover from a second
+   authorized client, showing child receipts, current and historical evidence,
+   risk, usage and pending decisions. Revoke an unused grant, cancel work and
+   reconcile an uncertain dispatch without a second charge or hidden retry.
+5. Use a simulated draft by default. Publication requires separate explicit
+   human approval for the checked revision and a fresh remote-head comparison.
+   Preserve one draft across retries and make changed revisions require fresh
+   checks. Hosted publication remains on hold.
+
 <a id="engineering-delivery-checkpoint"></a>
 **Engineering delivery checkpoint, December 3.** The Chief of Staff owns
 product decisions. The standing Engineering Manager owns the queue, reviews
@@ -1409,6 +1496,8 @@ workflows have a separate machine-start record below. On December 3,
 composite-workspace checks.
 [December 2 combined gate](evidence/hybrid-local-gate-2026-12-02.json) ·
 [December 3 assessment](evidence/code-assessment-2026-12-03.md).
+
+<a id="product-work-order"></a>
 
 | Order | Work packet and existing owner | Deliverable and dependency | Exit evidence |
 |---|---|---|---|
@@ -4600,6 +4689,44 @@ Keep maintenance/reuse recommendations distinct from demonstrated cost, speed,
 security or coding-quality advantages. No comparative claim closes a product
 gate, and no comparative decision alone authorizes a runtime cutover.
 
+<a id="delegated-work-measures"></a>
+**Delegated work comparisons (R0-2/3/23, COMP-011).** Independent QA freezes
+at least ten representative tasks across at least two repositories, independent
+acceptance tests, matched revisions, resources and conditions, repetitions,
+pairing and uncertainty reporting. Specify cleanup and cost attribution.
+Require explicit spend approval and enforceable pre-call bounds before paid runs. An
+admission estimate is insufficient.
+
+**Cost per independently accepted task** equals total attributable inference,
+compute, storage and human review/intervention cost across all attempts
+divided by independently accepted tasks. Include failures, retries and
+rejected work. Report human time separately and monetize only at an agreed
+rate. Unknown charges or missing rates leave the full cost unknown. With zero
+acceptances the ratio is undefined. Report known totals, unknowns, counts,
+acceptance rate, time to first accepted result and review effort alongside it.
+
+- Compare native OpenCode with supervised execution, isolated work with
+  relevant context then dependency checks, self-report with independent
+  checks, warm with cold recovery, and existing with proposed cache or
+  placement behavior. Compare scoped broker behavior against a trusted
+  fixture. Evaluate other coordinators only on matched supported work.
+  Keep the [frozen 108-assignment Ingress replay](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/checkout-invalidation-results.md)
+  separate from authorized model trials. Two scripted conditions give 216
+  assignments and no evidence of model effectiveness.
+- Inject duplicate deliveries, key expiry, lost claims and acknowledgements,
+  crashes around dispatch and settlement, missing or false inputs, cycles,
+  conflicting edits, stale heads, corrupt archives and incompatible images.
+  Test exhausted budgets, provider timeouts, unavailable recipients, prompt
+  injection, revoked and cross-tenant operations and missing route evidence.
+- Report every refusal, failure and inconclusive outcome. Count duplicate
+  effects, unauthorized access, eligible data loss, false acceptance, missed
+  stale inputs and uncovered dependencies. Record unnecessary regeneration
+  and extra turns, bytes, time and cost per recovery. A serious safety failure
+  blocks rollout. Synthetic success establishes only the named cases.
+- The proposed ≥80% acceptance and under-five-minute first delegation targets
+  are **unapproved**. Keep SL-A first-token timing distinct from health and
+  install time. Freeze G2 installation and activation targets before recruitment.
+
 **Alerting floor.** `turn.failed`, `turn.timedout`, `checkpoint.failed`,
 `snapshot.failed`, `capacity.rejected`, budget high-water, and paused settlement
 must be visible. A paused hold needs an operator-actionable signal, not only a
@@ -4715,6 +4842,67 @@ status field.
     work. `docs/testing.md` now points here instead of repeating a stale gate
     status.
 
+<a id="integrated-review-map"></a>
+### 8.3 Integrated competitive and engineering review · 12 December 2026
+
+[§5.3](#delegated-work-review) owns sequencing. WP and COMP numbers below
+trace the proposal to existing owners. COMP-001 records this reconciliation.
+The remaining review questions do not start a sprint. The Engineering Manager
+owns shared contracts, integration, independent review and release advice.
+Product owns fit, limits, capacity and demand. Any change to a locked decision
+requires separate review.
+
+**One execution contract.** Aboiteau owns admission, turns, FIFO, decisions,
+dispatch, usage, settlement, recovery and public handles. Objective claims
+reference existing turns. Preserve original key and digest, distinguish logical
+work, dispatch attempt, immutable configuration fingerprint and lease. Record
+uncertainty before dispatch and reconcile external outcomes before retry.
+Retain existing reservations, including separate broker call holds where
+applicable. Release only with settlement proof. OpenCode remains the harness,
+Stow the sole workspace authority and Vault the credential store.
+
+**Authority.** Resolve workspace membership, subject, acting agent and delegation
+on the server. Apply the operator floor, tenant, agent, repository and task
+constraints in order. Each can only narrow authority. Record allow, deny or
+approval required with policy revision, reason and route evidence. A decision
+is separate from a grant. Recheck operation, audience, resource, budget, parent,
+expiry and revocation on use. Neither messages, skills, models, restored history
+nor a channel identity can authorize an effect. Require eligible execution host,
+inference endpoint and network path before scoring. Stale required evidence
+blocks placement. Observation alone cannot enforce a route.
+
+| Review reference | Existing owner and scope | Disposition and acceptance |
+| --- | --- | --- |
+| WP-00 · COMP-001, COMP-002, COMP-003, COMP-011 | Engineering Manager, Runtime and independent QA · W0, R0-1/2/3/15/23, G0/G1/G1-C | Reconcile the source and serving inventory, reproduce E25–E27 and freeze the [measurement protocol](#delegated-work-measures). Keep exact-artifact release qualification separate. |
+| WP-01 · COMP-005, COMP-012 | Control Plane and Product/UX · R1-4a/f, R2-9.7 | Inventory the existing work order first. Compare manual, scheduled, webhook, branch and delegated requests for equivalent scope, goal, trigger, completion criteria, recovery and applied settings. Preserve the signed-off caller contract and simple task path. |
+| WP-02 · COMP-008 | Control Plane and Ingress · R1-4b/e/f, R1-5/6/8 | Direct scoped messages only in the proposed test. Persist delivery ID before wake. Limit size, expiry, depth, queue, rate, fan-out and cumulative spend. Refuse cross-scope or revoked senders. An alias grants no access. |
+| WP-03 and WP-03B · COMP-006, COMP-008, COMP-012, COMP-014 | Control Plane, Product, Ingress and Assurance · R1-4, R2-9 | Separate prerequisites from publication dependencies. Exercise causal invalidation and revalidation in the [three-task case](#delegated-work-exercise). The four-task stress case and 32-task, four-worker, depth-two defaults remain proposals. Existing grants permit at most eight pinned slots on qualified deployments. |
+| WP-04 · COMP-004, COMP-007, COMP-014 | Security, Control Plane and BranchWeave reviewer · R1-7a/7, R1-5/6/8/9 | Qualify the fixed-model broker and settlement crash windows first. Consider a second operation only for exact reviewed publication. Keep credentials outside repository execution on qualified paths. Reject generic authenticated forwarding. |
+| WP-05 · COMP-013 | Product, Security and Ecosystem · R2-9.7/9.8 | After WP-01/04, consider a restrictive manifest and reviewed skills. Pin source and digests, show a side-effect-free preview and reject weakened checks. Neither filename nor new trigger is approved. |
+| WP-06 | Runtime and Assurance · R0-15, PORT, R2-9 | Defer forks until demand, WP-08 and supported recovery. Only settled verified checkpoints, new workspace and budget identities, fresh authority and no inherited grants, credentials or live handles. |
+| WP-07 · COMP-010 | Product, Ecosystem and Runtime · R2-2/3/4, PORT-G, G2 | Inventory gaps in existing diagnostics. Separate passive checks from resource creation. Qualify interrupted setup, first task, recovery, rollback, cleanup and independent operation on each supported host. |
+| WP-08 · COMP-009 | Assurance and independent QA · R2-9.2, R0-15, G0/G1-C | Extend the existing checker and redacted receipt with parentage, configuration, authority, usage, coverage and publication evidence. Verify freshness and authenticity separately on another host. Reject a changed tree, checker or cache. Retain failed newer checks. |
+| WP-09 · COMP-007 | Runtime, Stow and Security · PORT-4a/5b/7a, PORT-G | Hybrid qualification remains current. Use one session and one writer, lazy native execution and durable effect receipts. Broader placement needs evidence. Never migrate a live generation or fall back across a denial. |
+| WP-10 | Runtime, Stow and Assurance · R2-9.2, R0-3/23 | Measure duplication first. After WP-08 consider scoped immutable caches keyed by trust, runtime, platform, lockfile, policy and digest. Test corruption, pin retention and isolation. No cross-tenant sharing. |
+| WP-11 | Ecosystem, Product and Assurance · R2-9.7b/9.8 | After WP-01/04/08 and demand, deduplicate authorized review events against the current head. Cap revisions and cost, preserve human approval and expose stop controls. No automatic publication. |
+| WP-12 | Ecosystem · R1-4e/f/g, R2-10, G1-C | Qualify existing clients first. Consider one requested public-API adapter after conformance, license and maintenance review. Prefer upstream contracts. Keep additional platforms demand-gated. |
+
+**Component decisions still open (COMP-006, COMP-007, COMP-014).**
+Review with source maintainers before adopting dependencies.
+
+- [Ingress invalidation at 301aaa5](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/src/product/invalidation.mjs)
+  computes stale inputs from versioned evidence. Compare a small package with
+  an adapter or verified port using shared fixtures. Consume only supported
+  [storage facts](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/realtime-repository-boundary.md).
+  Preserve [context gaps](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/harness-context.md).
+  Prior replay results warrant testing versioned inputs. They do not establish
+  a benefit from shared writes or graph-based checkout locks.
+- Map [BranchWeave simulator scenarios 1–10 at ca0fb8a](https://github.com/chester-hill-solutions/branchweave/blob/ca0fb8a6669b0fb105526ba12bdbefe1509db34c/docs/mvp-acceptance-criteria.md)
+  to deterministic cases with frozen policy, inventory, evidence and time.
+  Validate [adapter behavior](https://github.com/chester-hill-solutions/branchweave/blob/ca0fb8a6669b0fb105526ba12bdbefe1509db34c/docs/adapter-contracts.md)
+  against existing enforcement. No service, language migration, network
+  integration or new dependency is approved.
+
 ## 9. Deliberately not building
 
 - Our own agent loop or model as part of PORT. OpenCode remains the harness;
@@ -4804,6 +4992,11 @@ status field.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (integrated review)** — mapped proposed collaboration,
+  authority, setup and verification work to [existing owners](#integrated-review-map).
+  Retained the current order, locked decisions and open gates. This change
+  authorizes planning only.
 
 - **2026-12-09 (R1-4a sign-off)** — recorded user sign-off on decisions D1–D7 as
   amended/noted in §10 and the [decision packet](plans/r1-4a-caller-contract.md#6-decisions-to-lock),
