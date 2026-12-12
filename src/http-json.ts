@@ -1,10 +1,14 @@
+import { boundApiRequest } from "./request-body.js"
+
 /** Parse a request body that is expected to contain a JSON object. */
 export async function parseObjectJson(
   request: Request,
-): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: "invalid json" | "body must be an object" }> {
+): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; error: "invalid json" | "body must be an object" | "request body too large" }> {
   let value: unknown
   try {
-    value = await request.json()
+    const input = await boundApiRequest(request)
+    if (input instanceof Response) return { ok: false, error: input.status === 413 ? "request body too large" : "invalid json" }
+    value = await input.json()
   } catch {
     return { ok: false, error: "invalid json" }
   }
