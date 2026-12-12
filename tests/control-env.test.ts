@@ -92,8 +92,14 @@ describe("buildOpencodeEnv", () => {
     expect(env.HARNESS_FEEDBACK_WEBHOOK_SECRET).toBeUndefined()
   })
 
+  test("omits stale browser attachment paths when disabled", () => {
+    const env = buildOpencodeEnv({ CRAB_BROWSER_MCP: "/browser", CRAB_BROWSER_TOKEN_FILE: "/token" }, "pw", readiness)
+    expect(Object.keys(env).filter(name => name.startsWith("CRAB_BROWSER_"))).toEqual([])
+  })
+
   test("forwards only the browser attachment paths to OpenCode", () => {
     const env = buildOpencodeEnv({
+      CRAB_BROWSER_ENABLED: "1",
       CRAB_BROWSER_MCP: "/usr/local/bin/crab-mcp",
       CRAB_BROWSER_SUPPORT_DIR: "/var/lib/aboiteau/browser",
       CRAB_BROWSER_TCP: "127.0.0.1:7777",

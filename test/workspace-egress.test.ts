@@ -27,10 +27,11 @@ async function fixture(internetBounds: InternetPolicy, account = false) {
 }
 
 interface Boot {
+  startOptions(): ContainerStartupOptions
   startBoundContainer(container: object): Promise<boolean>
 }
 
-async function startup(mode: InternetPolicy, options: { account?: boolean; unsupported?: boolean; snapshot?: boolean; stale?: boolean } = {}) {
+async function startup(mode: InternetPolicy, options: { account?: boolean; unsupported?: boolean; snapshot?: boolean; stale?: boolean; browser?: "required" | "optional" } = {}) {
   const { conversation, update, current } = await fixture(mode, options.account)
   return runInDurableObject(conversation, async (instance, ctx) => {
     const events: string[] = []
@@ -56,6 +57,14 @@ async function startup(mode: InternetPolicy, options: { account?: boolean; unsup
     Object.defineProperty(ctx, "container", { configurable: true, value: container })
     if (options.snapshot) await ctx.storage.put("snapshot", { id: "before-restrictions", size: 1 })
     const boot = instance as unknown as Boot
+    if (options.browser) {
+      const original = boot.startOptions.bind(boot)
+      boot.startOptions = () => ({ ...original(), env: {
+        CRAB_BROWSER_ENABLED: "1", CRAB_BROWSER_REQUIRED: options.browser === "required" ? "1" : "0",
+        CRAB_BROWSER_MCP: "/browser", CRAB_BROWSER_TCP_TOKEN: "fixture", CRAB_BROWSER_ACCESS_CLIENT_SECRET: "synthetic",
+        CONTROL_TOKEN: "preserved",
+      } })
+    }
     const failure = await boot.startBoundContainer(container).then(() => null, (error: Error) => error.message)
     const denied = await handler?.fetch("https://blocked.example.org/")
     if (!options.unsupported) return { starts, events, failure, denied: denied?.status }
@@ -75,6 +84,19 @@ describe("native Internet enforcement", () => {
       expect(result.events).toEqual(["image"])
       expect(result.starts[0]?.enableInternet).toBe(true)
       expect(result.starts[0]?.entrypoint).toBeUndefined()
+    }
+  })
+
+  it("withholds external Chromium and its secrets on restricted starts", async () => {
+    expect((await startup(on, { browser: "optional" })).starts[0]?.env?.CRAB_BROWSER_MCP).toBe("/browser")
+    for (const policy of [off, filtered]) {
+      for (const snapshot of [true, false]) {
+        const { starts } = await startup(policy, { snapshot, browser: "optional" })
+        expect(starts[0]?.env).toEqual({ CONTROL_TOKEN: "preserved" })
+      }
+      const blocked = await startup(policy, { browser: "required" })
+      expect(blocked.failure).toContain("required Crab browser")
+      expect(blocked.starts).toHaveLength(0)
     }
   })
 

@@ -48,8 +48,11 @@ differently. Budget about 1 GiB per idle conversation for the browser; the 4 GiB
 Chromium to the harness image or mount the support directory over Docker
 Desktop's virtiofs.
 
-The operator exports these to the container; the plugin turns them into a local
-MCP server entry and `crab-mcp` connects to that instance:
+See the [Crab setup and verification guide](runbooks/agent-browser.md) before
+configuring an isolated conversation. Set `CRAB_BROWSER_ENABLED=1` and supply the
+bridge path and one endpoint. Native starts with Off or Filtered Internet
+withhold the attachment because Chromium runs outside the workspace network
+policy. A required browser blocks a restricted start.
 
 | Variable | Meaning |
 |---|---|
@@ -80,9 +83,8 @@ proxy is up, so an agent shell cannot inherit them.
 Set either the support directory or the TCP pair, never both. The token itself
 never enters the OpenCode environment; the agent's shell tools inherit that
 environment, so only the file path is forwarded. Without `CRAB_BROWSER_MCP` the
-plugin is not bundled and the image behaves exactly as before. The bridge binary
-is not in this image yet: build it from the pinned source and bake it in, or
-mount it and name it.
+plugin is not bundled. The bridge is optional at build time. Verify its
+presence in the image with `crab-mcp --version` before enabling attachment.
 
 The support directory is ephemeral local runtime state, not the workspace and
 not Stow. Stow is an S3 service over the local `/workspace`, so it cannot hold

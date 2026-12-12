@@ -61,12 +61,13 @@ export function browserMcpConfigured(env: BrowserMcpEnvironment): boolean {
  * with the derived attachment values before OpenCode starts.
  */
 export function browserContainerEnvironment(source: BrowserContainerSource): Record<string, string> {
+  if (source.CRAB_BROWSER_ENABLED !== "1") return {}
   const env: Record<string, string> = {}
   for (const name of BROWSER_CONTAINER_ENV) {
     const value = source[name]
     if (value !== undefined && value !== "") env[name] = value
   }
-  if (env.CRAB_BROWSER_ENABLED === "1" && env.CRAB_BROWSER_TUNNEL_HOSTNAME && !env.CRAB_BROWSER_MCP) {
+  if (env.CRAB_BROWSER_TUNNEL_HOSTNAME && !env.CRAB_BROWSER_MCP) {
     env.CRAB_BROWSER_MCP = "/usr/local/bin/crab-mcp"
   }
   return env
@@ -79,6 +80,7 @@ export function browserContainerEnvironment(source: BrowserContainerSource): Rec
  */
 export function browserMcpEnvironment(source: BrowserMcpEnvironment): Record<string, string> {
   const env: Record<string, string> = {}
+  if (source.CRAB_BROWSER_ENABLED !== "1") return env
   for (const name of BROWSER_MCP_ENV) {
     const value = source[name]
     if (value !== undefined && value !== "") env[name] = value

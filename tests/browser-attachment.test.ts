@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -67,6 +67,11 @@ describe("browser attachment config", () => {
       enabled: false,
       reason: "CRAB_BROWSER_MCP is not set",
     })
+  })
+
+  test("blocks a required browser without a bridge path", () => {
+    expect(() => browserAttachmentConfig({ CRAB_BROWSER_ENABLED: "1", CRAB_BROWSER_REQUIRED: "1" }))
+      .toThrow("CRAB_BROWSER_MCP is required")
   })
 
   test("accepts a shared support directory", () => {
@@ -149,6 +154,28 @@ describe("browser discovery", () => {
       pid: 4242,
       profileId: "profile_test",
     })
+  })
+
+  test("maps only the container socket for the advertised pid to the host mount", async () => {
+    const root = directory()
+    const run = join(root, "run-4242")
+    mkdirSync(run)
+    const socketPath = await socket(run)
+    discovery(root, "/data/run-4242/read.sock")
+    expect(readBrowserDiscovery(root).socket).toBe(socketPath)
+    for (const path of ["/data/run-42/read.sock", "/other/run-4242/read.sock", "/data/../data/run-4242/read.sock"]) {
+      discovery(root, path)
+      expect(() => readBrowserDiscovery(root)).toThrow("outside the support directory")
+    }
+  })
+
+  test("rejects a container mount redirected outside the conversation", async () => {
+    const root = directory()
+    const elsewhere = directory()
+    await socket(elsewhere)
+    symlinkSync(elsewhere, join(root, "run-4242"))
+    discovery(root, "/data/run-4242/read.sock")
+    expect(() => readBrowserDiscovery(root)).toThrow("outside the support directory")
   })
 
   test("rejects a socket outside the support directory", async () => {

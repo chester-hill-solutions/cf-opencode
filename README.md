@@ -58,6 +58,11 @@ can adjust the daily budget, container limit, command policies and Internet
 access within operator limits. A budget can block new requests. Running work
 can still exceed it.
 
+**For a web task**, an operator can attach a dedicated [CrabScape browser](docs/runbooks/agent-browser.md)
+to a trusted conversation. The agent can inspect a rendered page, interact
+with its controls and capture a screenshot. Crab is off by default and uses
+its own Chromium profile. Opening Work does not share your tabs or logins.
+
 ## Connect a branch client
 
 The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
