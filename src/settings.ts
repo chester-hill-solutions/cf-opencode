@@ -35,6 +35,9 @@ export interface HarnessSettings {
 export interface OnboardingState {
   /** When a provider was connected for the first time. */
   opencodeConnectedAt?: number
+  /** Agent-scoped encrypted provider inventory, independent of preferences. */
+  providerRevision?: number
+  providerExpiresAt?: number
   /** GitHub account connected for private repository access. */
   githubConnectedAt?: number
   githubLogin?: string

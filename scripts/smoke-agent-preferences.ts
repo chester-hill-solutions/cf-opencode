@@ -12,7 +12,63 @@ const csrf = "fixture-only-csrf"
 const email = "workspace-owner@example.invalid"
 const secondEmail = "another-owner@example.invalid"
 const repo = "https://github.com/example/project"
-const models = ["Small", "Large"].map(name => ({ name, ref: "fixture/" + name.toLowerCase(), providerID: "fixture" }))
+const models = ["Small", "Large"].map(name => ({ name, ref: "fixture/" + name.toLowerCase(), providerID: "fixture", id: name.toLowerCase(), enabled: true }))
+
+const fakeKey = "fixture-secret-never-return"
+const root = "/api/agent/integrations"
+const login = root + "/opencode/connect/oauth"
+
+function providerFixtures(state: { catalogue: boolean; providers: boolean }) {
+  let connected = false
+  let signedIn = false
+  let cancelled = false
+  let switching = false
+  return {
+    "GET /api/agent/models": (route: Route) => state.catalogue
+      ? route.fulfill({ json: { models: connected ? [...models, {
+        providerID: "new", id: "release/latest", ref: "new/release/latest", name: "Latest preview", enabled: true,
+      }] : models } })
+      : route.fulfill({ status: 503, json: {} }),
+    ["GET " + root]: (route: Route) => state.providers ? route.fulfill({ json: { data: [
+      { id: "new", name: "New provider", methods: [{ id: "key", label: "API key", type: "key" }],
+        connections: connected ? [{ type: "key", id: "first" }] : [] },
+      { id: "opencode", name: "OpenCode", methods: [{ id: "device", label: "OpenCode account", type: "oauth" }],
+        connections: signedIn ? [{ type: "oauth", id: "second", needsAuth: !switching || undefined }] : [] },
+    ] } }) : route.fulfill({ status: 503, json: {} }),
+    ["POST " + root + "/new/connect/key"]: (route: Route) => {
+      const body = route.request().postDataJSON()
+      if (body.key === "reject") return route.fulfill({ status: 400, json: { error: fakeKey } })
+      assert.deepEqual(body, connected ? { key: fakeKey, replace: "first" } : { key: fakeKey })
+      connected = true
+      return route.fulfill({ json: { ok: true } })
+    },
+    ["DELETE " + root + "/new/connections/first"]: (route: Route) => {
+      connected = false
+      return route.fulfill({ json: { ok: true } })
+    },
+    ["POST " + login]: (route: Route) => {
+      switching = signedIn
+      assert.deepEqual(route.request().postDataJSON(), switching ? { methodID: "device", replace: "second" } : { methodID: "device" })
+      return route.fulfill({ json: {
+        attemptID: "sample", url: "https://example.invalid/approve", instructions: "Enter TEST when prompted.",
+        mode: cancelled && !switching ? "code" : "auto", time: { created: Date.now(), expires: Date.now() + 60_000 },
+      } })
+    },
+    ["POST " + login + "/sample"]: (route: Route) => {
+      assert.deepEqual(route.request().postDataJSON(), {})
+      return route.fulfill({ json: { status: signedIn ? "complete" : "pending" } })
+    },
+    ["DELETE " + login + "/sample"]: (route: Route) => {
+      cancelled = true
+      return route.fulfill({ json: { ok: true } })
+    },
+    ["POST " + login + "/sample/complete"]: (route: Route) => {
+      assert.deepEqual(route.request().postDataJSON(), { code: "test-code" })
+      signedIn = true
+      return route.fulfill({ json: { ok: true } })
+    },
+  }
+}
 
 function scopedWork(route: Route, key: string) {
   const scoped = /^GET \/api\/conversations\/tenant:sample:agent:default:work-[a-f0-9-]+\/(.+)$/.exec(decodeURIComponent(key))
@@ -26,7 +82,7 @@ function scopedWork(route: Route, key: string) {
 }
 
 async function intercept(context: BrowserContext) {
-  const state = { signedIn: false, bound: false, conflict: true, unavailable: false, catalogue: true, writes: [] as unknown[], unexpected: [] as string[] }
+  const state = { signedIn: false, bound: false, conflict: true, unavailable: false, catalogue: true, providers: true, writes: [] as unknown[], unexpected: [] as string[] }
   let prefs: AgentPreferences = {
     workspaceRepo: "", workspaceBranch: "main", model: "fixture/small", streaming: true, pollSeconds: 2,
     version: 7, dailyBudgetUSD: 10, maxContainers: 3, permissions: { allow: [], ask: [], deny: ["private-rule"] },
@@ -68,6 +124,15 @@ async function intercept(context: BrowserContext) {
     return route.fulfill({ json: {} })
   }
 
+  function checkProviderRequest(route: Route, path: string) {
+    const request = route.request()
+    if (path.startsWith("/api/agent/") && path !== AGENT_PREFERENCES_PATH) {
+      if (!state.bound || !state.signedIn) state.unexpected.push("unverified provider request")
+      if (request.method() !== "GET" && request.headers()["x-csrf-token"] !== csrf) state.unexpected.push("missing provider CSRF")
+      if (request.url().includes(fakeKey)) state.unexpected.push("key in URL")
+    }
+  }
+
   const endpoints: Record<string, (route: Route) => Promise<void>> = {
     "GET /api/session": session,
     "GET /api/auth/config": route => route.fulfill({ json: { slack: false, signup: true } }),
@@ -75,9 +140,7 @@ async function intercept(context: BrowserContext) {
     "POST /api/auth/sign-out": route => { state.signedIn = false; return route.fulfill({ json: {} }) },
     ["GET " + AGENT_PREFERENCES_PATH]: preferences,
     ["PUT " + AGENT_PREFERENCES_PATH]: preferences,
-    "GET /api/models": route => state.catalogue
-      ? route.fulfill({ json: { models, recommended: "fixture/small" } })
-      : route.fulfill({ status: 503, json: {} }),
+    ...providerFixtures(state),
     "GET /api/work-run-transfers/results": route => route.fulfill({ json: { results: [] } }),
     "GET /api/conversations": route => route.fulfill({ json: { conversations: [] } }),
     "GET /api/usage": route => route.fulfill({ json: { date: "2026-12-12", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 10 } }),
@@ -91,6 +154,7 @@ async function intercept(context: BrowserContext) {
     }
     const key = request.method() + " " + path
     if (request.headers().authorization) state.unexpected.push("authorization header")
+    checkProviderRequest(route, path)
     const handler = endpoints[key]
     if (handler) return handler(route)
     const work = scopedWork(route, key)
@@ -125,6 +189,83 @@ async function signIn(page: Page, fixture: Fixture) {
   fixture.bound = true
   await button(page, "Try again").click()
   await page.getByLabel("Default model").waitFor()
+}
+
+async function checkKeyPosition(page: Page) {
+  const key = page.getByLabel("API key", { exact: true })
+  const bounds = await key.boundingBox()
+  const footer = await page.locator(".save-footer").boundingBox()
+  assert(bounds && footer && bounds.y > 0 && bounds.y + bounds.height <= footer.y, "API key field must clear the save bar " + JSON.stringify({ bounds, footer, viewport: page.viewportSize() }))
+}
+
+async function connections(page: Page, fixture: Fixture) {
+  const provider = page.getByLabel("Connect a provider", { exact: true })
+  const key = page.getByLabel("API key", { exact: true })
+  const save = button(page, "Save API key")
+  const warning = page.getByText(/Repository code may access provider credentials at runtime/)
+  await warning.waitFor()
+  await provider.selectOption("new")
+  await button(page, "Add API key").press("Enter")
+  assert(await warning.isVisible())
+  await checkKeyPosition(page)
+  await page.keyboard.press("Tab")
+  assert(await key.evaluate(input => document.activeElement === input))
+  assert.equal(await key.getAttribute("type"), "password")
+  assert.equal(await key.getAttribute("autocomplete"), "off")
+  await checkKeyPosition(page)
+  await inspectLayout(page, "add-key")
+  await key.fill("reject")
+  await save.click()
+  await page.getByRole("alert").filter({ hasText: "provider change" }).waitFor()
+  assert(!(await page.content()).includes(fakeKey))
+  await provider.selectOption("new")
+  await button(page, "Add API key").click()
+  assert.equal(await key.inputValue(), "")
+  await key.fill(fakeKey)
+  await key.press("Enter")
+  await button(page, "Replace API key").click()
+  assert.equal(await key.inputValue(), "")
+  await key.fill(fakeKey)
+  await button(page, "Confirm replacement").click()
+  await button(page, "Replace API key").waitFor()
+  assert(!await page.evaluate(secret => JSON.stringify([localStorage, sessionStorage]).includes(secret), fakeKey))
+  await inspectLayout(page, "connected")
+  const model = page.getByLabel("Default model")
+  await page.getByLabel("Search models").fill("preview")
+  await model.selectOption("new/release/latest")
+  fixture.catalogue = false
+  await button(page, "Refresh models").click()
+  await button(page, "Retry catalogue").waitFor()
+  assert.equal(await model.inputValue(), "new/release/latest")
+  fixture.catalogue = true
+  await button(page, "Disconnect").click()
+  await button(page, "Confirm disconnect").click()
+  await page.getByText(/isn’t currently available/).waitFor()
+  assert.equal(await model.inputValue(), "new/release/latest")
+  await button(page, "Discard changes").click()
+  assert.equal(await model.inputValue(), "fixture/small")
+  fixture.providers = false
+  await page.locator("#providers").getByRole("button", { name: "Refresh" }).click()
+  await button(page, "Retry providers").waitFor()
+  fixture.providers = true
+  await button(page, "Retry providers").click()
+  await button(page, "Sign in to OpenCode").click()
+  const link = page.getByRole("link", { name: /Open sign-in page/ })
+  await link.waitFor()
+  assert.equal(await link.getAttribute("href"), "https://example.invalid/approve")
+  assert.equal(await link.getAttribute("rel"), "noopener noreferrer")
+  await inspectLayout(page, "oauth")
+  await button(page, "Cancel").click()
+  await page.getByText("Sign-in cancelled.").waitFor()
+  await button(page, "Sign in to OpenCode").click()
+  await page.getByLabel("Authorization code").fill("test-code")
+  await button(page, "Submit code").click()
+  await page.getByText("Sign-in required").waitFor()
+  await button(page, "Sign in again").click()
+  await button(page, "Continue with OpenCode account").click()
+  await page.getByText("Provider connected.").waitFor()
+  await button(page, "Switch account").waitFor()
+  assert.equal(fixture.writes.length, 0)
 }
 
 async function configure(page: Page, fixture: Fixture) {
@@ -291,6 +432,7 @@ try {
       page.on("pageerror", error => fixture.unexpected.push(error.message))
       page.on("dialog", dialog => { fixture.unexpected.push(dialog.type()); void dialog.dismiss() })
       await signIn(page, fixture)
+      await connections(page, fixture)
       await configure(page, fixture)
       await verifyRecovery(page)
       await manage(page, fixture)

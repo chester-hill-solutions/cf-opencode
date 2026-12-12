@@ -1,4 +1,5 @@
 import { useId, useState, type ReactNode } from "react"
+import { SecretInput } from "@aboiteau/ui"
 import type { QuestionField } from "../../src/questions"
 import { isSecretField, type FormValue } from "../../src/slack-forms"
 
@@ -137,10 +138,9 @@ function NumberField({ field, value, change }: FieldProps) {
 function SecretField({ field, value, change }: FieldProps) {
   return (
     <FieldFrame field={field}>{(id, describedBy) => (<>
-      <input id={id} className="question-input" type="password" value={String(value ?? "")}
+      <SecretInput id={id} className="question-input" value={String(value ?? "")}
         aria-describedby={describedBy} required={field.required} placeholder={field.placeholder}
         minLength={field.minLength} maxLength={field.maxLength}
-        autoComplete="new-password" autoCapitalize="off" autoCorrect="off" spellCheck={false}
         onChange={(event) => change(event.target.value === "" ? undefined : event.target.value)} />
       <p className="connection-note">Stored in the encrypted vault; the agent receives a reference, not the value.</p>
     </>)}</FieldFrame>

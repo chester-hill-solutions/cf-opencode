@@ -287,6 +287,23 @@ describe("source recovery surface", () => {
   })
 })
 
+test("vault questions mask secrets, keep validation and ignore suggested values", () => {
+  const markup = renderQuestion({
+    kind: "question", id: "credential", prompt: "Connect", options: [], turnID: "turn_2",
+    fields: [{ key: "secret:provider:fixture:key", title: "API key", type: "string", required: true,
+      default: "do-not-prefill", minLength: 8, maxLength: 512 }],
+  })
+  expect(markup).not.toContain("do-not-prefill")
+  const input = markup.match(/<input[^>]*type="password"[^>]*>/i)?.[0]?.toLowerCase()
+  expect(input).toContain('autocomplete="off"')
+  expect(input).toContain('autocorrect="off"')
+  expect(input).toContain('autocapitalize="none"')
+  expect(input).toContain('spellcheck="false"')
+  expect(input).toContain('minlength="8"')
+  expect(input).toContain('maxlength="512"')
+  expect(input).toContain("required")
+})
+
 describe("permission question card", () => {
   test("offers exactly the decisions each request advertises", () => {
     const [inspection, shell] = projectQuestions({

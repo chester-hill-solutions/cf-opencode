@@ -32,7 +32,7 @@ export function AccountMenu({ email, onSignOut }: { email: string; onSignOut(): 
         <p className="account-menu-email">{email}</p>
         <a href="/workspace/">Work</a>
         <a href="/settings/">Settings</a>
-        <a href="/onboarding/">Get started</a>
+        <a href="/settings/#providers">Providers &amp; API keys</a>
         <button type="button" onClick={onSignOut}>
           Sign out
         </button>
@@ -67,7 +67,7 @@ export function SiteHeaderView({
           </a>
           <nav className="primary-nav" aria-label="Primary">
             {pages
-              .filter((item) => signedIn || item.public)
+              .filter((item) => signedIn ? item.id !== "onboarding" : item.public)
               .map(({ id, href, label }) => (
                 <a key={id} href={href} aria-current={page === id ? "page" : undefined}>
                   {label}

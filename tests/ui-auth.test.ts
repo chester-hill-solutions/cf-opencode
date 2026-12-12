@@ -201,6 +201,8 @@ describe("header account state", () => {
     expect(markup).toContain("Sign out")
     expect(markup).not.toContain(">Sign In<")
     expect(markup).toContain("/settings/")
+    expect(markup).toContain("/settings/#providers")
+    expect(markup).not.toContain("Get started")
   })
 })
 

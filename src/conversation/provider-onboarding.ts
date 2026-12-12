@@ -1,3 +1,4 @@
+import { hasConnectedProvider } from "../onboarding"
 import { makeClient, portFetch } from "../opencode"
 import { ConversationStore } from "../state"
 import type { ConversationRuntime } from "./runtime"
@@ -35,6 +36,16 @@ export class ConversationProviderOnboarding {
       return Response.json(credentials.filter((credential) => credential.active && credential.value.type === "key"))
     } catch {
       return Response.json({ error: "provider credentials unavailable" }, { status: 503 })
+    }
+  }
+
+  async providerStatus(request: Request) {
+    if (this.options.identity.key() !== "onboarding" || request.method !== "GET") return Response.json({ error: "forbidden" }, { status: 403 })
+    try {
+      const providers = await this.options.withClient((client) => client.integration.list(), false)
+      return Response.json({ connected: hasConnectedProvider(providers.data) })
+    } catch {
+      return Response.json({ error: "provider status unavailable", retryable: true }, { status: 503 })
     }
   }
 

@@ -386,12 +386,24 @@ reason, prompted }`, and `!status` reports the same.
 
 ## Settings UI
 
-`/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` is the settings page, `/onboarding/` the first-run setup page, and `/ui-kit/` the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
+`/` is the marketing overview, server-rendered from `web/home.tsx` at build time so it ships without a client bundle. `/workspace/` shows reported usage and known conversations for a connected deployment. `/settings/` includes first-run setup. Old `/onboarding/` links open that same page. `/ui-kit/` is the live component and brand gallery. The interactive pages are built from the dedicated [`@aboiteau/ui`](packages/ui/README.md) package and share one header and footer.
 
 The kit carries the complete CHS UI set — actions, forms, navigation, overlays, data display and conversation surfaces — plus an accent system that codes settings, onboarding and gallery sections with the same brand palette. Colour is always paired with a number or written label; see [`packages/ui/README.md`](packages/ui/README.md#brand-accents).
 
-After verifying your email, open **Continue to Aboiteau** or visit `/onboarding/`.
-Keep your agent's current model or choose another from the catalogue. Leave the
+After verifying your email, choose **Continue to Aboiteau**. Your Aboiteau
+login is separate from model billing. **You can use your own API key without
+an OpenCode account.** Under **Providers & API keys**, pick a provider, choose
+**Add API key** and select an available model under **Model & progress**. For OpenCode services, choose
+**Sign in to OpenCode** instead. The model picker reads the live OpenCode
+catalogue and supports model variants. A saved key can still be refused by
+the provider at first use.
+
+Provider changes apply across the agent, independently of **Save settings**.
+Runtime code can access provider credentials, so use only trusted repositories
+and collaborators. Disconnect in Settings and revoke at the provider to stop
+other copies. See the [provider boundaries](docs/runbook.md#agent-provider-connections).
+
+Keep the current model to skip changing provider settings. Leave the
 repository blank to start without code, or choose a GitHub HTTPS URL and a base
 branch for new workspaces. Never put a token in the URL. A repository selected
 in Work overrides that default for the conversation.
@@ -399,7 +411,7 @@ in Work overrides that default for the conversation.
 Choose **Open new conversation** to focus an empty request in Work. If you
 edited the defaults, **Save and open conversation** waits for confirmation.
 Neither action starts a checkout or submits work. Pending requests remain
-available for recovery. Model and private repository access depend on the
+available for recovery. Private repository access depends on the
 [operator's configuration](docs/runbook.md#onboarding).
 
 To work on a separate branch, choose **Set up a branch** before your first
@@ -419,7 +431,7 @@ Use `/settings/` to change those defaults, set the progress polling interval
 (2–60 seconds) and toggle streaming. Under **Limits & rules**, review the daily
 budget, container limit and command rules set by the operator.
 
-Both pages use `GET` and `PUT /api/agent/preferences` for the verified owner's
+Settings uses `GET` and `PUT /api/agent/preferences` for the verified owner's
 agent. Failed saves keep the draft. If a second tab saves first, copy any edits
 you need before choosing **Discard edits and reload**.
 

@@ -1,5 +1,4 @@
 import type { AgentPreferences } from "../../src/agent-preferences"
-import type { ModelOption } from "../../src/models"
 
 export type SettingsDraft = {
   workspaceRepo: string
@@ -41,18 +40,14 @@ export type SettingsState = {
   draft: SettingsDraft
   saved: AgentPreferences | null
   error: SettingsError | null
-  models: ModelOption[]
-  recommended: string
-  catalogueAvailable: boolean
   storageAvailable: boolean
 }
 
-export const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash"
 
 export const emptyDraft: SettingsDraft = {
   workspaceRepo: "",
   workspaceBranch: "",
-  model: DEFAULT_MODEL,
+  model: "",
   pollSeconds: "2",
   streaming: true,
   repositoryMode: "choose",
@@ -77,9 +72,6 @@ export function initialSettingsState(token = ""): SettingsState {
     draft: emptyDraft,
     saved: null,
     error: null,
-    models: [],
-    recommended: DEFAULT_MODEL,
-    catalogueAvailable: false,
     storageAvailable: true,
   }
 }
@@ -92,8 +84,6 @@ export type SettingsEvent =
   | {
       type: "load-success"
       settings: AgentPreferences
-      models: ModelOption[]
-      recommended: string
       token: string
     }
   | { type: "load-failure"; error: SettingsError }
@@ -137,9 +127,6 @@ function onLoad(state: SettingsState, event: LoadEvent): SettingsState {
         draft: toDraft(event.settings),
         saved: event.settings,
         error: null,
-        models: event.models,
-        recommended: event.recommended || DEFAULT_MODEL,
-        catalogueAvailable: event.models.length > 0,
       }
     case "load-failure":
       if (state.saved) return { ...state, status: "save-error", error: { ...event.error, scope: "save", conflict: true } }

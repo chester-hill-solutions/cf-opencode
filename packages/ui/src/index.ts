@@ -45,6 +45,7 @@ export { ListItemActions, type ListItemActionLabels } from "./components/ui/list
 
 // Forms and inputs
 export { Input } from "./components/ui/input"
+export { SecretInput, type SecretInputProps } from "./components/secret-input"
 export { Textarea } from "./components/ui/textarea"
 export { NativeSelect } from "./components/ui/native-select"
 export { Label } from "./components/ui/label"

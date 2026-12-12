@@ -177,7 +177,7 @@ export function MarketingPage() {
           <dl className="control-list">
             <div data-accent="ultramarine">
               <dt>Choose the model</dt>
-              <dd>Pick a model from the catalogue or keep your current one.</dd>
+              <dd>Bring your own API key and choose a model from your provider.</dd>
             </div>
             <div data-accent="vermilion">
               <dt>Review command rules</dt>
@@ -197,8 +197,7 @@ export function MarketingPage() {
         <section className="marketing-section marketing-start" aria-labelledby="start-title">
           <h2 id="start-title" className="text-balance">Set up your workspace</h2>
           <p>
-            Sign in, choose a starting point and open a conversation. Your agent starts work when you
-            send the first request.
+            Sign in to Aboiteau, connect a model provider and open a conversation. Your agent starts work when you send the first request.
           </p>
           <LinkButton href="/onboarding/" size="touch">
             Get started <span aria-hidden="true">→</span>

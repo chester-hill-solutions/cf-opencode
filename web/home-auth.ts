@@ -21,6 +21,10 @@ function applyHomeSession(link: HomeSessionLink | null): void {
   next.href = link.href
   next.textContent = link.label
   signIn.replaceWith(next)
+  for (const setup of document.querySelectorAll<HTMLAnchorElement>('a[href="/onboarding/"]')) {
+    setup.href = "/settings/"
+    setup.textContent = "Settings"
+  }
 }
 
 void readHomeSession().then(applyHomeSession)

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join, relative } from "node:path"
-import { MODEL_CATALOG } from "../src/models"
 import { defaultSettings, type HarnessSettings } from "../src/settings"
 import {
   initialSettingsState,
@@ -22,15 +21,12 @@ const base: HarnessSettings = defaultSettings({
   OPENCODE_MODEL: "opencode/deepseek-v4.1-flash",
   POLL_SECONDS: "2",
 })
-const model = MODEL_CATALOG[0]!
 
 const empty = initialSettingsState("token")
 const loading = reduceSettings(empty, { type: "load-start" })
 const ready = reduceSettings(loading, {
   type: "load-success",
   settings: base,
-  models: [model],
-  recommended: base.model,
   token: "token",
 })
 const saving = reduceSettings(ready, { type: "save-start" })
@@ -63,7 +59,7 @@ const events: SettingsEvent[] = [
   { type: "patch-draft", patch: { pollSeconds: "5" } },
   { type: "load-start" },
   { type: "discard" },
-  { type: "load-success", settings: base, models: [model], recommended: base.model, token: "token" },
+  { type: "load-success", settings: base, token: "token" },
   { type: "load-failure", error: { scope: "load", message: "offline", offline: true } },
   { type: "save-start" },
   { type: "save-success", settings: base, token: "token" },
@@ -120,7 +116,7 @@ describe("settings state machine", () => {
     expect(reduceSettings(failed, { type: "discard" })).toBe(failed)
     expect(reduceSettings(failed, { type: "save-start" })).toBe(failed)
     const next = reduceSettings(failed, { type: "load-success", settings: { ...base, version: 2 },
-      models: [], recommended: base.model, token: "token" })
+      token: "token" })
     expect(isDirty(next)).toBe(false)
     expect(next.saved?.version).toBe(2)
     expect(next.error).toBeNull()
@@ -128,7 +124,7 @@ describe("settings state machine", () => {
 
   test("only active repository edits trigger saves and pending saves retain the submitted draft", () => {
     const withoutRepo = reduceSettings(loading, { type: "load-success", settings: { ...base, workspaceRepo: "" },
-      models: [], recommended: base.model, token: "token" })
+      token: "token" })
     const draft = reduceSettings(withoutRepo, { type: "patch-draft", patch: { workspaceRepo: base.workspaceRepo } })
     expect(isDirty(draft)).toBe(false)
     const active = reduceSettings(draft, { type: "patch-draft", patch: { repositoryMode: "default" } })

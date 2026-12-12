@@ -2,7 +2,8 @@
 
 **Keep execution limited to trusted repositories and teams.** This
 review covers the Cloudflare Worker, D1 identity, Work result claims,
-[agent setup](#browser-onboarding-and-agent-settings), and
+[agent setup](#browser-onboarding-and-agent-settings),
+[provider connections](#agent-provider-settings) and
 [branch preparation](#branch-preparation-in-work).
 The [release gates](../roadmap.md#current-gate-ledger) remain open.
 
@@ -150,6 +151,9 @@ bun scripts/smoke-work-github-ci.ts
 
 ## Browser onboarding and agent settings
 
+This section records the earlier branch pilot. The [provider update](#agent-provider-settings)
+below supersedes its separate onboarding screen and catalogue behavior.
+
 **Brief.** A verified owner can open an empty conversation with the existing
 model, optionally choose a GitHub repository and branch, and edit agent
 preferences later. Keep outstanding requests recoverable. Preserve operator
@@ -278,6 +282,85 @@ exercises an older deployment. The operator should follow the
 [compatibility sequence](../runbook.md#prepare-and-recover-a-branch-in-work)
 before enabling exact starts.
 
+## Agent provider settings
+
+**Scope.** The new candidate builds on [the branch pilot](https://github.com/chester-hill-solutions/cf-opencode/pull/304).
+The integration team owns the scoped account controller, OAuth lifecycle
+and model validation. The experience team owns Settings and the browser
+walkthrough. Product review called for independent Aboiteau login, optional
+OpenCode sign-in, immediate credential controls and one settings surface.
+The mobile review found a focused key field could slide behind a fixed
+footer. The revised walkthrough checks focus and visibility before and after
+Tab at 320, 375 and 1280 pixels.
+
+**Engineering review.** The reviewer found that copying OAuth refresh tokens
+would let independent workspaces invalidate each other. Only the account
+controller rotates OpenCode device grants. It serializes operations, uses
+the [pinned grant contract](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/plugin/provider/opencode.ts#L101-L172)
+and a [fixed issuer](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/console-access.ts#L5-L12),
+rejects redirects and organization changes, and stores the renewed grant
+under the same credential ID. Workspaces receive access-only copies with
+[native auto-refresh disabled](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/credential.ts#L30-L31).
+Other providers’ OAuth flows need their own verified renewal contract.
+No custom hosts or new egress policy. The review also found that leaving a
+catalogue runtime warm can occupy the only container slot. The controller
+now releases it after pending work drains and keeps it during device login.
+Hosted scheduling and network behavior still require qualification.
+
+**Local verification.** The [Worker checks](../../test/auth-foundation.test.ts)
+exercise native catalogues, nested models and variants, CSRF, two sessions,
+two owners, failed replacement, revocation and cold restart. A legacy flag
+on an agent can no longer copy a global credential. [Storage checks](../../test/agent-provider-store.test.ts)
+cover isolation, rotation, stale writes and account runtime release.
+The [synthetic browser walkthrough](../../scripts/smoke-agent-preferences.ts)
+uses test data. No paid turn, real key, OAuth authorization or live tenant data
+was used.
+
+`bun run ci:local` passed with 1,228 core and qualification tests, 50 runtime
+tests and 1,020 Worker tests. All six local Chrome walks from CI passed,
+including Settings, Work branch recovery, publication, setup review, GitHub
+Actions review and result claims. The independent review confirmed the
+rotation, capacity and CSRF changes in source. No hosted success is inferred.
+
+### Package outcomes and upstream candidates
+
+- The local [evented runtime package](../../runtime/opencode/provider-catalog.ts)
+  owns reusable model and sign-in metadata projection and bounded discovery
+  reads. [Contract tests](../../runtime/opencode/provider-catalog.test.ts)
+  check nested references, variants, partial catalogues and credential
+  redaction. Aboiteau keeps identity, secret custody, method policy and CSRF.
+- The local [UI package](../../packages/ui/src/components/secret-input.tsx)
+  owns private input behavior shared by Settings and Work. The CHS auth,
+  credential catalogue and Vault dependencies are pinned archives in this
+  checkout. A future Vault change could expose a compare-and-set operation
+  that writes a sealed value and revision in one storage transaction.
+  A reproduction should race two replacements against the same revision,
+  require one success and one conflict, and inspect the backend for plaintext.
+- **OpenCode 2.4.2 cold catalogue reproduction.** Start the pinned evented
+  server in an empty temporary home with models fetching disabled. Immediately
+  call SDK `integration.list` and `model.list` for an empty location. The first
+  calls returned zero entries despite HTTP 200. The bounded retry read
+  observed 0, 326 and finally 332 integrations, including 326 key methods.
+  The local server initially exposed 37 enabled chat options. Adding a
+  synthetic Anthropic key enabled 110 Anthropic options including variants,
+  removal returned zero Anthropic options and restoring it returned 110.
+  Network fetch in the test server was disabled. These are local discovery
+  counts, not authentication or billing evidence. Upstream could await
+  plugin initialization on the first catalogue read or return an explicit
+  initializing status. A regression test should compare the first successful
+  read with the settled set for the same profile.
+- A second upstream SDK improvement would be a public grant renewal operation
+  independent of model requests and local credential database ownership.
+  Two cloned runtimes with one rotating grant demonstrate the issue. Only
+  one rotation may advance a revision, and the second caller should observe
+  that revision without using the old grant. No dependency source was edited
+  or published outside this repository.
+
+See [agent provider operations](../runbook.md#agent-provider-connections)
+for error recovery and the trust boundary. Provider keys and access tokens
+are exposed to trusted runtime code. Keep untrusted repositories out of the
+pilot.
+
 ## Before widening access
 
 1. Confirm the candidate's Linux checks and paired image digests. On an isolated
@@ -289,7 +372,7 @@ before enabling exact starts.
    was sent in this review.
 3. Complete tenant-scoped keys, quotas, cross-tenant isolation and native
    credential and egress enforcement. Browser sessions can edit their
-   own agent preferences. Keep deployment administration and provider
-   onboarding restricted to operators.
+   own agent preferences and provider connections. Keep deployment
+   administration and the legacy onboarding proxy restricted to operators.
 4. Complete hosted approval, cancellation, recovery, task cost and latency
    evidence under G0 and G1-C. Hosted repository publication remains on hold.

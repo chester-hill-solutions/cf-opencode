@@ -454,7 +454,9 @@ for `d47364ef`. [Native result](evidence/code-assessment-2026-12-03.md#native-am
 [December 12 readiness review](evidence/production-readiness-2026-12-12.md).
 The serving Worker passed its existing health checks. The local candidate adds
 D1 readiness, checks Slack team ownership, and verifies transferred replies
-before claiming them. G0, G1 and G1-C remain open.
+before claiming them. [Agent provider setup](evidence/production-readiness-2026-12-12.md#agent-provider-settings)
+has local authentication and recovery coverage. Repository-controlled code
+can access runtime credentials. G0, G1 and G1-C remain open.
 
 | Gate | Question | Status | Remaining evidence | Owner |
 |---|---|---|---|---|
@@ -552,7 +554,7 @@ approved scope.
 | **W4** | **SL-6.1** | Workspace-authority ADR | S | — | One authoritative writer chosen with recovery story; no dual-writer integration before it |
 | **W4** | **SL-7.x** | Runbook, canary and cost dashboard | M | SL-1.2 | Docs match code; canary + rollback proven; per-start/active-hour/turn cost visible |
 | **W4** | **SL-5.x** | Bounded Computer spike | L | C0, SL-A, SL-6.1 | Gate SL-C evidence: workerd host boots, bundle fits, file ops measured, no credential/token leak, gap report; then stop or continue to SL-D |
-| **W5** | **R2-2/3/4** | Own-account bootstrap, install, minimal operator view | M slices | C0, G1 + G1-C | Scoped key bootstrap; prerequisite diagnostics → repo/provider → verified task; active work/recovery/held usage/limits/revocation visible without source imports |
+| **W5** | **R2-2/3/4** | Own-account bootstrap, install, minimal operator view | M slices | C0, G1 + G1-C | [Scoped key bootstrap](evidence/production-readiness-2026-12-12.md#agent-provider-settings) locally tested. Remaining work includes prerequisite diagnostics → repo/provider → verified task, active work/recovery/held usage/limits/revocation visible without source imports |
 | **W5** | **R2-9** | General disposable/persistent workspace → optional repository, tested branch and draft PR | M slices | C0, R0-15, G1, G1-C | General work starts without Git; persistent/disposable selection, naming, promotion and safe explicit discard; repo/base optional, with public/private scoped clone/fetch/push and draft-PR creation; checks and commit recorded; restart/retry reconciles publication without duplicate PRs; HTTP/Slack parity; caller receives review/check evidence, patch/PR URL and can request a checked revision. See §5.2 and §5.7 |
 | **W5** | **R2-9.7** | Owner-configured agent automations | M slices | Hosted Actionable Status for daily runs. Scoped event source and exact-head verification for GitHub. W5 release gates apply | Daily schedules first, then conditional PR review requests. Add cron and other webhook sources through the same rule and admission path. See §5.7.1 |
 | **W5** | **R2-9.8** | Actions and results in Slack, GitHub and connected clients | M slices | E14 publication and R1-4 caller contracts. R1-5/6 and G1 govern multi-user authority. W5 release gates apply | Complete publish and recovery in the originating Slack thread, attach exact-revision evidence in GitHub, and reuse status and permission records across callers. See §5.7.5 |
