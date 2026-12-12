@@ -1,6 +1,8 @@
 import type { BrowserContainerSource } from "./browser-mcp"
 
 export interface Env extends BrowserContainerSource {
+  /** Scoped inbound API. Off unless explicitly enabled for agent, model or both. */
+  PROVIDER_CHANNEL_MODES?: string
   /** First provider-proxy credential; read by the Worker entrypoint only. */
   PROVIDER_PROXY_API_KEY?: string
   /** Durable pending-message capacity, integer 1..100; default 10. */

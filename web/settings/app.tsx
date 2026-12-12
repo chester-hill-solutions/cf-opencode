@@ -2,6 +2,7 @@ import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
 import { activeAgent } from "../shared/agent-scope"
 import { WorkspaceTeamPanel } from "./workspace-team"
+import { OpenAIChannel } from "./openai-channel"
 import { SlackAccess } from "./slack-access"
 import { AgentName } from "./agent-name"
 import { AgentAutomations } from "./automations"
@@ -162,7 +163,8 @@ function ManagedPreferences({ email }: { email: string }) {
   const [scheduleDirty, setScheduleDirty] = useState(false)
   const [teamDirty, setTeamDirty] = useState(false)
   const [slackDirty, setSlackDirty] = useState(false)
-  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty)
+  const [keyDirty, setKeyDirty] = useState(false)
+  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
       <div className="page-heading"><h1>Settings</h1></div>
@@ -171,19 +173,26 @@ function ManagedPreferences({ email }: { email: string }) {
     </main>
   )
   return <Editor state={state} email={email} setNameDirty={setNameDirty} setScheduleDirty={setScheduleDirty}
-    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} />
+    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} />
 }
 
 function editFlags(state: SettingsState, switching: boolean, provider: boolean) {
   return { inactive: state.pending || switching, editing: provider || switching || state.managing, dirty: state.dirty || state.managing }
 }
 
-function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty }: {
+function useWorkspaceOwner() {
+  const state = useSession()
+  return state.status === "signed-in" && activeAgent(state.session)?.role === "owner"
+}
+
+function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty }: {
   state: SettingsState; email: string
+  setKeyDirty(value: boolean): void
   setTeamDirty(value: boolean): void; setSlackDirty(value: boolean): void
   setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
 }) {
   const { setup, submit } = useOnboarding(state)
+  const owner = useWorkspaceOwner()
   const models = useModels()
   const providers = useProviders(models.refresh)
   const [switching, setSwitching] = useState(false)
@@ -239,6 +248,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             </fieldset>
           </form>
           <Section section={sections[7]} description="Use Work in your browser with no other channels connected.">
+            {owner && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />
           </Section>
         </main>

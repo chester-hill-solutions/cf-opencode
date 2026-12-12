@@ -1,3 +1,4 @@
+import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
@@ -145,6 +146,7 @@ function memberRestricted(operation: string) {
 function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
   request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
 }) {
+  if (url.pathname === keyPath) return manageProviderKeys(request, env, actor, { agent, scope: agentScope }).catch(unavailable)
   if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
   if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
     if (!matchesSelection(request, actor, agentScope)) return denied()

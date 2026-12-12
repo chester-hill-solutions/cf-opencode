@@ -1,6 +1,7 @@
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
+import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
 import { annotate, traceId } from "./telemetry"
@@ -86,7 +87,7 @@ export default {
 
     if (API_OR_MCP.test(url.pathname)) {
       const input = await boundApiRequest(request)
-      if (input instanceof Response) return input
+      if (input instanceof Response) return providerIngressError(url, input)
       return apiRoute(input, env, url, ctx)
     }
 
@@ -112,7 +113,7 @@ function ticketIntakeConversation(env: Env): string {
  * Conversation DO handle that carries the key with every call. The DO checks
  * this forwarded value against its canonical id name before routing or seeding.
  */
-const API_OR_MCP = new RegExp("^(?:/api/|/mcp(?:/branches)?$)")
+const API_OR_MCP = new RegExp("^(?:/v1(?:/|$)|/api/|/mcp(?:/branches)?$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
@@ -125,6 +126,7 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (providerPath.test(url.pathname)) return providerChannel(request, env, url)
   if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
   if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)

@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "../packages/ui/src/styles/aboiteau.css";
+@import "./settings/openai-channel.css";
 @source "../packages/ui/src";
 @source "./";
 
@@ -2639,11 +2640,13 @@ html:has(.agent-settings) {
 .slack-modes label {
   align-items: start;
 }
+.channel-modes label:has(:checked),
 .slack-modes label:has(:checked),
 .slack-channel-list [data-selected] {
   background: var(--accent);
   border-color: var(--primary);
 }
+.channel-modes input,
 .slack-modes input {
   flex: none;
   inline-size: 1.125rem;
@@ -2651,6 +2654,7 @@ html:has(.agent-settings) {
   margin-block-start: 0.125rem;
   accent-color: var(--primary);
 }
+.channel-modes label:has(:focus-visible),
 .slack-modes label:has(:focus-visible),
 .slack-channel-list [data-focus-visible] {
   outline: 2px solid var(--ring);

@@ -28,11 +28,8 @@ const ALLOWED_DIFFERENCES = [
 ]
 
 function parse(path) {
-  const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/(^|[^:])\/\/.*$/gm, "$1")
-    .replace(/,(\s*[}\]])/g, "$1")
-  return JSON.parse(source)
+  // Worker-first asset patterns include slash-star inside JSON strings.
+  return Bun.JSONC.parse(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"))
 }
 
 function names(list, key) {
@@ -68,6 +65,7 @@ const exportShape = (config) =>
     .map((key) => `${key}:${config.exports[key].type}:${config.exports[key].storage ?? "-"}`)
 compare("exports shape", exportShape(prod), exportShape(test), problems)
 compare("assets.directory", prod.assets?.directory, test.assets?.directory, problems)
+compare("assets.run_worker_first", prod.assets?.run_worker_first, test.assets?.run_worker_first, problems)
 compare("build", prod.build, test.build, problems)
 
 // Test-only bindings belong in vitest.config.ts, not in the test Wrangler file.
