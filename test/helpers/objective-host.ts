@@ -22,9 +22,9 @@ function decisions(scope: BranchScope, slot: Slot, grantID: string, limit: { dig
   const { digest: allowed, expiresAt } = limit
   const { subjectID, policyRevision, repository, baseBranch, expectedBaseCommit } = objective
   const identity = { actor, subjectID, policyRevision }
-  const operations: ObjectiveParent["operations"] = grantID === "message" ? ["accept", "deliver", "receipt"] : ["claim", "recover"]
+  const operations: ObjectiveParent["operations"] = grantID === "message" ? ["accept", "deliver", "incorporate", "receipt"] : ["claim", "recover"]
   const limits = { ...identity, objectiveID, operations, expiresAt, revoked: false, audience: "objective", budgetUSD: 0 }
-  const parent: ObjectiveParent = { ...limits, operations: ["claim", "recover", "accept", "deliver", "receipt"], id: "supervisor", runID: objectiveID, slots: [...slots], repository, baseBranch, expectedBaseCommit }
+  const parent: ObjectiveParent = { ...limits, operations: ["claim", "recover", "accept", "deliver", "incorporate", "receipt"], id: "supervisor", runID: objectiveID, slots: [...slots], repository, baseBranch, expectedBaseCommit }
   const child = { ...limits, id: grantID, taskID: slot, parentID: parent.id, slot, digest: allowed }
   return (operation: ObjectiveIntent["operation"], digest: string) => decideObjectiveAuthority({
     ...identity, scope, now: Date.now(), parent, grant: child,
@@ -77,6 +77,7 @@ export async function pilotHost(grants: Record<Slot, Grant>, expiresAt: number) 
       return {
         accept: () => access(m => m.accept(message)),
         deliver: () => access(m => m.deliver(message.deliveryID, digest)),
+        incorporate: () => access(m => m.incorporate(message.deliveryID, digest)),
         abort: () => expect(runInDurableObject(env.CONVERSATION.getByName(recipient), (_instance, state) =>
           state.abort())).rejects.toThrow(/called abort/i),
       }
