@@ -18,7 +18,7 @@ export async function runLocalWorker(scratch: string) {
   return readEvidence(output)
 }
 
-async function readEvidence(output: string) {
+export async function readEvidence(output: string) {
   const report = await Bun.file(output).json()
   const suite = report.testResults[0]
   const test = suite?.assertionResults[0]

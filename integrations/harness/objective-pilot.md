@@ -76,3 +76,51 @@ bun --no-env-file test tests/objective-*.test.ts
 bun --no-env-file scripts/objective-pilot.ts > /tmp/aboiteau-review.json
 bun --no-env-file scripts/smoke-objective-review.ts < /tmp/aboiteau-review.json
 ```
+
+## Run both edits through OpenCode
+
+Use the locked runtime dependencies as well as the root dependencies.
+
+```sh
+bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
+bun --no-env-file scripts/objective-execution.ts > /tmp/aboiteau-execution.json
+```
+
+Use the output only after exit code zero. This separate rehearsal keeps both
+original Work turns queued while the local harness runs. A one-use loopback
+callback hands the two scoped receipts and consumer delivery to the driver.
+The driver verifies the plan and delivery before either worker starts. It
+does not revive prior turns or accept a user-supplied task, model or endpoint.
+
+Each worker runs the pinned OpenCode server against a separate checkout of
+the same base with a fresh temporary home. A scripted loopback provider
+chooses the exact read and edit calls. OpenCode applies the replacements.
+After each edit, the driver interrupts the waiting client before the final
+response, reconnects a fresh client to the same session, then restarts the
+server. The durable event log must contain the original prompt, one read,
+one edit and one successful execution. The second worker gets the measured
+contract digest from the first. The provider must observe the exact scoped
+context once in each request. The Worker acknowledges incorporation only
+after this observation and clears both queued turns in its cleanup path.
+
+Inspect these fields in the local JSON receipt.
+
+- `coordination` records the initial, delivered state. `execution` records
+  confirmed incorporation, per-worker timing and six local provider calls.
+  `usage` counts external provider calls and spend, both zero.
+- `history` tests the old contract digest against the combined revision as
+  a negative control. `integration` must pass with the fresh handoff on the
+  very same commit and tree. The expected tree is unchanged from the
+  scripted Git rehearsal above.
+- `workers` links each queued turn to its session, edit call and commit.
+  `execution.recoveredSessions` identifies both workers' original prompts,
+  completed edits and matching event ID sequences after a cold restart.
+  Each digest covers the JSON array of pre-restart event IDs in order.
+  Recovery time measures rediscovery of the session before the restart.
+  The top-level `recoveredSession` summarizes the first worker only.
+
+The isolated CLI authorizes only this synthetic exercise. It does not run
+the hosted dispatch or accounting path, qualify credential isolation, or
+measure model reasoning. No change is published. Starting the command
+again creates new disposable assignments. It cannot resume a lost previous
+command. Preserve uncertainty after a failed or interrupted run.
