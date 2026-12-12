@@ -26,6 +26,9 @@ belongs to that host or container. A development server on the agent’s
 The pinned MCP bridge advertises 70 tool descriptions. The browser’s
 `capabilities` response identifies 28 executable tools, including
 `capabilities` itself. Check the names needed for the task each time.
+If the Code Mode catalogue is partial, use `search` inside `execute` to
+find `capabilities` in the `crab-browser` namespace. Call it before trying
+a page operation. A listed tool can belong to a different browser mode.
 
 | Task | Available operations |
 | --- | --- |
@@ -290,6 +293,17 @@ and closed the tab. The separate loopback download check timed out with
 both debug and release bridges. A Chrome helper outlived the five-second
 teardown check but was gone on reinspection. This check covered the native
 bridge, without an Aboiteau model turn, Linux container or Cloudflare tunnel.
+
+**OpenCode registration.** A separate local check combined the
+[startup candidate at b2a755e](https://github.com/chester-hill-solutions/cf-opencode/commit/b2a755e)
+with the native bridge, a temporary Chromium profile and an isolated
+streaming provider. OpenCode 2.4.2 reported `crab-browser` connected.
+The first model request had 12 direct tools in the temporary workspace.
+Crab added zero direct tools. Its Code Mode catalogue showed just one
+of 70 descriptors, `answer_turn`, which the headless service does not
+implement. The client must discover the executable subset. Older images
+using plugin file paths instead of directories can fail to load the
+plugin. Verify the exact image before enabling it.
 
 See the [earlier image and headed-mode checks](../evidence/crab-browser-pin-2026-12-02.md)
 and the pinned upstream contract in
