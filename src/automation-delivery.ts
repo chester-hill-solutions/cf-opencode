@@ -37,7 +37,7 @@ function boundedResult(text: string): string {
 
 /** One bounded Slack notice per saved-rule receipt; Work remains the retained record. */
 export function formatAutomationSlackDelivery(run: AutomationRun, resultText?: string): string {
-  const title = run.trigger === "webhook" ? "Webhook run" : "Daily run"
+  const title = { webhook: "Webhook run", scheduled: "Scheduled run", manual: "Manual run" }[run.trigger]
   if (run.status === "queued") {
     const body = resultText ? boundedResult(resultText) : "The run finished in Work. Open Work for the result."
     return "*" + title + " complete*\n" + heading(run) + "\n\n" + body

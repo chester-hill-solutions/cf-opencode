@@ -328,9 +328,10 @@ preserves usage until midnight UTC. Review or edit a suggestion before saving,
 or enter a name manually for free without connecting a provider.
 
 Each persistent Work conversation supports one automation. Choose a conversation
-to create one, or edit, pause, resume or remove an existing schedule. **Run now**
-uses the saved task even when paused. Removing a schedule also removes the
-schedule's run list. Work conversations and turns remain. Wait for queued or
+to create one, or edit, pause, resume or remove an existing automation. **Run now**
+uses the saved task even when paused, without any webhook data. Removing an
+automation also revokes its webhook and removes the recorded run list.
+Work conversations and turns remain. Wait for queued or
 active runs and pending Slack deliveries to finish before removing it.
 
 Choose a daily time, selected weekdays or a five-field cron expression. For example,
