@@ -1,14 +1,64 @@
-# Run one CrabScape browser for a conversation
+# Use CrabScape for a web task
 
-The harness image does not contain Chromium. On a standalone host, run one
-`crab-headless` container per conversation, share its support directory with the
-harness, and attach through the `CRAB_BROWSER_*` values. The browser is an
-optional capability; a conversation without one behaves exactly as before.
+Crab gives an agent a dedicated Chromium session. Use it to test a rendered
+page, check a form or capture a screenshot. Work is the web client you use
+to talk to the agent. It does not give the agent your browser or logins.
 
-This is the standalone path. Cloudflare Containers have no shared host
-filesystem and no inbound port, so a deployed harness reaches the browser
-through an outbound tunnel instead; see [Cloudflare or a remote
-harness](#cloudflare-or-a-remote-harness).
+**Availability.** The checked-in deployment leaves Crab off. An operator
+must provision a separate browser and attach its bridge to a trusted
+conversation. There is no Settings switch or automatic provisioning. A
+successful image build can omit the private bridge. Hosted end-to-end
+qualification is still open.
+
+## Try it in Work
+
+Try this request in the conversation with the attached browser.
+
+> Check Crab’s capabilities first. In a new tab, open our approved test
+> page, select the monthly option, and report the displayed price. Capture
+> a screenshot, close the tab and stop before submitting the form. If Crab
+> is unavailable, stop and tell me which capability is missing.
+
+The page must be reachable from the **browser host**. Its loopback address
+belongs to that host or container. A development server on the agent’s
+`localhost` needs a separate, authorized preview route.
+
+The pinned MCP bridge advertises 70 tool descriptions. The browser’s
+`capabilities` response identifies 28 executable tools, including
+`capabilities` itself. Check the names needed for the task each time.
+
+| Task | Available operations |
+| --- | --- |
+| Navigate | Open and close the connection’s own tabs, navigate and wait for a page or selector. |
+| Inspect | Read rendered text, DOM outlines, frames and console output. Find element handles. |
+| Interact | Click, fill, select, press keys and scroll. |
+| Collect evidence | Capture an inline PNG. Shared storage is needed to retrieve downloads and stage uploads. |
+
+Desktop bookmarks, browsing history and arbitrary JavaScript execution are
+outside this tool set. Headless is the default. Headed mode uses Chromium
+on a virtual Xvfb display. Neither mode provides a live view or human
+takeover in Work. Ask the agent to stop at a sign-in or sensitive action
+that needs you. Never paste cookies, passwords or codes into the prompt.
+
+## Before enabling Crab
+
+- **Dedicate one browser, endpoint and profile to one conversation.**
+  The Worker reads deployment-wide connection values. It does not allocate
+  separate endpoints for ordinary conversations. Use an isolated deployment
+  serving one conversation or provision each harness independently. A shared
+  hostname and token would also share the session. Delegated branch slots
+  receive no browser settings. The feedback investigator omits the plugin.
+- **Check Internet access.** The workspace interceptor cannot filter requests
+  made by a separate Chromium process. On new native workspace starts,
+  including snapshot starts, **Off** and **Filtered** withhold the browser connection
+  and credentials. A required attachment blocks those starts. **On** permits
+  attachment when configured. Restrict access on the browser host itself.
+  Retire any older attached runtimes and profiles before relying on a new
+  policy. The standalone browser host does not inherit Worker settings.
+- **Treat page data as untrusted.** Page contents can include instructions
+  or private information. Screenshots and text returned to the agent can
+  reach its model provider and conversation history. Use disposable test
+  accounts, limit external actions and avoid sensitive production pages.
 
 ## Prerequisites
 
@@ -89,6 +139,12 @@ endpoint, waits for discovery, and reports `browser` in `/status`:
 { "enabled": true, "ready": true, "mode": "headless", "transport": "support-dir" }
 ```
 
+The control server checks the browser’s discovery record against the mounted
+socket. The host resolves the browser container’s `/data/run-<pid>/read.sock`
+inside the conversation’s support directory. It rejects paths outside that
+directory. A ready status does not establish that OpenCode loaded the plugin
+or that Chromium rendered a page. Follow the [verification steps](#verify).
+
 Use `--headed` to run a real Chromium window on the image's Xvfb display. Use
 `--wait-ms 0` to skip the CLI's discovery wait; the control server still waits.
 
@@ -125,7 +181,8 @@ credentials.
 
 ## Cloudflare or a remote harness
 
-A harness that cannot share a directory uses the tunnel. The image already
+For a single isolated conversation without shared storage, the harness can
+connect to a separately provisioned TCP endpoint through a tunnel. The image already
 contains a pinned `cloudflared`; the browser host needs no inbound port.
 
 On the browser host, run one tunnel per conversation and route its hostname to
@@ -141,17 +198,18 @@ ingress:
 ```
 
 Protect that hostname with an Access application whose policy admits only a
-service token. Then give the Worker the tunnel inputs: the vars
+service token. Then give the isolated Worker the vars
 `CRAB_BROWSER_ENABLED=1`, `CRAB_BROWSER_TUNNEL_HOSTNAME`,
 `CRAB_BROWSER_ACCESS_CLIENT_ID` and, when not default, `CRAB_BROWSER_TUNNEL_PORT`;
 the secrets `CRAB_BROWSER_ACCESS_CLIENT_SECRET` and `CRAB_BROWSER_TCP_TOKEN`. Set
-them with `cf`, not `wrangler`. `CRAB_BROWSER_REQUIRED=1` is still an admission
-gate: leave it unset when a missing browser should only degrade the toolset.
+them with `cf`. Leave `CRAB_BROWSER_REQUIRED` unset when the browser is optional.
 
 A tunnel ingress routes a hostname, not a port, so each conversation needs its
 own hostname (or its own tunnel). The control server writes the bridge token to
-a `0600` file, starts the proxy, and removes both secrets from its environment
-before OpenCode starts.
+a `0600` file, starts the proxy and removes the inline secrets from its
+environment before OpenCode starts. TCP readiness here means the configuration
+passed validation and the local proxy opened. It does not verify the remote
+browser token, MCP response or renderer.
 
 ## Security boundary
 
@@ -163,8 +221,11 @@ users out, not the agent. Use a dedicated disposable profile, treat the browser
 token as scoped to that bridge, and never reuse a personal credential as the
 bridge token.
 
-Only origins on the launch allowlist may proceed without an interactive
-confirmation. A refusal is audited. The bridge has no TLS of its own; keep TCP
+For URLs classified as sensitive, an origin outside the operator’s list
+returns `confirmation_required`. The headless endpoint cannot prompt someone
+to approve it. The list grants unattended access to matching sensitive origins
+and does not restrict ordinary network destinations. The browser records
+allowed, denied and failed calls in `<support>/rust-agent-audit.jsonl`. The bridge has no TLS of its own; keep TCP
 on loopback, an SSH tunnel or an authenticated tunnel that terminates TLS.
 
 ## Stop it
@@ -178,8 +239,11 @@ kills every Chromium and Xvfb process in the browser namespace. A direct
 `SIGTERM` to a development binary can leave a macOS Chrome network helper
 behind, so do not run the binary loose on a host as the supported path.
 
-The profile lives under `<support>/chromium`. Removing the support directory
-removes the browser identity; keep it only when the conversation is retained.
+Stopping the container leaves the profile in `<support>/chromium` along
+with downloads, upload staging and the audit log in the support directory.
+Retain them only for the same conversation within its retention policy.
+Revoke tunnel credentials and remove the disposable profile when finished.
+A workspace checkpoint does not restore a live tab or this profile.
 
 ## Artifacts
 
@@ -188,14 +252,17 @@ removes the browser identity; keep it only when the conversation is retained.
   metadata only.
 - Uploads read `<support>/agent-uploads/<name>` (regular file, ≤ 1 MiB, no
   symlink or traversal).
-- The harness/agent copies chosen files into `/workspace` through the existing
-  single writer. Stow is the durable workspace authority; the browser support
-  directory is not Stow and is never mounted as the workspace.
+- Only files explicitly copied into `/workspace` become durable artifacts.
+  Keep the browser support directory outside the workspace.
 
 Over a TCP bridge there is no file channel, so downloads and uploads are not
 available; only inline screenshots are.
 
 ## Verify
+
+For a shared directory, check the container on the browser host. Query
+`/status` from the trusted control host for either transport. Keep the
+control token out of the agent session.
 
 ```sh
 bun scripts/browser-host.ts status task-123
@@ -203,5 +270,27 @@ curl -s -H "Authorization: Bearer $CONTROL_TOKEN" \
   http://127.0.0.1:4001/status | jq .browser
 ```
 
-The upstream contract and local receipt are in
+1. Check the managed endpoint and the installed bridge. A missing optional
+   attachment leaves ordinary work available. With `CRAB_BROWSER_ENABLED=1`
+   and `CRAB_BROWSER_REQUIRED=1`, a missing binary or failed local setup
+   blocks startup.
+2. From the attached conversation, request `capabilities` and compare its
+   names with the operations you need. If no tools appear, check the plugin
+   loader in the deployed OpenCode image and its MCP registration. A TCP
+   connection alone cannot verify that the correct browser answered.
+3. Try a page containing only synthetic data, verify a visible change after a
+   click, capture an inline PNG and close the tab. Verify the download and
+   upload path separately before relying on files.
+
+**Local check, 2026-12-12.** A disposable macOS session using the sibling
+checkout’s existing `crab-headless` and `crab-mcp` binaries reported 28
+executable tools and 70 descriptors. Clicking a button on a local data page
+changed its text to `42`. The check read that text, verified a 400×250 PNG
+and closed the tab. The separate loopback download check timed out with
+both debug and release bridges. A Chrome helper outlived the five-second
+teardown check but was gone on reinspection. This check covered the native
+bridge, without an Aboiteau model turn, Linux container or Cloudflare tunnel.
+
+See the [earlier image and headed-mode checks](../evidence/crab-browser-pin-2026-12-02.md)
+and the pinned upstream contract in
 [`rust/crab-headless/INTEGRATION.md`](https://github.com/chester-hill-solutions/crab-browser/blob/ec3c33f4/rust/crab-headless/INTEGRATION.md).
