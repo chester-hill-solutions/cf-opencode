@@ -18,6 +18,7 @@ export function captureSlackIntake(calls: Array<{ key: string; path: string; bod
     async fetch(input: string, init?: RequestInit) {
       const request = new Request(input, init)
       const path = new URL(request.url).pathname
+      if (path === "/agent-access/team/slack-check" && key.startsWith("workspace-directory:")) return Response.json({ policy: null })
       if (path !== "/slack/intake") return Response.json({ ok: true })
       const body = await request.json<Record<string, unknown>>()
       calls.push({ key, path, body })
