@@ -15,7 +15,7 @@ async function controlFixture(inspector?: string) {
   const app = join(root, "app")
   const workspace = join(root, "workspace")
   const state = join(root, "state")
-  mkdirSync(join(app, "src"), { recursive: true })
+  mkdirSync(join(app, "src/provider-channel"), { recursive: true })
   mkdirSync(join(app, "runtime/opencode"), { recursive: true })
   mkdirSync(workspace)
   mkdirSync(state)
@@ -24,6 +24,7 @@ async function controlFixture(inspector?: string) {
   for (const file of [
     "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
     "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
+    "src/provider-proxy-config.ts", "src/provider-egress.ts", "src/provider-channel/types.ts",
     "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts", "src/browser-tunnel.ts",
     "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts", "workspace-composite.ts",
     "src/repository-inspection.ts", "src/workspace-review-changes.ts",
@@ -131,6 +132,28 @@ async function controlFixture(inspector?: string) {
 }
 
 describe("control workspace preflight", () => {
+  test("acknowledges isolated configuration only after writing a validated fixed provider", async () => {
+    const fixture = await controlFixture()
+    const input = { model: "aboiteau-proxy/gpt-6-luna", brokerToken: "prx_" + "d".repeat(64) }
+    const settings = join(fixture.state, "config/opencode/opencode.json")
+    const configure = (body: object) => fixture.request("/configure", "POST", true, body)
+    try {
+      const invalid = await configure({ ...input, brokerToken: "synthetic-long-lived-key" })
+      expect(invalid.status).toBe(409)
+      expect(await invalid.text()).not.toContain("synthetic-long-lived-key")
+      expect((await configure({ ...input, model: "other/model" })).status).toBe(409)
+      expect(existsSync(settings)).toBe(false)
+      const accepted = await configure(input)
+      expect(await accepted.json()).toEqual({ ok: true, broker: "v1" })
+      expect(JSON.parse(readFileSync(settings, "utf8"))).toMatchObject({
+        model: input.model, providers: { "aboiteau-proxy": { settings: {
+          baseURL: "http://provider.aboiteau/v1", apiKey: input.brokerToken,
+        } } },
+      })
+      expect(readdirSync(fixture.workspace)).toEqual([])
+    } finally { await fixture.close() }
+  })
+
   test("requires the versioned reviewed publication endpoint and refuses unprepared checkouts", async () => {
     const fixture = await controlFixture()
     const revision = { bindingID: "12345678-1234-4123-8123-123456789abc", base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
