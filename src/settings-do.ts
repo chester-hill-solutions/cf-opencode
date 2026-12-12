@@ -136,7 +136,7 @@ export class Settings extends DurableObject<Env> {
       if (owner && sameCheckCollectorOwner(owner, candidate)) await this.ctx.storage.delete("checkCollectorOwner")
       return Response.json({ ok: true })
     }
-    if (url.pathname.startsWith("/agent-access/")) return agentAccessStore(request, this.ctx, this.env.TENANCY)
+    if (url.pathname.startsWith("/agent-access/")) return agentAccessStore(request, this.ctx, this.env)
     const agentRoute = agentRoutes.get(url.pathname)
     if (agentRoute) return agentRoute(request, this.ctx, await this.current())
     if (url.pathname === "/get") return Response.json(await this.current())

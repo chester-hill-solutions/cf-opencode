@@ -1,3 +1,4 @@
+import { teamRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
@@ -118,8 +119,15 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
     if (operation === "GET /api/models") return undefined
     const { active: agent, agentScope } = selection
     if (!agent) return denied()
+    if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent).catch(unavailable)
+    if (selection.role === "member" && memberRestricted(url)) return denied()
     return scopedAction({ request, env, url, actor, agent, operation, agentScope })
   } catch { return unavailable() }
+}
+
+function memberRestricted(url: URL) {
+  const path = url.pathname.split("/").filter(Boolean).join("/")
+  return path.startsWith("api/agent/") || /^api\/conversations\/[^/]+\/workspace\/automation(?:\/|$)/.test(path)
 }
 
 function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {

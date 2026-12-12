@@ -2485,3 +2485,226 @@ html:has(.agent-settings) {
   font-weight: 700;
   scroll-margin-block: 6rem;
 }
+
+/* Slack access and workspace membership share the Settings surface. */
+.slack-access,
+.slack-editor,
+.slack-members,
+.slack-conversations,
+.slack-review,
+.team-panel,
+.team-directory,
+.team-invitation {
+  display: grid;
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+.slack-editor fieldset,
+.team-panel fieldset {
+  min-inline-size: 0;
+}
+.slack-editor legend,
+.team-panel legend {
+  margin-block-end: 0.625rem;
+  font-weight: 700;
+}
+.slack-modes > div,
+.slack-channel-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.625rem;
+}
+.slack-modes label,
+.slack-channel-list [data-slot="checkbox"] {
+  display: flex;
+  inline-size: 100%;
+  block-size: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.625rem 0.75rem;
+  gap: 0.625rem;
+  cursor: pointer;
+}
+.slack-modes label {
+  align-items: start;
+}
+.slack-modes label:has(:checked),
+.slack-channel-list [data-selected] {
+  background: var(--accent);
+  border-color: var(--primary);
+}
+.slack-modes input {
+  flex: none;
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+  margin-block-start: 0.125rem;
+  accent-color: var(--primary);
+}
+.slack-modes label:has(:focus-visible),
+.slack-channel-list [data-focus-visible] {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.slack-editor small,
+.slack-conversations p,
+.slack-members > [role="status"],
+.team-note {
+  display: block;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+}
+.slack-channel-list [data-disabled] {
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+.slack-add,
+.slack-members ul,
+.slack-members li,
+.slack-access-actions,
+.team-actions,
+.team-person,
+.team-invite-fields {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.slack-add,
+.team-invite-fields {
+  align-items: end;
+}
+.slack-add [data-slot="field"],
+.team-invite-fields [data-slot="field"],
+.team-person > div:first-child {
+  flex: 1 1 13rem;
+  min-inline-size: 0;
+}
+.slack-editor ul,
+.team-directory ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.slack-members li {
+  max-inline-size: 100%;
+  padding-inline: 0.625rem 0.125rem;
+  gap: 0.25rem;
+  background: var(--accent);
+  border-radius: var(--radius);
+}
+.slack-members ul:empty,
+.slack-access-actions:empty {
+  display: none;
+}
+.slack-access code,
+.team-panel code {
+  font-family: var(--style-font-mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.slack-access [data-slot="button"],
+.team-panel [data-slot="button"] {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  padding-block: 0.625rem;
+}
+.slack-review,
+.team-invitation,
+.team-confirm {
+  padding: 1rem;
+  background: var(--background);
+  border-radius: var(--radius);
+}
+.slack-summary {
+  display: grid;
+  gap: 0.25rem;
+  padding-inline-start: 0.875rem;
+  border-inline-start: 3px solid var(--border);
+}
+.slack-review .slack-summary {
+  border-color: var(--primary);
+}
+.slack-access .policy-caution {
+  margin: 0;
+}
+.slack-access [role="alert"],
+.team-panel [role="alert"] {
+  color: var(--destructive);
+}
+.slack-access input:not([type="radio"], [type="checkbox"]),
+.team-panel :is(input, select) {
+  font-size: 1rem;
+}
+@container (max-width: 30rem) {
+  .slack-access-actions [data-slot="button"],
+  .slack-add [data-slot="button"],
+  .team-actions [data-slot="button"],
+  .team-invite-fields [data-slot="button"] {
+    flex: 1 1 auto;
+  }
+}
+.workspace-invitation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  max-inline-size: 36rem;
+  overflow-wrap: anywhere;
+}
+.team-person {
+  gap: 0.75rem;
+  padding-block: 0.875rem;
+}
+.team-person + .team-person {
+  border-block-start: 1px solid var(--border);
+}
+.team-panel .team-directory h3,
+.team-panel .team-invitation h3,
+.team-confirm h3 {
+  margin: 0;
+}
+.team-confirm p {
+  margin-block: 0.5rem 1rem;
+}
+.team-panel input[readonly] {
+  font-family: var(--style-font-mono);
+}
+.team-panel [role="alert"] {
+  margin-block-end: 0.75rem;
+}
+.team-invite-fields [data-slot="field"]:last-child {
+  flex: 1 1 9rem;
+}
+@container (max-width: 34rem) {
+  .team-person .team-actions {
+    inline-size: 100%;
+  }
+}
+.agent-current .workspace-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .25rem;
+  padding-block-end: .625rem;
+  border-bottom: 1px solid var(--border);
+}
+.workspace-identity b {
+  color: var(--foreground);
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+.workspace-identity small {
+  font-size: .8125rem;
+}
+.workspace-picker {
+  min-inline-size: 0;
+}
+.workspace-picker select {
+  inline-size: 100%;
+  max-inline-size: 100%;
+}
