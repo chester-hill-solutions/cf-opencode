@@ -13,12 +13,21 @@ function run(overrides: Partial<AutomationRun> = {}): AutomationRun {
 describe("automation Slack delivery text", () => {
   test("completed runs carry trigger, revision, turn and bounded result", () => {
     const text = formatAutomationSlackDelivery(run(), "All green")
-    expect(text).toContain("*Daily run complete*")
+    expect(text).toContain("*Scheduled run complete*")
     expect(text).toContain("rule revision 3")
     expect(text).toContain("All green")
     const long = formatAutomationSlackDelivery(run(), "x".repeat(5000))
     expect(long.length).toBeLessThan(3400)
     expect(long).toContain("full result is in Work")
+  })
+
+  test("names the actual trigger when scheduled and signed events share one action", () => {
+    const webhook = formatAutomationSlackDelivery(run({ trigger: "webhook" }), "Review ready")
+    expect(webhook).toContain("*Webhook run complete*")
+    const filtered = formatAutomationSlackDelivery(run({ trigger: "webhook", status: "skipped", reason: "event_filtered" }))
+    expect(filtered).toContain("*Webhook run skipped*")
+    expect(filtered).toContain("event filter")
+    expect(formatAutomationSlackDelivery(run({ trigger: "manual" }))).toContain("*Manual run complete*")
   })
 
   test("terminal runs without a public reply point at Work", () => {
@@ -27,11 +36,11 @@ describe("automation Slack delivery text", () => {
 
   test("blocked and skipped runs give the reason and the next authorized step", () => {
     const blocked = formatAutomationSlackDelivery(run({ status: "blocked", reason: "budget_denied" }))
-    expect(blocked).toContain("*Daily run blocked*")
+    expect(blocked).toContain("*Scheduled run blocked*")
     expect(blocked).toContain("daily budget")
     expect(blocked).toContain("Next:")
     const skipped = formatAutomationSlackDelivery(run({ status: "skipped", reason: "missed" }))
-    expect(skipped).toContain("*Daily run skipped*")
+    expect(skipped).toContain("*Scheduled run skipped*")
     expect(skipped).toContain("catch-up")
   })
 

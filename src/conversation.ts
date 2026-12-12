@@ -79,7 +79,7 @@ import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
-import { createConversationAutomations, isAutomationRead, sameAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
+import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
 import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
@@ -385,9 +385,9 @@ export class Conversation extends DurableObject<Env> {
         () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY)),
       automation: {
         verify: (owner) => verifyDailyAutomation(owner, {
-          scope: () => this.automationScope(), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+          scope: () => verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
         }),
-        scopeMatches: async (owner) => sameAutomationScope(await this.automationScope(), owner.scope),
+        scopeMatches: async (owner) => sameAutomationScope(await verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), owner.scope),
         blockOwned: (runID, reason) => this.automations.markBlockedOwned(runID, reason),
       },
       recovery: {
@@ -681,7 +681,7 @@ export class Conversation extends DurableObject<Env> {
     if (path === "/workspace/preflight") return this.workspacePreflight(request)
     if (["/workspace/profile", "/workspace/discard"].includes(path)) return this.workspaceLifecycle.fetch(request)
     if (path === "/workspace/repository") return this.workspaceRepository(request)
-    if (isAutomationRead(request.method, path)) return this.automations.fetch(request)
+    if (isAutomationControl(request.method, path)) return this.automations.fetch(request)
     if (isGitHubReviewRead(request, path)) return this.githubReviews.fetch(request, path)
     if (path === "/workspace/publish") return this.workspacePublish(request)
     if (path === "/providers/repair") return this.providerRepair.fetch(request)

@@ -89,7 +89,7 @@ function RunHistory({ runs, onViewTurn }: { runs: AutomationRun[]; onViewTurn(tu
               <div className="work-turn-meta">
                 <Status>{runStatus[run.status]}</Status>
                 {executionLabel(run) && <Status>{executionLabel(run)}</Status>}
-                <span>{run.trigger === "scheduled" ? "Scheduled" : "Run now"}</span>
+                <span>{{ scheduled: "Scheduled", manual: "Run now", webhook: "Webhook" }[run.trigger]}</span>
                 <time dateTime={new Date(run.dueAt ?? run.at).toISOString()}>{dateTime(run.dueAt ?? run.at)}</time>
                 <TurnHistoryAction run={run} onViewTurn={onViewTurn} />
               </div>
@@ -172,7 +172,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     const next = await saveAutomation(token, conversation, scheduleUpdate({ draft: settings(rule), ruleID: rule.ruleID, revision: rule.revision, scope }, !rule.enabled, slackDelivery, status.slackDestination?.url))
     acceptStatus(next)
     schedule.rebase(rule.revision, next.rule)
-    setNotice(next.rule?.enabled ? "Schedule enabled." : "Schedule paused.")
+    setNotice(next.rule?.enabled ? "Automation enabled." : "Automation paused.")
   })
 
   const showPreview = () => perform("preview", async () => {

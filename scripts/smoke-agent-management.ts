@@ -1,3 +1,4 @@
+import { hookFixture, webhookJourney } from "./smoke-automation-webhook"
 import { checkNames, configureNames, suggestionRoutes } from "./smoke-name-controls"
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
@@ -13,11 +14,12 @@ const occurrence = { localDate: "2027-02-01", dueAt: Date.UTC(2027, 1, 1, 9) }
 function scheduleFixture() {
   const checks = { run: [] as string[], saves: 0, removals: 0, reads: 0 }
   let rule = { task: "Initial agent task", ruleID, revision: 1, cron: null as string | null, scheduleEnabled: true, localTime: "09:00", timeZone: "UTC", enabled: true, missedRunPolicy: "skip" }
+  const hooks = hookFixture(source, ruleID, () => rule.revision)
   let exists = true
   let reject = true
   function status(full: boolean) {
     return {
-      rule: exists ? rule : null, scope: { profileID: "persistent", bindingID: null }, runs: [],
+      rule: exists ? rule : null, scope: { profileID: "persistent", bindingID: null }, runs: hooks.runs(),
       nextRun: exists && rule.enabled && rule.scheduleEnabled ? { ...occurrence, disposition: "scheduled" } : null,
       slackDelivery: exists, ...(exists && full && { slackDestination: { url: destination } }),
     }
@@ -61,13 +63,14 @@ function scheduleFixture() {
     if (checks.run.length === 1) return route.fulfill({ status: 503, json: {} })
     return route.fulfill({ json: { run: { runID: "fixture", status: "queued", at: Date.now() } } })
   }
-  return { checks, index, update, run }
+  return { checks, index, update, run, hooks }
 }
 
 export function managementFixture(active: () => { personal: boolean; name: string }) {
   const schedules = scheduleFixture()
   const profile = () => ({ name: active().name, canRename: active().personal, suggestionAvailable: true })
   const routes: Record<string, (route: Route) => Promise<void>> = {
+    ...schedules.hooks.routes,
     "GET /api/agent/name": route => route.fulfill({ json: profile() }),
     "PUT /api/agent/name": route => {
       const { expectedName, name } = route.request().postDataJSON()
@@ -177,7 +180,7 @@ async function edit(page: Page) {
   await page.getByText(/Some conversations couldn’t/).waitFor({ state: "hidden" })
   await button(page, "Pause").click()
   await button(page, "Resume").click()
-  await page.getByText("Schedule resumed.").waitFor()
+  await page.getByText("Automation resumed.").waitFor()
   await button(page, "Edit schedule").click()
   const task = page.getByLabel("Task (required)")
   await task.fill("Updated task")
@@ -194,10 +197,12 @@ async function edit(page: Page) {
   await page.getByText("Schedule saved and enabled.").waitFor()
 }
 
-export async function management(page: Page, checks: Checks) {
+export async function management(page: Page, checks: Checks, grantOwner: () => void) {
   await naming(page)
   await edit(page)
+  grantOwner()
   await restoreTiming(page)
+  await webhookJourney(page, inspect)
   assert.equal(checks.run.length, 0)
   await button(page, "Run now").click()
   await page.getByText(/Couldn’t confirm the run/).waitFor()
@@ -206,12 +211,12 @@ export async function management(page: Page, checks: Checks) {
   assert.equal(checks.run.length, 2)
   assert.equal(checks.run[0], checks.run[1])
   await button(page, "Remove").click()
-  await button(page, "Keep schedule").press("Enter")
+  await button(page, "Keep automation").press("Enter")
   assert.equal(checks.removals, 0)
   await button(page, "Remove").click()
   await button(page, "Confirm removal").click()
   await page.getByText(/No automations found/).waitFor()
-  await button(page, "Create or find schedule").click()
+  await button(page, "Create or find automation").click()
   await page.locator("#schedule-key").fill(conversation.replace("mine", "group"))
   await button(page, "Check conversation").click()
   await page.getByText(/Use a persistent conversation key/).waitFor()
@@ -224,7 +229,7 @@ export async function management(page: Page, checks: Checks) {
   assert.equal(checks.removals, 1)
   assert.equal(checks.run.length, 2)
   await inspect(page, "schedule-list")
-  await button(page, "Create or find schedule").click()
+  await button(page, "Create or find automation").click()
   await page.locator("#schedule-key").fill(legacy)
   await button(page, "Check conversation").click()
   await page.getByText(/Found an existing schedule/).waitFor()

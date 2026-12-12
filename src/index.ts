@@ -38,6 +38,7 @@ import {
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
+import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
 import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
@@ -128,18 +129,20 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   if (providerPath.test(url.pathname)) return providerChannel(request, env, url)
   if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
-  // Public, non-secret auth configuration for the browser sign-in form.
-  const config = authConfigRoute(request, env, url)
-  if (config) return config
-  // Auth and transfer endpoints apply their own authorization.
-  const account = authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
+  const account = accountRoute(request, env, url)
   if (account) return account
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
   if (tenancy) return tenancy
   return authorizedApi(request, env, url, ctx)
+}
+
+/** Public sign-in configuration, then endpoints that apply their own authorization. */
+function accountRoute(request: Request, env: Env, url: URL) {
+  return authConfigRoute(request, env, url) ?? authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
 }
 
 /**
