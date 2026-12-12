@@ -5,27 +5,9 @@ import { join } from "node:path"
 import { compose } from "../integrations/harness/objective-composition"
 import { freezeChecker, verifyCandidate } from "../integrations/harness/objective-oracle"
 import { git, observeContract, seed } from "../integrations/harness/objective-git"
-import { prepareObjective } from "../src/objective-plan"
-import { objective, origin, pilot } from "../integrations/harness/objective-spec"
-import { offlineManifest, verifiedWitness } from "../integrations/harness/objective-witness"
-import { branchScope } from "../src/branch-grant"
-import { workTurnURL } from "../src/work-turn-link"
-
-async function example() {
-  const receipts = await Promise.all(offlineManifest.map(async grant => {
-    const target = (await branchScope(grant)).branches[0]
-    if (!target) throw new Error("Missing fixture slot")
-    const turnID = "turn_" + crypto.randomUUID()
-    return { slot: target.slot, turnID, workingBranch: target.selection.workingBranch, state: "queued",
-      workURL: workTurnURL(new URL(origin), target.key, turnID) }
-  }))
-  const coordination = {
-    planSHA256: (await prepareObjective(objective)).fingerprint, turns: receipts.map(row => row.turnID),
-    message: { turnID: receipts[1]?.turnID, digest: "a".repeat(64), deliveries: 1, incorporation: "unknown", modelConsumption: "unknown" },
-  }
-  return { ...pilot, receipts, coordination, providerCalls: 0,
-    recovered: { slot: "contract", turnID: receipts[0]?.turnID, originalAdmissionCount: 1, oldGrantRejected: true } }
-}
+import { pilot } from "../integrations/harness/objective-spec"
+import { verifiedWitness } from "../integrations/harness/objective-witness"
+import { example } from "./objective-fixture"
 
 test("an assignment needs both exact scoped Work receipts and recovery evidence", async () => {
   const sample = await example()
