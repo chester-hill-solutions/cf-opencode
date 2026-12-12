@@ -84,3 +84,49 @@ describe("daily schedule rules", () => {
     expect(apia.next?.localDate).toBe("2011-12-31")
   })
 })
+
+describe("selected local weekdays", () => {
+  function weekly(weekdays: number[], overrides: Partial<DailyScheduleRule> = {}) {
+    return rule({ schemaVersion: 2, weekdays, ...overrides })
+  }
+
+  test("canonicalizes ISO weekdays only on v2 rules", () => {
+    expect(parseDailyScheduleRule(weekly([7, 1, 5])).weekdays).toEqual([1, 5, 7])
+    expect(parseDailyScheduleRule(rule())).toEqual(rule())
+    expect(() => parseDailyScheduleRule(rule({ weekdays: [1] }))).toThrow()
+    expect(() => parseDailyScheduleRule(rule({ schemaVersion: 2 }))).toThrow()
+    for (const weekdays of [[], [0], [8], [1, 1], [3.5]]) {
+      expect(() => parseDailyScheduleRule(weekly(weekdays))).toThrow()
+    }
+  })
+
+  test("uses local calendar days across the year boundary", () => {
+    const now = instant("2026-12-31T10:00:00Z")
+    const plan = planDailySchedule(weekly([5], { timeZone: "Pacific/Kiritimati", localTime: "00:00" }), { now })
+    expect(plan.due).toEqual({ localDate: "2027-01-01", dueAt: now, disposition: "due" })
+    expect(plan.next?.localDate).toBe("2027-01-08")
+  })
+
+  test("catches up only the most recent eligible weekday and respects the cursor across edits", () => {
+    const now = instant("2026-01-19T13:30:00Z")
+    const schedule = weekly([1, 2, 3, 4, 5])
+    expect(planDailySchedule(schedule, { now }).due?.disposition).toBe("missed")
+    const catchUp = planDailySchedule({ ...schedule, missedRunPolicy: "catch-up-once" }, { now })
+    expect(catchUp.due).toEqual({ localDate: "2026-01-16", dueAt: instant("2026-01-16T14:00:00Z"), disposition: "catch-up" })
+    expect(catchUp.next?.localDate).toBe("2026-01-19")
+    expect(planDailySchedule(weekly([1, 5]), { now, processedThrough: "2026-01-16" }).due).toBeNull()
+    expect(planDailySchedule(weekly([5], { effectiveAt: now }), { now }).next?.localDate).toBe("2026-01-23")
+  })
+
+  test("skips a missing Sunday clock time and admits the first repeated hour only", () => {
+    const gap = planDailySchedule(weekly([7], { localTime: "02:30" }), { now: instant("2026-03-08T12:00:00Z") })
+    expect(gap.due?.localDate).toBe("2026-03-01")
+    expect(gap.next?.localDate).toBe("2026-03-15")
+    const fold = weekly([7], { localTime: "01:30" })
+    const now = instant("2026-11-01T06:30:00Z")
+    expect(planDailySchedule(fold, { now }).due?.dueAt).toBe(instant("2026-11-01T05:30:00Z"))
+    expect(planDailySchedule(fold, { now, processedThrough: "2026-11-01" })).toEqual({
+      due: null, next: { localDate: "2026-11-08", dueAt: instant("2026-11-08T06:30:00Z") },
+    })
+  })
+})

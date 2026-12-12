@@ -1,3 +1,4 @@
+import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
 import { z } from "zod"
 import { pinAutomationSource } from "../automation-index"
 import type { Env } from "../env"
@@ -68,19 +69,6 @@ interface AutomationOptions {
 }
 
 const uuidSchema = z.string().uuid()
-const saveSchema = z.strictObject({
-  expectedRevision: z.number().int().positive().nullable(),
-  expectedRuleID: uuidSchema.nullable().optional(),
-  expectedProfileID: z.string().min(1),
-  expectedBindingID: z.string().min(1).nullable(),
-  task: z.string().trim().min(1),
-  localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
-  timeZone: z.string().min(1),
-  enabled: z.boolean(),
-  missedRunPolicy: z.enum(["skip", "catch-up-once"]).optional(),
-  slackDelivery: z.boolean().optional(),
-  expectedSlackDestinationURL: z.string().max(512).nullable().optional(),
-})
 const ruleFence = z.strictObject({ expectedRuleID: uuidSchema, expectedRevision: z.number().int().positive() })
 const runSchema = z.union([ruleFence.extend({ requestID: uuidSchema }), z.strictObject({ requestID: uuidSchema })])
 type RuleFence = z.infer<typeof ruleFence>
@@ -90,8 +78,6 @@ function matchesRule(rule: DailyScheduleRule, expected: RuleFence) {
 }
 
 function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
-const previewSchema = z.strictObject({ localTime: saveSchema.shape.localTime, timeZone: saveSchema.shape.timeZone })
-
 export function isAutomationRead(method: string, path: string): boolean {
   return (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
@@ -145,29 +131,6 @@ async function bounded(runs: RunReceipt[], options: AutomationOptions): Promise<
 
 function blockPending(run: RunReceipt): RunReceipt {
   return run.slackDelivery === "pending" ? { ...run, slackDelivery: "blocked", slackDeliveryReason: "scope_changed" } : run
-}
-
-function savedRule(input: z.infer<typeof saveSchema>, prior: StoredAutomation | undefined, now: number, destinationURL: string | null): DailyScheduleRule {
-  const unchanged = prior !== undefined && savedSettings(input, destinationURL) === JSON.stringify([
-    prior.scope.profileID, prior.scope.bindingID, prior.rule.task, prior.rule.localTime, prior.rule.timeZone,
-    prior.rule.enabled, prior.rule.missedRunPolicy, prior.slackDestination?.url ?? null,
-  ])
-  return parseDailyScheduleRule({
-    schemaVersion: 1,
-    ruleID: prior?.rule.ruleID ?? crypto.randomUUID(),
-    revision: prior ? prior.rule.revision + (unchanged ? 0 : 1) : 1,
-    effectiveAt: unchanged ? prior.rule.effectiveAt : now,
-    task: input.task,
-    localTime: input.localTime,
-    timeZone: input.timeZone,
-    enabled: input.enabled,
-    missedRunPolicy: input.missedRunPolicy ?? "skip",
-  })
-}
-
-function savedSettings(input: z.infer<typeof saveSchema>, destinationURL: string | null): string {
-  return JSON.stringify([input.expectedProfileID, input.expectedBindingID, input.task, input.localTime,
-    input.timeZone, input.enabled, input.missedRunPolicy ?? "skip", destinationURL])
 }
 
 function nextOccurrence(stored: StoredAutomation, now: number): AutomationStatus["nextRun"] {
@@ -315,13 +278,11 @@ export class ConversationAutomations {
   private async preview(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
     const input = previewSchema.safeParse(await request.json().catch(() => null))
-    if (!input.success) return response({ error: "Enter a daily time and an IANA time zone." }, 400)
+    if (!input.success) return response({ error: "Choose at least one day, a local time and an IANA time zone." }, 400)
     const stored = await this.options.storage.get<StoredAutomation>(STORAGE_KEY)
     const now = this.now()
     try {
-      const plan = planDailySchedule({ schemaVersion: 1, ruleID: "preview", revision: 1, task: "Preview", enabled: true,
-        effectiveAt: now, ...input.data }, { now, processedThrough: stored?.processedThrough })
-      return response({ nextRun: plan.next })
+      return response(previewRuns(input.data, now, stored?.processedThrough))
     } catch {
       return response({ error: "Enter a valid IANA time zone, such as America/Toronto." }, 400)
     }
@@ -620,6 +581,8 @@ export class ConversationAutomations {
   private saveFenceError(input: z.infer<typeof saveSchema>, currentScope: AutomationScope, prior: StoredAutomation | undefined): Response | undefined {
     const expected: AutomationScope = { profileID: input.expectedProfileID, bindingID: input.expectedBindingID }
     if (!sameAutomationScope(expected, currentScope)) return response({ error: "The active workspace scope changed." }, 409)
+    // A pre-weekly editor cannot accidentally convert selected days to daily.
+    if (prior?.rule.weekdays && input.weekdays === undefined) return staleRule()
     if (input.expectedRuleID !== undefined && input.expectedRuleID !== (prior?.rule.ruleID ?? null)) return staleRule()
     if ((prior?.rule.revision ?? null) !== input.expectedRevision) return response({ error: "The automation revision is stale." }, 409)
     return undefined

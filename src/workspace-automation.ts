@@ -3,7 +3,7 @@ import type { AutomationScope } from "./conversation-state"
 import type { SlackAutomationDestination } from "./slack-automation-destination-contract"
 import type { TurnState } from "./turns"
 
-export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy">
+export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy"> & { weekdays?: number[] | null }
 
 export interface AutomationUpdate extends AutomationDraft {
   expectedRevision: number | null

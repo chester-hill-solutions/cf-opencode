@@ -8,8 +8,14 @@ const LAST_INSTANT = LAST_DAY + DAY_MS - 1
 
 const instantSchema = z.number().int().min(0).max(LAST_INSTANT)
 const missedRunPolicy = z.enum(["skip", "catch-up-once"])
+/** Local calendar weekdays, ISO Monday=1 through Sunday=7. */
+export const scheduleWeekdays = z.array(z.number().int().min(1).max(7)).min(1).max(7)
+  .refine(days => new Set(days).size === days.length)
+  .transform(days => [...days].sort((a, b) => a - b))
+
 const dailyRuleSchema = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
+  weekdays: scheduleWeekdays.optional(),
   ruleID: z.string().min(1).refine((id) => id === id.trim() && !Array.from(id).some(isControlCharacter)),
   revision: z.number().int().positive(),
   effectiveAt: instantSchema,
@@ -18,7 +24,7 @@ const dailyRuleSchema = z.strictObject({
   localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   timeZone: z.string().regex(/^[A-Za-z][A-Za-z0-9_+/-]*$/),
   missedRunPolicy: missedRunPolicy.default("skip"),
-})
+}).refine(rule => (rule.schemaVersion === 2) === (rule.weekdays !== undefined))
 
 export type MissedRunPolicy = z.infer<typeof missedRunPolicy>
 export type DailyScheduleRule = z.infer<typeof dailyRuleSchema>
@@ -103,8 +109,13 @@ interface Calendar {
   now: number
 }
 
+function occursOn(rule: DailyScheduleRule, localDate: number) {
+  return !rule.weekdays || rule.weekdays.includes(new Date(localDate).getUTCDay() || 7)
+}
+
 function latestOccurrence(calendar: Calendar, today: number, earliestDay: number): PlannedDailyOccurrence | null {
   for (let day = Math.min(today, LAST_DAY); day >= earliestDay; day -= DAY_MS) {
+    if (!occursOn(calendar.rule, day)) continue
     const dueAt = resolveWallTime(calendar.format, day + calendar.timeInDay)
     if (dueAt < calendar.rule.effectiveAt || dueAt > calendar.now) continue
     const missed = calendar.now - dueAt > LATE_TOLERANCE_MS
@@ -116,6 +127,7 @@ function latestOccurrence(calendar: Calendar, today: number, earliestDay: number
 
 function nextOccurrence(calendar: Calendar, firstDay: number): DailyOccurrence | null {
   for (let day = firstDay; day <= LAST_DAY; day += DAY_MS) {
+    if (!occursOn(calendar.rule, day)) continue
     const dueAt = resolveWallTime(calendar.format, day + calendar.timeInDay)
     if (dueAt <= calendar.now || dueAt < calendar.rule.effectiveAt || dueAt > LAST_INSTANT) continue
     return { localDate: dateString(day), dueAt }
