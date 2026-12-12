@@ -13,15 +13,98 @@ and set `WORKSPACE_PINNED_STARTS=true` before the endpoint will accept a grant.
 
 ## Connect a harness
 
-Ask the operator for the deployment URL and a branch token. Supply the token
-through the host's secret store as `ABOITEAU_BRANCH_TOKEN`. Keep it out of
-prompts, repository files, command arguments and delegated environments.
+Ask the operator for the trusted deployment origin, run ID, repository,
+base commit, assigned slots and scoped branch token. Use your host's secret
+store to set `ABOITEAU_BRANCH_TOKEN` for this command. Keep the token out
+of prompts, repository files, command arguments and delegated environments.
+
+Download [connect.ts](connect.ts) from a trusted revision or use the copy in
+this directory. You only need that file, [Node.js 24.2+](https://nodejs.org/api/esm.html#importmetamain)
+and the local client. From a trusted working directory, launch one session
+with the deployment origin supplied by the operator.
+
+```sh
+node connect.ts codex https://your-worker.example.com
+```
+
+Confirm the HTTPS destination before the launcher sends your token.
+Review the check results and type `y` to launch. A successful check verifies the scoped branch connector
+and every slot. It doesn't start a task. Approvals and publication stay in Work.
+
+- [Codex](https://developers.openai.com/codex/mcp/) must support
+  `--no-daemon` and dotted `-c` settings. The launcher adds a server for this
+  invocation alongside any existing servers. Check its name starts with
+  `aboiteau-` and the last 12 characters of the printed `scope`.
+- For [Claude Code](https://code.claude.com/docs/en/cli-reference), replace
+  `codex` with `claude`. This option is experimental. It uses
+  `--strict-mcp-config` to limit MCP to the supplied server for this session,
+  subject to managed policies. If your CLI doesn't expand environment variables
+  in inline `--mcp-config` JSON, use the [file configuration](../../README.md#connect-a-branch-client).
+  Never paste the token into that argument.
+- For OpenCode and other Streamable HTTP clients, run `doctor` below and use
+  the [configuration examples](../../README.md#connect-a-branch-client).
+
+**Remove the session connector** by exiting the client and clearing the
+branch variable from your shell if it was exported. The launcher writes no
+settings, credential files or local receipts. Clients can still keep normal
+history and logs. Use trusted clients, plugins and directories. The client
+and its local tools may inherit the branch token. Never give a worker a
+supervisor token. Removal does not revoke the grant or cancel admitted work.
+
+## Check access and reconnect
+
+Run this read-only check before configuring a different client, or to
+diagnose a failure without launching anything. Verify the origin carefully.
+The doctor command sends the token there immediately without a prompt.
+
+```sh
+node connect.ts doctor https://your-worker.example.com
+```
+
+Check the JSON on stdout against the operator's handoff. Save the `scope`
+fingerprint and any original turn IDs and Work links in your private task
+log. Keep the log private even though it contains no token. The fingerprint
+covers the origin, run ID, repository, base branch, commit and all granted
+slots. An expiry change or token rotation preserves it for the same scope.
+It is a comparison value, never a credential.
+
+After an interruption, supply that original fingerprint with a valid token.
+
+```sh
+node connect.ts reconnect https://your-worker.example.com "$scope"
+```
+
+The launcher compares the original origin before sending the token and checks
+the full grant before reading the durable receipts again. Compare the turn IDs with your
+saved values. Follow the [receipt guidance](#reconnect-inspect-and-stop)
+before any retry. To relaunch the client for the same verified scope,
+replace `reconnect` with `codex` or `claude`. Supplying the fingerprint
+replaces interactive confirmation, so use only a value you already verified.
+
+| Check result | What to do |
+| --- | --- |
+| Grant rejected or expired | Ask the operator to renew the same assignment. Keep the original run ID. |
+| Branch endpoint unavailable | Check the origin, grant configuration and pinned-start gate. Operators must verify both images and drain older containers. |
+| Scope or commit changed | Stop. Compare the handoff with the operator. Never drop the pin to get past this check. |
+| Receipt unavailable | Preserve the workspace and inspect Work with the operator. |
+| Client missing or unsupported | Verify the client on `PATH` and its CLI flags, or use persistent setup below. |
+
+Checks use only `tools/list`, `list_branches` and `branch_status`. A successful
+response proves that the Worker accepted the grant with the pinned-start
+gate enabled. It cannot attest the serving images, provider billing or
+repository checkout. The [operator checks](../../docs/runbook.md#prepare-and-recover-a-branch-in-work)
+remain required. Failures exit nonzero. Diagnostics go to stderr. Avoid tight polling.
+
+## Persistent configuration
 
 For Codex, run this once with your deployment hostname.
 
 ```sh
 codex mcp add aboiteau-branches --url https://your-worker.example.com/mcp/branches --bearer-token-env-var ABOITEAU_BRANCH_TOKEN
 ```
+
+Remove that registration with `codex mcp remove aboiteau-branches` when
+finished. For other clients, remove only the server entry you added.
 
 Other MCP clients can use **Streamable HTTP** at the same URL. Configure
 the `Authorization` header as `Bearer` followed by a space and the token from

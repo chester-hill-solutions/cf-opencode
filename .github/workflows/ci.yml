@@ -108,6 +108,7 @@ jobs:
         run: |
           test "$(uname -sm)" = "Linux x86_64"
           test "$(docker info --format '{{.OSType}} {{.Architecture}}')" = "linux x86_64"
+          python3 -B scripts/test-native-handoff.py
           bash scripts/smoke-container.sh
       - name: Restore sessions across an image upgrade and rollback
         if: github.event_name != 'workflow_dispatch' || inputs.transition_base
@@ -179,6 +180,7 @@ jobs:
             ${{ runner.temp }}/native-stow-handoff/state.tar.gz
             ${{ runner.temp }}/native-stow-handoff/workspace-id.txt
             ${{ runner.temp }}/native-stow-handoff/source-host.txt
+            ${{ runner.temp }}/native-stow-handoff/source-revision.txt
             ${{ runner.temp }}/native-stow-handoff/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
@@ -197,4 +199,11 @@ jobs:
       - name: Restore the synthetic checkpoint on a fresh native runner
         env:
           STOW_HANDOFF_IMPORT: ${{ runner.temp }}/native-stow-handoff
+          STOW_HANDOFF_EVIDENCE: ${{ runner.temp }}/handoff-evidence.json
         run: bash scripts/smoke-container.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-handoff-evidence
+          path: ${{ runner.temp }}/handoff-evidence.json
+          if-no-files-found: error
+          retention-days: 14

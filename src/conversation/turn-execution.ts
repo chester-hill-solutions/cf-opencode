@@ -52,6 +52,7 @@ export interface ConversationTurnExecutionOptions {
     { verify(state: ConversationState): Promise<boolean>; capture?: never }
   controlPlane: Pick<ConversationControlPlane, "pendingForms"> & Partial<Pick<ConversationControlPlane, "applyRepositoryInspectionGrant">>
   runtime: {
+    startup?: import("./startup-context").StartupMetadata
     openStream?(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
     withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
   }

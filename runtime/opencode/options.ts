@@ -125,13 +125,14 @@ function mergeProjectConfig(paths: RuntimePaths, content: string): void {
 
 function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; secrets: boolean; browser: boolean }) {
   const plugins = [...(existing ?? [])]
-  // OpenCode imports each entry as a module; a directory is not importable, and
-  // a failed reload leaves the runtime with no provider catalogue at all.
-  if (modes.inspection) plugins.push(fileURLToPath(new URL("repository-inspection/server.ts", import.meta.url)))
-  if (modes.reporting) plugins.push(fileURLToPath(new URL("harness-feedback/server.ts", import.meta.url)))
-  if (modes.capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities/server.ts", import.meta.url)))
-  if (modes.secrets) plugins.push(fileURLToPath(new URL("secret-request/server.ts", import.meta.url)))
-  if (modes.browser) plugins.push(fileURLToPath(new URL("crab-browser/server.ts", import.meta.url)))
+  // The pinned 2.4.2 loader ignores absolute file paths. It resolves server.ts
+  // inside each configured directory through the plugin host.
+  if (modes.inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
+  if (modes.inspection) plugins.push(fileURLToPath(new URL("startup", import.meta.url)))
+  if (modes.reporting) plugins.push(fileURLToPath(new URL("harness-feedback", import.meta.url)))
+  if (modes.capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities", import.meta.url)))
+  if (modes.secrets) plugins.push(fileURLToPath(new URL("secret-request", import.meta.url)))
+  if (modes.browser) plugins.push(fileURLToPath(new URL("crab-browser", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 

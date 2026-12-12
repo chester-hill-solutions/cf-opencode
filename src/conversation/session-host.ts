@@ -1,3 +1,4 @@
+import type { StartupMetadata, StartupSource } from "./startup-context"
 import { verifyAccountingPolicy } from "../accounting-policy"
 import type { makeClient } from "../opencode"
 import type { ConversationState } from "../state"
@@ -27,15 +28,16 @@ interface SessionOperations {
   prepare(): Promise<void>
   prepareWorkspaceRepository?(): Promise<void>
   beforeDispatch(): Promise<void>
-  submit(sessionID: string, text: string, operationID: string): Promise<void>
+  submit(sessionID: string, text: string, operationID: string, source?: StartupSource): Promise<void>
   available(): boolean
 }
 
-export function sessionOperations(embedded: EmbeddedSessionHost | undefined, native: Omit<SessionOperations, "submit">, checkInternet: () => Promise<void>): SessionOperations {
+export function sessionOperations(embedded: EmbeddedSessionHost | undefined, native: Omit<SessionOperations, "submit"> & { metadata: StartupMetadata }, checkInternet: () => Promise<void>): SessionOperations {
   if (!embedded) return {
     ...native,
-    async submit(sessionID, text, operationID) {
-      await native.use(client => client.session.prompt({ sessionID, text, delivery: "queue", id: `msg_${operationID}` }))
+    async submit(sessionID, text, operationID, source = "http") {
+      await native.use(client => client.session.prompt({ sessionID, text, delivery: "queue", id: `msg_${operationID}`,
+        metadata: native.metadata(sessionID, operationID, source) }))
     },
   }
   const { harness } = embedded

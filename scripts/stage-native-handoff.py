@@ -134,9 +134,42 @@ def stage(workspace, state, destination, workspace_id):
     print("Validated four synthetic fixture files and four Stow metadata records")
 
 
+BUNDLE = ("workspace.tar.gz", "state.tar.gz", "workspace-id.txt", "source-host.txt", "source-revision.txt")
+
+
+def inspect_bundle(bundle, host, revision):
+    """Validate a fixed manifest without interpreting paths supplied by an artifact."""
+    require(pattern(host, r"[0-9a-f]{64}") and pattern(revision, r"[0-9a-f]{40}"), "missing receiver proof")
+    require(set(item.name for item in bundle.iterdir()) == set(BUNDLE) | {"SHA256SUMS"}, "unexpected bundle contents")
+    for name in (*BUNDLE, "SHA256SUMS"):
+        item = bundle / name
+        limit = 32 * 1024**2 if name.endswith(".gz") else 1024
+        require(item.is_file() and not item.is_symlink() and 0 < item.stat().st_size <= limit, "unsafe bundle member")
+    checksums = "".join(hashlib.sha256((bundle / name).read_bytes()).hexdigest() + "  " + name + "\n" for name in BUNDLE)
+    require((bundle / "SHA256SUMS").read_bytes() == checksums.encode(), "checkpoint checksum mismatch")
+    require((bundle / "source-revision.txt").read_bytes() == (revision + "\n").encode(), "source revision differs")
+    sender = (bundle / "source-host.txt").read_text()
+    require(pattern(sender, r"[0-9a-f]{64}\n") and sender.strip() != host, "missing or reused sender boot identity")
+    identity = (bundle / "workspace-id.txt").read_text()
+    require(pattern(identity, r"ws_[0-9a-f]{16}\n"), "invalid workspace identity")
+    return identity.strip()
+
+
+def receive(bundle, destination, host, revision):
+    # Rebuild the allowlisted files on the recipient before passing any bytes
+    # to the control server. Checksums alone do not validate archive contents.
+    identity = inspect_bundle(bundle, host, revision)
+    stage(bundle / "workspace.tar.gz", bundle / "state.tar.gz", destination, identity)
+    (destination / "workspace-id.txt").write_text(identity + "\n")
+
+
 if __name__ == "__main__":
     try:
-        stage(*(Path(arg) for arg in sys.argv[1:4]), sys.argv[4])
+        if len(sys.argv) == 6 and sys.argv[1] == "--receive":
+            receive(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+        else:
+            require(len(sys.argv) == 5, "invalid arguments")
+            stage(*(Path(arg) for arg in sys.argv[1:4]), sys.argv[4])
     except (KeyError, OSError, TypeError, ValueError, tarfile.TarError) as error:
         message = str(error) if isinstance(error, InspectionError) else type(error).__name__
         sys.exit(f"Native handoff inspection failed: {message}")
