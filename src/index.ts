@@ -60,7 +60,6 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) return providerChannel(request, env, url)
     if (url.pathname === "/health") return new Response("ok")
     if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
     if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
@@ -112,7 +111,7 @@ function ticketIntakeConversation(env: Env): string {
  * Conversation DO handle that carries the key with every call. The DO checks
  * this forwarded value against its canonical id name before routing or seeding.
  */
-const API_OR_MCP = new RegExp("^(?:/api/|/mcp(?:/branches)?$)")
+const API_OR_MCP = new RegExp("^(?:/v1(?:/|$)|/api/|/mcp(?:/branches)?$)")
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
@@ -125,6 +124,7 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) return providerChannel(request, env, url)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)

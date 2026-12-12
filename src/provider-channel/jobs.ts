@@ -1,8 +1,8 @@
 import type { Env } from "../env"
 import { agentSettingsName } from "../vault"
 import { isTurnModel } from "../turn-model"
-import { cancelAgent, observeAgent, startAgent } from "./agent"
-import { checkGrant, type ProviderGrant } from "./keys"
+import { cancelAgent, cleanAgent, observeAgent, startAgent } from "./agent"
+import { checkGrant, providerKeyStore, type ProviderGrant } from "./keys"
 import { infer, reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { providerError, type ProviderInput, type ProviderRecord, type ProviderResult } from "./types"
 
@@ -39,12 +39,17 @@ async function create(storage: Storage, env: Env, grant: ProviderGrant, data: Su
 }
 
 /** One private Settings object per response. Its fetch tail serializes competing creates. */
-export async function providerJobRoute(request: Request, ctx: DurableObjectState, env: Env) {
-  const { grant, action, submission } = await request.json<Command>()
-  const saved = await ctx.storage.get<Job>(jobKey)
+export function providerSettingsRoute(request: Request, ctx: DurableObjectState, env: Env) {
+  const path = new URL(request.url).pathname
+  if (path === jobPath) return providerJobRoute(request, ctx, env)
+  if (path.startsWith("/provider-channel/")) return providerKeyStore(request, ctx, env)
+  return undefined
+}
+
+async function providerJobRoute(request: Request, ctx: DurableObjectState, env: Env) {
+  const [{ grant, action, submission }, saved] = await Promise.all([request.json<Command>(), ctx.storage.get<Job>(jobKey)])
   if (!saved) {
-    if (!submission || action !== "submit" || ctx.id.name !== jobPrefix + submission.record.id) return missing()
-    return create(ctx.storage, env, grant, submission)
+    return initial(ctx, env, { grant, action, submission })
   }
   if (saved.grant.hash !== grant.hash || saved.expiresAt <= Date.now()) return missing()
   if (submission && submission.digest !== saved.digest) {
@@ -53,6 +58,11 @@ export async function providerJobRoute(request: Request, ctx: DurableObjectState
   if ((action === "get" || action === "cancel") && !saved.record.store) return missing()
   if (action === "cancel") return cancel(ctx.storage, saved)
   return reply(saved)
+}
+
+function initial(ctx: DurableObjectState, env: Env, { grant, action, submission }: Command) {
+  if (!submission || action !== "submit" || ctx.id.name !== jobPrefix + submission.record.id) return missing()
+  return create(ctx.storage, env, grant, submission)
 }
 
 async function cancel(storage: Storage, job: Job) {
@@ -64,15 +74,23 @@ async function cancel(storage: Storage, job: Job) {
   return reply(job)
 }
 
+function needsCleanup(job: Job) {
+  return job.grant.mode === "agent" && !!job.submitted
+}
+
 async function save(storage: Storage, job: Job, delay = retry) {
   await storage.transaction(async txn => {
     await txn.put(jobKey, job)
-    await txn.setAlarm(pending(job.record) ? Date.now() + delay : job.expiresAt)
+    await txn.setAlarm(pending(job.record) || needsCleanup(job) ? Date.now() + delay : job.expiresAt)
   })
 }
 
+function transition(job: Job, status: ProviderRecord["status"]) {
+  job.record = { ...job.record, status }
+}
+
 function fail(job: Job, code: string) {
-  job.record.status = "failed"
+  transition(job, "failed")
   job.record.error = { code, message: failureMessage(code) }
 }
 
@@ -88,13 +106,15 @@ function failureMessage(code: string) {
 }
 
 function complete(job: Job, result: ProviderResult) {
-  job.record.status = ["length", "content_filter"].includes(result.finishReason) ? "incomplete" : "completed"
+  transition(job, ["length", "content_filter"].includes(result.finishReason) ? "incomplete" : "completed")
   job.record.result = result
 }
 
-async function settle(storage: Storage, env: Env, job: Job, hold: ModelHold, settlement: NonNullable<Job["settlement"]>) {
+async function settle(storage: Storage, env: Env, job: Job) {
+  const { hold, settlement } = job
+  if (!hold || !settlement) return fail(job, "usage_unknown")
   await settleModel(env, job.grant.agent, hold, settlement.charge)
-  if (await storage.get("cancel")) job.record.status = "cancelled"
+  if (await storage.get("cancel")) transition(job, "cancelled")
   else if (settlement.result) complete(job, settlement.result)
   else fail(job, "model_rejected")
   delete job.settlement
@@ -102,7 +122,7 @@ async function settle(storage: Storage, env: Env, job: Job, hold: ModelHold, set
 }
 
 async function runModel(storage: Storage, env: Env, job: Job) {
-  if (job.hold && job.settlement) return settle(storage, env, job, job.hold, job.settlement)
+  if (job.hold && job.settlement) return settle(storage, env, job)
   // A crash after dispatch cannot establish that the provider did no work.
   if (job.submitted || !job.input?.upstream) return fail(job, "usage_unknown")
   const hold = await reserveModel(env, job.grant.agent, job.execution)
@@ -112,13 +132,17 @@ async function runModel(storage: Storage, env: Env, job: Job) {
   job.submitted = true
   delete job.input
   await save(storage, job, 90_000)
+  return dispatchModel(storage, env, job, upstream)
+}
+
+async function dispatchModel(storage: Storage, env: Env, job: Job, upstream: Record<string, unknown>) {
   const denied = await storage.get("cancel") || await checkGrant(env, job.grant) instanceof Response
   const result = denied ? { outcome: "rejected" as const } :
-    await infer(env, job.grant.agent, job.execution, upstream, AbortSignal.timeout(60_000))
+    await infer(env, job.grant.agent, job.execution, upstream)
   if (result.outcome === "unknown") return fail(job, "usage_unknown")
   job.settlement = result.outcome === "reported" ? { charge: result.charge, result: result.result } : {}
   await save(storage, job)
-  await settle(storage, env, job, hold, job.settlement)
+  await settle(storage, env, job)
 }
 
 async function submitAgent(storage: Storage, env: Env, job: Job) {
@@ -135,31 +159,52 @@ async function submitAgent(storage: Storage, env: Env, job: Job) {
 
 async function runAgent(storage: Storage, env: Env, job: Job) {
   if (!job.turn) return submitAgent(storage, env, job)
+  if (job.stop) await cancelAgent(env, job)
   const observation = await observeAgent(env, job)
   if (observation.state === "completed") return complete(job, observation.result)
   if (observation.state === "failed") return fail(job, "turn_failed")
   if (observation.state === "cancelled") {
     if (job.stop && job.stop !== "cancel") return fail(job, job.stop)
-    job.record.status = "cancelled"
+    transition(job, "cancelled")
     return
   }
-  if (observation.state === "interactive") job.stop = "requires_action"
-  if (job.stop) await cancelAgent(env, job)
+  if (observation.state === "interactive" && !job.stop) {
+    job.stop = "requires_action"
+    await cancelAgent(env, job)
+  }
+}
+
+async function stopReason(storage: Storage, env: Env, job: Job) {
+  if (await storage.get("cancel")) job.stop ??= "cancel"
+  if (Date.now() >= job.record.created * 1000 + 300_000) job.stop ??= "timeout"
+  if (!job.stop && await checkGrant(env, job.grant) instanceof Response) job.stop = "access_revoked"
 }
 
 async function advance(storage: Storage, env: Env, job: Job) {
   if (job.hold) return runModel(storage, env, job)
-  if (await storage.get("cancel")) job.stop ??= "cancel"
-  if (Date.now() >= job.record.created * 1000 + 300_000) job.stop ??= "timeout"
-  if (await checkGrant(env, job.grant) instanceof Response) job.stop ??= "access_revoked"
+  await stopReason(storage, env, job)
   if (job.stop && !job.submitted) {
-    if (job.stop === "cancel") job.record.status = "cancelled"
+    if (job.stop === "cancel") transition(job, "cancelled")
     else fail(job, job.stop)
     return
   }
-  job.record.status = "in_progress"
+  transition(job, "in_progress")
   if (job.grant.mode === "agent") await runAgent(storage, env, job)
   else await runModel(storage, env, job)
+}
+
+async function clean(storage: Storage, env: Env, job: Job) {
+  await storage.setAlarm(job.expiresAt)
+  if (!needsCleanup(job)) return
+  // A failed stop or accounting check must keep the workspace intact. Revisit
+  // less often until the receipt expires, without resubmitting any work.
+  const again = Math.min(Date.now() + 30 * 60_000, job.expiresAt)
+  await storage.setAlarm(again)
+  if (await cleanAgent(env, job).catch(() => false)) await storage.setAlarm(job.expiresAt)
+}
+
+function nextPoll(job: Job, interval: number) {
+  return Date.now() - job.record.created * 1000 > 360_000 ? 30 * 60_000 : interval
 }
 
 /** Keep a durable retry before any network crossing. Model replay only settles
@@ -172,18 +217,18 @@ export async function providerAlarm(storage: Storage, env: Env) {
     return true
   }
   if (!pending(job.record)) {
-    await storage.setAlarm(job.expiresAt)
+    await clean(storage, env, job)
     return true
   }
   await storage.setAlarm(Date.now() + 30_000)
   try {
     await advance(storage, env, job)
     if (!pending(job.record)) delete job.input
-    await save(storage, job)
+    await save(storage, job, nextPoll(job, retry))
   } catch {
     // Only persisted phases may be resumed. A crossing with an unknown result
     // must never be retried by replaying the original model request.
-    await storage.setAlarm(Date.now() + 5000)
+    await storage.setAlarm(Math.min(job.expiresAt, Date.now() + nextPoll(job, 5000)))
   }
   return true
 }

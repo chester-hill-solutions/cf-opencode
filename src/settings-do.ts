@@ -1,5 +1,4 @@
-import { providerKeyStore } from "./provider-channel/keys"
-import { jobPath, providerAlarm, providerJobRoute } from "./provider-channel/jobs"
+import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
@@ -93,7 +92,7 @@ export class Settings extends DurableObject<Env> {
       this.tail = run.then(() => undefined, () => undefined)
       return run
     }
-    const run = this.tail.then(() => this.handle(request))
+    const run = this.tail.then(() => providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }
@@ -104,8 +103,6 @@ export class Settings extends DurableObject<Env> {
 
   private async handle(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === jobPath) return providerJobRoute(request, this.ctx, this.env)
-    if (url.pathname.startsWith("/provider-channel/")) return providerKeyStore(request, this.ctx, this.env)
     const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env)
     if (accountingResponse) return accountingResponse
     if (url.pathname === "/slack/canary-thread" && request.method === "POST") return canaryThreadRoute(this.ctx.storage, request)

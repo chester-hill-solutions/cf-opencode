@@ -39,20 +39,28 @@ export async function observeAgent(env: Env, job: Task): Promise<Observation> {
   const response = await get("/turns/" + job.turn)
   if (!response.ok) throw new Error("Turn unavailable")
   const { turn } = await response.json<{ turn: { id: string; state: string; attention?: string; settlement?: unknown } }>()
+  return observed(get, job, turn)
+}
+
+async function observed(get: (path: string) => Promise<Response>, job: Task, turn: {id: string; state: string; attention?: string; settlement?: unknown}): Promise<Observation> {
   if (turn.id !== job.turn || turn.attention === "outcome_unknown") return { state: "failed" }
   if (turn.attention === "approval") return { state: "interactive" }
   if (turn.state === "cancelled") return { state: "cancelled" }
-  if (turn.state === "failed" || turn.state === "unknown") return { state: "failed" }
+  if (["failed", "unknown"].includes(turn.state)) return { state: "failed" }
   if (turn.state !== "completed" || turn.settlement) {
     if (turn.state === "running" && await needsInput(await get("/questions"), job.turn)) return { state: "interactive" }
     return { state: "pending" }
   }
+  return finalReply(get, turn.id)
+}
+
+async function finalReply(get: (path: string) => Promise<Response>, id: string): Promise<Observation> {
   // Same exact-turn terminal, settlement and digest checks as Work transfer.
-  const read = await get(WORK_RUN_TRANSFER_SOURCE_PATH + turn.id)
+  const read = await get(WORK_RUN_TRANSFER_SOURCE_PATH + id)
   if (!read.ok) return { state: "failed" }
   const { source, reply } = await read.json<{ source: unknown; reply: string }>()
   const saved = workRunTransferSource.parse(source)
-  if (saved.turnID !== turn.id || !workRunTransferReplyFits(reply) || await sha256Hex(reply) !== saved.replySHA256) return { state: "failed" }
+  if (saved.turnID !== id || !workRunTransferReplyFits(reply) || await sha256Hex(reply) !== saved.replySHA256) return { state: "failed" }
   return { state: "completed", result: { content: reply, finishReason: "stop" } }
 }
 
@@ -60,4 +68,10 @@ async function needsInput(response: Response, id?: string) {
   if (!response.ok) throw new Error("Question state unavailable")
   const { questions } = await response.json<{ questions: { turnID?: string }[] }>()
   return questions.some(question => !question.turnID || question.turnID === id)
+}
+
+/** The existing delete path refuses active work and unsettled accounting. */
+export async function cleanAgent(env: Env, job: Task) {
+  return (await target(env, job).fetch("https://conversation/delete",
+    { method: "DELETE", signal: AbortSignal.timeout(30_000) })).ok
 }

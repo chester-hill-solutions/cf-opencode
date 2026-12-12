@@ -123,7 +123,7 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
 function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
   request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
 }) {
-  if (url.pathname === keyPath) return manageProviderKeys(request, env, actor, agent, agentScope).catch(unavailable)
+  if (url.pathname === keyPath) return manageProviderKeys(request, env, actor, { agent, scope: agentScope }).catch(unavailable)
   if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
     return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope])).catch(unavailable)

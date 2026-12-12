@@ -88,6 +88,7 @@ function forModel(request: Request, messages: Chat["messages"]) {
 function checkStreaming(request: Request, flags: ProviderInput) {
   if (flags.background && (flags.stream || !flags.store)) return invalid("Background runs require storage and cannot stream.")
   if ("messages" in request && request.stream_options && !flags.stream) return invalid("Streaming options require stream=true.")
+  return undefined
 }
 
 function normalize(request: Request, target: ProviderTarget): ProviderInput | Response {

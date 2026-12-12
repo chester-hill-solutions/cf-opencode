@@ -16,6 +16,7 @@ export type KeyView = ProviderTarget & {
 export type KeyList = {
   revision: string
   keys: KeyView[]
+  enabled: Record<Mode, boolean>
   modelAvailable: boolean
   aliases: Record<Mode, string>
 }
@@ -40,11 +41,12 @@ function checkScope(scope: string) {
 }
 
 function metadata(response: KeyList): KeyList {
-  const { revision, keys, aliases, modelAvailable } = response
+  const { revision, keys, aliases, enabled, modelAvailable } = response
+  if (typeof enabled?.agent !== "boolean" || typeof enabled.model !== "boolean") throw new Error("Invalid deployment modes")
   if (!revision || !Array.isArray(keys) || !aliases?.model || !aliases.agent || typeof modelAvailable !== "boolean") {
     throw new Error("Invalid key list")
   }
-  return { revision, keys, aliases, modelAvailable }
+  return { revision, keys, aliases, enabled, modelAvailable }
 }
 
 export async function updateKeys(scope: string, operation: Operation) {

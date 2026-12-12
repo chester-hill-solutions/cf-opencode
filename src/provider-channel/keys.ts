@@ -1,3 +1,4 @@
+import { ownerIdentity } from "../workspace-owner-identity"
 import { z } from "zod"
 import { AgentProviderStore } from "../agent-provider-store"
 import type { AuthActor } from "../auth-session"
@@ -39,45 +40,42 @@ export async function openAIKey(env: Env, agent: AgentRef) {
   return value && value.type === "key" && /^[!-~]{1,4096}$/.test(value.key) ? value.key : undefined
 }
 
-async function ownerIdentity(env: Env, agent: AgentRef) {
-  if (!env.TENANCY) throw new Error("Workspace authority unavailable")
-  const row = await env.TENANCY.prepare(`SELECT u.id AS userID, u.created_at AS userCreated,
-      t.created_at AS tenantCreated, a.created_at AS agentCreated
-    FROM agents a JOIN tenants t ON a.tenant_id=t.id JOIN "user" u ON t.owner_user_id=u.id
-    WHERE t.id=?1 AND a.id=?2 AND u.email_verified=1`)
-    .bind(agent.tenantID, agent.agentID).first<{ userID: string; userCreated: number; tenantCreated: number; agentCreated: number }>()
-  if (!row?.userID || ![row.userCreated, row.tenantCreated, row.agentCreated].every(Number.isSafeInteger)) return
-  const hash = await sha256Hex(JSON.stringify([agent.tenantID, agent.agentID, row.userID, row.userCreated, row.tenantCreated, row.agentCreated]))
-  return { userID: row.userID, hash }
-}
-
 function aliases(owner: string) {
   return { agent: "aboiteau-agent-" + owner.slice(0, 16), model: "aboiteau-model-" + owner.slice(0, 16) }
 }
 
-function list(ring: Ring, owner: string, modelAvailable: boolean, secret?: string) {
+export function enabledModes({ PROVIDER_CHANNEL_MODES: value }: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
+  return { model: value === "both" || value === "model", agent: value === "both" || value === "agent" }
+}
+
+function list(ring: Ring, owner: string, body: Management, secret?: string) {
   const keys = ring.keys.map(({ id, alias, mode, name, createdAt, expiresAt, dailyRequests, window, admissions }) => ({
     id, alias, mode, name, createdAt, expiresAt, dailyRequests,
     usedToday: window === Math.floor(Date.now() / day) ? admissions.length : 0,
   }))
-  return json({ revision: ring.revision, keys, aliases: aliases(owner), modelAvailable, ...(secret ? { secret } : {}) })
+  return json({ revision: ring.revision, keys, aliases: aliases(owner), modelAvailable: body.modelAvailable, enabled: body.enabled, ...(secret ? { secret } : {}) })
 }
 
-type Management = { userID: string; modelAvailable: boolean; input?: unknown }
+type Management = { enabled: ReturnType<typeof enabledModes>; userID: string; modelAvailable: boolean; input?: unknown }
 
-async function mutate(request: Request, ring: Ring, owner: string, agent: AgentRef, body: Management) {
+async function mutate(request: Request, ring: Ring, scope: { owner: string; agent: AgentRef }, body: Management) {
   if (request.method === "DELETE") {
     const parsed = remove.safeParse(body.input)
     if (!parsed.success) return json({ error: "Choose the key to revoke." }, 400)
     const remaining = ring.keys.filter(item => item.id !== parsed.data.id)
     if (parsed.data.expectedRevision !== ring.revision || remaining.length === ring.keys.length) return stale()
     ring.keys = remaining
-    return {}
+    return { secret: undefined }
   }
+  return issue(request, ring, scope, body)
+}
+
+async function issue(request: Request, ring: Ring, {owner, agent}: {owner: string; agent: AgentRef}, body: Management) {
   const parsed = create.safeParse(body.input)
   if (request.method !== "POST" || !parsed.success) return json({ error: "Check key settings." }, 400)
   const { mode, dailyRequests, name, expectedRevision, expiresDays } = parsed.data
   if (expectedRevision !== ring.revision) return stale()
+  if (!body.enabled[mode]) return json({ error: "This capability is disabled." }, 403)
   if (mode === "model" && !body.modelAvailable) return json({ error: "Connect an OpenAI API key first." }, 400)
   if (ring.keys.length >= 10) return json({ error: "Revoke a key before creating another." }, 400)
   const secret = ["sk-aboiteau", agent.tenantID, agent.agentID, bytesToHex(crypto.getRandomValues(new Uint8Array(32)))].join(".")
@@ -93,29 +91,30 @@ const stale = () => json({ error: "The key list changed. Refresh before trying a
 export async function providerKeyStore(request: Request, ctx: DurableObjectState, env: Env) {
   const agent = settingsAgent(ctx.id.name)
   if (!agent) return denied()
-  const owner = await ownerIdentity(env, agent)
-  const ring = await ctx.storage.get<Ring>(storageKey) ?? { revision: "initial", keys: [] }
+  const [owner, saved] = await Promise.all([ownerIdentity(env, agent), ctx.storage.get<Ring>(storageKey)])
+  const ring = saved ?? { revision: "initial", keys: [] }
   const active = ring.keys.filter(key => key.owner === owner?.hash && key.expiresAt > Date.now())
   if (active.length !== ring.keys.length) {
     ring.revision = crypto.randomUUID()
     ring.keys = active
     await ctx.storage.put(storageKey, ring)
   }
-  if (request.url === base + "check") return authorize(request, ctx, ring)
+  if (request.url === base + "check") return authorize(request, ctx, ring, env)
   const body = await request.json<Management>()
+  body.enabled = enabledModes(env)
   if (!owner || body.userID !== owner.userID) return denied()
-  if (request.url === base + "list") return list(ring, owner.hash, body.modelAvailable)
-  const result = await mutate(request, ring, owner.hash, agent, body)
+  if (request.url === base + "list") return list(ring, owner.hash, body)
+  const result = await mutate(request, ring, { owner: owner.hash, agent }, body)
   if (result instanceof Response) return result
   ring.revision = crypto.randomUUID()
   await ctx.storage.put(storageKey, ring)
-  return list(ring, owner.hash, body.modelAvailable, result.secret)
+  return list(ring, owner.hash, body, result.secret)
 }
 
-async function authorize(request: Request, ctx: DurableObjectState, ring: Ring) {
+async function authorize(request: Request, ctx: DurableObjectState, ring: Ring, env: Env) {
   const { hash, admission } = await request.json<{ hash: string; admission?: string }>()
   const key = ring.keys.find(item => constantTimeEqual(item.hash, hash))
-  if (!key) return unauthorized()
+  if (!key || !enabledModes(env)[key.mode]) return unauthorized()
   if (admission) {
     const window = Math.floor(Date.now() / day)
     if (key.window < window) { key.window = window; key.admissions = [] }
@@ -128,13 +127,16 @@ async function authorize(request: Request, ctx: DurableObjectState, ring: Ring) 
   return json({ id: key.id, mode: key.mode, alias: key.alias, createdAt: key.createdAt })
 }
 
-export async function manageProviderKeys(request: Request, env: Env, actor: Extract<AuthActor, { kind: "session" }>, agent: AgentRef, scope: string) {
+export async function manageProviderKeys(request: Request, env: Env, actor: Extract<AuthActor, { kind: "session" }>, { agent, scope }: { agent: AgentRef; scope: string }) {
   if (request.headers.get("x-aboiteau-session-id") !== actor.sessionID || request.headers.get("x-aboiteau-agent-scope") !== scope) return denied()
   if (!["GET", "POST", "DELETE"].includes(request.method)) return denied()
   if ((await ownerIdentity(env, agent))?.userID !== actor.userID) return denied()
   const read = request.method === "GET"
-  const input = read ? undefined : await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
-  const modelAvailable = Boolean(await openAIKey(env, agent).catch(() => undefined))
+  const [input, credential] = await Promise.all([
+    read ? undefined : readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null),
+    enabledModes(env).model ? openAIKey(env, agent).catch(() => undefined) : undefined,
+  ])
+  const modelAvailable = Boolean(credential)
   return env.SETTINGS.getByName(agentSettingsName(agent)).fetch(base + (read ? "list" : "manage"), {
     method: read ? "POST" : request.method, body: JSON.stringify({ userID: actor.userID, modelAvailable, input }),
   })

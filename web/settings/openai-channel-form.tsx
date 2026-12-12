@@ -13,35 +13,38 @@ function draftValid(draft: Draft, list: KeyList) {
   const name = draft.name.trim()
   if (!name || name.length > 48 || /[\p{Cc}\p{Cf}]/u.test(name)) return false
   if (!within(draft.daily, 100) || !within(draft.days, 90)) return false
+  if (!list.enabled[draft.mode]) return false
   return draft.mode === "model" ? list.modelAvailable : draft.accepted
 }
 
-function KeyMode({ mode, change, disabled, available }: {
+function KeyMode({ mode, change, disabled, available, enabled }: {
   mode: Mode
   change(next: Mode): void
   disabled: boolean
   available: boolean
+  enabled: KeyList["enabled"]
 }) {
   return (
     <fieldset className="channel-modes" disabled={disabled}>
       <legend>What can this key do?</legend>
       <div>
         <label>
-          <input type="radio" name="api-key-mode" value="model" checked={mode === "model"} aria-label="Model only"
+          <input type="radio" name="api-key-mode" disabled={!enabled.model} value="model" checked={mode === "model"} aria-label="Model only"
             onChange={() => change("model")} />
           <span><strong>Model only</strong>
             <small>Calls GPT-4o mini using this agent’s OpenAI key, up to 4,096 output tokens. Your client handles tool calls.</small>
           </span>
         </label>
         <label>
-          <input type="radio" name="api-key-mode" value="agent" checked={mode === "agent"} aria-label="Agent access"
+          <input type="radio" name="api-key-mode" disabled={!enabled.agent} value="agent" checked={mode === "agent"} aria-label="Agent access"
             onChange={() => change("agent")} />
           <span><strong>Agent access</strong>
             <small>Runs the configured model and tools in a fresh conversation sandbox for each request. Current approval rules apply.</small>
           </span>
         </label>
       </div>
-      {mode === "model" && !available && <p role="status">
+      {!enabled[mode] && <p role="status">This deployment has disabled this access mode.</p>}
+      {mode === "model" && enabled.model && !available && <p role="status">
         Connect an OpenAI API key under <a href="#providers">Providers &amp; API keys</a>, then reload keys.
       </p>}
     </fieldset>
@@ -69,7 +72,7 @@ export function KeyForm({ list, disabled, create, mark }: FormProps) {
       if (valid) create({ name: draft.name.trim(), mode: draft.mode, dailyRequests: +draft.daily, expiresDays: +draft.days })
     }}>
       <h4>New API key</h4>
-      <KeyMode mode={draft.mode} disabled={disabled} available={list.modelAvailable}
+      <KeyMode mode={draft.mode} disabled={disabled} available={list.modelAvailable} enabled={list.enabled}
         change={mode => edit({ ...draft, mode, accepted: false })} />
       <div className="channel-key-fields">
         <Field>

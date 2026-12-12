@@ -74,6 +74,11 @@ function KeyManager({ scope, disabled, onDirtyChange }: Props & { scope: string 
   )
 }
 
+function Access({ list }: { list: KeyList }) {
+  if (!list.enabled.agent && !list.enabled.model) return <p>API access is disabled on this deployment. You can still revoke existing keys.</p>
+  return <Connection aliases={list.aliases} />
+}
+
 function Editor({ panel, disabled, request, close, onDirtyChange }: Props & {
   panel: Extract<Panel, { kind: "ready" }>
   request(operation: Operation): void
@@ -83,23 +88,25 @@ function Editor({ panel, disabled, request, close, onDirtyChange }: Props & {
   const [selected, setSelected] = useState<string>()
   const { list } = panel
   const expectedRevision = list.revision
+  const blocked = disabled || editing || !!selected
+  const enabled = Object.values(list.enabled).includes(true)
   return (
     <>
       {panel.revoked && <p role="status">API key revoked.</p>}
-      <Connection aliases={list.aliases} />
+      <Access list={list} />
       <ActiveKeys keys={list.keys} selected={selected} disabled={disabled || editing}
         select={id => { setSelected(id); onDirtyChange(!!id) }}
         revoke={id => request({ method: "DELETE", body: { id, expectedRevision } })} />
-      {list.keys.length >= 10 ? <p>Revoke a key before creating another.</p> : (
+      {enabled && (list.keys.length >= 10 ? <p>Revoke a key before creating another.</p> : (
         <KeyForm disabled={disabled || !!selected} list={list}
           mark={value => { setEditing(value); onDirtyChange(value) }}
           create={input => request({ method: "POST", body: { ...input, expectedRevision } })} />
-      )}
+      ))}
       {editing && <p>Finish or clear the form to reload keys or revoke access.</p>}
       <div className="channel-actions">
-        <Button type="button" size="sm" variant="outline" isDisabled={disabled || editing || !!selected}
+        <Button type="button" size="sm" variant="outline" isDisabled={blocked}
           onPress={() => request({ method: "GET" })}>Reload keys</Button>
-        <Button type="button" size="sm" variant="ghost" isDisabled={disabled || editing || !!selected} onPress={close}>Close API keys</Button>
+        <Button type="button" size="sm" variant="ghost" isDisabled={blocked} onPress={close}>Close API keys</Button>
       </div>
     </>
   )

@@ -37,18 +37,15 @@ async function deliver(env: Env, grant: ProviderGrant, record: ProviderRecord, s
   return serializeProviderReply(record, stream)
 }
 
-async function waitForResult(env: Env, grant: ProviderGrant, initial: ProviderRecord, input: ProviderInput, signal: AbortSignal) {
-  const deadline = Date.now() + 120_000
-  let value = initial
-  while (!input.background && (value.status === "queued" || value.status === "in_progress")) {
-    if (signal.aborted || Date.now() >= deadline) return providerError(504, "request_timeout",
-      "The request may still be running. Retry with the original Idempotency-Key.")
-    await new Promise(resolve => setTimeout(resolve, 1000))
-    const updated = await command(env, value.id, { grant, action: "poll" })
-    if (updated instanceof Response) return updated
-    value = updated
-  }
-  return deliver(env, grant, value, input.stream)
+async function waitForResult(env: Env, grant: ProviderGrant, value: ProviderRecord,
+  wait: { input: ProviderInput; signal: AbortSignal; deadline: number; keyed: boolean }): Promise<Response> {
+  if (wait.input.background || !["queued", "in_progress"].includes(value.status)) return deliver(env, grant, value, wait.input.stream)
+  if (wait.signal.aborted || Date.now() >= wait.deadline) return providerError(504, "request_timeout",
+    wait.keyed ? "The request may still be running. Retry with the original Idempotency-Key." :
+      "The request may still be running. Retrying without an original Idempotency-Key can duplicate work.")
+  await new Promise(resolve => setTimeout(resolve, 1000))
+  const updated = await command(env, value.id, { grant, action: "poll" })
+  return updated instanceof Response ? updated : waitForResult(env, grant, updated, wait)
 }
 
 async function parse(request: Request, kind: ProviderKind, grant: ProviderGrant) {
@@ -69,24 +66,26 @@ async function submit(request: Request, env: Env, grant: ProviderGrant, kind: Pr
   if (!/^[!-~]{1,128}$/.test(key)) return invalid("Use 1 to 128 visible ASCII characters for Idempotency-Key.")
   const input = await parse(request, kind, grant)
   if (input instanceof Response) return input
-  const scoped = await sha256Hex(JSON.stringify([grant.hash, kind, key]))
+  const [scoped, digest] = await Promise.all([sha256Hex(JSON.stringify([grant.hash, kind, key])), sha256Hex(JSON.stringify(input))])
   const id = (kind === "chat" ? "chatcmpl-" : "resp_") + scoped
   const record: ProviderRecord = {
     id, kind, alias: grant.alias, created: Math.floor(Date.now() / 1000), status: "queued",
     background: input.background, store: input.store, includeUsage: input.includeUsage,
   }
-  const digest = await sha256Hex(JSON.stringify(input))
   const result = await command(env, id, { grant, action: "submit", submission: { digest, record, input } })
-  return result instanceof Response ? result : waitForResult(env, grant, result, input, request.signal)
+  return result instanceof Response ? result : waitForResult(env, grant, result, { input, signal: request.signal, keyed: request.headers.has("idempotency-key"), deadline: Date.now() + 120_000 })
+}
+
+async function empty(request: Request) {
+  if (!request.body) return true
+  const value = await readBoundedJsonResponse(new Response(request.body), 128, 5000).catch(() => null)
+  return value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0
 }
 
 async function retained(request: Request, env: Env, grant: ProviderGrant, path: string) {
   const parts = /^\/v1\/responses\/(resp_[a-f0-9]{64})(\/cancel)?$/.exec(path)
   if (!parts?.[1] || request.method !== (parts[2] ? "POST" : "GET")) return missing()
-  if (request.body) {
-    const value = await readBoundedJsonResponse(new Response(request.body), 128, 5000).catch(() => null)
-    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length) return invalid("No arguments expected.")
-  }
+  if (!await empty(request)) return invalid("No arguments expected.")
   const result = await command(env, parts[1], { grant, action: parts[2] ? "cancel" : "get" })
   return result instanceof Response ? result : deliver(env, grant, result, false)
 }
@@ -99,9 +98,10 @@ export async function providerChannel(request: Request, env: Env, url: URL) {
     const grant = await authenticateProvider(env, request)
     if (grant instanceof Response) return grant
     if (url.search) return invalid("Query parameters are unsupported.")
-    if (request.method === "GET" && url.pathname.startsWith("/v1/models")) return models(grant, url.pathname)
-    if (request.method === "POST" && url.pathname === "/v1/chat/completions") return await submit(request, env, grant, "chat")
-    if (request.method === "POST" && url.pathname === "/v1/responses") return await submit(request, env, grant, "responses")
+    const operation = request.method + " " + url.pathname
+    if (operation.startsWith("GET /v1/models")) return models(grant, url.pathname)
+    if (operation === "POST /v1/chat/completions") return await submit(request, env, grant, "chat")
+    if (operation === "POST /v1/responses") return await submit(request, env, grant, "responses")
     return await retained(request, env, grant, url.pathname)
   } catch {
     return providerError(503, "service_unavailable", "The provider channel is temporarily unavailable.")
