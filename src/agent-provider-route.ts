@@ -9,6 +9,7 @@ import { isTurnModel } from "./turn-model"
 import type { SettingsHandle } from "./vault"
 
 export const providerPath = "/agent-providers"
+export const providerRevisionHeader = "x-aboiteau-provider-revision"
 export const liveModelHeader = "x-aboiteau-live-model"
 const headers = { "cache-control": "private, no-store" }
 const id = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,191}$/
@@ -16,7 +17,8 @@ type Connect = { integrationID: string; replace?: string }
 type Attempt = { integrationID: string; attemptID: string; owner: string }
 
 export type ProviderCommand =
-  | { operation: "models" | "integrations" | "refresh" }
+  | { operation: "models" | "integrations"; owner?: string; refresh?: boolean }
+  | { operation: "refresh" }
   | ({ operation: "key"; key: string } & Connect)
   | ({ operation: "oauth"; methodID: string; owner: string } & Connect)
   | ({ operation: "disconnect"; replace: string } & Connect)
@@ -71,7 +73,7 @@ function existing(method: string, parts: string[], owner: string): ProviderComma
 
 async function parse(request: Request, owner: string): Promise<ProviderCommand | undefined> {
   const path = new URL(request.url).pathname.slice("/api/agent/".length)
-  if (request.method === "GET" && (path === "models" || path === "integrations")) return { operation: path }
+  if (request.method === "GET" && (path === "models" || path === "integrations")) return { operation: path, owner, refresh: new URL(request.url).searchParams.get("refresh") === "1" }
   const parts = path.split("/").map(segment => safeDecode(segment) ?? "")
   if (parts[0] !== "integrations" || parts.length < 4 || !parts.every(part => id.test(part))) return
   return request.method === "POST" ? submission(request, parts, owner) : existing(request.method, parts, owner)
@@ -103,6 +105,7 @@ export async function saveWithLiveModel(env: Env, agent: AgentRef, settings: Set
   if (expectedVersion === before.version && isTurnModel(model) && model !== before.model) {
     const result = await send(env, agent, { operation: "models" })
     if (!result.ok) return Response.json({ error: "Refresh models and try again.", field: "model" }, { status: 503, headers })
+    approval.set(providerRevisionHeader, result.headers.get(providerRevisionHeader) ?? "")
     const { models } = await result.json<{ models: AgentModel[] }>()
     if (models.some(item => item.enabled && item.ref === model)) approval.set(liveModelHeader, model)
   }

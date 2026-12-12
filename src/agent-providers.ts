@@ -4,6 +4,7 @@ import type { ChatModelOption, SignInMethod } from "../runtime/opencode/provider
 export type AgentModel = ChatModelOption
 
 export type AgentIntegration = {
+  unavailable?: true
   id: string
   name: string
   methods: SignInMethod[]

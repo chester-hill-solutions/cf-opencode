@@ -6,6 +6,7 @@ import {
 import { useSession } from "../shared/session"
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
+import { useSettingsIdentity } from "./agent-api"
 import type { SettingsState } from "./use-settings"
 
 function Welcome({ children }: { children: ReactNode }) {
@@ -48,6 +49,7 @@ function AccountGate() {
 /** A change of session or agent unmounts the entire form, including all secrets. */
 export function AgentPage({ children: Content }: { children: (props: { email: string }) => ReactNode }) {
   const session = useSession()
+  useSettingsIdentity(session.status === "signed-in" ? session.session.session.id : undefined)
   return (
     <>
       <SiteHeader page="settings" />

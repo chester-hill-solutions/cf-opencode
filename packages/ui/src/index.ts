@@ -53,6 +53,7 @@ export { Checkbox } from "./components/ui/checkbox"
 export { Switch } from "./components/ui/switch"
 export { RadioGroup, RadioGroupItem } from "./components/ui/radio-group"
 export { Slider } from "./components/ui/slider"
+export { Dial, type DialProps } from "./components/dial"
 export { InputOTP, InputOTPGroup, InputOTPSlot, InputOTPSeparator } from "./components/ui/input-otp"
 export {
   Field,

@@ -71,7 +71,7 @@ function Connections({ data, start }: { data: AgentIntegration[]; start: Start }
     <li key={provider.id + "/" + credential.id}>
       <div>
         <strong>{provider.name}{provider.connections.length > 1 && " · " + (index + 1)}</strong>
-        {connectionStatus(credential)}
+        {provider.unavailable ? <Status tone="warning">Provider unavailable</Status> : connectionStatus(credential)}
       </div>
       <div className="provider-actions">
         <ProviderMethods provider={provider} start={start} replace={credential} />
@@ -175,8 +175,8 @@ function summary(catalogue: ProviderState["catalogue"]) {
   if (catalogue.status === "error") return "Couldn’t load providers"
   if (catalogue.status === "loading") return "Loading providers…"
   const count = catalogue.data.flatMap(provider => provider.connections).length
-  if (!count) return "No saved connections"
-  return count === 1 ? "1 saved connection" : count + " saved connections"
+  const label = count === 1 ? "1 saved connection" : count + " saved connections"
+  return [count ? label : "No saved connections", catalogue.freshness].filter(Boolean).join(" · ")
 }
 
 export function Providers({ providers, disabled }: { providers: ProviderState; disabled: boolean }) {
@@ -185,7 +185,9 @@ export function Providers({ providers, disabled }: { providers: ProviderState; d
     <fieldset className="provider-panel" disabled={disabled}>
       <legend className="sr-only">Agent connections</legend>
       <div className="provider-status">
-        <Status role="status" tone={catalogue.status === "error" ? "error" : "neutral"}>{summary(catalogue)}</Status>
+        <Status role="status" tone={catalogue.status === "error" ? "error" : "neutral"}>
+          {summary(catalogue)}
+        </Status>
         <Button type="button" size="sm" variant="outline" onPress={catalogue.refresh}
           isDisabled={providers.editing || catalogue.status === "loading"}>
           {catalogue.status === "error" ? "Retry providers" : "Refresh"}

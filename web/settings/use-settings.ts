@@ -1,16 +1,29 @@
-import { useEffect, useReducer, useRef } from "react"
+import { useEffect, useLayoutEffect, useReducer, useRef } from "react"
 import { AGENT_PREFERENCES_PATH, type AgentPreferences } from "../../src/agent-preferences"
 import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
-import { ApiError, api } from "../shared/api"
+import { ApiError } from "../shared/api"
+import { agentApi } from "./agent-api"
+import { invalidPolicy, policyPatch } from "./policy-draft"
 import {
   initialSettingsState, isDirty, isLoaded, isPending, reduceSettings,
   settingsPresentation, type SettingsDraft, type SettingsError,
 } from "./machine"
 
+function validRules(list: unknown) {
+  return Array.isArray(list) && list.every(rule => typeof rule === "string")
+}
+
+function validBounds({ policyBounds: bounds }: AgentPreferences) {
+  if (bounds === undefined) return true
+  if (!bounds?.permissions || !Number.isFinite(bounds.dailyBudgetUSD) || !Number.isInteger(bounds.maxContainers)) return false
+  const { allow, ask, deny } = bounds.permissions
+  return (allow === null || validRules(allow)) && [ask, deny, bounds.mandatoryDeny].every(validRules)
+}
+
 function validPolicy(value: AgentPreferences) {
   return Number.isFinite(value.dailyBudgetUSD) && Number.isInteger(value.maxContainers) &&
-    Boolean(value.permissions) && [value.permissions.allow, value.permissions.ask, value.permissions.deny].every(
-      list => Array.isArray(list) && list.every(rule => typeof rule === "string"))
+    Boolean(value.permissions) && [value.permissions.allow, value.permissions.ask, value.permissions.deny].every(validRules) &&
+    validBounds(value)
 }
 
 function readPreferences(value: AgentPreferences) {
@@ -40,14 +53,23 @@ function requestMessage(error: ApiError, fallback: string) {
   }
 }
 
+function errorField({ details }: ApiError): SettingsError["field"] {
+  if (!details || typeof details !== "object" || !("field" in details)) return
+  const { field } = details
+  if (field === "dailyBudgetUSD" || field === "maxContainers" || field === "allow" || field === "ask" || field === "deny") return field
+  return undefined
+}
+
 function failure(scope: SettingsError["scope"], cause: unknown): SettingsError {
   const offline = cause instanceof Error && /reach Aboiteau|timeout/i.test(cause.message)
   const fallback = scope === "load" ? "Couldn’t load your agent settings. Try again." : "Couldn’t confirm the save. Your edits are still here."
-  if (cause instanceof ApiError) return { scope, offline, conflict: cause.status === 409, message: requestMessage(cause, fallback) }
+  if (cause instanceof ApiError) return { scope, offline, field: errorField(cause), conflict: cause.status === 409, message: requestMessage(cause, fallback) }
   return { scope, offline, message: offline ? "Check your connection and try again." : fallback }
 }
 
-function invalidDraft(draft: SettingsDraft): SettingsError | undefined {
+function invalidDraft(draft: SettingsDraft, saved: AgentPreferences): SettingsError | undefined {
+  const policy = invalidPolicy(draft, saved)
+  if (policy) return { scope: "save", offline: false, ...policy }
   if (draft.repositoryMode === "choose") return
   try { parseWorkspaceRepositoryURL(draft.workspaceRepo.trim()) } catch {
     return { scope: "save", offline: false, field: "workspaceRepo", message: "Use a GitHub URL like https://github.com/owner/repo without credentials or query parameters." }
@@ -61,6 +83,7 @@ function invalidDraft(draft: SettingsDraft): SettingsError | undefined {
 function updateBody(draft: SettingsDraft, saved: AgentPreferences) {
   const useRepo = draft.repositoryMode === "default"
   return {
+    ...policyPatch(draft, saved),
     expectedVersion: saved.version,
     workspaceRepo: useRepo ? draft.workspaceRepo.trim() : "",
     workspaceBranch: useRepo ? draft.workspaceBranch.trim() : saved.workspaceBranch,
@@ -88,7 +111,7 @@ export function useSettings() {
     busy.current = true
     dispatch({ type: "load-start" })
     try {
-      const preferences = await api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { signal: timeout() })
+      const preferences = await agentApi<AgentPreferences>(AGENT_PREFERENCES_PATH, { signal: timeout() })
       dispatch({ type: "load-success", settings: readPreferences(preferences), token: sessionMarker })
     } catch (cause) {
       dispatch({ type: "load-failure", error: failure("load", cause) })
@@ -97,19 +120,25 @@ export function useSettings() {
     }
   }
 
+  /**
+   * @effect Focus the invalid field after a failed submission re-enables the form.
+   * @effect-deps error
+   * @effect-side-effects The browser reveals the field with its inline error.
+   * @effect-why-not-loader The field is disabled while a save request is pending.
+   */
+  useLayoutEffect(() => {
+    if (error?.field) document.getElementById(error.field)?.focus()
+  }, [error])
+
   async function save() {
     if (busy.current || !saved || !dirty || error?.conflict) return
-    const invalid = invalidDraft(draft)
-    if (invalid) {
-      dispatch({ type: "save-failure", error: invalid })
-      if (invalid.field) document.getElementById(invalid.field)?.focus()
-      return
-    }
+    const invalid = invalidDraft(draft, saved)
+    if (invalid) return dispatch({ type: "save-failure", error: invalid })
     const body = updateBody(draft, saved)
     busy.current = true
     dispatch({ type: "save-start" })
     try {
-      const result = await api<AgentPreferences>("", AGENT_PREFERENCES_PATH, { method: "PUT", body, signal: timeout(saved.model !== draft.model) })
+      const result = await agentApi<AgentPreferences>(AGENT_PREFERENCES_PATH, { method: "PUT", body, signal: timeout(saved.model !== draft.model) })
       dispatch({ type: "save-success", settings: readPreferences(result), token: sessionMarker })
     } catch (cause) {
       dispatch({ type: "save-failure", error: failure("save", cause) })

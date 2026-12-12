@@ -409,12 +409,11 @@ After email verification, choose **Continue to Aboiteau** to open
 optionally supply a GitHub repository and base branch. Opening the new
 conversation leaves the request empty. Verify that no work was sent, that
 prior recovery links remain available, and that `/settings/` shows the saved
-defaults. Use `/settings/#permissions` to inspect operator-managed limits and
-rules. The browser uses the agent’s live catalogue. The legacy `GET /api/models` list has no role in selection or validation.
+defaults. Use `/settings/#permissions` to change admission limits and shell rules within the operator’s limits. The browser uses the agent’s live catalogue. The legacy `GET /api/models` list has no role in selection or validation.
 
 The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
 owner and agent in D1. `GET /api/agent/preferences` returns the editable
-defaults, read-only policy and a version. Send a same-origin, CSRF-protected
+defaults, effective policy, immutable operator bounds and a version. Send a same-origin, CSRF-protected
 `PUT` to the same route with exactly these fields.
 
 | Field | Value |
@@ -425,6 +424,30 @@ defaults, read-only policy and a version. Send a same-origin, CSRF-protected
 | `model` | Current model or a live enabled chat model, optionally with `#variant` |
 | `pollSeconds` | Whole number from 2 through 60 |
 | `streaming` | Boolean |
+| `policy` | Optional complete object with `dailyBudgetUSD`, `maxContainers` and `permissions` |
+
+Omitting `policy` preserves the current limits and rules. Daily admission
+checks UTC spend plus outstanding holds and the next estimate. Zero disables
+the owner limit only when there is no operator budget. A lower limit leaves
+accepted work intact. A lower concurrency limit allows existing leases to
+renew and waits for capacity before admitting new containers. Changes to
+shell rules take effect between runs, after a successful checkpoint. Keep
+each of `allow`, `ask` and `deny` within 200 single-line patterns of up to
+200 characters each, including any operator rules. Deny takes precedence
+over Ask, then Allow. Unmatched commands require approval. Built-in credential
+and destructive-command denials remain in force. Agents saved before the
+introduction of separate policy bounds retain their previous operator limits
+because earlier records cannot distinguish who set them.
+
+Search by model or provider and use the effort dial only when the live model
+advertises supported variants. Default drops the variant suffix. Other variants
+remain individually selectable. Listing models or providers reuses the same
+session’s projected catalogue for up to five minutes, bounded by OAuth expiration.
+Connecting, replacing or removing a provider invalidates the previous revision.
+Use Refresh or add `?refresh=1` to either list endpoint to fetch live data.
+A failed refresh leaves a still-valid entry intact. Changed model references
+must pass live validation before save. Explicit effort also requires a matching
+live variant and a successful session readback before prompt dispatch.
 
 A 400 indicates invalid input. For 403, check the session, CSRF header and
 verified owner binding. A 409 preserves the local draft. Copy any edits before

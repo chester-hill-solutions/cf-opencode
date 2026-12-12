@@ -375,6 +375,92 @@
   margin-top: 0.25rem;
 }
 
+[data-slot="dial"] {
+  min-inline-size: 0;
+  container-type: inline-size;
+  color: var(--foreground);
+  text-align: center;
+  font: 700 0.875rem/1.5 var(--style-font-sans);
+}
+.abo-dial-face {
+  position: relative;
+  inline-size: min(100%, 17rem);
+  aspect-ratio: 1;
+  margin: 0.625rem auto 0;
+  scroll-margin-block: 1rem;
+  border-radius: var(--radius);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.abo-dial-face:active {
+  cursor: grabbing;
+}
+.abo-dial-face:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.abo-dial-face[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+  touch-action: auto;
+}
+.abo-dial-scale,
+.abo-dial-knob {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 51%;
+  height: 51%;
+  pointer-events: none;
+}
+.abo-dial-knob {
+  width: 34%;
+  height: 34%;
+  border: 1px solid var(--abo-ultramarine);
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--card) 54%, var(--abo-paper) 70%);
+  box-shadow: inset 0 0 0 3px var(--card), 0 0 0 2px var(--abo-paper), 0 0 6px rgb(33 39 34 / 0.27);
+  transition: transform 140ms ease-out;
+}
+.abo-dial-knob::before {
+  content: "";
+  position: absolute;
+  top: 4%;
+  left: 46%;
+  width: 8%;
+  height: 40%;
+  border-radius: 1rem;
+  background: var(--abo-ultramarine);
+}
+.abo-dial-face [data-stop] {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 23%;
+  min-height: 14%;
+  transform: translate(-50%, -50%);
+  font-size: clamp(0.75rem, 5cqi, 0.8125rem);
+  font-weight: 550;
+  line-height: 1.15;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.abo-dial-face [data-selected="true"] {
+  color: var(--primary);
+  font-weight: 800;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.abo-dial-value {
+  position: absolute;
+  inset: auto 0 6%;
+  color: var(--primary);
+  font-size: 1rem;
+  text-align: center;
+  pointer-events: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

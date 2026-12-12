@@ -38,7 +38,7 @@ function mockOpenCode(instance: Conversation) {
     ["/api/config", () => Response.json(accountingPolicyConfig)],
     ["/api/model", () => {
       calls.models++
-      return Response.json({ data: [pinned, original, changed].map(item => ({ ...ref(item), type: "chat", enabled: true, variants: [] })) })
+      return Response.json({ data: [pinned, original, changed].map(item => ({ ...ref(item), type: "chat", enabled: true, variants: [{ id: "high" }] })) })
     }],
     ["/api/session", session],
     ["/api/session/ses_fixture", session],
@@ -133,4 +133,19 @@ it("rejects invalid overrides and terminalizes an unavailable model before creat
   const failure = { id, state: "failed", admissionFailure: "model_unavailable", model: { requested: model, applied: null } }
   expect(await status(key, id)).toMatchObject({ turn: failure })
   expect(await (await submit(key, "unavailable", model)).json()).toMatchObject({ replayed: true, turn: failure })
+})
+
+it("applies configured effort to the prompt and blocks an unavailable variant before dispatch", async () => {
+  for (const variant of ["high", "obsolete"]) {
+    const key = "model:effort-" + variant
+    await setDefault(original + "#" + variant)
+    await accept(key, "default")
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, runtime) => {
+      const calls = mockOpenCode(instance)
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      const expected = variant === "high" ? [{ ...ref(original), variant }] : []
+      expect(calls.switches).toEqual(expected)
+      expect(calls.prompts).toEqual(expected)
+    })
+  }
 })

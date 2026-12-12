@@ -261,7 +261,9 @@ const preferences = {
 
 describe("verified agent providers", () => {
   it("projects the live runtime chat catalogue and checks newly selected models at save time", async () => {
-    const { provider, runtime, put, read } = await preferencesClient()
+    const { provider, runtime, put, read, headers } = await preferencesClient()
+    const stale = { ...headers, "x-aboiteau-session-id": "stale" }
+    expect((await provider("models", undefined, stale)).status).toBe(401)
     const models = await provider("models")
     expect(models.headers.get("cache-control")).toContain("no-store")
     const text = await models.text()
@@ -299,7 +301,7 @@ describe("verified agent providers", () => {
     await expect(runInDurableObject(stub, (_, state) => state.abort())).rejects.toThrow(/abort/i)
     runtime.credentials = []
     await runtime.install(account)
-    expect(await (await provider("integrations")).text()).toContain("cred_1")
+    expect(await (await provider("integrations?refresh=1")).text()).toContain("cred_1")
     expect(runtime.credentials).toMatchObject([{ value: body }])
     runtime.failKey = false
     expect((await provider(path, { key: "new-value", replace: "cred_1" })).status).toBe(200)
@@ -326,6 +328,8 @@ describe("verified agent providers", () => {
     const alternate = { cookie: second.cookie, origin: ORIGIN, "x-csrf-token": await sessionCSRFToken(AUTH_SECRET, second.sessionID) }
     expect(await (await provider(poll, {}, alternate)).json()).toEqual({ status: "expired" })
     expect(await (await provider(poll, {})).json()).toEqual({ status: "complete" })
+    expect(await (await provider(poll, {})).json()).toEqual({ status: "complete" })
+    expect(await (await provider(poll, {}, alternate)).json()).toEqual({ status: "expired" })
     expect(await (await provider("integrations")).text()).not.toMatch(/synthetic-|hidden@test/)
     expect(await (await settings.fetch("https://settings/get")).json()).toMatchObject({ version: 1 })
     const work = conversationKey(bound, "work-oauth")
@@ -366,7 +370,7 @@ describe("browser agent preferences", () => {
     const saved = await client.put({ ...values, expectedVersion })
     expect(saved.status).toBe(200)
     expect(saved.headers.get("cache-control")).toBe("private, no-store")
-    const result = { ...values, workspaceRepo: "https://github.com/test/example", ...policy, version: expectedVersion + 1 }
+    const result = { ...values, workspaceRepo: "https://github.com/test/example", ...policy, policyBounds: current.policyBounds, version: expectedVersion + 1 }
     expect(await saved.json()).toEqual(result)
     expect(await client.read()).toEqual(result)
     expect(await (await client.settings.fetch("https://settings/get")).json()).toMatchObject({ ...result, onboarding })
@@ -385,7 +389,7 @@ describe("browser agent preferences", () => {
     expect(await (await client.put(retry)).json()).toEqual(saved)
     await client.configure({ dailyBudgetUSD: 1 })
     expect((await client.put({ ...retry, streaming: true })).status).toBe(409)
-    expect(await client.read()).toEqual({ ...saved, dailyBudgetUSD: 1, version: 3 })
+    expect(await client.read()).toEqual({ ...saved, dailyBudgetUSD: 1, policyBounds: { ...saved.policyBounds, dailyBudgetUSD: 1 }, version: 3 })
   })
 
   it("rejects extra fields, invalid defaults and unbounded input without a write", async () => {
