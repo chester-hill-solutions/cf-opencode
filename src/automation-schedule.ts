@@ -124,6 +124,7 @@ function resolveMinute(calendar: Calendar, offsets: number[], local: number, fut
     if (candidate < calendar.effectiveAt || candidate > LAST_INSTANT) return
     return (candidate > calendar.now) === future ? candidate : undefined
   }
+  return undefined
 }
 
 function onDay(calendar: Calendar, day: number, future: boolean) {
@@ -135,6 +136,7 @@ function onDay(calendar: Calendar, day: number, future: boolean) {
     const dueAt = resolveMinute(calendar, offsets, day + Number(minute) * MINUTE_MS, future)
     if (dueAt !== undefined) return { localDate: dateString(day), dueAt }
   }
+  return undefined
 }
 
 function nearest(calendar: Calendar, future: boolean): DailyOccurrence | null {
