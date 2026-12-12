@@ -44,6 +44,7 @@ jobs:
       - name: Verify first-run setup, agent settings and Work review
         env:
           AGENT_PREFERENCES_SCREENSHOTS: ${{ runner.temp }}/work-review
+          TEAM_SCREENSHOTS: ${{ runner.temp }}/work-review
           WORK_BRANCH_SCREENSHOTS: ${{ runner.temp }}/work-review
           WORK_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
           SETUP_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
@@ -54,6 +55,7 @@ jobs:
           mkdir -p "$WORK_REVIEW_SCREENSHOTS"
           bun scripts/smoke-agent-preferences.ts
           bun scripts/smoke-agent-switch.ts
+          bun scripts/smoke-workspace-team.ts
           bun scripts/smoke-work-branch.ts
           bun scripts/smoke-work-publish.ts
           bun scripts/smoke-work-setup-evidence.ts

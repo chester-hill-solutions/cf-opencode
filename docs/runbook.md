@@ -1197,7 +1197,7 @@ cannot be exported over OTLP.
 | `VAULT_MASTER_KEY is not configured` | Missing secret | `wrangler secret put VAULT_MASTER_KEY` (64 hex chars) |
 | `Stored secret uses the pre-v2 ciphertext format` | The record predates the current vault format | Have the operator replace the credential in the affected scope. The old record cannot be decrypted |
 | `GitHub OAuth is not configured` | OAuth App secrets missing | Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` |
-| `workspace clone failed … Could not resolve host` | Container egress disabled | Ensure `container.start({ enableInternet: true })` |
+| `workspace clone failed … Could not resolve host` | Checkout destination blocked or unavailable | Check the active Internet policy, provider access and Git hostname before retrying. Preserve restrictions. |
 | Slack replies duplicated | At-least-once delivery after a failed post | Expected on failure; check for 429s |
 
 ## Logs and metrics
@@ -1223,6 +1223,11 @@ bunx wrangler tail --format pretty
 ```
 
 ## Rollback
+
+After a workspace saves Off or Filtered, never mix traffic with or roll back
+to a Worker predating #311. Older Workers start unrestricted containers and
+can discard the policy on settings writes. Keep a compatible Worker or fix
+forward. Apply the same rule to Slack access restrictions once configured.
 
 ```sh
 bunx wrangler rollback --message "rollback"
@@ -1307,6 +1312,52 @@ A checkpoint that fails is retried from the alarm up to three times (`checkpoint
 - A crash mid-turn loses that turn (the checkpoint is written after settle).
 - Shared admin token; no tenants yet.
 
+### Invite and remove workspace collaborators
+
+A workspace is a tenant. It can have multiple agents and no Slack connection.
+Select the workspace in Settings, then People. The owner manages admins and
+members. Admins can manage members and configure agent settings and existing
+Slack connections. Members can use Work and view usage across all current
+and future agents in the workspace. Invite only people trusted with the
+history and with code execution using those agents’ runtime credentials.
+Keep sole-owner operations such as renaming and managing admins with the owner.
+
+Share a private invitation link directly with the intended recipient. The
+link expires in seven days. No email is sent. A verified matching account
+must review and accept, then explicitly select the workspace and agent.
+Sign-ins still start at the personal default. A role change or removal
+invalidates an existing selection on the next authorized request. Removal
+also cancels pending invitations issued by that member. Review any separate
+legacy grant and rotate exposed credentials if required. Removing a member
+does not cancel accepted work or recover copied data.
+
+For an ownerless workspace only, the operator can use API authorization on
+`/api/tenants/<tenantID>/workspace/members` (GET) and the sibling
+`/invitations` (POST with `expectedRevision`, verified recipient `email`,
+and `role` set to `admin`). Share the one-time receipt as a browser fragment
+`/settings/#invite=<workspaceID>.<invitationID>.<token>`. Keep the full
+receipt out of logs. Re-read membership before retrying an uncertain write.
+DELETE invitations with the current revision and `invitationID`, or DELETE
+members with the current revision and `userID`. Both use `expectedRevision`.
+This does not reassign ownership or create an implicit Slack identity.
+
+### Restrict an optional Slack connection
+
+Owners and admins choose eligible bound channels in Settings. Before the
+first save, existing bindings retain their admission behavior. Verify the
+bot can read membership for every selected channel first. Saving pins the
+selected bindings and makes live membership verification mandatory before
+dispatch. Select members, explicit Slack user IDs, or disable the connection.
+Direct messages require individually bound and selected DM IDs. New and
+replaced bindings need explicit inclusion after setup. Inviting the bot alone
+never provisions a binding in strict mode. Keep strict tenancy enabled.
+
+Slack signatures, deployment allowlists and binding checks remain mandatory.
+Membership lookup failures block new work. Selection controls inbound starts,
+steering, approvals and workspace access links. Review outbound scheduled
+notifications separately. Changing channel access does not change workspace
+membership, channel mappings or an already accepted task.
+
 ### Switch between a personal and shared Slack agent
 
 Every new browser session starts on its verified personal default. An
@@ -1316,10 +1367,10 @@ its other tabs. Save draft settings or complete any pending provider action
 first. Other tabs must re-read the active scope. Never replay a rejected
 write after a switch. Personal result claims stay personal.
 
-This grant provides owner-level browser access within the shared agent,
+This compatibility grant preserves browser access within the shared agent,
 including its existing scoped history, settings, provider connections and
 ongoing work in both bound channels. It provides no authority over unrelated
-tenants, unnamed legacy history or the global operator surface. Treat
+tenants, unnamed legacy history, membership, Slack policy or the global operator surface. Treat
 everyone with access to this workspace as trusted to run code that can use
 its credentials. Existing provider values are never displayed.
 

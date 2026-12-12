@@ -1,3 +1,5 @@
+import { activeAgent } from "../shared/agent-scope"
+import { useSession } from "../shared/session"
 import { useCallback, useRef, useState, type RefObject } from "react"
 import { Button, FieldError, LinkButton, Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
@@ -269,6 +271,12 @@ function AutomationSettings({ actions, status }: { actions: AutomationActions; s
 }
 
 export function WorkAutomation(props: WorkAutomationProps) {
+  const session = useSession()
+  if (session.status === "signed-in" && activeAgent(session.session)?.role === "member") return null
+  return <AutomationPanel {...props} />
+}
+
+function AutomationPanel(props: WorkAutomationProps) {
   const [open, setOpen] = useState(false)
   const actions = useAutomationActions(props, open)
   return (

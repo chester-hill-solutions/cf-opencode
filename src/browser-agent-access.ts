@@ -3,18 +3,17 @@ import { requestTenantID, sessionCSRFTokenFor, type AuthActor } from "./auth-ses
 import { safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { parseConversationKey } from "./tenancy"
-import { DEFAULT_AGENT } from "./vault"
 
 const headers = { "cache-control": "private, no-store" }
 const error = (message: string, status: number) => Response.json({ error: message }, { status, headers })
 const unavailable = () => error("Agent access is unavailable.", 503)
 
 /** The auth binding always belongs to the personal tenant. Defer only the
- * explicitly shared conversation namespace to the exact Work key check. */
+ * namespaced conversation to the exact Work key check. */
 export function homeTenantConstraint(url: URL) {
   const path = url.pathname.match(/^\/api\/conversations\/([^/]+)/)?.[1]
   const destination = path && parseConversationKey(safeDecode(path))
-  if (destination && destination.tenantID === DEFAULT_AGENT.tenantID && destination.agentID === DEFAULT_AGENT.agentID) {
+  if (destination) {
     return undefined
   }
   return requestTenantID(url)
