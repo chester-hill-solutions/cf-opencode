@@ -1,63 +1,25 @@
 import { z } from "zod"
-import { sha256Hex } from "./control-auth"
-import { validTenantID } from "./tenancy"
+import {
+  digestFor, entrySchema, id, messageSchema, OBJECTIVE_MAILBOX_LIMITS, scopeSchema, time, validTimeline,
+  type ObjectiveDeliveryReceipt, type ObjectiveMailboxScope, type ObjectiveMessage,
+} from "./objective-context-message"
 
-// Internal pilot only. One direct recipient and one already admitted turn.
-// Never evict an ID to make room for a duplicate effect.
-export const OBJECTIVE_MAILBOX_LIMITS = { bytes: 4096, lifetimeMs: 86_400_000, deliveries: 8 } as const
+export {
+  OBJECTIVE_MAILBOX_LIMITS, objectiveMessageDigest,
+  type ObjectiveDeliveryReceipt, type ObjectiveMailboxScope, type ObjectiveMessage,
+} from "./objective-context-message"
 
-const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/)
-const time = z.int().nonnegative().max(8_640_000_000_000_000)
-const scopeSchema = z.strictObject({
-  tenantID: z.string().refine(validTenantID), objectiveID: id, senderID: id, recipientID: id,
-  taskID: id, turnID: id, grantID: id,
-}).refine(scope => scope.senderID !== scope.recipientID)
-
-const payload = z.string().refine(text => {
-  if (text.length > OBJECTIVE_MAILBOX_LIMITS.bytes || !text.trim()) return false
-  const bytes = new TextEncoder().encode(text)
-  return bytes.length <= OBJECTIVE_MAILBOX_LIMITS.bytes && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text
-})
-const messageSchema = z.strictObject({ deliveryID: id, text: payload, expiresAt: time })
-const entrySchema = z.strictObject({
-  deliveryID: id, digest: z.string().regex(/^[a-f0-9]{64}$/), acceptedAt: time, expiresAt: time,
-  deliveredAt: time.optional(), incorporatedAt: time.optional(),
-})
-function validTimeline(entry: z.infer<typeof entrySchema>) {
-  if (entry.expiresAt <= entry.acceptedAt || entry.expiresAt - entry.acceptedAt > OBJECTIVE_MAILBOX_LIMITS.lifetimeMs) return false
-  if (entry.deliveredAt === undefined) return entry.incorporatedAt === undefined
-  if (entry.deliveredAt < entry.acceptedAt || entry.deliveredAt >= entry.expiresAt) return false
-  return entry.incorporatedAt === undefined || (entry.incorporatedAt >= entry.deliveredAt && entry.incorporatedAt < entry.expiresAt)
-}
-
+type Entry = z.infer<typeof entrySchema>
 const ledgerSchema = z.strictObject({
   version: z.literal(1), scope: scopeSchema, entries: z.array(entrySchema.refine(validTimeline)).min(1)
     .max(OBJECTIVE_MAILBOX_LIMITS.deliveries).refine(entries => new Set(entries.map(row => row.deliveryID)).size === entries.length),
 })
 
-export type ObjectiveMailboxScope = Readonly<z.infer<typeof scopeSchema>>
-export type ObjectiveMessage = z.infer<typeof messageSchema>
-type Entry = z.infer<typeof entrySchema>
-export type ObjectiveDeliveryReceipt = Readonly<Entry & {
-  taskID: string
-  turnID: string
-  incorporation: "pending" | "unknown" | "confirmed"
-  modelConsumption: "unknown"
-}>
 export type ObjectiveMailboxOperation = "accept" | "deliver" | "incorporate" | "receipt"
 export type ObjectiveMailboxAuthorizer = (
   scope: ObjectiveMailboxScope, operation: ObjectiveMailboxOperation, txn: Pick<DurableObjectTransaction, "get">,
   intent: Readonly<{ deliveryID: string; digest?: string }>,
 ) => boolean | Promise<boolean>
-
-function digestFor(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
-  return sha256Hex(JSON.stringify(["objective-mailbox-v1", scope, input.deliveryID, input.expiresAt, input.text]))
-}
-
-/** Prepare an exact authority binding on the host without creating a delivery. */
-export function objectiveMessageDigest(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
-  return digestFor(scopeSchema.parse(scope), messageSchema.parse(input))
-}
 
 function receipt(scope: ObjectiveMailboxScope, entry: Entry): ObjectiveDeliveryReceipt {
   return {
