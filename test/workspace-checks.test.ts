@@ -386,6 +386,16 @@ describe("immutable workspace check exports", () => {
       expect(prepares).toBe(2)
       expect(f.calls).toEqual(["4001 POST /workspace/checks/snapshot", "4001 POST /workspace/checks/head", "4001 POST /workspace/checks/head"])
       expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(1)
+      // Fresh selection is now possible. A lost export acknowledgement must
+      // recover the same snapshot, without asserting the check has run.
+      const fresh = { ...f.request, requestID: crypto.randomUUID() }
+      expect((await create(instance, fresh)).status).toBe(201)
+      const replay = await create(instance, fresh)
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toMatchObject({ workspaceCheck: { ...fresh, status: "exported", checksNotRun: true } })
+      expect(f.snapshots()).toBe(2)
+      expect(prepares).toBe(2)
+      expect((await state.storage.list({ prefix: "workspaceCheck:" })).size).toBe(2)
       expect(await f.store.get()).toMatchObject({ phase: "idle", pending: {} })
       expect((await f.store.get()).budgetReservation).toBeUndefined()
       expect((await f.store.get()).turns ?? []).toEqual([])

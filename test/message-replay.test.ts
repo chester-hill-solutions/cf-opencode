@@ -1,21 +1,33 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { ConversationStore } from "../src/state"
-import { turnDigest, type TurnRecord } from "../src/turns"
+import { admitTurn, turnDigest, type TurnRecord } from "../src/turns"
 
 it("recovers the original Work receipt until key eviction and never admits missing replay", async () => {
   const key = "work-replay-capacity"
   const stub = env.CONVERSATION.getByName(key)
   const input = { text: "update fixture", delivery: "queue", idempotencyKey: "original-key" }
-  const now = Date.now()
+  const now = Date.now() - 1_000
   const digest = await turnDigest({ text: input.text, delivery: "queue" })
   const turn: TurnRecord = { id: "turn_original", state: "completed", acceptedAt: now, delivery: "queue", digest }
-  const turnKeys = Object.fromEntries([[input.idempotencyKey, { turnID: turn.id, digest, at: now }],
-    ...Array.from({ length: 199 }, (_, index) => [`key-${index}`, { turnID: `turn-${index}`, digest: "other-digest", at: now + index + 1 }] as const)])
+  // Simulate a lost response, then real admissions in this same conversation.
+  // Use the production retention sweep rather than seeding an oversized key map.
+  const admit = async (storage: DurableObjectStorage, from: number, through: number) => {
+    const store = new ConversationStore(storage)
+    let state = await store.get()
+    for (let index = from; index <= through; index++) {
+      const entry = index === 0 ? turn : { ...turn, id: `turn_${index}`, acceptedAt: now + index }
+      const key = index === 0 ? input.idempotencyKey : `key-${index}`
+      const { next } = admitTurn(state, entry, { key, now: entry.acceptedAt })
+      if (!next) throw new Error("Expected a distinct admission")
+      state = next
+    }
+    await store.patch({ turns: state.turns, turnKeys: state.turnKeys })
+  }
   let runtimeBorrows = 0
   await runInDurableObject(stub, async (instance, state) => {
     instance.transport = () => { runtimeBorrows++; throw new Error("Replay must not borrow the runtime") }
-    await new ConversationStore(state.storage).patch({ turns: [turn], turnKeys })
+    await admit(state.storage, 0, 199)
   })
 
   const url = `https://harness.test/api/conversations/${key}/messages/replay`
@@ -30,19 +42,22 @@ it("recovers the original Work receipt until key eviction and never admits missi
   expect(conflict.status).toBe(409)
   expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" })
 
-  await runInDurableObject(stub, (_instance, state) => new ConversationStore(state.storage).patch({
-    turnKeys: { ...turnKeys, newest: { turnID: "turn_newest", digest: "other-digest", at: now + 200 } },
-  }))
-  const evicted = await replay()
-  expect(evicted.status).toBe(410)
-  expect(await evicted.json()).toMatchObject({ error: "submission_key_missing", disposition: "missing" })
-  await runInDurableObject(stub, async (_instance, state) => {
-    const current = await new ConversationStore(state.storage).get()
-    expect(current.turns).toEqual([turn])
-    expect(current.queue ?? []).toEqual([])
-    expect(current.sessionID).toBeUndefined()
-    expect(current.budgetReservation).toBeUndefined()
-  })
+  for (const newer of [200, 201]) {
+    await runInDurableObject(stub, (_instance, state) => admit(state.storage, newer, newer))
+    const evicted = await replay()
+    expect(evicted.status).toBe(410)
+    expect(await evicted.json()).toMatchObject({ error: "submission_key_missing", disposition: "missing" })
+    await runInDurableObject(stub, async (_instance, state) => {
+      const current = await new ConversationStore(state.storage).get()
+      expect(current.turns).toHaveLength(newer + 1)
+      expect(current.turns?.[0]).toEqual(turn)
+      expect(Object.keys(current.turnKeys ?? {})).toHaveLength(200)
+      expect(current.turnKeys?.[input.idempotencyKey]).toBeUndefined()
+      expect(current.queue ?? []).toEqual([])
+      expect(current.sessionID).toBeUndefined()
+      expect(current.budgetReservation).toBeUndefined()
+    })
+  }
   expect(runtimeBorrows).toBe(0)
 })
 
