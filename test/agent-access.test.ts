@@ -128,8 +128,8 @@ describe("session-private agent choice", () => {
     const actor = await login()
     const initial = await getAgentAccess(env, actor)
     expect(initial).toEqual({ active: home, agentScope: "initial", agents: [
-      { ...home, personal: true, slack: false, name: "Personal bot" },
-      { ...DEFAULT_AGENT, personal: false, slack: true, name: "Team bot" },
+      { ...home, role: "owner", workspaceName: "Personal", personal: true, slack: false, name: "Personal bot" },
+      { ...DEFAULT_AGENT, role: "legacy", personal: false, slack: true, name: "Team bot" },
     ] })
     expect((await select(actor, DEFAULT_AGENT, "initial", "stale")).status).toBe(409)
     expect((await select(actor, { ...DEFAULT_AGENT, tenantID: "other" })).status).toBe(403)

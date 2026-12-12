@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { ESLint } from 'eslint';
+import { checkWorkerTelemetry, tightenTelemetry } from '../../scripts/lib/worker-telemetry.mjs';
+import { moduleLines, report } from '../../scripts/report-coverage.mjs';
 import { collectTelemetryDebt } from '../../tools/vendor/callcaster-guards/telemetry-source.mjs';
 import { summarizeIdentities, evaluateIdentities, tightenIdentities } from '@chester-hill-solutions/ratchet-strap';
 import { effectFindings, goldPlugin } from '../../scripts/lib/gold-rules.mjs';
@@ -9,7 +11,7 @@ import { duplicationCounts } from '../../scripts/check-dry.mjs';
 import { checkClientBundle, bundleViolations } from '../../scripts/check-client-bundle.mjs';
 import { compareCounts } from '../../scripts/lib/count-ratchet.mjs';
 import { priorFile } from '../../scripts/lib/quality-history.mjs';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, cpSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { productionRoots, fileSizeCounts } from '../../scripts/lib/quality-files.mjs';
 import { strictTypeCounts } from '../../scripts/check-strict-types.mjs';
@@ -38,6 +40,35 @@ const cases = {
     assert.ok(badType[0].messages.some(m=>m.ruleId==='@typescript-eslint/ban-ts-comment'));
     const badA11y = await eslint.lintText('export function A(){return <img src="photo.png"/>}', {filePath:'web/gold-fixture.tsx'});
     assert.ok(badA11y[0].messages.some(m=>m.ruleId==='jsx-a11y/alt-text'));
+  },
+  workerTelemetry() {
+    assert.deepEqual(checkWorkerTelemetry(), { spans: 8, events: 38 });
+    for (const [file, from, to, issue] of [
+      ['src/telemetry.ts', 'tracing.enterSpan', 'tracing.disabled', /missing tracing.enterSpan/],
+      ['src/conversation/lease.ts', 'withSpan("conversation.lease.acquire"', 'noop("conversation.lease.acquire"', /missing withSpan:conversation.lease.acquire/],
+      ['src/conversation/runtime.ts', '"container.started"', '"container.renamed"', /missing this.emitLifecycle:container.started/],
+      ['src/conversation/telemetry.ts', 'logEvent(', 'noop(', /missing logEvent/],
+    ]) {
+      const read = path => readFileSync(path, 'utf8');
+      const changed = read(file).replaceAll(from, to) + '\n// ' + from;
+      assert.throws(() => checkWorkerTelemetry(path => path === file ? changed : read(path)), issue);
+    }
+    assert.deepEqual(tightenTelemetry({ foo: 4, bar: 2, added: 8 }, { foo: 1, bar: 4, gone: 1 }), { foo: 1, bar: 2 });
+  },
+  moduleCoverage() {
+    const row = (name, total = 4, hit = 3) => 'SF:' + name + '\r\nLF:' + total + '\r\nLH:' + hit + '\r\nend_of_record\r\n';
+    const core = moduleLines(row('src/budget.ts') + row('src/automation-schedule.ts') + row('tests/filtered.ts'));
+    const workers = moduleLines(row('src/index.ts', 5, 2) + row('src/conversation.ts') + row('src/settings-do.ts') + row('src/types.ts', 0, 0));
+    const { full } = report(core, workers, ['src/budget.ts', 'src/index.ts', 'src/types.ts']);
+    assert.equal(core.size, 2);
+    assert.ok(full.includes('| src/budget.ts | 75.0% (3/4) | absent |'));
+    assert.ok(full.includes('| src/index.ts | absent | 40.0% (2/5) |'));
+    assert.ok(full.includes('| src/types.ts | absent | no lines |'));
+    assert.throws(() => report(new Map(), workers, []), /Missing Bun/);
+    assert.throws(() => report(core, new Map(), []), /Missing Worker/);
+    assert.throws(() => moduleLines(row('src/index.ts', 0, 1)), /Invalid/);
+    assert.throws(() => moduleLines(row('src/index.ts').repeat(2)), /duplicate/);
+    assert.throws(() => moduleLines(row('src/index.ts').replace('LH:', 'XX:')), /Missing LCOV/);
   },
   telemetry() {
     fixture(root => {

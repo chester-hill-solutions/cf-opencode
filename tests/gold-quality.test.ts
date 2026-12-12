@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-for (const name of ['duplication', 'builtAssets', 'config', 'telemetry', 'identities', 'async',
+for (const name of ['duplication', 'builtAssets', 'config', 'telemetry', 'workerTelemetry', 'moduleCoverage', 'identities', 'async',
   'states', 'effects', 'suppressed', 'structural', 'bundle', 'counts', 'history', 'fileSize', 'strictTypes']) {
   test(`gold quality: ${name} rejects faults and permits controls`, async () => {
     const child = Bun.spawn(['node', 'tests/fixtures/gold-quality.mjs', name], {

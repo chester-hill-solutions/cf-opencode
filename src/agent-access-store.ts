@@ -1,6 +1,7 @@
+import { teamStore } from "./workspace-team-store"
+import type { Env } from "./env"
 import { AUTH_BINDING_PREFIX, parseAuthBinding } from "./auth-session"
 import { accessResponse, grantStoreRoute } from "./agent-access-grant"
-import type { TenancyDatabase } from "./tenancy"
 import { agentSettingsName, DEFAULT_AGENT, settingsAgent } from "./vault"
 
 export interface AgentChoice {
@@ -42,8 +43,10 @@ async function choiceRoute(request: Request, ctx: DurableObjectState, sessionID:
   return accessResponse({ agentScope })
 }
 
-export async function agentAccessStore(request: Request, ctx: DurableObjectState, db?: TenancyDatabase) {
+export async function agentAccessStore(request: Request, ctx: DurableObjectState, env: Env) {
+  const db = env.TENANCY
   const path = new URL(request.url).pathname.slice(prefix.length)
+  if (path.startsWith("team/")) return teamStore(request, ctx, env)
   if (path === "grant" && ctx.id.name === agentSettingsName(DEFAULT_AGENT) && db) {
     return grantStoreRoute(request, ctx.storage, db)
   }

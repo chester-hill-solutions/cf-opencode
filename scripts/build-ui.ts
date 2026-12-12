@@ -3,11 +3,14 @@ import { resolve } from "node:path"
 import { logoSvgMarkup } from "../packages/ui/src/brand"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
+import { z } from "zod"
 import { MarketingPage } from "../web/home"
 
 const root = resolve(import.meta.dir, "..")
 const output = resolve(root, "public")
-const origin = "https://cf-opencode.chester-hill-solutions.workers.dev"
+const configuration = Bun.JSONC.parse(await Bun.file(resolve(root, "wrangler.jsonc")).text())
+const { vars } = z.object({ vars: z.object({ APP_ORIGIN: z.httpUrl() }) }).parse(configuration)
+const origin = new URL(vars.APP_ORIGIN).origin
 
 /**
  * One document shell for every page.
@@ -33,15 +36,15 @@ const pages: Page[] = [
   {
     source: "web/home.html",
     output: "index.html",
-    title: "Aboiteau · Operator-owned coding agent execution",
+    title: "Aboiteau · Cloud workspaces for coding agents",
     description:
-      "Ask from Slack or the Work surface. Aboiteau runs coding agents in your own account, keeps the conversation and workspace files, and lets you review before publishing.",
+      "Run OpenCode in your Cloudflare account. Delegate branch work from a browser or MCP client, resume saved workspaces and review commits before publishing.",
     entry: "home-auth",
     canonical: origin + "/",
     social: {
-      title: "Aboiteau · Operator-owned coding agent execution",
+      title: "Aboiteau · Cloud workspaces for coding agents",
       description:
-        "Ask from Slack or Work. Your agent runs in your own account, and the conversation and files stay together.",
+        "Give parallel coding tasks separate branches. Bring your own model, resume from saved checkpoints and review each change.",
       url: origin + "/",
       image: origin + "/brand/ink-field.png",
       imageAlt: "Aboiteau ink field brand artwork",

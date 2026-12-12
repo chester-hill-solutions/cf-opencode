@@ -1,3 +1,4 @@
+import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
@@ -118,8 +119,26 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
     if (operation === "GET /api/models") return undefined
     const { active: agent, agentScope } = selection
     if (!agent) return denied()
+    if (url.pathname === "/api/agent/slack-access") return slackRoute(request, env, actor.userID, agent).catch(unavailable)
+    if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent).catch(unavailable)
+    const delegated = await delegatedAction(selection.role, operation, env, agent)
+    if (delegated) return delegated
     return scopedAction({ request, env, url, actor, agent, operation, agentScope })
   } catch { return unavailable() }
+}
+
+async function delegatedAction(role: string | undefined, operation: string, env: Env, agent: AgentRef) {
+  if (role === "member" && memberRestricted(operation)) return denied()
+  if (role !== "admin" || operation !== "GET /api/agent/name") return
+  const row = await env.TENANCY?.prepare("SELECT name FROM agents WHERE id=?1 AND tenant_id=?2")
+    .bind(agent.agentID, agent.tenantID).first<{ name: string }>()
+  if (!row) return unavailable()
+  return Response.json({ name: row.name, canRename: false, suggestionAvailable: false }, { headers: noStore })
+}
+
+function memberRestricted(operation: string) {
+  const path = operation.slice(operation.indexOf(" ") + 1).split("/").filter(Boolean).join("/")
+  return path.startsWith("api/agent/") || /^api\/conversations\/[^/]+\/workspace\/automation(?:\/|$)/.test(path)
 }
 
 function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
