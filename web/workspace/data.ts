@@ -1,5 +1,7 @@
+import { KEY_PATTERN } from "../../src/conversation-key"
+import { agentKeyPrefix, type AgentRef } from "../../src/tenancy"
 import { branchReference, type BranchReference } from "../../src/workspace-repository"
-import { api } from "../shared/api"
+import { api, ApiError } from "../shared/api"
 
 export type Usage = {
   date: string
@@ -13,6 +15,7 @@ export type Usage = {
 export type Conversation = { key: string; lastSeenAt: number; branch?: BranchReference }
 export type Resource<T> = { kind: "ready"; data: T } | { kind: "error"; message: string }
 export type Overview = {
+  accessDenied?: boolean
   usage: Resource<Usage>
   conversations: Resource<Conversation[]>
 }
@@ -32,7 +35,7 @@ export function parseUsage(value: unknown): Usage {
   return data
 }
 
-export function parseConversations(value: unknown): Conversation[] {
+export function parseConversations(value: unknown, agent?: AgentRef): Conversation[] {
   const data = value as { conversations?: Conversation[] } | null
   if (
     !data ||
@@ -47,7 +50,10 @@ export function parseConversations(value: unknown): Conversation[] {
   ) {
     throw new Error("The conversation list could not be read. Refresh to try again.")
   }
-  return data.conversations.map(({ key, lastSeenAt, branch }) => ({ key, lastSeenAt,
+  const prefix = agent && agentKeyPrefix(agent)
+  const rows = prefix ? data.conversations.filter(({ key }) =>
+    KEY_PATTERN.test(key) && key.startsWith(prefix) && key.length > prefix.length) : data.conversations
+  return rows.map(({ key, lastSeenAt, branch }) => ({ key, lastSeenAt,
     ...(branch !== undefined && { branch: branchReference(branch) }),
   })).sort((a, b) => b.lastSeenAt - a.lastSeenAt)
 }
@@ -64,10 +70,16 @@ function resource<T>(result: PromiseSettledResult<T>): Resource<T> {
       }
 }
 
-export async function loadOverview(token: string, signal: AbortSignal): Promise<Overview> {
+export async function loadOverview(token: string, signal: AbortSignal, agent?: AgentRef): Promise<Overview> {
   const [usage, conversations] = await Promise.allSettled([
     api<unknown>(token, "/api/usage", { signal }).then(parseUsage),
-    api<unknown>(token, "/api/conversations", { signal }).then(parseConversations),
+    api<unknown>(token, "/api/conversations", { signal }).then(value => parseConversations(value, agent)),
   ])
+  // One scoped read may have succeeded before access changed. Discard both.
+  if (agent && [usage, conversations].some(result => result.status === "rejected" &&
+    result.reason instanceof ApiError && [401, 403, 409].includes(result.reason.status))) {
+    const denied = { kind: "error" as const, message: "Workspace access changed. Refresh to check your access." }
+    return { accessDenied: true, usage: denied, conversations: denied }
+  }
   return { usage: resource(usage), conversations: resource(conversations) }
 }

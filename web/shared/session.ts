@@ -12,6 +12,8 @@
  */
 import { useEffect, useSyncExternalStore } from "react"
 import { fetchSession } from "./session-request"
+import { clearAgentIntent, hasPendingWrites, notifyTabs, sameBinding, scopeKey, sessionAgents, trackWrite, watchTabs, type BrowserAgent } from "./agent-scope"
+export { usePendingWorkRequests, type BrowserAgent } from "./agent-scope"
 
 export type SessionUser = { id: string; email: string }
 
@@ -20,6 +22,8 @@ export type BrowserSession = {
   session: { id: string }
   /** Tenant/agent binding the server resolved for this session, if any. */
   binding: unknown
+  agents?: BrowserAgent[]
+  agentScope?: string
   /** HMAC derived from the session id; sent on every non-GET API request. */
   csrfToken: string
 }
@@ -65,18 +69,21 @@ function parseSession(value: unknown): BrowserSession | null {
   const user = record(body.user)
   const session = record(body.session)
   const csrf = body.csrfToken
+  const agents = sessionAgents(body.agents)
+  if (agents === null || (body.agentScope !== undefined && typeof body.agentScope !== "string")) return null
   if (typeof user.id !== "string" || typeof user.email !== "string") return null
   if (typeof session.id !== "string" || typeof csrf !== "string" || csrf.length === 0) return null
   return {
     user: { id: user.id, email: user.email },
     session: { id: session.id },
     binding: body.binding ?? null,
+    agents, agentScope: body.agentScope,
     csrfToken: csrf,
   }
 }
 
 /** One validated session answer, or null when the server said 401. */
-export async function readSession(signal?: AbortSignal): Promise<BrowserSession | null> {
+async function loadSession(signal?: AbortSignal): Promise<BrowserSession | null> {
   let response: Response
   try {
     response = await fetchSession(signal)
@@ -84,16 +91,19 @@ export async function readSession(signal?: AbortSignal): Promise<BrowserSession 
     if (signal?.aborted) throw cause
     throw new SessionError(0, NETWORK_MESSAGE)
   }
-  if (response.status === 401) {
-    csrfToken = null
-    return null
-  }
+  if (response.status === 401) return null
   if (!response.ok) throw await authError(response, "session")
   const session = parseSession(await response.json().catch(() => null))
   if (!session) {
     throw new SessionError(response.status, "The server returned an unreadable session. Try again.")
   }
-  csrfToken = session.csrfToken
+  return session
+}
+
+export async function readSession(signal?: AbortSignal) {
+  const current = generation
+  const session = await loadSession(signal)
+  if (current === generation) csrfToken = session?.csrfToken ?? null
   return session
 }
 
@@ -133,6 +143,16 @@ async function authError(response: Response, context: AuthContext): Promise<Sess
   )
 }
 
+async function bindRequest(headers: Headers, write: boolean) {
+  if (write && !csrfToken) await readSession().catch(() => null)
+  if (write && csrfToken) headers.set("x-csrf-token", csrfToken)
+  if (snapshot.status === "signed-in") {
+    const { session } = snapshot
+    headers.set("x-aboiteau-session-id", session.session.id)
+    if (session.agentScope) headers.set("x-aboiteau-agent-scope", session.agentScope)
+  }
+}
+
 /**
  * Fetch with the browser session: cookies always, and the CSRF header on
  * writes. The CSRF token is read from /api/session when it is not known yet.
@@ -140,17 +160,32 @@ async function authError(response: Response, context: AuthContext): Promise<Sess
 export async function sessionFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const method = (init.method ?? (init.body === undefined ? "GET" : "POST")).toUpperCase()
   const headers = new Headers(init.headers)
-  if (!SAFE_METHODS.has(method)) {
-    if (!csrfToken) await readSession().catch(() => null)
-    if (csrfToken) headers.set("x-csrf-token", csrfToken)
+  const write = !SAFE_METHODS.has(method)
+  await bindRequest(headers, write)
+  const send = () => fetch(path, { ...init, method, headers, credentials: "include", cache: "no-store" })
+  const response = await (write ? trackWrite(send) : send())
+  if (response.status === 409 && record(await response.clone().json().catch(() => null)).code === "agent_scope_changed") {
+    // Refetch the authenticated identity, never replay an old request in the new scope.
+    await refreshSession(true)
   }
-  return fetch(path, {
-    ...init,
-    method,
-    headers,
-    credentials: "include",
-    cache: "no-store",
+  return response
+}
+
+export async function switchAgent(agent: Pick<BrowserAgent, "tenantID" | "agentID">): Promise<void> {
+  if (snapshot.status !== "signed-in" || !snapshot.session.agentScope || hasPendingWrites()) {
+    throw new SessionError(409, "Check your current agent before switching.")
+  }
+  const previous = snapshot.session
+  const response = await sessionFetch("/api/session/agent", {
+    method: "POST", body: JSON.stringify(agent), headers: { "content-type": "application/json" },
+    signal: AbortSignal.timeout(20_000),
   })
+  if (!response.ok) throw new SessionError(response.status, "Couldn’t switch agents.")
+  const confirmed = await refreshSession(true)
+  notifyTabs()
+  if (!confirmed || confirmed.session.id !== previous.session.id || !sameBinding(confirmed, agent)) {
+    throw new SessionError(409, "Couldn’t confirm your selected agent.")
+  }
 }
 
 function authHeaders(body: unknown, method: string): Headers {
@@ -208,9 +243,9 @@ export async function signIn(email: string, password: string): Promise<BrowserSe
     body: { email: email.trim(), password },
   })
   csrfToken = null
-  const session = await readSession()
+  const session = await refreshSession(true)
   if (!session) throw new SessionError(401, "The sign-in did not create a session. Try again.")
-  publish({ status: "signed-in", session })
+  notifyTabs()
   return session
 }
 
@@ -222,8 +257,10 @@ export async function signOut(): Promise<void> {
     // An already-expired session is signed out; anything else is a real failure.
     if (!(error instanceof SessionError) || error.status !== 401) throw error
   }
-  csrfToken = null
+  generation++
+  inFlight = null
   publish({ status: "signed-out" })
+  notifyTabs()
 }
 
 /** Send a reset link; the answer never says whether the address exists. */
@@ -236,8 +273,10 @@ export async function requestPasswordReset(email: string): Promise<void> {
 /** Set a new password from a reset link. The server revokes old sessions. */
 export async function resetPassword(token: string, newPassword: string): Promise<void> {
   await authRequest("/api/auth/reset-password", "reset", { body: { token, newPassword } })
-  csrfToken = null
+  generation++
+  inFlight = null
   publish({ status: "signed-out" })
+  notifyTabs()
 }
 
 /**
@@ -273,6 +312,10 @@ let inFlight: Promise<BrowserSession | null> | null = null
 let generation = 0
 
 function publish(next: SessionState): void {
+  if (snapshot.status === "signed-in" && (next.status !== "signed-in" || scopeKey(next.session) !== scopeKey(snapshot.session))) {
+    clearAgentIntent()
+  }
+  csrfToken = next.status === "signed-in" ? next.session.csrfToken : null
   snapshot = next
   for (const listener of listeners) listener()
 }
@@ -281,21 +324,38 @@ export function sessionSnapshot(): SessionState {
   return snapshot
 }
 
+let stopWatching: (() => void) | undefined
+
+function revalidate() {
+  if (inFlight || snapshot.status === "loading") return
+  const current = ++generation
+  void loadSession(AbortSignal.timeout(10_000)).then(session => {
+    if (current !== generation || !listeners.size) return
+    publish(session ? { status: "signed-in", session } : { status: "signed-out" })
+  }).catch(() => undefined)
+}
+
 export function subscribeSession(listener: () => void): () => void {
+  if (!listeners.size) stopWatching = watchTabs(revalidate)
   listeners.add(listener)
-  return () => listeners.delete(listener)
+  return () => {
+    listeners.delete(listener)
+    if (!listeners.size) stopWatching?.()
+  }
 }
 
 /** Read /api/session once and publish the result; shared by all callers. */
 export function refreshSession(force = false): Promise<BrowserSession | null> {
   if (!force && inFlight) return inFlight
   const current = ++generation
-  inFlight = readSession()
+  inFlight = loadSession()
     .then((session) => {
+      if (current !== generation) return null
       publish(session ? { status: "signed-in", session } : { status: "signed-out" })
       return session
     })
     .catch((error: unknown) => {
+      if (current !== generation) return null
       publish({
         status: "error",
         message: error instanceof Error ? error.message : "The session is unavailable.",

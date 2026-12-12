@@ -477,17 +477,18 @@ async function hmacHex(secret: string, message: string): Promise<string> {
 }
 
 /** Session-derived CSRF token: HMAC-SHA256(secret, "csrf:" + session id). */
-export function sessionCSRFToken(secret: string, sessionID: string): Promise<string> {
-  return hmacHex(secret, `csrf:${sessionID}`)
+export function sessionCSRFToken(secret: string, sessionID: string, scope = "initial"): Promise<string> {
+  return hmacHex(secret, scope === "initial" ? `csrf:${sessionID}` : "csrf-agent:" + JSON.stringify([sessionID, scope]))
 }
 
 /** CSRF token for a configured environment; throws without a secret. */
 export function sessionCSRFTokenFor(
   env: Pick<AuthEnv, "BETTER_AUTH_SECRET">,
   sessionID: string,
+  scope?: string,
 ): Promise<string> {
   if (!env.BETTER_AUTH_SECRET) throw new Error("BETTER_AUTH_SECRET is required for CSRF tokens")
-  return sessionCSRFToken(env.BETTER_AUTH_SECRET, sessionID)
+  return sessionCSRFToken(env.BETTER_AUTH_SECRET, sessionID, scope)
 }
 
 // ── Request authorization ─────────────────────────────────────────
@@ -531,7 +532,7 @@ async function csrfFailure(request: Request, env: ApiAuthEnv, sessionID: string)
   }
   if (!env.BETTER_AUTH_SECRET) return deny(503, "auth secret is not configured")
   const presented = request.headers.get("x-csrf-token") ?? ""
-  const expected = await sessionCSRFToken(env.BETTER_AUTH_SECRET, sessionID)
+  const expected = await sessionCSRFToken(env.BETTER_AUTH_SECRET, sessionID, request.headers.get("x-aboiteau-agent-scope") ?? "initial")
   return constantTimeEqual(presented, expected) ? undefined : deny(403, "invalid csrf token")
 }
 

@@ -10,6 +10,8 @@ import {
   LinkButton,
   Status,
 } from "@aboiteau/ui"
+import { AgentSwitcher } from "../shared/agent-switcher"
+import { sameBinding, scopeKey } from "../shared/agent-scope"
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
 import { signOut, useSession, type SessionState } from "../shared/session"
@@ -72,20 +74,14 @@ function newConversation(agent: AgentRef) {
   return conversationKey(agent, `work-${crypto.randomUUID()}`)
 }
 
-// A signed-in account may have changed agents since a request was recorded.
-// Keep the previous agent's receipts on disk without surfacing them in this view.
-function agentSubmissions(entries: WorkSubmission[], agent: AgentRef) {
-  const prefix = agentKeyPrefix(agent)
-  return entries.filter(entry => entry.conversation.startsWith(prefix))
-}
-
 function foreignLink(agent: AgentRef) {
   const link = readWorkTurnLink(window.location.search)
-  return link && !link.conversation.startsWith(agentKeyPrefix(agent))
+  const prefix = agentKeyPrefix(agent)
+  return link && (!link.conversation.startsWith(prefix) || link.conversation.length === prefix.length)
 }
 
 /** Consume the one-shot onboarding intent only after a verified overview read. */
-function restoredSelection(entries: WorkSubmission[], agent: AgentRef): Selection | null {
+function restoredSelection(entries: WorkSubmission[], agent: AgentRef, autoRecover: boolean): Selection | null {
   const url = new URL(window.location.href)
   const fresh = url.searchParams.getAll("new")
   const link = readWorkTurnLink(url.search)
@@ -96,6 +92,7 @@ function restoredSelection(entries: WorkSubmission[], agent: AgentRef): Selectio
   if (foreignLink(agent)) return null
   if (link) return { key: link.conversation, fresh: false, turnID: link.turnID }
   if (fresh.length === 1 && fresh[0] === "1") return { key: newConversation(agent), fresh: true, focusPrompt: true }
+  if (!autoRecover) return null
   const entry = entries.find(value => value.kind !== "receipt") ?? entries[0]
   return entry ? { key: entry.conversation, fresh: true } : null
 }
@@ -128,10 +125,13 @@ function RecoverRequests({
 }
 
 function ConnectedRow({
-  data, email, pending, checkedAt, onRefresh, onSignOut,
+  data, email, pending, checkedAt, onRefresh, onSignOut, conversationOpen, switching, onSwitching,
 }: {
-  data: Overview
+  data: Overview | null
   email: string
+  conversationOpen: boolean
+  switching: boolean
+  onSwitching(value: boolean): void
   pending: boolean
   checkedAt: number | null
   onRefresh(): void
@@ -145,13 +145,15 @@ function ConnectedRow({
           <p>Signed in as {email}.</p>
         </div>
       </div>
+      <AgentSwitcher disabled={pending} dirty={conversationOpen} onPendingChange={onSwitching}
+        confirmDiscard="Switch agents and close this conversation? Unsaved edits will be lost." />
       <div className="overview-status" role="status">
         <OverviewStatus pending={pending} data={data} />
         {checkedAt !== null && (
           <span>Last checked {dateTime(checkedAt)}. Refresh for updates.</span>
         )}
       </div>
-      <div className="setup-actions">
+      <div className="setup-actions" inert={switching}>
         <Button variant="outline" onPress={onRefresh} isDisabled={pending}>
           Refresh
         </Button>
@@ -349,13 +351,15 @@ function ConversationsSection({
 }
 
 function agentForSession(session: SessionState): AgentRef | undefined {
-  const binding = session.status === "signed-in" ? session.session.binding : null
+  if (session.status !== "signed-in") return undefined
+  const { binding, agents } = session.session
+  if (agents && !agents.some(agent => sameBinding(session.session, agent))) return undefined
   if (!binding || typeof binding !== "object") return undefined
   const agent = binding as AgentRef
   return validAgentRef(agent) ? agent : undefined
 }
 
-function useWorkspaceOverview(userID: string, agent: AgentRef) {
+function useWorkspaceOverview(userID: string, { tenantID, agentID }: AgentRef, autoRecover: boolean) {
   const [state, dispatchLoad] = useReducer(reduceLoad, initialLoadState)
   const [refreshing, setRefreshing] = useState(false)
   const [selection, select] = useState<Selection | null>(null)
@@ -365,7 +369,7 @@ function useWorkspaceOverview(userID: string, agent: AgentRef) {
   // The last successful overview survives a refresh so the connection row does
   // not collapse back into its loading state while the next request is in flight.
   const lastLoaded = useRef<{ data: Overview; at: number } | null>(null)
-  const pending = state.kind === "loading" || refreshing
+  const pending = state.kind !== "loaded" || refreshing
   const latest = state.kind === "loaded" ? { data: state.data, at: state.at } : lastLoaded.current
   const data = latest?.data ?? null
   const checkedAt = latest?.at ?? null
@@ -377,23 +381,29 @@ function useWorkspaceOverview(userID: string, agent: AgentRef) {
     else dispatchLoad({ type: "start" })
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
     try {
-      const [next, scope] = await Promise.all([loadOverview("", signal), workSubmissionScope(userID)])
+      const agent = { tenantID, agentID }
+      const [next, scope] = await Promise.all([loadOverview("", signal, agent), workSubmissionScope(userID)])
       if (controller.signal.aborted) return
       const at = Date.now()
       lastLoaded.current = { data: next, at }
       dispatchLoad({ type: "loaded", data: next, at })
+      if (next.accessDenied) {
+        select(null)
+        setRecovery(emptyRecovery)
+        return
+      }
       if (next.usage.kind !== "ready" && next.conversations.kind !== "ready") return
-      const entries = agentSubmissions(readWorkSubmissions(scope), agent)
+      const entries = readWorkSubmissions(scope, agent)
       setRecovery({ scope, entries })
       if (restoredScope.current !== scope) {
         restoredScope.current = scope
-        const initial = restoredSelection(entries, agent)
+        const initial = restoredSelection(entries, agent, autoRecover)
         select(current => current ?? initial)
       }
     } finally {
       if (request.current === controller) setRefreshing(false)
     }
-  }, [userID, agent])
+  }, [userID, tenantID, agentID, autoRecover])
 
   /**
    * @effect Load only the current agent's overview and local recovery entries.
@@ -420,10 +430,11 @@ function BranchRecovery({ attempts, conversations, open, active }: {
     </Button>)
 }
 
-function SignedInWorkspace({ agent, userID, email, disconnect }: {
-  agent: AgentRef; userID: string; email: string; disconnect(): void
+function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover }: {
+  agent: AgentRef; userID: string; email: string; disconnect(): void; autoRecover: boolean
 }) {
-  const { data, checkedAt, pending, load, selection, select, recovery, setRecovery, dispatchLoad } = useWorkspaceOverview(userID, agent)
+  const { data, checkedAt, pending, load, selection, select, recovery, setRecovery, dispatchLoad } = useWorkspaceOverview(userID, agent, autoRecover)
+  const [switching, setSwitching] = useState(false)
   const [filter, setFilter] = useState("")
   const opener = useRef<HTMLElement | null>(null)
   function recordAccepted(key: string, branch?: BranchReference) {
@@ -446,35 +457,39 @@ function SignedInWorkspace({ agent, userID, email, disconnect }: {
 
   const recoveryScope = recovery.scope
   function recordSubmissions(entries: WorkSubmission[]) {
-    setRecovery(current => current.scope === recoveryScope ? { ...current, entries: agentSubmissions(entries, agent) } : current)
+    setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
   }
 
-  if (!data) return <Status role="status" tone="busy">Loading your workspace…</Status>
+  const account = <ConnectedRow data={data} email={email} pending={pending} checkedAt={checkedAt} onRefresh={() => void load()}
+    onSignOut={disconnect} conversationOpen={Boolean(selection)} switching={switching} onSwitching={setSwitching} />
+  if (!data) return account
   const conversations = data.conversations.kind === "ready" ? data.conversations.data : null
   const attempts = pendingBranches(recoveryScope, agentKeyPrefix(agent))
   const bothFailed = data.conversations.kind === "error" && data.usage.kind === "error"
   return (
     <>
-      <ConnectedRow data={data} email={email} pending={pending} checkedAt={checkedAt} onRefresh={() => void load()} onSignOut={disconnect} />
-      {foreignLink(agent) && <p role="alert">This turn belongs to another workspace. Sign in with the account that received the link.</p>}
+      {account}
+      {foreignLink(agent) && <p role="alert">This turn belongs to another workspace. Choose the matching agent or sign in with the account that received the link.</p>}
       {!bothFailed && (
-        <div className="work-actions">
+        <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
           <BranchRecovery active={Boolean(selection)} attempts={attempts} conversations={conversations} open={openConversation} />
           <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
         </div>
       )}
-      {selection && (
-        <WorkPanel key={selection.key} token="" conversation={selection.key} fresh={selection.fresh}
-          branch={{ onSaved: recordAccepted, listed: conversations?.find(item => item.key === selection.key)?.branch,
-            attempt: attempts.find(item => item.conversation === selection.key) }}
-          focusPrompt={selection.focusPrompt} initialTurnID={selection.turnID} recoveryScope={recoveryScope}
-          submission={recovery.entries.find(entry => entry.conversation === selection.key)}
-          onSubmissions={recordSubmissions} onAccepted={recordAccepted} onClose={closeConversation} />
-      )}
-      <ConversationsSection data={data} conversations={conversations} filter={filter} onFilter={setFilter}
-        onOpen={openConversation} onCreate={startConversation} />
-      <UsageSection data={data} />
+      <div inert={switching}>
+        {selection && (
+          <WorkPanel key={selection.key} token="" conversation={selection.key} fresh={selection.fresh}
+            branch={{ onSaved: recordAccepted, listed: conversations?.find(item => item.key === selection.key)?.branch,
+              attempt: attempts.find(item => item.conversation === selection.key) }}
+            focusPrompt={selection.focusPrompt} initialTurnID={selection.turnID} recoveryScope={recoveryScope}
+            submission={recovery.entries.find(entry => entry.conversation === selection.key)}
+            onSubmissions={recordSubmissions} onAccepted={recordAccepted} onClose={closeConversation} />
+        )}
+        <ConversationsSection data={data} conversations={conversations} filter={filter} onFilter={setFilter}
+          onOpen={openConversation} onCreate={startConversation} />
+        <UsageSection data={data} />
+      </div>
     </>
   )
 }
@@ -488,15 +503,22 @@ function WorkspaceSession() {
   </>
   const agent = agentForSession(session)
   if (session.status === "error" || !agent) return <>
+    {session.status === "signed-in" && <section className="settings-section token-section" aria-labelledby="workspace-connect">
+      <h2 id="workspace-connect">Aboiteau account</h2>
+      <p>Signed in as {session.session.user.email}.</p>
+      <AgentSwitcher />
+    </section>}
     <Alert role="alert" variant="destructive">
       <AlertTitle>Workspace access unavailable</AlertTitle>
       <AlertDescription>{session.status === "error" ? session.message
+        : session.session.agents?.length ? "Switch to an available agent to continue."
         : "Sign in again or ask your operator to check your agent access."}</AlertDescription>
       <Button variant="outline" onPress={() => void session.refresh(true)}>Try again</Button>
     </Alert>
     <ClaimedWorkResults />
   </>
-  return <SignedInWorkspace key={agentKeyPrefix(agent) + session.session.session.id} agent={agent} userID={session.session.user.id}
+  return <SignedInWorkspace key={scopeKey(session.session)} agent={agent} userID={session.session.user.id}
+    autoRecover={!session.session.agentScope || session.session.agentScope === "initial"}
     email={session.session.user.email} disconnect={() => void signOut().catch(() => session.refresh(true))} />
 }
 

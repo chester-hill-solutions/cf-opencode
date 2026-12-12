@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { Button, LinkButton } from "@aboiteau/ui"
 import type { WorkRunTransferOffer, WorkRunTransferResult } from "../../src/work-run-transfer"
+import { scopeKey } from "../shared/agent-scope"
 import { signOut, useSession } from "../shared/session"
 import { AuthForm } from "../shared/token-form"
 import { dateTime } from "./work-data"
 import {
-  claimWorkRun, readWorkRunTransfer, workRunFailure, workRunResultLink, type ClaimFailure, type WorkRunTarget,
+  claimWorkRun, readWorkRunTransfer, workRunFailure, workRunResultLink, workRunTarget, type ClaimFailure, type WorkRunTarget,
 } from "./work-run-claim-data"
 
 const unavailable = "This Work result is unavailable. Reopen the original link with the verified account it was sent to."
@@ -181,36 +182,16 @@ function AuthorizedClaim({ target }: { target: WorkRunTarget & { id: string } })
   </>
 }
 
-function useClaimSession() {
-  const session = useSession()
-  const { refresh } = session
-
-  /**
-   * @effect Recheck the shared account session when the user returns from email verification.
-   * @effect-deps refresh
-   * @effect-side-effects Refresh the session when this tab regains focus or becomes visible.
-   * @effect-why-not-loader Email verification may complete in another browser tab.
-   */
-  useEffect(() => {
-    const onReturn = () => { if (document.visibilityState === "visible") void refresh() }
-    window.addEventListener("focus", onReturn)
-    document.addEventListener("visibilitychange", onReturn)
-    return () => {
-      window.removeEventListener("focus", onReturn)
-      document.removeEventListener("visibilitychange", onReturn)
-    }
-  }, [refresh])
-  return session
-}
-
 function ClaimPageBody({ target }: { target: WorkRunTarget }) {
-  const session = useClaimSession()
-  if (!target.id) return <>
+  const session = useSession()
+  // A scope change removes the fragment via replaceState without a hashchange event.
+  // Claiming also replaces the fragment, keeping the same ID for the saved result.
+  if (!target.id || workRunTarget(window.location.hash)?.id !== target.id) return <>
     <p className="connection-note">{unavailable}</p>
     <LinkButton href="/workspace/" variant="outline">Open Work</LinkButton>
   </>
   if (session.status === "signed-in") {
-    return <AuthorizedClaim key={`${session.session.user.id}:${session.session.session.id}`} target={{ ...target, id: target.id }} />
+    return <AuthorizedClaim key={scopeKey(session.session)} target={{ ...target, id: target.id }} />
   }
   if (session.status === "loading") return <p className="connection-note">Checking your account…</p>
   if (session.status === "error") return <>

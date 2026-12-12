@@ -1,4 +1,5 @@
 import { KEY_PATTERN } from "../../src/conversation-key"
+import { agentKeyPrefix, parseConversationKey, type AgentRef } from "../../src/tenancy"
 import { TURN_KEY_WINDOW_MS } from "../../src/turns"
 import type { WorkOrderDetails } from "../../src/work-order"
 
@@ -71,23 +72,31 @@ function validSubmission(value: unknown): value is WorkSubmission {
   }
 }
 
-function readSubmissions(scope: string): WorkSubmission[] {
+function submissionBucket(scope: string, agent?: AgentRef) {
+  return agent ? scope + ".requests." + agentKeyPrefix(agent) : scope
+}
+
+function readSubmissions(scope: string, agent?: AgentRef): WorkSubmission[] {
   let data: unknown
   try {
-    data = JSON.parse(sessionStorage.getItem(scope) ?? "[]")
+    // An existing agent bucket always wins, even after its last request is cleared.
+    const saved = agent ? sessionStorage.getItem(submissionBucket(scope, agent)) : null
+    data = JSON.parse(saved ?? sessionStorage.getItem(scope) ?? "[]")
   } catch {
     throw new Error("This tab could not read saved Work requests.")
   }
   if (!Array.isArray(data) || data.length > MAX_SAVED_SUBMISSIONS || !data.every(validSubmission)) {
     throw new Error("Saved Work requests could not be read.")
   }
-  return data
+  if (!agent) return data
+  const prefix = agentKeyPrefix(agent)
+  return data.filter(entry => entry.conversation.startsWith(prefix) && entry.conversation.length > prefix.length)
 }
 
-export function readWorkSubmissions(scope: string | null): WorkSubmission[] {
+export function readWorkSubmissions(scope: string | null, agent?: AgentRef): WorkSubmission[] {
   if (!scope) return []
   try {
-    return readSubmissions(scope)
+    return readSubmissions(scope, agent)
   } catch {
     return []
   }
@@ -100,6 +109,12 @@ function keepSubmissionsBounded(entries: WorkSubmission[], next: WorkSubmission 
   entries.splice(oldestReceipt, 1)
 }
 
+function verifyReplacement(saved: WorkSubmission | undefined, expected: WorkSubmission | undefined) {
+  if (saved?.key !== expected?.key || saved?.kind !== expected?.kind) {
+    throw new Error("This request changed. Reopen the conversation to see its saved state.")
+  }
+}
+
 /**
  * Compare the saved attempt before changing it. Another panel can resolve a
  * request while this one is fingerprinting a draft or waiting on the network.
@@ -108,17 +123,17 @@ export function replaceWorkSubmission(
   scope: string | null, conversation: string, current: WorkSubmission | undefined, next: WorkSubmission | undefined,
 ): WorkSubmission[] {
   if (!scope) throw new Error("This browser could not save the request for recovery.")
-  const entries = readSubmissions(scope)
+  const agent = parseConversationKey(conversation)
+  if (next && next.conversation !== conversation) throw new Error("The request belongs to a different conversation.")
+  const entries = readSubmissions(scope, agent)
   const saved = entries.find(entry => entry.conversation === conversation)
-  if (saved?.key !== current?.key || saved?.kind !== current?.kind) {
-    throw new Error("This request changed. Reopen the conversation to see its saved state.")
-  }
+  verifyReplacement(saved, current)
   const retained = entries.filter(entry => entry.conversation !== conversation)
   if (next) retained.unshift(next)
   // Prioritize unresolved work over receipts when reaching the storage limit.
   keepSubmissionsBounded(retained, next)
   try {
-    sessionStorage.setItem(scope, JSON.stringify(retained))
+    sessionStorage.setItem(submissionBucket(scope, agent), JSON.stringify(retained))
   } catch {
     throw new Error("This tab could not save the Work request for recovery.")
   }

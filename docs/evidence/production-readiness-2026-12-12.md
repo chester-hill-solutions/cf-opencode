@@ -398,3 +398,19 @@ Avoid rolling back to a Worker that ignores provider removals. Keep the
    administration and the legacy onboarding proxy restricted to operators.
 4. Complete hosted approval, cancellation, recovery, task cost and latency
    evidence under G0 and G1-C. Hosted repository publication remains on hold.
+
+## Session-scoped shared access
+
+The identity team preserved the personal Better Auth binding and added an
+explicit, revocable choice for one unowned Slack agent. Each switch rotates
+the current session scope and CSRF token. Personal claims cannot be consumed
+in the shared agent. The choice does not migrate conversation keys, change
+Slack routing, or copy credentials. See the [operator checks](../runbook.md#switch-between-a-personal-and-shared-slack-agent).
+
+Synthetic Worker tests used an unowned Slack agent, an authenticated personal
+agent and two sessions. They cover stale choices, invalid CSRF, revoked
+access, isolated limits and denial of unrelated or legacy Work keys.
+Desktop and mobile Chrome exercised explicit switching in both directions,
+cross-tab changes, dirty draft guards and unavailable choices. A live grant
+requires a separate operator action after the exact deployed version and
+both mappings have been verified. No recipient identifiers are stored here.

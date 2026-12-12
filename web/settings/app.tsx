@@ -1,7 +1,9 @@
 import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
 import { Policy } from "./policy"
-import { useSession } from "../shared/session"
+import { useSession, usePendingWorkRequests } from "../shared/session"
+import { AgentSwitcher } from "../shared/agent-switcher"
+import { useState } from "react"
 import { accountInitials } from "../shared/site-header"
 import {
   AgentPage, LoadPreferences, ReloadChanges, RepositoryChoice, SaveIssue,
@@ -59,6 +61,7 @@ function Section({ section, description, children }: {
 function Account({ email }: { email: string }) {
   const session = useSession()
   const binding = session.status === "signed-in" ? session.session.binding : null
+  const switcher = session.status === "signed-in" && !!session.session.agents?.length
   const agent = binding && typeof binding === "object" && "agentID" in binding && typeof binding.agentID === "string"
     ? binding.agentID : null
   return (
@@ -66,7 +69,7 @@ function Account({ email }: { email: string }) {
       <span className="account-avatar" aria-hidden="true">{accountInitials(email)}</span>
       <div>
         <strong>{email}</strong>
-        <p>{agent ? "Agent · " + agent : "Your default agent"}</p>
+        {!switcher && <p>{agent ? "Agent · " + agent : "Your default agent"}</p>}
       </div>
       <Status tone="success">Signed in</Status>
     </div>
@@ -131,6 +134,7 @@ function Preferences({ email }: { email: string }) {
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
       <div className="page-heading"><h1>Settings</h1></div>
+      {state.error && <AgentSwitcher disabled={state.pending} />}
       <LoadPreferences state={state} />
     </main>
   )
@@ -141,6 +145,10 @@ function Editor({ state, email }: { state: SettingsState; email: string }) {
   const { setup, submit } = useOnboarding(state)
   const models = useModels()
   const providers = useProviders(models.refresh)
+  const [switching, setSwitching] = useState(false)
+  const writing = usePendingWorkRequests()
+  const inactive = state.pending || switching
+  const editing = providers.editing || switching
   const reviewModel = setup && models.status === "ready" && !selectedModel(models, state.draft.model)
   return (
     <>
@@ -161,12 +169,15 @@ function Editor({ state, email }: { state: SettingsState; email: string }) {
               <nav className="heading-spectrum" aria-label="Jump to a settings section"><SectionLinks /></nav>
             </details>
           </div>
-          <Section section={sections[0]}><Account email={email} /></Section>
-          <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
-            <Providers providers={providers} disabled={state.pending} />
+          <Section section={sections[0]}>
+            <Account email={email} />
+            <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={state.dirty} onPendingChange={setSwitching} />
           </Section>
-          <form id="settings" onSubmit={event => { event.preventDefault(); if (!providers.editing && !reviewModel) submit() }}>
-            <fieldset className="settings-fieldset" disabled={state.pending} aria-busy={state.pending}>
+          <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
+            <Providers providers={providers} disabled={inactive} />
+          </Section>
+          <form id="settings" onSubmit={event => { event.preventDefault(); if (!editing && !reviewModel) submit() }}>
+            <fieldset className="settings-fieldset" disabled={inactive} aria-busy={inactive}>
               <legend className="sr-only">Agent settings</legend>
               <Section section={sections[2]}>
                 <ModelChoice state={state} catalogue={models} />
@@ -182,7 +193,7 @@ function Editor({ state, email }: { state: SettingsState; email: string }) {
           </form>
         </main>
       </div>
-      <SaveFooter state={state} setup={setup} editing={providers.editing} reviewModel={reviewModel} />
+      <SaveFooter state={state} setup={setup} editing={editing} reviewModel={reviewModel} />
     </>
   )
 }

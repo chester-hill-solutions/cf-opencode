@@ -1,3 +1,4 @@
+import { personalResultsAllowed } from "./browser-agent-access"
 import { authenticateRequest, withSessionCookies, type AuthActor } from "./auth-session"
 import { bytesToHex, constantTimeEqual, sha256Hex } from "./control-auth"
 import type { Env } from "./env"
@@ -135,8 +136,13 @@ async function offerFor(record: WorkRunTransferRecord | undefined): Promise<Resp
   return snapshot ? json({ offer: { id: record.id, expiresAt: record.expiresAt, claimedAt: record.claimedAt, ...snapshot } satisfies WorkRunTransferOffer }) : unavailable()
 }
 
+async function personalRecipient(request: Request, env: TransferEnv, actor: AuthActor) {
+  if (!await personalResultsAllowed(request, env, actor)) return
+  return resolveRecipient(env.TENANCY, actor)
+}
+
 async function recipientRoute(route: RecipientRoute, request: Request, env: TransferEnv, actor: AuthActor): Promise<Response> {
-  const recipient = await resolveRecipient(env.TENANCY, actor)
+  const recipient = await personalRecipient(request, env, actor)
   if (!recipient) return unavailable()
   const store = new WorkRunTransferStore(env.TENANCY)
   if (route.kind === "list") return json({ results: await store.listClaimed(recipient) })

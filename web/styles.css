@@ -2204,3 +2204,83 @@ html:has(.agent-settings) {
     grid-area: 1 / 2 / 3 / 3;
   }
 }
+
+/* Agent identity stays separate from the signed-in account in Work and Settings. */
+.agent-switcher {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  min-inline-size: 0;
+  inline-size: 100%;
+  margin-block-start: 0.75rem;
+  padding: 0.875rem;
+  border-radius: var(--radius);
+  background: var(--background);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#connection > .agent-switcher {
+  margin-block-start: 0;
+}
+.agent-current,
+.agent-picker {
+  display: grid;
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+}
+.agent-current,
+.agent-switcher > [role="alert"] {
+  flex: 1 1 14rem;
+}
+.agent-current > div,
+.agent-controls,
+.agent-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.agent-current > div,
+.agent-switcher p,
+.agent-current code {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.agent-current code {
+  font-family: var(--style-font-mono);
+  white-space: normal;
+}
+.agent-picker {
+  flex: 1.5 1 23rem;
+}
+.agent-controls {
+  align-items: end;
+}
+.agent-controls > [data-slot="field"] {
+  flex: 1 1 13rem;
+  min-inline-size: 0;
+}
+.agent-controls select {
+  text-overflow: ellipsis;
+}
+.agent-controls [data-slot="button"],
+.agent-error [data-slot="button"] {
+  flex: 1 0 auto;
+}
+.agent-picker [role="status"]:empty {
+  display: none;
+}
+.agent-switcher .agent-shared {
+  flex-basis: 100%;
+  color: var(--foreground);
+  font-weight: 600;
+}
+.agent-error [role="alert"] {
+  flex: 1 1 14rem;
+  color: var(--destructive);
+}

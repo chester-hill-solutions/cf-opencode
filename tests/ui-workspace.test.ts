@@ -87,6 +87,23 @@ describe("workspace API boundary", () => {
     expect(() => parseConversations({ conversations: [{ key: "bad" }] })).toThrow()
   })
 
+  test("only reads valid conversation keys for the selected tenant and agent", () => {
+    const agent = { tenantID: "team", agentID: "ops" }
+    const key = "tenant:team:agent:ops:work-1"
+    const conversations = [key, "tenant:other:agent:ops:work-1", "tenant:team:agent:ops2:work-1",
+      "tenant:team:agent:ops:", "tenant:team:agent:ops:bad?id", "legacy"].map(key => ({ key, lastSeenAt: 1 }))
+    expect(parseConversations({ conversations }, agent)).toEqual([{ key, lastSeenAt: 1 }])
+  })
+
+  test.each([401, 403, 409])("access error %i drops both parts of a scoped overview", async status => {
+    fetchMock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0]) =>
+      String(input) === "/api/usage" ? Response.json(usage) : Response.json({}, { status }), { preconnect: () => {} }))
+    const result = await loadOverview("test", new AbortController().signal, { tenantID: "team", agentID: "ops" })
+    expect(result.accessDenied).toBe(true)
+    expect(result.usage.kind).toBe("error")
+    expect(result.conversations.kind).toBe("error")
+  })
+
   test("partial failures keep successful sections and authenticated read requests", async () => {
     const calls: Array<{ path: string; init: RequestInit | undefined }> = []
     fetchMock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -331,6 +348,62 @@ describe("permission question card", () => {
   })
 })
 
+function withWorkStorage(run: (storage: Map<string, string>) => void) {
+  const storage = new Map<string, string>()
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage")
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem(name: string) { return storage.get(name) ?? null },
+      setItem(name: string, value: string) { storage.set(name, value) },
+    },
+  })
+  try { run(storage) } finally {
+    if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor)
+    else Reflect.deleteProperty(globalThis, "sessionStorage")
+  }
+}
+
+test("per-agent recovery migrates a shared record once and never replays cleared requests", () => {
+  const owner = "synthetic-owner"
+  const agent = { tenantID: "team", agentID: "ops" }
+  const other = { tenantID: "team", agentID: "ops2" }
+  const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
+    fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work-1" }
+  const sibling = { ...attempt, conversation: "tenant:team:agent:ops2:work-1" }
+  const receipt = { ...attempt, kind: "receipt" as const, turnID: "turn_recovered" }
+  withWorkStorage(storage => {
+    storage.set(owner, JSON.stringify([sibling, attempt]))
+    expect(readWorkSubmissions(owner, agent)).toEqual([attempt])
+    expect(readWorkSubmissions(owner, other)).toEqual([sibling])
+    expect(readWorkSubmissions(owner, { ...agent, tenantID: "different" })).toEqual([])
+    expect(replaceWorkSubmission(owner, attempt.conversation, attempt, receipt)).toEqual([receipt])
+    expect(readWorkSubmissions(owner, agent)).toEqual([receipt])
+    expect(() => replaceWorkSubmission(owner, attempt.conversation, attempt, undefined)).toThrow("This request changed")
+    expect(replaceWorkSubmission(owner, attempt.conversation, receipt, undefined)).toEqual([])
+    expect(readWorkSubmissions(owner, agent)).toEqual([])
+    expect(readWorkSubmissions(owner, other)).toEqual([sibling])
+    expect(() => replaceWorkSubmission(owner, attempt.conversation, undefined, sibling)).toThrow("different conversation")
+  })
+})
+
+test("one agent cannot fill another agent’s recovery capacity", () => {
+  const agent = { tenantID: "team", agentID: "ops" }
+  const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
+    fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work" }
+  withWorkStorage(() => {
+    for (let index = 0; index < 20; index++) {
+      const conversation = attempt.conversation + index
+      replaceWorkSubmission("owner", conversation, undefined, { ...attempt, conversation })
+    }
+    expect(() => replaceWorkSubmission("owner", attempt.conversation, undefined, attempt)).toThrow("Too many requests")
+    const sibling = { ...attempt, conversation: "tenant:team:agent:support:work" }
+    expect(replaceWorkSubmission("owner", sibling.conversation, undefined, sibling)).toEqual([sibling])
+    expect(readWorkSubmissions("owner", agent)).toHaveLength(20)
+    expect(readWorkSubmissions("different-owner", agent)).toEqual([])
+  })
+})
+
 test("isolates pending submission metadata by credential and rejects a stale replacement", async () => {
   const [scope, otherScope] = await Promise.all([
     workSubmissionScope("synthetic-deployment-one"),
@@ -342,25 +415,13 @@ test("isolates pending submission metadata by credential and rejects a stale rep
     fingerprint: await workPromptFingerprint(key, "synthetic Work prompt"), startedAt: 1,
   }
   const receipt = { kind: "receipt" as const, conversation: attempt.conversation, key, startedAt: 1, turnID: "turn_original" }
-  const storage = new Map<string, string>()
-  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage")
-  Object.defineProperty(globalThis, "sessionStorage", {
-    configurable: true,
-    value: {
-      getItem(name: string) { return storage.get(name) ?? null },
-      setItem(name: string, value: string) { storage.set(name, value) },
-    },
-  })
-  try {
+  withWorkStorage(() => {
     expect(replaceWorkSubmission(scope, attempt.conversation, undefined, attempt)).toEqual([attempt])
     expect(readWorkSubmissions(otherScope)).toEqual([])
     expect(replaceWorkSubmission(scope, attempt.conversation, attempt, receipt)).toEqual([receipt])
     expect(() => replaceWorkSubmission(scope, attempt.conversation, attempt, undefined)).toThrow("This request changed")
     expect(readWorkSubmissions(scope)).toEqual([receipt])
-  } finally {
-    if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor)
-    else Reflect.deleteProperty(globalThis, "sessionStorage")
-  }
+  })
 })
 
 test("failed turns render admission next-step guidance in Work", () => {

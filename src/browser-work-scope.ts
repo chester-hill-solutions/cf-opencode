@@ -1,10 +1,11 @@
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
+import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
 import { KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
-import { agentKeyPrefix, parseConversationKey, validAgentRef, type AgentRef } from "./tenancy"
+import { agentKeyPrefix, parseConversationKey, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { branchReference, parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { settingsDo } from "./worker-routes"
@@ -27,16 +28,6 @@ const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
 
 function denied(): Response { return Response.json({ error: "workspace access denied" }, { status: 403, headers: noStore }) }
 function unavailable(): Response { return Response.json({ error: "workspace scope is unavailable" }, { status: 503, headers: noStore }) }
-
-async function verifiedAgent(env: Env, actor: BrowserActor): Promise<AgentRef | undefined> {
-  const agent = actor.binding ?? undefined
-  if (!validAgentRef(agent) || !env.TENANCY) return undefined
-  const row = await env.TENANCY.prepare(`SELECT a.id FROM agents a JOIN tenants t ON a.tenant_id = t.id
-    JOIN "user" u ON t.owner_user_id = u.id
-    WHERE t.id = ?1 AND a.id = ?2 AND u.id = ?3 AND u.email_verified = 1`)
-    .bind(agent.tenantID, agent.agentID, actor.userID).first<{ id: string }>()
-  return row ? { tenantID: agent.tenantID, agentID: agent.agentID } : undefined
-}
 
 function isAgentKey(key: string, agent: AgentRef): boolean {
   const parsed = parseConversationKey(key)
@@ -114,34 +105,39 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef): P
   return saveWithLiveModel(env, agent, settings, value)
 }
 
-function sessionMismatch(request: Request, path: string, id: string) {
-  const session = request.headers.get("x-aboiteau-session-id")
-  return path.startsWith("/api/agent/") && session !== null && session !== id
-}
-
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | undefined> {
   if (actor.kind === "bearer") return undefined
   const operation = `${request.method} ${url.pathname}`
   try {
-    if (sessionMismatch(request, url.pathname, actor.sessionID)) {
-      return Response.json({ error: "Sign in again before changing settings." }, { status: 401, headers: { "cache-control": "private, no-store" } })
-    }
+    const selection = await activeBrowserAgent(request, env, actor)
+    if (selection instanceof Response) return selection
     if (operation === "GET /api/models") return undefined
-    const agent = await verifiedAgent(env, actor)
+    const { active: agent, agentScope } = selection
     if (!agent) return denied()
-    return scopedAction({ request, env, url, actor, agent, operation })
+    return scopedAction({ request, env, url, actor, agent, operation, agentScope })
   } catch { return unavailable() }
 }
 
-function scopedAction({ request, env, url, actor, agent, operation }: {
-  request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string
+function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
+  request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
 }) {
   if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
-    return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID])).catch(unavailable)
+    return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope])).catch(unavailable)
   }
   if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
   if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
-  return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()
+  return authorizedWork(request, url, actor, agent)
+}
+
+function authorizedWork(request: Request, url: URL, actor: BrowserActor, agent: AgentRef) {
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (!scopedConversation(request, parts, agent)) return denied()
+  // A long-lived stream would outlive the access grant. Require a separately
+  // authorized snapshot for every shared-agent reply update.
+  if (parts[3] === "events" && actor.binding?.tenantID !== agent.tenantID) {
+    return new Response(null, { status: 204, headers: noStore })
+  }
+  return undefined
 }

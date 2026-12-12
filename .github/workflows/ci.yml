@@ -53,6 +53,7 @@ jobs:
           bunx --no-install playwright install chromium
           mkdir -p "$WORK_REVIEW_SCREENSHOTS"
           bun scripts/smoke-agent-preferences.ts
+          bun scripts/smoke-agent-switch.ts
           bun scripts/smoke-work-branch.ts
           bun scripts/smoke-work-publish.ts
           bun scripts/smoke-work-setup-evidence.ts

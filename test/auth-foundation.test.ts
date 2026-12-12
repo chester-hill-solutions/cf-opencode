@@ -1,3 +1,4 @@
+import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
 import { ProviderFixture } from "./helpers/agent-providers"
 import { providerAccountKey } from "../src/agent-provider-store"
@@ -786,4 +787,11 @@ describe("AUTH-1 foundation", () => {
     const slack = await authRoute(new Request(`${ORIGIN}/api/auth/slack/callback`), authEnv())
     expect(slack?.status).toBe(501)
   })
+})
+
+it("changes only the selected session, fences stale tabs and resumes personal access after revocation", async () => {
+  const user = await signUp("agent-switch@test.invalid")
+  const { tenantID, agentID } = await provisionTenant(user.userID, null)
+  await ensureSessionBinding(authEnv(), { id: user.sessionID, userId: user.userID })
+  await exerciseSwitch(authEnv(), user, await signIn(user.email), { tenantID, agentID })
 })

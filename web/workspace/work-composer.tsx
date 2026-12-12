@@ -2,6 +2,8 @@ import { useRef, useState, type FormEvent, type Ref } from "react"
 import { Button, FieldError } from "@aboiteau/ui"
 import type { WorkOrderDetails } from "../../src/work-order"
 import { ApiError } from "../shared/api"
+import { scopeKey, trackWrite } from "../shared/agent-scope"
+import { sessionSnapshot } from "../shared/session"
 import { errorMessage, submitWork } from "./work-data"
 import { normalizeWorkRequest, WorkRequestFields, type WorkRequestDraft } from "./work-order-fields"
 import {
@@ -17,6 +19,11 @@ interface ComposerProps {
   bindingSaving: boolean
   onSubmissions(entries: WorkSubmission[]): void
   onAccepted(turnID: string): void
+}
+
+function activeScope() {
+  const current = sessionSnapshot()
+  return current.status === "signed-in" ? scopeKey(current.session) : null
 }
 
 async function prepareSubmission(
@@ -133,9 +140,15 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
     setNotice("")
     setError("")
     try {
-      const attempt = await prepareSubmission(conversation, submission, request, asNew)
-      save(submission, attempt)
-      await dispatch(request, attempt, !asNew && submission?.kind === "pending")
+      // Fingerprinting is asynchronous. A different tab may change the session
+      // before the actual write has captured its expected agent and session.
+      await trackWrite(async () => {
+        const expected = activeScope()
+        const attempt = await prepareSubmission(conversation, submission, request, asNew)
+        if (!token && (!expected || expected !== activeScope())) throw new Error("Your workspace changed. Check your agent before sending.")
+        save(submission, attempt)
+        await dispatch(request, attempt, !asNew && submission?.kind === "pending")
+      })
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
