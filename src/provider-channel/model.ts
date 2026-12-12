@@ -48,9 +48,9 @@ function decode(value: unknown, secret: string): Result {
 }
 
 /** Exactly one fixed-destination request, never a container or a global credential. */
-export async function infer(env: Env, agent: AgentRef, id: string, input: Record<string, unknown>): Promise<Result> {
+export async function infer(env: Env, agent: AgentRef & { revision?: number }, id: string, input: Record<string, unknown>): Promise<Result> {
   const signal = AbortSignal.timeout(60_000)
-  const key = await openAIKey(env, agent)
+  const key = await openAIKey(env, agent, agent.revision)
   if (!key || signal.aborted) return { outcome: "rejected" }
   const { scope, token } = await createProviderProxyGrant(id, MODEL)
   const request = new Request("http://" + PROVIDER_PROXY_HOST + PROVIDER_PROXY_PATH, {

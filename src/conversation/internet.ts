@@ -1,3 +1,6 @@
+import { sha256Hex } from "../control-auth"
+import { isBrokerTurn } from "../provider-channel/broker"
+import { PROVIDER_PROXY_HOST } from "../provider-egress"
 import { isProviderAccount } from "../agent-provider-store"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"
 import type { HarnessSettings } from "../settings"
@@ -37,12 +40,41 @@ async function installFilter(ctx: Pick<DurableObjectState, "exports">, container
   await container.interceptOutboundHttps("*", interceptor)
 }
 
+const brokerLabel = "provider-broker"
+
+async function installBroker(ctx: Pick<DurableObjectState, "exports">, container: Container,
+  options: ContainerStartupOptions, scope: { key: string; policies: InternetPolicy[]; hosted: boolean }): Promise<ContainerStartupOptions> {
+  const { key, policies, hosted } = scope
+  checkSupport(container, hosted)
+  const token = options.env?.CONTROL_TOKEN
+  const handler: ((input: { props: { key: string } }) => Fetcher) | undefined = Reflect.get(ctx.exports, "BrokerEgress")
+  if (!token || policies.length || typeof handler !== "function" || !container.interceptOutboundHttp) {
+    throw new Error("Native provider isolation unavailable")
+  }
+  await container.interceptOutboundHttp(PROVIDER_PROXY_HOST, handler({ props: { key } }))
+  return { ...options, env: { CONTROL_TOKEN: token }, enableInternet: false,
+    labels: { ...options.labels, [brokerLabel]: await sha256Hex(key) } }
+}
+
+async function verifyBroker(key: string, settings: HarnessSettings, platform: Platform) {
+  const container = platform.container()
+  checkSupport(container, platform.transportEnabled())
+  if (internetPolicy(settings).length) throw new Error("Workspace Internet policy changed")
+  if (container?.running && (await container.inspect())?.labels?.[brokerLabel] !== await sha256Hex(key)) {
+    throw new Error("Running provider isolation unavailable")
+  }
+  return false
+}
+
 /** Called for every native start, including boot from a filesystem snapshot. */
 export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exports">, container: Container,
   workspace: Workspace, options: ContainerStartupOptions): Promise<ContainerStartupOptions> {
   const agent = workspaceAgent(workspace.key)
   if (!agent) return options
   const policies = internetPolicy(await workspace.settings())
+  if (workspace.key && isBrokerTurn(workspace.key)) {
+    return installBroker(ctx, container, options, { key: workspace.key, policies, hosted: workspace.platform.transportEnabled() })
+  }
   if (!policies.length) return options
   checkSupport(container, workspace.platform.transportEnabled())
   const hash = await policyHash(policies)
@@ -63,6 +95,7 @@ async function runningPolicyChanged(container: Binding | undefined, policies: In
 
 /** Cloudflare applies enableInternet at boot. Never infer the running policy from settings alone. */
 export function internetChanged(key: string, settings: HarnessSettings, platform: Platform) {
+  if (isBrokerTurn(key)) return verifyBroker(key, settings, platform)
   if (!workspaceAgent(key)) return false
   return runningPolicyChanged(platform.container(), internetPolicy(settings), platform.transportEnabled())
 }

@@ -168,7 +168,7 @@ export class Conversation extends DurableObject<Env> {
       available: () => this.runtimeAccess.warm,
     }, verifyInternet)
     this.usage = new ConversationUsage({
-      conversationID: ctx.id.toString(),
+      conversationID: ctx.id.toString(), key: () => this.key,
       store: this.store,
       settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) },
       withClient: this.host.use,

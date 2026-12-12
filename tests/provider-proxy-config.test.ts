@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "../runtime/opencode/node_modules/effect/dist/index.js"
 import * as OpenCodeConfig from "../runtime/opencode/node_modules/@opencode/schema/dist/config.js"
-import { providerProxyConfig } from "../src/provider-proxy-config"
+import { ai } from "../runtime/opencode/node_modules/@opencode/ai/dist/index.js"
+import * as chat from "../runtime/opencode/node_modules/@opencode/ai/dist/providers/openai-compatible.js"
+import { authorizeProviderRequest, createProviderProxyGrant } from "../src/provider-egress"
+import { channelModel } from "../src/provider-channel/types"
+import { normalizeProviderRequest, serializeProviderReply } from "../src/provider-channel/protocol"
+import { brokerConfig, providerProxyConfig } from "../src/provider-proxy-config"
 
 const token = `prx_${"a".repeat(64)}`
 
@@ -42,4 +47,31 @@ describe("providerProxyConfig", () => {
       expect(() => providerProxyConfig("model-1", badToken)).toThrow("invalid provider proxy token")
     }
   })
+})
+
+test("routes the installed OpenCode client through the exact isolated model, token and schema", async () => {
+  const grant = await createProviderProxyGrant("private-job", channelModel)
+  const alias = "aboiteau-proxy/" + channelModel
+  const config = brokerConfig(alias, grant.token)
+  expect(() => Schema.decodeUnknownSync(OpenCodeConfig.Info)(config)).not.toThrow()
+  expect(() => brokerConfig("openai/" + channelModel, grant.token)).toThrow()
+  expect(() => brokerConfig(alias, "synthetic-vault-marker")).toThrow()
+  expect(brokerConfig("other/model")).toBeUndefined()
+  const settings = config?.providers["aboiteau-proxy"]?.settings
+  if (!settings) throw new Error("missing proxy settings")
+  const model = chat.configure(settings).model(channelModel)
+  async function transport(url: string | Request | URL, init?: RequestInit) {
+    const body = await authorizeProviderRequest(new Request(url, init), grant.scope)
+    if (body instanceof Response) throw new Error(await body.text())
+    const input = normalizeProviderRequest("chat", body, { mode: "model", alias: channelModel })
+    if (input instanceof Response) throw new Error(await input.text())
+    expect(input.upstream).toMatchObject({ model: channelModel, store: false, n: 1 })
+    return serializeProviderReply({
+      kind: "chat", id: "chatcmpl-fixture", created: 1, alias: channelModel,
+      status: "completed", store: false, background: false, includeUsage: true,
+      result: { content: "Fixture", finishReason: "stop", usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } },
+    }, input.stream)
+  }
+  const response = await ai.generate({ model, prompt: "Test", fetch: Object.assign(transport, { preconnect() {} }) })
+  expect(response.text).toBe("Fixture")
 })

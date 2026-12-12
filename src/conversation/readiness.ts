@@ -1,3 +1,4 @@
+import { brokerAccess, brokerModel, eligibleBroker, isBrokerTurn } from "../provider-channel/broker"
 import { makeClient, portFetch, type ContainerPort } from "../opencode"
 import type { CredentialEntry } from "@opencode/client"
 import type { Env } from "../env"
@@ -50,7 +51,7 @@ function missingEventPersistence(
 type RuntimeContainer = NonNullable<DurableObjectState["container"]>
 type OpenCodeClient = ReturnType<typeof makeClient>
 type ReadinessEnv = Partial<Pick<Env, "SETTINGS">> & Pick<Env,
-  "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
+  "PROVIDER_CHANNEL_MODES" | "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
   "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY" | "TENANCY_MODE">
 
 export interface ConversationReadinessOptions {
@@ -191,13 +192,38 @@ export class ConversationReadiness {
   }
 
   private async providerSettings(key: string) {
+    if (isBrokerTurn(key)) return this.isolatedSettings(key)
     const account = isProviderAccount(key)
     const agent = parseConversationKey(key)
     const defaults = await this.renewAccount(key, await this.options.configuration.settings())
     const settings = account ? { ...defaults, workspaceRepo: "", version: 1 } : defaults
     const providerSyncAt = agent ? settings.onboarding.providerRevision : settings.onboarding.opencodeConnectedAt
     if ((account || (agent && providerSyncAt)) && this.options.env().CONTAINER_URL) throw new Error("agent providers need an isolated container")
-    return { account, settings, providerSyncAt }
+    return { skipCredentials: account, settings, providerSyncAt, brokerToken: undefined }
+  }
+
+  private async isolatedSettings(key: string) {
+    const env = this.options.env()
+    const settings = await this.options.configuration.settings()
+    if (!eligibleBroker(env, settings) || this.options.platform.transportEnabled()) throw new Error("Unsupported provider isolation")
+    const proof = await brokerAccess(env, key)
+    if (proof.revision !== settings.onboarding.providerRevision) throw new Error("Provider configuration changed")
+    return { skipCredentials: true, settings: { ...settings, model: brokerModel }, providerSyncAt: undefined, brokerToken: proof.token }
+  }
+
+  private async checkConfiguration(configured: Response, brokerToken: string | undefined, bound: boolean) {
+    if (!configured.ok) {
+      if (bound) throw await repositoryConflictFrom(configured)
+      await configured.body?.cancel().catch(() => {})
+      throw new Error("container configuration was refused")
+    }
+    if (brokerToken && (await configured.json<{ broker?: string }>()).broker !== "v1") {
+      throw new Error("Container image does not support isolated credentials")
+    }
+  }
+
+  private checkIsolation(token: string | undefined, conflict: unknown) {
+    if (token && conflict) throw new Error("Isolated jobs require a fresh workspace")
   }
 
   private async syncProviders(opencode: OpenCodeClient, key: string, providerSyncAt: number) {
@@ -255,7 +281,8 @@ export class ConversationReadiness {
     const key = this.options.identity.key()
     if (!key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
     const { container, upgradePending } = await this.prepareContainer()
-    const [{ account, settings, providerSyncAt }, state] = await Promise.all([this.providerSettings(key), this.options.store.get()])
+    const [{ skipCredentials, settings, providerSyncAt, brokerToken }, state] = await Promise.all([this.providerSettings(key), this.options.store.get()])
+    this.checkIsolation(brokerToken, state.workspaceRepository ?? upgradePending)
     const repositoryConflict = () => {
       this.options.runtime.pauseServer()
       return new WorkspaceRepositoryConflictError()
@@ -269,7 +296,7 @@ export class ConversationReadiness {
     }
 
     const { versionChanged, busy } = await this.changes(key, settings, state, Boolean(upgradePending))
-    const providerSyncEligible = Boolean(providerSyncAt && key !== ONBOARDING_KEY && !account)
+    const providerSyncEligible = Boolean(providerSyncAt && key !== ONBOARDING_KEY && !skipCredentials)
     if (!providerSyncEligible) this.providerSyncAt = undefined
     const providerSyncNeeded = providerSyncEligible && this.providerSyncAt !== providerSyncAt
     let deferSettingsRestart = false
@@ -318,6 +345,7 @@ export class ConversationReadiness {
       const checkpoint = upgradePending
         ? await this.options.upgrade.checkpoint(upgradePending)
         : await this.options.checkpoints.latest()
+      this.checkIsolation(brokerToken, checkpoint)
       if (checkpoint) {
         const source = await this.options.checkpoints.source.restorable().catch((error: unknown) => this.blockSourceRestore("unavailable", { code: error instanceof SourceCheckpointReadError ? error.code : "checkpoint_unavailable" }))
         const workspaceQuery = workspaceRestoreQuery(checkpoint, source !== null)
@@ -347,7 +375,7 @@ export class ConversationReadiness {
           })
         }
         await this.options.store.patch({ checkpointFingerprint: undefined, checkpointStateFingerprint: undefined })
-      } else if (!upgradePending && !account) {
+      } else if (!upgradePending && !skipCredentials) {
         // A fresh conversation inherits the account provider credentials. A
         // namespaced agent never falls back to the legacy global account seed.
         const env = this.options.env()
@@ -371,22 +399,18 @@ export class ConversationReadiness {
       // control server's Git runner, and the general default clone does the same.
       // It is never written into the checkout or handed to the agent's shell, so
       // repository-controlled code cannot read it.
-      const githubToken = account ? undefined : await this.options.configuration.githubToken()
+      const githubToken = skipCredentials ? undefined : await this.options.configuration.githubToken()
       const { workspaceRepo: _defaultRepo, workspaceBranch: _defaultBranch, ...boundSettings } = settings
       // Restore/re-observation can need the trusted binding even while accepted
       // work is unresolved. Do not change its live model/permission configuration.
       const bindingOnly = repository && (busy || upgradePending)
       const configured = await control.fetch("http://container/configure", {
         method: "POST",
-        body: JSON.stringify({ ...(bindingOnly ? {} : repository ? boundSettings : settings), ...(githubToken ? { githubToken } : {}),
+        body: JSON.stringify({ brokerToken, ...(bindingOnly ? {} : repository ? boundSettings : settings), ...(githubToken ? { githubToken } : {}),
           ...(repository ? { workspaceRepository: repository } : {}) }),
         signal: AbortSignal.timeout(10_000),
       })
-      if (!configured.ok) {
-        if (repository) throw await repositoryConflictFrom(configured)
-        await configured.body?.cancel().catch(() => {})
-        throw new Error("container configuration was refused")
-      }
+      await this.checkConfiguration(configured, brokerToken, Boolean(repository))
     }
 
     const startedAt = Date.now()

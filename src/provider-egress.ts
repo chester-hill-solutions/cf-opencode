@@ -113,14 +113,7 @@ function authorizedToken(header: string | null): string | undefined {
   return token
 }
 
-/** Validate a conversation-scoped grant, then proxy one fixed OpenAI request. */
-export async function proxyProviderRequest(
-  request: Request,
-  scope: ProviderProxyScope,
-  ports: ProviderProxyPorts,
-): Promise<Response> {
-  const now = ports.now?.() ?? Date.now()
-  if (!validScope(scope, now)) return jsonError(403, "provider proxy grant expired or invalid")
+async function checkEnvelope(request: Request, scope: ProviderProxyScope) {
   if (!exactProxyURL(request)) return jsonError(404, "provider proxy endpoint not found")
   if (request.method !== "POST") return jsonError(405, "method not allowed")
 
@@ -133,7 +126,10 @@ export async function proxyProviderRequest(
   if (!token || !constantTimeEqual(await sha256Hex(token), scope.tokenSHA256)) {
     return jsonError(401, "invalid provider proxy authorization")
   }
+  return undefined
+}
 
+async function checkPayload(request: Request, scope: ProviderProxyScope) {
   const body = await readBoundedBody(request)
   if (body instanceof Response) return body
   let parsed: unknown
@@ -152,10 +148,35 @@ export async function proxyProviderRequest(
   if (payload.stream !== undefined && typeof payload.stream !== "boolean") {
     return jsonError(400, "stream must be a boolean")
   }
+  return payload
+}
+
+/** Validate the scoped transport before either fixed provider path can run. */
+export async function authorizeProviderRequest(
+  request: Request,
+  scope: ProviderProxyScope,
+  ports: Pick<ProviderProxyPorts, "now"> = {},
+): Promise<Response | Record<string, unknown>> {
+  const now = ports.now?.() ?? Date.now()
+  if (!validScope(scope, now)) return jsonError(403, "provider proxy grant expired or invalid")
+  const error = await checkEnvelope(request, scope)
+  if (error) return error
+  const payload = await checkPayload(request, scope)
+  if (payload instanceof Response) return payload
   if (!validScope(scope, ports.now?.() ?? Date.now())) {
     return jsonError(403, "provider proxy grant expired or invalid")
   }
 
+  return payload
+}
+
+export async function proxyProviderRequest(
+  request: Request,
+  scope: ProviderProxyScope,
+  ports: ProviderProxyPorts,
+): Promise<Response> {
+  const payload = await authorizeProviderRequest(request, scope, ports)
+  if (payload instanceof Response) return payload
   let credential: string | undefined
   try {
     credential = await ports.credential()

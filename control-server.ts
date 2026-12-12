@@ -13,7 +13,7 @@
  * Trust split: this process runs as root; only creation of synthetic empty
  * Workspace infrastructure runs as root. Stow serving, OpenCode and every
  * operation that touches user files run as `agent`. Harness state lives outside the
- * agent's workspace, so a repo can never overwrite config or credentials.
+ * checkout. Trusted mode still shares the agent UID with repository tools.
  *
  *   GET  /health      liveness
  *   GET  /status      { initialized, running, s3, stateCheckpoint }
@@ -33,6 +33,7 @@
  */
 
 import { spawn } from "bun"
+import { brokerConfig } from "./src/provider-proxy-config"
 import { createHash, randomBytes } from "node:crypto"
 import {
   constants,
@@ -956,16 +957,28 @@ function opencodeFeedbackEnvironment(source: Record<string, string | undefined>)
   return { HARNESS_FEEDBACK_ORIGIN, HARNESS_FEEDBACK_REPORT_TOKEN }
 }
 
-function writeOpencodeConfig(model?: string, permissions?: PermissionLists) {
+type ContainerConfiguration = {
+  workspaceRepo?: string
+  workspaceBranch?: string
+  model?: string
+  brokerToken?: string
+  permissions?: PermissionLists
+  githubToken?: string
+  workspaceRepository?: unknown
+}
+
+function writeOpencodeConfig(model?: string, permissions?: PermissionLists, brokerToken?: string) {
   const dir = `${process.env.XDG_CONFIG_HOME ?? `${STATE_ROOT}/config`}/opencode`
   mkdirSync(dir, { recursive: true })
   const config = {
     $schema: "https://opencode.ai/config.json",
     ...(model ? { model } : {}),
+    ...brokerConfig(model, brokerToken),
     permissions: buildPermissionRules(permissions, WORKSPACE, STATE_ROOT),
   }
   writeFileSync(`${dir}/opencode.json`, JSON.stringify(config, null, 2))
   fixStatePermissions()
+  return brokerToken ? "v1" : undefined
 }
 
 /** Paths under the state root, depth-first and sorted, excluding hot scratch. */
@@ -1644,14 +1657,8 @@ if (import.meta.main) Bun.serve({
 
     if (url.pathname === "/configure" && request.method === "POST") {
       return enqueueLifecycle(async () => {
-      const settings = (await request.json()) as {
-        workspaceRepo?: string
-        workspaceBranch?: string
-        model?: string
-        permissions?: PermissionLists
-        githubToken?: string
-        workspaceRepository?: unknown
-      }
+      const settings = (await request.json()) as ContainerConfiguration
+      let broker: string | undefined
       try {
         const binding = settings.workspaceRepository === undefined ? repositoryHost.selection() : parseWorkspaceRepositoryBinding(settings.workspaceRepository)
         if (binding && ((settings.workspaceRepo !== undefined && settings.workspaceRepo !== binding.repository) || (settings.workspaceBranch !== undefined && settings.workspaceBranch !== binding.baseBranch))) throw new WorkspaceRepositoryConflictError()
@@ -1665,13 +1672,13 @@ if (import.meta.main) Bun.serve({
         if (typeof settings.githubToken === "string") githubToken = settings.githubToken
         // Reattaching trusted binding metadata while observing busy work must
         // not rewrite its effective model or permissions.
-        if (settings.workspaceRepository === undefined || Object.hasOwn(settings, "model") || Object.hasOwn(settings, "permissions")) writeOpencodeConfig(settings.model, settings.permissions)
+        if (settings.workspaceRepository === undefined || Object.hasOwn(settings, "model") || Object.hasOwn(settings, "permissions")) broker = writeOpencodeConfig(settings.model, settings.permissions, settings.brokerToken)
       } catch (error) {
         if (error instanceof WorkspaceRepositoryConflictError) return Response.json({ error: error.message, code: error.code }, { status: 409 })
         if (error instanceof WorkspaceRepositoryValidationError) return Response.json({ error: error.message, code: error.code }, { status: 400 })
         return Response.json({ error: "Workspace repository configuration failed.", code: "WORKSPACE_REPOSITORY_CONFLICT" }, { status: 409 })
       }
-      return Response.json({ ok: true })
+      return Response.json({ ok: true, broker })
       })
     }
 

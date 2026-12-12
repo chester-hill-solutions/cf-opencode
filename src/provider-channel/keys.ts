@@ -25,15 +25,16 @@ const denied = () => json({ error: "Workspace owner required." }, 403)
 const unauthorized = () => providerError(401, "invalid_api_key", "A current provider key is required.")
 
 type Key = ProviderTarget & {
-  id: string; name: string; createdAt: number; expiresAt: number; dailyRequests: number
+  brokered?: boolean; id: string; name: string; createdAt: number; expiresAt: number; dailyRequests: number
   hash: string; owner: string; window: number; admissions: string[]
 }
 type Ring = { revision: string; keys: Key[] }
 export type ProviderProof = { agent: AgentRef; hash: string }
 export type ProviderGrant = ProviderProof & ProviderTarget & { id: string; createdAt: number }
 
-export async function openAIKey(env: Env, agent: AgentRef) {
+export async function openAIKey(env: Env, agent: AgentRef, revision?: number) {
   const snapshot = await new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(agent)), agent, env.VAULT_MASTER_KEY).load()
+  if (revision !== undefined && snapshot.revision !== revision) return
   if (!snapshot.managed.includes("openai")) return
   const active = snapshot.credentials.filter(entry => entry.integrationID === "openai" && entry.active)
   const value = active.length === 1 && active[0]?.value
@@ -45,7 +46,8 @@ function aliases(owner: string) {
 }
 
 export function enabledModes({ PROVIDER_CHANNEL_MODES: value }: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
-  return { model: value === "both" || value === "model", agent: value === "both" || value === "agent" }
+  const both = value === "both" || value === "brokered-both"
+  return { model: both || value === "model", agent: both || value === "agent" || value === "brokered-agent" }
 }
 
 function list(ring: Ring, owner: string, body: Management, secret?: string) {
@@ -56,7 +58,7 @@ function list(ring: Ring, owner: string, body: Management, secret?: string) {
   return json({ revision: ring.revision, keys, aliases: aliases(owner), modelAvailable: body.modelAvailable, enabled: body.enabled, ...(secret ? { secret } : {}) })
 }
 
-type Management = { enabled: ReturnType<typeof enabledModes>; userID: string; modelAvailable: boolean; input?: unknown }
+type Management = { brokered?: boolean; enabled: ReturnType<typeof enabledModes>; userID: string; modelAvailable: boolean; input?: unknown }
 
 async function mutate(request: Request, ring: Ring, scope: { owner: string; agent: AgentRef }, body: Management) {
   if (request.method === "DELETE") {
@@ -78,9 +80,10 @@ async function issue(request: Request, ring: Ring, {owner, agent}: {owner: strin
   if (!body.enabled[mode]) return json({ error: "This capability is disabled." }, 403)
   if (mode === "model" && !body.modelAvailable) return json({ error: "Connect an OpenAI API key first." }, 400)
   if (ring.keys.length >= 10) return json({ error: "Revoke a key before creating another." }, 400)
-  const secret = ["sk-aboiteau", agent.tenantID, agent.agentID, bytesToHex(crypto.getRandomValues(new Uint8Array(32)))].join(".")
+  const brokered = isolatedKey(mode, body.brokered)
+  const secret = [brokered ? "sk-aboiteau-isolated" : "sk-aboiteau", agent.tenantID, agent.agentID, bytesToHex(crypto.getRandomValues(new Uint8Array(32)))].join(".")
   const createdAt = Date.now()
-  ring.keys.push({ id: crypto.randomUUID(), alias: aliases(owner)[mode], owner, name, mode, createdAt, dailyRequests,
+  ring.keys.push({ brokered, id: crypto.randomUUID(), alias: aliases(owner)[mode], owner, name, mode, createdAt, dailyRequests,
     hash: await sha256Hex(secret), expiresAt: createdAt + expiresDays * day, window: Math.floor(createdAt / day), admissions: [] })
   return { secret }
 }
@@ -102,6 +105,7 @@ export async function providerKeyStore(request: Request, ctx: DurableObjectState
   if (request.url === base + "check") return authorize(request, ctx, ring, env)
   const body = await request.json<Management>()
   body.enabled = enabledModes(env)
+  body.brokered = brokerEnabled(env)
   if (!owner || body.userID !== owner.userID) return denied()
   if (request.url === base + "list") return list(ring, owner.hash, body)
   const result = await mutate(request, ring, { owner: owner.hash, agent }, body)
@@ -111,10 +115,22 @@ export async function providerKeyStore(request: Request, ctx: DurableObjectState
   return list(ring, owner.hash, body, result.secret)
 }
 
+export function brokerEnabled(env: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
+  return env.PROVIDER_CHANNEL_MODES === "brokered-agent" || env.PROVIDER_CHANNEL_MODES === "brokered-both"
+}
+
+function isolatedKey(mode: string, enabled?: boolean) {
+  return mode === "agent" && Boolean(enabled)
+}
+
+function usable(env: Env, key?: Key): key is Key {
+  return Boolean(key && enabledModes(env)[key.mode] && Boolean(key.brokered) === isolatedKey(key.mode, brokerEnabled(env)))
+}
+
 async function authorize(request: Request, ctx: DurableObjectState, ring: Ring, env: Env) {
   const { hash, admission } = await request.json<{ hash: string; admission?: string }>()
   const key = ring.keys.find(item => constantTimeEqual(item.hash, hash))
-  if (!key || !enabledModes(env)[key.mode]) return unauthorized()
+  if (!usable(env, key)) return unauthorized()
   if (admission) {
     const window = Math.floor(Date.now() / day)
     if (key.window < window) { key.window = window; key.admissions = [] }
@@ -151,7 +167,7 @@ export async function checkGrant(env: Env, { agent, hash }: ProviderProof, admis
 }
 
 export async function authenticateProvider(env: Env, request: Request) {
-  const match = /^Bearer (sk-aboiteau\.([\w-]{1,64})\.([\w-]{1,64})\.[a-f0-9]{64})$/i.exec(request.headers.get("authorization") ?? "")
+  const match = /^Bearer (sk-aboiteau(?:-isolated)?\.([\w-]{1,64})\.([\w-]{1,64})\.[a-f0-9]{64})$/i.exec(request.headers.get("authorization") ?? "")
   if (!match?.[1] || !match[2] || !match[3]) return unauthorized()
   const agent = { tenantID: match[2], agentID: match[3] }
   return validAgentRef(agent) ? checkGrant(env, { agent, hash: await sha256Hex(match[1]) }) : unauthorized()
