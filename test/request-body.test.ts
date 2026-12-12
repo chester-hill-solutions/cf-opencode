@@ -20,6 +20,20 @@ describe("edge request body limits", () => {
     }
   })
 
+  it("bounds provider inputs before authentication with OpenAI-shaped errors", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(65_536))
+        controller.enqueue(Uint8Array.of(32))
+        controller.close()
+      },
+    })
+    const result = await request("/v1/responses", body)
+    expect(result.status).toBe(413)
+    expect(await result.json()).toMatchObject({ error: { code: "request_too_large", type: "invalid_request_error" } })
+    expect((await request("/api/agent/provider-keys", new Uint8Array(4097))).status).toBe(413)
+  })
+
   it("retains tighter limits on credential, session and settings routes", async () => {
     expect((await request("/api/agent/preferences", new Uint8Array(512 * 1024 + 1), "PUT")).status).toBe(413)
     expect((await request("/api/agent/integrations/x/connect/key", new Uint8Array(12_289))).status).toBe(413)

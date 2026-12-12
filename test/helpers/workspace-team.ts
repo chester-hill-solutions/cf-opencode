@@ -43,6 +43,7 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect(shared.binding).toEqual(owner.target)
   expect((await invitee.call(shared, "/api/conversations")).ok).toBe(true)
   expect((await invitee.call(shared, "/api/agent/preferences")).status).toBe(403)
+  expect((await invitee.call(shared, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(shared, send, issue)).status).toBe(403)
   expect((await invitee.call(personal, people)).status).toBe(409)
   const manage = async (role?: string) => host.call(own, people, {
@@ -53,6 +54,10 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(shared, select, owner.target)).status).toBe(200)
   const admin = await invitee.read()
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(200)
+  expect((await invitee.call(admin, "/api/agent/provider-keys")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/agent/provider-keys", {
+    expectedRevision: "initial", mode: "agent", dailyRequests: 1, expiresDays: 1, name: "Shared",
+  })).status).toBe(403)
   const directoryState = await directory()
   const adminInvite = { email: "colleague@example.invalid", expectedRevision: directoryState.revision }
   expect((await invitee.call(admin, send, { ...adminInvite, role: "admin" })).status).toBe(403)

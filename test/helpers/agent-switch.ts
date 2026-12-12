@@ -63,12 +63,15 @@ export async function exerciseSwitch(env: Env, user: Login, second: Login, home:
   const { read, call, admin } = browser(env, user)
   const initial = await read()
   expect(initial.agents).toHaveLength(1)
+  await verifyProviderScope(call, initial)
   const receipt = await share(env.TENANCY as D1Database, user, home, admin)
   expect((await read()).agents).toHaveLength(2)
   expect((await call({ ...initial, csrfToken: "" }, switchPath, DEFAULT_AGENT)).status).toBe(403)
   expect((await call(initial, switchPath, DEFAULT_AGENT)).status).toBe(200)
   const team = await read()
   expect(team.binding).toMatchObject(DEFAULT_AGENT)
+  expect((await call(initial, "/api/agent/provider-keys")).status).toBe(409)
+  expect((await call(team, "/api/agent/provider-keys")).status).toBe(403)
   expect(team.csrfToken).not.toBe(initial.csrfToken)
   expect((await call(initial, AGENT_PREFERENCES_PATH)).status).toBe(409)
   expect((await call(initial, switchPath, home)).status).toBe(409)
@@ -90,6 +93,22 @@ export async function exerciseSwitch(env: Env, user: Login, second: Login, home:
   expect((await call(team, switchPath, home)).status).toBe(200)
   expect((await read()).binding).toMatchObject(home)
   expect((await call(initial, AGENT_PREFERENCES_PATH)).status).toBe(409)
+}
+
+
+async function verifyProviderScope(call: ReturnType<typeof browser>["call"], view: View) {
+  const path = "/api/agent/provider-keys"
+  const list = await (await call(view, path)).json<{ revision: string }>()
+  expect(list.revision).toBe("initial")
+  const draft = { name: "Private client", expiresDays: 1, dailyRequests: 1, mode: "agent", expectedRevision: list.revision }
+  expect((await call({ ...view, csrfToken: "" }, path, draft)).status).toBe(403)
+  const issued = await call(view, path, draft)
+  expect(issued.status).toBe(200)
+  expect(issued.headers.get("cache-control")).toContain("no-store")
+  const { secret, keys, revision } = await issued.json<{ secret: string; keys: { id: string }[]; revision: string }>()
+  expect(secret).toMatch(/^sk-aboiteau\./)
+  expect(await (await call(view, path)).text()).not.toContain(secret)
+  expect((await call(view, path, { id: keys[0]?.id, expectedRevision: revision }, "DELETE")).status).toBe(200)
 }
 
 async function verifyManagement(call: ReturnType<typeof browser>["call"], team: View, initial: View, home: AgentRef) {

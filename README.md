@@ -176,6 +176,8 @@ for verification and rollout status.
 
 ## HTTP/SSE API
 
+For an external coding client, see [OpenAI-compatible client access](docs/provider-channel.md). It uses a dedicated per-agent key and is disabled by default.
+
 These examples use the deployment operator's `API_TOKEN`. Keep that token
 private. Set `CF_OPENCODE_URL` to your deployment origin without a trailing
 slash. Use an unused conversation key for each independent task. The first

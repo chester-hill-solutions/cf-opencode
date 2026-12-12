@@ -1,3 +1,4 @@
+import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
@@ -77,12 +78,7 @@ export class Settings extends DurableObject<Env> {
     return new WorkspaceCredentialVault(this.env, this.ctx).remember(owner, workspace, key, verifiedAt)
   }
 
-  /**
-   * Serializes request handling. Several routes read the settings record,
-   * validate it, and write it back; without a queue two concurrent saves can
-   * both write the same version and one update is lost. Serializing the whole
-   * fetch also makes lease acquisition and OAuth-state consumption atomic.
-   */
+  /** Serialize read-modify-write routes, including key edits, leases and OAuth consumption. */
   private tail: Promise<unknown> = Promise.resolve()
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -98,13 +94,13 @@ export class Settings extends DurableObject<Env> {
       this.tail = run.then(() => undefined, () => undefined)
       return run
     }
-    const run = this.tail.then(() => this.handle(request))
+    const run = this.tail.then(() => providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }
 
   override async alarm(): Promise<void> {
-    await drainSlackIntake(this.ctx.storage, this.env)
+    if (!await providerAlarm(this.ctx.storage, this.env)) await drainSlackIntake(this.ctx.storage, this.env)
   }
 
   private async handle(request: Request): Promise<Response> {

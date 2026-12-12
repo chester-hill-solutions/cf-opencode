@@ -1,0 +1,148 @@
+.openai-channel,
+.channel-key-form,
+.channel-secret,
+.channel-warning,
+.channel-active {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+  min-inline-size: 0;
+}
+.openai-channel {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.openai-channel :is(h3, h4, p, dl, dd, ul) {
+  margin: 0;
+}
+.openai-channel h4,
+.channel-examples summary {
+  font-weight: 700;
+  font-size: 1rem;
+}
+.openai-channel :is(code, pre, input[readonly]) {
+  font-family: var(--style-font-mono);
+  font-size: 0.8125rem;
+}
+.openai-channel code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.openai-channel [role="alert"] {
+  margin-block-end: 0.625rem;
+  color: var(--destructive);
+}
+.openai-channel [data-slot="button"] {
+  max-inline-size: 100%;
+  white-space: normal;
+  height: auto;
+  padding-block: 0.625rem;
+}
+.channel-key-form,
+.channel-secret,
+.channel-examples pre {
+  background: var(--background);
+  padding: clamp(0.75rem, 3cqi, 1.125rem);
+  border-radius: var(--radius);
+}
+.channel-examples summary {
+  cursor: pointer;
+}
+.channel-examples > :is(dl, p) {
+  margin-block: 0.625rem;
+}
+.channel-examples dt {
+  color: var(--muted-foreground);
+}
+.channel-examples dd {
+  user-select: all;
+}
+.channel-examples pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.channel-active {
+  list-style: none;
+  padding: 0;
+}
+.channel-active li {
+  border-block-end: 1px solid var(--border);
+  padding-block: 0.75rem;
+}
+.channel-active li,
+.channel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+.channel-active li > div:first-child {
+  flex: 1 1 18rem;
+  min-inline-size: 0;
+}
+.channel-active p,
+.channel-modes small {
+  display: block;
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}
+.channel-modes {
+  padding: 0;
+  min-inline-size: 0;
+}
+.channel-modes legend {
+  font-weight: 600;
+  margin-block-end: 0.5rem;
+}
+.channel-modes > div,
+.channel-key-fields {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.channel-key-fields [data-slot="field"] {
+  min-inline-size: 0;
+}
+.channel-key-fields input {
+  font-size: 1rem;
+  inline-size: 100%;
+}
+.channel-modes label {
+  display: flex;
+  align-items: start;
+  gap: 0.625rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.channel-modes a {
+  text-decoration: underline;
+}
+.channel-modes [role="status"] {
+  margin-block-start: 0.5rem;
+}
+.channel-warning {
+  border-inline-start: 3px solid var(--destructive);
+  padding-inline-start: 0.875rem;
+  flex: 1 1 100%;
+}
+.channel-warning p {
+  color: var(--foreground);
+  font-size: inherit;
+}
+@container (min-width: 30rem) {
+  .channel-modes > div {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .channel-key-fields {
+    grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr));
+  }
+  .channel-examples dl {
+    display: grid;
+    grid-template-columns: 7rem minmax(0, 1fr);
+    gap: 0.25rem 0.625rem;
+  }
+}
