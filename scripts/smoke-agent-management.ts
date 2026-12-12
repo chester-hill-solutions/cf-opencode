@@ -11,13 +11,13 @@ const occurrence = { localDate: "2027-02-01", dueAt: Date.UTC(2027, 1, 1, 9) }
 
 function scheduleFixture() {
   const checks = { run: [] as string[], saves: 0, removals: 0, reads: 0 }
-  let rule = { task: "Initial agent task", ruleID, revision: 1, localTime: "09:00", timeZone: "UTC", enabled: true, missedRunPolicy: "skip" }
+  let rule = { task: "Initial agent task", ruleID, revision: 1, cron: null as string | null, scheduleEnabled: true, localTime: "09:00", timeZone: "UTC", enabled: true, missedRunPolicy: "skip" }
   let exists = true
   let reject = true
   function status(full: boolean) {
     return {
       rule: exists ? rule : null, scope: { profileID: "persistent", bindingID: null }, runs: [],
-      nextRun: exists && rule.enabled ? { ...occurrence, disposition: "scheduled" } : null,
+      nextRun: exists && rule.enabled && rule.scheduleEnabled ? { ...occurrence, disposition: "scheduled" } : null,
       slackDelivery: exists, ...(exists && full && { slackDestination: { url: destination } }),
     }
   }
@@ -45,7 +45,10 @@ function scheduleFixture() {
       return route.fulfill({ status: 409, json: { error: "Stale schedule" } })
     }
     checks.saves++
-    rule = { ...rule, task: body.task, enabled: body.enabled, revision: rule.revision + 1 }
+    const { task, enabled, localTime, timeZone, cron, scheduleEnabled } = body
+    assert.equal(typeof scheduleEnabled, "boolean")
+    assert.equal("repeat" in body, false)
+    rule = { ...rule, task, enabled, localTime, timeZone, cron, scheduleEnabled, revision: rule.revision + 1 }
     exists = true
     return route.fulfill({ json: status(true) })
   }
@@ -83,7 +86,11 @@ export function managementFixture(active: () => { personal: boolean; name: strin
     ["GET " + source.replace("work-automation", "work-automation-legacy")]: schedules.update,
     ["PUT " + source]: schedules.update,
     ["DELETE " + source]: schedules.update,
-    ["POST " + source + "/preview"]: route => route.fulfill({ json: { nextRun: occurrence } }),
+    ["POST " + source + "/preview"]: route => {
+      assert.deepEqual(route.request().postDataJSON(), { localTime: "09:00", timeZone: "UTC", count: 3, cron: custom })
+      const nextRuns = [0, 15, 30].map(minutes => ({ ...occurrence, dueAt: occurrence.dueAt + minutes * 60_000 }))
+      return route.fulfill({ json: { nextRun: occurrence, nextRuns, description: "Every 15 minutes on weekdays, 09:00 to 17:45" } })
+    },
     ["POST " + source + "/run"]: schedules.run,
   }
   return { routes, checks: schedules.checks }
@@ -131,6 +138,39 @@ async function naming(page: Page) {
   await page.getByText("Agent name saved.").waitFor()
 }
 
+const custom = "*/15 9-17 * * MON-FRI"
+async function changeTiming(page: Page) {
+  const repeat = page.getByLabel("Repeat", { exact: true })
+  await repeat.selectOption("weekdays")
+  await repeat.selectOption("weekly")
+  assert(await page.getByLabel("Monday", { exact: true }).isChecked())
+  await page.getByLabel("Wednesday", { exact: true }).press("Space")
+  await repeat.selectOption("cron")
+  const pattern = page.getByLabel("Cron expression")
+  assert.equal(await pattern.inputValue(), "0 9 * * 1,3")
+  await pattern.fill("90 50 * * *")
+  assert(await button(page, "Preview next runs").isDisabled())
+  assert(await button(page, "Save schedule").isDisabled())
+  await pattern.fill(custom)
+}
+
+async function restoreTiming(page: Page) {
+  await page.reload()
+  await button(page, "Manage automations").click()
+  await button(page, "Edit schedule").click()
+  assert.equal(await page.getByLabel("Cron expression").inputValue(), custom)
+  await page.getByLabel("Run on a schedule").press("Space")
+  await button(page, "Save schedule").click()
+  await page.getByText("Automation saved. Schedule off.").waitFor()
+  await button(page, "Edit schedule").click()
+  const schedule = page.getByLabel("Run on a schedule")
+  assert.equal(await schedule.isChecked(), false)
+  await schedule.press("Space")
+  await page.getByLabel("Repeat", { exact: true }).selectOption("daily")
+  await button(page, "Save schedule").click()
+  await page.getByText("Schedule saved and enabled.").waitFor()
+}
+
 async function edit(page: Page) {
   await button(page, "Manage automations").click()
   await page.getByText(/Some conversations couldn’t/).waitFor()
@@ -143,8 +183,10 @@ async function edit(page: Page) {
   const task = page.getByLabel("Task (required)")
   await task.fill("Updated task")
   assert(await page.getByLabel("Choose agent").isDisabled())
-  await button(page, "Preview next run").click()
+  await changeTiming(page)
+  await button(page, "Preview next runs").click()
   await page.getByText(/Preview ·/).waitFor()
+  assert.equal(await page.locator(".automation-preview time").count(), 3)
   await inspect(page, "schedule-editor")
   await button(page, "Save schedule").click()
   await page.getByText(/schedule or its destination changed/).waitFor()
@@ -156,6 +198,7 @@ async function edit(page: Page) {
 export async function management(page: Page, checks: Checks) {
   await naming(page)
   await edit(page)
+  await restoreTiming(page)
   assert.equal(checks.run.length, 0)
   await button(page, "Run now").click()
   await page.getByText(/Couldn’t confirm the run/).waitFor()
@@ -168,7 +211,7 @@ export async function management(page: Page, checks: Checks) {
   assert.equal(checks.removals, 0)
   await button(page, "Remove").click()
   await button(page, "Confirm removal").click()
-  await page.getByText(/No daily schedules found/).waitFor()
+  await page.getByText(/No automations found/).waitFor()
   await button(page, "Create or find schedule").click()
   await page.locator("#schedule-key").fill(conversation.replace("mine", "group"))
   await button(page, "Check conversation").click()
@@ -178,7 +221,7 @@ export async function management(page: Page, checks: Checks) {
   await page.getByLabel("Task (required)").fill("New daily task")
   await button(page, "Save and enable").click()
   await page.getByText("New daily task").waitFor()
-  assert.equal(checks.saves, 4)
+  assert.equal(checks.saves, 6)
   assert.equal(checks.removals, 1)
   assert.equal(checks.run.length, 2)
   await inspect(page, "schedule-list")
@@ -187,7 +230,7 @@ export async function management(page: Page, checks: Checks) {
   await button(page, "Check conversation").click()
   await page.getByText(/Found an existing schedule/).waitFor()
   await page.getByText(legacy, { exact: true }).waitFor()
-  assert.equal(checks.saves, 4)
+  assert.equal(checks.saves, 6)
   await page.reload()
   await button(page, "Manage automations").click()
   await page.getByText("New daily task").waitFor()

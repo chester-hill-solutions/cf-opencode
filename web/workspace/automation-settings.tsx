@@ -1,3 +1,4 @@
+import { persistedDraft } from "./schedule-pattern"
 import { Status } from "@aboiteau/ui"
 import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
 import { automationReasonAdvice } from "../../src/automation-delivery"
@@ -36,8 +37,7 @@ export function defaults(): AutomationDraft {
 }
 
 export function settings(rule: AutomationDraft): AutomationDraft {
-  const { task, localTime, timeZone, missedRunPolicy } = rule
-  return { task, localTime, timeZone, missedRunPolicy }
+  return persistedDraft(rule)
 }
 
 export function ScheduleTime({ run, timeZone }: { run: DailyOccurrence; timeZone: string }) {
@@ -49,12 +49,28 @@ export function ScheduleSummary({ rule, nextRun }: { rule: DailyScheduleRule; ne
   return (
     <div className="work-actions automation-summary">
       <Status>{rule.enabled ? "Enabled" : "Paused"}</Status>
+      {rule.scheduleEnabled === false && <Status>Schedule off</Status>}
       {nextRun && <span>{nextRunLabel[nextRun.disposition]} <ScheduleTime run={nextRun} timeZone={rule.timeZone} /></span>}
     </div>
   )
 }
 
 export function scheduleUpdate({ draft, ruleID, revision, scope }: Edit, enabled: boolean, slackDelivery: boolean, slackURL: string | undefined) {
-  return { ...draft, enabled, expectedRuleID: ruleID, expectedRevision: revision, expectedProfileID: scope.profileID, expectedBindingID: scope.bindingID,
+  return { ...persistedDraft(draft), enabled, expectedRuleID: ruleID, expectedRevision: revision, expectedProfileID: scope.profileID, expectedBindingID: scope.bindingID,
     slackDelivery, expectedSlackDestinationURL: slackDelivery ? slackURL ?? null : null }
+}
+
+
+export type Preview = { nextRun: DailyOccurrence | null; nextRuns?: DailyOccurrence[]; description?: string }
+
+export function PreviewTimes({ preview, timeZone }: { preview: Preview; timeZone: string }) {
+  const times = preview.nextRuns ?? (preview.nextRun ? [preview.nextRun] : [])
+  return (
+    <div className="automation-preview" role="status">
+      <strong>Preview · {preview.description ?? "Upcoming runs"}</strong>
+      {times.length ? <ol>{times.map(run => (
+        <li key={run.dueAt}><ScheduleTime run={run} timeZone={timeZone} /></li>
+      ))}</ol> : <p>No future occurrence found.</p>}
+    </div>
+  )
 }

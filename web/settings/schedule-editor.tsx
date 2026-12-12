@@ -1,8 +1,7 @@
 import { useRef, useState } from "react"
 import { Button, Checkbox } from "@aboiteau/ui"
-import type { DailyOccurrence } from "../../src/automation-schedule"
 import { ApiError } from "../shared/api"
-import { defaults, settings, scheduleUpdate, ScheduleTime } from "../workspace/automation-settings"
+import { defaults, settings, scheduleUpdate, PreviewTimes, type Preview } from "../workspace/automation-settings"
 import { WorkAutomationEditor } from "../workspace/work-automation-editor"
 import { previewAutomation, saveAutomation } from "../workspace/work-data"
 import { accessDenied, validStatus, type Schedule } from "./automation-data"
@@ -23,12 +22,17 @@ function issue(action: string, cause: unknown) {
   return "Couldn’t confirm the save. Your edits are still here."
 }
 
+function savedMessage(rule: NonNullable<Schedule["status"]["rule"]>) {
+  if (!rule.enabled) return "Schedule saved. Still paused."
+  return rule.scheduleEnabled === false ? "Automation saved. Schedule off." : "Schedule saved and enabled."
+}
+
 export function ScheduleEditor({ item, actions, disabled }: Props) {
   const { conversation, status } = item
   const { rule, scope } = status
   const [draft, setDraft] = useState(() => rule ? settings(rule) : defaults())
   const [deliver, setDeliver] = useState(status.slackDelivery)
-  const [preview, setPreview] = useState<DailyOccurrence | null>(null)
+  const [preview, setPreview] = useState<Preview | null>(null)
   const [action, setAction] = useState<"save" | "preview">()
   const [error, setError] = useState("")
   const active = useRef(false)
@@ -41,7 +45,7 @@ export function ScheduleEditor({ item, actions, disabled }: Props) {
     const body = scheduleUpdate(input, enabled, deliver, status.slackDestination?.url)
     const next = await saveAutomation("", conversation, body)
     if (!validStatus(next) || !next.rule) throw new Error()
-    actions.replace({ conversation, status: next }, next.rule.enabled ? "Schedule saved and enabled." : "Schedule saved. Still paused.")
+    actions.replace({ conversation, status: next }, savedMessage(next.rule))
   }
 
   async function submit(kind: "save" | "preview") {
@@ -52,10 +56,7 @@ export function ScheduleEditor({ item, actions, disabled }: Props) {
     setPreview(null)
     try {
       if (kind === "preview") {
-        const { localTime, timeZone } = draft
-        const { nextRun } = await previewAutomation("", conversation, { localTime, timeZone })
-        if (nextRun) setPreview(nextRun)
-        else setError("No future occurrence found.")
+        setPreview(await previewAutomation("", conversation, draft))
         return
       }
       await save()
@@ -66,7 +67,7 @@ export function ScheduleEditor({ item, actions, disabled }: Props) {
 
   return (
     <div className="agent-automation-edit">
-      <h4 tabIndex={-1} ref={focusHeading}>{rule ? "Edit daily schedule" : "New daily schedule"}</h4>
+      <h4 tabIndex={-1} ref={focusHeading}>{rule ? "Edit schedule" : "New schedule"}</h4>
       {!rule && <p className="agent-automation-meta">{conversation}</p>}
       {status.slackDestination && (
         <Checkbox isSelected={deliver} onChange={setDeliver} isDisabled={locked}>
@@ -77,7 +78,7 @@ export function ScheduleEditor({ item, actions, disabled }: Props) {
         onChange={value => { setDraft(value); setPreview(null); setError("") }}
         saving={action === "save"} onSave={() => void submit("save")}
         previewing={action === "preview"} onPreview={() => void submit("preview")} />
-      {preview && <p role="status">Preview · <ScheduleTime run={preview} timeZone={draft.timeZone} /></p>}
+      {preview && <PreviewTimes preview={preview} timeZone={draft.timeZone} />}
       {error && <p role="alert">{error}</p>}
       <div><Button variant="ghost" isDisabled={locked} onPress={() => actions.open()}>Cancel editing</Button></div>
     </div>

@@ -142,7 +142,7 @@ async function switching(context: BrowserContext, state: State) {
   await button(other, "Rename agent").click()
   await other.getByText(/name is read-only/).waitFor()
   await button(other, "Manage automations").click()
-  await other.getByText(/No daily schedules/).waitFor()
+  await other.getByText(/No automations/).waitFor()
   await check(other, "shared")
   assert.equal(other.url(), origin + "/settings/")
   await page.bringToFront()

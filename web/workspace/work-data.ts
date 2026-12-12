@@ -10,6 +10,7 @@ import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection, type
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, sourceCheckpointSHA256, type SourceCheckpointReceipt } from "../../src/workspace-source-checkpoint"
 import type { WorkspaceSyncMode, WorkspaceSyncStatus } from "../../src/workspace-sync"
 import type { DailyOccurrence } from "../../src/automation-schedule"
+import { timing } from "./schedule-pattern"
 import type { AutomationDraft, AutomationRun, AutomationStatus, AutomationUpdate } from "../../src/workspace-automation"
 import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type SlackDestinationExpectation } from "../../src/slack-automation-destination-contract"
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
@@ -63,8 +64,8 @@ export function saveAutomation(token: string, key: string, body: AutomationUpdat
   return api<AutomationStatus>(token, automationPath(key), { method: "PUT", body })
 }
 
-export function previewAutomation(token: string, key: string, body: Pick<AutomationDraft, "localTime" | "timeZone">) {
-  return api<{ nextRun: DailyOccurrence | null }>(token, `${automationPath(key)}/preview`, { body })
+export function previewAutomation(token: string, key: string, body: AutomationDraft) {
+  return api<{ nextRun: DailyOccurrence | null; nextRuns?: DailyOccurrence[]; description?: string }>(token, `${automationPath(key)}/preview`, { body: { ...timing(body), count: 3 } })
 }
 
 export function verifySlackDestination(token: string, key: string, body: SlackDestinationExpectation, signal: AbortSignal) {

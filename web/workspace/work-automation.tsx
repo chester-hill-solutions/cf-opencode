@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type RefObject } from "react"
 import { Button, FieldError, LinkButton, Status } from "@aboiteau/ui"
-import type { DailyOccurrence, DailyScheduleRule } from "../../src/automation-schedule"
-import { defaults, executionLabel, reasonText, settings, ScheduleSummary, ScheduleTime, scheduleUpdate, type Edit } from "./automation-settings"
+import type { DailyScheduleRule } from "../../src/automation-schedule"
+import { defaults, executionLabel, reasonText, settings, ScheduleSummary, PreviewTimes, type Preview, scheduleUpdate, type Edit } from "./automation-settings"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
 import { automationReasonAdvice } from "../../src/automation-delivery"
 import { dateTime, errorMessage, previewAutomation, readAutomation, runAutomation, saveAutomation } from "./work-data"
@@ -131,7 +131,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   const [pending, setPending] = useState<Action | null>(null)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
-  const [preview, setPreview] = useState<DailyOccurrence | null>(null)
+  const [preview, setPreview] = useState<Preview | null>(null)
   const active = useRef(false)
   const attempt = useRef<string | null>(null)
   const generation = useRef(0)
@@ -174,10 +174,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   })
 
   const showPreview = () => perform("preview", async () => {
-    const { localTime, timeZone } = schedule.draft
-    const { nextRun } = await previewAutomation(token, conversation, { localTime, timeZone })
-    setPreview(nextRun)
-    if (!nextRun) setNotice("No future occurrence found.")
+    setPreview(await previewAutomation(token, conversation, schedule.draft))
   })
 
   const runNow = () => perform("run", async () => {
@@ -187,7 +184,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     attempt.current = null
     acceptStatus({ ...status, runs: [run, ...status.runs.filter((item) => item.runID !== run.runID)] })
     read.refresh()
-    setNotice(run.status === "queued" ? "Run accepted. Turn progress will refresh in Daily Runs." : reasonText(run))
+    setNotice(run.status === "queued" ? "Run accepted. Turn progress will refresh in Automations." : reasonText(run))
   })
 
   function clearDraftFeedback() { setPreview(null); setError("") }
@@ -208,7 +205,7 @@ function SavedSchedule({ status, actions }: { status: AutomationStatus; actions:
       <ScheduleSummary rule={status.rule} nextRun={status.nextRun} />
       <div className="work-actions">
         <Button variant="outline" isDisabled={actions.pending !== null} pending={actions.pending === "toggle"} pendingLabel="Updating…" onPress={() => void actions.toggle()}>
-          {status.rule.enabled ? "Pause schedule" : "Enable schedule"}
+          {status.rule.enabled ? "Pause automation" : "Enable automation"}
         </Button>
         <Button variant="outline" isDisabled={actions.pending !== null} pending={actions.pending === "run"} pendingLabel="Queueing…" onPress={() => void actions.runNow()}>Run now</Button>
         {actions.hasEdits && <span className="connection-note">Run now uses the saved task.</span>}
@@ -221,25 +218,21 @@ function AutomationLoadError({ message, onRefresh }: { message: string; onRefres
   return (
     <div className="work-actions">
       <p role="alert" className="field-error">{message}</p>
-      <Button size="sm" variant="outline" onPress={onRefresh}>Refresh daily runs</Button>
+      <Button size="sm" variant="outline" onPress={onRefresh}>Refresh automations</Button>
     </div>
   )
 }
 
-function AutomationNotice({ preview, notice, timeZone }: { preview: DailyOccurrence | null; notice: string; timeZone: string }) {
-  if (!preview && !notice) return null
-  return (
-    <p role="status" className="connection-note">
-      {preview ? <>Preview <ScheduleTime run={preview} timeZone={timeZone} /></> : notice}
-    </p>
-  )
+function AutomationNotice({ preview, notice, timeZone }: { preview: Preview | null; notice: string; timeZone: string }) {
+  if (preview) return <PreviewTimes preview={preview} timeZone={timeZone} />
+  return notice ? <p role="status" className="connection-note">{notice}</p> : null
 }
 
 function AutomationBody({ actions, token, conversation, onViewTurn }: Pick<WorkAutomationProps, "token" | "conversation" | "onViewTurn"> & { actions: AutomationActions }) {
   const { status, loadError, draft, preview, notice, error } = actions
   return (
     <div className="automation-body">
-      {!status && !loadError && <p role="status">Reading daily runs…</p>}
+      {!status && !loadError && <p role="status">Reading automations…</p>}
       {loadError && <AutomationLoadError message={loadError} onRefresh={actions.refresh} />}
       {status && <AutomationSettings actions={actions} status={status} />}
       {status && <WorkSlackDestination token={token} conversation={conversation} status={status} />}
@@ -251,7 +244,7 @@ function AutomationBody({ actions, token, conversation, onViewTurn }: Pick<WorkA
 }
 
 function AutomationSettings({ actions, status }: { actions: AutomationActions; status: AutomationStatus }) {
-  if (!status.scope) return <p className="connection-note">Daily runs are available in persistent Work conversations.</p>
+  if (!status.scope) return <p className="connection-note">Automations are available in persistent Work conversations.</p>
   return (
     <>
       <SavedSchedule status={status} actions={actions} />
@@ -273,7 +266,7 @@ export function WorkAutomation(props: WorkAutomationProps) {
   const actions = useAutomationActions(props, open)
   return (
     <details className="workspace-review" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary><h3 className="m-0 text-sm font-semibold">Daily runs</h3></summary>
+      <summary><h3 className="m-0 text-sm font-semibold">Automations</h3></summary>
       {open && <AutomationBody actions={actions} token={props.token} conversation={props.conversation} onViewTurn={props.onViewTurn} />}
     </details>
   )
