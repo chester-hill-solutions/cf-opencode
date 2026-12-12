@@ -1,54 +1,41 @@
-/**
- * Telemetry adoption **report**, not a gate.
- *
- * The vendored analyser counts every async function as an unobserved boundary
- * unless it calls an `@opentelemetry/*` signal. This repository traces through
- * `cloudflare:workers` `tracing`, so no application code is "covered" and the
- * count is effectively a census of async functions. Blocking on that would
- * forbid the helper extraction the lint ratchet requires, so coverage is
- * advisory: it is reported for reviewers and never fails the build.
- *
- * One rule stays hard: no Sentry dependency or reference. That is a vendor
- * policy, not telemetry coverage.
- */
+// The vendor scanner recognizes OTel, while Workers use Cloudflare tracing.
+// Keep its census advisory, reject new allowances and protect actual signals.
 import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { collectTelemetryDebt } from '../tools/vendor/callcaster-guards/telemetry-source.mjs';
 import { productionRoots, upstreamUI } from './lib/quality-files.mjs';
 import { compareCounts, validateCounts } from './lib/count-ratchet.mjs';
+import { priorFile } from './lib/quality-history.mjs';
+import { checkWorkerTelemetry, tightenTelemetry } from './lib/worker-telemetry.mjs';
 
 const baselineFile = 'scripts/baselines/telemetry.json';
 
-try {
-  const { hits, files, allowed } = collectTelemetryDebt(process.cwd(), {
-    sourceRoots: productionRoots,
-    // Third-party UI is maintained upstream; local fixture bootstrapping has no production lifecycle.
-    skipPaths: [upstreamUI],
-  });
-  if (!files) throw new Error('Empty telemetry scan');
-  if (process.argv.includes('--update')) {
-    writeFileSync(resolve(process.cwd(), baselineFile), `${JSON.stringify({ version: 1, counts: allowed }, null, 2)}\n`);
+function advisory(counts, files) {
+  const saved = validateCounts(JSON.parse(readFileSync(baselineFile, 'utf8')));
+  const previous = priorFile(process.cwd(), baselineFile);
+  const { growth } = compareCounts(counts, saved, previous ? validateCounts(previous) : {});
+  if (growth.length) throw new Error('Telemetry allowances may only shrink. Remove increases for ' + growth.slice(0, 5).map(([key]) => key).join(', '));
+  const updating = process.argv.includes('--update');
+  const baseline = updating ? tightenTelemetry(counts, saved) : saved;
+  if (updating) writeFileSync(baselineFile, JSON.stringify({ version: 1, counts: baseline }, null, 2) + '\n');
+  const { added, stale } = compareCounts(counts, baseline);
+  console.log(`Vendor OTel census (advisory): ${files} files, ${Object.keys(counts).length} identities, ${added.length} new, ${stale.length} stale. Use --details for locations.`);
+  if (process.argv.includes('--details')) {
+    for (const [key, count] of added) console.log(`  +${count - (baseline[key] ?? 0)} ${key}`);
+    for (const [key, count] of stale) console.log(`  -${count - (counts[key] ?? 0)} ${key}`);
   }
+}
 
-  const sentry = hits.filter((hit) => hit.key.includes('::sentry.'));
+try {
+  const { hits, files, allowed } = collectTelemetryDebt(process.cwd(), { sourceRoots: productionRoots, skipPaths: [upstreamUI] });
+  if (!files) throw new Error('Empty telemetry scan');
+  const sentry = hits.filter(hit => hit.key.includes('::sentry.'));
   if (sentry.length) {
-    console.error(`check:telemetry failed: ${sentry.length} Sentry reference(s) or dependency(ies).`);
     for (const hit of sentry) console.error(`  ${hit.file}:${hit.line} ${hit.key}`);
-    process.exitCode = 1;
-  } else {
-    const counts = {};
-    for (const hit of hits) counts[hit.key] = (counts[hit.key] ?? 0) + 1;
-    const asyncCount = Object.keys(counts).filter((key) => key.endsWith('::otel.async')).length;
-    let delta = 'baseline unavailable';
-    try {
-      const baseline = validateCounts(JSON.parse(readFileSync(resolve(process.cwd(), baselineFile), 'utf8')));
-      const { added, stale } = compareCounts(counts, baseline);
-      delta = `${added.length} new, ${stale.length} stale vs baseline`;
-    } catch {
-      // A report must not fail because its baseline moved.
-    }
-    console.log(`check:telemetry (advisory): ${files} source files, ${Object.keys(counts).length} identities (${asyncCount} async); ${delta}. Coverage does not block CI; Sentry does.`);
+    throw new Error(`${sentry.length} Sentry references or dependencies`);
   }
+  const { spans, events } = checkWorkerTelemetry();
+  console.log(`check:telemetry passed: ${spans} required spans and ${events} lifecycle event names present, no Sentry.`);
+  advisory(allowed, files);
 } catch (error) {
   console.error(`check:telemetry failed: ${error.message}`);
   process.exitCode = 1;
