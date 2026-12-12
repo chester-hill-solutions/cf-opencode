@@ -1,12 +1,7 @@
 import { DurableObject } from "cloudflare:workers"
-import {
-  defaultSettings,
-  normalizeSettings,
-  validateSettings,
-  type HarnessSettings,
-  type OnboardingState,
-} from "./settings"
-import { settingsVaultWorkspace } from "./vault"
+import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
+import { settingsAgent, settingsVaultWorkspace } from "./vault"
+import { withAgentBounds, withOperatorBounds } from "./agent-policy"
 import { conversationRegistry } from "./conversation-registry"
 import { providerStoreRoute } from "./agent-provider-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
@@ -55,8 +50,7 @@ import {
   operatorOwnerKey,
   operatorReceiptKey,
   operatorReconciliationDigest,
-  parseOperatorReconciliationProposal,
-  type OperatorReconciliationProposal,
+  parseOperatorReconciliationProposal, type OperatorReconciliationProposal,
   type OperatorReconciliationReceipt,
   type OperatorReconciliationSource,
 } from "./operator-reconciliation"
@@ -144,15 +138,7 @@ export class Settings extends DurableObject<Env> {
     if (url.pathname === "/preferences") {
       return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
     }
-    if (`${request.method} ${url.pathname}` === "POST /put") {
-      const current = await this.current()
-      const result = validateSettings(await request.json(), current)
-      if (!result.ok) return Response.json({ error: result.error }, { status: 400 })
-
-      const next: HarnessSettings = { ...result.value, version: current.version + 1, updatedAt: Date.now() }
-      await this.ctx.storage.put("settings", next)
-      return Response.json(next)
-    }
+    if (`${request.method} ${url.pathname}` === "POST /put") return this.putSettings(request)
 
     if (url.pathname === "/onboarding" && request.method === "POST") {
       return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
@@ -422,7 +408,21 @@ export class Settings extends DurableObject<Env> {
 
   async current(): Promise<HarnessSettings> {
     const stored = await this.ctx.storage.get<HarnessSettings>("settings")
-    return normalizeSettings(stored, defaultSettings(this.env))
+    const normalized = normalizeSettings(stored, defaultSettings(this.env))
+    return settingsAgent(this.ctx.id.name) ? withAgentBounds(normalized, stored !== undefined) : normalized
+  }
+
+  private async putSettings(request: Request): Promise<Response> {
+    const [current, body] = await Promise.all([this.current(), request.json<Record<string, unknown>>()])
+    const result = validateSettings(body, current)
+    if (!result.ok) return Response.json({ error: result.error }, { status: 400 })
+    const settings = withOperatorBounds(result.value, current, body)
+    if (Object.values(settings.permissions).some(list => list.length > MAX_PERMISSION_PATTERNS)) {
+      return Response.json({ error: `Combined rules exceed ${MAX_PERMISSION_PATTERNS} patterns per list` }, { status: 400 })
+    }
+    const next = { ...settings, version: current.version + 1, updatedAt: Date.now() }
+    await this.ctx.storage.put("settings", next)
+    return Response.json(next)
   }
 
   private async patchOnboarding(patch: Partial<OnboardingState>): Promise<Response> {

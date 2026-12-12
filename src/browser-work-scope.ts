@@ -107,27 +107,41 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef): P
     return response
   }
   // Never hold the agent's serialized Settings queue open for a client upload.
-  const value = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
+  const value = await readBoundedJsonResponse(new Response(request.body), 512 * 1024, 5000).catch(() => null)
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return Response.json({ error: "Send a JSON object up to 4 KiB." }, { status: 400, headers: noStore })
+    return Response.json({ error: "Send a JSON object up to 512 KiB." }, { status: 400, headers: noStore })
   }
   return saveWithLiveModel(env, agent, settings, value)
+}
+
+function sessionMismatch(request: Request, path: string, id: string) {
+  const session = request.headers.get("x-aboiteau-session-id")
+  return path.startsWith("/api/agent/") && session !== null && session !== id
 }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | undefined> {
   if (actor.kind === "bearer") return undefined
   const operation = `${request.method} ${url.pathname}`
-  if (operation === "GET /api/models") return undefined
   try {
+    if (sessionMismatch(request, url.pathname, actor.sessionID)) {
+      return Response.json({ error: "Sign in again before changing settings." }, { status: 401, headers: { "cache-control": "private, no-store" } })
+    }
+    if (operation === "GET /api/models") return undefined
     const agent = await verifiedAgent(env, actor)
     if (!agent) return denied()
-    if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
-    if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
-      return agentProviderRoute(request, env, agent, actor.sessionID).catch(unavailable)
-    }
-    if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
-    if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
-    return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()
+    return scopedAction({ request, env, url, actor, agent, operation })
   } catch { return unavailable() }
+}
+
+function scopedAction({ request, env, url, actor, agent, operation }: {
+  request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string
+}) {
+  if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
+  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
+    return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID])).catch(unavailable)
+  }
+  if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
+  if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
+  return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()
 }

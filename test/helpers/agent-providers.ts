@@ -11,6 +11,9 @@ export class ProviderFixture {
   requests: string[] = []
   configured?: Record<string, unknown>
   offline = false
+  incomplete = 0
+  extraModel = false
+  missingIntegration = false
   failKey = false
   private label = ""
   private sequence = 0
@@ -59,8 +62,10 @@ export class ProviderFixture {
   }
 
   private models() {
+    if (this.incomplete-- > 0) return Response.json({ data: [] })
     if (this.offline) return new Response("synthetic-secret", { status: 503 })
     return Response.json({ data: [
+      ...(this.extraModel ? [{ providerID: "novel", name: "Available", id: "available-now", enabled: true }] : []),
       { providerID: "opencode", name: "Existing", id: "deepseek-v4-pro", enabled: true },
       { providerID: "novel", name: "New", id: "v2/model", enabled: true, variants: [{ id: "high" }], headers: { token: "synthetic-secret" } },
       { providerID: "novel", name: "Unavailable", id: "disabled", enabled: false },
@@ -74,7 +79,7 @@ export class ProviderFixture {
       { id: "novel", name: "Native provider", methods: [{ type: "key" }, { type: "oauth", id: "browser" }], connections: [
         { type: "env", name: "synthetic-secret" },
       ], metadata: { private: "synthetic-secret" } },
-    ] })
+    ].filter(item => !this.missingIntegration || item.id !== "novel") })
   }
 
   private async connect(req: Request) {

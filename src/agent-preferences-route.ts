@@ -1,5 +1,6 @@
 import type { AgentPreferences } from "./agent-preferences"
-import { liveModelHeader } from "./agent-provider-route"
+import { changedPolicy, parseOwnerPolicy } from "./agent-policy"
+import { liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
 import type { HarnessSettings } from "./settings"
 import { isTurnModel } from "./turn-model"
 import { settingsAgent } from "./vault"
@@ -8,7 +9,7 @@ import { parseWorkspaceBranch, parseWorkspaceRepositoryURL } from "./workspace-r
 const editable = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming"] as const
 const headers = { "cache-control": "private, no-store" }
 
-function invalid(error: string, field?: typeof editable[number]): Response {
+function invalid(error: string, field?: string): Response {
   return Response.json({ error, field }, { status: 400, headers })
 }
 
@@ -21,7 +22,7 @@ function snapshot(current: HarnessSettings): AgentPreferences | Response {
     const workspaceBranch = parseWorkspaceBranch(current.workspaceBranch)
     if (!isTurnModel(model)) throw new Error("invalid model")
     return { workspaceRepo, workspaceBranch, model, pollSeconds, streaming, dailyBudgetUSD, maxContainers,
-      permissions: { allow, ask, deny }, version }
+      permissions: { allow, ask, deny }, version, policyBounds: current.policyBounds }
   } catch {
     return Response.json({ error: "Ask your operator to check this agent’s repository and model defaults." }, { status: 503, headers })
   }
@@ -42,7 +43,7 @@ function repositoryDefaults(body: Record<string, unknown>) {
 }
 
 function parseUpdate(body: Record<string, unknown>, current: AgentPreferences, approved: string | null) {
-  if (Object.keys(body).length !== editable.length + 1 || !editable.every(key => Object.hasOwn(body, key)) ||
+  if (Object.keys(body).length !== editable.length + (Object.hasOwn(body, "policy") ? 2 : 1) || !editable.every(key => Object.hasOwn(body, key)) ||
     !Number.isSafeInteger(body.expectedVersion)) return invalid("Send the five editable preferences and their original version.")
   if (body.expectedVersion !== current.version) {
     return Response.json({ error: "These settings changed elsewhere. Reload the latest version before saving." }, { status: 409, headers })
@@ -73,10 +74,20 @@ export async function agentPreferencesRoute(request: Request, name: string | und
   if (request.method !== "PUT") return new Response(null, { status: 405, headers })
   const body = await request.json<Record<string, unknown>>().catch(() => null)
   if (!body || typeof body !== "object" || Array.isArray(body)) return invalid("Expected a JSON object.")
-  const patch = parseUpdate(body, view, request.headers.get(liveModelHeader))
+  return applyUpdate(request, {current, view}, body, save)
+}
+
+async function applyUpdate(request: Request, { current, view }: { current: HarnessSettings; view: AgentPreferences },
+  body: Record<string, unknown>, save: (next: HarnessSettings) => Promise<void>) {
+  const revision = String(current.onboarding.providerRevision ?? 0)
+  const approved = request.headers.get(providerRevisionHeader) === revision ? request.headers.get(liveModelHeader) : null
+  const patch = parseUpdate(body, view, approved)
   if (patch instanceof Response) return patch
-  if (editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
+  const parsed = body.policy === undefined ? view : parseOwnerPolicy(body.policy, view.policyBounds)
+  if ("error" in parsed) return invalid(parsed.error, parsed.field)
+  const policy = changedPolicy(parsed, view)
+  if (!Object.keys(policy).length && editable.every(key => patch[key] === view[key])) return Response.json(view, { headers })
   const version = current.version + 1
-  await save({ ...current, ...patch, version, updatedAt: Date.now() })
-  return Response.json({ ...view, ...patch, version }, { headers })
+  await save({ ...current, ...patch, ...policy, ownerPolicy: { ...current.ownerPolicy, ...policy }, version, updatedAt: Date.now() })
+  return Response.json({ ...view, ...patch, ...policy, version }, { headers })
 }

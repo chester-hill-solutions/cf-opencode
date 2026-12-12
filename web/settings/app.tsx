@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
-import type { AgentPreferences } from "../../src/agent-preferences"
+import { Policy } from "./policy"
 import { useSession } from "../shared/session"
 import { accountInitials } from "../shared/site-header"
 import {
@@ -8,7 +8,7 @@ import {
 } from "./preferences"
 import { SetupAction } from "../onboarding/app"
 import { useOnboarding } from "../onboarding/use-onboarding"
-import { ModelChoice, useModels } from "./model-choice"
+import { ModelChoice, selectedModel, useModels } from "./model-choice"
 import { Providers } from "./providers"
 import { useProviders } from "./use-providers"
 import { useSettings, type SettingsState } from "./use-settings"
@@ -96,46 +96,7 @@ function Progress({ state }: { state: SettingsState }) {
   )
 }
 
-const rules = [
-  { kind: "allow", title: "Run without asking" },
-  { kind: "ask", title: "Ask for approval" },
-  { kind: "deny", title: "Block" },
-] as const
-
-function Policy({ saved }: { saved: AgentPreferences }) {
-  return (
-    <>
-      <dl className="inspection-grid">
-        <div>
-          <dt>Daily budget for new work</dt>
-          <dd>{saved.dailyBudgetUSD === 0 ? "No daily cap" : "$" + saved.dailyBudgetUSD + " USD"}</dd>
-        </div>
-        <div><dt>Maximum concurrent containers</dt><dd>{saved.maxContainers}</dd></div>
-      </dl>
-      <p className="section-description">
-        A budget can block new requests. Work already running can exceed it.
-      </p>
-      <h3>Shell command rules</h3>
-      <div className="policy-rules">
-        {rules.map(({ kind, title }) => {
-          const patterns = saved.permissions[kind]
-          return (
-            <details key={kind}>
-              <summary>{title} · {patterns.length} {patterns.length === 1 ? "pattern" : "patterns"}</summary>
-              {patterns.length ? (
-                <ul>{patterns.map((pattern, index) => (
-                  <li key={index}><code>{pattern}</code></li>
-                ))}</ul>
-              ) : <p className="section-description">No explicit patterns in this group.</p>}
-            </details>
-          )
-        })}
-      </div>
-    </>
-  )
-}
-
-function SaveFooter({ state, setup, editing }: { state: SettingsState; setup: boolean; editing: boolean }) {
+function SaveFooter({ state, setup, editing, reviewModel }: { state: SettingsState; setup: boolean; editing: boolean; reviewModel: boolean }) {
   const { label, tone } = state.presentation
   return (
     <footer className="save-footer" data-editing={editing}>
@@ -152,7 +113,7 @@ function SaveFooter({ state, setup, editing }: { state: SettingsState; setup: bo
                   Discard changes
                 </Button>
               )}
-              {setup ? <SetupAction state={state} editing={editing} /> : <Button id="save" type="submit" form="settings" pending={state.status === "saving"}
+              {setup ? <SetupAction state={state} editing={editing} reviewModel={reviewModel} /> : <Button id="save" type="submit" form="settings" pending={state.status === "saving"}
                 pendingLabel="Saving…" isDisabled={editing || state.pending || !state.dirty}>
                 Save settings
               </Button>}
@@ -173,13 +134,14 @@ function Preferences({ email }: { email: string }) {
       <LoadPreferences state={state} />
     </main>
   )
-  return <Editor state={state} saved={state.saved} email={email} />
+  return <Editor state={state} email={email} />
 }
 
-function Editor({ state, saved, email }: { state: SettingsState; saved: AgentPreferences; email: string }) {
+function Editor({ state, email }: { state: SettingsState; email: string }) {
   const { setup, submit } = useOnboarding(state)
   const models = useModels()
   const providers = useProviders(models.refresh)
+  const reviewModel = setup && models.status === "ready" && !selectedModel(models, state.draft.model)
   return (
     <>
       <div className="app-layout agent-settings">
@@ -203,7 +165,7 @@ function Editor({ state, saved, email }: { state: SettingsState; saved: AgentPre
           <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
             <Providers providers={providers} disabled={state.pending} />
           </Section>
-          <form id="settings" onSubmit={event => { event.preventDefault(); if (!providers.editing) submit() }}>
+          <form id="settings" onSubmit={event => { event.preventDefault(); if (!providers.editing && !reviewModel) submit() }}>
             <fieldset className="settings-fieldset" disabled={state.pending} aria-busy={state.pending}>
               <legend className="sr-only">Agent settings</legend>
               <Section section={sections[2]}>
@@ -213,14 +175,14 @@ function Editor({ state, saved, email }: { state: SettingsState; saved: AgentPre
               <Section section={sections[3]} description="Existing workspaces keep their files and branches.">
                 <RepositoryChoice state={state} />
               </Section>
+              <Section section={sections[4]} description="Set limits for new requests and decide which commands need approval.">
+                {state.saved?.policyBounds ? <Policy state={state} /> : <p>Ask your operator to enable policy editing for this agent.</p>}
+              </Section>
             </fieldset>
           </form>
-          <Section section={sections[4]} description="Your deployment operator manages these limits and shell rules.">
-            <Policy saved={saved} />
-          </Section>
         </main>
       </div>
-      <SaveFooter state={state} setup={setup} editing={providers.editing} />
+      <SaveFooter state={state} setup={setup} editing={providers.editing} reviewModel={reviewModel} />
     </>
   )
 }

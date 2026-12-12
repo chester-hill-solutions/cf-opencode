@@ -18,6 +18,18 @@ const fakeKey = "fixture-secret-never-return"
 const root = "/api/agent/integrations"
 const login = root + "/opencode/connect/oauth"
 
+function catalogueCache(route: Route) {
+  return { status: new URL(route.request().url()).search === "?refresh=1" ? "live" : "cached", asOf: Date.now() }
+}
+
+function availableModels(connected: boolean) {
+  const variants = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "preview"].map(id => ({
+    name: "Large", id: "large", providerID: "fixture", ref: "fixture/large#" + id, enabled: true,
+  }))
+  const extra = { providerID: "new", id: "release/latest", ref: "new/release/latest", name: "Latest preview", enabled: true }
+  return [...models, ...variants, ...(connected ? [extra] : [])]
+}
+
 function providerFixtures(state: { catalogue: boolean; providers: boolean }) {
   let connected = false
   let signedIn = false
@@ -25,11 +37,9 @@ function providerFixtures(state: { catalogue: boolean; providers: boolean }) {
   let switching = false
   return {
     "GET /api/agent/models": (route: Route) => state.catalogue
-      ? route.fulfill({ json: { models: connected ? [...models, {
-        providerID: "new", id: "release/latest", ref: "new/release/latest", name: "Latest preview", enabled: true,
-      }] : models } })
+      ? route.fulfill({ json: { models: availableModels(connected), cache: catalogueCache(route) } })
       : route.fulfill({ status: 503, json: {} }),
-    ["GET " + root]: (route: Route) => state.providers ? route.fulfill({ json: { data: [
+    ["GET " + root]: (route: Route) => state.providers ? route.fulfill({ json: { cache: catalogueCache(route), data: [
       { id: "new", name: "New provider", methods: [{ id: "key", label: "API key", type: "key" }],
         connections: connected ? [{ type: "key", id: "first" }] : [] },
       { id: "opencode", name: "OpenCode", methods: [{ id: "device", label: "OpenCode account", type: "oauth" }],
@@ -85,6 +95,7 @@ async function intercept(context: BrowserContext) {
   const state = { signedIn: false, bound: false, conflict: true, unavailable: false, catalogue: true, providers: true, writes: [] as unknown[], unexpected: [] as string[] }
   let prefs: AgentPreferences = {
     workspaceRepo: "", workspaceBranch: "main", model: "fixture/small", streaming: true, pollSeconds: 2,
+    policyBounds: { dailyBudgetUSD: 20, maxContainers: 5, permissions: { allow: ["pwd"], ask: [], deny: [] }, mandatoryDeny: ["locked"] },
     version: 7, dailyBudgetUSD: 10, maxContainers: 3, permissions: { allow: [], ask: [], deny: ["private-rule"] },
   }
   function preferences(route: Route) {
@@ -100,7 +111,8 @@ async function intercept(context: BrowserContext) {
       prefs = { ...prefs, version: prefs.version + 1, pollSeconds: 3 }
     }
     if (expectedVersion !== prefs.version) return route.fulfill({ status: 409, json: { error: "conflict" } })
-    prefs = { ...prefs, ...changes, version: prefs.version + 1 }
+    const { policy, ...defaults } = changes
+    prefs = { ...prefs, ...defaults, ...policy, version: prefs.version + 1 }
     return route.fulfill({ json: prefs })
   }
 
@@ -133,6 +145,12 @@ async function intercept(context: BrowserContext) {
     }
   }
 
+  function scopeCheck(route: Route, path: string) {
+    if (!path.startsWith("/api/agent/")) return false
+    const expected = owner === email ? "fixture-owner" : "fixture-second"
+    return route.request().headers()["x-aboiteau-session-id"] !== expected
+  }
+
   const endpoints: Record<string, (route: Route) => Promise<void>> = {
     "GET /api/session": session,
     "GET /api/auth/config": route => route.fulfill({ json: { slack: false, signup: true } }),
@@ -154,6 +172,7 @@ async function intercept(context: BrowserContext) {
     }
     const key = request.method() + " " + path
     if (request.headers().authorization) state.unexpected.push("authorization header")
+    if (scopeCheck(route, path)) return route.fulfill({ status: 401, json: {} })
     checkProviderRequest(route, path)
     const handler = endpoints[key]
     if (handler) return handler(route)
@@ -185,10 +204,48 @@ async function signIn(page: Page, fixture: Fixture) {
   await page.getByLabel("Password", { exact: true }).fill("fixture-password")
   await button(page, "Sign in").click()
   await page.getByRole("alert").filter({ hasText: "agent access" }).waitFor()
-  assert(await page.getByLabel("Default model").isHidden())
+  assert(await modelBox(page).isHidden())
   fixture.bound = true
   await button(page, "Try again").click()
-  await page.getByLabel("Default model").waitFor()
+  await modelBox(page).waitFor()
+}
+
+const modelBox = (page: Page) => page.getByRole("combobox", { name: "Default model", exact: true })
+const selected = (page: Page) => page.locator("#model-status strong")
+
+async function chooseModel(page: Page, ref: string) {
+  const model = modelBox(page)
+  await model.click()
+  await model.fill(ref)
+  const option = page.getByRole("option").filter({ hasText: ref }).first()
+  await option.waitFor()
+  await option.click()
+  assert.equal(await selected(page).textContent(), ref)
+}
+
+async function effort(page: Page) {
+  const model = modelBox(page)
+  await model.click()
+  await model.fill("absent")
+  await page.getByText("No matching models").waitFor()
+  await model.fill("fixture/large")
+  await page.getByRole("option").filter({ hasText: "Adjustable effort" }).waitFor()
+  assert.equal(await page.getByRole("option").count(), 2)
+  await model.press("ArrowDown")
+  await model.press("Enter")
+  const dial = page.getByRole("slider", { name: "Reasoning effort" })
+  await dial.waitFor()
+  assert.equal(await dial.getAttribute("aria-valuetext"), "Default")
+  await dial.press("End")
+  assert.equal(await selected(page).textContent(), "fixture/large#max")
+  await dial.press("ArrowLeft")
+  assert.equal(await dial.getAttribute("aria-valuetext"), "Extra high")
+  await dial.locator('[data-stop="5"]').click()
+  assert.equal(await selected(page).textContent(), "fixture/large#high")
+  await inspectLayout(page, "effort")
+  await button(page, "Refresh models").click()
+  await dial.waitFor()
+  assert.equal(await dial.getAttribute("aria-valuetext"), "High")
 }
 
 async function checkKeyPosition(page: Page) {
@@ -204,6 +261,7 @@ async function connections(page: Page, fixture: Fixture) {
   const save = button(page, "Save API key")
   const warning = page.getByText(/Repository code may access provider credentials at runtime/)
   await warning.waitFor()
+  await page.locator("#model-status").filter({ hasText: "Cached" }).waitFor()
   await provider.selectOption("new")
   await button(page, "Add API key").press("Enter")
   assert(await warning.isVisible())
@@ -230,20 +288,19 @@ async function connections(page: Page, fixture: Fixture) {
   await button(page, "Replace API key").waitFor()
   assert(!await page.evaluate(secret => JSON.stringify([localStorage, sessionStorage]).includes(secret), fakeKey))
   await inspectLayout(page, "connected")
-  const model = page.getByLabel("Default model")
-  await page.getByLabel("Search models").fill("preview")
-  await model.selectOption("new/release/latest")
+  await page.locator("#model-status").filter({ hasText: "Live" }).waitFor()
+  await chooseModel(page, "new/release/latest")
   fixture.catalogue = false
   await button(page, "Refresh models").click()
   await button(page, "Retry catalogue").waitFor()
-  assert.equal(await model.inputValue(), "new/release/latest")
+  assert.equal(await selected(page).textContent(), "new/release/latest")
   fixture.catalogue = true
   await button(page, "Disconnect").click()
   await button(page, "Confirm disconnect").click()
   await page.getByText(/isn’t currently available/).waitFor()
-  assert.equal(await model.inputValue(), "new/release/latest")
+  assert.equal(await selected(page).textContent(), "new/release/latest")
   await button(page, "Discard changes").click()
-  assert.equal(await model.inputValue(), "fixture/small")
+  assert.equal(await selected(page).textContent(), "fixture/small")
   fixture.providers = false
   await page.locator("#providers").getByRole("button", { name: "Refresh" }).click()
   await button(page, "Retry providers").waitFor()
@@ -263,13 +320,12 @@ async function connections(page: Page, fixture: Fixture) {
   await page.getByText("Sign-in required").waitFor()
   await button(page, "Sign in again").click()
   await button(page, "Continue with OpenCode account").click()
-  await page.getByText("Provider connected.").waitFor()
+  await page.getByText("Sign-in finished.").waitFor()
   await button(page, "Switch account").waitFor()
   assert.equal(fixture.writes.length, 0)
 }
 
 async function configure(page: Page, fixture: Fixture) {
-  const model = page.getByLabel("Default model")
   const repository = page.getByLabel("GitHub repository URL")
   await page.getByRole("radio", { name: /Use GitHub/ }).check()
   const save = button(page, "Save and open conversation")
@@ -292,12 +348,12 @@ async function configure(page: Page, fixture: Fixture) {
   await button(page, "Discard edits and reload").click()
   await button(page, "Open new conversation").waitFor()
   assert(await repository.isHidden())
-  await model.selectOption("fixture/large")
+  await effort(page)
   await save.click()
   await verifyFresh(page)
   assert.deepEqual(fixture.writes, [
     { expectedVersion: 7, workspaceRepo: repo, workspaceBranch: "main", model: "fixture/small", streaming: true, pollSeconds: 2 },
-    { expectedVersion: 8, workspaceRepo: "", workspaceBranch: "main", model: "fixture/large", streaming: true, pollSeconds: 3 },
+    { expectedVersion: 8, workspaceRepo: "", workspaceBranch: "main", model: "fixture/large#high", streaming: true, pollSeconds: 3 },
   ])
   await inspectLayout(page, "new-conversation")
   await page.goto(origin + "/onboarding/")
@@ -352,7 +408,7 @@ async function githubDefault(page: Page, fixture: Fixture) {
   await verifyFresh(page)
   assert.deepEqual(fixture.writes.at(-1), {
     expectedVersion: 10, workspaceRepo: repo, workspaceBranch: "release/v2",
-    model: "fixture/large", streaming: false, pollSeconds: 6,
+    model: "fixture/large#high", streaming: false, pollSeconds: 6,
   })
   await page.getByText(/New workspaces use the default in/).waitFor({ state: "attached" })
   await page.goto(origin + "/settings/")
@@ -361,21 +417,64 @@ async function githubDefault(page: Page, fixture: Fixture) {
   assert.equal(await page.getByLabel("Base branch").inputValue(), "release/v2")
 }
 
+async function editPolicy(page: Page, fixture: Fixture) {
+  const budget = page.locator("#dailyBudgetUSD")
+  const limits = page.locator("#maxContainers")
+  const ask = page.locator("#ask")
+  const deny = page.locator("#deny")
+  const save = button(page, "Save settings")
+  assert.equal(await deny.inputValue(), "private-rule")
+  await ask.fill("test *\ntest *")
+  await save.click()
+  await page.getByRole("alert").filter({ hasText: "duplicate patterns" }).waitFor()
+  assert.equal(await ask.getAttribute("aria-invalid"), "true")
+  await button(page, "Restore saved limits and rules").click()
+  assert.equal(await ask.inputValue(), "")
+  await budget.fill("6.25")
+  await limits.fill("2")
+  await page.locator("#allow").fill("pwd")
+  await ask.fill("test *")
+  await deny.fill("private-rule\nextra-rule")
+  await button(page, "Refresh models").click()
+  await page.locator("#model-status").filter({ hasText: "Live" }).waitFor()
+  assert.equal(await budget.inputValue(), "6.25")
+  const before = fixture.writes.length
+  fixture.conflict = true
+  await save.click()
+  await page.getByRole("alert").filter({ hasText: "changed elsewhere" }).waitFor()
+  assert.equal(await ask.inputValue(), "test *")
+  await button(page, "Discard edits and reload").click()
+  await page.getByText("loaded", { exact: true }).waitFor()
+  assert.equal(await budget.inputValue(), "10")
+  await budget.fill("6.25")
+  await limits.fill("2")
+  await page.locator("#allow").fill("pwd")
+  await ask.fill("test *")
+  await deny.fill("private-rule\nextra-rule")
+  await inspectLayout(page, "policy")
+  await save.click()
+  await page.getByText("saved", { exact: true }).first().waitFor()
+  assert.equal(fixture.writes.length, before + 2)
+  await page.reload()
+  assert.equal(await budget.inputValue(), "6.25")
+  assert.equal(await limits.inputValue(), "2")
+  assert.equal(await ask.inputValue(), "test *")
+  assert.equal(await deny.inputValue(), "private-rule\nextra-rule")
+  assert.equal(await page.locator("#allow").inputValue(), "pwd")
+}
+
 async function manage(page: Page, fixture: Fixture) {
   fixture.catalogue = false
   await page.goto(origin + "/settings/")
-  const model = page.getByLabel("Default model")
+  const model = modelBox(page)
   const retry = button(page, "Retry catalogue")
   await retry.waitFor()
   assert(await model.isDisabled())
-  assert.equal(await model.inputValue(), "fixture/large")
+  assert.equal(await selected(page).textContent(), "fixture/large#high")
   fixture.catalogue = true
   await retry.click()
-  await page.locator("#modelSelect:enabled").waitFor()
-  const policy = page.locator("#permissions")
-  assert.equal(await policy.locator("textarea,input,select,[contenteditable=true]").count(), 0)
-  await policy.getByText("Block · 1 pattern").click()
-  assert(await policy.getByText("private-rule").isVisible())
+  await page.locator("#model-status").filter({ hasText: "Live" }).waitFor()
+  assert.equal(await page.getByRole("slider", { name: "Reasoning effort" }).getAttribute("aria-valuetext"), "High")
   const poll = page.locator("#pollSeconds")
   await poll.fill("5")
   await button(page, "Discard changes").click()
@@ -392,9 +491,10 @@ async function manage(page: Page, fixture: Fixture) {
   fixture.unavailable = false
   await save.click()
   await page.getByText("saved", { exact: true }).first().waitFor()
-  const body = { expectedVersion: 9, workspaceRepo: "", workspaceBranch: "main", model: "fixture/large", streaming: false, pollSeconds: 6 }
+  const body = { expectedVersion: 9, workspaceRepo: "", workspaceBranch: "main", model: "fixture/large#high", streaming: false, pollSeconds: 6 }
   assert.deepEqual(fixture.writes.slice(2), [body, body])
   await githubDefault(page, fixture)
+  await editPolicy(page, fixture)
   await page.locator(".account-menu summary").click()
   await button(page, "Sign out").click()
   await page.getByLabel("Email", { exact: true }).waitFor()
@@ -407,8 +507,7 @@ async function switchOwner(page: Page, fixture: Fixture) {
   await button(page, "Sign in").click()
   await page.locator("#connection").getByText(secondEmail).waitFor()
   assert.equal(await page.locator("#pollSeconds").inputValue(), "4")
-  const policy = await page.locator("#permissions").textContent()
-  assert(policy?.includes("another-rule") && !policy.includes("private-rule"))
+  assert.equal(await page.locator("#deny").inputValue(), "another-rule")
   fixture.bound = false
   await page.goto(origin + "/workspace/")
   await page.getByRole("alert").filter({ hasText: "Workspace access unavailable" }).waitFor()

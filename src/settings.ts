@@ -1,6 +1,8 @@
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
 import { DENY_COMMANDS, SAFE_COMMANDS } from "./permissions"
+import { isTurnModel } from "./turn-model"
+import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
 export interface PermissionLists {
   /** Shell patterns allowed without asking. */
@@ -25,6 +27,8 @@ export interface HarnessSettings {
   /** Maximum conversation containers running at once. */
   maxContainers: number
   permissions: PermissionLists
+  policyBounds?: AgentPolicyBounds
+  ownerPolicy?: Partial<AgentPolicy>
   /** First-run connection state; written by the onboarding API, never by PUT. */
   onboarding: OnboardingState
   /** Bumped on every save; conversation DOs restart when it changes. */
@@ -140,8 +144,14 @@ export function normalizeSettings(
   }
 }
 
-const MAX_LIST = 200
-const MAX_PATTERN = 200
+export const MAX_PERMISSION_PATTERNS = 200
+export const MAX_PATTERN_LENGTH = 200
+
+function validSettingsModel(value: unknown, current: string): value is string {
+  // Live catalogues can use nested IDs. Preserve a verified choice on unrelated writes.
+  if (value === current && isTurnModel(value)) return true
+  return typeof value === "string" && /^[^/\s]+\/[^/\s]+(#[\w.-]+)?$/.test(value)
+}
 
 export function validateSettings(
   input: unknown,
@@ -164,7 +174,7 @@ export function validateSettings(
   }
 
   const model = body.model ?? base.model
-  if (typeof model !== "string" || !/^[^/\s]+\/[^/\s]+(#[\w.-]+)?$/.test(model)) {
+  if (!validSettingsModel(model, base.model)) {
     return { ok: false, error: "model must be provider/model or provider/model#variant" }
   }
 
@@ -200,11 +210,11 @@ export function validateSettings(
   const permissions: PermissionLists = { allow: [], ask: [], deny: [] }
   for (const key of ["allow", "ask", "deny"] as const) {
     const list = permissionsInput?.[key] ?? base.permissions[key]
-    if (!Array.isArray(list) || list.length > MAX_LIST) {
-      return { ok: false, error: `permissions.${key} must be an array of at most ${MAX_LIST} patterns` }
+    if (!Array.isArray(list) || list.length > MAX_PERMISSION_PATTERNS) {
+      return { ok: false, error: `permissions.${key} must be an array of at most ${MAX_PERMISSION_PATTERNS} patterns` }
     }
     for (const pattern of list) {
-      if (typeof pattern !== "string" || !pattern.trim() || pattern.length > MAX_PATTERN) {
+      if (typeof pattern !== "string" || !pattern.trim() || pattern.length > MAX_PATTERN_LENGTH) {
         return { ok: false, error: `permissions.${key} contains an invalid pattern` }
       }
     }

@@ -361,6 +361,28 @@ for error recovery and the trust boundary. Provider keys and access tokens
 are exposed to trusted runtime code. Keep untrusted repositories out of the
 pilot.
 
+## Catalogue, agent policy and image qualification
+
+The Settings team exercised the searchable model picker, effort dial, policy
+edit, save, reload, conflict recovery and invalid input at 1280, 375 and 320
+pixels with synthetic browser sessions. An isolated OpenCode 2.4.2 server
+exposed none, minimal, low, medium, high, xhigh and max variants. Switching a
+session to high and then to the unqualified model returned high and default
+respectively. No prompt was sent. Worker fixtures check the active model
+when a synthetic prompt arrives, the settings revision, per-agent admission
+and lease limits, retained operator rules, and public catalogue caching.
+
+[PR 307 qualification](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49009067116)
+passed the Worker gate, native AMD64 container smoke, both image transitions
+and native handoff using the PR head `eb3d9e9` and previous image source
+`166432d`. This rebuild checks source. An authenticated pull of the published
+registry manifest was unavailable. Both deployed pins on the reviewed
+Worker `1fc6f11b` remained `86d9b9d`. The proposed matching pair `7771a50`
+was held for separate release approval. Keep pinned branch starts disabled
+until both images are compatible and older warm containers have drained.
+Avoid rolling back to a Worker that ignores provider removals. Keep the
+[release checks](../runbook.md) in place for superseding images.
+
 ## Before widening access
 
 1. Confirm the candidate's Linux checks and paired image digests. On an isolated

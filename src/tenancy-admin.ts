@@ -178,10 +178,17 @@ async function agentBudgetRoute(request: Request, env: TenancyAdminEnv, db: Tena
   if (update instanceof Response) return update
   const response = await settings.fetch(update ? "https://settings/put" : "https://settings/get", update)
   if (!response.ok) return Response.json({ error: "agent budget unavailable" }, { status: 503 })
-  const { dailyBudgetUSD } = await response.json<{ dailyBudgetUSD: number }>()
+  const { dailyBudgetUSD, policyBounds } = await response.json<{ dailyBudgetUSD: number; policyBounds?: { dailyBudgetUSD: number } }>()
   if (!Number.isFinite(dailyBudgetUSD)) return Response.json({ error: "invalid agent budget" }, { status: 503 })
-  if (update) logEvent("tenancy.admin.budget", { ...agent, dailyBudgetUSD })
-  return Response.json({ ...agent, dailyBudgetUSD }, { headers: { "cache-control": "no-store" } })
+  const budget = agentBudgetView(agent, dailyBudgetUSD, policyBounds)
+  if (update) logEvent("tenancy.admin.budget", budget)
+  return Response.json(budget, { headers: { "cache-control": "no-store" } })
+}
+
+/** Separate a tighter owner limit from the operator ceiling without exposing any other policy. */
+function agentBudgetView(agent: AgentRef, dailyBudgetUSD: number, bounds?: { dailyBudgetUSD: number }) {
+  const operatorDailyBudgetUSD = bounds?.dailyBudgetUSD ?? dailyBudgetUSD
+  return { ...agent, dailyBudgetUSD, ...(operatorDailyBudgetUSD !== dailyBudgetUSD && { operatorDailyBudgetUSD }) }
 }
 
 async function budgetUpdate(request: Request): Promise<RequestInit | Response> {

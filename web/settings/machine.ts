@@ -1,6 +1,8 @@
 import type { AgentPreferences } from "../../src/agent-preferences"
 
-export type SettingsDraft = {
+import { policyDraft, type PolicyDraft } from "./policy-draft"
+
+export type SettingsDraft = PolicyDraft & {
   workspaceRepo: string
   workspaceBranch: string
   model: string
@@ -45,6 +47,7 @@ export type SettingsState = {
 
 
 export const emptyDraft: SettingsDraft = {
+  dailyBudgetUSD: "", maxContainers: "", allow: "", ask: "", deny: "",
   workspaceRepo: "",
   workspaceBranch: "",
   model: "",
@@ -55,6 +58,7 @@ export const emptyDraft: SettingsDraft = {
 
 export function toDraft(settings: AgentPreferences): SettingsDraft {
   return {
+    ...policyDraft(settings),
     workspaceRepo: settings.workspaceRepo,
     workspaceBranch: settings.workspaceBranch,
     model: settings.model,

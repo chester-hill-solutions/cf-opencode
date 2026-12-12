@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useReducer } from "react"
 import type { AgentIntegration, AgentOAuthAttempt, AgentOAuthStatus } from "../../src/agent-providers"
-import { api } from "../shared/api"
+import { agentApi } from "./agent-api"
 import { useAgentResource } from "./use-agent-resource"
 
 const path = "/api/agent/integrations"
@@ -55,21 +55,21 @@ async function mutate(action: Action, value: string, signal: AbortSignal, cancel
   const base = connectionPath(action.provider)
   switch (action.kind) {
     case "key":
-      await api("", base + "/connect/key", { body: { key: value, replace: action.replace }, signal })
+      await agentApi(base + "/connect/key", { body: { key: value, replace: action.replace }, signal })
       return
     case "disconnect":
-      await api("", base + "/connections/" + encodeURIComponent(action.credential.id), { method: "DELETE", signal })
+      await agentApi(base + "/connections/" + encodeURIComponent(action.credential.id), { method: "DELETE", signal })
       return
     case "oauth": {
       const body = { methodID: action.method.id, replace: action.replace }
-      return validate(await api<AgentOAuthAttempt>("", base + "/connect/oauth", { body, signal }))
+      return validate(await agentApi<AgentOAuthAttempt>(base + "/connect/oauth", { body, signal }))
     }
     case "attempt":
       if (cancel) {
-        await api("", attemptPath(action), { method: "DELETE", signal })
+        await agentApi(attemptPath(action), { method: "DELETE", signal })
         return
       }
-      await api("", attemptPath(action) + "/complete", { body: { code: value }, signal })
+      await agentApi(attemptPath(action) + "/complete", { body: { code: value }, signal })
       return { ...action.attempt, mode: "auto" as const, paste: undefined }
   }
 }
@@ -87,16 +87,16 @@ function useSignInStatus(action: Action | undefined, finish: Finish) {
     if (action?.kind !== "attempt") return
     const target = attemptPath(action)
     const controller = new AbortController()
-    const expired = () => finish("error", "Sign-in expired. Start again.")
+    const expired = () => finish("error", "Sign-in expired. Check your connections before starting again.")
     const expiry = setTimeout(expired, Math.max(0, action.attempt.time.expires - Date.now()))
     let failures = 0
     let timer: ReturnType<typeof setTimeout>
     async function poll() {
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
-        const { status } = await api<AgentOAuthStatus>("", target, { body: {}, signal })
+        const { status } = await agentApi<AgentOAuthStatus>(target, { body: {}, signal })
         if (controller.signal.aborted) return
-        if (status === "complete") return finish("success", "Provider connected.")
+        if (status === "complete") return finish("success", "Sign-in finished.")
         if (status === "expired") return expired()
         if (status !== "pending") return finish("error", "Sign-in failed. Try again.")
         failures = 0
@@ -120,11 +120,14 @@ export function useProviders(refreshModels: () => void) {
   const { refresh } = catalogue
   const [operation, dispatch] = useReducer(reduceOperation, { status: "idle", message: "" })
   const request = useRef<AbortController | null>(null)
-  const finish = useCallback<Finish>((status, message) => {
-    dispatch({ type: "finish", status, message })
+  const refreshAll = useCallback(() => {
     refresh()
     refreshModels()
   }, [refresh, refreshModels])
+  const finish = useCallback<Finish>((status, message) => {
+    dispatch({ type: "finish", status, message })
+    refreshAll()
+  }, [refreshAll])
   useSignInStatus(operation.status === "editing" ? operation.action : undefined, finish)
   /**
    * @effect Bind credential changes to the current settings page.
@@ -162,7 +165,7 @@ export function useProviders(refreshModels: () => void) {
     else dispatch({ type: "cancel" })
   }
 
-  return { operation, catalogue, start, run, cancel, editing: "action" in operation }
+  return { operation, catalogue: { ...catalogue, refresh: refreshAll }, start, run, cancel, editing: "action" in operation }
 }
 export type ProviderState = ReturnType<typeof useProviders>
 export type ProviderAction = Action

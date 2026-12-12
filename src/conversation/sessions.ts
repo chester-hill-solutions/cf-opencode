@@ -134,7 +134,9 @@ export class ConversationSessions {
 
   private async applyModel(sessionID: string, state: ConversationState, requested?: string): Promise<void> {
     if (requested) return this.applyRequestedModel(sessionID, requested)
-    const configured = parseModelRef(state.modelOverride ?? (await this.options.settings()).model)
+    const model = state.modelOverride ?? (await this.options.settings()).model
+    const configured = parseModelRef(model)
+    if (configured?.variant) return this.applyRequestedModel(sessionID, model)
     if (configured) await this.options.withClient((client) => client.session.switchModel({ sessionID, model: configured }))
   }
 
