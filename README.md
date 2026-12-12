@@ -15,6 +15,7 @@ publishing a draft pull request.
 | Try a task on an existing deployment | [First run in the browser](#first-run-in-the-browser) |
 | Delegate parallel tasks from a coding harness | [Connect a branch client](#connect-a-branch-client) |
 | Run Aboiteau in my Cloudflare account | [Deployment checklist](#deploy-workers-builds-no-local-docker) |
+| Check a delegated branch in a compatible MCP client | [Branch status app](docs/mcp-apps.md) |
 | Build an integration | [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
 
 **Use trusted repositories and collaborators.** Separate workspaces keep

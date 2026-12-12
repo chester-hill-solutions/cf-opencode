@@ -75,6 +75,7 @@ jobs:
           bun scripts/smoke-agent-switch.ts
           bun --no-env-file scripts/smoke-provider-clients.ts
           bun scripts/smoke-openai-channel.ts
+          bun --no-env-file scripts/smoke-mcp-app.ts
           bun scripts/smoke-workspace-team.ts
           bun scripts/smoke-work-branch.ts
           bun scripts/smoke-work-publish.ts
