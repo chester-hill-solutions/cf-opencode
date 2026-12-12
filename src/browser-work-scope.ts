@@ -128,5 +128,16 @@ function scopedAction({ request, env, url, actor, agent, operation, agentScope }
   }
   if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
   if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
-  return scopedConversation(request, url.pathname.split("/").filter(Boolean), agent) ? undefined : denied()
+  return authorizedWork(request, url, actor, agent)
+}
+
+function authorizedWork(request: Request, url: URL, actor: BrowserActor, agent: AgentRef) {
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (!scopedConversation(request, parts, agent)) return denied()
+  // A long-lived stream would outlive the access grant. Require a separately
+  // authorized snapshot for every shared-agent reply update.
+  if (parts[3] === "events" && actor.binding?.tenantID !== agent.tenantID) {
+    return new Response(null, { status: 204, headers: noStore })
+  }
+  return undefined
 }

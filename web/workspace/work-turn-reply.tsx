@@ -27,6 +27,7 @@ function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: bo
     let timer: ReturnType<typeof setTimeout> | undefined
     let cursor = 0
     let needsSnapshot = true
+    let polling = false
     let settled = !live
     let delay = 750
 
@@ -45,10 +46,16 @@ function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: bo
       timer = setTimeout(() => void follow(), delay)
       delay = Math.min(delay * 2, 8_000)
     }
+    function poll() {
+      polling = true
+      needsSnapshot = true
+      timer = setTimeout(() => void follow(), 3_000)
+    }
     async function follow() {
       try {
         if (needsSnapshot) await snapshot()
         if (settled) return
+        if (polling) return poll()
         const end = await streamWorkReply(source, cursor, signal, {
           connected: () => update(current => ({ ...current, error: "", reconnecting: false })),
           sequence: (id) => { cursor = id; delay = 750 },
@@ -56,8 +63,7 @@ function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: bo
         })
         signal.throwIfAborted()
         if (end === "settled") await finish()
-        else if (end === "reload") reload()
-        else reconnect()
+        else resume(end)
       } catch (cause) {
         if (signal.aborted) return
         if (live && canRetry(cause)) reconnect()
@@ -69,8 +75,9 @@ function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: bo
       needsSnapshot = true
       await snapshot()
     }
-    function reload() {
-      needsSnapshot = true
+    function resume(end: "reload" | "poll" | "disconnect") {
+      if (end === "poll") return poll()
+      if (end === "reload") needsSnapshot = true
       reconnect()
     }
 

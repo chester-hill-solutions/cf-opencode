@@ -58,3 +58,9 @@ it("requests a durable reload on reset or a gap, keeping the last known cursor",
   nextFetch(async () => streamResponse(reply(final, 6)))
   expect(await streamWorkReply(source, 4, signal, observer)).toBe("reload")
 })
+
+it("uses fresh authorized reads when the server declines a long-lived subscription", async () => {
+  const unexpected = () => { throw new Error("Received a shared stream event") }
+  nextFetch(async () => new Response(null, { status: 204 }))
+  expect(await streamWorkReply(source, 0, signal, { connected: unexpected, sequence: unexpected, reply: unexpected })).toBe("poll")
+})

@@ -17,7 +17,7 @@ interface ReplyStreamObserver {
   reply(text: string): void
 }
 
-type StreamEnd = "disconnect" | "reload" | "settled"
+type StreamEnd = "disconnect" | "reload" | "settled" | "poll"
 const STREAM_IDLE_MS = 40_000
 
 function sequence(value: string | null | undefined): number {
@@ -95,6 +95,7 @@ export async function streamWorkReply(
       headers, signal: AbortSignal.any([signal, idle.signal]),
     })
     signal.throwIfAborted()
+    if (response.status === 204) return "poll"
     observer.connected()
     return await readReplyFrames(response, replyFrames(source.turnID, after, observer), activity)
   } finally { clearTimeout(timer) }
