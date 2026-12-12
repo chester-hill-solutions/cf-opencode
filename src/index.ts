@@ -1,4 +1,3 @@
-import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
@@ -38,6 +37,7 @@ import {
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
+import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
 import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
@@ -125,8 +125,8 @@ function isProjectSetupOperatorPath(url: URL): boolean {
 }
 
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
   if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
   if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
   // Public, non-secret auth configuration for the browser sign-in form.
   const config = authConfigRoute(request, env, url)
