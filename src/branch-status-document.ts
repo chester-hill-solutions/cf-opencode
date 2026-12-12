@@ -17,7 +17,7 @@ const template = String.raw`<!doctype html>
   color:var(--color-text-primary, light-dark(#182823,#ebf4ee)); --muted:var(--color-text-secondary,light-dark(#506358,#a4b9ae));
   --edge:var(--color-border-tertiary,light-dark(#dce7e1,#35483f)); --accent: light-dark(#136349,#8be2bc) }
 body { margin:0; overflow-wrap:anywhere }
-main { padding:1rem; max-width:50rem; margin:auto }
+main { padding:1rem; max-width:56rem; margin:auto }
 header,footer { display:flex; align-items:center; gap:.65rem; flex-wrap:wrap }
 header { justify-content:space-between }
 small,dt { color:var(--muted); font-size:.9rem }
@@ -36,16 +36,16 @@ button:disabled { opacity:.65; cursor:wait }
 #note { color:var(--muted); margin-bottom:0 }
 </style></head>
 <body><main>
-<header><div><small>Aboiteau · Branch</small><h1 id="slot">Branch status</h1></div><span id="state" hidden></span></header>
+<header><div><small>Aboiteau branch &middot; Read only</small><h1 id="slot">Branch status</h1></div><span id="state" hidden></span></header>
 <section id="result" hidden>
-<p id="progress"></p><p id="attention" role="status"></p>
+<p id="progress" aria-live="polite"></p><p id="attention" role="status"></p>
 <details><summary>Checkpoint and revision</summary>
-<dl><dt>Base commit</dt><dd id="base"></dd><dt>Checkpoint</dt><dd id="checkpoint"></dd>
+<dl><dt>Pinned commit</dt><dd id="base"></dd><dt>Checkpoint</dt><dd id="checkpoint"></dd>
 <dt>Branch</dt><dd id="branch"></dd><dt>Turn</dt><dd id="turn"></dd></dl>
 </details>
 <footer><button id="refresh" hidden>Refresh status</button><button id="open" hidden>Open in Work</button></footer>
 </section>
-<p id="note" role="status" aria-live="polite">Connecting to the host…</p>
+<p id="note" role="status" aria-live="polite">Connecting to the host&hellip;</p>
 </main>
 <script>
 "use strict";
@@ -111,6 +111,14 @@ button:disabled { opacity:.65; cursor:wait }
     if (typeof value !== "string" || !/^[a-z_]{1,48}$/.test(value)) return "Unknown";
     return value[0].toUpperCase() + value.slice(1).replaceAll("_", " ");
   }
+  const milestones = new Map([
+    ["tool_observed", "Tool activity recorded"],
+    ["step_observed", "Execution step recorded"],
+    ["completed_unsettled", "Waiting for usage settlement."],
+    ["failed_unsettled", "The turn failed. Usage settlement is pending."],
+    ["stop_settled", "Turn stopped and usage settled."],
+    ["retrying", "Retrying after a temporary failure."],
+  ]);
   const attention = new Map([
     ["approval", "Waiting for approval in Work."],
     ["settlement", "Usage settlement needs review in Work."],
@@ -136,7 +144,9 @@ button:disabled { opacity:.65; cursor:wait }
     text("slot", slot);
     text("state", label(claimed ? data.turn.state : data.status));
     const empty = data.status === "unavailable" ? "The original receipt is unavailable." : "No order has been accepted for this slot.";
-    text("progress", claimed ? label(data.turn.progress) : empty);
+    const progress = claimed ? data.turn.progress : null;
+    const detail = claimed && progress !== data.turn.state ? milestones.get(progress) || label(progress) : "";
+    text("progress", claimed ? detail : empty);
     text("attention", claimed ? attention.get(data.turn.attention) || "" : "");
     text("base", revision);
     text("checkpoint", checkpoint(data.recovery));
@@ -159,7 +169,7 @@ button:disabled { opacity:.65; cursor:wait }
       height:Math.ceil(el("note").closest("main").getBoundingClientRect().height)
     }));
     observer.observe(document.querySelector("main"));
-    text("note", "Waiting for the status receipt…");
+    text("note", "Waiting for the status receipt...");
   }
   function response(message) {
     if (!pending || message.id !== pending.id) return;
@@ -196,7 +206,7 @@ button:disabled { opacity:.65; cursor:wait }
   });
   el("refresh").onclick = () => {
     if (slot && features.serverTools && !pending) {
-      text("note", "Checking status…");
+      text("note", "Checking status...");
       request("tools/call", { name:"branch_status", arguments:{ slot } });
     }
   };

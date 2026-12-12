@@ -79,7 +79,8 @@ async function launch(page: Page, features: object, current = receipt) {
   await next(page, "ui/notifications/initialized")
   await post(page, { method: "ui/notifications/tool-input", params: { arguments: { slot: receipt.slot } } })
   await post(page, { method: "ui/notifications/tool-result", params: { structuredContent: current } })
-  await frame(page).getByText("Tool observed").waitFor()
+  await frame(page).getByText("Tool activity recorded").waitFor()
+  await frame(page).getByText("Aboiteau branch · Read only").waitFor()
   assert.equal(await page.locator("pre").count(), 0, "Loading must never request work or open a link")
 }
 
@@ -118,7 +119,7 @@ async function negatives(page: Page) {
   }, "*"))
   await post(page, { method: "ui/notifications/host-context-changed", params: { theme: "dark" } })
   await view.locator('html[style*="dark"]').waitFor()
-  assert(await view.getByText("Tool observed").isVisible())
+  assert(await view.getByText("Tool activity recorded").isVisible())
   assert.equal(await view.getByRole("button").count(), 0)
   await post(page, { method: "ui/resource-teardown", id: 33, params: { reason: "test" } })
   assert.deepEqual(await next(page, "reply"), { jsonrpc: "2.0", id: 33, result: {} })
