@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react"
 import { LinkButton } from "@aboiteau/ui"
+import { scopeKey } from "../shared/agent-scope"
 import { useSession } from "../shared/session"
 import { dateTime } from "./work-data"
 import { readClaimedWorkResults, workRunResultLink, type ClaimedWorkResult } from "./work-run-claim-data"
@@ -42,6 +43,6 @@ function ClaimedWorkResultsList() {
 export function ClaimedWorkResults() {
   const session = useSession()
   return session.status === "signed-in"
-    ? <ClaimedWorkResultsList key={`${session.session.user.id}:${session.session.session.id}`} />
+    ? <ClaimedWorkResultsList key={scopeKey(session.session)} />
     : null
 }

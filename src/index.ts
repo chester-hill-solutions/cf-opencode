@@ -17,11 +17,10 @@ import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
 import { identityHealth } from "./identity-health"
 import { workRunTransferRoute } from "./work-run-transfer-route"
+import { homeTenantConstraint, browserSessionContext, selectBrowserAgent } from "./browser-agent-access"
 import { browserWorkBoundary, indexBrowserBranch } from "./browser-work-scope"
 import {
   authenticateRequest,
-  requestTenantID,
-  sessionCSRFTokenFor,
   withSessionCookies,
   type AuthActor,
 } from "./auth-session"
@@ -143,7 +142,7 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
  * cookies are merged into whatever the table returns.
  */
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  const auth = await authenticateRequest(request, env, { tenantID: requestTenantID(url) })
+  const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
   if (!auth.ok) return auth.response
   if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
     return Response.json({ error: "operator authorization required" }, { status: 403 })
@@ -152,12 +151,13 @@ async function authorizedApi(request: Request, env: Env, url: URL, ctx: Executio
     return Response.json({ error: "unauthorized" }, { status: 401 })
   }
   const response = url.pathname === "/api/session" && request.method === "GET"
-    ? await sessionContext(env, auth.actor)
+    ? await browserSessionContext(env, auth.actor)
     : await handleScopedApi(request, env, url, { ctx, actor: auth.actor })
   return withSessionCookies(response, auth.actor)
 }
 
 async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
+  if (url.pathname === "/api/session/agent") return selectBrowserAgent(request, env, actor)
   const scoped = await browserWorkBoundary(request, env, url, actor)
   return scoped ?? handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session" })
 }
@@ -169,17 +169,6 @@ function workspaceForwardHeaders(method: string, kind: string | undefined, githu
   if (method !== "GET" && method !== "HEAD") headers["content-type"] = "application/json"
   if (kind === "review" && githubCI) headers[WORKSPACE_GITHUB_CI_AUTHORITY_HEADER] = "1"
   return headers
-}
-
-/** Who the browser session is, and the CSRF token for its next write. */
-async function sessionContext(env: Env, actor: AuthActor): Promise<Response> {
-  if (actor.kind !== "session") return Response.json({ error: "browser session required" }, { status: 400 })
-  return Response.json({
-    user: { id: actor.userID, email: actor.email },
-    session: { id: actor.sessionID },
-    binding: actor.binding,
-    csrfToken: await sessionCSRFTokenFor(env, actor.sessionID),
-  })
 }
 
 async function workspaceAccessMigrationRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {

@@ -4,6 +4,7 @@ import { settingsAgent, settingsVaultWorkspace } from "./vault"
 import { withAgentBounds, withOperatorBounds } from "./agent-policy"
 import { conversationRegistry } from "./conversation-registry"
 import { providerStoreRoute } from "./agent-provider-store"
+import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
@@ -132,14 +133,13 @@ export class Settings extends DurableObject<Env> {
       if (owner && sameCheckCollectorOwner(owner, candidate)) await this.ctx.storage.delete("checkCollectorOwner")
       return Response.json({ ok: true })
     }
+    if (url.pathname.startsWith("/agent-access/")) return agentAccessStore(request, this.ctx, this.env.TENANCY)
     if (url.pathname === "/agent-providers") return providerStoreRoute(request, this.ctx, await this.current())
     if (url.pathname === "/get") return Response.json(await this.current())
-
     if (url.pathname === "/preferences") {
       return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
     }
     if (`${request.method} ${url.pathname}` === "POST /put") return this.putSettings(request)
-
     if (url.pathname === "/onboarding" && request.method === "POST") {
       return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
     }

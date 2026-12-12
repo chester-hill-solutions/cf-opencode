@@ -488,3 +488,24 @@ describe("credential hygiene", () => {
     }
   })
 })
+
+test("an older session response cannot replace a newer agent selection or its CSRF token", async () => {
+  const prior = Promise.withResolvers<Response>()
+  let count = 0
+  const selected = { ...sessionBody, agentScope: "new", csrfToken: "current-csrf" }
+  const calls = mockFetch(path => {
+    if (path !== "/api/session") return Response.json({ ok: true })
+    count++
+    if (count === 1) return prior.promise
+    return Response.json(selected)
+  })
+  const first = refreshSession(true)
+  await refreshSession(true)
+  prior.resolve(Response.json({ ...sessionBody, agentScope: "old" }))
+  await first
+  await sessionFetch("/api/agent/preferences", { method: "PUT", body: "{}" })
+  const headers = new Headers(calls.at(-1)?.init?.headers)
+  expect(headers.get("x-aboiteau-agent-scope")).toBe("new")
+  expect(headers.get("x-aboiteau-session-id")).toBe(selected.session.id)
+  expect(headers.get("x-csrf-token")).toBe(selected.csrfToken)
+})

@@ -1,0 +1,84 @@
+import { createExecutionContext } from "cloudflare:test"
+import { expect } from "vitest"
+import worker from "../../src/index"
+import type { Env } from "../../src/env"
+import { ensureSessionBinding } from "../../src/auth-session"
+import { readSlackMappings } from "../../src/agent-access-grant"
+import { type AgentRef, conversationKey } from "../../src/tenancy"
+import { DEFAULT_AGENT } from "../../src/vault"
+import { AGENT_PREFERENCES_PATH, type AgentPreferences } from "../../src/agent-preferences"
+
+type Login = { email: string; userID: string; sessionID: string; cookie: string }
+type View = { binding: AgentRef | null; agentScope: string; agents: AgentRef[]; csrfToken: string }
+const switchPath = "/api/session/agent"
+const operatorPath = "/api/tenants/default/agents/default/browser-access"
+
+function browser(env: Env, login: Login) {
+  const origin = env.APP_ORIGIN ?? ""
+  const send = (path: string, init: RequestInit) => worker.fetch(new Request(origin + path, init), env, createExecutionContext())
+  const read = async () => (await send("/api/session", { headers: { cookie: login.cookie } })).json<View>()
+  const call = (view: View, path: string, value?: object, method = value ? "POST" : "GET") => send(path, {
+    method, body: JSON.stringify(value), headers: {
+      cookie: login.cookie, origin, "x-csrf-token": view.csrfToken, "x-aboiteau-session-id": login.sessionID,
+      "x-aboiteau-agent-scope": view.agentScope, "content-type": "application/json",
+    },
+  })
+  const admin = (method: string, value: object) => send(operatorPath, {
+    method, headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify(value),
+  })
+  return { read, call, admin }
+}
+
+async function share(db: D1Database, login: Login, home: AgentRef, admin: ReturnType<typeof browser>["admin"]) {
+  await db.prepare("INSERT INTO tenants VALUES ('default','TSWITCH','Shared',10,NULL)").run()
+  await db.prepare("INSERT INTO agents (id,tenant_id,name,created_at) VALUES ('default','default','Shared agent',11)").run()
+  await db.prepare("INSERT INTO channel_bindings VALUES ('TSWITCH','CONE','default',12), ('TSWITCH','CTWO','default',13)").run()
+  const { channelHash } = await readSlackMappings(db)
+  const saved = await admin("PUT", { expectedRevision: "initial", ...home, email: login.email,
+    userID: login.userID, slackTeamID: "TSWITCH", channelHash })
+  expect(saved.status).toBe(200)
+  return saved.json<{ revision: string }>()
+}
+
+async function editShared(view: View, call: ReturnType<typeof browser>["call"], home: AgentRef) {
+  const read = async () => (await call(view, AGENT_PREFERENCES_PATH)).json<AgentPreferences>()
+  const { workspaceRepo, workspaceBranch, pollSeconds, streaming, model, version } = await read()
+  const policy = { maxContainers: 1, dailyBudgetUSD: 1, permissions: { allow: ["pwd"], ask: [], deny: [] } }
+  const saved = await call(view, AGENT_PREFERENCES_PATH, { workspaceRepo, workspaceBranch, pollSeconds, streaming, model,
+    expectedVersion: version, policy }, "PUT")
+  expect(saved.status).toBe(200)
+  expect(await read()).toMatchObject(policy)
+  const get = (key: string) => call(view, "/api/conversations/" + encodeURIComponent(key))
+  expect((await get(conversationKey(DEFAULT_AGENT, "work-existing"))).ok).toBe(true)
+  expect((await get("legacy")).status).toBe(403)
+  expect((await get(conversationKey(home, "work-existing"))).status).toBe(403)
+  expect((await get(conversationKey({ ...DEFAULT_AGENT, agentID: "sibling" }, "work-existing"))).status).toBe(403)
+}
+
+export async function exerciseSwitch(env: Env, user: Login, second: Login, home: AgentRef) {
+  const { read, call, admin } = browser(env, user)
+  const initial = await read()
+  expect(initial.agents).toHaveLength(1)
+  const receipt = await share(env.TENANCY as D1Database, user, home, admin)
+  expect((await read()).agents).toHaveLength(2)
+  expect((await call({ ...initial, csrfToken: "" }, switchPath, DEFAULT_AGENT)).status).toBe(403)
+  expect((await call(initial, switchPath, DEFAULT_AGENT)).status).toBe(200)
+  const team = await read()
+  expect(team.binding).toMatchObject(DEFAULT_AGENT)
+  expect(team.csrfToken).not.toBe(initial.csrfToken)
+  expect((await call(initial, AGENT_PREFERENCES_PATH)).status).toBe(409)
+  expect((await call(initial, switchPath, home)).status).toBe(409)
+  expect((await call({ ...team, csrfToken: initial.csrfToken }, switchPath, home)).status).toBe(403)
+  await editShared(team, call, home)
+  await ensureSessionBinding(env, { id: second.sessionID, userId: second.userID })
+  const other = browser(env, second)
+  const personal = await other.read()
+  expect(personal.binding).toMatchObject(home)
+  expect(await (await other.call(personal, AGENT_PREFERENCES_PATH)).json()).toMatchObject({ dailyBudgetUSD: 0 })
+  expect((await admin("DELETE", { expectedRevision: receipt.revision })).ok).toBe(true)
+  expect((await call(team, AGENT_PREFERENCES_PATH)).status).toBe(403)
+  expect((await read()).binding).toBeNull()
+  expect((await call(team, switchPath, home)).status).toBe(200)
+  expect((await read()).binding).toMatchObject(home)
+  expect((await call(initial, AGENT_PREFERENCES_PATH)).status).toBe(409)
+}

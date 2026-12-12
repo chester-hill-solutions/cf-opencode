@@ -1306,3 +1306,37 @@ A checkpoint that fails is retried from the alarm up to three times (`checkpoint
 - `.stow` (the local S3 view) and `.state/cache` are excluded from checkpoints: files survive a restore, cached/provider state is rebuilt.
 - A crash mid-turn loses that turn (the checkpoint is written after settle).
 - Shared admin token; no tenants yet.
+
+### Switch between a personal and shared Slack agent
+
+Every new browser session starts on its verified personal default. An
+authorized user can explicitly switch between it and the shared Slack agent
+from Settings or Work. This changes the current browser session, including
+its other tabs. Save draft settings or complete any pending provider action
+first. Other tabs must re-read the active scope. Never replay a rejected
+write after a switch. Personal result claims stay personal.
+
+This grant provides owner-level browser access within the shared agent,
+including its existing scoped history, settings, provider connections and
+ongoing work in both bound channels. It provides no authority over unrelated
+tenants, unnamed legacy history or the global operator surface. Treat
+everyone with access to this workspace as trusted to run code that can use
+its credentials. Existing provider values are never displayed.
+
+An operator using API authorization can inspect
+`/api/tenants/default/agents/default/browser-access`. Only this unowned Slack
+target is eligible. Verify the recipient’s sole personal default, verified
+account, exact Slack team and expected channel mappings independently before
+writing. Compare the ordered channel digest and count with the GET receipt.
+On an empty grant only, PUT `expectedRevision`, `tenantID`, `agentID` (both
+personal), `userID`, `email`, `slackTeamID` and `channelHash` in a JSON body.
+Protect these identifiers. Never put them or a bearer token in a URL, log,
+commit or shell history. If the response is lost, inspect the receipt before
+retrying. Existing grants cannot be overwritten.
+
+To withdraw access, DELETE with only the last confirmed `expectedRevision`.
+Verify the new receipt has no active grant. Revocation prevents subsequent
+access. It does not cancel accepted work, undo changes, or remove previous
+copies of data. An invalidated grant leaves the selected scope unavailable
+until the user explicitly switches back. No tenant reassignment, channel
+rebinding, storage migration or provider-key copy is involved.

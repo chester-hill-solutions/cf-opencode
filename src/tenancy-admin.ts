@@ -7,6 +7,7 @@
  */
 
 import { createAuth, type AuthEnv } from "./auth"
+import { adminGrantRoute } from "./agent-access-grant"
 import { defaultAgentID } from "./auth-session"
 import { parseObjectJson } from "./http-json"
 import { logEvent } from "./log"
@@ -133,6 +134,7 @@ async function tenantsRoute(
   parts: string[],
 ): Promise<Response> {
   if (parts.length === 2) return tenantsCollectionRoute(request, db)
+  if (parts.join("/") === "api/tenants/default/agents/default/browser-access") return adminGrantRoute(request, env.SETTINGS)
   const tenantID = safeDecode(parts[2] ?? "")
   if (!tenantID || !validTenantID(tenantID)) return badRequest("invalid tenant id")
   return tenantDetailRoute(request, env, db, { tenantID, suffix: parts.slice(3) })
