@@ -1,3 +1,4 @@
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
 import { toMillis, turnMessages, type MessageInfo } from "../messages"
@@ -40,6 +41,7 @@ export interface UsageSettingsPort {
 
 export interface ConversationUsageOptions {
   conversationID: string
+  key?(): string | undefined
   store: ConversationStore
   settings: UsageSettingsPort
   withClient<T>(fn: (client: OpenCodeClient) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
@@ -333,6 +335,9 @@ export class ConversationUsage {
   }
 
   private async report(usage: NonNullable<ReturnType<typeof durableUsageEvent>>, cutoverID?: string): Promise<void> {
+    // The broker records provider usage before returning the reply. Retain
+    // normal durable proof and cursor checks without charging its tokens twice.
+    if (isBrokerTurn(this.options.key?.())) return
     const response = await this.options.settings.fetch("https://settings/usage", {
       method: "POST",
       body: JSON.stringify({ conversationID: this.options.conversationID, ...usage, ...(cutoverID ? { cutoverID } : {}) }),

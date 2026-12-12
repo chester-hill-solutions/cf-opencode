@@ -1,3 +1,4 @@
+import { channelModel } from "./provider-channel/types"
 import {
   PROVIDER_PROXY_HOST,
   PROVIDER_PROXY_ID,
@@ -44,4 +45,13 @@ export function providerProxyConfig(model: string, token: string): ProviderProxy
       },
     },
   }
+}
+
+/** The root control process constructs the route. Clients cannot inject
+ * provider packages, arbitrary origins or unscoped account credentials. */
+export function brokerConfig(model?: string, token?: string) {
+  if (token === undefined) return
+  const config = providerProxyConfig(channelModel, token)
+  if (config.model !== model) throw new TypeError("unexpected provider proxy model")
+  return config
 }

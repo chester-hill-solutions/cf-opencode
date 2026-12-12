@@ -6,13 +6,13 @@ import { sha256Hex } from "../control-auth"
 import type { ProviderGrant } from "./keys"
 import type { ProviderResult } from "./types"
 
-type Task = { grant: ProviderGrant; execution: string; turn?: string; model?: string }
+type Task = { broker?: { scope: { conversationID: string } }; grant: ProviderGrant; execution: string; turn?: string; model?: string }
 type Observation = { state: "pending" | "interactive" | "failed" | "cancelled" } | { state: "completed"; result: ProviderResult }
 
 function target(env: Env, job: Task) {
   // The slash is outside every public Work key alphabet. A client-supplied
   // conversation, alias, session, or tool argument never selects this target.
-  return conversationStub(env, conversationKey(job.grant.agent, "/provider-turn-" + job.execution))
+  return conversationStub(env, job.broker?.scope.conversationID ?? conversationKey(job.grant.agent, "/provider-turn-" + job.execution))
 }
 
 export async function startAgent(env: Env, job: Task, text: string, replay: boolean) {

@@ -1,3 +1,4 @@
+import { isBrokerTurn } from "../provider-channel/broker-key"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 import type { ConversationRuntime } from "./runtime"
@@ -102,7 +103,9 @@ export class ConversationImages {
   async snapshotHandle(): Promise<ContainerSnapshot | undefined> {
     const binding = await this.options.storage.get<unknown>("containerImageVariant")
     if (binding === "evented" || this.options.runtime.imageVariant === "evented" || this.isEventedCanary()) return undefined
-    return this.options.storage.get<ContainerSnapshot>("snapshot")
+    const snapshot = await this.options.storage.get<ContainerSnapshot>("snapshot")
+    if (snapshot && isBrokerTurn(this.options.key())) throw new Error("Isolated jobs cannot resume container snapshots")
+    return snapshot
   }
 
   private isEventedCanary(): boolean {

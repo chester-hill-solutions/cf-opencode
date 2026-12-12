@@ -2,11 +2,12 @@ import type { Env } from "../env"
 import { agentSettingsName } from "../vault"
 import { isTurnModel } from "../turn-model"
 import { cancelAgent, cleanAgent, observeAgent, startAgent } from "./agent"
-import { checkGrant, providerKeyStore, type ProviderGrant } from "./keys"
+import { brokerEnabled, checkGrant, providerKeyStore, type ProviderGrant } from "./keys"
 import { infer, reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { providerError, type ProviderInput, type ProviderRecord, type ProviderResult } from "./types"
-
-export const jobPrefix = "provider-job:"
+import type { HarnessSettings } from "../settings"
+import { brokerAdmission, brokerModel, brokerPath, jobPrefix, newBroker } from "./broker"
+export { jobPrefix }
 export const jobPath = "/internal/provider-job"
 const jobKey = "provider-job"
 const retention = 24 * 60 * 60_000
@@ -16,6 +17,7 @@ type Submission = { record: ProviderRecord; input: ProviderInput; digest: string
 export type Command = { grant: ProviderGrant; action: "submit" | "get" | "poll" | "cancel"; submission?: Submission }
 type Job = {
   grant: ProviderGrant; record: ProviderRecord; digest: string; execution: string; expiresAt: number
+  broker?: NonNullable<Awaited<ReturnType<typeof newBroker>>>
   input?: ProviderInput; turn?: string; model?: string; submitted?: boolean; stop?: string
   hold?: ModelHold; settlement?: { charge?: Charge; result?: ProviderResult }
 }
@@ -23,16 +25,28 @@ const missing = () => providerError(404, "response_not_found", "Response not fou
 const pending = ({ status }: ProviderRecord) => status === "queued" || status === "in_progress"
 const reply = (job: Job) => Response.json(job.record, { headers: { "cache-control": "no-store" } })
 
+async function selectModel(env: Env, job: Job) {
+  const response = await env.SETTINGS.getByName(agentSettingsName(job.grant.agent)).fetch("https://settings/get")
+  if (!response.ok) throw new Error("Agent unavailable")
+  const settings = await response.json<HarnessSettings>()
+  if (!isTurnModel(settings.model)) return providerError(409, "model_unavailable", "Configure an agent model first.")
+  job.model = settings.model
+  if (!brokerEnabled(env)) return
+  const broker = await newBroker(env, job, settings)
+  if (!broker) return providerError(409, "isolation_unavailable", "The configured model or workspace does not support isolated execution.")
+  job.broker = broker
+  job.model = brokerModel
+  return undefined
+}
+
 async function create(storage: Storage, env: Env, grant: ProviderGrant, data: Submission) {
   const { record, digest, input } = data
   const checked = await checkGrant(env, grant, record.id)
   if (checked instanceof Response) return checked
   const job: Job = { grant: checked, record, digest, input, execution: crypto.randomUUID(), expiresAt: Date.now() + retention }
   if (grant.mode === "agent") {
-    const settings = await env.SETTINGS.getByName(agentSettingsName(grant.agent)).fetch("https://settings/get")
-    if (!settings.ok) throw new Error("Agent unavailable")
-    job.model = (await settings.json<{ model: string }>()).model
-    if (!isTurnModel(job.model)) return providerError(409, "model_unavailable", "Configure an agent model first.")
+    const error = await selectModel(env, job)
+    if (error) return error
   }
   await save(storage, job, 0)
   return reply(job)
@@ -41,6 +55,7 @@ async function create(storage: Storage, env: Env, grant: ProviderGrant, data: Su
 /** One private Settings object per response. Its fetch tail serializes competing creates. */
 export function providerSettingsRoute(request: Request, ctx: DurableObjectState, env: Env) {
   const path = new URL(request.url).pathname
+  if (path === brokerPath) return brokerAdmission(request, ctx, env)
   if (path === jobPath) return providerJobRoute(request, ctx, env)
   if (path.startsWith("/provider-channel/")) return providerKeyStore(request, ctx, env)
   return undefined
@@ -175,6 +190,7 @@ async function runAgent(storage: Storage, env: Env, job: Job) {
 }
 
 async function stopReason(storage: Storage, env: Env, job: Job) {
+  if (job.grant.mode === "agent" && brokerEnabled(env) !== Boolean(job.broker)) job.stop ??= "access_revoked"
   if (await storage.get("cancel")) job.stop ??= "cancel"
   if (Date.now() >= job.record.created * 1000 + 300_000) job.stop ??= "timeout"
   if (!job.stop && await checkGrant(env, job.grant) instanceof Response) job.stop = "access_revoked"
@@ -213,7 +229,7 @@ export async function providerAlarm(storage: Storage, env: Env) {
   const job = await storage.get<Job>(jobKey)
   if (!job) return false
   if (job.expiresAt <= Date.now()) {
-    await storage.delete([jobKey, "cancel"])
+    await storage.delete([jobKey, "cancel", "broker-calls"])
     return true
   }
   if (!pending(job.record)) {
