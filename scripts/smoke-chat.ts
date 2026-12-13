@@ -34,7 +34,7 @@ function requests(step: number) {
 function fixture() {
   const state = {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
-    unexpected: [] as string[], answers: 0, release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
+    unexpected: [] as string[], answers: 0, stream: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
   function turn(id: string) {
     const running = state.active && id === "second"
@@ -107,8 +107,11 @@ function fixture() {
     "GET turns/first/reply": route => route.fulfill({ json: { available: true, replay: "retained", reply: answer } }),
     "GET turns/second": route => route.fulfill({ json: { turn: { ...turn("second"), workOrder: { goal: nextPrompt } } } }),
     "GET turns/second/reply": route => route.fulfill({ json: { available: false, replay: "none", reply: "" } }),
-    "GET events": route => route.fulfill({ contentType: "text/event-stream",
-      body: 'id: 1\nevent: assistant\ndata: {"type":"assistant","turnID":"second","text":"Running checks"}\n\n' }),
+    "GET events": async route => {
+      await state.stream.promise
+      return route.fulfill({ contentType: "text/event-stream",
+        body: 'id: 1\nevent: assistant\ndata: {"type":"assistant","turnID":"second","text":"Running checks"}\n\n' })
+    },
     "POST turns/second/cancel": route => {
       state.active = false
       state.stopped = true
@@ -365,6 +368,9 @@ async function follow(page: Page, state: State) {
     assert.equal(await message.inputValue(), nextPrompt + "\n\n")
     await button(page, "Send message").click()
   } else await message.press("Enter")
+  await page.getByText("Waiting for reply…", { exact: true }).waitFor()
+  await atBottom(page)
+  state.stream.resolve()
   await page.getByText("Running checks").waitFor()
   const handoff = page.getByRole("link", { name: /Review in Work/ })
   assert.equal(await handoff.getAttribute("href"), "/workspace/?" + new URLSearchParams({ conversation: state.key, turn: "second" }))

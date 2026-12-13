@@ -68,6 +68,12 @@ function EmptyReply({ replay }: { replay: string }) {
   return <p className="chat-muted">{replay === "expired" ? "This reply is no longer retained." : "No reply was recorded."}</p>
 }
 
+// The first live snapshot often has no text. Keep its status row until the stream
+// delivers content so the scroller doesn't clamp to a transient shorter transcript.
+function waitingForReply(reply: ReturnType<typeof useWorkReply>["reply"], live: boolean, error: string, reconnecting: boolean) {
+  return !error && !reconnecting && (!reply || live && !reply.available)
+}
+
 function Reply({ turn, conversation }: { turn: ListedTurn; conversation: string }) {
   const [revision, reload] = useState(0)
   const live = ["running", "accepted", "dispatched"].includes(turn.state)
@@ -77,7 +83,7 @@ function Reply({ turn, conversation }: { turn: ListedTurn; conversation: string 
     {reconnecting && <Loading text="Reconnecting to the reply…" />}
     {error && <Alert variant="destructive" role="alert"><AlertDescription>Couldn’t refresh this reply. <Button variant="outline" size="xs"
       onPress={() => reload(current => current + 1)}>Retry reply</Button></AlertDescription></Alert>}
-    {!reply && ![error, reconnecting].some(Boolean) && <Loading text="Loading reply…" />}
+    {waitingForReply(reply, live, error, reconnecting) && <Loading text={live ? "Waiting for reply…" : "Loading reply…"} />}
     {reply && !reply.available && !live && <EmptyReply replay={reply.replay} />}
   </>
 }
