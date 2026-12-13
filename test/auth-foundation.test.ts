@@ -1,5 +1,6 @@
 import { applyMigration } from "./helpers/tenancy-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
+import { registerGithubTests } from "./helpers/agent-github"
 import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
@@ -249,6 +250,7 @@ const preferences = {
   model: "opencode/deepseek-v4-pro", pollSeconds: 8, streaming: false, expectedVersion: 1,
 }
 
+registerGithubTests(authEnv, boundSession)
 describe("verified agent providers", () => {
   it("projects the live runtime chat catalogue and checks newly selected models at save time", async () => {
     const { provider, runtime, put, read, headers } = await preferencesClient()

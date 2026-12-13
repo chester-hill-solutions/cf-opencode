@@ -7,7 +7,8 @@ const worker = ["work.use", "usage.read"] as const
 // replacing a connection are separate operations. No role can reveal a key.
 const settings = [...worker, "agent.configure", "providers.read", "providers.manage", "automations.manage"] as const
 const admin = [...settings, "members.manage", "slack.manage", "approvals.persist"] as const
-const owner = [...admin, "admins.manage", "agent.rename", "provider-keys.manage", "webhooks.manage"] as const
+const owner = [...admin, "admins.manage", "agent.rename", "provider-keys.manage", "webhooks.manage",
+  "github.read", "github.inspect", "github.manage", "github.disconnect"] as const
 
 export type WorkspacePermission = typeof owner[number]
 

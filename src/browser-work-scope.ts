@@ -1,3 +1,4 @@
+import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
 import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
@@ -169,6 +170,7 @@ function scopedAction({ request, env, url, actor, workspace, operation }: {
 function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
   const { agent, role } = workspace
   const { pathname } = new URL(request.url)
+  if (pathname === githubConnectionPath) return githubAction(request, env, actor, workspace)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
   if (!can(workspace, "agent.configure")) return denied()
   if (pathname === "/api/agent/name" && request.method === "GET") {
@@ -204,4 +206,10 @@ function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspa
     return new Response(null, { status: 204, headers: noStore })
   }
   return can(workspace, "approvals.persist") ? "manager" : "work"
+}
+
+function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  const permission = githubPermission(request.method)
+  if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()
+  return agentGithub(request, env, actor, workspace)
 }
