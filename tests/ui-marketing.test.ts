@@ -37,3 +37,24 @@ test("branch client instructions use the scoped MCP command and a secret referen
     expect(source.replace(/\\\n\s*/g, "")).toContain(command)
   }
 })
+
+test("one task leads the homepage, sharing metadata and first run", () => {
+  const hero = home.match(/<section class="marketing-hero"[\s\S]*?<\/section>/)?.[0] ?? ""
+  const workflow = home.match(/<section id="how-it-works"[\s\S]*?<\/section>/)?.[0] ?? ""
+  const descriptions = [...home.matchAll(/(?:name="description"|property="og:description") content="([^"]+)"/g)]
+  expect(descriptions).toHaveLength(2)
+  expect(hero).toContain('href="/onboarding/"')
+  expect(hero).toContain('href="#how-it-works"')
+  expect(hero).toContain("client.test.ts")
+  expect(workflow).toContain("without a repository")
+  expect(workflow).toContain("Download a patch")
+  const first = guide.split("## Connect a branch client")[0] ?? ""
+  expect(first).toContain("One agent")
+  expect(first).toContain("Reopen the same conversation")
+  for (const text of [hero, workflow, first, ...descriptions.map(match => match[1] ?? "")]) {
+    expect(text).not.toMatch(/parallel|two branches|delegate|worker to|#harness"/i)
+  }
+  expect(home).toContain('href="#harness"')
+  expect(home).toContain("Optional branch access over MCP")
+  expect(guide).toContain("[Connect a branch client](#connect-a-branch-client)")
+})

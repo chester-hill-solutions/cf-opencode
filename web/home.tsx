@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUpRight, GitBranch, GitCommitHorizontal, MessageSquare, Monitor, Terminal } from "lucide-react"
+import { ArrowDown, ArrowUpRight, FileCode, FlaskConical, GitBranch, MessageSquare, Monitor, Terminal } from "lucide-react"
 import { InkField, LinkButton, Status } from "@aboiteau/ui"
 import { SiteFooter, SiteHeader } from "./shared/site-header"
 
@@ -12,30 +12,28 @@ function BranchExample() {
       <InkField />
       <div className="branch-sheet">
         <div id="branch-caption">
-          <span>Example · Two branches</span>
-          <strong>Recover a dropped connection</strong>
+          <span>Example · One task</span>
+          <strong>Retry a dropped request once</strong>
         </div>
         <div className="branch-source">
-          <GitCommitHorizontal aria-hidden="true" />
-          <code>main</code>
-          <span>·</span>
-          <code>6a31d8c</code>
+          <GitBranch aria-hidden="true" />
+          <code>fix/retry</code>
         </div>
         <ul className="branch-paths">
           <li>
-            <GitBranch aria-hidden="true" />
+            <FileCode aria-hidden="true" />
             <div>
-              <code>fix/reconnect</code>
-              <p>Retry once and test for duplicate requests.</p>
-              <Status tone="success">Test passed</Status>
+              <code>client.ts</code>
+              <p>Stop after the second attempt.</p>
+              <Status>Ready for review</Status>
             </div>
           </li>
           <li>
-            <GitBranch aria-hidden="true" />
+            <FlaskConical aria-hidden="true" />
             <div>
-              <code>docs/recovery</code>
-              <p>Document how to resume after a disconnect.</p>
-              <Status>Awaiting review</Status>
+              <code>client.test.ts</code>
+              <p>Check that a third request never fires.</p>
+              <Status tone="success">Test passed</Status>
             </div>
           </li>
         </ul>
@@ -50,12 +48,12 @@ function MarketingHero() {
       <div className="hero-copy">
         <h1 id="hero-title">Give every task <span>its own workspace.</span></h1>
         <p className="hero-lead">
-          Run OpenCode in your Cloudflare account. Send tasks from your browser or coding harness,
-          work on branches in parallel and come back to review each change.
+          Run OpenCode in your Cloudflare account. Give your agent a task in the browser,
+          close the tab and come back to the same files and conversation.
         </p>
         <div className="hero-actions">
           <LinkButton href="/onboarding/" size="touch">Get started <span aria-hidden="true">→</span></LinkButton>
-          <a className="text-link" href="#harness">Connect a harness <ArrowDown size={16} aria-hidden="true" /></a>
+          <a className="text-link" href="#how-it-works">How it works <ArrowDown size={16} aria-hidden="true" /></a>
         </div>
         <a className="text-link operator-link" href={deploymentGuide}>
           Deploy on Cloudflare <ArrowUpRight size={16} aria-hidden="true" />
@@ -70,7 +68,7 @@ function TaskWorkflow() {
   return (
     <section id="how-it-works" className="marketing-section workflow-section" aria-labelledby="workflow-title">
       <div className="marketing-section-intro">
-        <h2 id="workflow-title" className="text-balance">Come back to the same branch.</h2>
+        <h2 id="workflow-title" className="text-balance">Pick up where you left off.</h2>
         <p>
           After a turn settles, Aboiteau saves workspace files and OpenCode state to R2.
           If the container shuts down, the next turn can restore that checkpoint.
@@ -81,9 +79,9 @@ function TaskWorkflow() {
         <li data-accent="ultramarine">
           <span className="section-number" aria-hidden="true">01</span>
           <div>
-            <h3>Start a branch in Work</h3>
-            <p>Choose Set up a branch before sending your first message. Pick a GitHub repository,
-              base and working branch. Ask the agent to fix a reconnect bug, add a test and commit the change.</p>
+            <h3>Start a task in Work</h3>
+            <p>Choose a provider and model, then ask your agent to write and test a script.
+              You can start without a repository. For a GitHub task, choose Set up a branch before the first message.</p>
           </div>
         </li>
         <li data-accent="vermilion">
@@ -97,9 +95,9 @@ function TaskWorkflow() {
         <li data-accent="yellow">
           <span className="section-number" aria-hidden="true">03</span>
           <div>
-            <h3>Check the exact commit</h3>
-            <p>Open Review workspace to see which recorded checks match the commit. Download a patch
-              or, when GitHub publishing is configured, open a draft pull request for the reviewed changes.</p>
+            <h3>Review the result</h3>
+            <p>Ask your agent to explain the changes. For a branch, open Review workspace to check
+              the exact commit. Download a patch or, if GitHub publishing is configured, open a draft pull request.</p>
           </div>
         </li>
       </ol>
@@ -111,13 +109,14 @@ function Harness() {
   return (
     <section id="harness" className="marketing-section harness-section" aria-labelledby="harness-title">
       <div>
-        <h2 id="harness-title" className="text-balance">One starting commit. Separate branches.</h2>
+        <h2 id="harness-title" className="text-balance">Optional branch access over MCP</h2>
         <p>
-          Send the reconnect fix and the recovery guide to different workspaces from a single MCP client.
-          A scoped branch token can start and inspect assigned tasks. Approvals and publication stay in Work.
+          A coding harness can use a scoped token to start and inspect a branch task.
+          If you choose parallel work, each assignment gets its own workspace at the same starting commit.
+          Approvals and publication stay in Work.
         </p>
         <a className="text-link" href={branchGuide}>
-          Connect your coding harness <ArrowUpRight size={16} aria-hidden="true" />
+          Branch client guide <ArrowUpRight size={16} aria-hidden="true" />
         </a>
       </div>
       <div className="harness-instructions">
@@ -179,11 +178,11 @@ export function MarketingPage() {
         <nav className="marketing-principles" aria-label="Ways to use Aboiteau">
           <a href="#how-it-works">
             <Monitor aria-hidden="true" /><strong>Work in the browser</strong>
-            <span>Give a task its own branch and review the result.</span>
+            <span>Start a task without a repository.</span>
           </a>
           <a href="#harness">
-            <Terminal aria-hidden="true" /><strong>Delegate from a harness</strong>
-            <span>Split a change across scoped MCP tasks.</span>
+            <Terminal aria-hidden="true" /><strong>Coding harnesses <span>· Optional</span></strong>
+            <span>Access assigned branches over MCP.</span>
           </a>
           <a href={repository + "#slack-adapter"}>
             <MessageSquare aria-hidden="true" /><strong>Connect Slack <span>· Optional</span></strong>
