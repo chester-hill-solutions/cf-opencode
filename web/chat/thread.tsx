@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import {
   Alert, AlertDescription, Bubble, Button, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
   LinkButton, Logo, Message, MessageScroller, Spinner, Status, Typography, type MessageScrollerHandle,
 } from "@aboiteau/ui"
-import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
-import { conversationLink } from "../shared/work-link"
+import { workProgressLabel } from "../../src/work-progress"
+import { useChatQuestions } from "./questions"
 import { WorkComposer } from "../workspace/work-composer"
 import { dateTime, readTurn, type ListedTurn } from "../workspace/work-data"
 import { useWork } from "../workspace/work-panel"
@@ -82,7 +82,8 @@ function Reply({ turn, conversation }: { turn: ListedTurn; conversation: string 
   </>
 }
 
-function Exchange({ turn, context, name, title, sent }: {
+function Exchange({ turn, context, name, title, sent, questions }: {
+  questions?: ReactNode
   turn: ListedTurn; context: TurnControlContext; name: string; title?(value: string): void; sent?: string
 }) {
   const progress = context.work.lastProgress
@@ -97,18 +98,8 @@ function Exchange({ turn, context, name, title, sent }: {
         </Status>}
         {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} />}
       </Message>
+      {questions}
     </div>
-  )
-}
-
-function Attention({ work, conversation }: TurnControlContext) {
-  const attention = work.attention ?? (work.settlementBlocked ? "settlement" : undefined)
-  if (!attention && !work.pendingApprovals) return null
-  return (
-    <Alert variant="warning" role="status"><AlertDescription className="chat-attention">
-      {workAttentionLabel[attention ?? "approval"]}{" "}
-      <a href={conversationLink(conversation)} target="_blank" rel="noopener noreferrer">Review in Work ↗</a>
-    </AlertDescription></Alert>
   )
 }
 
@@ -127,7 +118,8 @@ function Welcome({ name }: { name: string }) {
 
 const recent = 4
 const turnKey = (turn: ListedTurn) => turn.id
-function ThreadBody({ context, name, sent, remember, viewport }: {
+function ThreadBody({ context, name, sent, remember, viewport, questions }: {
+  questions: ReactNode
   context: TurnControlContext; name: string; sent: Record<string, string>; remember(text: string): void
   viewport: React.RefObject<MessageScrollerHandle | null>
 }) {
@@ -140,7 +132,7 @@ function ThreadBody({ context, name, sent, remember, viewport }: {
       hasOlder={turns.length > visible.length} onLoadOlder={() => show(current => current + recent)}
       viewportClassName="chat-viewport" className="rounded-none border-0 bg-transparent"
       renderMessage={turn => <Exchange turn={turn} context={context} name={name}
-        sent={sent[turn.id]} title={turn.id === first ? remember : undefined} />} />
+        questions={turn.id === activeTurnID && questions} sent={sent[turn.id]} title={turn.id === first ? remember : undefined} />} />
   )
 }
 
@@ -181,6 +173,7 @@ export function ChatThread(props: ThreadProps) {
   const viewport = useRef<MessageScrollerHandle>(null)
   const work = snapshot?.work
   const context = turnContext(snapshot, props, refresh, prompt)
+  const questions = useChatQuestions(context, Boolean(error))
   function accepted(turnID: string, text: string) {
     viewport.current?.scrollToLatest()
     if (!hasMessages(work)) props.remember(text)
@@ -192,12 +185,12 @@ export function ChatThread(props: ThreadProps) {
   return (
     <div className="chat-thread" inert={locked}>
       {context && hasMessages(context.work) ? <ThreadBody context={context} name={name} sent={sent}
-        remember={props.remember} viewport={viewport} />
+        remember={props.remember} viewport={viewport} questions={questions.inline} />
         : <div className="chat-start"><ThreadStart name={name} ready={fresh || !!work} error={error} /></div>}
       <div className="chat-dock">
         {error && <Alert variant="destructive" role="alert"><AlertDescription className="chat-attention">Conversation status unavailable. {error}{" "}
           <Button type="button" size="sm" variant="outline" onPress={refresh}>Reconnect</Button></AlertDescription></Alert>}
-        {context && <Attention {...context} />}
+        {questions.attention}
         {work?.slackConnected ? <p>Continue this conversation in Slack.</p> : (
           <WorkComposer token="" conversation={conversation} scope={scope} promptRef={prompt} submission={props.submission}
             onSubmissions={props.onSubmissions} onAccepted={accepted} bindingSaving={!canCompose(props, context, error)}

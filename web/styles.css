@@ -1523,6 +1523,12 @@
 .question-form legend {
   margin-block-end: 0.4rem;
 }
+.question-field [data-slot="textarea"] {
+  min-block-size: 4.5rem;
+  max-block-size: 12rem;
+  font: inherit;
+  font-size: 1rem;
+}
 .question-field {
   inline-size: min(100%, 35rem);
   margin-block-end: 0.5rem;
