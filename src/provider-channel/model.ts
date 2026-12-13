@@ -4,6 +4,7 @@ import type { AgentRef } from "../tenancy"
 import { readBoundedJsonResponse } from "../http-json"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest } from "../provider-egress"
 import { agentSettingsName } from "../vault"
+import { channelCostUSD } from "./pricing"
 import { openAIKey } from "./keys"
 import { channelModel as MODEL, type ProviderResult } from "./types"
 
@@ -36,9 +37,7 @@ function decode(value: unknown, secret: string): Result {
   const cached = usage.prompt_tokens_details?.cached_tokens ?? 0
   const written = usage.prompt_tokens_details?.cache_write_tokens ?? 0
   if (cached + written > input || total_tokens !== input + output) return { outcome: "unknown" }
-  // Standard GPT-6 Luna USD per million tokens. No batch, priority or hosted tools.
-  const prompt = (input - cached - written) * 0.10 + cached * 0.01 + written * 0.125
-  const costUSD = (input > 272_000 ? prompt * 2 + output * 0.75 : prompt + output * 0.50) / 1_000_000
+  const costUSD = channelCostUSD(input, output, cached, written)
   const result: ProviderResult = {
     content: message.content, finishReason: finish_reason, toolCalls: message.tool_calls,
     usage: { prompt_tokens: input, completion_tokens: output, total_tokens },

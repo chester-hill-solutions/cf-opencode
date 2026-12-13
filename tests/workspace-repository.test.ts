@@ -376,3 +376,20 @@ test("pinned bindings reject malformed, missing or mismatched commit evidence", 
   expect((await store.get()).workspaceRepository).toEqual({ ...pending, expectedBaseCommit })
   expect(await store.acknowledgeWorkspaceRepository({ ...receipt, expectedBaseCommit })).toBe(true)
 })
+
+test("the durable binding checks the authenticated conversation workspace before storing a pin", async () => {
+  const storage = new MemoryStorage(), store = new ConversationStore(storage)
+  const body = JSON.stringify({ ...selection, expectedBaseCommit: "d".repeat(40) })
+  const env = { WORKSPACE_PINNED_STARTS: "true", WORKSPACE_FEATURE_FLAGS: '{"one":{"pinnedStarts":true}}' }
+  const bind = (key: string) => workspaceRepositoryRoute(new Request("https://conversation/workspace/repository", {
+    method: "PUT", body, headers: { "x-aboiteau-pinned-starts": "1" },
+  }), {
+    rollout: { env, key }, store, storage: { list: async () => new Map(storage.values) },
+    settings: async () => ({ workspaceRepo: "", workspaceBranch: "main" }),
+    withLock: operation => operation(), exclusive: operation => operation(), runtimeBusy: async () => false,
+  })
+  expect((await bind("tenant:two:agent:main:work")).status).toBe(422)
+  expect((await bind("unknown")).status).toBe(422)
+  expect(storage.writes).toBe(0)
+  expect((await bind("tenant:one:agent:main:work")).status).toBe(201)
+})

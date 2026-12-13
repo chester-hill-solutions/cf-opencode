@@ -813,6 +813,25 @@ exceed the admitted amount. See [branch setup](../integrations/harness/README.md
 {"date":"2026-11-06","costUSD":0.42,"reservedUSD":0.10,"admittedUSD":0.52,"input":120000,"output":8000,"conversations":2,"budgetUSD":5}
 ```
 
+Add `?include=pricing` to get the provider channel's USD rates per million tokens alongside usage.
+The optional `pricing.providerChannelPerMillionTokens` uses the same rate card as settlement for the
+fixed model and brokered channels. It is null when those channels are disabled. Other agent models
+use actual OpenCode usage reports. `pricing.plan` is null because there is no subscription source.
+Reading prices grants no access and creates no reservation.
+
+The Worker authenticates a browser session and resolves the selected workspace, agent and role
+on each request before reading scoped usage or evaluating features. Signed webhooks, branch
+grants, provider keys and operator requests keep their separate authentication.
+An optional `WORKSPACE_FEATURE_FLAGS` JSON binding narrows the existing rollout. Omit the binding
+to keep existing defaults. Once configured, the object maps exact tenant IDs to allowed features,
+for example `{"tenant-a":{"pinnedStarts":true,"nameSuggestions":true}}`. Missing tenants,
+missing keys and malformed values disable those optional operations. Only boolean `true` opts in.
+
+- `pinnedStarts` also requires `WORKSPACE_PINNED_STARTS=true`. Disabling it prevents new exact
+  commit selections. Authorized users can still inspect existing branches and cancel runs.
+- `nameSuggestions` still requires an authorized owner, a supported model, a connected provider
+  and available suggestion quota. Manual names remain available when suggestions are disabled.
+
 At settlement, each conversation replays OpenCode's finite durable session
 log. Individual step and auxiliary usage events supply the amount and original UTC
 event date. Settings records each conversation/session/event identity once and

@@ -847,7 +847,7 @@ export class Conversation extends DurableObject<Env> {
 
   private workspaceRepository(request: Request): Promise<Response> {
     return workspaceRepositoryRoute(request, {
-      store: this.store, storage: this.ctx.storage, settings: () => this.settings(), pinnedStarts: this.env.WORKSPACE_PINNED_STARTS === "true",
+      store: this.store, storage: this.ctx.storage, settings: () => this.settings(), rollout: { env: this.env, key: this.key },
       withLock: (task) => this.admissions.withLock(task), exclusive: (task) => this.runtimeAccess.exclusive(task),
       runtimeBusy: async () => Boolean(this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active ||
         this.runtime.ready || this.runtime.generation || this.ctx.container?.running || await this.runtimeUpgrades.hasPending()),

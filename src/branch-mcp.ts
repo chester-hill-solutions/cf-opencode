@@ -7,6 +7,7 @@ import type { Env } from "./env"
 import { enforceRateLimit } from "./rate-limit"
 import { conversationStub, settingsDo } from "./worker-routes"
 import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "./work-order"
+import { pinnedStartRefusal } from "./workspace-features"
 import { workTurnURL } from "./work-turn-link"
 import { parseWorkspaceRepositoryBinding, sameWorkspaceRepositorySelection } from "./workspace-repository"
 
@@ -70,6 +71,7 @@ async function inspect(env: Env, url: URL, target: BranchTarget) {
 interface Client { env: Env; ctx: ExecutionContext; url: URL }
 
 async function start({ env, ctx, url }: Client, target: BranchTarget, input: z.infer<typeof taskInput>) {
+  if (pinnedStartRefusal(target.selection, { env, key: target.key })) throw new BranchError("Exact starting commits are unavailable.")
   const stub = conversationStub(env, target.key)
   const selected = await stub.fetch("https://conversation/workspace/repository", {
     method: "PUT", body: JSON.stringify(target.selection),

@@ -1,6 +1,7 @@
 import type { BrowserContainerSource } from "./browser-mcp"
+import type { WorkspaceFeatureEnv } from "./workspace-features"
 
-export interface Env extends BrowserContainerSource {
+export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv {
   /** Scoped inbound API. Off unless enabled for trusted or brokered agents, model or both. */
   PROVIDER_CHANNEL_MODES?: string
   /** First provider-proxy credential; read by the Worker entrypoint only. */
@@ -41,8 +42,6 @@ export interface Env extends BrowserContainerSource {
   SETTINGS: DurableObjectNamespace<import("./settings-do").Settings>
   WORKSPACE_REPO?: string
   WORKSPACE_BRANCH?: string
-  /** Enable only after both deployed conversation images support exact starting commits. */
-  WORKSPACE_PINNED_STARTS?: string
   /** Optional trusted host that imports selected repositories into durable Stow. */
   WORKSPACE_IMPORTER?: Fetcher
   /** Dedicated private peer credential for WORKSPACE_IMPORTER; never a public API token. */
