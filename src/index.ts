@@ -286,7 +286,7 @@ async function handleApi(
   if (!key || !KEY_PATTERN.test(key)) {
     return Response.json({ error: "invalid conversation key" }, { status: 400 })
   }
-  annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(parts)}` })
+  annotate({ "http.route": "/api/conversations/{key}/{operation}" })
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
@@ -701,13 +701,6 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
     ...(login ? { githubLogin: login } : {}),
   })
   return back("connected")
-}
-
-/** Route shape for span attributes, e.g. `messages` or `debug/messages`. */
-function suffixLabel(parts: string[]): string {
-  const suffix = parts.slice(3)
-  if (suffix.length === 0) return "state"
-  return suffix.map((part, index) => (index === 0 ? part : "{value}")).join("/")
 }
 
 /** Operator readiness check. Never start a container or return raw binding errors. */

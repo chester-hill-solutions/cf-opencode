@@ -7,11 +7,22 @@ type Attributes = Record<string, string | number | boolean | undefined>
  * `observability.traces` in wrangler.jsonc; when it is off the callback still
  * runs and nothing is recorded, so call sites stay unconditional.
  */
-export function withSpan<T>(name: string, fn: (span: Span) => T, attributes?: Attributes): T {
-  return tracing.enterSpan(name, (span) => {
+export async function withSpan<T>(name: string, fn: (span: Span) => Promise<T> | T, attributes?: Attributes): Promise<T> {
+  // Settle the instrumentation callback normally, even if work fails. Never
+  // hand the tracer a rejected promise carrying arbitrary exception content.
+  let failure: unknown
+  const result = await tracing.enterSpan(name, async (span) => {
     if (attributes) span.setAttributes(attributes)
-    return fn(span)
+    try {
+      return { ok: true, value: await fn(span) } as const
+    } catch (error) {
+      span.setAttribute("operation.failed", true)
+      failure = error
+      return { ok: false } as const
+    }
   })
+  if (!result.ok) throw failure
+  return result.value
 }
 
 /**

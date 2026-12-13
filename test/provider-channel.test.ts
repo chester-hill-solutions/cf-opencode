@@ -1,3 +1,5 @@
+import { ephemeralChat } from "../src/provider-channel/ephemeral"
+import { Settings } from "../src/settings-do"
 import { Conversation } from "../src/conversation"
 import { sha256Hex } from "../src/control-auth"
 import { WORK_RUN_TRANSFER_SOURCE_PATH } from "../src/work-run-transfer"
@@ -272,3 +274,156 @@ it("includes the provider's long-context multiplier and rejects inconsistent cac
   mockUsage(1000, 501)
   expect(await (await request()).json()).toMatchObject({ status: "failed", error: { code: "usage_unknown" } })
 }, 12_000)
+
+const promptMarker = "synthetic-prompt-keep-out-of-storage"
+const replyMarker = "synthetic-reply-keep-out-of-storage"
+const errorMarker = "synthetic-error-keep-out-of-storage"
+const attempt = () => new Date().toISOString().slice(0, 10) + "." + crypto.randomUUID()
+
+async function privateAttempt(mode = "model") {
+  const keys = await create({ mode, dailyRequests: 2 })
+  const credentialSHA256 = await sha256Hex(upstream)
+  const proof = {
+    schemaVersion: 1, ...home, keyID: keys.keys[0]?.id, credentialSHA256, expiresAt: Date.now() + 60_000,
+    model: "gpt-6-luna", endpoint: "https://api.openai.com/v1/chat/completions",
+    profile: "text-only", upstream: "qualified", platform: "qualified",
+  }
+  const id = attempt()
+  const input = { model: keys.aliases.model, messages: [{ role: "user", content: promptMarker }], store: false }
+  const request = (body = {}, key = id) => new Request(url + "/v1/ephemeral/chat/completions", {
+    method: "POST", body: JSON.stringify({ ...input, ...body }),
+    headers: { "idempotency-key": key, authorization: "Bearer " + keys.secret, "content-type": "application/json" },
+  })
+  const run = (body = {}, change = {}, key = id) => ephemeralChat(request(body, key), env, async () => ({ ...proof, ...change }))
+  return { request, run, proof, id }
+}
+
+async function retainedMetadata() {
+  const entries = await runInDurableObject(settings, async (_, ctx) => [...(await ctx.storage.list()).entries()])
+  const saved = JSON.stringify(entries)
+  for (const marker of [promptMarker, replyMarker, errorMarker, upstream]) {
+    expect(saved).not.toContain(marker)
+    expect(saved).not.toContain(await sha256Hex(marker))
+  }
+  expect(saved).not.toContain("chatcmpl-")
+  return (await settings.fetch("https://settings/usage/today")).json()
+}
+
+function syntheticSuccess() {
+  return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: replyMarker } }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
+}
+
+it("qualifies private text-only execution before admission and registers no hosted route", async () => {
+  const { run, request } = await privateAttempt()
+  expect((await SELF.fetch(request())).status).toBe(404)
+  expect((await ephemeralChat(request(), env)).status).toBe(403)
+  for (const change of [{ tenantID: "sibling" }, { agentID: "sibling" }, { keyID: crypto.randomUUID() },
+    { credentialSHA256: "f".repeat(64) }, { expiresAt: Date.now() - 1 }, { expiresAt: Date.now() + 2 * 86_400_000 },
+    { model: "unreviewed" }, { endpoint: "http://example.test" }, { platform: "unknown" }, { upstream: "unknown" },
+    { profile: "tools" }, { extra: true }]) expect((await run({}, change)).status).toBe(403)
+  for (const body of [{ model: "unknown" }, { store: true }, { store: undefined }, { tools: [] },
+    { stream: true }, { background: true }, { messages: [{ role: "tool", content: "output" }] }]) {
+    expect((await run(body)).status).toBe(400)
+  }
+  for (const key of [promptMarker, "2000-01-01." + crypto.randomUUID()]) expect((await run({}, {}, key)).status).toBe(400)
+  expect(await (await manage()).json()).toMatchObject({ keys: [{ usedToday: 0 }] })
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it("does not use an agent grant for private inference", async () => {
+  const { run } = await privateAttempt("agent")
+  expect((await run()).status).toBe(403)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it("returns private text once, accounts, and never replays content or spends twice", async () => {
+  const { run, id } = await privateAttempt()
+  vi.stubGlobal("fetch", vi.fn(async () => syntheticSuccess()))
+  const response = await run()
+  expect(response.status).toBe(200)
+  expect(response.headers.get("cache-control")).toBe("no-store")
+  expect(await response.text()).toContain(replyMarker)
+  expect((await run()).status).toBe(409)
+  expect((await run({ messages: [{ role: "user", content: "changed" }] })).status).toBe(409)
+  expect((await run({}, {}, id.toUpperCase())).status).toBe(409)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const outbound = vi.mocked(fetch).mock.calls[0]?.[0] as Request
+  expect(await outbound.json()).toMatchObject({ store: false, stream: false, messages: [{ content: promptMarker }] })
+  expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0, input: 100, output: 20 })
+  expect((await run({}, {}, attempt())).status).toBe(200)
+  expect((await run({}, {}, attempt())).status).toBe(429)
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+it.each(["rejection", "interruption", "unknown"])("keeps content out of receipts on private %s", async scenario => {
+  const { run } = await privateAttempt()
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    if (scenario === "interruption") throw new Error(errorMarker)
+    return Response.json({ error: errorMarker }, { status: scenario === "rejection" ? 400 : 502 })
+  }))
+  const logs = vi.spyOn(console, "log").mockImplementation(() => {})
+  const result = await run()
+  expect(result.status).toBe(scenario === "rejection" ? 403 : 503)
+  expect(await result.text()).not.toContain(errorMarker)
+  expect((await run()).status).toBe(409)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(await retainedMetadata()).toMatchObject({ costUSD: 0, reservedUSD: scenario === "rejection" ? 0 : 0.266 })
+  for (const marker of [promptMarker, errorMarker, upstream]) expect(JSON.stringify(logs.mock.calls)).not.toContain(marker)
+})
+
+it("rechecks privacy eligibility after the hold and after inference", async () => {
+  const { request, proof } = await privateAttempt()
+  let reads = 0
+  const pre = await ephemeralChat(request(), env, async () => ++reads === 1 ? proof : null)
+  expect(pre.status).toBe(403)
+  expect(fetch).not.toHaveBeenCalled()
+  expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0 })
+  let allowed = true
+  vi.stubGlobal("fetch", vi.fn(async () => { allowed = false; return syntheticSuccess() }))
+  const post = await ephemeralChat(request({}, attempt()), env, async () => allowed ? proof : null)
+  expect(post.status).toBe(403)
+  expect(await post.text()).not.toContain(replyMarker)
+  expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0, input: 100, output: 20 })
+})
+
+it("quarantines private settlement after a dropped charge acknowledgement without redispatch", async () => {
+  const { run } = await privateAttempt()
+  const receive = Settings.prototype.fetch
+  let committed = false
+  vi.spyOn(Settings.prototype, "fetch").mockImplementation(async function (this: Settings, request) {
+    const response = await receive.call(this, request)
+    if (request.url !== "https://settings/usage") return response
+    committed = response.ok
+    return new Response(errorMarker, { status: 503 })
+  })
+  vi.stubGlobal("fetch", vi.fn(async () => syntheticSuccess()))
+  const result = await run()
+  expect(result.status).toBe(503)
+  expect(committed).toBe(true)
+  const diagnostic = await result.text()
+  for (const marker of [promptMarker, replyMarker, errorMarker]) expect(diagnostic).not.toContain(marker)
+  expect((await run()).status).toBe(409)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0.266, input: 100, output: 20 })
+})
+
+it("does not dispatch private calls when spending is refused or credentials changed", async () => {
+  const { run, proof, request } = await privateAttempt()
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 0.01 }) })
+  expect((await run()).status).toBe(429)
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 1 }) })
+  let reads = 0
+  const res = await ephemeralChat(request({}, attempt()), env, async () => {
+    if (++reads === 2) {
+      const store = new AgentProviderStore(settings, home, env.VAULT_MASTER_KEY)
+      const current = await store.load()
+      await store.save(current, "openai", current.credentials[0])
+    }
+    return proof
+  })
+  expect(reads).toBe(2)
+  expect(res.status).toBe(403)
+  expect(fetch).not.toHaveBeenCalled()
+  expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0 })
+})

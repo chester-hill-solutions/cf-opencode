@@ -451,7 +451,6 @@ export class ConversationTurnExecution {
         logEvent("settlement.paused", {
           conversationID: this.options.conversationID,
           sessionID: current.sessionID,
-          message,
         })
       }
       await this.options.delivery.event({ type: "error", message: `Settlement paused: ${message}` }).catch(() => {})
@@ -501,7 +500,6 @@ export class ConversationTurnExecution {
     const run = () => this.settleTurn(state, reply, failure, messages)
     if (!this.options.tracing) return run()
     return this.options.tracing.settle({
-      "conversation.key": this.options.conversationKey() ?? "unknown",
       "conversation.failed": Boolean(failure),
       ...(state.runStartedAt ? { "conversation.turn_ms": Date.now() - state.runStartedAt } : {}),
       "conversation.reply_chars": reply.length,
@@ -761,7 +759,7 @@ export class ConversationTurnExecution {
 
   private async reportQuestionFailure(error: unknown): Promise<void> {
     await this.options.delivery.count("slack.form.failed").catch(() => {})
-    logEvent("slack.form.failed", { conversationID: this.options.conversationID, message: errorMessage(error) })
+    logEvent("slack.form.failed", { conversationID: this.options.conversationID })
     // The failing Slack connector must not also handle its own failure event.
     await this.options.delivery.event({
       type: "error", message: `Slack question delivery failed; retrying with backoff: ${errorMessage(error)}`,

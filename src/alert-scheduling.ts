@@ -45,13 +45,12 @@ async function escalateSourceFailures(env: Env, sources: AlertSources): Promise<
       value: failed,
       severity: "escalation",
     })
-  } catch (error) {
+  } catch {
     // The counter is already reserved, so a retry will not repost: leave a
     // trace and keep the rest of the check healthy rather than failing it.
     logEvent("alert.source.escalation_failed", {
       name: SOURCE_FAILURE_METRIC,
       failed,
-      error: error instanceof Error ? error.message : String(error),
     })
   }
 }
@@ -74,7 +73,6 @@ export async function checkAlerts(env: Env): Promise<Response> {
       settings: failure.settings,
       tenantID: failure.agent.tenantID,
       agentID: failure.agent.agentID,
-      error: failure.error,
     })
   }
   if (sources.failures.length > 0) {

@@ -224,7 +224,8 @@ describe("scheduled alert check", () => {
         try { return [JSON.parse(line) as { event?: string; error?: string }] } catch { return [] }
       })
       const escalation = events.find((entry) => entry.event === "alert.source.escalation_failed")
-      expect(escalation?.error).toBe("escalation channel unavailable")
+      expect(escalation).toMatchObject({ failed: 1 })
+      expect(lines.join(" ")).not.toContain("escalation channel unavailable")
     } finally {
       log.mockRestore()
     }

@@ -285,8 +285,8 @@ export class ConversationImages {
         span.setAttribute("snapshot.bytes", snapshot.size)
         logEvent("snapshot.saved", { bytes: snapshot.size })
         await this.options.count("snapshot.saved")
-      } catch (error) {
-        span.recordException(error as Error)
+      } catch {
+        span.setAttribute("snapshot.failed", true)
         logEvent("snapshot.failed")
         void this.options.count("snapshot.failed")
       }

@@ -47,7 +47,7 @@ function decode(value: unknown, secret: string): Result {
 }
 
 /** Exactly one fixed-destination request, never a container or a global credential. */
-export async function infer(env: Env, agent: AgentRef & { revision?: number; beforeSend?: () => Promise<boolean> }, id: string, input: Record<string, unknown>): Promise<Result> {
+export async function infer(env: Env, agent: AgentRef & { revision?: number; beforeSend?: (endpoint: string) => Promise<boolean> }, id: string, input: Record<string, unknown>): Promise<Result> {
   const signal = AbortSignal.timeout(60_000)
   const key = await openAIKey(env, agent, agent.revision)
   if (!key || signal.aborted) return { outcome: "rejected" }
@@ -61,7 +61,7 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number; bef
     credential: async () => key,
     fetch: async outbound => {
       // A host may require a last authority check after the Vault read and hold.
-      if (agent.beforeSend && !await agent.beforeSend().catch(() => false)) {
+      if (agent.beforeSend && !await agent.beforeSend(outbound.url).catch(() => false)) {
         rejected = true
         return new Response(null, { status: 403 })
       }

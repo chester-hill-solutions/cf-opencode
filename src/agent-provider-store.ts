@@ -24,6 +24,11 @@ export interface ProviderSnapshot {
 const path = "https://settings/agent-providers"
 const record = "agent-provider-snapshot"
 
+/** Compare the live credential revision inside the serialized key authorization. */
+export async function providerRevision(storage: DurableObjectStorage) {
+  return (await storage.get<SealedProviders>(record))?.revision
+}
+
 /** Settings serializes these writes with other edits. Only ciphertext crosses the binding. */
 export async function providerStoreRoute(request: Request, ctx: DurableObjectState, current: HarnessSettings) {
   if (!settingsAgent(ctx.id.name)) return new Response(null, { status: 403 })
