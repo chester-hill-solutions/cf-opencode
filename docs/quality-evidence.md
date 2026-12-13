@@ -20,6 +20,8 @@ Measured locally at `052fce4` with the coverage scripts in this change, 1,210 co
 
 ## Telemetry
 
+For a local review of new Worker telemetry or authorization gaps on commit, see [Abby — Code Review](abby.md). The hook is opt-in. Sending a review to Work requires a separate command.
+
 `bun run check:telemetry` fails if a required Worker span, event name or adapter call disappears from its expected module. See [the explicit contract](../scripts/lib/worker-telemetry.mjs) for the protected operations. Renaming or relocating a signal requires reviewing that contract and its downstream consumers. The check inspects TypeScript calls. It cannot prove those paths execute, telemetry arrives, sampling is representative or dashboards are correct.
 
 The vendor scanner looks for OpenTelemetry conventions that miss native Worker tracing. At `052fce4` its historical inventory differed by 1,411 added and 82 stale identities. Those counts remain advisory. Inspect them with `bun run check:telemetry --details`. The baseline update command can only retire or lower existing allowances. The check rejects baseline growth against the trusted predecessor, an empty scan, and Sentry references.
