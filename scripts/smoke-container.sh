@@ -16,6 +16,34 @@ set -euo pipefail
 # A real provider turn is measured separately by bench/measure.ts against a
 # deployed harness (HARNESS_URL + API_TOKEN).
 
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Finish tar before checking markers. An early grep match on a pipe can
+# otherwise close tar's stdout and turn a valid large checkpoint into a failure.
+check_archive() {
+  local kind="$1" archive="$2" members="$3"
+  tar tzf "$archive" >"$members" || fail "cannot list $kind archive"
+  case "$kind" in
+    workspace)
+      grep -Eq '^(\./)?smoke\.txt$' "$members" || fail "workspace archive does not contain smoke.txt"
+      grep -Eq '^(\./)?\.stow/index\.json$' "$members" || fail "workspace archive omitted native Stow index"
+      grep -Eq '^(\./)?\.stow/manifest\.json$' "$members" || fail "workspace archive omitted native Stow manifest"
+      ;;
+    state)
+      grep -Eq '^(\./)?smoke-state\.txt$' "$members" || fail "state archive does not contain the marker"
+      grep -Eq '^(\./)?stow/identity\.json$' "$members" || fail "conversation state archive omitted Stow identity"
+      grep -Eq '^(\./)?stow/registry/' "$members" || fail "conversation state archive omitted Stow registry"
+      ;;
+    *) fail "unknown checkpoint kind" ;;
+  esac
+}
+
+# Allow the archive checks to run independently of the container runtime.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME="${RUNTIME:-docker}"
 IMAGE="${IMAGE:-cf-opencode:smoke}"
@@ -41,11 +69,6 @@ CREATED_MAIN=0
 CREATED_SECOND=0
 umask 077
 chmod 700 "$WORK"
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
 
 ok() {
   echo "ok - $*"
@@ -466,9 +489,7 @@ exec_in sh -c 'printf "smoke\n" > /workspace/smoke.txt && chmod 0644 /workspace/
 if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then restart_native_fixture sender; fi
 curl -fsS "${AUTH[@]}" -D "$HEADERS" "${BASE}/checkpoint?part=workspace" -o "$WS_ARCHIVE"
 [[ -s "$WS_ARCHIVE" ]] || fail "workspace checkpoint empty"
-tar tzf "$WS_ARCHIVE" | grep -q 'smoke.txt' || fail "workspace archive does not contain smoke.txt"
-tar tzf "$WS_ARCHIVE" | grep -q '\.stow/index.json' || fail "workspace archive omitted native Stow index"
-tar tzf "$WS_ARCHIVE" | grep -q '\.stow/manifest.json' || fail "workspace archive omitted native Stow manifest"
+check_archive workspace "$WS_ARCHIVE" "$WORK/workspace.members"
 ok "workspace checkpoint contains the marker"
 
 fingerprint="$(awk 'tolower($1)=="x-workspace-fingerprint:"{print $2}' "$HEADERS" | tr -d '\r')"
@@ -481,9 +502,7 @@ ok "unchanged workspace checkpoint is skipped"
 exec_in sh -c 'printf "state\n" > /var/lib/aboiteau/state/smoke-state.txt && chown 1001:1001 /var/lib/aboiteau/state/smoke-state.txt && chmod 0660 /var/lib/aboiteau/state/smoke-state.txt'
 curl -fsS "${AUTH[@]}" "${BASE}/checkpoint?part=state" -o "$STATE_ARCHIVE"
 [[ -s "$STATE_ARCHIVE" ]] || fail "state checkpoint empty"
-tar tzf "$STATE_ARCHIVE" | grep -q 'smoke-state.txt' || fail "state archive does not contain the marker"
-tar tzf "$STATE_ARCHIVE" | grep -q 'stow/identity.json' || fail "conversation state archive omitted Stow identity"
-tar tzf "$STATE_ARCHIVE" | grep -q 'stow/registry/' || fail "conversation state archive omitted Stow registry"
+check_archive state "$STATE_ARCHIVE" "$WORK/state.members"
 copy_to_main "$STATE_ARCHIVE" /tmp/conversation-state.tar.gz
 ok "state checkpoint contains the marker"
 
