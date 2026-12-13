@@ -4,6 +4,8 @@ See [where to improve each surface](component-audit.md), the [component index](c
 
 ## Approved by the user
 
+- **Platform and agent naming (2026-12-13):** Aboiteau remains the platform. Abby is the named agent persona; refer to Abby in conversational copy where that agent is actually selected. Preserve configurable agent display names and stable authorization identities. Auxial is retired; do not rename the repository, package, routes or infrastructure to Auxial.
+- Preserve the existing approved Aboiteau mark and palette. The later Auxial product mockups are exploratory and were withdrawn; do not treat their geometry, typography, layout or control styling as approved implementation. A distinct Abby mark and the latest product layout remain design proposals, not shipped assets.
 - Kinetic screenprint as the visual starting point: ultramarine, vermilion, warm paper, a broad yellow ink swatch and restrained pink overprinting.
 - Acadian influence as an homage carried through rhythm, material and controlled flow. No star or literal flag treatment.
 - A standalone A mark, refined from the initial two-piece gate shape. The final approved version uses a thick, straight diagonal cut that connects naturally with the inner counter. The approved raster reference is preserved in `packages/ui/assets/logo-approved-reference.png`.
