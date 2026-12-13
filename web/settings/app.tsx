@@ -1,6 +1,8 @@
 import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
 import { activeAgent } from "../shared/agent-scope"
+import { hasWorkspacePermission } from "../../src/workspace-permissions"
+import { YourAccess } from "./team-access"
 import { WorkspaceTeamPanel } from "./workspace-team"
 import { GithubPanel } from "./github-panel"
 import { OpenAIChannel } from "./openai-channel"
@@ -151,8 +153,7 @@ function Preferences({ email }: { email: string }) {
         <AgentSwitcher />
       </Section>
       <Section section={sections[1]}>
-        <p>You’re a member of {current.workspaceName || current.tenantID}. You can use Work and see usage.
-          Ask a workspace owner or administrator about invitations or agent settings.</p>
+        <YourAccess agent={current} />
         <a href="/workspace/">Open Work</a>
       </Section>
     </main>
@@ -183,9 +184,9 @@ function editFlags(state: SettingsState, switching: boolean, provider: boolean) 
   return { inactive: state.pending || switching, editing: provider || switching || state.managing, dirty: state.dirty || state.managing }
 }
 
-function useWorkspaceOwner() {
+function useChannelKeyAccess() {
   const state = useSession()
-  return state.status === "signed-in" && activeAgent(state.session)?.role === "owner"
+  return state.status === "signed-in" && hasWorkspacePermission(activeAgent(state.session)?.role, "provider-keys.manage")
 }
 
 function savedRepository(state: SettingsState) {
@@ -200,7 +201,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
   setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
 }) {
   const { setup, submit } = useOnboarding(state)
-  const owner = useWorkspaceOwner()
+  const canManageKeys = useChannelKeyAccess()
   const models = useModels()
   const providers = useProviders(models.refresh)
   const [switching, setSwitching] = useState(false)
@@ -230,7 +231,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             <Account email={email} />
             <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
-          <Section section={sections[1]} description="Manage who can use this workspace and its agents. Invitations are independent of connected channels.">
+          <Section section={sections[1]} description="Workspace roles apply to all agents. Slack access is separate.">
             <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
           </Section>
           <Section section={sections[2]} description="Save name and schedule changes here, separately from agent defaults.">
@@ -256,7 +257,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             </fieldset>
           </form>
           <Section section={sections[7]} description="Use Work in your browser with no other channels connected.">
-            {owner && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
+            {canManageKeys && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />
           </Section>
           <Section section={sections[8]}>

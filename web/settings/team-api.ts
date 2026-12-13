@@ -1,4 +1,5 @@
-import type { DelegatedRole, WorkspaceTeam } from "../../src/workspace-team"
+import { canDelegate, hasWorkspacePermission } from "../../src/workspace-permissions"
+import type { DelegatedRole, TeamRole, WorkspaceTeam } from "../../src/workspace-team"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
 
@@ -7,26 +8,36 @@ export type Invitation = { workspaceID: string; invitationID: string; token: str
 export type TeamChange =
   | { kind: "revoke"; invitationID: string; email: string }
   | { kind: "remove"; userID: string; email: string }
-  | { kind: "role"; userID: string; email: string; role: DelegatedRole }
+  | { kind: "role"; userID: string; email: string; from: DelegatedRole; role: DelegatedRole }
 
 const members = "/api/workspace/members"
 const invitations = "/api/workspace/invitations"
 
-function validTeam(team: WorkspaceTeam, workspaceID: string) {
-  if (team?.workspaceID !== workspaceID || !team.revision || typeof team.revision !== "string") {
-    throw new Error("Workspace changed")
+export type TeamScope = { workspaceID: string; role: TeamRole; viewer: string }
+
+function checkMembership(team: WorkspaceTeam, { role, viewer }: TeamScope) {
+  if (!team.members.some(person => person.userID === viewer && person.role === role)) {
+    throw new ApiError(409, "Membership changed")
   }
-  if (team.role !== "admin" && team.role !== "owner") throw new ApiError(403, "No membership access")
+}
+
+function validTeam(team: WorkspaceTeam, scope: TeamScope) {
+  if (team?.workspaceID !== scope.workspaceID || !team.revision || typeof team.revision !== "string") {
+    throw new ApiError(409, "Workspace changed")
+  }
+  if (!hasWorkspacePermission(team.role, "members.manage")) throw new ApiError(403, "No membership access")
+  if (team.role !== scope.role) throw new ApiError(409, "Role changed")
   if (!Array.isArray(team.members) || !Array.isArray(team.invitations)) throw new Error("Roster unavailable")
+  checkMembership(team, scope)
   return team
 }
 
-export async function readTeam(workspaceID: string) {
-  return validTeam(await agentApi<WorkspaceTeam>(members), workspaceID)
+export async function readTeam(scope: TeamScope) {
+  return validTeam(await agentApi<WorkspaceTeam>(members), scope)
 }
 
 export async function issueInvitation(team: WorkspaceTeam, invite: Invite): Promise<Invitation> {
-  if (team.role !== "owner" && (team.role !== "admin" || invite.role !== "member")) throw new ApiError(403, "Role unavailable")
+  if (!canDelegate(team.role, invite.role)) throw new ApiError(403, "Role unavailable")
   const body = { email: invite.email.trim(), role: invite.role, expectedRevision: team.revision }
   const result = await agentApi<Invitation>(invitations, { method: "POST", body })
   if (result?.workspaceID !== team.workspaceID || !result.invitationID || !result.token || !Number.isFinite(result.expiresAt)) {
@@ -35,15 +46,15 @@ export async function issueInvitation(team: WorkspaceTeam, invite: Invite): Prom
   return result
 }
 
-export async function changeTeam(team: WorkspaceTeam, change: TeamChange) {
+export async function changeTeam(team: WorkspaceTeam, change: TeamChange, scope: TeamScope) {
   const expectedRevision = team.revision
   if (change.kind === "revoke") {
     const body = { invitationID: change.invitationID, expectedRevision }
-    return validTeam(await agentApi<WorkspaceTeam>(invitations, { method: "DELETE", body }), team.workspaceID)
+    return validTeam(await agentApi<WorkspaceTeam>(invitations, { method: "DELETE", body }), scope)
   }
   const body = { userID: change.userID, expectedRevision, ...(change.kind === "role" ? { role: change.role } : {}) }
   const method = change.kind === "role" ? "PATCH" : "DELETE"
-  return validTeam(await agentApi<WorkspaceTeam>(members, { method, body }), team.workspaceID)
+  return validTeam(await agentApi<WorkspaceTeam>(members, { method, body }), scope)
 }
 
 export function teamFailure(error: unknown, loading: boolean) {
