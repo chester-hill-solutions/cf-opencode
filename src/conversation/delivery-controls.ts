@@ -1,3 +1,4 @@
+import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/repository-turn"
 import type { ConversationEvent } from "../events"
 import { ConversationStore, type ConversationState, type QueuedMessage, type SlackTarget } from "../state"
 import { isTerminalTurn, newTurn, turnDigest } from "../turns"
@@ -243,9 +244,6 @@ export class ConversationDeliveryControls {
   ): Promise<DeliveryControlResult> {
     const target = interruptTarget(before)
     const deferred = !this.options.runtimeAvailable()
-    if (deferred && !canDeferStop(target, text, options)) {
-      return failure("interrupt", 409, "runtime_unavailable")
-    }
     const intent: InterruptIntent = { ...target, status: deferred ? "waiting_for_runtime" : "requested" }
     const preparation = await this.prepareInterrupt(text, options, intent).catch(() => ({
       ok: false as const, result: failure("interrupt", 503, "conversation_unavailable"),
@@ -263,17 +261,8 @@ export class ConversationDeliveryControls {
     target: InterruptIntent,
   ): Promise<StopPreparation> {
     return this.options.storage.transaction(async (): Promise<StopPreparation> => {
-      const state = await this.options.store.get()
-      if (this.options.admitting() || state.phase === "admitting") {
-        return { ok: false, result: failure("interrupt", 409, "admission_in_progress") }
-      }
-      if (!matchesLiveTurn(state, target)) {
-        return { ok: false, result: failure("interrupt", 409, "active turn changed; retry status") }
-      }
-      const existing = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
-      if (existing && sameTurn(existing, target)) {
-        return { ok: false, result: failure("interrupt", 409, "interrupt_pending") }
-      }
+      const refused = await this.interruptRefusal(target, text, options)
+      if (refused) return { ok: false, result: refused }
       const queueWrite = text ? await this.writeQueue(text, options, true) : { kind: "unchanged" as const }
       if (queueWrite.kind === "full") return { ok: false, result: failure("interrupt", 429, "queue_full") }
       const marked = await this.options.store.markTurnStopRequested(target.turnID)
@@ -285,7 +274,25 @@ export class ConversationDeliveryControls {
     })
   }
 
+  private async interruptRefusal(target: InterruptIntent, text: string | undefined, options: InterruptOptions) {
+    if (!await this.canPrepareStop(target, text, options)) return failure("interrupt", 409, "runtime_unavailable")
+    const state = await this.options.store.get()
+    if (this.options.admitting() || state.phase === "admitting") return failure("interrupt", 409, "admission_in_progress")
+    if (!matchesLiveTurn(state, target)) return failure("interrupt", 409, "active turn changed; retry status")
+    const existing = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
+    if (existing && sameTurn(existing, target)) return failure("interrupt", 409, "interrupt_pending")
+    return undefined
+  }
+
+  private async canPrepareStop(target: InterruptIntent, text: string | undefined, options: InterruptOptions) {
+    if (target.status !== "waiting_for_runtime") return true
+    if (text) return false
+    if (options.turnID) return Boolean(await repositoryTurn(this.options.storage, target))
+    return Boolean(target.turnID || target.reservationID || target.runStartedAt !== null)
+  }
+
   private async persistInterrupt(intent: InterruptIntent): Promise<void> {
+    await sealRepositoryTurn(this.options.storage, intent)
     await this.options.storage.put(INTERRUPT_INTENT_KEY, intent)
     if (intent.status === "waiting_for_runtime") await this.options.schedule()
   }
@@ -410,10 +417,6 @@ function interruptTarget(state: ConversationState & { sessionID: string }): Inte
     reservationID: state.budgetReservation?.reservationID ?? null,
     requestedAt: Date.now(),
   }
-}
-
-function canDeferStop(target: InterruptTarget, text: string | undefined, options: InterruptOptions): boolean {
-  return !text && !options.turnID && Boolean(target.turnID || target.reservationID || target.runStartedAt !== null)
 }
 
 const interruptStatuses = { waiting_for_runtime: 202, acknowledged: 200, ambiguous: 502 }

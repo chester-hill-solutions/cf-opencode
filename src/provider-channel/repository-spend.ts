@@ -1,3 +1,4 @@
+import { repositoryCallConfirmed } from "./repository-turn"
 import { exceedsObjectiveBudget } from "../objective-authority"
 import { modelReservationUSD } from "./model"
 import { callLimit, denied, type RepositoryHost } from "./repository-broker-authority"
@@ -11,7 +12,7 @@ function item(call: Call) {
   const costUSD = charge?.costUSD ?? (knownZero ? 0 : null)
   return {
     reservationID: id, phase, costUSD, receiptID, input: charge?.input ?? null, output: charge?.output ?? null,
-    ledgerConfirmed: ["settled", "reconciled", "declined"].includes(phase),
+    ledgerConfirmed: repositoryCallConfirmed(call),
   }
 }
 

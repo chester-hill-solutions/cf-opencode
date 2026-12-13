@@ -7,6 +7,7 @@ import { infer, type ModelHold } from "./model"
 import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { denied, envelopeUSD, repositoryAuthority, type RepositoryHost } from "./repository-broker-authority"
 import { beginCall, brokerState, readSession, requireHold, settleCall, stopRepositoryBroker, update, type Session } from "./repository-broker-calls"
+import { activeRepositorySession } from "./repository-turn"
 import { channelModel, type ProviderInput } from "./types"
 
 const label = "repository-broker"
@@ -22,10 +23,11 @@ export async function prepareRepositoryBroker(host: RepositoryHost, image: strin
   const { actor, fingerprint, key, revision, allocation, permissions, receipt } = await repositoryAuthority(host)
   const { token, scope } = await createProviderProxyGrant(key, channelModel)
   scope.expiresAt = Date.now() + 300_000
-  const session: Session = { actor, fingerprint, scope, revision, allocation, image, calls: [] }
   await storage.transaction(async txn => {
     if (await txn.get(brokerState) !== undefined) throw denied()
-    await txn.put(brokerState, session)
+    const sessionID = await activeRepositorySession(txn, allocation.turnID, receipt)
+    if (!sessionID) throw denied()
+    await txn.put(brokerState, { actor, fingerprint, scope, revision, allocation, image, sessionID, calls: [] } satisfies Session)
   })
   await container.interceptOutboundHttp(PROVIDER_PROXY_HOST, interceptor)
   const startup: ContainerStartupOptions = {
@@ -45,11 +47,13 @@ async function verify(host: RepositoryHost, saved: Session, hold?: ModelHold) {
   if (saved.scope.expiresAt <= Date.now() || current.revision !== saved.revision) throw denied()
   if (!current.generation || (saved.generation && current.generation !== saved.generation)) throw denied()
   if (hold) await requireHold(host, saved.actor, hold)
-  await verifyOpen(host, saved)
+  await verifyOpen(host, saved, current.receipt)
   return current
 }
 
-async function verifyOpen(host: RepositoryHost, saved: Session) {
+async function verifyOpen(host: RepositoryHost, saved: Session, receipt: ReturnType<typeof parseWorkspaceRepositoryReceipt>) {
+  const sessionID = await activeRepositorySession(host.storage, saved.allocation.turnID, receipt)
+  if (!sessionID || sessionID !== saved.sessionID) throw denied()
   const latest = await readSession(host)
   if (latest.stop || latest.scope.expiresAt <= Date.now()) throw denied()
   if (latest.allocation?.envelopeUSD !== envelopeUSD || latest.fingerprint !== saved.fingerprint) throw denied()

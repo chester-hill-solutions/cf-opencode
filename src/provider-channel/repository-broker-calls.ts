@@ -1,32 +1,12 @@
 import type { OperatorReconciliationReceipt } from "../operator-reconciliation"
-import type { ProviderProxyScope } from "../provider-egress"
 import type { ReservationRetirement } from "../settings-reservations"
 import type { AgentRef } from "../tenancy"
 import { agentSettingsName } from "../vault"
 import { modelReservation, modelReservationUSD, reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { callLimit, denied, envelopeUSD, type RepositoryHost } from "./repository-broker-authority"
+import { brokerState, type Call, type Session, type Stop } from "./repository-turn"
 
-export const brokerState = "repository-broker:v1"
-export type Call = {
-  id: string
-  digest: string
-  phase: "reserving" | "cancelling" | "uncertain" | "settling" | "settled" | "reconciled" | "declined"
-  hold?: ModelHold
-  charge?: Charge
-  receiptID?: string
-}
-type Stop = "requested" | "budget" | "recovery" | "unknown" | "refused"
-export type Session = {
-  allocation: { objectiveID: string; turnID: string; slot: string; envelopeUSD: number }
-  stop?: Stop
-  scope: ProviderProxyScope
-  image: string
-  fingerprint: string
-  actor: AgentRef
-  revision: number
-  generation?: string
-  calls: Call[]
-}
+export { brokerState, type Call, type Session }
 
 export async function readSession({ storage }: RepositoryHost) {
   const saved = await storage.get<Session>(brokerState)

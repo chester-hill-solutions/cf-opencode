@@ -1,3 +1,4 @@
+import { registerBoundStops } from "./helpers/repository-stop"
 import { registerPortabilityTest } from "./helpers/objective-portability"
 import { registerDispatchRecovery } from "./helpers/dispatch-recovery"
 import { registerObjectiveTests } from "./helpers/objective-record"
@@ -16,12 +17,7 @@ import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 import tenancyMigration from "../migrations/0001_tenancy.sql?raw"
 // @ts-expect-error SQL text asset applied by the test harness
 import authMigration from "../migrations/0002_auth_identity.sql?raw"
-import {
-  SESSION_ABSOLUTE_SECONDS,
-  SESSION_COOKIE_NAME,
-  SESSION_IDLE_SECONDS,
-  createAuth,
-} from "../src/auth"
+import { SESSION_ABSOLUTE_SECONDS, SESSION_COOKIE_NAME, SESSION_IDLE_SECONDS, createAuth } from "../src/auth"
 import {
   authenticateRequest,
   ensureSessionBinding,
@@ -796,3 +792,4 @@ it("accepts an email-bound workspace invitation without Slack and fences role ch
   }
   await exerciseTeam(authEnv(), await actor("owner@team.invalid"), await actor("member@team.invalid"))
 })
+registerBoundStops(authEnv, boundSession)

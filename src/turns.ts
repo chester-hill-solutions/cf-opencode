@@ -53,6 +53,8 @@ export interface TurnRecord {
   executionBaseline?: number
   /** Latest bounded OpenCode tool-part timestamp observed during this active turn. */
   lastToolActivityAt?: number
+  /** Read-only projection of an unresolved broker charge on a closed turn. */
+  repositoryUsageUnknown?: true
   cancellation?: { requested: boolean; observedStop: boolean; settled: boolean; verified?: true; requestedAt?: number; observedAt?: number }
   /** The bot's Slack stop card, retained with this turn until its last update. */
   slackStopNotice?: SlackTarget & { messageTs: string }
@@ -196,10 +198,11 @@ function iso(value: number | undefined): string | undefined {
   return value === undefined ? undefined : new Date(value).toISOString()
 }
 
-/** Held while the turn's own reservation is still the active one; settled once terminal. */
+/** The end of a turn alone cannot resolve a separate broker charge. */
 function turnAccounting(turn: TurnRecord, activeReservationID?: string): PublicTurn["accounting"]["state"] {
   const held = Boolean(turn.reservationID && activeReservationID && turn.reservationID === activeReservationID)
   if (held || turn.githubReview?.held) return "held"
+  if (turn.repositoryUsageUnknown) return "unknown"
   return isTerminalTurn(turn.state) ? "settled" : "unknown"
 }
 

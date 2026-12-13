@@ -1,3 +1,4 @@
+import { withRepositorySettlement } from "./provider-channel/repository-turn"
 /**
  * Per-conversation state, stored in the Durable Object's SQLite-backed storage.
  * Transport-neutral: Slack targets and HTTP/SSE consumers share it.
@@ -219,7 +220,7 @@ export class ConversationStore {
 
   /** Read the latest state. Reads may interleave; mutations are serialized. */
   async get(): Promise<ConversationState> {
-    return this.read()
+    return withRepositorySettlement(this.storage, await this.read())
   }
 
   /** First selection wins; an identical retry remains idempotent even after admission. */
@@ -548,7 +549,7 @@ export class ConversationStore {
     })
   }
 
-  async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.read(), id) }
+  async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.get(), id) }
 
   async turnWorkOrder(turn: TurnRecord): Promise<WorkOrder | undefined> {
     return turn.hasWorkOrder ? this.storage.get<WorkOrder>(TURN_WORK_ORDER_PREFIX + turn.id) : undefined
@@ -702,7 +703,7 @@ export class ConversationStore {
   /** Read a reply and its live cursor without interleaving a log rollover. */
   async readTurnOutput(id: string, includeWorkOrder = false) {
     return this.serial(async () => {
-      const state = await this.read()
+      const state = await this.get()
       const turn = turnByID(state, id)
       if (!turn) return undefined
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])

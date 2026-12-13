@@ -204,10 +204,15 @@ function expectsProviderOutcome(state: ConversationState): boolean {
 }
 
 export async function readStopObservation(storage: DurableObjectStorage, store: ConversationStore) {
-  const intent = await storage.get<{ sessionID: string; runStartedAt?: number; reservationID?: string; status: string; requestedAt: number }>("interruptIntent")
+  const intent = await storage.get<{ turnID?: string; sessionID: string; runStartedAt?: number; reservationID?: string; status: string; requestedAt: number }>("interruptIntent")
   if (!intent) return null
   const state = await store.get()
   const current = intent.sessionID === state.sessionID && intent.runStartedAt === (state.runStartedAt ?? null)
-  return { ...intent, current, requested: true, observedStop: null,
-    settled: current && !state.budgetReservation && (state.phase === "idle" || state.phase === "queued") ? true : null }
+  const settled = current && closedWithUsage(state, intent.turnID)
+  return { ...intent, current, requested: true, observedStop: null, settled: settled ? true : null }
+}
+
+function closedWithUsage(state: ConversationState, turnID?: string) {
+  const cancellation = state.turns?.find(turn => turn.id === turnID)?.cancellation
+  return !state.budgetReservation && cancellation?.settled !== false && (state.phase === "idle" || state.phase === "queued")
 }
