@@ -4,6 +4,7 @@ import { sha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import { slackActorVerdict } from "./slack-auth"
 import type { SlackAccessView, SlackPolicy } from "./slack-policy"
+import { hasWorkspacePermission } from "./workspace-permissions"
 import type { TeamRole } from "./workspace-team"
 import { validTenantID, type TenancyDatabase } from "./tenancy"
 
@@ -80,9 +81,13 @@ function checkSaved(bound: Scope, channels: Binding[], saved?: PolicyState) {
   return accessResponse({ teamID: bound.teamID, bindings: channels.map(c => c.id), policy: policyView(saved, channels) })
 }
 
+function managesSlack(role: TeamRole | undefined): role is "owner" | "admin" {
+  return hasWorkspacePermission(role, "slack.manage")
+}
+
 async function browserPolicy(target: Target, change: Change,
   { bound, channels, saved, key }: { bound: Scope; channels: Binding[]; saved?: PolicyState; key: string }) {
-  if (change.role !== "owner" && change.role !== "admin") return accessResponse({ role: "restricted" })
+  if (!managesSlack(change.role)) return accessResponse({ role: "restricted" })
   if (!bound.teamID) return accessResponse({ role: "unlinked" })
   const operator = operatorView(target.env, channels, bound.teamID)
   const revision = await sha256Hex(JSON.stringify([bound, channels, saved?.revision, operator]))
