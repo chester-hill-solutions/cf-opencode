@@ -1390,6 +1390,41 @@ uses [the existing owners](#integrated-review-map) and adds no release gate.
    superseded it. A dormant agent needs no running job. Restoring history
    cannot restore authority or opt the user into coordination.
 
+**Accountability across harnesses.** Aboiteau should turn open-ended agent
+activity into work others can verify. Give an authorized reviewer who was
+outside the session the Objective and its records. Without the original
+harness, can they reconstruct the intent, authority, consequential actions,
+unknowns, exact result and independent evidence? Can they identify who
+accepted or refused it, why and what would invalidate that decision?
+Keep routine use simple for one agent. Coordination stays optional.
+
+<a id="objective-outcome-review"></a>
+**Backlog · one-time outcome review.** Let a user opt in to one review
+of a completed Objective at a time they choose after delivery. GitHub Connect
+and the [current gates](#current-gate-ledger) take priority.
+
+1. **Before work, check readiness.** Mirror the explicit
+   [Inspect workspace](../web/workspace/work-readiness.tsx) action and
+   dated summary. Today it only reads an already running workspace.
+   Reuse the [work order fields](../web/workspace/work-order-fields.tsx)
+   shared with the [Objective editor](../web/objective/goal-view.tsx).
+   Ask only for missing details about the intended effect, relevant starting
+   conditions, signs of success and when to look once. Agree on evidence,
+   including qualitative observations, and where relevant its source,
+   observation window, baseline, target and guardrails.
+2. **At delivery, verify the result.** Preserve the independent decision,
+   criteria and evidence for the exact revision or release. Acceptance
+   does not establish later impact.
+3. **After delivery, review impact.** Prefill the review from the agreed
+   record and link the exact result. Compare observations with intent.
+   Allow an inconclusive finding and explain uncertainty about causation.
+   Record the reviewer, date, evidence, outcome, changed circumstances and
+   follow-up choice separately. Keep the original acceptance intact.
+
+A regression may prompt a proposal requiring fresh approval. The review starts
+no monitoring, retries or new work and authorizes no spending, additional
+access or policy changes.
+
 <a id="objective-portability"></a>
 **Portability and exit tests.** Use the [existing owners](#integrated-review-map)
 and [delivery order](#product-work-order). Report the last demonstrated step
@@ -5341,6 +5376,10 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (accountability)** — added an independent reconstruction
+  test and an optional [post-delivery review](#objective-outcome-review)
+  to the backlog. Delivery order and release gates stand.
 
 - **2026-12-12 (ownership and portability)** — separate [harness, provider
   and exit tests](#objective-portability) and measure the unaided path and
