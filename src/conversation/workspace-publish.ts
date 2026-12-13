@@ -1,3 +1,4 @@
+import { publicationBlockReason, type PublicationBlock } from "../workspace-publication-contract"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { WorkspaceRevisionSelection } from "../workspace-revision"
@@ -109,7 +110,7 @@ export async function workspacePublishReviewedSelection(deps: WorkspacePublishDe
     if (!binding) return reply({ error: "Publish a reviewed revision from a materialized repository binding.", code: "WORKSPACE_NOT_BOUND" }, 409)
     const token = await readyToken(deps)
     if (token instanceof Response) return token
-    const selection = await readSelection(deps, binding)
+    const selection = await readSelection(deps, binding, token)
     if (!selection) return reviewRequired()
     return publish(deps, { requestID, revision: selection })
   })
@@ -145,12 +146,16 @@ function legacyMatches(legacy: PublicationReceipt, binding: WorkspaceRepositoryR
 async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   const binding = await currentBinding(deps)
   if (!binding) return reply({ selection: null, pending: null, publication: null })
-  const { pending, publication, evidence } = await readWorkspacePublicationReview(deps.storage, binding)
-  const selection = pending ? null : await readSelection(deps, binding)
+  const [{ pending, publication, evidence }, token] = await Promise.all([
+    readWorkspacePublicationReview(deps.storage, binding), deps.token(),
+  ])
+  // Public Git refs can be observed even when this agent cannot push.
+  const [selection, idle] = await Promise.all([pending ? null : readSelection(deps, binding, token), deps.idle()])
+  const { blocked } = publicationAccess(idle, token)
   if (JSON.stringify(await currentBinding(deps)) !== JSON.stringify(binding)) {
     return reply({ code: "WORKSPACE_REVIEW_BINDING_CHANGED", error: "The repository binding changed. Refresh Review before publishing." }, 409)
   }
-  return reply({ selection, pending, publication, ...(evidence ? { evidence } : {}) })
+  return reply({ selection, pending, publication, blocked, ...(evidence ? { evidence } : {}) })
 }
 
 /** Read binding-scoped receipts without sampling the runtime or remote branch. */
@@ -172,10 +177,10 @@ export async function readWorkspacePublicationReview(
   }
 }
 
-async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt): Promise<WorkspaceRevisionSelection | null> {
+async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, token?: string): Promise<WorkspaceRevisionSelection | null> {
   const head = await deps.reviewHead?.(binding)
   if (!head || head.commit === binding.baseCommit) return null
-  const remoteHead = await observeRemote(binding, await deps.token())
+  const remoteHead = await observeRemote(binding, token)
   if (remoteHead === undefined) return null
   return { bindingID: binding.bindingID, base: binding.baseCommit, commit: head.commit, tree: head.tree, remoteHead }
 }
@@ -223,11 +228,17 @@ async function publish(deps: WorkspacePublishDeps, input: PublicationRequest): P
   return start(deps, history, binding, input)
 }
 
+function publicationAccess(idle: boolean, token?: string): { blocked: PublicationBlock } | { blocked?: never; token: string } {
+  if (!idle) return { blocked: "WORKSPACE_BUSY" }
+  if (!token?.trim()) return { blocked: "GITHUB_CREDENTIAL_UNAVAILABLE" }
+  return { token }
+}
+
 async function readyToken(deps: WorkspacePublishDeps): Promise<string | Response> {
-  if (!await deps.idle()) {
-    return reply({ error: "Wait for work and settlement to finish before publishing.", code: "WORKSPACE_BUSY" }, 409)
-  }
-  return await deps.token() ?? reply({ error: "Reconnect GitHub in onboarding before publishing.", code: "GITHUB_CREDENTIAL_UNAVAILABLE" }, 409)
+  const idle = await deps.idle()
+  const access = publicationAccess(idle, idle ? await deps.token() : undefined)
+  if (access.blocked) return reply({ code: access.blocked, error: publicationBlockReason(access.blocked) }, 409)
+  return access.token
 }
 
 async function observeRemote(binding: WorkspaceRepositoryReceipt, token?: string): Promise<string | null | undefined> {

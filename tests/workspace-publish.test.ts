@@ -264,6 +264,53 @@ describe("reviewed workspace publish route", () => {
     expect(f.actions).toEqual([])
   })
 
+  test("keeps public selection and receipts readable without a usable GitHub publishing credential", async () => {
+    const f = fixture()
+    f.store.set(PUBLICATION_KEY, legacy)
+    const reads: Request[] = []
+    globalThis.fetch = Object.assign(async (target: Request | string | URL, init?: RequestInit) => {
+      reads.push(target instanceof Request ? target : new Request(String(target), init))
+      return new Response("001e# service=git-upload-pack\n00000000", {
+        headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+      })
+    }, { preconnect: originalFetch.preconnect })
+    const deps = f.deps({ token: async () => undefined, reviewHead: async () => ({ commit: headCommit, tree }) })
+    const observed = await status(deps)
+    expect(await observed.json()).toEqual({ selection: revision, pending: null, publication: legacy, blocked: "GITHUB_CREDENTIAL_UNAVAILABLE" })
+    expect(reads[0]?.headers.has("authorization")).toBe(false)
+    expect(reads[0]?.method).toBe("GET")
+    expect(await (await publish(deps, { requestID })).json()).toEqual({ publication: legacy })
+    const refused = await publish(deps, { ...input, requestID: otherID })
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ code: "GITHUB_CREDENTIAL_UNAVAILABLE", error: expect.stringContaining("operator") })
+    expect(reads).toHaveLength(1)
+    expect(f.actions).toEqual([])
+  })
+
+  test("rechecks busy and credential decisions on action, preserving unresolved work and allowing recovery", async () => {
+    const f = fixture()
+    f.github()
+    let idle = false, connected = true
+    const deps = f.deps({ idle: async () => idle, token: async () => connected ? token : undefined,
+      reviewHead: async () => ({ commit: headCommit, tree }) })
+    expect(await (await status(deps)).json()).toMatchObject({ blocked: "WORKSPACE_BUSY", selection: revision })
+    await expectCode(await publish(deps), 409, "WORKSPACE_BUSY")
+    idle = true
+    expect(await (await status(deps)).json()).toEqual({ selection: revision, pending: null, publication: null })
+    connected = false
+    await expectCode(await publish(deps), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
+    expect(f.store.size).toBe(0)
+    connected = true
+    await expectCode(await publish({ ...deps, useReadyControl: async () => new Response(null, { status: 503 }) }), 503, "WORKSPACE_PUBLICATION_PENDING")
+    connected = false
+    expect(await (await status(deps)).json()).toMatchObject({ blocked: "GITHUB_CREDENTIAL_UNAVAILABLE", pending: { requestID, revision } })
+    await expectCode(await publish(deps, { requestID }), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
+    expect(f.controlBodies).toHaveLength(0)
+    connected = true
+    expect(await (await publish(deps, { requestID })).json()).toMatchObject({ publication: { requestID } })
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
   test("refuses stale binding or remote and leaves GitHub drafts untouched", async () => {
     const f = fixture()
     f.github()

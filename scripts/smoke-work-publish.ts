@@ -51,6 +51,7 @@ function fixture() {
   const chosen = new Map<string, WorkspaceRepositoryBinding>()
   let losesCompletedReceipt = false
   const status = {
+    blocked: undefined as string | undefined,
     selection: selection as WorkspaceRevisionSelection | null,
     pending: null as PublicationAttempt | null,
     publication: null as PublicationReceipt | null,
@@ -137,6 +138,32 @@ async function openReview(page: Page) {
   await page.getByText("Review workspace", { exact: true }).click()
 }
 
+async function readOnlyPublication(page: Page, set: Fixture) {
+  set.status.blocked = "GITHUB_CREDENTIAL_UNAVAILABLE"
+  set.status.publication = receipt(crypto.randomUUID())
+  await openReview(page)
+  await page.getByText(/Ask your operator about GitHub access/).waitFor()
+  await page.getByRole("link", { name: "Draft pull request #42" }).waitFor()
+  const publish = button(page, "Publish draft pull request")
+  const command = page.getByRole("textbox", { name: "Slack publish command" })
+  assert(await publish.isDisabled())
+  assert(await command.isHidden())
+  assert(await button(page, "Download patch").isEnabled())
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+
+  set.status.blocked = "FUTURE_RESTRICTION"
+  await button(page, "Refresh review").click()
+  await page.getByText(/Publishing is unavailable. Refresh Review/).waitFor()
+  assert(await publish.isDisabled())
+  assert(await command.isHidden())
+
+  set.status.blocked = undefined
+  await button(page, "Refresh review").click()
+  await command.waitFor()
+  assert(await publish.isEnabled())
+  assert.equal(set.publications.length, 0)
+}
+
 async function recoverPublication(page: Page, set: Fixture) {
   await openReview(page)
   const command = page.getByRole("textbox", { name: "Slack publish command" })
@@ -154,10 +181,21 @@ async function recoverPublication(page: Page, set: Fixture) {
   const storage = await page.evaluate(() => JSON.stringify(Object.entries(sessionStorage)))
   assert(storage.includes(first.requestID) && !storage.includes(csrfToken))
 
+  set.status.blocked = "WORKSPACE_BUSY"
   await page.reload()
   await openReview(page)
   const retry = button(page, "Retry publication")
   await retry.waitFor()
+  await page.getByText(/Wait for work and settlement/).waitFor()
+  assert(await retry.isDisabled())
+  set.status.blocked = undefined
+  await page.route("**/workspace/publish", route => route.fulfill({
+    status: 409, json: { error: "Refresh Review after a binding change." },
+  }), { times: 1 })
+  await button(page, "Refresh review").click()
+  await page.getByText("Refresh Review after a binding change.").waitFor()
+  assert(await retry.isDisabled())
+  await button(page, "Refresh review").click()
   assert.equal(set.publications.length, 1, "Reload did not retry on the user's behalf.")
   await retry.click()
   await page.getByText("Publication is pending.", { exact: true }).waitFor()
@@ -567,6 +605,8 @@ const browser = await chromium.launch({
 try {
   await scenario(browser, newBinding)
   await scenario(browser, startsScopedWork)
+  await scenario(browser, readOnlyPublication, 320)
+  await scenario(browser, readOnlyPublication, 1240)
   await scenario(browser, recoverPublication)
   await scenario(browser, readLostCompletion)
   await scenario(browser, staleAndRefRecreation)

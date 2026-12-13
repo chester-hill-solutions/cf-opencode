@@ -8,7 +8,8 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { runtimeCache } from "./helpers/runtime-cache"
 import { encryptBytes } from "../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
-import { GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
+import { agentSettingsName, GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
 import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, sourceRestoreFailureDetail, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
@@ -378,6 +379,35 @@ describe("opt-in workspace repository API", () => {
       expect(runtimeCache(instance).ready).toBe(true)
       expect(responses).toHaveLength(0)
       expect((await store.get()).sourceRestoreFailure).toBeUndefined()
+    })
+  })
+
+  it("keeps publication eligibility scoped to this agent without waking the checkout", async () => {
+    const agent = { tenantID: "review", agentID: "mine" }
+    const save = async (name: string) => {
+      const response = await env.SETTINGS.getByName(name).fetch("https://settings/secrets/put", {
+        method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: "synthetic-publish-fixture" }),
+      })
+      expect(response.status).toBe(200)
+    }
+    await save("global")
+    await save(agentSettingsName({ ...agent, agentID: "other" }))
+    const stub = env.CONVERSATION.getByName(conversationKey(agent, "review-access"))
+    await runInDurableObject(stub, async (instance, state) => {
+      const { receipt } = await seedBoundArchives(instance, state)
+      const runtime = installRuntime(instance)
+      const url = "https://conversation/workspace/publish"
+      const status = async () => (await instance.fetch(new Request(url))).json()
+      expect(await status()).toEqual({ selection: null, pending: null, publication: null, blocked: "GITHUB_CREDENTIAL_UNAVAILABLE" })
+      const revision = { bindingID: receipt.bindingID, base: receipt.baseCommit, commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
+      const denied = await instance.fetch(new Request(url, {
+        method: "POST", body: JSON.stringify({ requestID: crypto.randomUUID(), revision }),
+      }))
+      expect(denied.status).toBe(409)
+      expect(await denied.json()).toMatchObject({ code: "GITHUB_CREDENTIAL_UNAVAILABLE" })
+      await save(agentSettingsName(agent))
+      expect(await status()).toEqual({ selection: null, pending: null, publication: null })
+      expect(runtime.calls).toEqual([])
     })
   })
 
