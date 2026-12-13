@@ -12,6 +12,17 @@ sh bench/hybrid/run-local.sh storage
 
 Each profile installs its locked dependencies in a fresh temporary directory, binds loopback and writes a JSON receipt there. The script prints the directory and result. Allow enough space for the temporary package installation. The native storage profile needs a platform binary supplied by Stow 0.4.4. The recorded host was macOS arm64 with Node 26.3.1, Bun 1.4.4, Wrangler 4.169.0 and workerd 1.20261127.1. The workers have local fixture bindings and fixed inputs. Use them only with the local runner.
 
+For a local test of the native writer across Durable Object evictions, run
+`bunx vitest run test/hybrid-native-recovery.test.ts`. It uses the Worker
+coordinator and grants, Stow workspace operations over emulated R2, and the
+turn usage ledger. A lost publication reply must resolve to the original
+revision after another edit advances the head. A stale input must prevent
+handoff. An unverified result must keep competing writers out until the
+original collector supplies proof. Revocation then discards the output and
+retains usage. The collector and its timestamps are synthetic. This test
+covers durable job recovery only. It cannot establish actual VM starts,
+pricing, interpreter resume or comparative performance.
+
 | Capability | Local proof | Release boundary |
 | --- | --- | --- |
 | OpenCode submit, run, wait, replay | A deterministic provider calls a single read tool. The final answer must equal the stored random fixture value. Resubmitting the operation after a real DO eviction returns the original result with no new tool or model call. | The isolated fixture has no container binding. The conversation profile below covers local public admission. |

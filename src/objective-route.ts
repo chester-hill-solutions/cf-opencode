@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { objectiveDecisionPacket } from "./objective-acceptance"
 import { sha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import {
@@ -31,9 +32,15 @@ export async function objectiveRoute(request: Request, env: Env, agent: AgentRef
   const { tenantID, agentID } = agent
   const subject = await sha256Hex(JSON.stringify(["objective-owner-v1", tenantID, agentID, userID]))
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  return settings.fetch("https://settings" + endpoint, {
+  const response = await settings.fetch("https://settings" + endpoint, {
     method: "POST", body: JSON.stringify({ objectiveID: id.data, tenantID, agentID, subject, write: write?.data }),
   })
+  if (!response.ok) return response
+  // Never reflect a submitted decision or persist a derived verdict. This
+  // first record has no independently bound Work result.
+  const record = await response.json<ObjectiveRecord>()
+  const decision = await objectiveDecisionPacket(record)
+  return Response.json({ ...record, decision }, { status: response.status, headers })
 }
 
 const head = address.extend({

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  largeFileExposure,
   scanSameUIDEnvironments,
   scanStateFiles,
   type ProcessScanIO,
@@ -84,6 +85,28 @@ describe("provider egress exposure scans", () => {
       read: () => bytes("safe"),
     })
     expect(unsupportedEntry).toMatchObject({ exposed: false, complete: false, filesRead: 1 })
+  })
+
+  test("large cache files keep split markers and cannot silently truncate or overrun the scan budget", () => {
+    const content = Buffer.alloc(10 * 1024 * 1024)
+    const inspect = () => {
+      let offset = 0
+      return largeFileExposure(content.length, chunk => {
+        const count = content.copy(chunk, 0, offset)
+        offset += count
+        return count
+      })
+    }
+    expect(inspect()).toBe(false)
+    content.write("R1_7A_UPSTREAM_example", 8 * 1024 * 1024 - 5)
+    expect(inspect()).toBe(true)
+    expect(() => largeFileExposure(content.length, () => 0)).toThrow("Incomplete")
+    expect(() => largeFileExposure(1, () => 1)).toThrow("Changed")
+    expect(() => largeFileExposure(65 * 1024 * 1024, () => 0)).toThrow("limit")
+    const files = stateIO({ a: { size: content.length }, b: { size: 55 * 1024 * 1024 } })
+    expect(scanStateFiles("/state", { ...files, largeFileExposure: inspect })).toMatchObject({
+      exposed: true, complete: false, filesRead: 1,
+    })
   })
 
   test("state scan treats a discovered synthetic upstream marker as exposure", () => {
