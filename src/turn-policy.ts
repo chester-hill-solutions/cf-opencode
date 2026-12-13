@@ -14,8 +14,8 @@ export type TurnState =
   | "cancelled"
   | "unknown"
 
-/** An idempotency key replays its turn for this long, then starts a new turn. */
-export const TURN_KEY_WINDOW_MS = 24 * 60 * 60 * 1000
+/** Ordinary requests can replay from acceptance until just before the seven-day boundary. */
+export const TURN_KEY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 
 export const TERMINAL_TURN_STATES: readonly TurnState[] = ["completed", "failed", "cancelled"]
 

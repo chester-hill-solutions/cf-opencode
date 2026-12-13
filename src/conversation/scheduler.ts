@@ -2,14 +2,15 @@ import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
 import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
-import { ConversationStore, TURN_REPLY_PREFIX, type ConversationState } from "../state"
+import { TURN_ARCHIVE_PREFIXES } from "../turn-receipts"
+import { ConversationStore, type ConversationState } from "../state"
 import { LEGACY_ALARM_MIGRATION_KEY, type LegacyAlarmMigration } from "./job-state"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 
 const POLL_MS = 2000
 const CHECKPOINT_RETRY_MS = 30_000
-const RESET_KEY_PREFIXES = ["tombstones:", TURN_REPLY_PREFIX]
+const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES]
 
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainWork = (payload: ConversationJobPayload) => Promise<DomainOutcome>

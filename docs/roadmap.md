@@ -507,7 +507,7 @@ supporting receipts do not schedule separate work.
 | E23 | **Cold startup could mark an incomplete workspace ready.** Required source reconciliation now gates readiness and Work reports unavailable or conflicting recovery. | [Cold readiness probe](evidence/code-assessment-2026-12-03.md#e23--cold-restore-readiness) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified in Workers fixtures and on native amd64 for `d47364ef`.** Restoring both archives and retrying a real source conflict passed. The hosted recovery rehearsal and cutover remain open. |
 | E24 | **A tracked relative symlink blocked exact-commit workspace checks.** The committed-only export and offline checker now preserve relative links to tracked regular files. | [Git snapshot probe](evidence/code-assessment-2026-12-03.md#e24--exact-commit-check-export) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef` with Docker API 1.51.** The restored commit passed under the offline checker with matched freshness before and after. Targeted default-negotiation evidence at API 1.52 completed 2026-12-08 (PR #233, `8f25f61`); amd64 remains the private Actions job. |
 | E25 | **Fresh Review and check selection depend on a warm workspace.** When a bound workspace is cold, Review loses live head verification and a fresh check returns 409 before writing an intent. | [Cold Review finding](evidence/code-assessment-2026-12-10.md#e25--review-after-idle-close) | **R2-9 / repository handoff.** [#345](../test/workspace-checks.test.ts) covers passive reads and explicit restore locally. Qualify a fresh check and reviewed handoff after hosted idle close. |
-| E26 | **Work can retry an evicted submission within 24 hours.** At the 200-newer-key boundary, the original turn remains in history and the same key can admit a second turn. | [Admission probe](evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window) | **R1-4a/c / G1-C.** [#345](../test/message-replay.test.ts) tests Work replay through eviction locally. Verify the same boundary through the deployed public caller. New work requires a separate choice. |
+| E26 | **Work submission retries after key rollover.** The original finding reproduced duplicate admission after 200 newer keys. | [Admission probe](evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window) | **R1-4a/c / G1-C.** [#447](../test/message-replay.test.ts) covers retained turns. [Receipt tests](../test/turn-receipts.test.ts) cover history pruning, restart and the seven-day boundary locally. Verify the same boundary through the deployed public caller. New work requires a separate choice. |
 | E27 | **Slack credential continuation after restart is intermittent in the local fixture.** Both full Workers runs accepted verification and missed the continuation assertion. The isolated run passed. | [Restart test and limits](evidence/code-assessment-2026-12-10.md#e27--slack-workspace-access-continuation-after-restart) | **Now 1 / R1-4b/c, R2-9.8.** [#346](../test/workspace-access.test.ts) covers the durable wake and stop race locally. Retain the one-continuation regression and re-establish deployed restart evidence. |
 
 **November 28 dependency rehearsal — receipt not yet linked.** The existing
@@ -3626,7 +3626,7 @@ it learns the result. Reload restores the conversation through reads. The
 user explicitly re-enters the same text to retry or chooses to send new work.
 Known but unconfirmed dispatch opens the reported turn.
 
-**December 10 follow-up (E26).** The server retains at most 200 keys per
+**December 10 follow-up (E26).** The server then retained at most 200 keys per
 conversation. The earlier browser age check could outlive that mapping.
 Work now uses replay-only recovery (#283). #345 checks the 199, 200 and
 201 newer-key boundaries. New work after eviction needs a separate choice. Hosted G1-C acceptance includes a pending submission across
@@ -3636,8 +3636,7 @@ the key-cap boundary with the original turn still retained.
 Seven local Chrome scenarios exercised same-panel retry, reload of an
 unpublished conversation, changed text, conflict, expiry, admission in
 progress, and known receipts. The browser fixture intercepts requests and
-uses synthetic results. Run it after `bun run build:ui` using
-`PLAYWRIGHT_CHANNEL=chrome bun scripts/smoke-work-submit.ts`.
+uses synthetic results. [#449](https://github.com/chester-hill-solutions/cf-opencode/issues/449) tracks its outdated sign-in and replay fixtures. The current test stops before the submission scenarios.
 [Browser regression](../scripts/smoke-work-submit.ts) ·
 [API and storage regressions](../tests/ui-workspace.test.ts).
 
@@ -3671,11 +3670,11 @@ or a plaintext prompt. Restore the pending conversation after reload, including
 a new conversation whose first receipt was lost. Let the user explicitly
 retry with the same text and key through `POST /messages`. Resume by turn ID
 when a receipt is known. Keep intentional new work, key conflict, and expired or
-unresolved outcomes distinct. The server retains keys for up to 24 hours and
-keeps at most 200 per conversation. Once its key is gone, sending the same key
-can start new work. Make that risk explicit when recovery falls outside the
-retained window. The public request and receipt already carry what this slice
-needs.
+unresolved outcomes distinct. For ordinary queued messages, keep duplicate
+protection for seven days from acceptance, independent of the 200-key index
+and execution history. At expiry a normal submission can start new work.
+A lookup through `POST /messages/replay` never submits work. Preserve unresolved
+turn identities until reconciliation. See the [receipt contract](plans/r1-4a-caller-contract.md#submission-receipts).
 [Composer](../web/workspace/work-composer.tsx) · [Work API client](../web/workspace/work-data.ts) ·
 [Turn retention](../src/turns.ts).
 
@@ -3950,7 +3949,7 @@ Use the rule ID and local date as the scheduled occurrence identity. Keep the
 rule revision in the receipt and fence older wakes after edits. Claim the date
 and link the run receipt to the ordinary queue entry and turn in one serialized
 storage transaction. Keep a processed-date cursor when pruning receipts. The
-ordinary message idempotency window is 24 hours. A replayed wake must still
+ordinary message idempotency window is seven days. A replayed wake must still
 recognize a consumed date after that window. Recheck scope before admitting the
 turn and use the existing budget gate before dispatch. Blocked runs record a
 reason. Serialize pause, edits and cleanup against automatic admission. Reset

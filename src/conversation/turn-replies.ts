@@ -66,7 +66,7 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
     ok: true,
     replayed: true,
     duplicate: true,
-    sessionID: observed.sessionID ?? state.sessionID,
+    sessionID: observed.sessionID ?? (current ? state.sessionID : undefined),
     ...queuedEntryReceipt(entry),
     turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
   })

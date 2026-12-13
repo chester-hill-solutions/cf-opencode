@@ -119,8 +119,8 @@ POST /api/conversations/:key/messages
   accounting reference, last verified recovery point.
 - `idempotencyKey` maps to a turn plus a content digest. Same key + same digest
   replays the original turn; same key + different digest is `409`.
-- Expiry is explicit and returned (`"replayWindow": "24h"` on the turn). A replay
-  of an expired key is a new turn, never a silent duplicate or a silent prompt.
+- Ordinary keyed submissions follow the [seven-day receipt policy](#submission-receipts).
+  Use the lookup endpoint when acceptance is uncertain.
 - Delivery modes share the envelope but not the identity. `steer` joins the
   active turn: the response carries that turn's `id` and `state: "running"`, and
   no new turn record is created — `409 no_active_turn` when nothing is running.
@@ -130,9 +130,34 @@ POST /api/conversations/:key/messages
 - The queued answer is `202` in this slice, not `200`: `202` is the accurate
   status for work that has not started, and the body carries `state: "queued"`.
   Every other field above is unchanged.
-- The key window (24 h) and the turn window (50 turns or 72 h) are independent.
-  Reusing an expired key starts a new turn; replaying a key whose turn was
-  pruned is `410 turn_expired`, never a `500` and never a resurrected turn.
+- The receipt window and the turn window (50 turns or 72 h) are independent.
+  Legacy keys without recoverable turn data still return `410 turn_expired`.
+
+### Submission receipts
+
+For ordinary keyed Work and Chat queue requests, the same conversation and
+normalized request replay the original turn ID for seven days from server
+acceptance. Changed content with that key returns HTTP 409. Retries never
+extend the window. At exactly seven days a completed, failed or cancelled
+request can be submitted as new work. The lookup-only route
+`POST /api/conversations/:key/messages/replay` returns HTTP 410 for a missing
+or expired identity and never dispatches work. Previously lost keys cannot
+be reconstructed. The browser counts from local submission time and may stop
+offering lookup earlier.
+
+The 200-key index can spill a fingerprint onto a retained turn. When execution
+details are pruned, a compact receipt keeps the request digest, original ID,
+delivery, lifecycle state, timestamps and applicable cancellation or admission
+flags. It omits prompts, work orders, replies and session identifiers. A receipt
+does not restore pruned details or prove the outcome of external effects.
+Nonterminal turns keep duplicate protection beyond the ordinary deadline.
+Archived unknown outcomes require reconciliation and have no automatic retry.
+
+The server checks expiry at lookup. Each new keyed admission removes up to
+16 expired index entries and their matching receipts. Idle conversations can
+retain expired metadata until later admissions. Reset and deletion clear the
+conversation’s receipts. Publication, scheduled operations and active-turn
+delivery controls have separate identities and policies.
 
 ### 5.2 Status
 
@@ -275,7 +300,7 @@ remains the review target; the record is bounded status, not an exactly-once rec
 3. **Status reads are cheap and bounded.** `GET /turns/:id` is rate-limited per
    client and returns an `ETag`; status is pull-only. The event stream is the
    only push channel, so a polling caller cannot pin the Durable Object.
-4. **Every window is advertised.** Key (24 h), turn (50/72 h) and event (200)
+4. **Every window is advertised.** Key (seven days), turn (50/72 h) and event (200)
    windows differ; each response names the one that applied through
    `replayWindow` and `output.replay`, rather than leaving the caller to infer it.
 5. **Configuration is captured, not recomputed.** The fingerprint is written once
@@ -298,7 +323,7 @@ remains the review target; the record is bounded status, not an exactly-once rec
 | Queue full is `429` with `depth`/`limit` and creates no turn | fixture at `QUEUE_LIMIT` |
 | Steer reports the active turn and creates no new turn; `409` when idle | fixture with a stub runtime |
 | A replayed interrupt returns its original outcome for each of `200`/`202`/`502` | fixture over the three outcomes |
-| Pruned turn is `410`; expired key is a new turn; neither is a `500` | fixture over the 50-turn and 72 h boundaries |
+| Pruned detail still permits receipt replay until expiry, then lookup returns `410` | fixture over the 50-turn and 72 h boundaries |
 | No credential, R2 key, snapshot digest or internal state field in any response | snapshot assertions on the three new routes and turn status |
 
 **December 10 implementation evidence (E26).** The server may evict a

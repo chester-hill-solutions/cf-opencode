@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { TURN_KEY_WINDOW_MS } from "../src/turn-policy"
 import { workTurnPath } from "../src/work-turn-link"
 
 // Run after building the UI. All page requests are intercepted in a fresh browser context.
@@ -224,9 +225,11 @@ async function knownUnknown(page: Page, fixture: Fixture) {
 }
 
 async function localExpiry(page: Page, fixture: Fixture) {
+  const startedAt = Date.now()
+  await page.clock.setFixedTime(startedAt)
   await dropped(page)
   const first = firstCall(fixture)
-  await page.clock.setFixedTime(Date.now() + 25 * 60 * 60 * 1000)
+  await page.clock.setFixedTime(startedAt + TURN_KEY_WINDOW_MS)
   const retry = action(page, "Retry request")
   if (await retry.isVisible()) await retry.click()
   await page.getByText(/retry window has expired|no longer be retried/i).last().waitFor()

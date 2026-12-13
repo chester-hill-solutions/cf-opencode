@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { ApiError, api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
 import { createQuestionRetrySchedule, readWorkspacePreflight, sendAnswer, submitWork } from "../web/workspace/work-data"
-import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
+import { readWorkSubmissions, replaceWorkSubmission, submissionCanReplay, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
 import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
@@ -375,6 +375,20 @@ function withWorkStorage(run: (storage: Map<string, string>) => void) {
     else Reflect.deleteProperty(globalThis, "sessionStorage")
   }
 }
+
+test("Work and Chat allow receipt lookup only for pending submissions less than seven days old", () => {
+  const startedAt = Date.UTC(2026, 11, 1)
+  const expiresAt = Date.UTC(2026, 11, 8)
+  const work = { kind: "pending" as const, key: crypto.randomUUID(), startedAt,
+    fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work-1" }
+  for (const attempt of [work, { ...work, chat: true as const }]) {
+    expect(submissionCanReplay(attempt, startedAt - 1)).toBe(false)
+    expect(submissionCanReplay(attempt, startedAt)).toBe(true)
+    expect(submissionCanReplay(attempt, expiresAt - 1)).toBe(true)
+    expect(submissionCanReplay(attempt, expiresAt)).toBe(false)
+    expect(submissionCanReplay({ ...attempt, kind: "receipt", turnID: "turn_recovered" }, startedAt)).toBe(false)
+  }
+})
 
 test("per-agent recovery migrates a shared record once and never replays cleared requests", () => {
   const owner = "synthetic-owner"
