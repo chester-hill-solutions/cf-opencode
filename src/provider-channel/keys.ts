@@ -1,6 +1,6 @@
 import { ownerIdentity } from "../workspace-owner-identity"
 import { z } from "zod"
-import { AgentProviderStore } from "../agent-provider-store"
+import { AgentProviderStore, providerRevision } from "../agent-provider-store"
 import type { AuthActor } from "../auth-session"
 import { bytesToHex, constantTimeEqual, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
@@ -33,12 +33,16 @@ export type ProviderProof = { agent: AgentRef; hash: string }
 export type ProviderGrant = ProviderProof & ProviderTarget & { id: string; createdAt: number }
 
 export async function openAIKey(env: Env, agent: AgentRef, revision?: number) {
+  return (await modelCredential(env, agent, revision))?.key
+}
+
+export async function modelCredential(env: Env, agent: AgentRef, revision?: number) {
   const snapshot = await new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(agent)), agent, env.VAULT_MASTER_KEY).load()
   if (revision !== undefined && snapshot.revision !== revision) return
   if (!snapshot.managed.includes("openai")) return
   const active = snapshot.credentials.filter(entry => entry.integrationID === "openai" && entry.active)
   const value = active.length === 1 && active[0]?.value
-  return value && value.type === "key" && /^[!-~]{1,4096}$/.test(value.key) ? value.key : undefined
+  return value && value.type === "key" && /^[!-~]{1,4096}$/.test(value.key) ? { key: value.key, revision: snapshot.revision } : undefined
 }
 
 function aliases(owner: string) {
@@ -127,20 +131,34 @@ function usable(env: Env, key?: Key): key is Key {
   return Boolean(key && enabledModes(env)[key.mode] && Boolean(key.brokered) === isolatedKey(key.mode, brokerEnabled(env)))
 }
 
+type PrivateChecks = { onceOn?: number; credentialRevision?: number }
+
 async function authorize(request: Request, ctx: DurableObjectState, ring: Ring, env: Env) {
-  const { hash, admission } = await request.json<{ hash: string; admission?: string }>()
+  const { hash, admission, onceOn, credentialRevision } = await request.json<PrivateChecks & { hash: string; admission?: string }>()
   const key = ring.keys.find(item => constantTimeEqual(item.hash, hash))
   if (!usable(env, key)) return unauthorized()
+  if (credentialRevision !== undefined && await providerRevision(ctx.storage) !== credentialRevision) return unauthorized()
   if (admission) {
-    const window = Math.floor(Date.now() / day)
-    if (key.window < window) { key.window = window; key.admissions = [] }
-    if (!key.admissions.includes(admission)) {
-      if (key.admissions.length >= key.dailyRequests) return providerError(429, "rate_limit_exceeded", "Daily key limit reached.")
-      key.admissions.push(admission)
-      await ctx.storage.put(storageKey, ring)
-    }
+    const denial = await admit(ctx, ring, key, { admission, onceOn })
+    if (denial) return denial
   }
   return json({ id: key.id, mode: key.mode, alias: key.alias, createdAt: key.createdAt })
+}
+
+async function admit(ctx: DurableObjectState, ring: Ring, key: Key, { admission, onceOn }: { admission: string; onceOn: number | undefined }) {
+  const window = Math.floor(Date.now() / day)
+  if (key.window < window) { key.window = window; key.admissions = [] }
+  // Private, non-replayable attempts are scoped to the same UTC day as the cap.
+  // Once that window advances an old request cannot be accepted as fresh work.
+  if (onceOn !== undefined && (onceOn !== window || key.window !== window || key.admissions.includes(admission))) {
+    return providerError(409, "attempt_unavailable", "Expired or previously attempted. No response is stored.")
+  }
+  if (!key.admissions.includes(admission)) {
+    if (key.admissions.length >= key.dailyRequests) return providerError(429, "rate_limit_exceeded", "Daily key limit reached.")
+    key.admissions.push(admission)
+    await ctx.storage.put(storageKey, ring)
+  }
+  return undefined
 }
 
 export async function manageProviderKeys(request: Request, env: Env, actor: Extract<AuthActor, { kind: "session" }>, { agent, scope }: { agent: AgentRef; scope: string }) {
@@ -158,11 +176,11 @@ export async function manageProviderKeys(request: Request, env: Env, actor: Extr
   })
 }
 
-export async function checkGrant(env: Env, { agent, hash }: ProviderProof, admission?: string): Promise<ProviderGrant | Response> {
+export async function checkGrant(env: Env, { agent, hash }: ProviderProof, admission?: string, checks?: PrivateChecks): Promise<ProviderGrant | Response> {
   const response = await env.SETTINGS.getByName(agentSettingsName(agent)).fetch(base + "check", {
-    method: "POST", body: JSON.stringify({ hash, admission }),
+    method: "POST", body: JSON.stringify({ hash, admission, ...checks }),
   })
-  if (!response.ok) return response.status === 429 ? response : unauthorized()
+  if (!response.ok) return response.status === 429 || (checks?.onceOn !== undefined && response.status === 409) ? response : unauthorized()
   return { agent, hash, ...await response.json<Pick<ProviderGrant, "id" | "mode" | "alias" | "createdAt">>() }
 }
 
