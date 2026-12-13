@@ -53,7 +53,7 @@ function recoveryInstructions(submission: WorkSubmission): string {
   if (!submissionCanReplay(submission)) {
     return "This request’s retry window has expired. Check recent turns."
   }
-  return "The previous request may have been accepted. Enter the same text and any work order details to look up its receipt."
+  return "The previous request may have been accepted. For seven days after sending, you can enter the same text and work order details to look up its receipt."
 }
 
 type SubmitRefusal = Exclude<WorkSubmission, { kind: "receipt" }> | undefined
@@ -106,7 +106,7 @@ function otherComposer(submission: WorkSubmission | undefined, chat: boolean) {
 
 function chatRecovery(submission: WorkSubmission | undefined) {
   if (!submission) return
-  if (submissionCanReplay(submission)) return "Retry the same message to check its receipt without sending twice."
+  if (submissionCanReplay(submission)) return "For seven days after sending, retry the same message to check its receipt without sending twice."
   return recoveryInstructions(submission)
 }
 

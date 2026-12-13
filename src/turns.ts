@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto"
+import { keyFingerprint, protectedKey } from "./turn-receipts"
 import { canTransition, type BudgetReservation, type ConversationState, type SlackTarget } from "./conversation-state"
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
 import type { SlackAccessRequester } from "./conversation/requests"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
-import { isTerminalTurn, TURN_KEY_WINDOW_MS, type TurnState } from "./turn-policy"
+import { isTerminalTurn, type TurnState } from "./turn-policy"
 
 export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDigest, TURN_KEY_WINDOW_MS, type TurnState } from "./turn-policy"
 
@@ -65,7 +65,7 @@ export interface TurnRecord {
   nativeExecutionExcluded?: true
 }
 
-/** Idempotency key → turn, bounded by `TURN_KEY_LIMIT` and 24 h. */
+/** Idempotency key → turn, bounded by `TURN_KEY_LIMIT` with overflow on retained turns. */
 export interface TurnKey {
   turnID: string
   digest: string
@@ -131,15 +131,16 @@ export function retainTurns(
     newest.has(turn.id) ||
     now - turn.acceptedAt < TURN_RETENTION_MS)
     .map(turn => expireReplayKey(turn, now))
+  const byID = new Map(turns.map(turn => [turn.id, turn]))
+  const retained = new Set(kept.map(turn => turn.id))
   const keys = Object.entries(state.turnKeys ?? {})
-    .filter(([, key]) => now - key.at <= TURN_KEY_WINDOW_MS)
+    .filter(([, key]) => {
+      const turn = byID.get(key.turnID)
+      return (!turn || retained.has(turn.id)) && protectedKey(turn, key.at, now)
+    })
     .sort(([, left], [, right]) => left.at - right.at)
   transferOverflowKeys(kept, keys)
   return { turns: kept, turnKeys: Object.fromEntries(keys) }
-}
-
-function keyFingerprint(key: string): string {
-  return createHash("sha256").update(JSON.stringify(key)).digest("hex")
 }
 
 // Both arrays are private to this sweep. Keep legacy entries without a matching
@@ -162,7 +163,7 @@ function transferOverflowKeys(turns: TurnRecord[], keys: [string, TurnKey][]) {
 }
 
 function expireReplayKey(turn: TurnRecord, now: number): TurnRecord {
-  if (!turn.replayKey || now - turn.replayKey.at <= TURN_KEY_WINDOW_MS) return turn
+  if (!turn.replayKey || protectedKey(turn, turn.replayKey.at, now)) return turn
   const { replayKey: _expired, ...rest } = turn
   return rest
 }
@@ -352,13 +353,13 @@ export function admitTurn(
   options: { key?: string; active?: boolean; now?: number } = {},
 ): { result: TurnBeginResult; next?: ConversationState } {
   const now = options.now ?? Date.now()
-  const retained = retainTurns(state, now)
-  const replay = options.key ? replayTurnKey(retained, options.key, turn.digest) : undefined
+  const replay = options.key ? existingTurnKey(state, options.key, turn.digest, now) : undefined
   if (replay) return { result: replay }
+  const retained = retainTurns(state, now)
   const swept = retainTurns({
     ...state,
     turns: [...retained.turns, turn],
-    turnKeys: withTurnKey(retained.turnKeys, options.key, turn, now),
+    turnKeys: withTurnKey(retained.turnKeys, options.key, turn, turn.acceptedAt),
   }, now)
   return {
     result: { kind: "created", turn },
@@ -392,25 +393,27 @@ export function isFreshTurnState(
   return Object.values(state.turnKeys ?? {}).every((key) => key.turnID === turn.id)
 }
 
-function replayTurnKey(
-  retained: { turns: TurnRecord[]; turnKeys: Record<string, TurnKey> },
-  key: string,
-  digest: string,
-): Exclude<TurnBeginResult, { kind: "created" }> | undefined {
-  const existing = Object.hasOwn(retained.turnKeys, key) ? retained.turnKeys[key] : undefined
-  if (!existing) {
-    const fingerprint = keyFingerprint(key)
-    const found = retained.turns.find(turn => turn.replayKey?.fingerprint === fingerprint)
-    if (!found) return undefined
-    return found.digest === digest ? { kind: "replayed", turn: found } : { kind: "conflict", turnID: found.id }
+// Look before pruning. A turn reaching its history limit during this request
+// still owns its key until the associated receipt expires.
+export function existingTurnKey(state: ConversationState, key: string, digest: string, now = Date.now()):
+  Exclude<TurnBeginResult, { kind: "created" }> | undefined {
+  const keys = state.turnKeys ?? {}
+  const existing = Object.hasOwn(keys, key) ? keys[key] : undefined
+  if (existing) {
+    const found = turnByID(state, existing.turnID)
+    if (!protectedKey(found, existing.at, now)) return undefined
+    if (existing.digest !== digest) return { kind: "conflict", turnID: existing.turnID }
+    return found ? { kind: "replayed", turn: found } : { kind: "expired" }
   }
-  if (existing.digest !== digest) return { kind: "conflict", turnID: existing.turnID }
-  const found = retained.turns.find((candidate) => candidate.id === existing.turnID)
-  return found ? { kind: "replayed", turn: found } : { kind: "expired" }
+  return displacedKey(state, key, digest, now)
 }
 
-export function existingTurnKey(state: ConversationState, key: string, digest: string) {
-  return replayTurnKey(retainTurns(state), key, digest)
+function displacedKey(state: ConversationState, key: string, digest: string, now: number):
+  Exclude<TurnBeginResult, { kind: "created" }> | undefined {
+  const fingerprint = keyFingerprint(key)
+  const found = state.turns?.find(turn => turn.replayKey?.fingerprint === fingerprint)
+  if (!found?.replayKey || !protectedKey(found, found.replayKey.at, now)) return undefined
+  return found.digest === digest ? { kind: "replayed", turn: found } : { kind: "conflict", turnID: found.id }
 }
 
 function withTurnKey(

@@ -1,3 +1,4 @@
+import { writeState, archivedTurn, collectExpired, TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX } from "./turn-receipts"
 import { withRepositorySettlement } from "./provider-channel/repository-turn"
 /**
  * Per-conversation state, stored in the Durable Object's SQLite-backed storage.
@@ -20,13 +21,12 @@ import {
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import type { WorkOrder } from "./work-order"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, isTerminalTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, isTerminalTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
 
 import {
   benignSlackControlCommand,
   canTransition,
   STATE_METADATA_FIELDS,
-  STATE_VERSION,
   type BenignSlackControlCommand,
   type BudgetReservation,
   type ConversationPhase,
@@ -134,19 +134,9 @@ function freshWorkspaceRepositoryState(state: ConversationState): boolean {
 
 const SEEN_LIMIT = 200
 const EVENT_LIMIT = 200
-export const TURN_REPLY_PREFIX = "turnReply:"
-const TURN_WORK_ORDER_PREFIX = "turnWorkOrder:"
-type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
+export { TURN_REPLY_PREFIX } from "./turn-receipts"
 /** Dedupe tombstones live this long before an event id may be re-processed. */
 const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000
-
-function removedTurnArchiveKeys(previous: readonly TurnRecord[] = [], next: readonly TurnRecord[] = []): string[] {
-  const retained = new Set(next.map(turn => turn.id))
-  return previous.filter(turn => !retained.has(turn.id)).flatMap(turn => [
-    TURN_REPLY_PREFIX + turn.id,
-    ...(turn.hasWorkOrder ? [TURN_WORK_ORDER_PREFIX + turn.id] : []),
-  ])
-}
 
 export class ConversationStore {
   /**
@@ -198,24 +188,14 @@ export class ConversationStore {
    * untouched) plus the caller's result.
    */
   private transact<T>(
-    task: (state: ConversationState) => { next?: ConversationState; result: T; workOrder?: ArchivedWorkOrder },
+    task: (state: ConversationState) => { next?: ConversationState; result: T; prune?: boolean },
   ): Promise<T> {
     return this.serial(async () => {
       const state = await this.read()
-      const { next, result, workOrder } = task(state)
-      if (next) await this.writeState(state, next, workOrder)
+      const { next, result, prune } = task(state)
+      if (next) await writeState(this.storage, state, next, { prune })
       return result
     })
-  }
-
-  private async writeState(previous: ConversationState, next: ConversationState, workOrder?: ArchivedWorkOrder): Promise<void> {
-    const removed = previous.turns === next.turns ? [] : removedTurnArchiveKeys(previous.turns, next.turns)
-    // State and its exact-turn archives share one SQLite write batch.
-    await Promise.all([
-      this.storage.put("state", { ...next, stateVersion: STATE_VERSION }),
-      ...removed.map(key => this.storage.delete(key)),
-      ...(workOrder ? [this.storage.put(TURN_WORK_ORDER_PREFIX + workOrder.turnID, workOrder.order)] : []),
-    ])
   }
 
   /** Read the latest state. Reads may interleave; mutations are serialized. */
@@ -409,7 +389,7 @@ export class ConversationStore {
       }
       if (reservation.dispatched) return { result: false }
       if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
-      return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true }
+      return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true, prune: Boolean(options.turn) }
     })
   }
 
@@ -509,13 +489,28 @@ export class ConversationStore {
     })
   }
 
+  async lookupTurnKey(key: string, digest: string) {
+    const state = await this.get()
+    const now = Date.now()
+    return existingTurnKey(state, key, digest, now) ?? archivedTurn(this.storage, key, digest, now)
+  }
+
   /** Record one accepted turn; key, record and retention share one write. */
   async beginTurn(turn: TurnRecord, options: { key?: string; active?: boolean; workOrder?: WorkOrder } = {}): Promise<TurnBeginResult> {
     const order = options.workOrder
     const entry: TurnRecord = order ? { ...turn, hasWorkOrder: true } : turn
-    return this.transact<TurnBeginResult>((state) => {
-      const { next, result } = admitTurn(state, entry, options)
-      return { next, result, workOrder: order ? { turnID: turn.id, order } : undefined }
+    return this.serial(async () => {
+      const state = await this.read()
+      const now = Date.now()
+      const { next, result } = admitTurn(state, entry, { ...options, now })
+      if (!next) return result
+      if (options.key) {
+        const prior = await archivedTurn(this.storage, options.key, turn.digest, now)
+        if (prior) return prior
+        await collectExpired(this.storage, now)
+      }
+      await writeState(this.storage, state, next, { workOrder: order ? { turnID: turn.id, order } : undefined, prune: true })
+      return result
     })
   }
 

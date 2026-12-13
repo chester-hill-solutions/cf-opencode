@@ -7,7 +7,7 @@ import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
 import { ConversationStore, type BudgetReservation } from "../state"
-import { existingTurnKey, newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
+import { newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
@@ -93,7 +93,7 @@ export class ConversationMessagePipeline {
     const { body, key } = identity.value
     if (!key) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
     const message = await describeMessage(input, body, key)
-    const prior = existingTurnKey(await this.options.store.get(), key, message.digest)
+    const prior = await this.options.store.lookupTurnKey(key, message.digest)
     if (!prior) return Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
     return this.replayMessage(message, key, prior)
   }
@@ -172,7 +172,7 @@ export class ConversationMessagePipeline {
 
   private async queueMessage(message: TurnMessage): Promise<Response> {
     const key = message.idempotencyKey
-    const prior = key ? existingTurnKey(await this.options.store.get(), key, message.digest) : undefined
+    const prior = key ? await this.options.store.lookupTurnKey(key, message.digest) : undefined
     if (prior) return this.replayMessage(message, key, prior)
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
@@ -204,7 +204,7 @@ export class ConversationMessagePipeline {
   }
 
   private async replayMessage(message: TurnMessage, key: string | undefined,
-    prior: Exclude<ReturnType<typeof existingTurnKey>, undefined>): Promise<Response> {
+    prior: Exclude<TurnBeginResult, { kind: "created" }>): Promise<Response> {
     if (message.input.nativeCheckGrant && prior.kind === "replayed" && key &&
       !await this.options.nativeCheckGrants?.hasAdmissionGrant(prior.turn.id, key, message.input.nativeCheckGrant)) {
       return Response.json({ ok: false, error: "native check grant receipt is unavailable" }, { status: 503 })

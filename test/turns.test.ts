@@ -147,10 +147,11 @@ describe("turn retention", () => {
     expect(admitTurn(released, fresh(first.digest), { key, now }).result.kind).toBe("created")
     const completed = transitionedTurn(next, first.id, { state: "completed", finishedAt: now })
     if (!completed) throw new Error("Expected retained turn")
+    // Isolate the key boundary from detail pruning (covered by the store tests).
+    const retained = { ...completed.next, turns: [completed.turn], turnKeys: {} }
     const boundary = start + TURN_KEY_WINDOW_MS
-    expect(admitTurn(completed.next, fresh(first.digest, boundary), { key, now: boundary }).result.kind).toBe("replayed")
-    const expired = boundary + 1
-    expect(admitTurn(completed.next, fresh(first.digest, expired), { key, now: expired }).result.kind).toBe("created")
+    expect(admitTurn(retained, fresh(first.digest, boundary - 1), { key, now: boundary - 1 }).result.kind).toBe("replayed")
+    expect(admitTurn(retained, fresh(first.digest, boundary), { key, now: boundary }).result.kind).toBe("created")
   })
 
   it("keeps missing legacy turns closed on rollover and replays a newly accepted key", () => {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { ConversationStore } from "../src/state"
+import { newTurn, turnDigest, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
 
 /**
  * A reset clears the Durable Object, so it must also clear the R2 workspace
@@ -9,6 +11,35 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
  */
 
 describe("conversation reset", () => {
+  it.each(["reset", "delete"] as const)("removes pruned receipts and retained work orders on %s", async (action) => {
+    const stub = env.CONVERSATION.getByName(`C1:receipt-${action}`)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const input = { text: "first submission", delivery: "queue" as const, idempotencyKey: "earlier" }
+      const first = newTurn({ state: "completed", delivery: "queue", digest: await turnDigest(input),
+        acceptedAt: Date.now() - TURN_RETENTION_MS - 1 })
+      await store.beginTurn(first, { key: input.idempotencyKey })
+      const recent = () => newTurn({ state: "completed", delivery: "queue", digest: "later" })
+      await store.patch({ turns: [first, ...Array.from({ length: TURN_RETENTION_COUNT - 1 }, recent)] })
+      const order = { goal: "private work order" }
+      await store.beginTurn(recent(), { key: "newer", workOrder: order })
+      const replay = () => instance.fetch(new Request("https://conversation/message/replay", {
+        method: "POST", body: JSON.stringify(input),
+      }))
+      const rows = async (prefix: string) => (await runtime.storage.list({ prefix })).size
+      const archives = () => Promise.all(["submissionReceipt:", "submissionExpiry:", "turnWorkOrder:"].map(rows))
+      expect(await store.getTurn(first.id)).toBeUndefined()
+      expect(await archives()).toEqual([1, 1, 1])
+      expect((await replay()).status).toBe(200)
+      const cleanup = await instance.fetch(new Request(`https://conversation/${action}`, {
+        method: action === "reset" ? "POST" : "DELETE",
+      }))
+      expect(cleanup.status).toBe(200)
+      expect(await archives()).toEqual([0, 0, 0])
+      expect((await replay()).status).toBe(410)
+    })
+  })
+
   it("deletes the conversation's R2 checkpoints", async () => {
     const stub = env.CONVERSATION.getByName("C1:reset")
     const result = await runInDurableObject(stub, async (instance, state) => {
