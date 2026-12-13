@@ -81,6 +81,7 @@ jobs:
           bun scripts/smoke-workspace-team.ts
           bun scripts/smoke-work-branch.ts
           bun scripts/smoke-work-publish.ts
+          bun --no-env-file scripts/smoke-objective-resume.ts
           bun scripts/smoke-work-setup-evidence.ts
           bun scripts/smoke-work-github-ci.ts
           bun scripts/smoke-work-run-claim.ts

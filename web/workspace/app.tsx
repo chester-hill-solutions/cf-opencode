@@ -1,3 +1,4 @@
+import { GoalLauncher } from "../objective/goal-dialog"
 import { ObjectivePanel } from "../objective/panel"
 import { useCallback, useEffect, useReducer, useRef, useState } from "react"
 import {
@@ -85,6 +86,7 @@ function foreignLink(agent: AgentRef) {
 /** Consume the one-shot onboarding intent only after a verified overview read. */
 function restoredSelection(entries: WorkSubmission[], agent: AgentRef, autoRecover: boolean): Selection | null {
   const url = new URL(window.location.href)
+  if (url.searchParams.has("objective")) return null
   const fresh = url.searchParams.getAll("new")
   const link = readWorkLink(url.search)
   if (fresh.length) {
@@ -483,6 +485,7 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
       {!bothFailed && (
         <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
+          <GoalLauncher agent={agent} />
           <ObjectivePanel />
           <BranchRecovery active={Boolean(selection)} attempts={attempts} conversations={conversations} open={openConversation} />
           <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />

@@ -190,6 +190,8 @@ These named top-level views include internal React compositions. A dash in the l
 | [chat/questions.tsx](../../web/chat/questions.tsx) | `Attention` | `Button`, `Alert`, `AlertDescription` |
 | [chat/thread.tsx](../../web/chat/thread.tsx) | `ChatThread`, `ThreadBody`, `Exchange`, `Prompt`, `Loading`, `Reply`, `EmptyReply`, `ThreadStart`, `Welcome`, `ActiveControls` | `Logo`, `Status`, `Typography`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle`, `Bubble`, `Message`, `MessageScroller` |
 | [home.tsx](../../web/home.tsx) | `MarketingPage`, `MarketingHero`, `BranchExample`, `TaskWorkflow`, `Controls`, `Harness` | `InkField`, `Status`, `LinkButton` |
+| [objective/goal-dialog.tsx](../../web/objective/goal-dialog.tsx) | `GoalLauncher`, `GoalDialog`, `Content`, `Current`, `Resume`, `DraftEditor`, `Actions`, `DraftActions` | `Button`, `Input`, `Field`, `FieldLabel`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle` |
+| [objective/goal-view.tsx](../../web/objective/goal-view.tsx) | `SavedGoal`, `LinkRow`, `Summary`, `Evidence`, `GoalFields`, `Decisions` | `Status`, `Button`, `Input`, `Textarea`, `Field`, `FieldDescription`, `FieldLabel` |
 | [objective/panel.tsx](../../web/objective/panel.tsx) | `ObjectivePanel`, `ReviewContents`, `SnapshotHeader`, `Instructions` | `Button`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle`, `DialogTrigger` |
 | [objective/report.tsx](../../web/objective/report.tsx) | `Report`, `Scope`, `Worker`, `Facts`, `Integration`, `Revision`, `Recovery`, `ExecutionRecovery` | `Status` |
 | [onboarding/app.tsx](../../web/onboarding/app.tsx) | `SetupAction` | `Button` |

@@ -179,3 +179,16 @@
 }
 .objective-body:focus-visible { outline: 2px solid var(--primary); outline-offset: -3px; }
 .objective-panel [data-slot="dialog-close"] { min-inline-size: 2.5rem; min-block-size: 2.5rem; }
+.goal-fields {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  min-width: 0;
+}
+.goal-fields h3, .goal-fields .objective-warning { margin: 0; }
+.goal-fields dd, .goal-fields h3 { white-space: pre-wrap; }
+.goal-fields legend { font-weight: 650; }
+.goal-fields input, .goal-fields textarea { font-size: 1rem; }
+.goal-fields .objective-row { align-items: baseline; }
+.goal-fields [role="alert"] { color: var(--destructive); }
