@@ -192,6 +192,8 @@ record('disk-full', 'BLOCKED', 'Real disk exhaustion untested.', { next: 'Repeat
 record('power-loss', 'BLOCKED', 'Process interruption cannot establish machine-loss safety.',
   { next: 'Reset a disposable VM and compare recovered pairs to acknowledgements logged outside that VM.' })
 console.error(verdict)
+console.error('Process-only diagnostic. Separate guest resets lost acknowledged receipts and wakes on PGlite NodeFS even with fsync on, and on plain SQLite DELETE/FULL. See vm/README.md.')
+console.error('For the separate full-volume test on a capped Linux tmpfs, see volume/README.md.')
 console.error(inspect)
 for (const c of cases) console.error(c.status, c.id, c.detail, c.next === inspect ? '' : c.next)
 console.log(JSON.stringify({ version: 1, verdict, eligible: false, host, cases }, null, 2))

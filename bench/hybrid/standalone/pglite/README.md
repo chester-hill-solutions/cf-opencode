@@ -1,8 +1,11 @@
 # Can the standalone controller acknowledge a PGlite commit?
 
-**Durability unproven. Keep budgets and approvals on the current store.**
-Keep jobs and settlement there too. Inspect the original request before retrying
-an uncertain action. A rebuildable search index can be evaluated independently.
+**Keep budgets, approvals, jobs and settlement on the current store.**
+In [abrupt guest resets](vm/README.md), PGlite NodeFS lost an acknowledged
+receipt and wake even with PostgreSQL fsync enabled. SQLite DELETE/FULL
+alone also lost an acknowledged pair. Inspect the original request before
+retrying an uncertain action. Use PGlite only for rebuildable derived data
+in these experiments.
 
 ## Run the disposable diagnostic
 
@@ -25,7 +28,7 @@ Exit zero means the diagnostic succeeded. Run
 `bun test ./probe.test.ts` for the regressions. **`bun run qualify` must exit
 nonzero** while the authority decision is blocked, even on a clean diagnostic.
 
-## Local result
+## Original process-only diagnostic
 
 The [local report](evidence.json) captured 10 passes and 4 blocked cases.
 All six process restarts recovered exactly the acknowledged pairs. Both
@@ -63,7 +66,8 @@ Keep raw traces, private paths, credentials and real workloads out of reports.
   write-ahead log (WAL). Require rejection, no second acknowledgement and
   only the first pair after reopen. A stalled WAL write followed by a forced
   stop leaves the outcome unresolved even if the first pair survives.
-  This synthetic fault leaves actual storage exhaustion untested.
+  The original diagnostic uses synthetic faults. The separate volume
+  experiment below exercises a real capacity limit.
 
 ### Minimal upstream reproducer
 
@@ -113,17 +117,148 @@ parent-directory persistence in the right order through commit, rename,
 checkpoint and shutdown. Inject write and flush errors and verify their
 propagation to the caller before any acknowledgement.
 
+## Which source should the standalone controller qualify next?
+
+**Keep the current store running.** For a single-host, embedded deployment,
+qualify the SQLite journal **with a directory sync before acknowledgement**
+next. Keep the plain FULL configuration as a failure control. In this
+experiment a committed hold remains available while PGlite is offline
+or rebuilding. A full PGlite snapshot after
+every hold also preserves one authority, but each acknowledgement waits for
+a complete export, verification and publication. Reserve snapshots for
+periodic backup research. Neither candidate has earned authority over live work.
+
+### What the operator can trust
+
+| Observation | Safe response |
+| --- | --- |
+| A reply went missing | Look up the original operation key in the authoritative source. A matching held receipt and wake record one reservation. They do not prove that an external action completed or settled. Keep unknown costs on hold and reconcile separately. |
+| The same key has a different intent | Reject it. Inspect the original request before considering new work. |
+| The directory sync fails | Treat the commit as uncertain. Close the handle. Reopen the original journal with directory sync enabled, look up the same key and reconcile before dispatch. |
+| The projection is stale or offline | Use the original journal for the hold. Rebuild PGlite from committed entries and verify every row before serving derived reads. |
+| The authority is missing, damaged or publication is ambiguous | Stop dispatch. Restore and reconcile against independent evidence. Never authorize from the projection or silently select an older snapshot. |
+
+### Repeat the comparison
+
+From this directory after the frozen install, run the two measurements
+separately. The snapshot fixture needs Linux `/usr/bin/flock` and temporary
+storage for every retained generation. Leave at least 1 GiB free on `/tmp`.
+
+```sh
+bun test ./journal/journal.test.ts
+bun test ./snapshot/snapshot.test.ts
+bun ./journal/measure.ts
+bun ./journal/measure.ts --directory-sync
+bun ./snapshot/measure.ts
+```
+
+One local run on Linux x64 with Bun 1.4.5 and PGlite 0.6.3, based on
+`eb7c34bc12a4857a5ae779d1b1e7691f6cd29a62`. Each writer submitted ten
+synthetic holds in order. Acknowledgement timings exclude Bun startup,
+initial provisioning and projection work. The journal took 19.144 ms to
+provision and open in the baseline and 18.057 ms with directory sync.
+Snapshot timings include publishing and verifying the entire database.
+The runs used a shared host at different times. With ten operations per
+trial these measurements cannot isolate the cost of one sync or predict
+production latency.
+
+| Candidate | Median / total to acknowledge | Logical bytes retained | Time to recover |
+| --- | --- | --- | --- |
+| [SQLite FULL plus directory sync](journal/directory-sync.json) | 2.557 / 28.637 ms | 12,288 source + 40,090,476 projection | 1.553 ms through original lookup, 1.855 ms through validating ten pairs |
+| [SQLite FULL baseline](journal/evidence.json) | 2.204 / 24.023 ms | 12,288 source + 40,090,476 projection | 1.391 ms through original lookup, 1.514 ms through validating ten pairs |
+| [PGlite snapshots](snapshot/README.md) | 686.30 / 7,933.47 ms | 447,996,509 | 819.75 ms through validating ten pairs |
+| Snapshots with 4 MiB of extra text | 1,017.63 / 11,021.00 ms | 731,325,533 | 1,068.22 ms through validating ten pairs |
+
+The [journal test](journal/journal.test.ts) kills the writer before commit,
+between commit and reply, and between reply and projection. It checks exact
+held IDs after reopening, rejects changed intent and returns one receipt on
+identical retry. It also removes a wake index entry while the projection is
+healthy, blocks projection startup after a successful commit, kills two
+consecutive rebuilds and verifies convergence on two more replays. The
+diagnostic accepts only `op-1` through `op-10`, scans the complete journal
+and assumes a single writer. The test leaves production scheduling,
+revocation, deletion, compaction and external settlement unverified.
+
+The [journal prototype](journal/authority.ts) uses the existing SQLite
+`DELETE` and `synchronous=FULL` path. Set `{ directorySync: true }` on
+both `provision` and `openAuthority` for the experimental controller. It
+checks the original private directory identity through a no-follow handle
+and calls `fsync` after commit, before returning a result. This also covers
+matching retries, held lookups and event reads. A directory failure leaves
+the handle unusable even if the error was transient. The test injects an
+error before the sync on the first reservation and again on a fresh retry.
+It verifies that the damaged handles refuse new reservations and reads,
+then recovers one original held pair. A separate kill interrupts the gap
+between commit and directory sync.
+
+Two separate syscall traces, each starting with an already provisioned
+fixture, observed rollback journal sync, directory sync, journal sync,
+database sync and journal unlink in that order. Only the experimental
+controller then synced the directory again. This extra application step
+is distinct from selecting [SQLite EXTRA](https://www.sqlite.org/pragma.html#pragma_synchronous),
+which syncs the directory after unlink within DELETE mode. Neither process
+kills nor syscall sequences prove persistence across machine loss.
+
+The [snapshot test](snapshot/snapshot.test.ts) exercises a locked writer.
+Each commit publishes a verified full database generation and atomically
+replaces a pointer containing its checksum. A crash between publishing the
+archive and replacing the pointer leaves an orphan generation and blocks
+recovery. The fixture retains generation zero and all ten subsequent archives.
+File sizes exclude transient writes, allocation overhead and backups.
+
+Snapshot restart loads the current generation in a new process after lock
+acquisition. Journal restart opens a fresh source handle in the same process.
+A separate fresh PGlite projection took 4,117.844 ms to open and 13.340 ms
+to replay and verify ten validated baseline journal entries. The directory
+sync trial observed 4,868.866 ms to open and 13.631 ms to replay and verify.
+The journal can answer an original-request lookup before projection startup.
+
+### Additional fault tests
+
+The [full-volume probe](volume/README.md) exhausted a private 128 MiB
+Linux tmpfs inside a disposable container. Plain PGlite acknowledged the
+first pair, then rejected the second transaction with PostgreSQL error
+`53100`. A new reader found only the first pair after capacity was freed.
+This covers a real capacity error in that relation write. It leaves the
+stalled WAL fault, physical disk behavior and journal durability unresolved.
+
+### What changed after an abrupt guest reset?
+
+The [default VM profiles](vm/README.md) test storage engines separately
+from the controller. An observer outside QEMU records the expected receipt ID
+and waits for each guest's own serial acknowledgement. It then kills the
+guest without a clean shutdown, boots a reader on the same ext4 virtual
+disk and checks for exactly one matching receipt and wake. The virtio drive
+uses `cache=writeback`.
+
+The five-profile rerun reproduced the matched immediate-reset results.
+PGlite NodeFS lost **both** rows with default settings and with PostgreSQL
+fsync enabled. SQLite DELETE/FULL alone also lost both. SQLite DELETE/EXTRA
+and DELETE/FULL with an explicit directory sync before acknowledgement
+each recovered the pair. The combined command exited 1 because three
+profiles lost data. Timing can affect outcomes. One lost acknowledged pair
+is sufficient to reject a profile even if another run recovers the data.
+A successful engine trial does not qualify the controller or a physical device.
+
+The separate [opt-in journal drill](vm/README.md#opt-in-journal-drill)
+ran the journal prototype with `--engine journal-dir` and directory sync
+enabled. After the reset, lookup and the event log matched the external
+acknowledgement before any retry. Repeating the original request returned
+the same hold and left exactly one receipt and wake. A changed intent was
+rejected. This result covers the journal path. The full controller,
+external settlement and host power loss remain unverified.
+
 ## What remains blocked
 
-1. **Disk full.** Use a dedicated, disposable quota-limited volume. Exercise
+1. **Physical storage.** Use a dedicated, disposable quota-limited volume. Exercise
    ENOSPC during commit and checkpoint. Reopen after freeing capacity and
    check that failures were surfaced and all acknowledged pairs remain.
    Never exhaust a shared host disk.
-2. **Machine loss.** Use an isolated VM with a documented storage cache model
-   and an independent, durable receipt recorder outside the VM. Interrupt it
-   abruptly at the same transaction boundaries, then compare recovered IDs
-   against that recorder. Reconcile any ambiguous commit before replay.
-   A process kill cannot establish this property.
+2. **Controller and host loss.** Repeat the interruption matrix on the
+   actual controller with an independent durable receipt recorder. The VM
+   test loses the guest kernel and page cache while the host remains up.
+   Verify the target storage cache and power-loss behavior separately.
+   Reconcile any ambiguous commit before replay.
 3. **Restore.** Rehearse restoring the database and workspace together on an
    independent host. Verify key access, generations, holds and outstanding
    jobs before enabling the sole writer. Record actual loss and recovery time.
@@ -131,10 +266,12 @@ propagation to the caller before any acknowledgement.
 ## PORT-0 decision for the standalone host
 
 This [#456 investigation](https://github.com/chester-hill-solutions/cf-opencode/issues/456)
-proposes PGlite behind the [standalone transaction boundary](../../../../docs/roadmap.md#standalone-host-and-cutover-retained-port-scope).
-The [SQLite FULL implementation](../../../../scripts/standalone-workspace-ledger.ts)
-remains the behavioral reference. Leave the existing Cloudflare deployment
-and standalone paths unchanged. Linux x64 is the tested host. The probe
+recommends further qualification of a journal with the explicit directory
+sync added around the [existing SQLite ledger](../../../../scripts/standalone-workspace-ledger.ts)
+for the [standalone host](../../../../docs/roadmap.md#standalone-host-and-cutover-retained-port-scope).
+PGlite can serve as a rebuildable projection. It cannot authorize spending,
+approvals or retries. Leave the existing Cloudflare deployment and standalone
+paths unchanged. Linux x64 is the tested host. The probe
 records the CPU without enforcing an architecture restriction.
 Qualify arm64 separately before claiming support. No CPU is cleared for
 PGlite authority by this probe.
@@ -158,11 +295,10 @@ rollback until restored requests and holds have been reconciled with
 independent provider receipts and approval records. Keep uncertain actions
 on hold. These targets give no guarantee of zero loss after disk failure.
 
-If the VFS gap persists, prefer supported PostgreSQL behind the same port
-when operating a service is acceptable. Qualify its WAL flush, storage and
-restore path with the same fault matrix. A verified durable journal would
-preserve an embedded install but must itself be the sole authority, persist
-ordered complete transactions before acknowledgement, recover torn tails
-and rebuild the PGlite projection. That adds replay and compaction risk.
-Until one option is proven, refuse authority migration and any fallback to
-volatile storage.
+Before an embedded journal can become authoritative, verify that complete
+transactions persist in order before acknowledgement. Test interrupted
+writes, log compaction and rebuilding the projection. If running a service
+is acceptable, evaluate supported PostgreSQL behind the same transaction
+boundary. Qualify its WAL flush, storage and restore path with the same
+fault matrix. Until one option is proven, refuse authority migration and
+any fallback to volatile storage.
