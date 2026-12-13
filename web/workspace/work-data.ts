@@ -198,7 +198,10 @@ export function cancelWork(token: string, key: string, turnID: string) {
 }
 
 export type PermissionDecision = "once" | "always" | "reject" | "allow_repository_inspection" | "use_repository_tools"
-export type QuestionAnswer = { decision: PermissionDecision } | { answer: FormAnswer }
+export type QuestionAnswer =
+  | { decision: Exclude<PermissionDecision, "reject"> }
+  | { decision: "reject"; message?: string }
+  | { answer: FormAnswer }
 
 export function readQuestions(token: string, key: string, signal: AbortSignal) {
   return read<{ questions: PendingQuestion[] }>(token, `${conversationPath(key)}/questions`, signal)

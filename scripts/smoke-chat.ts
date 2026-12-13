@@ -17,24 +17,40 @@ const answer = ["## Check the result", "Use **one queue** per test.", "", "```ts
 const nextPrompt = "Can you run those checks?"
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
 
+function requests(step: number) {
+  const shell = { turnID: "second", kind: "permission", action: "shell", prompt: "shell: bun test", options: ["once", "reject"] }
+  if (step === 0) return [
+    { ...shell, id: "once" },
+    { ...shell, id: "sibling", prompt: "shell: bun lint" },
+    { ...shell, id: "foreign", prompt: "Another turn", turnID: "first" },
+  ]
+  if (step === 1) return [{ ...shell, id: "stale", options: ["once", "always", "reject"], save: ["bun test *"] }]
+  if (step === 2) return [{ ...shell, id: "stale" }]
+  if (step === 3) return [{ turnID: "second", id: "format", kind: "question", prompt: "Which format?", options: ["format"],
+    fields: [{ key: "format", type: "string", title: "Output format", required: true }] }]
+  return []
+}
+
 function fixture() {
   const state = {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
-    unexpected: [] as string[],
+    unexpected: [] as string[], answers: 0, release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
   function turn(id: string) {
     const running = state.active && id === "second"
     const stopped = state.stopped && id === "second"
-    return { id, state: running ? "running" : stopped ? "cancelled" : "completed", acceptedAt: new Date().toISOString(),
+    return { id, sessionID: "runtime-second", state: running ? "running" : stopped ? "cancelled" : "completed", acceptedAt: new Date().toISOString(),
       queuePosition: null, cancellation: { requested: stopped, observedStop: stopped, settled: stopped } }
   }
   function turns(route: Route) {
     if (state.outage) return route.fulfill({ status: 503, json: {} })
     const ids = state.writes > 1 ? ["second", "first"] : ["first"]
     if (state.older) ids.push("old1", "old2", "old3", "old4", "old5", "old6")
+    const permission = state.active && state.answers < 3
     return route.fulfill({ json: {
+      sessionID: "runtime-second",
       phase: state.active ? "running" : "idle", activeTurnID: state.active ? "second" : null, queueDepth: 0,
-      settlementBlocked: false, pendingApprovals: state.active ? 1 : 0, attention: state.active ? "approval" : null,
+      settlementBlocked: false, pendingApprovals: permission ? 1 : 0, attention: permission ? "approval" : null,
       slackConnected: false, turns: ids.map(turn),
     } })
   }
@@ -62,6 +78,31 @@ function fixture() {
       return route.fulfill({ json: { turn: turn("first"), replayed: true } })
     },
     "GET turns": turns,
+    "GET questions": async route => {
+      await state.show.promise
+      return route.fulfill({ json: { questions: state.active ? requests(state.answers) : [] } })
+    },
+    "POST questions/once": async route => {
+      assert.equal(state.answers++, 0)
+      assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "once" })
+      await state.release.promise
+      return route.fulfill({ status: 204 })
+    },
+    "POST questions/stale": route => {
+      if (state.answers === 1) {
+        state.answers++
+        assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "always" })
+        return route.fulfill({ status: 409, json: { error: "stale" } })
+      }
+      assert.equal(state.answers++, 2)
+      assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "reject", message: "Use the fixture" })
+      return route.fulfill({ status: 204 })
+    },
+    "POST questions/format": route => {
+      assert.equal(state.answers++, 3)
+      assert.deepEqual(route.request().postDataJSON(), { turnID: "second", answer: { format: "JSON" } })
+      return route.abort()
+    },
     "GET turns/first": route => route.fulfill({ json: { turn: { ...turn("first"), workOrder: { goal: prompt } } } }),
     "GET turns/first/reply": route => route.fulfill({ json: { available: true, replay: "retained", reply: answer } }),
     "GET turns/second": route => route.fulfill({ json: { turn: { ...turn("second"), workOrder: { goal: nextPrompt } } } }),
@@ -202,6 +243,7 @@ async function earlier(page: Page, state: State) {
   await page.reload()
   const log = page.getByRole("log", { name: "Messages" })
   await log.getByText("Earlier result old2").waitFor()
+  await log.getByText(/^Loading (reply|message)…$/).first().waitFor({ state: "detached" })
   assert.equal(await log.locator("[data-message-id]").count(), 4)
   await log.press("Home")
   const jump = button(page, "Jump to latest")
@@ -209,6 +251,7 @@ async function earlier(page: Page, state: State) {
   await page.waitForFunction(() => document.querySelector(".chat-viewport")?.scrollTop === 0)
   await button(page, "Load earlier messages").press("Enter")
   await log.getByText("Earlier result old6").waitFor()
+  await log.getByText(/^Loading (reply|message)…$/).first().waitFor({ state: "detached" })
   assert.equal(await log.locator("[data-message-id]").count(), 8)
   await jump.press("Enter")
   await jump.waitFor({ state: "hidden" })
@@ -269,6 +312,49 @@ async function workRecovery(page: Page, state: State) {
   assert.equal(await page.getByRole("textbox", { name: "Message" }).count(), 0)
 }
 
+async function approvals(page: Page, state: State) {
+  const message = page.getByRole("textbox", { name: "Message" })
+  await message.fill("Keep this follow-up")
+  const radio = (name: string) => page.getByRole("radio", { name, exact: true })
+  const send = button(page, "Send decision")
+  await button(page, "View requests").click()
+  assert.equal(await page.locator(".chat-layout").evaluate(node => node.scrollTop), 0)
+  await page.locator('[data-message-id="second"]').getByText("shell: bun test").waitFor()
+  assert.equal(await page.getByText("Another turn").count(), 0)
+  assert.equal(await radio("Always allow").count(), 0)
+  assert(await send.first().isDisabled())
+  await radio("Allow once").first().check()
+  await send.first().press("Enter")
+  await page.getByText("Sending…", { exact: true }).waitFor()
+  assert(await radio("Reject").last().isDisabled())
+  assert.equal(await page.getByText("Allowed once.").count(), 0)
+  state.release.resolve()
+  await page.getByText("Allowed once.").waitFor()
+  await radio("Always allow").check()
+  await page.getByText("bun test *", { exact: true }).waitFor()
+  await send.scrollIntoViewIfNeeded()
+  await check(page, "project-scope")
+  await send.press("Enter")
+  await page.getByText("This request changed or is no longer pending.").waitFor()
+  await radio("Allow once").waitFor()
+  assert.equal(await radio("Always allow").count(), 0)
+  assert.equal(await page.getByRole("radio", { checked: true }).count(), 0)
+  await radio("Reject").check()
+  const note = page.getByLabel("Reason for the agent (optional)")
+  await note.fill(" Use the fixture ")
+  await check(page, "reject")
+  await send.click()
+  await page.getByText("Request rejected.").waitFor()
+  await page.getByLabel(/Output format/).fill("JSON")
+  await button(page, "Send answer").click()
+  await page.getByText(/answer could not be confirmed/).waitFor()
+  await button(page, "Send answer").waitFor({ state: "detached" })
+  assert.equal(state.answers, 4)
+  assert.equal(await message.inputValue(), "Keep this follow-up")
+  assert(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes("Use the fixture")))
+  await message.fill("")
+}
+
 async function follow(page: Page, state: State) {
   const message = page.getByRole("textbox", { name: "Message" })
   await message.fill(nextPrompt)
@@ -281,9 +367,11 @@ async function follow(page: Page, state: State) {
   } else await message.press("Enter")
   await page.getByText("Running checks").waitFor()
   const handoff = page.getByRole("link", { name: /Review in Work/ })
-  assert.equal(await handoff.getAttribute("href"), "/workspace/?" + new URLSearchParams({ conversation: state.key }))
+  assert.equal(await handoff.getAttribute("href"), "/workspace/?" + new URLSearchParams({ conversation: state.key, turn: "second" }))
   await atBottom(page)
   await check(page, "running")
+  state.show.resolve()
+  await approvals(page, state)
   const stop = button(page, "Stop turn")
   assert.equal(await stop.count(), 1)
   assert(await stop.evaluate(node => !!node.closest('[data-slot="input-group"]')))

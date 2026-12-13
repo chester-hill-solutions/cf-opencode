@@ -35,7 +35,7 @@ const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD
 afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
 let fetchMock: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined
 
-function permissionQuestion(options: string[], id = "permission/1"): PendingQuestion {
+function permissionQuestion(options: string[], id = "permission/1"): Extract<PendingQuestion, { kind: "permission" }> {
   return { kind: "permission", id, prompt: "repository_inspection: README.md", options, turnID: "turn_2" }
 }
 
@@ -322,7 +322,7 @@ test("vault questions mask secrets, keep validation and ignore suggested values"
 })
 
 describe("permission question card", () => {
-  test("offers exactly the decisions each request advertises", () => {
+  test("keeps turn-scoped alternatives and suppresses persistence without saved project patterns", () => {
     const [inspection, shell] = projectQuestions({
       turnID: "turn_2",
       permissions: [
@@ -332,12 +332,24 @@ describe("permission question card", () => {
     })
     if (!inspection || !shell) throw new Error("Missing permission fixtures")
     expect(optionLabels(renderQuestion(inspection))).toEqual(["Allow once", "Allow repository inspection", "Reject"])
-    expect(optionLabels(renderQuestion(shell))).toEqual(["Allow once", "Always allow", "Reject", "Use repository tools"])
+    expect(optionLabels(renderQuestion(shell))).toEqual(["Allow once", "Reject", "Use repository tools"])
   })
 
   test("renders every supported decision and hides unknown ones", () => {
-    const markup = renderQuestion(permissionQuestion(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools", "maybe"]))
+    const permission = permissionQuestion(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools", "maybe"])
+    const markup = renderQuestion({ ...permission, action: "shell", save: ["bun test *"] })
+    expect(markup).not.toContain("checked")
+    expect(markup).not.toContain("Reason for the agent")
     expect(optionLabels(markup)).toEqual(["Allow once", "Always allow", "Reject", "Allow repository inspection", "Use repository tools"])
+  })
+
+  test("a duplicate choice grants no default and incomplete persistent rules cannot be sent", () => {
+    const permission = permissionQuestion(["once", "reject", "once", "always"])
+    for (const scope of [{ action: "shell", save: [] }, { action: "shell", save: [" "] }, { save: ["*"] }]) {
+      const html = renderQuestion({ ...permission, ...scope })
+      expect(optionLabels(html)).toEqual(["Allow once", "Reject"])
+      expect(html).not.toContain("checked")
+    }
   })
 
   test("shows a note instead of a submit button when nothing is supported", () => {
