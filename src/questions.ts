@@ -1,4 +1,4 @@
-import { visibleFields, type Form, type FormField } from "./slack-forms"
+import { isSecretField, visibleFields, type Form, type FormField } from "./slack-forms"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest } from "./repository-inspection"
 
 /**
@@ -39,6 +39,10 @@ export interface PendingInteractionSummary {
   save?: string[]
   metadata?: Record<string, unknown>
 }
+
+/** Internal Worker-to-conversation marker. Never copied from the incoming request. */
+export const BROWSER_QUESTIONS_HEADER = "x-aboiteau-browser-questions"
+export type BrowserQuestionAccess = "manager" | "work"
 
 export interface BrowserPermissionScope {
   canPersist: boolean
@@ -93,7 +97,7 @@ function questionField(field: FormField): QuestionField {
   return {
     key, type, title, description, required, custom, minimum, maximum,
     minItems, maxItems, minLength, maxLength, placeholder,
-    default: field.default,
+    default: isSecretField(field) ? undefined : field.default,
     options: options?.map(({ value, label, description }) => ({ value, label, description })),
     when: when?.map(({ key, op, value }) => ({ key, op, value })),
   }
@@ -107,8 +111,10 @@ export function projectQuestions(input: {
 }): PendingQuestion[] {
   const turn = input.turnID ? { turnID: input.turnID } : {}
   const forms = (input.forms ?? []).map((form) => {
-    const fields = visibleFields(form).map(questionField)
-    return { id: form.id, kind: "question" as const, prompt: form.title, options: formOptions(fields), fields, ...turn }
+    const restricted = input.browser && !input.browser.canPersist && form.fields.some(isSecretField)
+    const fields = restricted ? [] : visibleFields(form).map(questionField)
+    const prompt = restricted ? form.title + " This credential request requires a workspace owner or admin." : form.title
+    return { id: form.id, kind: "question" as const, prompt, options: formOptions(fields), fields, ...turn }
   })
   const permissions = (input.permissions ?? []).map((permission) => ({
     id: permission.id,

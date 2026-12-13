@@ -4,10 +4,11 @@ import {
 } from "../repository-inspection"
 import type { ConversationState, ConversationStore } from "../state"
 import type { makeClient } from "../opencode"
+import { browserQuestionTurn } from "./browser-questions"
 import { turnByID } from "../turns"
 
 type Client = ReturnType<typeof makeClient>
-type Owner = { sessionID: string; turnID: string }
+type Owner = { sessionID: string; turnID: string; browser?: boolean }
 export type RepositoryInspectionDecision = typeof ALLOW_REPOSITORY_INSPECTION | typeof USE_REPOSITORY_TOOLS
 const grantLifetimeMs = 30 * 60_000
 const maxAuditedReads = 200
@@ -19,10 +20,14 @@ interface InspectionPorts {
   hasPendingRuntimeUpgrade(): Promise<boolean>
 }
 
+function inspectionTurn(state: ConversationState, owner: Owner) {
+  return owner.browser ? browserQuestionTurn(state) : turnByID(state, owner.turnID)
+}
+
 function inspectionOwner(state: ConversationState, owner: Owner) {
   if (state.phase !== "running" || state.turnID !== owner.turnID || state.sessionID !== owner.sessionID) return undefined
   const binding = state.workspaceRepository
-  const turn = turnByID(state, owner.turnID)
+  const turn = inspectionTurn(state, owner)
   return binding?.status === "bound" && turn?.state === "running" && !turn.cancellation?.requested ? { binding, turn } : undefined
 }
 

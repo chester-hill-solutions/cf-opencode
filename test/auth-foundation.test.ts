@@ -1,4 +1,5 @@
 import { applyMigration } from "./helpers/tenancy-schema"
+import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
 import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
@@ -568,14 +569,14 @@ describe("AUTH-1 foundation", () => {
   it("routes Work questions and turn actions through cookie, CSRF, and tenant authorization", async () => {
     const bound = await boundSession()
     const key = conversationKey({ tenantID: bound.tenantID, agentID: bound.agentID }, "work")
-    const forwarded: Array<{ key: string; path: string; method?: string; body?: string }> = []
+    const forwarded: Array<{ key: string; path: string; method?: string; body?: string; access?: string | null }> = []
     const calls: Promise<unknown>[] = []
     const testEnv = authEnv({
       CONVERSATION: {
         getByName(conversationKey: string) {
           return { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
             const path = String(input)
-            forwarded.push({ key: conversationKey, path: new URL(path).pathname, method: init?.method, body: init?.body as string | undefined })
+            forwarded.push({ access: new Headers(init?.headers).get(BROWSER_QUESTIONS_HEADER), key: conversationKey, path: new URL(path).pathname, method: init?.method, body: init?.body as string | undefined })
             return Response.json({ ok: true, path: new URL(path).pathname })
           } }
         },
@@ -589,14 +590,14 @@ describe("AUTH-1 foundation", () => {
     }), testEnv, ctx)
 
     const questionsPath = `/api/conversations/${encodeURIComponent(key)}/questions`
-    const questions = await send(questionsPath)
+    const questions = await send(questionsPath, { headers: { [BROWSER_QUESTIONS_HEADER]: "work" } })
     expect(questions.status).toBe(200)
     expect(await questions.json()).toMatchObject({ path: "/questions" })
 
     const answerPath = `${questionsPath}/permission%2F1`
-    const missingCSRF = await send(answerPath, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ decision: "once" }) })
+    const missingCSRF = await send(answerPath, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ turnID: "turn_1", decision: "once" }) })
     expect(missingCSRF.status).toBe(403)
-    const answer = await send(answerPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: JSON.stringify({ decision: "once" }) })
+    const answer = await send(answerPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: JSON.stringify({ turnID: "turn_1", decision: "once" }) })
     expect(answer.status).toBe(200)
 
     const cancelPath = `/api/conversations/${encodeURIComponent(key)}/turns/turn_1/cancel`
@@ -605,15 +606,17 @@ describe("AUTH-1 foundation", () => {
 
     const crossed = await send(`/api/conversations/${encodeURIComponent(conversationKey({ tenantID: "tenant-other", agentID: "agent-other" }, "work"))}/questions`)
     expect(crossed.status).toBe(403)
+    const branch = conversationKey(bound, "branch:delegated")
+    expect((await send(`/api/conversations/${encodeURIComponent(branch)}/questions`)).status).toBe(403)
     expect(forwarded).toEqual([
-      { key, path: "/questions", method: undefined, body: undefined },
-      { key, path: "/questions/permission%2F1", method: "POST", body: JSON.stringify({ decision: "once" }) },
-      { key, path: "/turns/turn_1/cancel", method: "POST", body: "{}" },
+      { key, path: "/questions", access: "manager", method: undefined, body: undefined },
+      { key, path: "/questions/permission%2F1", access: "manager", method: "POST", body: JSON.stringify({ turnID: "turn_1", decision: "once" }) },
+      { key, path: "/turns/turn_1/cancel", access: null, method: "POST", body: "{}" },
     ])
 
-    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token" } }), testEnv, ctx)
+    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token", [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
     expect(bearerRead.status).toBe(200)
-    expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions" })
+    expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions", access: null })
     const mcpRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }),
       { ...testEnv, MCP_TOKEN: "mcp-tool-token" }, ctx)
     expect(mcpRead.status).toBe(401)

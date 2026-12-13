@@ -40,7 +40,7 @@ export function turnList(state: ConversationState) {
   }
 }
 
-function slackConnected(state: ConversationState): boolean {
+export function slackConnected(state: ConversationState): boolean {
   return Boolean(state.slack || state.slackEngaged || state.transport === "slack")
 }
 

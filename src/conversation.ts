@@ -666,7 +666,7 @@ export class Conversation extends DurableObject<Env> {
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, questions: () => this.controlPlane.onQuestions(), answer: (id, body) => this.controlPlane.answerQuestion(id, body), cancel: (id) => cancelTurn(this.deliveryControls, id) })
+    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, ...this.controlPlane.questionHandlers(request), cancel: (id) => cancelTurn(this.deliveryControls, id) })
     if (passive) return passive
     await this.scheduler.captureLegacyAlarmMigration(false)
     return this.lifecycle.fetch(request)

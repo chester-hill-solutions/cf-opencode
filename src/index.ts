@@ -3,7 +3,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { PERMISSION_FEEDBACK_MAX } from "./questions"
+import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
 import { recoveryRequest } from "./recovery"
@@ -173,7 +173,8 @@ function restrictedInteraction(request: Request, url: URL) {
 async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
   if (url.pathname === "/api/session/agent") return selectBrowserAgent(request, env, actor)
   const scoped = await browserWorkBoundary(request, env, url, actor)
-  return scoped ?? handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session" })
+  if (scoped instanceof Response) return scoped
+  return handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session", questions: scoped })
 }
 
 function workReviewAuthority(actor: AuthActor): boolean { return actor.kind === "session" || actor.token === "api" }
@@ -190,8 +191,8 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
   return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean }): Promise<Response | undefined> {
-  return await conversationInteractionsRoute(request, suffix, conversation, options.record) ??
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; questions?: BrowserQuestionAccess }): Promise<Response | undefined> {
+  return await conversationInteractionsRoute(request, suffix, conversation, options) ??
     await workMessageReplayRoute(request, suffix, conversation, options.browser) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
@@ -260,7 +261,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI, browser }: { ctx: ExecutionContext; githubCI: boolean; browser: boolean },
+  { ctx, githubCI, browser, questions }: { ctx: ExecutionContext; githubCI: boolean; browser: boolean; questions?: BrowserQuestionAccess },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -338,7 +339,7 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser })
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser, questions })
   if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]

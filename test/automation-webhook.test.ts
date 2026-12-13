@@ -185,7 +185,11 @@ it("requires exact active browser session and scope for webhook management", asy
   expect(binding).not.toBeNull()
   const actor = { kind: "session" as const, userID: user, sessionID, binding, email: "owner@example.test", setCookieHeaders: new Headers() }
   const path = new URL(url + "/webhook")
-  const scoped = (headers: Record<string, string>) => browserWorkBoundary(new Request(path, { headers }), env, path, actor)
+  const scoped = async (headers: Record<string, string>) => {
+    const result = await browserWorkBoundary(new Request(path, { headers }), env, path, actor)
+    if (!(result instanceof Response)) throw new Error("Expected a webhook response")
+    return result
+  }
   expect((await scoped({}))?.status).toBe(403)
   const headers = { "x-aboiteau-session-id": sessionID, "x-aboiteau-agent-scope": "initial" }
   expect((await scoped({ ...headers, "x-aboiteau-agent-scope": "changed" }))?.ok).toBe(false)

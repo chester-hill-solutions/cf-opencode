@@ -2,7 +2,8 @@ import { expect } from "vitest"
 import { browser } from "./agent-switch"
 import type { Env } from "../../src/env"
 import type { WorkspaceTeam } from "../../src/workspace-team"
-import type { AgentRef } from "../../src/tenancy"
+import { BROWSER_QUESTIONS_HEADER } from "../../src/questions"
+import { conversationKey, type AgentRef } from "../../src/tenancy"
 
 const people = "/api/workspace/members"
 const send = "/api/workspace/invitations"
@@ -11,6 +12,18 @@ const select = "/api/session/agent"
 type Signed = Parameters<typeof browser>[1]
 type Actor = { user: Signed; target: AgentRef }
 type Offer = { invitationID: string; workspaceID: string; token: string }
+function questionProbe(env: Env, guest: Actor, owner: Actor) {
+  const context: Env = {
+    ...env,
+    CONVERSATION: { getByName: () => ({
+      fetch: async (_url: string, init?: RequestInit) => Response.json({ access: new Headers(init?.headers).get(BROWSER_QUESTIONS_HEADER) }),
+    }) } as unknown as Env["CONVERSATION"],
+  }
+  const target = encodeURIComponent(conversationKey(owner.target, "work-questions"))
+  const invited = browser(context, guest.user)
+  return (view: Awaited<ReturnType<typeof invited.read>>) => invited.call(view, `/api/conversations/${target}/questions`)
+}
+
 export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   const host = browser(env, owner.user)
   const invitee = browser(env, guest.user)
@@ -41,6 +54,8 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(personal, select, owner.target)).status).toBe(200)
   const shared = await invitee.read()
   expect(shared.binding).toEqual(owner.target)
+  const probe = questionProbe(env, guest, owner)
+  expect(await (await probe(shared)).json()).toEqual({ access: "work" })
   expect((await invitee.call(shared, "/api/conversations")).ok).toBe(true)
   expect((await invitee.call(shared, "/api/agent/preferences")).status).toBe(403)
   expect((await invitee.call(shared, "/api/agent/provider-keys")).status).toBe(403)
@@ -53,6 +68,7 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.read()).binding).toBeNull()
   expect((await invitee.call(shared, select, owner.target)).status).toBe(200)
   const admin = await invitee.read()
+  expect(await (await probe(admin)).json()).toEqual({ access: "manager" })
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(200)
   expect((await invitee.call(admin, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/provider-keys", {
@@ -63,6 +79,7 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(admin, send, { ...adminInvite, role: "admin" })).status).toBe(403)
   expect((await invitee.call(admin, send, { ...adminInvite, role: "member" })).status).toBe(200)
   expect((await manage()).ok).toBe(true)
+  expect((await probe(admin)).status).toBe(403)
   expect((await directory()).invitations).toHaveLength(0)
   expect((await invitee.call(admin, "/api/conversations")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(403)
