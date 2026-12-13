@@ -12,7 +12,8 @@ Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
 See the [delegated work review](#delegated-work-review) for the December 12
-proposal, its scope decisions and what remains conditional.
+proposal, [four qualification baselines](#qualification-baselines) and
+[the existing package owners](#integrated-review-map).
 
 Start with the [current product sequence](#current-product-sequence). The
 [gate ledger](#current-gate-ledger) records release prerequisites, and
@@ -438,9 +439,9 @@ supporting receipts do not schedule separate work.
 | E22 | **The assessed image omitted a control-server dependency.** The Dockerfile now packages `workspace-composite.ts`, and control tests start from its `/app` file list. | [Packaged file probe](evidence/code-assessment-2026-12-03.md#e22--image-startup) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef`.** Packaged startup and full control-plane smoke passed. R0-1 staged upgrade and rollback remain open. |
 | E23 | **Cold startup could mark an incomplete workspace ready.** Required source reconciliation now gates readiness and Work reports unavailable or conflicting recovery. | [Cold readiness probe](evidence/code-assessment-2026-12-03.md#e23--cold-restore-readiness) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified in Workers fixtures and on native amd64 for `d47364ef`.** Restoring both archives and retrying a real source conflict passed. The hosted recovery rehearsal and cutover remain open. |
 | E24 | **A tracked relative symlink blocked exact-commit workspace checks.** The committed-only export and offline checker now preserve relative links to tracked regular files. | [Git snapshot probe](evidence/code-assessment-2026-12-03.md#e24--exact-commit-check-export) · [Native result](evidence/code-assessment-2026-12-03.md#native-amd64-qualification-result) | **Verified on native amd64 for `d47364ef` with Docker API 1.51.** The restored commit passed under the offline checker with matched freshness before and after. Targeted default-negotiation evidence at API 1.52 completed 2026-12-08 (PR #233, `8f25f61`); amd64 remains the private Actions job. |
-| E25 | **Fresh Review and check selection depend on a warm workspace.** When a bound workspace is cold, Review loses live head verification and a fresh check returns 409 before writing an intent. | [Cold Review finding](evidence/code-assessment-2026-12-10.md#e25--review-after-idle-close) | **R2-9 / repository handoff.** Keep Review reads passive. Qualify an explicit restore action that can verify the same committed head, request a check and prepare publication after idle close. |
-| E26 | **Work can retry an evicted submission within 24 hours.** At the 200-newer-key boundary, the original turn remains in history and the same key can admit a second turn. | [Admission probe](evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window) | **R1-4a/c / G1-C.** Align Work and server retry eligibility. Add a lost-response regression on both sides of the key limit and keep a distinct action for intentionally submitting new work. |
-| E27 | **Slack credential continuation after restart is intermittent in the local fixture.** Both full Workers runs accepted verification and missed the continuation assertion. The isolated run passed. | [Restart test and limits](evidence/code-assessment-2026-12-10.md#e27--slack-workspace-access-continuation-after-restart) | **Now 1 / R1-4b/c, R2-9.8.** Diagnose the wake and prove exactly one continuation on the original turn and session under a full Workers run. Re-establish deployed restart evidence before qualifying that scenario. |
+| E25 | **Fresh Review and check selection depend on a warm workspace.** When a bound workspace is cold, Review loses live head verification and a fresh check returns 409 before writing an intent. | [Cold Review finding](evidence/code-assessment-2026-12-10.md#e25--review-after-idle-close) | **R2-9 / repository handoff.** [#345](../test/workspace-checks.test.ts) covers passive reads and explicit restore locally. Qualify a fresh check and reviewed handoff after hosted idle close. |
+| E26 | **Work can retry an evicted submission within 24 hours.** At the 200-newer-key boundary, the original turn remains in history and the same key can admit a second turn. | [Admission probe](evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window) | **R1-4a/c / G1-C.** [#345](../test/message-replay.test.ts) tests Work replay through eviction locally. Verify the same boundary through the deployed public caller. New work requires a separate choice. |
+| E27 | **Slack credential continuation after restart is intermittent in the local fixture.** Both full Workers runs accepted verification and missed the continuation assertion. The isolated run passed. | [Restart test and limits](evidence/code-assessment-2026-12-10.md#e27--slack-workspace-access-continuation-after-restart) | **Now 1 / R1-4b/c, R2-9.8.** [#346](../test/workspace-access.test.ts) covers the durable wake and stop race locally. Retain the one-continuation regression and re-establish deployed restart evidence. |
 
 **November 28 dependency rehearsal — receipt not yet linked.** The existing
 working-tree note records a private native Linux amd64 frozen production install
@@ -1255,7 +1256,9 @@ credential probes from R1-7, and record all attempts and check results. Local
 fixtures alone do not close this slice or a product gate.
 
 Initial scope is same-repository branches and draft PRs. Merging, force-push,
-fork/cross-repository publication and an in-app Git review UI remain deferred.
+fork/cross-repository publication and a full Git review editor remain deferred.
+[Work](../web/workspace/work-review-changes.tsx) can inspect the bounded
+committed diff for the selected revision.
 
 **W4 — efficiency stays evidence-led.**
 Keep the 1 vCPU / 2 GiB / 8 GB shape and 300 s idle window until SL-1.2/1.5
@@ -1265,7 +1268,7 @@ experiment behind C0, SL-A and SL-6.1, with the current container path retained 
 fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recovery.
 
 <a id="current-product-sequence"></a>
-### 5.3 Current product sequence — 2026-12-03
+### 5.3 Current product sequence — 2026-12-12
 
 This is the single execution queue for next steps. The work packets below use
 existing IDs; §5.1 retains foundation dependencies, §5.6 owns PORT acceptance,
@@ -1299,7 +1302,32 @@ priority labels and sprint list confer no delivery dates, assignments or
 authority for experiments. [Package and review decisions](#integrated-review-map)
 map to existing work. The non-goals in §9, decisions in §10 and gate status stand.
 
-**Source checkpoint.** Local rehearsal based on [main at c556841](https://github.com/chester-hill-solutions/cf-opencode/tree/c556841f720f84403ecb6800ca1612221448d04d).
+**Working hypothesis from the Chief of Staff brief, December 12.** Start with
+one capable agent. Let the supervisor choose whether to delegate, how to
+sequence work and when to ask for help within the granted budget. Promote
+collaboration for a workload class only if [matched trials](#delegated-work-measures)
+improve independently accepted objectives per total cost under the same
+safety and quality constraints. This tests a product default. Engineering
+assignments still go through the Engineering Manager.
+
+Treat inferred overlap, suspected dependencies and estimated cost as advice.
+Enforce explicit authorized prerequisites, identity, tenant and grant
+scope, admission, accounting, provider and egress policy, exact base and
+tree, and required proof. Fail closed on unknown authority or effects.
+A changed input makes dependent
+evidence stale, even without an import edge. Let the agent inspect, recheck
+or regenerate. Require independent checks on the exact integrated revision
+before acceptance. Keep one authoritative workspace per assignment, one
+lifecycle and one accounting owner. No universal task graph, inferred
+checkout exclusion, parallel scheduler or automatic publication.
+
+**Source checkpoint.** This review uses the [brief baseline at 167dc34, #377](https://github.com/chester-hill-solutions/cf-opencode/tree/167dc34ff69aa09aef0677ca150150a8f5d2e8e0)
+and updates the [#344 mapping](https://github.com/chester-hill-solutions/cf-opencode/pull/344).
+The earlier rehearsal baseline was [c556841](https://github.com/chester-hill-solutions/cf-opencode/tree/c556841f720f84403ecb6800ca1612221448d04d). The [December 12 serving
+receipt](evidence/production-readiness-2026-12-12.md#serving-deployment)
+recorded `0969aaac-e209-472c-a889-2264cafa2ece` before the latest changes.
+The source checkpoint also includes [#380 at 0fca0a3](https://github.com/chester-hill-solutions/cf-opencode/tree/0fca0a342c137e17708847e0fc6408312b9633f3).
+No current deployment, registry or production data was inspected for this update.
 Separate merged source, deterministic fixtures, exact native artifacts, hosted
 behavior and independent external use. Record environment, command, revision,
 result and reviewer. Keep proposals and missing evidence explicit.
@@ -1307,15 +1335,61 @@ result and reviewer. Keep proposals and missing evidence explicit.
 | Already available in source | What still needs proof |
 | --- | --- |
 | #296 offline checks, #330 startup context, #333 [harness setup](../integrations/harness/README.md), #334 [browser attachment](runbooks/agent-browser.md), #338 [MCP branch status](mcp-apps.md) and [#340 signed-in Chat](https://github.com/chester-hill-solutions/cf-opencode/pull/340) merged. | Reuse Work, Chat, the launcher, status card, CLI and original branch receipts. A status read or successful connection cannot certify runtime compatibility, task completion or independent installation. |
-| #345–346 exercise cold Review, queue eviction and Slack continuation recovery. #347–351 supply the local [two-worker rehearsal](../integrations/harness/objective-pilot.md). Scoped MCP orders recover both original turns after restart and grant rotation. A cold mailbox delivers once. The checker rejects three stale observations before accepting the corrected combined revision. | Both orders are cancelled before execution. Deterministic Git fixtures supply the changes. Verify live incorporation, provider settlement, hosted restore and independent client use separately. Publication stays simulated. |
-| #359–361 and #363 support the [local OpenCode execution check](../integrations/harness/objective-pilot.md#run-both-edits-through-opencode). During an active handoff two runtimes perform scoped tool edits, reconnect and verify cold event replay. The independent checker rejects a stale input and accepts the combined tree against the actual handoff. | A scripted provider chooses the tools and replacement bytes. Aboiteau cancels the queued fixtures after the check. Hosted dispatch, paid recovery, credential isolation, live-model outcomes and remote publication remain unqualified. |
+| #345–346 exercise cold Review, queue eviction and Slack continuation recovery. #347–351 and #357 supply the local [two-worker rehearsal](../integrations/harness/objective-pilot.md). Scoped MCP orders recover both original turns after restart and grant rotation. A cold mailbox delivers once. The checker rejects three stale observations before accepting the corrected combined revision. | Both orders are cancelled before execution. Deterministic Git fixtures supply the changes. Verify live incorporation, provider settlement, hosted restore and independent client use separately. Publication stays simulated. |
+| #359–361, #363 and #369 support the [local OpenCode execution check](../integrations/harness/objective-pilot.md#run-both-edits-through-opencode). During an active handoff two runtimes perform scoped tool edits, reconnect and verify cold event replay. The independent checker rejects a stale input and accepts the combined tree against the actual handoff. | Both sessions replay after restart. The provider scripts the tools and replacement bytes. Aboiteau cancels the queued fixtures after the check. Hosted dispatch, paid recovery, credential isolation, live-model outcomes and remote publication remain unqualified. |
+| #364 and #371 add the [local CLI and MCP adapter](../integrations/harness/objective-client.md). #366 adds [read-only receipt inspection](../web/objective/panel.tsx). | Reuse its private grant and retained receipts. Recovery by two processes on one trusted machine does not qualify independent hosted clients or general orchestration. |
+| #365 and #368 add a [private repository broker rehearsal](provider-channel.md#private-repository-rehearsal). | The host adapter and synthetic tests establish no public isolated repository mode. A repository process can spend its scoped grant. Native interception, credential isolation and real billing remain open. |
+| #372–377 cover [component reuse](design/component-audit.md), Chat, exact Review and publication eligibility. | Preserve revision-bound checks and patch download. Legacy global GitHub onboarding cannot provision the agent vault for Work. A scoped connection flow needs server authorization. No hosted publication is approved. |
+| #380 adds [browser approval fences](../test/browser-questions.test.ts) for the active turn, request and workspace role. | Track [Chat controls in #381](https://github.com/chester-hill-solutions/cf-opencode/pull/381) separately from independent public-API qualification. No channel can confer approval authority by itself. |
 | [#332 recovery drill](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49028039736) at `d404401` checked synthetic Stow identity, files, S3 data and metadata across Linux hosts after both restarts. Source builds preserved session events in both directions with `166432da`. Separate Worker fixtures retained the runtime through interrupted approval and usage settlement. | Repeat on the exact Worker and both proposed images, including optional components, before rollout. A killed sandbox with a paid request in flight remains unproved. [Recovery procedure](runbook.md#rehearse-recovery-on-a-different-host). |
 | [#335 private agent broker](provider-channel.md#isolated-private-agent-runs) merged at `45f5170`. Its opt-in path requires a fresh repository-free run, a fixed model and native interception. | Keep it off pending native qualification. It cannot isolate the repository workers below. Ordinary Work and Slack retain their credential exposure. Keep the one-operator, trusted-repository boundary. |
-| [Configuration](../wrangler.jsonc) still pins both images to `86d9b9d79f…`. #342 closed unmerged. [#343](https://github.com/chester-hill-solutions/cf-opencode/pull/343) was an earlier candidate. Automated image PRs can supersede one another. | Recheck the latest candidate and serving versions independently. Keep [pinned starts](runbook.md#prepare-and-recover-a-branch-in-work) disabled until both images qualify, old warm instances drain and a fresh checkout passes. Never silently follow a moving base. |
+| [Configuration](../wrangler.jsonc) at Git blob `18f240fa` pins base and evented to `sha256:86d9b9d79f00fcd5537900ddf6af86020681e9b01f080662a8afe240c027cfd9`. [#362](evidence/image-recovery-2026-12-12.md) checked source builds. Registry bytes, deployed configuration and serving identities remain unverified. #342 closed unmerged. [#343](https://github.com/chester-hill-solutions/cf-opencode/pull/343) was an earlier candidate. Automated image PRs can supersede one another. | Recheck the latest candidate and serving versions independently. Keep [pinned starts](runbook.md#prepare-and-recover-a-branch-in-work) disabled until both images qualify, old warm instances drain and a fresh checkout passes. Never silently follow a moving base. |
+
+<a id="qualification-baselines"></a>
+**Four qualification baselines.** Prepare the following under W0 and the
+existing parallel tracks. These measurements belong to existing gates.
+Before running one, freeze the source, actual serving and candidate
+Worker versions, both image digests, redacted effective configuration,
+authority, limits, failure cases and cleanup. Keep missing facts unknown.
+Require the applicable operator approval before live tests, paid calls or
+hosted changes. Start with G1. Measure loss and saturation before changing
+storage, scheduling or capacity.
+
+| Packet and existing scope | Accountable lead and independent reviewer | Receipt and decision |
+| --- | --- | --- |
+| Q1 · Credentials and egress · G1 | Security lead, reviewed by independent QA | Diagram credential reach and build a capability matrix for provider, Git, Vault, browser and MCP in each actual profile. Use synthetic canaries in native containers. Probe process and filesystem reach, outbound destinations, tenant isolation, wrong scope, revocation, resolver failure and archive or log leakage. Require no exposed upstream secret, unauthorized effect or cross-tenant access. Preserve all refusals and unknowns. Keep trusted teams and repositories only until qualified. |
+| Q2 · Crash loss · G0 / PORT | Runtime lead, reviewed by Assurance | Interrupt before dispatch, mid-edit, at approval, after effect before acknowledgement, at settlement, during checkpoint and after simulated publication. Report capture age, lost files, bytes, tool operations and turns, replay cost, restore time and hold disposition. Separate workspace, control-plane and process recovery. Require no duplicate effects or silent loss. Set numeric recovery and loss targets from the baseline before qualification. |
+| Q3 · Recovery economics · G0 / C0 | Evaluation lead, reviewed by independent QA | Freeze the [matched protocol](#delegated-work-measures). After explicit approval and an enforced provider spending ceiling, start with one unscripted recovery demonstration in a disposable trusted environment. Reproduce the exact check and receipt from another client. Review cost, safety and cleanup before requesting expansion. |
+| Q4 · Saturation and fairness · G0 / G1 | Runtime lead, reviewed by independent QA | At 0.5×, 1×, 2× and 4× the recorded slot cap, compare burst and sustained loads for one and competing tenants. Include idle, approval-held, crashed and resumed workers. Report queue p50/p95/p99, time to usable runtime and completion, occupancy, lease age, fairness and abandonment. Reject cap bypass, unbounded waits and stranded leases. Agree latency targets after measurement. |
+
+The Engineering Manager records one accountable person and one independent
+reviewer for each deliverable before assignment. The proposed 45% isolation,
+25% economics, 20% durability and 10% capacity split and first two weeks of
+baseline work are planning inputs only. Gate ownership and sequence stand.
+
+**Product discovery proposal.** Product leads, with independent review of
+the evidence. Prepare an observation guide for five prospective design
+partners. With separate outreach authorization, observe an existing job,
+its interruption or handoff, current costs, installation barriers, willingness
+to repeat and willingness to pay. Keep refusals and missing evidence.
+Record each observed blocker, alternative and concrete repeat or payment
+commitment. Separate interviews from G2 invitations, external execution
+and verified demand. Build the commercial evidence packet around a reproducible
+recovery demo, a matched report, independent installs and evidence of payment
+when available. Label missing items. No fundraising target or outreach is
+approved.
+
+**Weekly decision packet.** Link exact source, images, configuration and gate
+evidence. Report Q1–Q4 status, accepted outcomes and costs by arm, crash
+loss, saturation, observations, spend, blocked decisions and the next test.
+Separate observed results from assertions and unknowns. Escalate authority
+violations, uncertain effects, scope or budget changes, competing priorities
+and adverse results immediately. Hold expansion on a failed gate. Keep
+bounded internal research within existing authority.
 
 **Order and entry criteria**
 
-1. **A · Existing correctness work.** Keep W0 first. Reproduce [E25–E27](evidence/code-assessment-2026-12-10.md)
+1. **A · Existing correctness work.** Keep W0 first. Retain regressions for [E25–E27](evidence/code-assessment-2026-12-10.md)
    on the current revision. Recover cold Review without claiming fresh evidence,
    test lost replies below, at and beyond eviction after 200 newer keys, and
    continue the original Slack turn after credential verification and restart.
@@ -1324,7 +1398,8 @@ result and reviewer. Keep proposals and missing evidence explicit.
    hybrid PORT-4a/5b/7a track. Inventory callers, recovery and setup first.
 2. **B · Conditional single recipient.** After the scoped identity and caller
    prerequisites, demonstrate one cold recipient, one deduplicated delivery and
-   recovery by a second authorized client. Require a recorded decision, known
+   recovery by a second authorized client through the public contract.
+   Reuse the local rehearsal. Require a recorded decision, known
    settlement or retained uncertainty, and explicit evidence gaps.
 3. **C · Conditional integration.** Only after B and the required checker,
    isolation and base-commit support qualify in the test environment, consider
@@ -1332,7 +1407,9 @@ result and reviewer. Keep proposals and missing evidence explicit.
 4. **D · Operate and measure.** Keep R0-1/R0-15 upgrade, restore and backout,
    [matched comparisons](#delegated-work-measures) and install qualification
    with their existing owners. PORT proceeds under its own gates. Broad W5
-   expansion requires C0, G1 and G1-C. G2 still requires five independent
+   expansion requires C0, G1 and G1-C. External execution waits for G0,
+   G1 and G1-C. Retain the R2 dependencies for G2 and freeze installation
+   and activation targets before recruiting pilots. G2 still requires five independent
    own-account teams, later repeat use, unaided upgrade and rollback/restore
    and a public-API repo-to-draft integration. G3 still requires demand.
 
@@ -1341,7 +1418,7 @@ result and reviewer. Keep proposals and missing evidence explicit.
 
 1. Run read-only setup diagnostics. From a supported client freeze the goal,
    base commit, policy, independent acceptance test and cost ceiling. Keep
-   repository-free single tasks available. Choose two explicit worker tasks and
+   repository-free single tasks available. For this test only, choose two worker tasks and
    one dependent integration task. Start both workers at that exact commit in
    separate workspaces with one writer per tree, narrowed grants and atomic
    claims. Reject prerequisite cycles. A claim alone cannot unlock integration.
@@ -1356,7 +1433,8 @@ result and reviewer. Keep proposals and missing evidence explicit.
    observations, missing inputs and verified checks. Refresh evidence for
    unchanged bytes without inventing a new revision. Limit regeneration by
    attempts and cost. Neither a declaration nor a disjoint diff proves correctness.
-4. Block on conflicting edits, failed prerequisites or missing required proof.
+4. Hold integration on unresolved edit conflicts, failed explicit prerequisites
+   or missing required proof. An inferred overlap alone cannot block checkout.
    Check the exact combined commit and tree in a separate integration workspace
    with an independent checker and sealed dependencies. Recover from a second
    authorized client, showing child receipts, current and historical evidence,
@@ -1510,8 +1588,8 @@ composite-workspace checks.
 | **Now 4** | **Exact-commit checker compatibility — E24 / R2-9.2** | Complete for omitted, null and empty Docker command fields. | [Docker API 1.52 evidence](evidence/now4-docker-api-152.md). Continue the native amd64 smoke in CI. |
 | **Next 1** | **Exercise one repo-to-draft-PR workflow locally — R2-9; repository + connector maintainers** | Completed in [PR #209](https://github.com/chester-hill-solutions/cf-opencode/pull/209) with synthetic Slack and GitHub fixtures. | Signed retry retains the original turn. One revision updates the same draft, preserves the historical check and produces a current check for the revised commit and tree. [Repository handoff](#reviewed-repository-handoff). |
 | **Next 2** | **Verify targeted Slack delivery and recovery — E17, #148, R1-4b/c/e, R0-21/22; connector + operator** | Hosted #148 and the production Slack Markdown delivery checks passed. The live Slack approval click and isolated hosted controller restart used separate runs. | Production evidence covers ordered formatted segments, the complete original reply in Work, one accounting retirement, successor progress and one above-limit notice. The restart used signed Slack fixtures and real OpenCode. [Hosted #148 verification](#hosted-148-verification) · [Hosted Slack receipt](evidence/workspace-slack-hosted-2026-12-03.md) · [E17](#slack-delivery-settlement). |
-| **Conditional** | **Complete repository handoff — E13–E16, E25, R2-9; repository + connector maintainers** | **Hosted publication remains on hold.** Continue local signed-intake, Work and Slack fixtures. Qualify explicit restore from cold Review locally. After the hold is lifted and the candidate and credentials qualify, exercise cold reviewed publication and interrupted-write recovery. | A reviewer can return after idle close, verify the restored commit and tree, request an exact check and prepare publication. Both callers preserve the remote-head fence, one draft PR, recoverable receipts and revision-specific evidence. [Handoff](#reviewed-repository-handoff). |
-| **Next 3** | **Verify portable caller and reply flows — E26, R1-4a/c/e/f/g, G1-C; API + client maintainers** | Isolated hosted qualification passed with an exact CLI link, active controller restart, expired replay cursor and one scoped Chrome approval after refreshing its questions panel. Close the retry gap when pending browser metadata outlives the server key. | Preserve the original turn, request and reply across reconnect. A recovery attempt below, at and beyond the key limit returns the original turn or an explicit recovery disposition requiring a separate choice before new work starts. [Hosted receipt](evidence/workspace-cli-work-recovery-2026-12-03.md) · [Work retry](#work-submit-recovery). |
+| **Conditional** | **Complete repository handoff — E13–E16, E25, R2-9; repository + connector maintainers** | **Hosted publication remains on hold.** Continue local signed-intake, Work and Slack fixtures. Retain the local explicit restore regression. After the hold is lifted and the candidate and credentials qualify, exercise cold reviewed publication and interrupted-write recovery. | A reviewer can return after idle close, verify the restored commit and tree, request an exact check and prepare publication. Both callers preserve the remote-head fence, one draft PR, recoverable receipts and revision-specific evidence. [Handoff](#reviewed-repository-handoff). |
+| **Next 3** | **Verify portable caller and reply flows — E26, R1-4a/c/e/f/g, G1-C; API + client maintainers** | Isolated hosted qualification passed with an exact CLI link, active controller restart, expired replay cursor and one scoped Chrome approval after refreshing its questions panel. Qualify the local replay-only fix when pending browser metadata outlives the server key. | Preserve the original turn, request and reply across reconnect. A recovery attempt below, at and beyond the key limit returns the original turn or an explicit recovery disposition requiring a separate choice before new work starts. [Hosted receipt](evidence/workspace-cli-work-recovery-2026-12-03.md) · [Work retry](#work-submit-recovery). |
 | **Next 4** | **Complete useful actions and automation — R2-9.7/9.8; workflow maintainer** | **R2-9.8b landed locally (PR #240):** durable review evidence attaches to the exact GitHub revision — commit+tree-bound record from retained checks, one updated PR comment per revision, historical evidence preserved on head change, draft/evidence outcomes independent, linked from Slack receipts and shown in Work. Remaining: Slack-native publish selection (R2-9.8a), shared turn/recovery controls (R2-9.8c), attributable approval (R2-9.8d), rule ownership/delivery extensions. Full conditional PR review needs scoped credentials and authorization; positive hosted feedback filing remains on hold with publication. | One saved-rule run and usage owner, clear blocked/skipped results, restart/redelivery conformance, attributable decisions and useful output in the team's tools. R2-9.8b local episode: signed intake → exact checks at two revisions → two revision-bound evidence comments, retry updates one record, zero extra model turns. [Automations](#agent-automations) · [Team tools](#actions-in-team-tools). |
 | **Evidence checkpoint** | **Measure actual work and choose reuse — R0-2/3/23, G0/C0; evaluation + operator** | Reuse the frozen inventory, oracles, fault controls and cost record. Declare representative tasks separately from the authored diagnostic suite. Prepare workload, resource, budget and cleanup packets before requesting a live run. | All attempts/interventions/unknowns recorded; accepted-task cost, cold/warm and recovery measurements; qualified comparison or an explicit inconclusive result. Full-matrix spend is not authorized by this plan. |
 | **Before wider rollout** | **Rehearse staged upgrade and backout — R0-1, R0-15; platform maintainer** | Exercise upgrade, restore and backout before widening access or migrating retained user state. | A rehearsal result for the Worker and image used in that rollout. |
@@ -2959,7 +3037,8 @@ verified in local Worker tests. A new live thread has yet to verify reuse.
 **December 10 follow-up (E27).** The restart test passed in isolation and
 failed in both full Worker runs on `169af5c`. Verification succeeded and the
 assertion missed the continuation. The existing live receipt still records a
-completed check-in. Restart-specific continuation remains to be verified.
+completed check-in. #346 covers restart and cancellation locally. Hosted
+restart-specific continuation remains to be verified.
 [Reproduction and limits](evidence/code-assessment-2026-12-10.md#e27--slack-workspace-access-continuation-after-restart).
 
 **Follow-on.** Some operations, including CallCaster's campaign CSV exports,
@@ -3012,9 +3091,9 @@ reload. [Publication recovery](../tests/workspace-publish.test.ts) ·
 [Work browser fixture](../scripts/smoke-work-publish.ts).
 
 **December 10 follow-up (E25).** Publication recovery already covers a
-previously selected revision. A user opening Review after idle close still
-needs a way to restore and verify the current commit before selecting a fresh
-check or publication. The local acceptance scenario starts with passive
+previously selected revision. #283 added explicit restore after idle close.
+#345 extended the local regression coverage.
+The local acceptance scenario starts with passive
 Review, then explicitly restores the bound checkout, verifies the commit
 and tree, and confirms the reviewed remote-head fence still applies.
 [Cold Review evidence](evidence/code-assessment-2026-12-10.md#e25--review-after-idle-close).
@@ -3232,8 +3311,9 @@ user explicitly re-enters the same text to retry or chooses to send new work.
 Known but unconfirmed dispatch opens the reported turn.
 
 **December 10 follow-up (E26).** The server retains at most 200 keys per
-conversation. Work's age check can still offer retry after that mapping has
-been evicted. G1-C acceptance includes a pending browser submission across
+conversation. The earlier browser age check could outlive that mapping.
+Work now uses replay-only recovery (#283). #345 checks the 199, 200 and
+201 newer-key boundaries. New work after eviction needs a separate choice. Hosted G1-C acceptance includes a pending submission across
 the key-cap boundary with the original turn still retained.
 [Admission probe](evidence/code-assessment-2026-12-10.md#e26--request-key-eviction-inside-the-retry-window).
 
@@ -4700,6 +4780,30 @@ pairing and uncertainty reporting. Specify cleanup and cost attribution.
 Require explicit spend approval and enforceable pre-call bounds before paid runs. An
 admission estimate is insufficient.
 
+For the collaboration study the unit is one whole objective, graded once
+on the integrated revision. A successful tool call or child task contributes
+no separate success. Keep the existing R0-23 matrix and diagnostic suite.
+The proposed arms below supplement them. Use a common hidden grader in
+every arm, including when the harness has no internal verification step.
+
+| Arm | Treatment |
+| --- | --- |
+| A · Single | One capable agent using ordinary OpenCode. |
+| B · Parallel | Independent workers on fixed isolated assignments with ordinary integration and no shared coordination evidence. |
+| C · Agent-led | The agent chooses delegation and sequencing within the allocation. Provide relevant messages and revision invalidation. |
+| D · Prescribed | Hold authority, harness and model constant against C. Fix the task graph and prerequisites externally. |
+
+Include isolated fixes, semantic changes without an import edge, multi-module
+integration, ambiguous specifications and sequential work. Randomize order
+and repeat clean and fault-injected pairs. Freeze sampling, tools, permissions,
+failure schedule, aggregate spend and time before admission. Record substrate
+differences as confounds. Within C compare context alone, then add messages,
+invalidation and finally an independent operational check one at a time.
+Never expose the held grader to the worker. Predeclare improvement and
+non-inferiority thresholds by workload. Keep the single-agent default for
+inconclusive results. Prefer the least restrictive qualifying mechanism and
+require matched evidence and review before enforcing a graph.
+
 **Cost per independently accepted task** equals total attributable inference,
 compute, storage and human review/intervention cost across all attempts
 divided by independently accepted tasks. Include failures, retries and
@@ -4707,6 +4811,8 @@ rejected work. Report human time separately and monetize only at an agreed
 rate. Unknown charges or missing rates leave the full cost unknown. With zero
 acceptances the ratio is undefined. Report known totals, unknowns, counts,
 acceptance rate, time to first accepted result and review effort alongside it.
+Record provider spend in USD, billing uncertainty, total currency and conversion.
+Include queue wait, repeated calls and task-level variation in the results.
 
 - Compare native OpenCode with supervised execution, isolated work with
   relevant context then dependency checks, self-report with independent
@@ -4729,6 +4835,18 @@ acceptance rate, time to first accepted result and review effort alongside it.
 - The proposed ≥80% acceptance and under-five-minute first delegation targets
   are **unapproved**. Keep SL-A first-token timing distinct from health and
   install time. Freeze G2 installation and activation targets before recruitment.
+
+**Why test the alternatives.** The [varied Ingress study](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/checkout-varied-results.md)
+compared checkout grants. Correct missions were 3/9 under current rules,
+1/9 with block grants and 2/9 with graph grants. Native turns were 36, 40
+and 73. Provider-reported totals were USD 0.6233, 0.7223 and 0.9465,
+excluding infrastructure and labour. Keep the [initial pilot](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/checkout-native-results.md)
+separate. Neither compares orchestration strategies. In the scripted replay
+above, invalidation plus regeneration reduced published wrong results from
+14/108 to 0/108. Six current-rule regenerations produced identical bytes
+and six graph refusals remained. The [Ingress recovery exercise](https://github.com/chester-hill-solutions/ingress/blob/301aaa5d5b176dbe8b1fb4c844d8d22f18d79b54/docs/mission-recovery-results.md)
+passed 42 checks across 11 container starts. Neither exercise establishes
+live-model repair costs or Aboiteau's hosted reliability.
 
 **Alerting floor.** `turn.failed`, `turn.timedout`, `checkpoint.failed`,
 `snapshot.failed`, `capacity.rejected`, budget high-water, and paused settlement
@@ -4874,21 +4992,41 @@ nor a channel identity can authorize an effect. Require eligible execution host,
 inference endpoint and network path before scoring. Stale required evidence
 blocks placement. Observation alone cannot enforce a route.
 
+**Candidate collaboration contract.** Reuse the [branch connector](../integrations/harness/README.md)
+and its five operations. Extend [startupBrief](../runtime/opencode/startup/brief.ts)
+with bounded assignment, revisions, blockers, current grants, recovery,
+remaining allocation, slot and cost facts. Label unknown and stale facts.
+Keep supervisor and operator tokens out of workers. Prefer scoped Code Mode
+compositions for status, inspection, handoff, evidence, review, waiting
+and escalation. Keep mutation identities and receipts at the trusted
+boundary. Limit delegation depth, fan-out, retries and turns.
+
+Reuse the [mailbox](../src/objective-mailbox.ts) and [evidence kernel](../src/objective-evidence.ts)
+for a durable objective record of members, intentions, handoffs, immutable
+artifacts and their exact input revisions. Deliver only relevant notifications.
+Use Ingress as the reference for context and revision semantics. Aboiteau
+retains admission, execution and accounting. Do not add a shared writable tree, team transcript or
+second execution queue. Recovery of a workspace does not imply process restoration.
+
+The brief proposes P0 for WP-00–04, WP-07 and WP-08, P1 for WP-05–06
+and WP-09–11 (WP-10 conditional), and P2 for WP-12. These labels carry
+no sequencing authority. Follow [the current sequence](#delegated-work-review).
+
 | Review reference | Existing owner and scope | Disposition and acceptance |
 | --- | --- | --- |
-| WP-00 · COMP-001, COMP-002, COMP-003, COMP-011 | Engineering Manager, Runtime and independent QA · W0, R0-1/2/3/15/23, G0/G1/G1-C | Reconcile the source and serving inventory, reproduce E25–E27 and freeze the [measurement protocol](#delegated-work-measures). Keep exact-artifact release qualification separate. |
-| WP-01 · COMP-005, COMP-012 | Control Plane and Product/UX · R1-4a/f, R2-9.7 | Inventory the existing work order first. Compare manual, scheduled, webhook, branch and delegated requests for equivalent scope, goal, trigger, completion criteria, recovery and applied settings. Preserve the signed-off caller contract and simple task path. |
-| WP-02 · COMP-008 | Control Plane and Ingress · R1-4b/e/f, R1-5/6/8 | Direct scoped messages only in the proposed test. Persist delivery ID before wake. Limit size, expiry, depth, queue, rate, fan-out and cumulative spend. Refuse cross-scope or revoked senders. An alias grants no access. |
-| WP-03 and WP-03B · COMP-006, COMP-008, COMP-012, COMP-014 | Control Plane, Product, Ingress and Assurance · R1-4, R2-9 | Separate prerequisites from publication dependencies. Exercise causal invalidation and revalidation in the [three-task case](#delegated-work-exercise). The four-task stress case and 32-task, four-worker, depth-two defaults remain proposals. Existing grants permit at most eight pinned slots on qualified deployments. |
-| WP-04 · COMP-004, COMP-007, COMP-014 | Security, Control Plane and BranchWeave reviewer · R1-7a/7, R1-5/6/8/9 | Qualify the fixed-model broker and settlement crash windows first. Consider a second operation only for exact reviewed publication. Keep credentials outside repository execution on qualified paths. Reject generic authenticated forwarding. |
-| WP-05 · COMP-013 | Product, Security and Ecosystem · R2-9.7/9.8 | After WP-01/04, consider a restrictive manifest and reviewed skills. Pin source and digests, show a side-effect-free preview and reject weakened checks. Neither filename nor new trigger is approved. |
-| WP-06 | Runtime and Assurance · R0-15, PORT, R2-9 | Defer forks until demand, WP-08 and supported recovery. Only settled verified checkpoints, new workspace and budget identities, fresh authority and no inherited grants, credentials or live handles. |
-| WP-07 · COMP-010 | Product, Ecosystem and Runtime · R2-2/3/4, PORT-G, G2 | Inventory gaps in existing diagnostics. Separate passive checks from resource creation. Qualify interrupted setup, first task, recovery, rollback, cleanup and independent operation on each supported host. |
-| WP-08 · COMP-009 | Assurance and independent QA · R2-9.2, R0-15, G0/G1-C | Extend the existing checker and redacted receipt with parentage, configuration, authority, usage, coverage and publication evidence. Verify freshness and authenticity separately on another host. Reject a changed tree, checker or cache. Retain failed newer checks. |
-| WP-09 · COMP-007 | Runtime, Stow and Security · PORT-4a/5b/7a, PORT-G | Hybrid qualification remains current. Use one session and one writer, lazy native execution and durable effect receipts. Broader placement needs evidence. Never migrate a live generation or fall back across a denial. |
-| WP-10 | Runtime, Stow and Assurance · R2-9.2, R0-3/23 | Measure duplication first. After WP-08 consider scoped immutable caches keyed by trust, runtime, platform, lockfile, policy and digest. Test corruption, pin retention and isolation. No cross-tenant sharing. |
-| WP-11 | Ecosystem, Product and Assurance · R2-9.7b/9.8 | After WP-01/04/08 and demand, deduplicate authorized review events against the current head. Cap revisions and cost, preserve human approval and expose stop controls. No automatic publication. |
-| WP-12 | Ecosystem · R1-4e/f/g, R2-10, G1-C | Qualify existing clients first. Consider one requested public-API adapter after conformance, license and maintenance review. Prefer upstream contracts. Keep additional platforms demand-gated. |
+| WP-00 · COMP-001, COMP-002, COMP-003, COMP-011 | Engineering Manager, Runtime and independent QA · W0, R0-1/2/3/15/23, G0/G1/G1-C | Refresh the [source and serving inventory](#delegated-work-review), retain E25–E27 regressions, prepare [Q1–Q4 receipts](#qualification-baselines) and freeze the [measurement protocol](#delegated-work-measures). Keep exact-artifact release qualification separate. |
+| WP-01 · COMP-005, COMP-012 | Control Plane and Product/UX · R1-4a/f, R2-9.7 | Reuse the existing work order and version the objective, assignment, criteria and authority. Compare manual, scheduled, webhook, branch and delegated requests for equivalent scope, goal, trigger, completion criteria, recovery and applied settings. Preserve the signed-off caller contract and simple task path. |
+| WP-02 · COMP-008 | Control Plane and Ingress · R1-4b/e/f, R1-5/6/8 | Keep the first handoff direct and scoped. Extend the existing mailbox with typed intentions and references only after the single-recipient check. Persist delivery ID before wake. Limit size, expiry, depth, queue, rate, fan-out and cumulative spend. Refuse cross-scope or revoked senders. An alias grants no access. |
+| WP-03 and WP-03B · COMP-006, COMP-008, COMP-012, COMP-014 | Control Plane, Product, Ingress and Assurance · R1-4, R2-9 | Extend existing objective claims and recovery with scoped membership. Separate authorized prerequisites from publication dependencies. Inferred edges stay advisory. Exercise causal invalidation and revalidation in the [three-task case](#delegated-work-exercise). The four-task stress case and 32-task, four-worker, depth-two defaults remain proposals. Existing grants permit at most eight pinned slots on qualified deployments. |
+| WP-04 · COMP-004, COMP-007, COMP-014 | Security, Control Plane and BranchWeave reviewer · R1-7a/7, R1-5/6/8/9 | Map BranchWeave attenuation and placement cases to existing controls. Qualify the fixed-model broker and settlement crash windows on the exact native and hosted artifacts first. Consider a second operation only for exact reviewed publication. Keep credentials outside repository execution on qualified paths. Reject generic authenticated forwarding. |
+| WP-05 · COMP-013 | Product, Security and Ecosystem · R2-9.7/9.8 | After WP-01/04, consider a restrictive manifest and reviewed skills. Pin portable role profiles and digests, discover actual tools, show a side-effect-free preview and reject weakened checks. Skills confer no authority. Neither filename nor new trigger is approved. |
+| WP-06 | Runtime and Assurance · R0-15, PORT, R2-9 | Defer forks until demand, WP-08 and supported recovery. Only settled, verified workspace and session pairs, new workspace and budget identities, fresh authority and no inherited grants, credentials or live handles. |
+| WP-07 · COMP-010 | Product, Ecosystem and Runtime · R2-2/3/4, PORT-G, G2 | Build guided own-account setup on the existing diagnostics and connector doctor. Measure the unaided path through installation and upgrade. Separate passive checks from resource creation. Qualify interrupted setup, first task, recovery, rollback, cleanup and independent operation on each supported host. |
+| WP-08 · COMP-009 | Assurance and independent QA · R2-9.2, R0-15, G0/G1-C | Bind the existing checker and portable redacted receipt to the exact integrated revision. Separate historical and current evidence. Include parentage, configuration, authority, coverage, costs and publication evidence. Verify freshness and authenticity separately on another host. Reject a changed tree, checker or cache. Retain failed newer checks. |
+| WP-09 · COMP-007 | Runtime, Stow and Security · PORT-4a/5b/7a, PORT-G | Test [bounded Code Mode](design/codemode-durability.md) waits with deduplicated wakes and resume reconciliation. Require quiescence and durable proof before releasing compute. Preserve one session, one Stow writer, lazy native execution, effect receipts and Cloudflare support. Broader placement needs evidence. Never migrate a live generation or fall back across a denial. |
+| WP-10 | Runtime, Stow and Assurance · R2-9.2, R0-3/23 | Measure setup cost, duplication and verified reuse first. After WP-08 consider scoped immutable caches keyed by trust, runtime, platform, lockfile, policy and digest. Test corruption, pin retention and isolation. No cross-tenant sharing. |
+| WP-11 | Ecosystem, Product and Assurance · R2-9.7b/9.8 | After WP-01/04/08 and demand, deduplicate authorized review events against the current head. Cap revisions and cost, preserve human approval and expose stop controls. Deduplicate [attributable, sanitized feedback](runbooks/harness-feedback.md) for human triage. No autonomous harness changes. No automatic publication. |
+| WP-12 | Ecosystem · R1-4e/f/g, R2-10, G1-C | Qualify existing Codex, OpenCode and MCP clients first. Keep Claude integration experimental. Consider one requested public-API adapter after conformance, license and maintenance review. Prefer upstream contracts. Keep additional platforms demand-gated. |
 
 **Component decisions still open (COMP-006, COMP-007, COMP-014).**
 Review with source maintainers before adopting dependencies.
@@ -4995,6 +5133,11 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (Chief of Staff brief)** — reconciled [the #344 mapping](#integrated-review-map)
+  with the #377 baseline and #380, the single-agent hypothesis, four proposed
+  qualification packets and [matched comparisons](#delegated-work-measures).
+  No gate, locked decision, approval or release status changed.
 
 - **2026-12-12 (integrated review)** — mapped proposed collaboration,
   authority, setup and verification work to [existing owners](#integrated-review-map).

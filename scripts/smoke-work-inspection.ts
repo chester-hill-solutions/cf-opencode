@@ -2,18 +2,18 @@ import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { chromium, type Page, type Route } from "playwright"
 
-// Disposable browser conformance fixture for Now 2 / #142 (Slot 2).
 // Run after `bun run build:ui`. Real Chromium + real built Work bundle;
 // all API traffic is intercepted and answered synthetically in-process.
-// No network, no deployment, no real credentials: the bearer is a synthetic
-// fixture token and every response below is canned. This proves the browser
+// The browser session, CSRF token and responses are synthetic. This proves the browser
 // half (exact scoped choices, reconnect survival, stale-answer surfacing);
 // grant audit/auto-apply/expiry enforcement is Worker-level evidence in
 // test/repository-inspection.test.ts. Hosted full-stack proof remains G1-C.
 
 const publicDirectory = resolve(import.meta.dir, "../public")
 const origin = "https://workspace-inspection.invalid"
-const token = "synthetic-inspection-fixture-token"
+const agent = { tenantID: "local", agentID: "default", name: "Cove", personal: true, slack: false }
+const key = "tenant:local:agent:default:work-123e4567-e89b-42d3-a456-426614174000"
+const base = "/api/conversations/" + encodeURIComponent(key)
 const turnID = "turn_inspection_fixture"
 const questionID = "per_inspection_fixture"
 
@@ -35,7 +35,7 @@ function runningWork(pendingApprovals: number) {
     attention: pendingApprovals > 0 ? "approval" : null,
     pendingApprovals,
     turns: [{
-      id: turnID, state: "running", acceptedAt: "2026-12-07",
+      id: turnID, sessionID: "ses_inspection_fixture", state: "running", acceptedAt: "2026-12-07",
       accounting: { state: "held" },
       cancellation: { requested: false, observedStop: false, settled: false },
       queuePosition: null,
@@ -46,7 +46,6 @@ function runningWork(pendingApprovals: number) {
 function fixture(answerStatus: number, answerJson: object | undefined) {
   const answers: AnswerCall[] = []
   let answered = false
-  let seenConversation = ""
   function interaction(route: Route, path: string): boolean {
     const answer = /\/questions\/([^/]+)$/.exec(path)?.[1]
     if (answer && route.request().method() === "POST") {
@@ -70,17 +69,29 @@ function fixture(answerStatus: number, answerJson: object | undefined) {
   }
 
   function authenticate(route: Route, path: string) {
-    if (route.request().headers()["authorization"] !== `Bearer ${token}`) {
-      return route.fulfill({ status: 401, json: { error: "unauthorized" } })
+    const headers = route.request().headers()
+    assert(!headers.authorization)
+    if (path === "/api/session") return route.fulfill({ json: {
+      user: { id: "user", email: "fixture@example.invalid" }, session: { id: "browser" },
+      csrfToken: "csrf", agents: [agent], binding: agent, agentScope: "agent-scope",
+    } })
+    assert.equal(headers["x-aboiteau-session-id"], "browser")
+    assert.equal(headers["x-aboiteau-agent-scope"], "agent-scope")
+    if (route.request().method() !== "GET") {
+      assert.equal(headers["x-csrf-token"], "csrf")
+      assert.equal(path, base + "/questions/" + questionID)
     }
     if (path === "/api/usage") return route.fulfill({ json: overview })
-    const scoped = /^\/api\/conversations\/([^/]+)\//.exec(path)?.[1]
-    if (scoped) seenConversation = decodeURIComponent(scoped)
-    if (path === "/api/conversations") {
-      return route.fulfill({
-        json: { conversations: seenConversation ? [{ key: seenConversation, lastSeenAt: 1 }] : [] },
-      })
-    }
+    if (path === "/api/work-run-transfers/results") return route.fulfill({ json: { results: [] } })
+    if (path === "/api/conversations") return route.fulfill({ json: { conversations: [{ key, lastSeenAt: 1 }] } })
+    return workRoute(route, path)
+  }
+
+  function workRoute(route: Route, path: string) {
+    assert(path.startsWith(base + "/"))
+    if (path.endsWith("/events")) return route.fulfill({ status: 204 })
+    if (path.endsWith("/reply")) return route.fulfill({ json: { available: false, replay: "none", reply: "" } })
+    if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: runningWork(1).turns[0] } })
     if (path.endsWith("/turns")) return route.fulfill({ json: runningWork(answered ? 0 : 1) })
     if (interaction(route, path)) return
     return route.fulfill({ status: 404, json: { error: "fixture endpoint unavailable" } })
@@ -92,13 +103,7 @@ function fixture(answerStatus: number, answerJson: object | undefined) {
     const path = url.pathname === "/workspace/" ? "/workspace/index.html" : url.pathname
     return route.fulfill({ path: resolve(publicDirectory, "." + path) })
   }
-  return { answers, intercept, conversation: () => seenConversation }
-}
-
-async function connect(page: Page) {
-  await page.getByLabel("Deployment API token (required)").fill(token)
-  await page.getByRole("button", { name: "Connect workspace", exact: true }).click()
-  await page.getByRole("button", { name: "New conversation", exact: true }).click()
+  return { answers, intercept }
 }
 
 interface Scenario {
@@ -117,8 +122,7 @@ async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { 
     page.setDefaultTimeout(5000)
     const f = fixture(answerStatus, answerJson)
     await page.route("**/*", f.intercept)
-    await page.goto(`${origin}/workspace/`)
-    await connect(page)
+    await page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
     await check(page, f)
     assert.deepEqual(errors, [], "Unexpected exceptions in the Work page.")
     console.log(`PASS ${name}`)
@@ -138,19 +142,6 @@ async function exactChoicesSurviveReconnect(page: Page, f: ReturnType<typeof fix
 
   // Reconnect: full reload must re-present the same pending request choices.
   await page.reload()
-  await page.waitForTimeout(1500)
-  if (process.env.SMOKE_DEBUG) console.log("AFTER-RELOAD-TEXT:", (await page.locator("body").innerText()).slice(0, 1200))
-  assert(f.conversation(), "fixture saw no conversation key")
-  if (process.env.SMOKE_DEBUG) {
-    const row = await page.locator("body").evaluate((body, key) => {
-      const el = [...body.querySelectorAll("*")].find((n) => n.childNodes.length && [...n.childNodes].some((c) => c.nodeType === 3 && c.textContent?.trim() === key))
-      return el?.parentElement?.parentElement?.outerHTML?.slice(0, 1500) ?? "ROW-NOT-FOUND"
-    }, f.conversation())
-    console.log("ROW-HTML:", row)
-  }
-  await page.locator("button, a", { hasText: "Open" }).last().click()
-  await page.waitForTimeout(1500)
-  if (process.env.SMOKE_DEBUG) console.log("AFTER-REOPEN-TEXT:", (await page.locator("body").innerText()).slice(0, 2000))
   await card(page).waitFor()
   const afterReload = await page.locator("label.question-option").allTextContents()
   assert.deepEqual(afterReload.map((t) => t.trim()), ["Allow once", "Allow repository inspection", "Reject"])
@@ -158,7 +149,7 @@ async function exactChoicesSurviveReconnect(page: Page, f: ReturnType<typeof fix
 
   await choice(page, "Allow repository inspection").locator("input").check()
   await page.getByRole("button", { name: "Send decision", exact: true }).click()
-  await page.getByText(/Answer sent\./).waitFor()
+  await page.getByText(/Repository inspection allowed for this turn/).waitFor()
   assert.equal(f.answers.length, 1)
   assert.equal(f.answers[0]?.questionID, questionID)
   assert.deepEqual(f.answers[0]?.body, { decision: "allow_repository_inspection", turnID })

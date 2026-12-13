@@ -9,7 +9,7 @@ import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, 
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"
-import { WorkQuestions } from "./work-questions"
+import { questionTurn, WorkQuestions } from "./work-questions"
 import { WorkReview } from "./work-review"
 import { WorkTurns, type WorkTurnSelection } from "./work-turns"
 import { WorkAutomation } from "./work-automation"
@@ -235,28 +235,23 @@ interface WorkPanelProps {
   onClose(): void
 }
 
-function questionSession(work: ConversationTurnList): string | undefined {
-  if (work.slackConnected) return undefined
-  if (work.phase === "running" || work.phase === "settling") return work.sessionID ?? undefined
-  return undefined
-}
-
 interface WorkAttentionProps {
+  stale: boolean
   work: ConversationTurnList
   token: string
   conversation: string
   refresh(): void
 }
 
-function WorkAttention({ work, token, conversation, refresh }: WorkAttentionProps) {
+function WorkAttention({ work, token, conversation, refresh, stale }: WorkAttentionProps) {
   const [notice, setNotice] = useState("")
-  const session = questionSession(work)
+  const turn = questionTurn(work)
   return (
     <>
       {notice && <p className="connection-note work-answer-notice" role="status">{notice}</p>}
-      {session && (
-        <WorkQuestions key={`${session}:${work.activeTurnID ?? ""}`} token={token} conversation={conversation}
-          turnID={work.activeTurnID} onNotice={setNotice} onRefresh={refresh} />
+      {turn && (
+        <WorkQuestions key={turn.key} token={token} conversation={conversation}
+          turnID={turn.id} onNotice={setNotice} onRefresh={refresh} stale={stale} />
       )}
     </>
   )
@@ -374,7 +369,7 @@ export function WorkPanel({
       <p className="conversation-key">{conversation}</p>
 
       {/* Anything waiting on the user comes before anything they can start. */}
-      <WorkAttentionSection work={work} token={token} conversation={conversation} refresh={refresh} />
+      <WorkAttentionSection work={work} stale={Boolean(error)} token={token} conversation={conversation} refresh={refresh} />
 
       <FreshWorkRepository work={work} submission={submission} setup={setup} />
       <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
