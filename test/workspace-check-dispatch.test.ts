@@ -517,7 +517,9 @@ describe("trusted workspace check dispatch", () => {
     expect(result.headers.get("content-disposition")).toBe(`attachment; filename="aboiteau-${selection.commit.slice(0, 12)}.patch"`)
     expect(result.headers.get("cache-control")).toBe("no-store")
     const { bindingID: _bindingID, ...revision } = selection
-    expect(parseWorkspacePatch(new Uint8Array(await result.arrayBuffer()))).toEqual({ revision, diff: payload })
+    const bytes = new Uint8Array(await result.arrayBuffer())
+    expect(parseWorkspacePatch(bytes)).toEqual({ revision, diff: payload })
+    expect(() => parseWorkspacePatch(bytes.slice(0, -1))).toThrow("byte count")
     expect((await SELF.fetch(query({ tree: "e".repeat(40) }), { headers: auth })).status).toBe(409)
 
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {

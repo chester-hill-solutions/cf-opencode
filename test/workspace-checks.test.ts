@@ -340,6 +340,25 @@ describe("immutable workspace check exports", () => {
     })
   })
 
+  it("rejects an ordinary review if the binding changes during the head read", async () => {
+    const key = "review-binding-moved"
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const { snapshot, store, request } = await fixture(instance, state)
+      expect((await create(instance, request)).status).toBe(201)
+      instance.transport = () => ({ async fetch() {
+        const workspaceRepository = { ...snapshot.workspaceRepository, bindingID: crypto.randomUUID() }
+        await state.storage.put("state", { ...await store.get(), workspaceRepository })
+        return Response.json({ ...snapshot, objects: undefined })
+      } })
+    })
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, {
+      headers: API,
+    })
+    expect(response.status).toBe(409)
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(await response.json()).toEqual({ error: "The workspace binding changed. Refresh Review to read the current evidence." })
+  })
+
   it("keeps cold Review passive and restores the selected binding only on explicit action", async () => {
     const key = "checks-review-restore"
     const url = `https://harness.test/api/conversations/${key}/workspace/review/restore`

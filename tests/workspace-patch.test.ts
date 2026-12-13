@@ -64,6 +64,20 @@ function savePatch(diff: Uint8Array, revision: { base: string; commit: string; t
   return patch
 }
 
+it("rejects truncated and extended patches even at line boundaries, preserving v1 binary exports", () => {
+  const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
+  const diff = Uint8Array.of(0xff, 10, 0, 10)
+  const encode = (size?: number) => new TextEncoder().encode(workspacePatchHeader(repository, revision, size))
+  const header = encode(diff.byteLength)
+  const read = (bytes: number[]) => parseWorkspacePatch(new Uint8Array(bytes), repository).diff
+  expect(read([...header, ...diff])).toEqual(diff)
+  expect(read([...encode(), ...diff])).toEqual(diff)
+  expect(read([...encode(0)])).toHaveLength(0)
+  expect(() => read([...header])).toThrow("byte count")
+  expect(() => read([...header, ...diff.subarray(0, 2)])).toThrow("byte count")
+  expect(() => read([...header, ...diff, 10])).toThrow("byte count")
+})
+
 it("exports committed bytes and reproduces the exact reviewed tree in an independent clean clone", async () => {
   const { workspace, checkout, workspaceRepository, base } = fixture()
   const revision = { base, ...commitChanges(workspace) }
