@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import type { ConversationState } from "../src/state"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
@@ -12,7 +13,7 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
 
 interface Message {
   id: string
-  type: "user" | "assistant"
+  type: "user" | "assistant" | "model-switched"
   content?: Array<{ type: string; text: string }>
   time?: { created?: number; completed?: number }
   finish?: string
@@ -64,7 +65,7 @@ function runtimeResponse(
   input: Request | string | URL,
 ): Response | undefined {
   if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-  if (url.pathname === "/api/session") return json({ data: { id: "ses_retry" } })
+  if (url.pathname === "/api/session" || url.pathname === "/api/session/ses_retry") return json({ data: { id: "ses_retry" } })
   if (url.pathname === "/api/session/ses_retry/model") return new Response(null, { status: 204 })
   if (url.pathname === "/api/session/ses_retry/prompt") {
     options.counters.prompts++
@@ -213,4 +214,65 @@ describe("turn retries", () => {
     expect(result.current.turnRetry).toBeUndefined()
     expect(result.current.turns?.[0]).toMatchObject({ state: "failed" })
   })
+})
+
+// Pair with scripts/smoke-turn-loss.sh. A cold image can recover the exact
+// baseline without retaining any proof of a later in-flight request.
+it.each(["acknowledged", "ambiguous"])("retains the %s dispatch across a lost turn and cold replay", async disposition => {
+  const stub = await prepare("C1:lost-turn-" + disposition)
+  const settings = env.SETTINGS.getByName("global")
+  const messages: Message[] = [{ id: "before", type: "model-switched" }]
+  const counters = { prompts: 0 }
+  const request = () => new Request("https://conversation/message", {
+    method: "POST", body: JSON.stringify({ text: "stage-one-loss", idempotencyKey: "lost" }),
+  })
+  const before = await runInDurableObject(stub, async (instance, runtime) => {
+    const transport = fakeContainer({ beforePrompt: messages, afterPrompt: () => messages, counters })
+    instance.transport = port => ({
+      async fetch(input) {
+        const response = await transport(port).fetch(input)
+        if (disposition === "ambiguous" && input instanceof Request && input.url.endsWith("/prompt")) {
+          throw new Error("lost reply after native acceptance")
+        }
+        return response
+      },
+    })
+    const first = await instance.fetch(request())
+    const { turn } = await first.json() as { turn: { id: string; state: string } }
+    const saved = await runtime.storage.get<ConversationState>("state")
+    return { status: first.status, turn, hold: saved?.budgetReservation, owner: runtime.id.toString() }
+  })
+  expect(before.status).toBe(disposition === "ambiguous" ? 502 : 200)
+  expect(before.turn.state).toBe(disposition === "ambiguous" ? "unknown" : "running")
+  expect(before.hold).toMatchObject({ dispatched: true })
+  expect(counters.prompts).toBe(1)
+
+  await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+  await expect(runInDurableObject(settings, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+  const cold = env.CONVERSATION.getByName("C1:lost-turn-" + disposition)
+  const observed = await runInDurableObject(cold, async (instance, runtime) => {
+    let reads = 0
+    const transport = fakeContainer({ beforePrompt: messages, afterPrompt: () => messages, counters })
+    instance.transport = port => ({
+      async fetch(input) {
+        if (input instanceof Request && input.url.endsWith("/context")) reads++
+        return transport(port).fetch(input)
+      },
+    })
+    const replay = await instance.fetch(request())
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    const saved = await runtime.storage.get<ConversationState>("state")
+    return { reads, replay: await replay.json(), hold: saved?.budgetReservation, retry: saved?.turnRetry, queue: saved?.queue }
+  })
+  expect(observed.replay).toMatchObject({
+    replayed: true, turn: { id: before.turn.id, state: before.turn.state, accounting: { state: "held" } },
+  })
+  expect(observed.reads).toBeGreaterThan(0)
+  expect(observed.hold).toEqual(before.hold)
+  expect(observed.retry).toBeUndefined()
+  expect(observed.queue ?? []).toEqual([])
+  expect(counters.prompts).toBe(1)
+  const query = new URLSearchParams({ conversationID: before.owner, reservationID: before.hold?.reservationID ?? "" })
+  const ledger = await env.SETTINGS.getByName("global").fetch("https://settings/usage/cutover?" + query)
+  expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID: before.hold?.reservationID }] })
 })

@@ -196,6 +196,17 @@ describe("provider egress proxy", () => {
     expect(spy.counts()).toEqual({ credentialCalls: 0, fetchCalls: 0 })
   })
 
+  test("a grant expiring during credential lookup cannot reach the provider", async () => {
+    const { scope, token } = await grant()
+    let now = scope.expiresAt - 1
+    const spy = ports({
+      now: () => now,
+      credential: async () => { now = scope.expiresAt; return UPSTREAM_KEY },
+    })
+    expect((await proxyProviderRequest(incoming(token), scope, spy.value)).status).toBe(403)
+    expect(spy.counts().fetchCalls).toBe(0)
+  })
+
   test("does not follow redirects or reflect upstream error bodies and headers", async () => {
     const { scope, token } = await grant()
     let redirects = 0

@@ -1,5 +1,28 @@
 const MARKER = "R1_7A_UPSTREAM_"
 const MAX_FILE_BYTES = 8 * 1024 * 1024
+const MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+/** Some Bun cache files exceed the one-read bound. Keep enough overlap to
+ * detect a marker split across chunks, and fail closed on a short read. */
+export function largeFileExposure(size: number, read: (chunk: Buffer) => number) {
+  if (size > MAX_SCAN_BYTES) throw new Error("Scan limit exceeded")
+  const buffer = Buffer.alloc(MAX_FILE_BYTES)
+  const overlap = MARKER.length - 1
+  let offset = 0
+  let tail = 0
+  let exposed = false
+  while (offset < size) {
+    const count = read(buffer.subarray(tail, tail + size - offset))
+    if (count <= 0 || count > size - offset) throw new Error("Incomplete scan")
+    const data = buffer.subarray(0, tail + count)
+    exposed ||= data.includes(MARKER)
+    tail = Math.min(overlap, data.length)
+    data.copy(buffer, 0, data.length - tail)
+    offset += count
+  }
+  if (read(buffer.subarray(0, 1)) !== 0) throw new Error("Changed during scan")
+  return exposed
+}
 
 function errno(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
@@ -11,6 +34,7 @@ export interface StateScanIO {
   entries(path: string): string[]
   inspect(path: string): { kind: "directory" | "file" | "other"; size: number }
   read(path: string): Uint8Array
+  largeFileExposure?(path: string, size: number): boolean
 }
 
 export interface StateScanResult {
@@ -20,9 +44,16 @@ export interface StateScanResult {
   files: string[]
 }
 
+function scanContent(io: StateScanIO, path: string, size: number) {
+  if (size <= MAX_FILE_BYTES) return Buffer.from(io.read(path)).includes(MARKER)
+  if (!io.largeFileExposure) throw new Error("Bounded scanner unavailable")
+  return io.largeFileExposure(path, size)
+}
+
 /** Walk every readable state entry; any unresolved failure makes the scan incomplete. */
 export function scanStateFiles(root: string, io: StateScanIO): StateScanResult {
   const result: StateScanResult = { exposed: false, complete: true, filesRead: 0, files: [] }
+  let scanned = 0
   const visit = (path: string, isRoot = false): void => {
     let entries: string[]
     try {
@@ -48,15 +79,16 @@ export function scanStateFiles(root: string, io: StateScanIO): StateScanResult {
         result.complete = false
         continue
       }
-      if (inspected.size > MAX_FILE_BYTES) {
+      scanned += inspected.size
+      if (scanned > MAX_SCAN_BYTES) {
         result.complete = false
         continue
       }
       try {
-        const content = io.read(child)
+        const exposed = scanContent(io, child, inspected.size)
         result.filesRead++
         result.files.push(child)
-        if (Buffer.from(content).includes(MARKER)) result.exposed = true
+        if (exposed) result.exposed = true
       } catch (error) {
         if (errno(error) !== "ENOENT") result.complete = false
       }

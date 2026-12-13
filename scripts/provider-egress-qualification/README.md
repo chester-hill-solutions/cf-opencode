@@ -69,3 +69,36 @@ container probe into ignored `.wrangler/provider-egress-preflight` output.
 `bun scripts/provider-egress-qualification/preflight.ts` generates types and
 runs Wrangler's local dry-run bundler with an all-zero account id. It does not
 create resources or deploy anything.
+
+## Local Docker check on the candidate image
+
+CI runs `bash scripts/smoke-provider-boundary.sh` against the exact Linux image
+ID built by the control smoke. To repeat locally, install the pinned
+`runtime/opencode` dependencies and point `AGENT_IMAGE` at a local Docker
+image ID. The script uses no published ports or host mounts. Both containers
+share one network namespace with only loopback. The trusted sidecar generates
+the synthetic upstream key and handles only the fixed provider path. Only the
+scoped token enters the guest's provider config.
+
+The native control service must accept broker version v1, then the pinned
+SDK must return one terminal answer from the synthetic provider. The UID 1001
+probe checks readable state including large cache files, environment and
+same-UID process arguments, a repository Bun test, JSON and streamed calls,
+invalid request rejection, direct HTTP/HTTPS/TCP denial and refusal of the
+scoped token at control routes. A fourth authenticated request simulates a
+provider outage. It must return only a generic error. An account checkpoint
+must include the scoped grant and exclude the upstream marker.
+
+The local ARM64 run against `b14fc399548dd5b7db351c66a5646d1ab9c450c4`,
+Docker ID `sha256:fe49c2f458d398c06b040cf9c54b6d30dece066306a0c934752c1b2d5f48fe9d`,
+covered 877 state files and three same-UID environments. This ID identifies
+the local image, with the test broker built separately. CI prints its own
+candidate image ID.
+
+Docker supplies the network restriction. This check cannot qualify a hosted
+interceptor, provider billing, repository import, Git or package credentials,
+cross-tenant storage, or hostile plugins. It leaves the local OpenCode control
+socket and its self-approval risks inside the guest trust boundary. The
+short-lived token is readable and spendable by the guest. Ordinary Work and
+Slack still use trusted credential placement. Keep isolated agent mode off
+until the exact hosted pair is qualified separately.
