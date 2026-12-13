@@ -12,6 +12,7 @@ export const brokerPath = "/internal/provider-broker"
 export const brokerModel = PROVIDER_PROXY_ID + "/" + channelModel
 export const jobPrefix = "provider-job:"
 const maxCalls = 8
+type Admission = "check" | "consume" | "recheck"
 type Broker = { scope: ProviderProxyScope; token: string; revision: number }
 type Job = {
   record: ProviderRecord; grant: ProviderGrant; execution: string; broker?: Broker
@@ -60,25 +61,35 @@ async function allowed(env: Env, job: Job) {
  * independent counter cannot be overwritten by concurrent alarm snapshots. */
 export async function brokerAdmission(request: Request, ctx: DurableObjectState, env: Env) {
   const denied = () => new Response(null, { status: 403 })
-  const [{ key, consume }, job] = await Promise.all([
-    request.json<{ key: string; consume: boolean }>(), ctx.storage.get<Job>("provider-job"),
+  const [{ key, admission }, job] = await Promise.all([
+    request.json<{ key: string; admission: Admission }>(), ctx.storage.get<Job>("provider-job"),
   ])
   if (!matchingJob(job, key, ctx.id.name) || !await allowed(env, job)) return denied()
   const [count, current, cancelled] = await Promise.all([
     ctx.storage.get<number>("broker-calls"), ctx.storage.get<Job>("provider-job"), ctx.storage.get("cancel"),
   ])
   const calls = count ?? 0
-  if (!current || !active(current, key) || cancelled || calls >= maxCalls) return denied()
-  if (consume) await ctx.storage.put("broker-calls", calls + 1)
+  if (!current || !active(current, key) || cancelled) return denied()
+  // The final authority check follows consumption. The eighth admitted
+  // call must still pass this check, while a ninth cannot acquire a slot.
+  if (!validCount(calls, admission)) return denied()
+  if (admission === "consume") await ctx.storage.put("broker-calls", calls + 1)
   return Response.json(job.broker, { headers: { "cache-control": "no-store" } })
 }
 
+function validCount(calls: number, admission: Admission) {
+  if (!Number.isSafeInteger(calls) || calls < 0) return false
+  if (admission === "recheck") return calls > 0 && calls <= maxCalls
+  return (admission === "check" || admission === "consume") && calls < maxCalls
+}
+
 type Access = Broker & { agent: AgentRef }
-export async function brokerAccess(env: Partial<Pick<Env, "SETTINGS">> & BrokerEnv, key: string, consume = false): Promise<Access> {
+export async function brokerAccess(env: Partial<Pick<Env, "SETTINGS">> & BrokerEnv, key: string, admission: Admission = "check"): Promise<Access> {
   if (!env.SETTINGS || !brokerEnabled(env) || env.CONTAINER_URL) throw unavailable()
   const { agent, id } = brokerIdentity(key)
+  // Older job objects read the consume flag. Never let a rolling update skip counting a request.
   const response = await env.SETTINGS.getByName(jobPrefix + id).fetch("https://settings" + brokerPath,
-    { method: "POST", body: JSON.stringify({ key, consume }) })
+    { method: "POST", body: JSON.stringify({ key, admission, consume: admission === "consume" }) })
   if (!response.ok) throw unavailable()
   const broker = await response.json<Broker>()
   if (broker.scope.conversationID !== key || broker.scope.expiresAt <= Date.now()) throw unavailable()

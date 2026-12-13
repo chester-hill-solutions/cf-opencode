@@ -1483,6 +1483,8 @@ can keep its previous access until a successful checkpoint and restart. A
 more restrictive Filtered policy can also stop requests sooner because the
 interceptor rechecks the current policy. Save and reload to confirm the
 requested mode. A failed safety check prevents the next workload.
+The [December 12 hosted test](evidence/workspace-internet-2026-12-12.md)
+records the exact image and clients checked across policy changes and restarts.
 
 | Mode | Effect inside a workspace |
 |---|---|

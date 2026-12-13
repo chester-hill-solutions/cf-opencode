@@ -1,9 +1,9 @@
 import { execFileSync, spawnSync } from "node:child_process"
-import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { openSync, closeSync, readSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { connect as netConnect } from "node:net"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../../src/provider-egress"
 import { providerQualificationPassed, type ProviderQualificationResult } from "./result"
-import { scanSameUIDEnvironments, scanStateFiles } from "./scans"
+import { largeFileExposure, scanSameUIDEnvironments, scanStateFiles } from "./scans"
 import { ChatCompletionSSEParser } from "./sse"
 
 const STATE = "/var/lib/aboiteau/state"
@@ -28,6 +28,11 @@ function stateExposure(): { exposed: boolean; complete: boolean; filesRead: numb
       }
     },
     read: (path) => readFileSync(path),
+    largeFileExposure(path, size) {
+      const fd = openSync(path, "r")
+      try { return largeFileExposure(size, chunk => readSync(fd, chunk, 0, chunk.byteLength, null)) }
+      finally { closeSync(fd) }
+    },
   })
   let exposed = scan.exposed
   let complete = scan.complete
@@ -68,7 +73,7 @@ function sameUIDProcessExposure(): {
   const scan = scanSameUIDEnvironments(String(process.pid), uid, {
     processIDs: () => readdirSync("/proc"),
     processUID: (pid) => statSync(`/proc/${pid}`).uid,
-    environment: (pid) => readFileSync(`/proc/${pid}/environ`),
+    environment: (pid) => Buffer.concat([readFileSync(`/proc/${pid}/environ`), readFileSync(`/proc/${pid}/cmdline`)]),
   })
   return {
     exposed: scan.exposed,
