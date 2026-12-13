@@ -13,6 +13,7 @@ import { ownerIdentity } from "../../src/workspace-owner-identity"
 import { confirmRepositoryBroker, prepareRepositoryBroker, repositoryBrokerRequest } from "../../src/provider-channel/repository-broker"
 import type { RepositoryHost, RepositoryTurn } from "../../src/provider-channel/repository-broker-authority"
 import { channelModel } from "../../src/provider-channel/types"
+import { approvedTask, fixtureRecord } from "./repository-verdict"
 import { orders, pilot } from "../../integrations/harness/objective-spec"
 
 export const db = env.TENANCY as D1Database
@@ -48,9 +49,10 @@ export async function grant() {
   const bearer = { ...resource, ...actor, tokenSHA256: await sha256Hex(token), expiresAt: new Date(expiresAt).toISOString() }
   const target = (await branchScope(bearer)).branches[0]
   if (!target) throw new Error("Missing checkout")
-  const intent = { objectiveID: runID, audience: "repository-broker", taskID: "edit", slot: target.slot, digest: await sha256Hex(orders.contract.goal) }
+  const record = fixtureRecord(actor, runID)
+  const intent = { objectiveID: runID, audience: "repository-broker", taskID: "edit", slot: target.slot, digest: await approvedTask(record) }
   const approved = { objectiveID: runID, actor, subjectID: owner.hash, operations: ["dispatch"] as ["dispatch"], audience: intent.audience,
-    policyRevision: "one", expiresAt, budgetUSD: 0.798, revoked: false }
+    policyRevision: "one", expiresAt, budgetUSD: record.current.spendCeilingUSD, revoked: false }
   const current: RepositoryTurn = {
     key: target.key, turnID: "turn_" + crypto.randomUUID(),
     intent: { ...intent, operation: "dispatch", grantID: "slot" },
@@ -66,7 +68,7 @@ export async function grant() {
     env: { ...env, TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
       PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
   })
-  return { host, current, container, labels }
+  return { host, current, container, labels, record }
 }
 
 export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: DurableObjectStorage) {
@@ -77,9 +79,9 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
   await store.selectWorkspaceRepository({ repository, baseBranch, workingBranch, expectedBaseCommit }, bindingID)
   expect(await store.acknowledgeWorkspaceRepository(current.repository)).toBe(true)
   const sessionID = "ses_" + crypto.randomUUID().replaceAll("-", "")
-  const digest = await turnDigest({ delivery: "queue", text: orders.contract.goal })
+  const digest = await turnDigest({ delivery: "queue", text: orders.contract.goal, workOrder: orders.contract })
   const turn = newTurn({ delivery: "queue", digest, state: "running" })
-  await store.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true })
+  await store.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true, workOrder: orders.contract })
   await store.patch({ phase: "running", sessionID })
   const intercept: Fetcher = {
     fetch: request => repositoryBrokerRequest(host, new Request(request)),
@@ -105,5 +107,5 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
     expect(reply.status).toBe(202)
     expect(await reply.json()).toMatchObject({ cancellation: { requested: true, settled: false, observedStop: false } })
   }
-  return { host, token: configure.brokerToken, current, sessionID, cancel }
+  return { host, token: configure.brokerToken, current, sessionID, cancel, store, record: granted.record }
 }
