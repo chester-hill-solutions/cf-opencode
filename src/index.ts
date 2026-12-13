@@ -19,13 +19,10 @@ import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
 import { identityHealth } from "./identity-health"
 import { workRunTransferRoute } from "./work-run-transfer-route"
-import { homeTenantConstraint, browserSessionContext, selectBrowserAgent } from "./browser-agent-access"
-import { browserWorkBoundary, indexBrowserBranch } from "./browser-work-scope"
-import {
-  authenticateRequest,
-  withSessionCookies,
-  type AuthActor,
-} from "./auth-session"
+import { pinnedStartRefusal } from "./workspace-features"
+import { requestPricing } from "./request-pricing"
+import { withApiAccess, type ApiAccess } from "./request-middleware"
+import { indexBrowserBranch } from "./browser-work-scope"
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
@@ -33,7 +30,7 @@ import { handleCheckCollectorRequest } from "./workspace-check-collector"
 import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "./workspace-github-ci"
 import {
-  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
+  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
@@ -121,11 +118,6 @@ function isManualAdmission(parts: string[]): boolean {
     ["workspace/automation/run", "workspace/review/restore", WORKSPACE_PROJECT_SETUP_INTENT_PATH.slice(1), WORKSPACE_GITHUB_CI_PATH.slice(1)].includes(parts.slice(3).join("/")))
 }
 
-function isProjectSetupOperatorPath(url: URL): boolean {
-  const parts = url.pathname.split("/").filter(Boolean)
-  return parts[0] === "api" && parts[1] === "conversations" && `/${parts.slice(3).join("/")}` === WORKSPACE_PROJECT_SETUP_INTENT_PATH
-}
-
 async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   if (providerPath.test(url.pathname)) return providerChannel(request, env, url)
   if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
@@ -137,47 +129,13 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
   if (tenancy) return tenancy
-  return authorizedApi(request, env, url, ctx)
+  return withApiAccess(request, env, url, access => handleApi(request, env, url, { ctx, ...access }))
 }
 
 /** Public sign-in configuration, then endpoints that apply their own authorization. */
 function accountRoute(request: Request, env: Env, url: URL) {
   return authConfigRoute(request, env, url) ?? authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
 }
-
-/**
- * Session-aware entry to the main API table: bearer (CLI, MCP, admin) and
- * browser-session requests both arrive here, and the session's refreshed
- * cookies are merged into whatever the table returns.
- */
-async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
-  if (!auth.ok) return auth.response
-  if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
-    return Response.json({ error: "operator authorization required" }, { status: 403 })
-  }
-  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && restrictedInteraction(request, url)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 })
-  }
-  const response = url.pathname === "/api/session" && request.method === "GET"
-    ? await browserSessionContext(env, auth.actor)
-    : await handleScopedApi(request, env, url, { ctx, actor: auth.actor })
-  return withSessionCookies(response, auth.actor)
-}
-
-function restrictedInteraction(request: Request, url: URL) {
-  return isConversationInteractionRequest(request, url) ||
-    (request.method === "DELETE" && url.pathname.split("/").filter(Boolean).slice(3).join("/") === "workspace/automation")
-}
-
-async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
-  if (url.pathname === "/api/session/agent") return selectBrowserAgent(request, env, actor)
-  const scoped = await browserWorkBoundary(request, env, url, actor)
-  if (scoped instanceof Response) return scoped
-  return handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session", questions: scoped })
-}
-
-function workReviewAuthority(actor: AuthActor): boolean { return actor.kind === "session" || actor.token === "api" }
 
 function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
   const headers: Record<string, string> = {}
@@ -261,7 +219,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI, browser, questions }: { ctx: ExecutionContext; githubCI: boolean; browser: boolean; questions?: BrowserQuestionAccess },
+  { ctx, githubCI, browser, questions }: ApiAccess & { ctx: ExecutionContext },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -277,13 +235,7 @@ async function handleApi(
   }
 
   if (parts[1] === "usage" && request.method === "GET") {
-    const [today, settings] = await Promise.all([
-      settingsDo(env, "/usage/today"),
-      settingsDo(env, "/get"),
-    ])
-    const usage = (await today.json()) as Record<string, unknown>
-    const current = (await settings.json()) as { dailyBudgetUSD?: number }
-    return Response.json({ ...usage, budgetUSD: current.dailyBudgetUSD ?? 0 })
+    return requestPricing(env, path => settingsDo(env, path)).usage(url)
   }
 
   if (parts[1] === "metrics" && request.method === "GET") {
@@ -369,6 +321,8 @@ async function handleApi(
     if (request.method === "GET") return conversation.fetch("https://conversation/workspace/repository")
     const parsed = await parseObjectJson(request)
     if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+    const refusal = pinnedStartRefusal(parsed.value, { env, key })
+    if (refusal) return refusal
     return indexBrowserBranch(env, key, browser, await conversation.fetch("https://conversation/workspace/repository", {
       method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
     }))

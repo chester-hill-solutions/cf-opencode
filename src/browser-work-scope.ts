@@ -4,6 +4,7 @@ import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { webhookManagement } from "./automation-webhook-route"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
+import { workspaceRequest, type WorkspaceRequest } from "./workspace-request"
 import { authorizeWorkspace, can, type AuthorizedWorkspace } from "./workspace-authorization"
 import type { AuthActor } from "./auth-session"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
@@ -86,21 +87,13 @@ async function scopedRegistry(env: Env, agent: AgentRef): Promise<Response> {
     { headers: noStore })
 }
 
-async function scopedUsage(env: Env, agent: AgentRef): Promise<Response> {
-  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  const [usage, config] = await Promise.all([settings.fetch("https://settings/usage/today"), settings.fetch("https://settings/get")])
-  if (!usage.ok || !config.ok) return unavailable()
-  const [totals, { dailyBudgetUSD }] = await Promise.all([usage.json<Record<string, unknown>>(), config.json<{ dailyBudgetUSD?: number }>()])
-  return Response.json({ ...totals, budgetUSD: dailyBudgetUSD ?? 0 }, { headers: noStore })
-}
-
-async function scopedPreferences(request: Request, env: Env, agent: AgentRef): Promise<Response> {
+async function scopedPreferences(request: Request, env: Env, { agent, features }: WorkspaceRequest): Promise<Response> {
   if (request.method !== "GET" && request.method !== "PUT") return denied()
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
   const target = "https://settings/preferences"
   if (request.method === "GET") {
     const current = await settings.fetch(target)
-    if (env.WORKSPACE_PINNED_STARTS !== "true") return current
+    if (!features.pinnedStarts) return current
     const response = new Response(current.body, current)
     response.headers.set(PINNED_STARTS_HEADER, "1")
     return response
@@ -119,11 +112,11 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
   try {
     const workspace = await authorizeWorkspace(request, env, actor)
     if (workspace instanceof Response) return workspace
-    return await browserWorkspaceAction(request, env, url, { actor, workspace })
+    return await browserWorkspaceAction(request, env, url, { actor, workspace: workspaceRequest(env, workspace) })
   } catch { return unavailable() }
 }
 
-function browserWorkspaceAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: AuthorizedWorkspace }) {
+function browserWorkspaceAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: WorkspaceRequest }) {
   const operation = request.method + " " + url.pathname
   const { agent } = workspace
   if (operation === "GET /api/models") return undefined
@@ -136,7 +129,7 @@ function browserWorkspaceAction(request: Request, env: Env, url: URL, { actor, w
   // A recipient can preview and join without already being a member.
   if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent)
   if (operation === "GET /api/conversations") return can(workspace, "work.use") ? scopedRegistry(env, agent) : denied()
-  if (operation === "GET /api/usage") return can(workspace, "usage.read") ? scopedUsage(env, agent) : denied()
+  if (operation === "GET /api/usage") return can(workspace, "usage.read") ? workspace.pricing.usage(url) : denied()
   return scopedAction({ request, env, url, actor, workspace, operation })
 }
 
@@ -148,7 +141,7 @@ async function adminName(env: Env, agent: AgentRef) {
 }
 
 function scopedAction({ request, env, url, actor, workspace, operation }: {
-  request: Request; env: Env; url: URL; actor: BrowserActor; workspace: AuthorizedWorkspace; operation: string
+  request: Request; env: Env; url: URL; actor: BrowserActor; workspace: WorkspaceRequest; operation: string
 }) {
   const { agent, agentScope } = workspace
   if (url.pathname === keyPath) {
@@ -166,18 +159,18 @@ function scopedAction({ request, env, url, actor, workspace, operation }: {
   return authorizedWork(request, url, actor, workspace)
 }
 
-function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: WorkspaceRequest) {
   const { agent, role } = workspace
   const { pathname } = new URL(request.url)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
   if (!can(workspace, "agent.configure")) return denied()
   if (pathname === "/api/agent/name" && request.method === "GET") {
-    return role === "admin" ? adminName(env, agent) : agentNameRoute(request, env, actor, agent)
+    return role === "admin" ? adminName(env, agent) : agentNameRoute(request, env, actor, workspace)
   }
   if (/^\/api\/agent\/name(?:\/suggest)?$/.test(pathname)) {
-    return can(workspace, "agent.rename") ? agentNameRoute(request, env, actor, agent) : denied()
+    return can(workspace, "agent.rename") ? agentNameRoute(request, env, actor, workspace) : denied()
   }
-  if (pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent)
+  if (pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, workspace)
   return denied()
 }
 

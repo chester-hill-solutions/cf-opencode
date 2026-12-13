@@ -4,6 +4,7 @@ import type { AuthActor } from "./auth-session"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import { changedRows, validAgentRef, type AgentRef, type TenancyDatabase } from "./tenancy"
+import type { WorkspaceRequest } from "./workspace-request"
 import { DEFAULT_AGENT } from "./vault"
 
 type Actor = Extract<AuthActor, { kind: "session" }>
@@ -51,14 +52,15 @@ async function rename(db: TenancyDatabase, actor: Actor, agent: AgentRef, body: 
   return { name, canRename: true }
 }
 
-async function dispatch(request: Request, env: Env, actor: Actor, agent: AgentRef) {
+async function dispatch(request: Request, env: Env, actor: Actor, { agent, features }: Naming) {
   const db = env.TENANCY
   if (!db) return denied()
   const operation = request.method + " " + new URL(request.url).pathname
+  const suggestions = features.nameSuggestions
   const current = await currentName(db, actor, agent)
   if (!current) return denied()
   const view = async (info: typeof current) => Response.json({
-    ...info, suggestionAvailable: info.canRename && await suggestionAvailable(env, agent),
+    ...info, suggestionAvailable: info.canRename && suggestions && await suggestionAvailable(env, agent),
   }, { headers })
   if (operation === "GET /api/agent/name") return view(current)
   if (!current.canRename) return denied()
@@ -71,11 +73,14 @@ async function dispatch(request: Request, env: Env, actor: Actor, agent: AgentRe
   return result instanceof Response ? result : view(result)
 }
 
-/** Called only after activeBrowserAgent verifies the session and selection epoch. */
-export async function agentNameRoute(request: Request, env: Env, actor: Actor, agent: AgentRef): Promise<Response> {
-  if (!validAgentRef(agent)) return denied()
+type Naming = Pick<WorkspaceRequest, "agent" | "features">
+
+/** Called only after workspace authorization verifies the session and selection epoch. */
+export async function agentNameRoute(request: Request, env: Env, actor: Actor, workspace: Naming): Promise<Response> {
+  if (!validAgentRef(workspace.agent)) return denied()
+  if (!workspace.features.nameSuggestions && new URL(request.url).pathname.endsWith("/suggest")) return denied()
   try {
-    return await dispatch(request, env, actor, agent)
+    return await dispatch(request, env, actor, workspace)
   } catch {
     return error(503, "Agent names are temporarily unavailable.")
   }
