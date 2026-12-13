@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import selectors
 import signal
@@ -12,6 +13,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ENGINES = ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir")
+JOURNALS = ("journal-dir", "journal-owner")
+GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 
 def environment(sysroot):
@@ -22,7 +25,7 @@ def environment(sysroot):
 def stage(sysroot, run, engine):
     seed = run / "seed"
     seed.mkdir()
-    if engine != "journal-dir":
+    if engine not in JOURNALS:
         sp.run(["bun", "--no-env-file", "--no-install", run.parent / "root/work/guest.ts", "seed", engine],
                check=True, cwd=seed, env={"PATH": os.environ["PATH"]}, timeout=90)
     with (run / "disk.raw").open("xb") as disk:
@@ -48,7 +51,7 @@ def observe(stream, prefix, timeout):
     raise RuntimeError("Missing or incomplete serial event. Check the guest kernel, virtio module and boot.")
 
 
-def boot(sysroot, run, engine, phase, token):
+def boot(sysroot, run, engine, phase, token, previous=None):
     kernel, = (sysroot / "boot").glob("vmlinuz-*")
     args = [sysroot / "usr/bin/qemu-system-x86_64", "-L", sysroot / "usr/share/qemu",
             "-bios", sysroot / "usr/share/seabios/bios-256k.bin",
@@ -59,8 +62,15 @@ def boot(sysroot, run, engine, phase, token):
             "-drive", "if=virtio,format=raw,file=disk.raw,cache=writeback"]
     kind = {"bootstrap": "SEEDED", "write": "ACK", "read": "READ"}[phase]
     expected = f"{kind} {engine} {token}"
-    with sp.Popen(args, cwd=run, env=environment(sysroot), stdin=sp.DEVNULL, stdout=sp.PIPE) as vm:
+    handoff = engine == "journal-owner" and phase == "read"
+    stdin = sp.PIPE if handoff else sp.DEVNULL
+    with sp.Popen(args, cwd=run, env=environment(sysroot), stdin=stdin, stdout=sp.PIPE) as vm:
         try:
+            if handoff:
+                if observe(vm.stdout, "READY ", 120) != "READY journal-owner":
+                    raise RuntimeError("Missing controller handoff")
+                vm.stdin.write((previous + "\n").encode("ascii"))
+                vm.stdin.flush()
             line = observe(vm.stdout, kind + " ", 120)
             vm.kill()  # First action on a complete serial event. Kill only this QEMU child.
             if vm.wait(timeout=10) != -signal.SIGKILL:
@@ -70,9 +80,9 @@ def boot(sysroot, run, engine, phase, token):
                 vm.kill()
     if phase == "bootstrap" and line == expected:
         return token
-    if phase == "write" and engine == "journal-dir" and line.startswith(expected + " "):
+    if phase == "write" and engine in JOURNALS and line.startswith(expected + " "):
         return json.loads(line[len(expected) + 1:])
-    if phase == "write" and engine != "journal-dir" and line == expected:
+    if phase == "write" and engine not in JOURNALS and line == expected:
         return token
     if phase == "read" and line.startswith(expected + " "):
         return json.loads(line[len(expected) + 1:])
@@ -90,18 +100,37 @@ def journal_pair(ack, data):
             and data == dict(before=[ack], lookup=ack, replay=ack, conflict=True, after=[ack]))
 
 
+def valid_generation(value):
+    return isinstance(value, str) and GENERATION.fullmatch(value) is not None
+
+
 def trial(sysroot, work, engine):
     run = work / engine
     run.mkdir()
     stage(sysroot, run, engine)
     token = secrets.token_hex(16)
-    if engine == "journal-dir":
+    if engine in JOURNALS:
         boot(sysroot, run, engine, "bootstrap", token)
     ack = boot(sysroot, run, engine, "write", token)
+    previous = None
+    if engine == "journal-owner":
+        if type(ack) is not dict or set(ack) != {"generation", "entry"} or not valid_generation(ack["generation"]):
+            raise RuntimeError("Invalid controller acknowledgement")
+        previous, ack = ack["generation"], ack["entry"]
     print(json.dumps(dict(engine=engine, ack=ack, signal="SIGKILL")), flush=True)
-    data = boot(sysroot, run, engine, "read", token)
-    verify = journal_pair if engine == "journal-dir" else paired
-    status = "PASS" if verify(ack, data) else "FAIL"
+    data = boot(sysroot, run, engine, "read", token, previous)
+    fence_ok = True
+    if engine == "journal-owner":
+        if type(data) is not dict:
+            raise RuntimeError("Invalid controller observation")
+        current = data.pop("generation", None)
+        fresh = valid_generation(current) and current != previous
+        rejected = data.pop("previous", None) == previous and data.pop("staleRejected", None) is True
+        fence_ok = fresh and rejected
+    verify = journal_pair if engine in JOURNALS else paired
+    status = "PASS" if fence_ok and verify(ack, data) else "FAIL"
+    if engine == "journal-owner":
+        data.update(freshGeneration=fresh, staleRejected=rejected)
     print(json.dumps(dict(engine=engine, observed=data, status=status)), flush=True)
     return status == "PASS"
 
@@ -109,7 +138,7 @@ def trial(sysroot, work, engine):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sysroot", required=True, type=Path, help="extracted Debian guest and QEMU packages")
-    parser.add_argument("--engine", choices=(*ENGINES, "pg-syncfs", "journal-dir"))
+    parser.add_argument("--engine", choices=(*ENGINES, "pg-syncfs", *JOURNALS))
     args = parser.parse_args()
     sysroot = args.sysroot.resolve(strict=True)
     passed = True
