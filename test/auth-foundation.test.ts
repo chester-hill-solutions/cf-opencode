@@ -1,5 +1,6 @@
 import { applyMigration } from "./helpers/tenancy-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
+import { registerMiddlewareTests } from "./helpers/request-middleware"
 import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
@@ -150,10 +151,8 @@ async function boundSession(): Promise<SignedIn & { tenantID: string; agentID: s
 }
 
 function request(cookie: string, init: { method?: string; path?: string; headers?: Record<string, string> } = {}): Request {
-  return new Request(`${ORIGIN}${init.path ?? "/api/models"}`, {
-    method: init.method ?? "GET",
-    headers: { cookie, ...init.headers },
-  })
+  const { path = "/api/models", method = "GET", headers } = init
+  return new Request(ORIGIN + path, { method, headers: { cookie, ...headers } })
 }
 
 async function branchClient() {
@@ -170,6 +169,7 @@ async function branchClient() {
   return { key, owner, path, call, write, selection, list }
 }
 
+registerMiddlewareTests(authEnv, boundSession)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {
     const a = await branchClient()

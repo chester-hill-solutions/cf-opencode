@@ -2,6 +2,7 @@ import {
   ConversationStore,
   isBenignSlackControlTombstones,
 } from "../state"
+import { pinnedStartRefusal, type FeatureRollout } from "../workspace-features"
 import type { HarnessSettings } from "../settings"
 import {
   parseWorkspaceRepositoryBinding,
@@ -19,7 +20,7 @@ type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepositor
 interface RepositoryStorage { list(): Promise<Map<string, unknown>> }
 
 export interface WorkspaceRepositoryRouteOptions {
-  pinnedStarts?: boolean
+  rollout?: FeatureRollout
   store: RepositoryStore
   storage: RepositoryStorage
   settings(): Promise<RepositoryDefaults>
@@ -119,9 +120,8 @@ async function putWorkspaceRepository(request: Request, options: WorkspaceReposi
     return reply({ error: "repository selection requires a workingBranch and optional repository/baseBranch" }, 400)
   }
 
-  if (Object.hasOwn(input, "expectedBaseCommit") && !options.pinnedStarts) {
-    return reply({ error: "Exact starting commits are unavailable on this runtime.", code: "PINNED_STARTS_UNAVAILABLE" }, 422)
-  }
+  const refusal = pinnedStartRefusal(input, options.rollout)
+  if (refusal) return refusal
   return options.withLock(async () => {
     let selection: WorkspaceRepositorySelection
     try {

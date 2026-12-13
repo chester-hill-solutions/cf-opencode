@@ -107,6 +107,18 @@ describe("scoped branch delegation", () => {
     expect((await call("branch_status", { slot: "tests" })).structuredContent.status).toBe("unused")
   })
 
+  it("restricts new pinned starts after grant verification while keeping existing receipts available", async () => {
+    const active = [{ ...grant, runID: crypto.randomUUID() }]
+    const denied = runtime(active, { WORKSPACE_FEATURE_FLAGS: '{"other":{"pinnedStarts":true}}' })
+    expect((await call("start_branch", order, denied)).isError).toBe(true)
+    expect((await call("branch_status", { slot: "tests" }, denied)).structuredContent.status).toBe("unused")
+    const allowed = runtime(active, { WORKSPACE_FEATURE_FLAGS: '{"branches":{"pinnedStarts":true}}' })
+    const { structuredContent } = await call("start_branch", order, allowed)
+    const turnID = structuredContent.turn.id
+    expect((await call("branch_status", { slot: "tests" }, denied)).structuredContent.turn.id).toBe(turnID)
+    expect((await call("cancel_branch", { slot: "tests", turnID }, denied)).structuredContent.ok).toBe(true)
+  })
+
   it("keeps unrelated follow-ups private and refuses to replace a pruned turn", async () => {
     const bindings = runtime([{ ...grant, runID: crypto.randomUUID() }])
     const { structuredContent: receipt } = await call("start_branch", order, bindings)
