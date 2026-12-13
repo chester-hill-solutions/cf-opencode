@@ -386,5 +386,4 @@ async function main(): Promise<void> {
   if (scan.violations.length) process.exitCode = 1
 }
 
-const entry = import.meta as ImportMeta & { main?: boolean }
-if (entry.main) await main()
+if (import.meta.main) await main()
