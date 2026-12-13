@@ -7,7 +7,9 @@ import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
 import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
-import { KEY_PATTERN, safeDecode } from "./conversation-key"
+import type { TeamRole } from "./workspace-team"
+import type { BrowserQuestionAccess } from "./questions"
+import { isBranchConversation, KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import { agentKeyPrefix, parseConversationKey, type AgentRef } from "./tenancy"
@@ -43,6 +45,7 @@ function isAgentKey(key: string, agent: AgentRef): boolean {
 function scopedConversation(request: Request, parts: string[], agent: AgentRef): boolean {
   if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) return false
   const key = safeDecode(parts[2])
+  if (parts[3] === "questions" && isBranchConversation(key)) return false
   const allowed = browserPaths[request.method]
   return Boolean(key && isAgentKey(key, agent) && allowed?.some(pattern => pattern.test(parts.slice(3).join("/"))))
 }
@@ -112,7 +115,7 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef): P
 }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
-export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | undefined> {
+export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | BrowserQuestionAccess | undefined> {
   if (actor.kind === "bearer") return undefined
   const operation = `${request.method} ${url.pathname}`
   try {
@@ -125,8 +128,16 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
     if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent).catch(unavailable)
     const delegated = await delegatedAction(selection.role, operation, env, agent)
     if (delegated) return delegated
-    return scopedAction({ request, env, url, actor, agent, operation, agentScope })
+    const response = await scopedAction({ request, env, url, actor, agent, operation, agentScope })
+    if (response) return response
+    return questionAccess(actor, agent, selection.role)
   } catch { return unavailable() }
+}
+
+/** Work access alone cannot save project rules or overwrite agent credentials. */
+function questionAccess(actor: BrowserActor, agent: AgentRef, role?: TeamRole): BrowserQuestionAccess {
+  const home = actor.binding?.tenantID === agent.tenantID && actor.binding.agentID === agent.agentID
+  return home || role === "owner" || role === "admin" ? "manager" : "work"
 }
 
 async function delegatedAction(role: string | undefined, operation: string, env: Env, agent: AgentRef) {

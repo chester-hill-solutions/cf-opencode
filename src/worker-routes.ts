@@ -4,6 +4,7 @@
  * route table and nothing else.
  */
 
+import { BROWSER_QUESTIONS_HEADER, type BrowserQuestionAccess } from "./questions"
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
 import { safeDecode } from "./conversation-key"
@@ -102,15 +103,17 @@ export async function conversationInteractionsRoute(
   request: Request,
   suffix: string[],
   conversation: ConversationHandle,
-  record: () => void,
+  { record, questions }: { record(): void; questions?: BrowserQuestionAccess },
 ): Promise<Response | undefined> {
   const path = conversationInteractionPath(request.method, suffix)
   if (!path) return undefined
   record()
-  if (request.method === "GET") return conversation.fetch(`https://conversation${path}`)
+  const headers: Record<string, string> = {}
+  if (questions && suffix[0] === "questions") headers[BROWSER_QUESTIONS_HEADER] = questions
+  if (request.method === "GET") return conversation.fetch(`https://conversation${path}`, { headers })
   return conversation.fetch(`https://conversation${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { ...headers, "content-type": "application/json" },
     body: await request.text(),
   })
 }

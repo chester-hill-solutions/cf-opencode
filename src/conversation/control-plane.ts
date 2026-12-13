@@ -4,7 +4,9 @@ import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
 import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
-import { projectQuestions, type PendingQuestion } from "../questions"
+import { browserAccess, browserAnswer, browserQuestionTurn, permissionScope } from "./browser-questions"
+import { slackConnected } from "./turn-list"
+import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
 import {
@@ -17,7 +19,7 @@ type OpenCodeClient = ReturnType<typeof makeClient>
 
 export interface PermissionRequest {
   requestID: string
-  /** Scoped inspection decisions arrive only from Slack buttons fenced server-side below. */
+  /** Scoped inspection decisions are fenced server-side below. */
   decision: "once" | "always" | "reject" | RepositoryInspectionDecision
   sessionID?: string
   /**
@@ -26,9 +28,6 @@ export interface PermissionRequest {
    */
   message?: string
 }
-
-/** Longest denial note carried into the runtime; the prompt is not a chat message. */
-export const PERMISSION_FEEDBACK_MAX = 500
 
 /**
  * A rejection without a note is a *plain* rejection, which the runtime treats as
@@ -75,6 +74,7 @@ type QuestionAnswer = { turnID?: string } & (
 )
 
 interface QuestionOwner {
+  browser?: BrowserQuestionAccess
   sessionID: string
   turnID?: string
 }
@@ -109,8 +109,8 @@ function denialFeedback(message: unknown): string | undefined {
   return trimmed ? trimmed.slice(0, PERMISSION_FEEDBACK_MAX) : undefined
 }
 
-function answerInput(body: unknown): QuestionAnswer | undefined {
-  if (!answerObject(body)) return undefined
+function answerInput(body: unknown, browser?: BrowserQuestionAccess): QuestionAnswer | undefined {
+  if (!answerObject(body) || (browser && !browserAnswer(body))) return undefined
   const { turnID, decision, answer, message } = body
   if (turnID !== undefined && (typeof turnID !== "string" || !turnID)) return undefined
   return permissionAnswer(decision, turnID, message) ??
@@ -139,8 +139,27 @@ function isBlockingPhase(phase: ConversationState["phase"]): boolean {
   return phase === "running" || phase === "settling" || phase === "admitting"
 }
 
+function matchesPermission(live: { sessionID: string; id: string; action: string }, sessionID: string, requestID: string) {
+  return live?.sessionID === sessionID && live.id === requestID && !!live.action
+}
+
+function questionActive(state: ConversationState, browser?: BrowserQuestionAccess) {
+  return browser ? !!browserQuestionTurn(state) : isBlockingPhase(state.phase)
+}
+
+class CredentialAccessDenied extends Error {}
+
+function slackQuestionsBlocked() {
+  return Response.json({ error: "slack_conversation" }, { status: 403 })
+}
+
+function browserBlocked(state: ConversationState, browser?: BrowserQuestionAccess) {
+  return browser && slackConnected(state)
+}
+
 function assertQuestionOwner(state: ConversationState, owner: QuestionOwner): void {
   if (state.sessionID !== owner.sessionID) throw new QuestionConflict("stale", "This question belongs to an older session.")
+  if (owner.browser && (!owner.turnID || !browserQuestionTurn(state))) throw new QuestionConflict("foreign_turn")
   if (owner.turnID && (state.turnID !== owner.turnID || !isBlockingPhase(state.phase))) {
     throw new QuestionConflict("foreign_turn")
   }
@@ -148,6 +167,7 @@ function assertQuestionOwner(state: ConversationState, owner: QuestionOwner): vo
 
 function answerError(error: unknown): Response {
   if (error instanceof QuestionConflict) return questionConflict(error.code)
+  if (error instanceof CredentialAccessDenied) return Response.json({ error: "credential_access_denied" }, { status: 403 })
   if (error instanceof SecretFieldError) return Response.json({ error: "invalid_answer" }, { status: 400 })
   if (isFormNotFoundError(error) || isFormAlreadySettledError(error) || isPermissionNotFoundError(error)) {
     return questionConflict("not_pending")
@@ -222,15 +242,24 @@ export class ConversationControlPlane {
     return token
   }
 
+  questionHandlers(request: Request) {
+    const access = browserAccess(request)
+    return {
+      questions: () => this.onQuestions(access),
+      answer: (id: string, body: unknown) => this.answerQuestion(id, body, access),
+    }
+  }
+
   /**
    * Pending interactions for a caller that is not Slack. A running turn can be
    * blocked on either kind, so both are read together. Unreadable runtime state
    * is `503`, never an empty list: "nothing asked" and "cannot tell" are
    * different answers.
    */
-  async onQuestions(): Promise<Response> {
+  async onQuestions(browser?: BrowserQuestionAccess): Promise<Response> {
     const state = await this.options.store.get()
-    if (!state.sessionID || !isBlockingPhase(state.phase)) return Response.json({ questions: [] })
+    if (browserBlocked(state, browser)) return slackQuestionsBlocked()
+    if (!state.sessionID || !questionActive(state, browser)) return Response.json({ questions: [] })
     const sessionID = state.sessionID
     const signal = AbortSignal.timeout(10_000)
     try {
@@ -242,11 +271,13 @@ export class ConversationControlPlane {
       // The matching state must be read after the runtime snapshot.
       const current = await this.options.store.get()
       if (current.sessionID !== sessionID || current.turnID !== state.turnID) return questionsUnavailable()
-      if (!isBlockingPhase(current.phase)) return Response.json({ questions: [] })
+      if (!questionActive(current, browser)) return Response.json({ questions: [] })
       const questions: PendingQuestion[] = projectQuestions({
         forms,
-        permissions: permissions.filter((request) => current.pending[request.id] === sessionID),
-        ...(state.turnID ? { turnID: state.turnID } : {}),
+        browser: browser ? permissionScope(current, browser) : undefined,
+        permissions: permissions.filter(request => current.pending[request.id] === sessionID &&
+          (!browser || request.sessionID === sessionID)),
+        turnID: current.turnID,
       })
       return Response.json({ questions })
     } catch {
@@ -259,22 +290,23 @@ export class ConversationControlPlane {
    * pending check decides, so a second answer from HTTP or Slack is
    * `409 not_pending` rather than a second reply.
    */
-  async answerQuestion(requestID: string, body: unknown): Promise<Response> {
+  async answerQuestion(requestID: string, body: unknown, browser?: BrowserQuestionAccess): Promise<Response> {
     const state = await this.options.store.get()
+    if (browserBlocked(state, browser)) return slackQuestionsBlocked()
     if (!state.sessionID) return questionConflict("stale")
-    const input = answerInput(body)
+    const input = answerInput(body, browser)
     if (!input) return Response.json({ error: "answer or decision is required" }, { status: 400 })
-    const owner = { sessionID: state.sessionID, turnID: input.turnID }
+    const owner = { sessionID: state.sessionID, turnID: input.turnID, browser }
     try {
       if (input.kind === "repository_inspection") {
         if (!input.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
-        return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID }, requestID, input.decision)
+        return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID, browser: !!browser }, requestID, input.decision)
       }
       if (input.kind === "permission") {
         const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner)
         if (!response.ok) return response
       } else {
-        await this.replyToForm(owner.sessionID, requestID, input.answer, owner.turnID)
+        await this.replyOwnedForm(owner, requestID, input.answer)
       }
       return new Response(null, { status: 204 })
     } catch (error) {
@@ -289,26 +321,31 @@ export class ConversationControlPlane {
     const pending: Form[] = []
     for (const row of rows) {
       const form = await read((client) => client.session.form.get({ sessionID, formID: row.id }, { signal }), false)
-      if (form.sessionID === sessionID && form.state.status === "pending") pending.push(form)
+      if (form.id === row.id && form.sessionID === sessionID && form.state.status === "pending") pending.push(form)
     }
     return pending
   }
 
-  async replyToForm(sessionID: string, formID: string, answer?: FormAnswer, turnID?: string): Promise<void> {
+  replyToForm(sessionID: string, formID: string, answer?: FormAnswer, turnID?: string): Promise<void> {
+    return this.replyOwnedForm({ sessionID, turnID }, formID, answer)
+  }
+
+  private async replyOwnedForm(owner: QuestionOwner, formID: string, answer?: FormAnswer): Promise<void> {
+    const { sessionID } = owner
     await this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
         throw new Error("A runtime upgrade is pending. Resume it before answering or cancelling a form.")
       }
-      assertQuestionOwner(await this.options.store.get(), { sessionID, turnID })
+      assertQuestionOwner(await this.options.store.get(), owner)
       const form = await this.options.withClient(
         (client) => client.session.form.get({ sessionID, formID }),
         false,
       )
-      if (form.sessionID !== sessionID || form.state.status !== "pending") {
+      if (form.id !== formID || form.sessionID !== sessionID || form.state.status !== "pending") {
         throw new QuestionConflict("not_pending", "This question is no longer waiting for an answer.")
       }
       if (answer) {
-        const sealed = await sealSecretAnswers(form, answer, this.options.writeSecret)
+        const sealed = await this.prepareFormAnswer(owner, form, answer)
         await this.options.withClient(
           (client) => client.session.form.reply({ sessionID, formID, answer: sealed.answer }),
           false,
@@ -326,6 +363,14 @@ export class ConversationControlPlane {
         reason: "form-completion-poll",
       })
     })
+  }
+
+  private async prepareFormAnswer(owner: QuestionOwner, form: Form, answer: FormAnswer) {
+    if (owner.browser === "work" && secretForm(form)) throw new CredentialAccessDenied()
+    if (owner.browser) assertQuestionOwner(await this.options.store.get(), owner)
+    const sealed = await sealSecretAnswers(form, answer, this.options.writeSecret)
+    if (owner.browser && sealed.stored.length) assertQuestionOwner(await this.options.store.get(), owner)
+    return sealed
   }
 
   async onSlackForm(input: SlackFormRequest): Promise<Response> {
@@ -387,27 +432,39 @@ export class ConversationControlPlane {
     return pending
   }
 
+  private async browserRefusal(owner: QuestionOwner | undefined, live: PendingInteractionSummary, decision: Decision) {
+    if (!owner?.browser) return
+    const state = await this.options.store.get()
+    assertQuestionOwner(state, owner)
+    if (state.pending[live.id] !== owner.sessionID) return questionConflict("not_pending")
+    const { options } = browserPermission(live, permissionScope(state, owner.browser))
+    return options.includes(decision) ? undefined : questionConflict("stale")
+  }
+
   /** A local pending entry may outlive the runtime's reply acknowledgement.
    * Check the exact request on the same borrowed runtime before sending any
    * decision. Only a typed missing request is authoritative after a failure. */
-  private async replyIfPending(input: PermissionRequest, sessionID: string): Promise<Response | undefined> {
+  private async replyIfPending(input: PermissionRequest, sessionID: string, owner?: QuestionOwner): Promise<Response | undefined> {
     const { requestID, decision } = input
     if (decision !== "once" && decision !== "always" && decision !== "reject") return questionConflict("stale")
     try {
       return await this.options.withClient(async client => {
         const signal = AbortSignal.timeout(10_000)
         const live = await client.permission.get({ sessionID, requestID }, { signal })
-        if (live?.sessionID !== sessionID || live.id !== requestID || !live.action) return questionsUnavailable()
+        if (!matchesPermission(live, sessionID, requestID)) return questionsUnavailable()
         if (decision === "always" && live.action === REPOSITORY_INSPECTION) {
           this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
           return questionConflict("repository_inspection_requires_turn_grant")
         }
+        const blocked = await this.browserRefusal(owner, live, decision)
+        if (blocked) return blocked
         // A bare reject would end the turn instead of reporting a denied tool result.
         const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
         await client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
         return undefined
       }, false)
     } catch (error) {
+      if (error instanceof QuestionConflict) return questionConflict(error.code)
       if (isPermissionNotFoundError(error) && error.requestID === requestID) {
         await this.options.store.clearPermission(requestID, sessionID)
         return questionConflict("not_pending")
@@ -442,7 +499,7 @@ export class ConversationControlPlane {
       const resolved = await this.permissionSessionOrRefusal(input, owner)
       if ("response" in resolved) return resolved.response
       const sessionID = resolved.sessionID
-      const refusal = await this.replyIfPending(input, sessionID)
+      const refusal = await this.replyIfPending(input, sessionID, owner)
       if (refusal) return refusal
       try {
         await this.options.store.clearPermission(input.requestID, sessionID)
