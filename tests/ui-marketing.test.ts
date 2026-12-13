@@ -41,20 +41,26 @@ test("branch client instructions use the scoped MCP command and a secret referen
 test("one task leads the homepage, sharing metadata and first run", () => {
   const hero = home.match(/<section class="marketing-hero"[\s\S]*?<\/section>/)?.[0] ?? ""
   const workflow = home.match(/<section id="how-it-works"[\s\S]*?<\/section>/)?.[0] ?? ""
-  const descriptions = [...home.matchAll(/(?:name="description"|property="og:description") content="([^"]+)"/g)]
-  expect(descriptions).toHaveLength(2)
+  const descriptions = [...home.matchAll(/(?:name="(?:twitter:)?description"|property="og:description") content="([^"]+)"/g)]
+  expect(descriptions).toHaveLength(3)
+  expect(new Set(descriptions.map(match => match[1])).size).toBe(1)
+  const titles = [...home.matchAll(/(?:name="twitter:title"|property="og:title") content="([^"]+)"/g)]
+  expect(titles).toHaveLength(2)
+  for (const title of titles) expect(home).toContain(`<title>${title[1]}</title>`)
   expect(hero).toContain('href="/onboarding/"')
   expect(hero).toContain('href="#how-it-works"')
   expect(hero).toContain("client.test.ts")
   expect(workflow).toContain("without a repository")
-  expect(workflow).toContain("Download a patch")
+  expect(workflow).toContain("Download patch")
+  expect(workflow).toMatch(/Settings.*Save branch.*Add work order details.*Send request.*Review workspace/s)
+  expect(home).toMatch(/verified creator.*Request response.*Once the cost settles.*current reply/s)
   const first = guide.split("## Connect a branch client")[0] ?? ""
-  expect(first).toContain("One agent")
+  expect(first).toMatch(/one agent/i)
   expect(first).toContain("Reopen the same conversation")
   for (const text of [hero, workflow, first, ...descriptions.map(match => match[1] ?? "")]) {
     expect(text).not.toMatch(/parallel|two branches|delegate|worker to|#harness"/i)
   }
-  expect(home).toContain('href="#harness"')
+  expect(home).toContain('<details id="harness"')
   expect(home).toContain("Optional branch access over MCP")
   expect(guide).toContain("[Connect a branch client](#connect-a-branch-client)")
 })

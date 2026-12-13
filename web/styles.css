@@ -1763,7 +1763,8 @@ textarea.question-input {
   align-items: center;
 }
 .hero-copy h1 {
-  font-size: clamp(3.5rem, 1.6rem + 4.2dvw, 5.625rem);
+  font-size: clamp(3.5rem, 1.25rem + 4.2dvw, 5rem);
+  text-wrap: balance;
   font-weight: 850;
   line-height: 0.99;
   letter-spacing: -0.065em;
@@ -1823,7 +1824,6 @@ textarea.question-input {
   display: grid;
   gap: 0.25rem;
   padding-block-end: 1rem;
-  border-block-end: 1px solid var(--border);
 }
 #branch-caption span {
   color: var(--muted-foreground);
@@ -1842,7 +1842,7 @@ textarea.question-input {
   gap: 0.75rem;
 }
 .branch-source {
-  margin-block-start: 1.25rem;
+  margin-block-start: 0.25rem;
   color: var(--muted-foreground);
 }
 .branch-source svg,
@@ -1894,6 +1894,18 @@ textarea.question-input {
   font-size: 0.875rem;
   line-height: 1.5;
 }
+.review-decision {
+  margin-block-start: 1.5rem;
+  padding: 0.875rem 1rem;
+  border-radius: var(--radius);
+  background: var(--abo-paper);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.review-decision strong {
+  display: block;
+  margin-block-end: 0.125rem;
+}
 .marketing-principles {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1942,7 +1954,7 @@ textarea.question-input {
   gap: 5rem;
   align-items: start;
 }
-.marketing-section-intro > p:last-child {
+.marketing-section-intro > p {
   max-width: 27rem;
   margin-block-start: 1.5rem;
   color: var(--muted-foreground);
@@ -2045,6 +2057,23 @@ textarea.question-input {
   font-size: 1.25rem;
   letter-spacing: -0.025em;
 }
+.harness-instructions p + p {
+  margin-block-start: 1rem;
+}
+#harness {
+  padding-block: 1.25rem;
+}
+#harness summary {
+  cursor: pointer;
+  font-size: 1rem;
+  font-weight: 650;
+}
+#harness[open] summary {
+  margin-block-end: 1rem;
+}
+#harness .text-link {
+  color: var(--abo-yellow);
+}
 .harness-instructions code {
   font: 0.8125rem/1.7 var(--style-font-mono);
 }
@@ -2052,11 +2081,10 @@ textarea.question-input {
   margin-block: 1.125rem;
   padding-block: 1rem;
   white-space: pre-wrap;
-  border-block: 1px solid #fffdf850;
   color: var(--abo-yellow);
 }
 .marketing-start {
-  border-block-start: 1px solid var(--border);
+  padding-block-start: 0;
   display: grid;
   justify-items: center;
   text-align: center;
@@ -2068,8 +2096,7 @@ textarea.question-input {
   line-height: 1.75;
 }
 .marketing-start .text-link {
-  margin-block-start: 0.75rem;
-  font-size: 0.75rem;
+  margin-block-start: 0.25rem;
 }
 .site-footer {
   max-width: calc(var(--page-width) + 2 * var(--page-gutter));
@@ -2155,7 +2182,7 @@ textarea.question-input {
     grid-template-columns: 1fr;
     gap: 2.5rem;
   }
-  .marketing-section-intro > p:last-child {
+  .marketing-section-intro > p {
     max-width: 35rem;
   }
   .site-footer nav {
@@ -2204,6 +2231,19 @@ textarea.question-input {
   }
   .operator-link {
     margin-block-start: 0.25rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .marketing-hero {
+    padding-block-start: 1.5rem;
+  }
+  .hero-copy h1 {
+    font-size: 2.25rem;
+  }
+  .hero-lead {
+    margin-block: 1rem;
+    line-height: 1.55;
   }
 }
 
