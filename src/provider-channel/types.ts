@@ -32,3 +32,5 @@ export function providerError(status: number, code: string, message: string) {
     status >= 500 ? "server_error" : "invalid_request_error"
   return Response.json({ error: { type, code, message, param: null } }, { status, headers: { "cache-control": "no-store" } })
 }
+export type Charge = { input: number; output: number; costUSD: number }
+export type ModelHold = { date: string; reservationID: string; conversationID: string }

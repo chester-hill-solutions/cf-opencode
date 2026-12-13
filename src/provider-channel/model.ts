@@ -6,7 +6,8 @@ import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, pro
 import { agentSettingsName } from "../vault"
 import { channelCostUSD, channelTokenLimit, outputTokenLimit } from "./pricing"
 import { openAIKey } from "./keys"
-import { channelModel as MODEL, type ProviderResult } from "./types"
+import { channelModel as MODEL, type ProviderResult, type Charge, type ModelHold } from "./types"
+export type { Charge, ModelHold }
 
 const tokens = z.number().int().nonnegative().max(channelTokenLimit)
 const completion = z.object({
@@ -26,7 +27,6 @@ const completion = z.object({
   }),
 })
 
-export type Charge = { input: number; output: number; costUSD: number }
 type Result = { outcome: "reported"; result: ProviderResult; charge: Charge } | { outcome: "unknown" | "rejected" }
 
 function decode(value: unknown, secret: string): Result {
@@ -78,7 +78,6 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number; bef
 }
 
 export const modelReservationUSD = 0.266
-export type ModelHold = { date: string; reservationID: string; conversationID: string }
 
 function ledger(env: Env, agent: AgentRef, path: string, data: object) {
   return env.SETTINGS.getByName(agentSettingsName(agent)).fetch("https://settings/usage" + path,
