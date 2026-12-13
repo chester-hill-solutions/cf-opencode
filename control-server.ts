@@ -84,7 +84,7 @@ import { WorkspaceCompositeError } from "./workspace-composite"
 import { parseWorkspacePatchRevision } from "./src/workspace-patch"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "./src/workspace-review-changes"
-import { createLifecycleGate, stopChild } from "./control-lifecycle"
+import { createLifecycleGate, launchOpenCode, openCodeRunning, stopChild } from "./control-lifecycle"
 import { assertSafeArchiveMembers, linkStaysInside, safeRelativeLink } from "./src/tar"
 import {
   parseWorkspaceIdentity,
@@ -471,7 +471,7 @@ async function opencodeFetch(path: string, init?: { method?: string; body?: unkn
   if (!nativeWorkspaceAvailable()) {
     return Response.json({ error: "native workspace is not ready" }, { status: 503 })
   }
-  if (!opencode || opencode.exitCode !== null) {
+  if (!openCodeRunning(opencode)) {
     return Response.json({ error: "OpenCode is not running" }, { status: 503 })
   }
   return fetch(`http://127.0.0.1:${OPENCODE_PORT}${path}`, {
@@ -502,9 +502,10 @@ function cloneArgs(repo: string): string[] {
   ]
 }
 
-export async function waitFor(url: string, attempts = 150, headers?: Record<string, string>): Promise<void> {
+export async function waitFor(url: string, attempts = 150, headers?: Record<string, string>, child?: Bun.Subprocess): Promise<void> {
   const deadline = performance.now() + attempts * 200
   for (let attempt = 0; attempt < attempts; attempt++) {
+    if (child && !openCodeRunning(child)) throw new Error("OpenCode exited during readiness")
     const remaining = deadline - performance.now()
     if (remaining <= 0) break
     try {
@@ -519,7 +520,7 @@ export async function waitFor(url: string, attempts = 150, headers?: Record<stri
     const pause = Math.min(200, deadline - performance.now())
     if (attempt + 1 < attempts && pause > 0) await Bun.sleep(pause)
   }
-  throw new Error(`${url} did not become ready`)
+  throw new Error("OpenCode did not become ready")
 }
 
 function expectedWorkspace() {
@@ -710,7 +711,7 @@ function waitForWorkspaceReadiness(
 
 async function ensureStow(): Promise<void> {
   if (stow && stow.exitCode === null && stowReadiness) return
-  if (opencode && opencode.exitCode === null) {
+  if (openCodeRunning(opencode)) {
     await stopChild(opencode, "OpenCode")
     opencode = undefined
     opencodePassword = ""
@@ -867,7 +868,7 @@ function setBrowserUnavailable(reason: string, config?: BrowserAttachmentConfig)
 
 async function startOpencode(): Promise<void> {
   if (!nativeWorkspaceAvailable()) throw new Error("native workspace readiness is required before OpenCode")
-  if (!opencode || opencode.exitCode !== null) {
+  if (!openCodeRunning(opencode)) {
     if (opencode) {
       opencode = undefined
       opencodeGeneration = undefined
@@ -877,14 +878,9 @@ async function startOpencode(): Promise<void> {
     // Worker and container can share it; otherwise generate a per-start secret.
     opencodePassword = process.env.OPENCODE_PASSWORD ?? randomBytes(32).toString("base64url")
     opencodeGeneration = randomBytes(24).toString("base64url")
-    opencode = spawn(
+    opencode = launchOpenCode(
       asAgentCommand(["bun", "/app/runtime/opencode/server.ts"]),
-      {
-        cwd: WORKSPACE,
-        env: buildOpencodeEnv(process.env, opencodePassword, stowReadiness),
-        stdout: "inherit",
-        stderr: "inherit",
-      },
+      WORKSPACE, buildOpencodeEnv(process.env, opencodePassword, stowReadiness),
     )
   }
   // A surviving process still needs a fresh health proof after a previous
@@ -892,9 +888,23 @@ async function startOpencode(): Promise<void> {
   opencodeEventPersistence = false
   // 900 attempts x 200ms: first boot in a large bound workspace legitimately
   // takes longer than the old 60s window to answer /api/info.
-  await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 900, basicAuth(opencodePassword))
-  if (!nativeWorkspaceAvailable()) throw new Error("native workspace exited during OpenCode readiness")
+  await verifyOpenCode(opencode)
   opencodeEventPersistence = true
+}
+
+async function verifyOpenCode(child: Bun.Subprocess): Promise<void> {
+  const start = performance.now()
+  try {
+    await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 900, basicAuth(opencodePassword), child)
+    if (!nativeWorkspaceAvailable()) throw new Error("native workspace exited during OpenCode readiness")
+    if (!openCodeRunning(child)) throw new Error("OpenCode exited during readiness")
+  } catch {
+    const reasonCode = !openCodeRunning(child) ? "early_exit"
+      : nativeWorkspaceAvailable() ? "timeout" : "workspace_unavailable"
+    logEvent("opencode.failed", { stage: "readiness", reasonCode, durationMs: Math.round(performance.now() - start) })
+    throw new Error("OpenCode failed readiness")
+  }
+  logEvent("opencode.ready", { durationMs: Math.round(performance.now() - start) })
 }
 
 /**
@@ -1369,7 +1379,7 @@ async function startRuntime(): Promise<Response> {
   }
   if (boundWorkspace) {
     try {
-      if (repositoryHost.selection()?.status === "pending" && opencode?.exitCode === null) throw new WorkspaceRepositoryConflictError()
+      if (repositoryHost.selection()?.status === "pending" && openCodeRunning(opencode)) throw new WorkspaceRepositoryConflictError()
       repositoryReceipt = await repositoryHost.prepare()
       fixWorkspacePermissions()
     } catch (error) {
@@ -1428,7 +1438,7 @@ async function startRuntime(): Promise<Response> {
     return fail("OpenCode failed readiness", 503)
   }
   timer.mark("opencode")
-  if (!opencode || opencode.exitCode !== null || !opencodeGeneration || !nativeWorkspaceAvailable()) {
+  if (!openCodeRunning(opencode) || !opencodeGeneration || !nativeWorkspaceAvailable()) {
     await stopChild(opencode, "OpenCode")
     opencode = undefined
     opencodePassword = ""
@@ -1627,7 +1637,7 @@ if (import.meta.main) Bun.serve({
       if (!nativeWorkspaceAvailable()) {
         return Response.json({ error: "native workspace is not ready" }, { status: 503 })
       }
-      if (!opencode || opencode.exitCode !== null) {
+      if (!openCodeRunning(opencode)) {
         return Response.json({ error: "OpenCode is not running" }, { status: 503 })
       }
       const target = `http://127.0.0.1:${OPENCODE_PORT}${url.pathname.slice("/opencode".length)}${url.search}`
@@ -1685,7 +1695,7 @@ if (import.meta.main) Bun.serve({
     if (url.pathname === "/status") {
       return Response.json({
         initialized: initialized(),
-        running: opencode?.exitCode === null,
+        running: openCodeRunning(opencode),
         s3: nativeWorkspaceAvailable(), browser: browserAttachment,
         stateCheckpoint: true,
       })
@@ -1882,7 +1892,7 @@ if (import.meta.main) Bun.serve({
       const tmp = "/tmp/seed-state.tar.gz"
       if (!request.body) return Response.json({ error: "empty seed body" }, { status: 400 })
       const canSeed = () =>
-        (!opencode || opencode.exitCode !== null) &&
+        !openCodeRunning(opencode) &&
         (!stow || stow.exitCode !== null) &&
         !initialized() &&
         !existsSync(`${STATE_ROOT}/stow/identity.json`)

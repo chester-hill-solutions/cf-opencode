@@ -9,6 +9,20 @@
 | Diagnostic metadata | Worker application logs allow known counters, flags, operational labels, opaque correlation IDs and scoped security audit fields. Explicit span attributes omit conversation names, raw routes and exception text. Platform-generated request logs, automatic spans, third-party SDKs and container output require separate review. |
 | Private synchronous test path | The application retains access, admission and accounting metadata. No conversation, workspace, durable job, prompt hash, message, reply or tool payload is written by this handler. The requester receives the result once if authority and settlement checks succeed. |
 
+## OpenCode diagnostics
+
+The [control server](../control-lifecycle.ts) discards OpenCode stdout and stderr at launch, including writes by code that bypasses JavaScript logging. The [runtime](../runtime/opencode/server.ts) suppresses default Effect logs, which can otherwise contain failed request paths and event bodies. Local tools can still observe a ready line. OpenCode sessions, user-visible tool results, durable event replay and accounting keep their existing behavior.
+
+| Supervisor event | What to check |
+| --- | --- |
+| `opencode.ready` | Time in milliseconds to confirm readiness. A warm request can repeat this event. |
+| `opencode.failed` | `launch_failed` points to process creation. `early_exit`, `timeout` and `workspace_unavailable` distinguish child death, the readiness deadline and workspace health. |
+| `opencode.exit` | Lifetime in milliseconds, reason (`exit`, `signal` or `wait_failed`) and numeric exit code when available. The runtime wrapper uses 72 for paths, 69 for dependencies, 78 for configuration and 70 for runtime failures. Other programs can return the same codes. Check the surrounding lifecycle events. |
+
+Run `bun --no-env-file test tests/runtime-diagnostics.test.ts tests/control-readiness.test.ts tests/repository-broker-runtime.test.ts` with loopback access and synthetic inputs. The tests check startup failures, a failed HTTP request, missing vault key file, direct writes to both descriptors, signal termination and persisted tool history. [Linux smoke](../scripts/smoke-container.sh) checks the running OpenCode descriptors before and after state restore.
+
+This guard covers the supervised child's standard streams. It cannot prevent an agent from writing to other files or destinations. Before hosted privacy qualification, inspect platform request and crash logs, native workspace and Git error responses, archive utilities, plugin output and earlier checkpoints. Repeat marker checks on the actual deployment and backups. Preserve required security and accounting records.
+
 ## Private synchronous path
 
 [ephemeralChat](../src/provider-channel/ephemeral.ts) is an internal handler exercised directly in tests. No Worker route or production qualification issuer calls it. Existing keys cannot select it through public request fields. It accepts a model-only key, a matching alias, bounded text Chat Completions messages and explicit `store: false`. It rejects tools, background work, streaming, attachments, other endpoints, agent credentials and unknown options. It bypasses the durable provider jobs, conversation runtime, memory review, delivery and recovery paths.
