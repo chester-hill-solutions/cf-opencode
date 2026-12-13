@@ -420,8 +420,131 @@ async function cancelsObsoleteReviewDownloads(page: Page, set: Fixture) {
   assert.equal(set.workRequests.length + set.publications.length, 0)
 }
 
+const diffText = [
+  "diff --git a/src/format.ts b/src/format.ts",
+  "index " + "c".repeat(40) + ".." + "d".repeat(40) + " 100644",
+  "--- a/src/format.ts", "+++ b/src/format.ts", "@@ -1,3 +1,3 @@",
+  " export function amount(units: number) {",
+  "-\treturn (units / 100).toFixed(2)",
+  "+\treturn (units / 1000).toFixed(3)  ",
+  " }",
+  "diff --git a/tests/format.test.ts b/tests/format.test.ts",
+  "new file mode 100644", "--- /dev/null", "+++ b/tests/format.test.ts",
+  "@@ -0,0 +1,3 @@", "+import { amount } from '../src/format'",
+  "+expect(amount(1250)).toBe('1.250')", "+// <img src=x onerror=attack()>",
+  "\\ No newline at end of file", "",
+].join("\n")
+
+function diffFixture(page: Page) {
+  const { base, commit, tree } = selection
+  const revision = { base, commit, tree }
+  const header = workspacePatchHeader(combination.repository, revision)
+  let body = diffText, status = 200, requests = 0
+  const pause = pausedSummary()
+  async function intercept(route: Route) {
+    const request = route.request(), url = new URL(request.url())
+    assert.equal(request.method(), "GET")
+    assert.equal(request.headers().authorization, undefined)
+    assert.deepEqual(Object.fromEntries(url.searchParams), { bindingID, ...revision })
+    if (url.pathname.endsWith("/changes")) return route.fulfill({ json: { revision, totalFiles: 2, files: [
+      { path: "tests/format.test.ts", status: "added", category: "test" },
+      { path: "src/format.ts", status: "modified", category: "other" },
+    ] } })
+    assert(url.pathname.endsWith("/patch"))
+    requests++
+    if (status === 202) {
+      pause.requested.resolve()
+      await pause.released.promise
+      try { await route.fulfill({ contentType: "application/octet-stream", body: header + diffText }) }
+      catch { /* Cancelling the review can abort the browser request. */ }
+      finally { pause.settled.resolve() }
+      return
+    }
+    if (status !== 200) return route.fulfill({ status, json: { error: "Unavailable" } })
+    await route.fulfill({ contentType: "application/octet-stream", body: header + body })
+  }
+  return {
+    setup: () => page.route("**" + conversationPath + "/workspace/review/*?*", intercept),
+    respond: (code: number, text = diffText) => { body = text; status = code },
+    count: () => requests, pause,
+  }
+}
+
+async function previewDiff(page: Page, set: Fixture) {
+  const source = diffFixture(page)
+  await source.setup()
+  await openReview(page)
+  const summary = page.getByText("Committed diff", { exact: true })
+  await page.getByText("Changed files", { exact: true }).press("Enter")
+  await page.getByText("tests/format.test.ts", { exact: true }).waitFor()
+  assert.equal(source.count(), 0)
+  await summary.press("Enter")
+  const panel = page.locator(".review-inspection")
+  const viewport = panel.locator('[data-slot="code-block-viewport"]')
+  await viewport.waitFor()
+  assert.equal(source.count(), 1)
+  const title = panel.locator('[data-slot="code-block-title"]')
+  assert(await title.evaluate(node => node.clientHeight <= parseFloat(getComputedStyle(node).lineHeight) + 1))
+  assert(await viewport.evaluate(node => node.clientWidth >= Math.min(innerWidth - 72, 640)))
+  assert.equal(await viewport.textContent(), diffText)
+  assert.equal(await viewport.locator("img").count(), 0)
+  assert.equal(await viewport.locator('[data-change="removed"]').count(), 1)
+  assert.equal(await viewport.locator('[data-change="added"]').count(), 4)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  if (process.env.WORK_REVIEW_SCREENSHOTS) await panel.screenshot({
+    path: resolve(process.env.WORK_REVIEW_SCREENSHOTS, "diff-" + page.viewportSize()?.width + ".png"),
+  })
+  await page.keyboard.press("Tab")
+  await page.keyboard.press("Tab")
+  assert(await viewport.evaluate(node => document.activeElement === node))
+  if (await viewport.evaluate(node => node.scrollWidth > node.clientWidth)) {
+    await viewport.press("ArrowRight")
+    await page.waitForFunction(() => (document.querySelector('[data-slot="code-block-viewport"]')?.scrollLeft ?? 0) > 0)
+  }
+  await button(page, "Copy code").click()
+  await button(page, "Copied").waitFor()
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), diffText)
+  assert(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes("format.test.ts")))
+  await summary.press("Enter")
+  await viewport.waitFor({ state: "detached" })
+  assert.equal(set.workRequests.length + set.publications.length, 0)
+}
+
+async function unavailableDiff(page: Page, set: Fixture) {
+  const source = diffFixture(page)
+  await source.setup()
+  await openReview(page)
+  const summary = page.getByText("Committed diff", { exact: true })
+  for (const [status, text, message] of [
+    [403, "", /Access denied/], [409, "", /revision changed/],
+    [200, "diff --git a/logo b/logo\nGIT binary patch\nliteral 120\n", /includes binary changes/],
+    [200, diffText.repeat(240), /too large to preview/], [200, diffText.slice(0, -2), /patch is incomplete/],
+  ] as const) {
+    source.respond(status, text)
+    await summary.press("Enter")
+    await page.getByText(message).waitFor()
+    assert.equal(await page.locator('[data-slot="code-block"]').count(), 0)
+    await summary.press("Enter")
+    await page.getByText(message).waitFor({ state: "detached" })
+  }
+  source.respond(503)
+  await summary.press("Enter")
+  await button(page, "Retry committed diff").waitFor()
+  source.respond(202)
+  await button(page, "Retry committed diff").press("Enter")
+  await source.pause.requested.promise
+  assert(await summary.evaluate(node => node === document.activeElement))
+  await button(page, "Refresh review").press("Enter")
+  await summary.waitFor()
+  source.pause.released.resolve()
+  await source.pause.settled.promise
+  assert.equal(await page.locator('[data-slot="code-block"]').count(), 0)
+  assert.equal(set.workRequests.length + set.publications.length, 0)
+}
+
 async function scenario(browser: Browser, run: (page: Page, set: Fixture) => Promise<void>, width = 390) {
-  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: 800 } })
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: width === 320 ? 568 : 800 },
+    permissions: ["clipboard-read", "clipboard-write"] })
   try {
     const page = await context.newPage()
     const errors: string[] = []
@@ -451,4 +574,6 @@ try {
   await scenario(browser, downloadsExactReviewHandoff, 1240)
   await scenario(browser, cancelsObsoleteReviewDownloads)
   await scenario(browser, cancelsObsoleteReviewDownloads, 1240)
+  for (const width of [1240, 375, 320]) await scenario(browser, previewDiff, width)
+  await scenario(browser, unavailableDiff)
 } finally { await browser.close() }

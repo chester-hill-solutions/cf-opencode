@@ -155,12 +155,12 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
     {bound && <WorkSync key={repository.bindingID} token={token} conversation={conversation}
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
-    {bound &&
+    {bound && <>
+      {changes && <WorkReviewChanges key={JSON.stringify([scope, conversation, repository.repository, changes])}
+        token={token} conversation={conversation} repository={repository.repository} {...changes} />}
       <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable}
-        projectReceipts={review.projectSetup} projectUnavailable={review.projectSetupUnavailable} />}
-    {changes && (
-      <WorkReviewChanges key={`${changes.bindingID}:${changes.base}:${changes.commit}:${changes.tree}`} token={token} conversation={conversation} {...changes} />
-    )}
+        projectReceipts={review.projectSetup} projectUnavailable={review.projectSetupUnavailable} />
+    </>}
     <ReviewResults review={review} />
     {bound && <>
       {review.githubCI && <WorkGitHubCI key={JSON.stringify([changes ?? repository.bindingID, version, scope])}

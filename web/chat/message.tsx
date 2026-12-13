@@ -1,6 +1,6 @@
 import { Check, Copy } from "lucide-react"
 import { useState, type ReactNode } from "react"
-import { Button } from "@aboiteau/ui"
+import { Button, CodeBlock } from "@aboiteau/ui"
 
 type Code = { kind: "code"; language: string; text: string }
 type Block = Code | { kind: "heading" | "paragraph" | "quote" | "ordered" | "bullets"; lines: string[] }
@@ -71,12 +71,11 @@ function inline(text: string): ReactNode {
 }
 
 function BlockView({ block }: { block: Block }) {
-  if (block.kind === "code") return (
-    <div className="chat-code">
-      <div><span>{block.language || "Code"}</span><CopyText text={block.text} label="Copy code" /></div>
-      <pre><code>{block.text}</code></pre>
-    </div>
-  )
+  if (block.kind === "code") {
+    const diff = /^(diff|patch)(?:\s|$)/i.test(block.language)
+    return diff ? <CodeBlock variant="diff" title="Suggested diff" code={block.text} /> :
+      <CodeBlock language={block.language || "Code"} code={block.text} />
+  }
   if (block.kind === "heading") return <h3>{inline((block.lines[0] ?? "").replace(/^#+ /, ""))}</h3>
   if (block.kind === "quote") return <blockquote>{inline(block.lines.map(line => line.slice(2)).join("\n"))}</blockquote>
   if (block.kind === "paragraph") return <p>{inline(block.lines.join("\n"))}</p>
