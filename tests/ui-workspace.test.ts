@@ -456,16 +456,18 @@ test("failed turns render admission next-step guidance in Work", () => {
 })
 
 test("Work distinguishes a retired reservation with unknown cost from a confirmed interruption", () => {
-  for (const observedStop of [true, false]) {
+  for (const { observedStop, settled } of [{ observedStop: true, settled: true }, { observedStop: false, settled: true }, { observedStop: false, settled: false }]) {
     const turn = {
       id: "turn_stopped", state: observedStop ? "cancelled" : "failed", acceptedAt: "2026-12-09T00:00:00.000Z",
-      queuePosition: null, accounting: { state: "unknown" }, cancellation: { requested: true, observedStop, settled: true },
+      queuePosition: null, accounting: { state: "unknown" }, cancellation: { requested: true, observedStop, settled },
     }
     const markup = renderToStaticMarkup(createElement(WorkTurns, {
       token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
       work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
     }))
-    expect(markup).toContain("Reservation closed. Cost unknown. " + (observedStop ? "Stop confirmed." : "Interruption unconfirmed."))
+    expect(markup).toContain(observedStop ? "Stop confirmed." : "Interruption unconfirmed.")
+    expect(markup).toContain(settled ? "Reservation closed. Cost unknown." : "Settlement pending.")
+    if (!settled) expect(markup).not.toContain("Cost unknown")
     expect(markup).not.toContain("Usage settled")
   }
 })
