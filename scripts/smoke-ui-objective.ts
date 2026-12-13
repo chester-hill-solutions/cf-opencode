@@ -122,7 +122,8 @@ async function chat(page: Page) {
   assert(!await page.locator("body").innerText().then(text => text.includes(receipt.goal)))
   assert(!await page.evaluate(goal => JSON.stringify([sessionStorage, localStorage]).includes(goal), receipt.goal))
   await page.keyboard.press("Escape")
-  if (await button(page, "Close history").isVisible()) await button(page, "Close history").click()
+  const close = page.locator('[data-slot="sheet-close"]')
+  if (await close.isVisible()) await close.click()
   assert.equal(await prompt.inputValue(), "Unsent message")
 }
 

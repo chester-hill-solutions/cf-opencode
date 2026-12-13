@@ -1,9 +1,12 @@
 import { ArrowUp } from "lucide-react"
-import { Button, Textarea } from "@aboiteau/ui"
-import type { FormEvent, Ref } from "react"
+import {
+  Alert, AlertDescription, InputGroup, InputGroupAddon, InputGroupButton, InputGroupText, InputGroupTextarea, Kbd,
+} from "@aboiteau/ui"
+import type { FormEvent, ReactNode, Ref } from "react"
 import { WORK_ORDER_GOAL_LIMIT } from "../../src/work-order"
 
 interface InputProps {
+  controls?: ReactNode
   draft: string
   change(value: string): void
   locked: boolean
@@ -36,12 +39,12 @@ export function ChatInput(props: InputProps) {
   }
   return (
     <form className="chat-composer" onSubmit={submit}>
-      {recovering && !error && <p role="status">{recovering}</p>}
-      {error && <p role="alert" className="field-error">{error}</p>}
+      {recovering && !error && <Alert variant="warning" role="status"><AlertDescription>{recovering}</AlertDescription></Alert>}
+      {error && <Alert variant="destructive" role="alert"><AlertDescription>{error}</AlertDescription></Alert>}
       {notice.startsWith("Request recorded") && <p role="status">{notice}</p>}
-      <div className="chat-input">
-        <Textarea id="workspace-prompt" ref={prompt} rows={2} required value={draft} aria-label="Message"
-          aria-describedby="chat-hint" readOnly={pending} placeholder="Message your agent…"
+      <InputGroup className="chat-input" aria-label="Compose message">
+        <InputGroupTextarea id="workspace-prompt" ref={prompt} rows={2} required value={draft} aria-label="Message"
+          aria-describedby="chat-hint" aria-invalid={draft.length > WORK_ORDER_GOAL_LIMIT} readOnly={pending} placeholder="Message your agent…"
           onChange={event => change(event.target.value)}
           onKeyDown={event => {
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
@@ -49,17 +52,18 @@ export function ChatInput(props: InputProps) {
             event.preventDefault()
             if (!disabled && (!recovering || canRetry)) event.currentTarget.form?.requestSubmit()
           }} />
-        <div className="chat-send">
-          <span className={draft.length > WORK_ORDER_GOAL_LIMIT ? "field-error" : ""}>
+        <InputGroupAddon align="block-end" className="chat-send">
+          <InputGroupText className={draft.length > WORK_ORDER_GOAL_LIMIT ? "field-error" : ""}>
             {draft.length} / {WORK_ORDER_GOAL_LIMIT}
-          </span>
-          {recovering && <Button type="button" variant="outline" size="sm" isDisabled={disabled} onPress={replace}>Send as new</Button>}
-          {(!recovering || canRetry) && <Button type="submit" isDisabled={disabled} size="sm">
+          </InputGroupText>
+          {props.controls}
+          {recovering && <InputGroupButton type="button" variant="outline" size="sm" isDisabled={disabled} onPress={replace}>Send as new</InputGroupButton>}
+          {(!recovering || canRetry) && <InputGroupButton type="submit" variant="default" isDisabled={disabled} size="sm" pending={pending} pendingLabel="Sending…">
             {label(props)} <ArrowUp aria-hidden="true" size={16} />
-          </Button>}
-        </div>
-      </div>
-      <p id="chat-hint">Messages are saved in Work. Keep secrets out of chat.<span> Shift + Enter for a new line.</span></p>
+          </InputGroupButton>}
+        </InputGroupAddon>
+      </InputGroup>
+      <p id="chat-hint">Messages are saved in Work. Keep secrets out of chat.<span> <Kbd>Shift</Kbd> + <Kbd>Enter</Kbd> for a new line.</span></p>
     </form>
   )
 }

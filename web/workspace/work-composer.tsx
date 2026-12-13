@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type Ref } from "react"
+import { useRef, useState, type FormEvent, type ReactNode, type Ref } from "react"
 import { Button, FieldError } from "@aboiteau/ui"
 import type { WorkOrderDetails } from "../../src/work-order"
 import { ChatInput } from "../chat/composer"
@@ -20,7 +20,7 @@ interface ComposerProps {
   bindingSaving: boolean
   onSubmissions(entries: WorkSubmission[]): void
   onAccepted(turnID: string, text: string): void
-  chat?: { onDirty(value: boolean): void; queued: boolean }
+  chat?: { onDirty(value: boolean): void; queued: boolean; controls?: ReactNode }
 }
 
 function activeScope() {
@@ -179,10 +179,10 @@ export function WorkComposer({ token, conversation, scope, submission, promptRef
   }
 
   const redirect = otherComposer(recovering, Boolean(chat))
-  if (redirect) return redirect
+  if (redirect) return <>{redirect}{chat?.controls}</>
   if (chat) return (
     <ChatInput draft={draft} change={value => { setDraft(value); setError(""); chat.onDirty(!!value) }}
-      locked={bindingSaving} pending={pending} queued={chat.queued} error={error} notice={notice}
+      locked={bindingSaving} pending={pending} controls={chat.controls} queued={chat.queued} error={error} notice={notice}
       prompt={promptRef} submit={submit} recovering={chatRecovery(recovering)}
       canRetry={!!recovering && submissionCanReplay(recovering)} sendNew={() => void send(true)} />
   )
