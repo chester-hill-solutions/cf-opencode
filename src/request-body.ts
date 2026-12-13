@@ -6,6 +6,7 @@ const bounded = new WeakSet<Request>()
 
 const limits: readonly [RegExp, number][] = [
   [/^\/v1(?:\/|$)/, 65_536],
+  [/^\/api\/objectives\//, 32 * 1024],
   [/^\/api\/agent\/provider-keys$/, 4096],
   [/^\/api\/workspace\/(?:members|invitations(?:\/preview)?|accept)$/, 4096],
   [/^\/api\/tenants\/[^/]+\/workspace\/(?:members|invitations)$/, 4096],
