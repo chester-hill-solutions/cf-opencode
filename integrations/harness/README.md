@@ -11,6 +11,30 @@ conversation images. Operators must complete the
 [compatibility checks](../../docs/runbook.md#prepare-and-recover-a-branch-in-work)
 and set `WORKSPACE_PINNED_STARTS=true` before the endpoint will accept a grant.
 
+## Reopen a saved goal in Work
+
+In signed-in Work, choose **Saved goal** and **New goal**. Enter your
+intent, acceptance criteria, constraints, spending ceiling and open questions.
+Save the goal and keep its ID or link. Use **Saved goal** on another device
+to paste the ID, or run this command in a checkout with dependencies installed.
+Replace the example origin and ID with your own.
+
+```sh
+bun --no-env-file scripts/objective-resume.ts https://work.example.invalid 15eb6b88-2249-4577-98c4-bba4e908728b --open
+```
+
+Omit `--open` to print the link. The command constructs a URL only. Work checks
+the signed-in account, workspace and selected agent on every read and write.
+The ID grants no access. Use HTTPS, or HTTP on loopback for local development.
+No branch token, agent coordination or pinned starts are needed for this flow.
+
+A [saved goal](../../docs/objectives.md) records a plan. Saving never starts
+a task, grants permission or reserves money. Zero means no new spending.
+After competing edits, compare the latest saved revision with your draft
+before saving again. If you lose a reply, check the saved version first.
+The revision history keeps up to 32 versions. Unknown costs and unverified
+results stay explicit. Keep secrets and private links out of the plan.
+
 ## Try delegated review locally
 
 Before connecting a deployment, run the [local pilot](objective-pilot.md)
