@@ -7,6 +7,8 @@ import {
 } from "../../../../../scripts/standalone-workspace-ledger"
 
 export type Entry = { key: string; intent: string; receipt: string; wake: string; state: "held" }
+// Only deliberate caller rejections leave a fenced controller usable.
+export class RequestError extends Error {}
 const unavailable = "Authority unavailable. Stop and inspect the original request."
 
 export function verifyFixture(root: string) {
@@ -37,15 +39,15 @@ function barrier(root: string, { directorySync, beforeDirectorySync }: Options) 
       } finally {
         closeSync(fd)
       }
-    } catch {
-      throw new Error("Commit uncertain. Inspect the original request before retrying.")
+    } catch (cause) {
+      throw new Error("Commit uncertain. Inspect the original request before retrying.", { cause })
     }
   }
 }
 
-function entry(key: string, intent: string): Entry {
+function entry(key: string, intent: string): Entry | undefined {
   const id = typeof key === "string" && /^op-([1-9]|10)$/.exec(key)?.[1]
-  if (!id || intent !== "reserve-" + id) throw new Error("Invalid synthetic request")
+  if (!id || intent !== "reserve-" + id) return undefined
   return { key, intent, receipt: "receipt-" + id, wake: "wake-" + id, state: "held" }
 }
 
@@ -129,10 +131,11 @@ export async function openAuthority(root: string, options: Options = {}) {
         const log = await snapshot(tx)
         const original = log.find(row => row.key === key)
         if (original) {
-          if (original.intent !== intent) throw new Error("Request conflict. Inspect the original request.")
+          if (original.intent !== intent) throw new RequestError("Request conflict. Inspect the original request.")
           return original
         }
         const held = entry(key, intent)
+        if (!held) throw new RequestError("Invalid synthetic request")
         const seq = log.length + 1
         await tx.put("receipt/" + key, seq)
         await tx.put("wake/" + held.wake, held.receipt)

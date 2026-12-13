@@ -1,4 +1,6 @@
 """Host oracle controls. No virtual machine, package install or formatter runs."""
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import tempfile
@@ -26,6 +28,48 @@ class Oracle(unittest.TestCase):
         for override in ({"before": []}, {"lookup": None}, {"replay": entry | {"wake": "wrong"}},
                          {"conflict": False}, {"conflict": 1}, {"after": [entry, entry]}):
             self.assertFalse(boot.journal_pair(entry, data | override))
+
+    def test_owner_requires_exact_handoff_and_one_pair(self):
+        prior = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        current = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        entry = dict(key="op-1", intent="reserve-1", receipt="receipt-1", wake="wake-1", state="held")
+        ack = dict(generation=prior, entry=entry)
+        data = dict(before=[entry], lookup=entry, replay=entry, conflict=True, after=[entry],
+                    previous=prior, generation=current, staleRejected=True)
+        for change in ({}, {"previous": current}, {"generation": prior}, {"generation": "bad"},
+                       {"staleRejected": False}, {"staleRejected": 1}, {"before": []},
+                       {"lookup": None}, {"after": [entry, entry]}, {"conflict": False}):
+            with self.subTest(fields=list(change)), tempfile.TemporaryDirectory() as name:
+                output = StringIO()
+                with patch("boot.stage"), patch("boot.boot", side_effect=["seed", ack, data | change]) as run:
+                    with redirect_stdout(output):
+                        self.assertEqual(boot.trial(None, Path(name), "journal-owner"), not change)
+                    self.assertEqual(run.call_args.args[-1], prior)
+                    self.assertNotIn(prior, output.getvalue())
+                    self.assertNotIn(current, output.getvalue())
+
+    def test_owner_handoff_waits_for_reader(self):
+        prior = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as name, patch("boot.sp.Popen") as launch:
+            root = Path(name)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-test").touch()
+            child = launch.return_value.__enter__.return_value
+            child.wait.return_value = -9
+            with patch("boot.observe", return_value="READY other"), self.assertRaises(RuntimeError):
+                boot.boot(root, root, "journal-owner", "read", "trial", prior)
+            child.stdin.write.assert_not_called()
+            with patch("boot.observe", side_effect=["READY journal-owner", "READ journal-owner trial {}"]):
+                self.assertEqual(boot.boot(root, root, "journal-owner", "read", "trial", prior), {})
+            child.stdin.write.assert_called_once_with((prior + "\n").encode("ascii"))
+            child.stdin.flush.assert_called_once()
+            self.assertNotIn(prior, str(launch.call_args))
+
+    def test_owner_requires_valid_write_generation(self):
+        for invalid in (None, {}, {"generation": "", "entry": {}}, {"generation": 1, "entry": {}}):
+            with tempfile.TemporaryDirectory() as name, patch("boot.stage"), patch("boot.boot", side_effect=["seed", invalid]):
+                with self.assertRaisesRegex(RuntimeError, "Invalid controller acknowledgement"):
+                    boot.trial(None, Path(name), "journal-owner")
 
     def test_journal_is_opt_in(self):
         self.assertEqual(boot.ENGINES, ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir"))

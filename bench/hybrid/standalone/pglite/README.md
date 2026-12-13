@@ -132,17 +132,42 @@ periodic backup research. Neither candidate has earned authority over live work.
 
 | Observation | Safe response |
 | --- | --- |
+| Another controller owns the journal | Leave the owner and its files alone. Check the original request with that owner. After a confirmed exit, reopen the original directory explicitly. |
+| A delayed command has a stale generation | Discard it. Look up the original key with the current owner before deciding what to do next. |
 | A reply went missing | Look up the original operation key in the authoritative source. A matching held receipt and wake record one reservation. They do not prove that an external action completed or settled. Keep unknown costs on hold and reconcile separately. |
 | The same key has a different intent | Reject it. Inspect the original request before considering new work. |
-| The directory sync fails | Treat the commit as uncertain. Close the handle. Reopen the original journal with directory sync enabled, look up the same key and reconcile before dispatch. |
+| A write or directory sync fails | Keep the original error and treat the commit as uncertain. Stop dispatch, correct the storage problem and close the failed handle. Reopen the original journal and reconcile the same key before any retry. |
 | The projection is stale or offline | Use the original journal for the hold. Rebuild PGlite from committed entries and verify every row before serving derived reads. |
 | The authority is missing, damaged or publication is ambiguous | Stop dispatch. Restore and reconcile against independent evidence. Never authorize from the projection or silently select an older snapshot. |
 
+### Check who can write
+
+From this directory after the frozen install, use Linux with
+`/usr/bin/flock` and run `bun test ./journal/controller.test.ts`.
+The [controller](journal/controller.ts) takes a nonblocking exclusive lock
+on the private journal directory before provisioning or opening SQLite.
+It keeps that descriptor through commit, directory sync and ledger close.
+A paused process still owns the lock. The kernel releases it on process
+exit. No owner file needs deletion.
+
+Each open creates a fresh generation. Reads and reservations must supply
+that generation. An old request cannot create a new hold through a later
+owner. The [tests](journal/controller.test.ts) race separate processes,
+attempt a competing open and provisioning at interruption points, then
+kill the owner and check the original receipt and wake before retrying.
+They also check that a late close cannot release the new owner's lock.
+
+This advisory lock covers cooperating controllers on the same local
+directory. The earlier direct ledger experiments bypass it. Generation
+checks do not coordinate different machines, prevent replacement of the
+entire storage volume or provide authorization to external services.
+
 ### Repeat the comparison
 
-From this directory after the frozen install, run the two measurements
-separately. The snapshot fixture needs Linux `/usr/bin/flock` and temporary
-storage for every retained generation. Leave at least 1 GiB free on `/tmp`.
+Run these earlier storage measurements separately. The journal timings
+exclude controller locking and generation checks. The snapshot fixture needs
+Linux `/usr/bin/flock` and temporary storage for every retained generation.
+Leave at least 1 GiB free on `/tmp`.
 
 ```sh
 bun test ./journal/journal.test.ts
@@ -222,6 +247,16 @@ first pair, then rejected the second transaction with PostgreSQL error
 This covers a real capacity error in that relation write. It leaves the
 stalled WAL fault, physical disk behavior and journal durability unresolved.
 
+The [controller capacity test](volume/README.md#sqlite-controller-at-capacity)
+used a separate 112 MiB tmpfs. On `a7180a8` an automatic SQLite rollback
+led the ledger to attempt another rollback, masking the original error.
+The [regression](../../../../tests/standalone-workspace-ledger.test.ts)
+reproduced that failure. The ledger now rolls back only an active transaction.
+All nine ledger tests passed after the fix. In the container the second
+reservation returned `SQLITE_FULL`. Even after capacity was freed, the
+controller refused reads and writes and kept the lock until close. A fresh
+process verified only the first pair before a matching retry.
+
 ### What changed after an abrupt guest reset?
 
 The [default VM profiles](vm/README.md) test storage engines separately
@@ -245,8 +280,26 @@ ran the journal prototype with `--engine journal-dir` and directory sync
 enabled. After the reset, lookup and the event log matched the external
 acknowledgement before any retry. Repeating the original request returned
 the same hold and left exactly one receipt and wake. A changed intent was
-rejected. This result covers the journal path. The full controller,
+rejected. This earlier drill exercised the journal without controller fencing.
+
+The [controller recovery drill](vm/README.md#opt-in-controller-recovery)
+used `--engine journal-owner`. After the outside observer saw the
+acknowledgement and killed QEMU, the controller reopened under a fresh
+generation and recovered the exact pair before replay. The matching retry
+returned the original hold without duplicating it. The owner
+rejected a changed intent and a valid second reservation carrying the old
+generation. This exercises the prototype on one disk. Production dispatch,
 external settlement and host power loss remain unverified.
+
+### What can a backup recover?
+
+The [offline restore rehearsal](restore/README.md) compared a closed
+journal image with independently recorded acknowledgements. It recovered
+two of three pairs. The first hold was unresolved. A separate synthetic
+record showed the second had been resolved. The third was acknowledged
+after the backup and was missing from the image.
+The restored controller rejected a stale read. Dispatch stayed disabled.
+These same-host checks establish no recovery point or recovery time guarantee.
 
 ## What remains blocked
 
@@ -276,10 +329,10 @@ records the CPU without enforcing an architecture restriction.
 Qualify arm64 separately before claiming support. No CPU is cleared for
 PGlite authority by this probe.
 
-One trusted controller would hold an OS-enforced exclusive lock and serialize
-one connection on private local storage. Fence stale owners by generation.
-Keep files, backups and credentials outside agent sandboxes. No shared
-filesystem failover, second ledger or automatic takeover.
+The prototype exercises one trusted controller with a local advisory lock
+and one serialized connection. Keep files, backups and credentials outside
+agent sandboxes. No shared filesystem failover, second ledger or automatic
+takeover.
 
 On restart with retained storage, every acknowledged pair must survive.
 After disk loss, the following **proposed rehearsal targets** require operator

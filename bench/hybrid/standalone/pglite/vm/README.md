@@ -134,3 +134,29 @@ passed. Each recovered the one acknowledged receipt and wake before
 replay, returned the exact entry on retry, rejected the conflicting
 intent and retained one hold afterward. Three successful guest resets
 do not establish host power-loss durability or authorize a cutover.
+
+## Opt-in controller recovery
+
+Run `python3 -B boot.py --sysroot "$stage/sys" --engine journal-owner`.
+Only this profile adds the [controller](../journal/controller.ts) and the
+host’s trusted `/usr/bin/flock` from Debian util-linux (2.41.5-0+deb13u1)
+with its `ldd` dependencies to the guest. Use the same staging steps above.
+
+The same three boots use the controller to provision, reserve and recover.
+The outside observer keeps the writer’s generation from the ACK in memory.
+It passes that value to the new guest over serial with echo disabled.
+Neither generation appears in the JSON report.
+
+A pass requires all the journal checks above, a fresh controller generation
+and rejection of a valid second request (`op-2`, `reserve-2`) made with
+the previous generation. The final event list must still contain only the
+first hold and its receipt and wake. This tests a stale request after guest
+loss on one disk. It cannot establish fencing across hosts or restored copies.
+
+On 2026-12-13, three independent local trials on fresh disposable disks
+passed on the working tree based on `a7180a8`. Each write boot ended in
+SIGKILL after the outside observer received the complete ACK. Each recovery
+boot found the one acknowledged receipt and wake before retry, returned the
+identical hold on replay and refused a changed intent. All three reported
+`freshGeneration: true` and `staleRejected: true` with no second hold.
+Guest resets leave the host page cache intact. Keep live authority unchanged.
