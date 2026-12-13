@@ -29,6 +29,16 @@ unset CONTROL_TOKEN
 docker cp "$work/host.js" "$broker:/tmp/host.js"
 docker cp .wrangler/provider-egress-preflight/probe.js "$guest:/tmp/provider-probe.js"
 docker exec "$guest" chmod 0444 /tmp/provider-probe.js
+# Retry only the idempotent readiness check, never /configure or /start.
+docker exec --user 1001:1001 "$guest" env -u CONTROL_TOKEN bun --no-env-file --no-install -e '
+  const until = Date.now() + 15_000
+  while (Date.now() < until) {
+    const response = await fetch("http://127.0.0.1:4001/health", { redirect: "error", signal: AbortSignal.timeout(1000) }).catch(() => null)
+    if (response?.ok && (await response.json()).ok === true) process.exit(0)
+    await Bun.sleep(200)
+  }
+  process.exit(1)
+'
 docker start "$broker" >/dev/null
 for ((i=0; i<100; i++)); do
   if docker exec "$broker" test -e /tmp/ready 2>/dev/null; then break; fi
