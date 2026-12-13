@@ -1,0 +1,177 @@
+import { env, runInDurableObject } from "cloudflare:test"
+import { beforeAll, expect, it, vi } from "vitest"
+// @ts-expect-error SQL fixture loaded as raw text
+import migration from "../migrations/0002_auth_identity.sql?raw"
+import { applyMigration } from "./helpers/tenancy-schema"
+import { boot, budget, db, grant, prepareTenant, secret } from "./helpers/repository-runtime"
+import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
+import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
+import { repositorySpend } from "../src/provider-channel/repository-spend"
+import { turnStatusReceipt } from "../src/conversation/turn-replies"
+import { ConversationStore } from "../src/state"
+import { Settings } from "../src/settings-do"
+import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
+import { orders } from "../integrations/harness/objective-spec"
+import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
+
+declare const __REPOSITORY_LOOPBACK__: string
+const bridge = globalThis.fetch.bind(globalThis)
+// "complete" reaches the call limit. Recovery then retires its slot.
+// "stop" is requested before the third dispatch, "late" while it is in flight.
+const scenarios = {
+  complete: { status: 200, sends: 3, charged: 3, stop: "recovery" },
+  stop: { status: 403, sends: 2, charged: 2, stop: "requested" },
+  late: { status: 403, sends: 3, charged: 3, stop: "requested" },
+  settling: { status: 403, sends: 3, charged: 3, stop: "recovery" },
+  unknown: { status: 502, sends: 3, charged: 2, stop: "unknown" },
+} as const
+type Mode = keyof typeof scenarios
+
+beforeAll(async () => { await applyMigration(db, migration); await prepareTenant() })
+
+async function exchange<T>(command: object) {
+  const reply = await bridge(__REPOSITORY_LOOPBACK__, { method: "POST", redirect: "manual", body: JSON.stringify(command) })
+  if (!reply.ok) throw new Error("Local OpenCode failed")
+  return reply.json<T>()
+}
+
+function completion(step: number) {
+  const path = "contract.json"
+  const name = step === 1 ? "read" : "patch"
+  const input = step === 1 ? { path } : { patchText: '*** Begin Patch\n*** Update File: contract.json\n@@\n-{"unit":"cent","scale":100}\n+{"unit":"mill","scale":1000}\n*** End Patch' }
+  const fn = { name, arguments: JSON.stringify(input) }
+  const action = { id: name + "_contract", type: "function", function: fn }
+  const message = { role: "assistant", ...(step === 3 ? { content: "Edit applied." } : { content: null, tool_calls: [action] }) }
+  return Response.json({ choices: [{ message, finish_reason: step === 3 ? "stop" : "tool_calls" }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
+}
+
+function syntheticProvider(cancel: () => Promise<void>, mode: Mode) {
+  let calls = 0
+  vi.stubGlobal("fetch", vi.fn(async (request: Request) => {
+    if (request.url !== "https://api.openai.com/v1/chat/completions" || request.headers.get("authorization") !== "Bearer " + secret) {
+      throw new Error("Unexpected model request")
+    }
+    const body = await request.json<{ messages: { role: string; tool_call_id?: string; content?: string }[] }>()
+    expect(body.messages.filter(m => m.role === "user").map(m => m.content)).toEqual([orders.contract.goal])
+    const tools = body.messages.filter(m => m.role === "tool").map(m => m.tool_call_id)
+    expect(tools).toEqual(["read_contract", "patch_contract"].slice(0, calls))
+    calls++
+    if (calls === 3 && mode === "late") await cancel()
+    if (calls === 3 && mode === "unknown") throw new Error("Synthetic transport interruption")
+    return completion(calls)
+  }))
+  return () => calls
+}
+
+function request(token: string, body: string) {
+  return new Request("http://" + PROVIDER_PROXY_HOST + PROVIDER_PROXY_PATH, {
+    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body,
+  })
+}
+
+// Lose only the acknowledgement. The real Settings ledger has applied
+// the usage event and the broker still owns its unresolved reservation.
+function interruptLedger() {
+  const send = Settings.prototype.fetch
+  let interrupted = false
+  vi.spyOn(Settings.prototype, "fetch").mockImplementation(async function (this: Settings, req) {
+    const result = await send.call(this, req)
+    if (interrupted || new URL(req.url).pathname !== "/usage" || !result.ok) return result
+    await result.arrayBuffer()
+    interrupted = true
+    return new Response(null, { status: 503 })
+  })
+  return () => interrupted
+}
+
+type Wire = { body: string; sessionID: string }
+
+async function stepResponse(mode: Mode, step: number, ready: Awaited<ReturnType<typeof boot>>, wire: Wire) {
+  if (step === 3 && mode === "stop") await ready.cancel()
+  const lost = step === 3 && mode === "settling" ? interruptLedger() : undefined
+  const reply = await repositoryBrokerRequest(ready.host, request(ready.token, wire.body))
+  if (lost) expect(lost()).toBe(true)
+  const text = await reply.text()
+  expect(reply.status).toBe(step < 3 ? 200 : scenarios[mode].status)
+  if (!reply.ok) expect(text).toBe("")
+  expect(text.includes(secret)).toBe(false)
+  return text
+}
+
+async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
+  const { current, token, sessionID, cancel } = ready
+  const sent = syntheticProvider(cancel, mode)
+  const start = { mode, sessionID, turnID: current.turnID, branch: current.repository.workingBranch, token }
+  let wire = await exchange<Wire>({ start })
+  for (let step = 1; step <= 3; step++) {
+    expect(wire.sessionID).toBe(sessionID)
+    expect(wire.body.includes(secret)).toBe(false)
+    const text = await stepResponse(mode, step, ready, wire)
+    expect(sent()).toBe(Math.min(step, scenarios[mode].sends))
+    if (step === 3) {
+      const proof = await exchange({ finish: text })
+      expect(proof).toEqual({ requests: 3, edits: 1, restarted: true })
+    } else wire = await exchange<Wire>({ reply: text })
+  }
+  return { token, body: wire.body }
+}
+
+async function verifySettlement(host: RepositoryHost, mode: Mode) {
+  const before = await repositorySpend(host)
+  const { charged: known, sends: count, stop } = scenarios[mode]
+  expect(before.knownUSD).toBeCloseTo(known * 0.00002, 10)
+  if (mode === "settling") {
+    expect(before.attempts.at(-1)?.phase).toBe("settling")
+    expect(await budget()).toMatchObject({ reservedUSD: 0.266 })
+  }
+  if (mode === "complete") expect(before.stop).toBe("call_limit")
+  await recoverRepositoryCall(host)
+  const spend = await repositorySpend(host)
+  await recoverRepositoryCall(host)
+  expect(await repositorySpend(host)).toEqual(spend)
+  expect(spend).toMatchObject({ stop, ledgerConfirmed: mode !== "unknown", slot: "contract", envelopeUSD: 0.798 })
+  expect(spend.attempts).toHaveLength(count)
+  expect(new Set(spend.attempts.map(a => a.reservationID)).size).toBe(count)
+  expect(spend.attempts.map(a => a.phase)).toEqual(mode === "unknown"
+    ? ["settled", "settled", "uncertain"] : Array(count).fill("settled"))
+  expect(spend.costUSD).toBe(mode === "unknown" ? null : before.knownUSD)
+  expect(spend.unconfirmedReservationUSD).toBe(mode === "unknown" ? 0.266 : 0)
+  const ledger = await budget()
+  expect(ledger.costUSD).toBeCloseTo(known * 0.00002, 10)
+  expect(ledger.reservedUSD).toBe(mode === "unknown" ? 0.266 : 0)
+}
+
+for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broker accounting " + mode, async () => {
+  const granted = await grant()
+  const stub = () => env.CONVERSATION.getByName(granted.current.key)
+  try {
+    const replay = await runInDurableObject(stub(), async (_, ctx) => execute(mode, await boot(granted, ctx.storage)))
+    await expect(runInDurableObject(stub(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    await runInDurableObject(stub(), async (_, ctx) => {
+      const host = granted.host(ctx.storage)
+      if (mode === "stop" || mode === "late") {
+        const turn = await new ConversationStore(ctx.storage).getTurn(granted.current.turnID)
+        expect(turn?.cancellation).toMatchObject({ requested: true, observedStop: false, settled: false })
+      }
+      expect((await repositoryBrokerRequest(host, request(replay.token, replay.body))).status).toBe(403)
+      expect(await repositorySpend(host)).toMatchObject({
+        turnID: granted.current.turnID, objectiveID: granted.current.intent.objectiveID,
+      })
+      await verifySettlement(host, mode)
+      if (mode === "unknown") {
+        // Ordinary Work failure can close while the last inference is still unpriced.
+        const store = new ConversationStore(ctx.storage)
+        await store.settleTurnRecord(granted.current.turnID, true)
+        await store.patch({ phase: "idle" })
+        const status = await turnStatusReceipt(store, granted.current.turnID)
+        expect(await status.json()).toMatchObject({ turn: { state: "failed", accounting: { state: "unknown" } } })
+      }
+      expect((await repositoryBrokerRequest(host, request(replay.token, replay.body))).status).toBe(403)
+      expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
+    })
+  } finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+}, 55_000)
