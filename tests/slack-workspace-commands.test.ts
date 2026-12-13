@@ -300,6 +300,28 @@ test("publish names the draft pull request and reports a refusal without claimin
   expect(missingIdentity).toContain("No push or pull request was attempted")
 })
 
+test("failed evidence directs Slack users to the pull request and limits retry guidance to recent publications", async () => {
+  const f = fixture()
+  const id = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const status = (requestID?: string) => handleSlackWorkspaceCommand("publish", "status", {
+    ...f.service,
+    publishRequestID: async () => id,
+    publish: async () => { throw new Error("status must not publish") },
+    publishStatus: async () => Response.json({
+      publication: { requestID, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12" } },
+      evidence: { state: "failed" },
+    }),
+  })
+  const reply = await status(id)
+  expect(reply).toContain("Check the pull request for an evidence comment.")
+  expect(reply).toContain(`\`!publish retry ${id}\` can resend evidence only for recent publications.`)
+  for (const invalid of [undefined, "invalid"]) {
+    const fallback = await status(invalid)
+    expect(fallback).toContain("Check the pull request")
+    expect(fallback).not.toContain("!publish retry")
+  }
+})
+
 test("Slack publication requires an explicit revision and retries only the frozen request ID", async () => {
   const f = fixture()
   const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"

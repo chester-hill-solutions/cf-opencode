@@ -14,6 +14,10 @@ import {
   summarizeReviewEvidence, type ReviewEvidenceCheck, type ReviewEvidenceRecord, type ReviewEvidenceSummary,
 } from "../workspace-review-evidence"
 
+import {
+  bindingDigest, isPublicationOutcome, OUTCOME_PREFIX, publicationOutcome, requestDigest, type StaleEffect,
+} from "./publication-outcome"
+
 export const PUBLICATION_KEY = "workspacePublication"
 const JOURNAL = "workspacePublicationJournal"
 export const EVIDENCE_KEY = "workspaceReviewEvidence"
@@ -26,8 +30,10 @@ interface PublicationIntent {
   input: ReviewedRequest
   binding: WorkspaceRepositoryReceipt
 }
-type PendingIntent = PublicationIntent & { stage: "prepared" | "attempting" | "pushed" }
-type StaleEffect = "possible" | "branch_verified" | "pull_request_verified"
+type PendingIntent = PublicationIntent & (
+  { stage: "prepared" | "attempting" } |
+  { stage: "pushed"; draft?: "ready" | "attempted" | "matched" }
+)
 type Entry = PendingIntent | PublicationIntent & (
   { stage: "stale"; effect?: StaleEffect } |
   { stage: "completed"; receipt: PublicationReceipt }
@@ -53,6 +59,7 @@ export interface WorkspacePublishDeps {
 /** A discarded workspace can bind again while publication history stays scoped to its old binding. */
 export function isRetainedPublicationMetadata(key: string, value: unknown): boolean {
   try {
+    if (key.startsWith(OUTCOME_PREFIX)) return isPublicationOutcome(key, value)
     if (key === PUBLICATION_KEY) return Boolean(parsePublicationReceipt(value))
     if (key === EVIDENCE_KEY) {
       return Array.isArray(value) && value.length <= HISTORY_LIMIT &&
@@ -105,15 +112,15 @@ export async function workspacePublishRoute(request: Request, deps: WorkspacePub
  * remote surfaces as stale instead of publishing the wrong revision.
  */
 export async function workspacePublishReviewedSelection(deps: WorkspacePublishDeps, requestID: string): Promise<Response> {
-  return deps.withLock(async () => {
-    const binding = await currentBinding(deps)
-    if (!binding) return reply({ error: "Publish a reviewed revision from a materialized repository binding.", code: "WORKSPACE_NOT_BOUND" }, 409)
-    const token = await readyToken(deps)
-    if (token instanceof Response) return token
-    const selection = await readSelection(deps, binding, token)
-    if (!selection) return reviewRequired()
-    return publish(deps, { requestID, revision: selection })
-  })
+  return deps.withLock(() => publish(deps, { requestID }, true))
+}
+
+async function resolveNewSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, requestID: string) {
+  const token = await readyToken(deps)
+  if (token instanceof Response) return token
+  const selection = await readSelection(deps, binding, token)
+  if (!selection) return reviewRequired()
+  return publish(deps, { requestID, revision: selection })
 }
 
 async function currentBinding(deps: WorkspacePublishDeps): Promise<WorkspaceRepositoryReceipt | null> {
@@ -168,7 +175,7 @@ export async function readWorkspacePublicationReview(
   const completed = history.find(entry => entry.stage === "completed")
   const latest = history[0]
   const publication = completed?.stage === "completed" ? completed.receipt : legacy && legacyMatches(legacy, binding) ? legacy : null
-  const evidence = publication ? await evidenceSummary(storage, binding, publication) : null
+  const evidence = publication ? await evidenceSummary(storage, binding, publication).catch(() => null) : null
   return {
     pending: active ? { requestID: active.input.requestID, revision: active.input.revision } : null,
     publication,
@@ -215,17 +222,40 @@ function resumeOnly(input: PublicationRequest) {
   return input.revision === undefined && input.title === undefined && input.body === undefined
 }
 
-async function publish(deps: WorkspacePublishDeps, input: PublicationRequest): Promise<Response> {
+function historyUnavailable(error = "Publication history could not be verified. Retry the same request.") {
+  return reply({ code: "WORKSPACE_PUBLICATION_HISTORY_UNAVAILABLE", error }, 503)
+}
+
+async function replayOutcome(storage: PublicationStorage, binding: WorkspaceRepositoryReceipt, input: PublicationRequest) {
+  const key = OUTCOME_PREFIX + input.requestID
+  try {
+    const outcome = await storage.get<unknown>(key)
+    if (outcome === undefined) return undefined
+    if (!isPublicationOutcome(key, outcome)) return historyUnavailable()
+    if (outcome.bindingDigest !== await bindingDigest(binding)) return conflict(input.requestID)
+    if (!resumeOnly(input) && outcome.requestDigest !== await requestDigest(input)) return conflict(input.requestID)
+    if (outcome.stage === "stale") return stale(input.requestID, outcome.effect)
+    if (!legacyMatches(outcome.receipt, binding)) return historyUnavailable()
+    return reply({ publication: outcome.receipt, evidence: outcome.evidence })
+  } catch { return historyUnavailable() }
+}
+
+async function publish(deps: WorkspacePublishDeps, input: PublicationRequest, resolveSelection = false): Promise<Response> {
   const binding = await currentBinding(deps)
   if (!binding) return reply({ error: "Publish a reviewed revision from a materialized repository binding.", code: "WORKSPACE_NOT_BOUND" }, 409)
   const history = await deps.storage.get<Entry[]>(JOURNAL) ?? []
   const prior = history.find(entry => entry.input.requestID === input.requestID)
   if (prior) return sameBinding(prior, binding) ? resume(deps, history, prior, input) : conflict(input.requestID)
+  const archived = await replayOutcome(deps.storage, binding, input)
+  if (archived) return archived
   const legacy = await legacyReceipt(deps.storage)
-  if (legacy?.requestID === input.requestID) {
-    return !input.revision && legacyMatches(legacy, binding) ? reply({ publication: legacy }) : conflict(input.requestID)
-  }
+  if (legacy?.requestID === input.requestID) return replayLegacy(legacy, binding, input)
+  if (resolveSelection) return resolveNewSelection(deps, binding, input.requestID)
   return start(deps, history, binding, input)
+}
+
+function replayLegacy(legacy: PublicationReceipt, binding: WorkspaceRepositoryReceipt, input: PublicationRequest) {
+  return !input.revision && legacyMatches(legacy, binding) ? reply({ publication: legacy }) : conflict(input.requestID)
 }
 
 function publicationAccess(idle: boolean, token?: string): { blocked: PublicationBlock } | { blocked?: never; token: string } {
@@ -247,7 +277,27 @@ async function observeRemote(binding: WorkspaceRepositoryReceipt, token?: string
 
 async function record(storage: PublicationStorage, history: Entry[], next: Entry) {
   const others = history.filter(entry => entry.input.requestID !== next.input.requestID)
-  await storage.put(JOURNAL, [next, ...others].slice(0, HISTORY_LIMIT))
+  if (others.length >= HISTORY_LIMIT) throw new Error("Publication journal has no reserved slot")
+  await storage.put(JOURNAL, [next, ...others])
+}
+
+// The admission lock spans archival and publication. Persist the outgoing
+// result first so an interrupted write leaves the original journal authoritative.
+async function reserveSlot(storage: PublicationStorage, history: Entry[]) {
+  if (history.length < HISTORY_LIMIT) return history
+  const entry = [...history].reverse().find(item => !running(item))
+  if (!entry) return historyUnavailable("All eight publication slots are pending. Check GitHub and resolve a pending publication with its original request ID before starting another.")
+  if (entry.stage !== "completed" && entry.stage !== "stale") return historyUnavailable()
+  try {
+    const result = entry.stage === "completed"
+      ? { stage: entry.stage, receipt: entry.receipt, evidence: await evidenceSummary(storage, entry.binding, entry.receipt) ?? undefined }
+      : { stage: entry.stage, effect: entry.effect }
+    const outcome = await publicationOutcome(entry.binding, entry.input, result)
+    const key = OUTCOME_PREFIX + entry.input.requestID
+    if (!isPublicationOutcome(key, outcome)) return historyUnavailable()
+    await storage.put(key, outcome)
+    return history.filter(item => item !== entry)
+  } catch { return historyUnavailable() }
 }
 
 async function start(
@@ -267,7 +317,9 @@ async function start(
   if (remote === undefined) return reply({ error: "The remote working branch could not be verified. Retry the same request.", code: "GITHUB_UNAVAILABLE" }, 502)
   if (remote !== revision.remoteHead) return stale(input.requestID)
 
-  return pushAndFinish(deps, history, { input: { ...input, revision }, binding, stage: "prepared" }, token)
+  const reserved = await reserveSlot(deps.storage, history)
+  if (reserved instanceof Response) return reserved
+  return pushAndFinish(deps, reserved, { input: { ...input, revision }, binding, stage: "prepared" }, token)
 }
 
 async function resume(
@@ -332,19 +384,50 @@ async function classifyControlPush(response: Response, commit: string) {
   return code === "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE" ? "restore-unavailable" : "unknown"
 }
 
-async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], intent: PublicationIntent, token: string) {
-  const { input, binding } = intent
-  const { revision, requestID } = input
-  await record(deps.storage, history, { ...intent, stage: "pushed" })
-  const remote = await observeRemote(binding, token)
-  if (remote === undefined) return pending(requestID)
-  if (remote !== revision.commit) return finishStale(deps.storage, history, intent, "branch_verified")
+class MissingDraft extends Error {}
+
+function draftFailure(error: unknown, requestID: string) {
+  if (!(error instanceof MissingDraft)) return pending(requestID)
+  return reply({
+    error: "No matching open pull request was found. Check GitHub for a closed, merged or missing pull request. Retry the same request ID only when a matching pull request is open.",
+    code: "WORKSPACE_PUBLICATION_PENDING", requestID,
+  }, 503)
+}
+
+async function resolveDraft(deps: WorkspacePublishDeps, history: Entry[], intent: Extract<PendingIntent, { stage: "pushed" }>, token: string) {
+  const { input, binding, draft } = intent
+  const { revision } = input
+  let mayCreate = draft === "ready"
   const pullRequest = await ensureDraftPullRequest({
+    permitCreate: async () => {
+      if (!mayCreate) throw new MissingDraft()
+      await record(deps.storage, history, { input, binding, stage: "pushed", draft: "attempted" })
+      mayCreate = false
+      return true
+    },
     repository: binding.repository, branch: binding.workingBranch, baseBranch: binding.baseBranch, commit: revision.commit, token,
     title: input.title ?? `Aboiteau: ${binding.workingBranch}`,
     body: input.body ?? `Opened by Aboiteau from a reviewed workspace.\n\nBase: ${revision.base}\nHead: ${revision.commit}`,
-  }).catch(() => undefined)
-  if (!pullRequest) return pending(requestID)
+  })
+  // An existing matching pull also consumes this operation's create permission.
+  // Losing the final branch read must not turn a later closure into a new draft.
+  if (mayCreate) await record(deps.storage, history, { ...intent, draft: "matched" })
+  return pullRequest
+}
+
+async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {
+  const { input, binding } = intent
+  const { revision, requestID } = input
+  // Older pushed rows do not prove whether a create reached GitHub. They can
+  // still reconcile an exact open pull, but absence cannot authorize a POST.
+  const draft = intent.stage === "pushed" ? intent.draft : "ready"
+  const pushed = { input, binding, stage: "pushed", draft } as const
+  await record(deps.storage, history, pushed)
+  const remote = await observeRemote(binding, token)
+  if (remote === undefined) return pending(requestID)
+  if (remote !== revision.commit) return finishStale(deps.storage, history, intent, "branch_verified")
+  const pullRequest = await resolveDraft(deps, history, pushed, token).catch((error: unknown) => draftFailure(error, requestID))
+  if (pullRequest instanceof Response) return pullRequest
   const confirmed = await observeRemote(binding, token)
   if (confirmed === undefined) return pending(requestID)
   if (confirmed !== revision.commit) return finishStale(deps.storage, history, intent, "pull_request_verified")
@@ -352,7 +435,7 @@ async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], in
     schemaVersion: 1, requestID, repository: binding.repository, branch: binding.workingBranch,
     baseBranch: binding.baseBranch, commit: revision.commit, pullRequest, publishedAt: deps.now(),
   }
-  await record(deps.storage, history, { ...intent, stage: "completed", receipt })
+  await record(deps.storage, history, { input, binding, stage: "completed", receipt })
   if (!deps.reviewChecks) return reply({ publication: receipt })
   const evidence = await deliverEvidence({ deps, binding, revision, receipt, token })
   return reply({ publication: receipt, evidence })
@@ -456,7 +539,7 @@ async function evidenceSummary(
 ): Promise<ReviewEvidenceSummary | null> {
   if (receipt.repository !== binding.repository || receipt.branch !== binding.workingBranch ||
       receipt.baseBranch !== binding.baseBranch) return null
-  const records = await readEvidenceRecords(storage).catch(() => [])
+  const records = await readEvidenceRecords(storage)
   const record = records.find((entry) => entry.requestID === receipt.requestID)
   if (!matchesEvidenceRecord(record, receipt) || !record) return null
   return summarizeReviewEvidence(record)

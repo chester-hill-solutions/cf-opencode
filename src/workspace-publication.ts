@@ -189,6 +189,8 @@ export async function ensureDraftPullRequest(input: {
   body: string
   token: string
   commit?: string
+  /** Journal the attempt after lookup, immediately before the only create call. */
+  permitCreate?: () => Promise<boolean>
   fetcher?: typeof fetch
 }): Promise<PullRequest> {
   const fetcher = input.fetcher ?? fetch
@@ -197,6 +199,9 @@ export async function ensureDraftPullRequest(input: {
   const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch, expected }
   const existing = await openPullRequest(lookup)
   if (existing) return existing
+  if (input.permitCreate && !await input.permitCreate()) {
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "The earlier draft creation is unresolved.")
+  }
   const response = await github(fetcher, input.token, `/repos/${owner}/${repo}/pulls`, {
     method: "POST",
     body: JSON.stringify({ title: input.title, head: input.branch, base: input.baseBranch, draft: true, body: input.body }),
