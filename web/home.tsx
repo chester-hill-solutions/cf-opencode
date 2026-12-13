@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUpRight, FileCode, FlaskConical, GitBranch, MessageSquare, Monitor, Terminal } from "lucide-react"
+import { ArrowDown, ArrowUpRight, FileCode, FlaskConical, GitBranch, ListChecks, Settings2, Target } from "lucide-react"
 import { InkField, LinkButton, Status } from "@aboiteau/ui"
 import { SiteFooter, SiteHeader } from "./shared/site-header"
 
@@ -12,31 +12,32 @@ function BranchExample() {
       <InkField />
       <div className="branch-sheet">
         <div id="branch-caption">
-          <span>Example · One task</span>
+          <span>Example · Your review</span>
           <strong>Retry a dropped request once</strong>
         </div>
         <div className="branch-source">
           <GitBranch aria-hidden="true" />
-          <code>fix/retry</code>
+          <code>fix/retry · c62f891</code>
         </div>
         <ul className="branch-paths">
-          <li>
-            <FileCode aria-hidden="true" />
-            <div>
-              <code>client.ts</code>
-              <p>Stop after the second attempt.</p>
-              <Status>Ready for review</Status>
-            </div>
-          </li>
           <li>
             <FlaskConical aria-hidden="true" />
             <div>
               <code>client.test.ts</code>
-              <p>Check that a third request never fires.</p>
+              <p>Two failed GET attempts. No third request.</p>
               <Status tone="success">Test passed</Status>
             </div>
           </li>
+          <li>
+            <FileCode aria-hidden="true" />
+            <div>
+              <code>client.ts</code>
+              <p>Could a payment POST run twice?</p>
+              <Status tone="warning">Your question</Status>
+            </div>
+          </li>
         </ul>
+        <p className="review-decision"><strong>Your decision</strong> Ask for a payment test before taking the patch.</p>
       </div>
     </figure>
   )
@@ -46,14 +47,14 @@ function MarketingHero() {
   return (
     <section className="marketing-hero" aria-labelledby="hero-title">
       <div className="hero-copy">
-        <h1 id="hero-title">Give every task <span>its own workspace.</span></h1>
+        <h1 id="hero-title">Intelligent work you can <span>entrust, verify and own.</span></h1>
         <p className="hero-lead">
-          Run OpenCode in your Cloudflare account. Give your agent a task in the browser,
-          close the tab and come back to the same files and conversation.
+          Run OpenCode in your Cloudflare account. Set the goal and limits, return to the
+          same work and check the changes before you put your name on them.
         </p>
         <div className="hero-actions">
-          <LinkButton href="/onboarding/" size="touch">Get started <span aria-hidden="true">→</span></LinkButton>
-          <a className="text-link" href="#how-it-works">How it works <ArrowDown size={16} aria-hidden="true" /></a>
+          <LinkButton href="/onboarding/" size="touch">Set up Work <span aria-hidden="true">→</span></LinkButton>
+          <a className="text-link" href="#how-it-works">See an example <ArrowDown size={16} aria-hidden="true" /></a>
         </div>
         <a className="text-link operator-link" href={deploymentGuide}>
           Deploy on Cloudflare <ArrowUpRight size={16} aria-hidden="true" />
@@ -68,37 +69,48 @@ function TaskWorkflow() {
   return (
     <section id="how-it-works" className="marketing-section workflow-section" aria-labelledby="workflow-title">
       <div className="marketing-section-intro">
-        <h2 id="workflow-title" className="text-balance">Pick up where you left off.</h2>
+        <h2 id="workflow-title" className="text-balance">Would you ship this fix?</h2>
         <p>
-          After a turn settles, Aboiteau saves workspace files and OpenCode state to R2.
-          If the container shuts down, the next turn can restore that checkpoint.
-          A crash can still lose work in progress.
+          Retrying a dropped request can help a customer load a page. Retrying a payment can charge
+          them twice. Give one agent a clear test for both cases.
         </p>
+        <a className="text-link" href="#first-task">Try this without a repository <ArrowDown size={16} aria-hidden="true" /></a>
       </div>
       <ol className="workflow-steps">
         <li data-accent="ultramarine">
           <span className="section-number" aria-hidden="true">01</span>
           <div>
-            <h3>Start a task in Work</h3>
-            <p>Choose a provider and model, then ask your agent to write and test a script.
-              You can start without a repository. For a GitHub task, choose Set up a branch before the first message.</p>
+            <h3>Set the limits</h3>
+            <p>Check your provider, daily budget and command rules in Settings. In a new Work conversation,
+              choose <strong>Set up a branch</strong> for a trusted GitHub repository, then
+              choose <strong>Save branch</strong>. Checkout waits until you send.</p>
           </div>
         </li>
         <li data-accent="vermilion">
           <span className="section-number" aria-hidden="true">02</span>
           <div>
-            <h3>Close your laptop</h3>
-            <p>Reopen the conversation in Work to follow the queue, answer questions or decide
-              whether a command can run. A task waiting for approval needs your input to continue.</p>
+            <h3>Authorize the request</h3>
+            <p>Ask for one retry on a failed GET. Under <strong>Add work order details (optional)</strong>,
+              require a test that a payment POST is sent only once. Choose <strong>Send request</strong> to
+              start checkout and use your provider. Inspect commands before approving them.</p>
           </div>
         </li>
         <li data-accent="yellow">
           <span className="section-number" aria-hidden="true">03</span>
           <div>
-            <h3>Review the result</h3>
-            <p>Ask your agent to explain the changes. For a branch, ask it to commit the work, then open
-              Review workspace to check that commit. Download a patch or, if GitHub publishing is configured,
-              open a draft pull request.</p>
+            <h3>Come back to the same work</h3>
+            <p>Reopen the conversation to check progress or answer a question. If you lose the connection,
+              check the turn before sending again. A stopped container can restore the last successful
+              checkpoint. A crash can lose newer changes.</p>
+          </div>
+        </li>
+        <li data-accent="pink">
+          <span className="section-number" aria-hidden="true">04</span>
+          <div>
+            <h3>Check the exact change</h3>
+            <p>Ask the agent to commit locally. Open <strong>Review workspace</strong> and compare the diff
+              and recorded checks with that commit and tree. Missing the POST test? Ask for it and review
+              the new revision. Choose <strong>Download patch</strong> when satisfied.</p>
           </div>
         </li>
       </ol>
@@ -106,67 +118,82 @@ function TaskWorkflow() {
   )
 }
 
-function Harness() {
-  return (
-    <section id="harness" className="marketing-section harness-section" aria-labelledby="harness-title">
-      <div>
-        <h2 id="harness-title" className="text-balance">Optional branch access over MCP</h2>
-        <p>
-          A coding harness can use a scoped token to start and inspect a branch task.
-          If you choose parallel work, each assignment gets its own workspace at the same starting commit.
-          The branch token cannot approve commands or publish changes.
-        </p>
-        <a className="text-link" href={branchGuide}>
-          Branch client guide <ArrowUpRight size={16} aria-hidden="true" />
-        </a>
-      </div>
-      <div className="harness-instructions">
-        <h3>Connect Codex over MCP</h3>
-        <p>
-          Ask the operator for a branch grant on a deployment with pinned starts enabled.
-          Store the token as <code>ABOITEAU_BRANCH_TOKEN</code> in your client’s secret store.
-          Replace the example hostname before running this command.
-        </p>
-        <pre><code>{`codex mcp add aboiteau-branches \\
-  --url https://your-worker.example.com/mcp/branches \\
-  --bearer-token-env-var ABOITEAU_BRANCH_TOKEN`}</code></pre>
-        <p>Check the repository and assigned slots with <code>list_branches</code>.
-          Use <code>branch_status</code> to reconnect after an interruption.</p>
-      </div>
-    </section>
-  )
-}
-
 function Controls() {
   return (
-    <section className="control-section" aria-labelledby="control-title">
+    <section id="limits" className="control-section" aria-labelledby="control-title">
       <div>
-        <h2 id="control-title" className="text-balance">Decide what the agent can do.</h2>
+        <h2 id="control-title" className="text-balance">Set limits before you send.</h2>
         <p>
-          The operator sets the outer limits. Adjust your agent’s defaults in Settings.
-          Use trusted code and collaborators because runtime code can access provider credentials.
+          Your operator sets the outer limits. Within them, authorized users can adjust the agent’s
+          settings. Use trusted repositories and collaborators because code in the workspace can
+          access provider credentials.
         </p>
         <LinkButton href="/settings/" variant="outline">Explore settings <span aria-hidden="true">→</span></LinkButton>
       </div>
       <dl className="control-list">
         <div data-accent="ultramarine">
-          <dt>Bring your own API key</dt>
-          <dd>Connect a provider and choose a model. Your provider handles billing.</dd>
+          <dt>Choose a provider</dt>
+          <dd>Use a supported API key without an OpenCode account. Your provider handles billing.</dd>
         </div>
         <div data-accent="vermilion">
-          <dt>Set command and network rules</dt>
-          <dd>Choose which commands need approval and restrict Internet access where supported.</dd>
+          <dt>Control commands and Internet access</dt>
+          <dd>Choose which commands require approval. Restrict Internet access where the runtime supports it.</dd>
         </div>
         <div data-accent="yellow">
           <dt>Limit new work</dt>
-          <dd>Set a daily budget and container limit. Work already running can exceed the budget.</dd>
+          <dd>A daily budget can block new requests. Work already running can still exceed it.</dd>
         </div>
         <div data-accent="pink">
-          <dt>Schedule a daily task</dt>
-          <dd>Give a persistent Work conversation a daily schedule. Pause it, run it now or inspect previous runs.</dd>
+          <dt>Keep publication separate</dt>
+          <dd>Connecting GitHub in Settings reads repository metadata. Private checkout and draft pull requests
+            require separate access. You can review a patch without publishing it.</dd>
         </div>
       </dl>
     </section>
+  )
+}
+
+function SavedGoal() {
+  return (
+    <section id="saved-goal" className="marketing-section harness-section" aria-labelledby="goal-title">
+      <div>
+        <h2 id="goal-title" className="text-balance">Save a goal before you commit to a run.</h2>
+        <p>
+          For a simple request, go straight to Work. When a decision is still open, use <strong>Saved goal</strong> to
+          record your criteria, constraints and spending ceiling. Keep the ID to resume the plan in the same
+          workspace and agent. Saving starts no work.
+        </p>
+        <a className="text-link" href={repository + "/blob/main/docs/objectives.md"}>
+          Saved goal guide <ArrowUpRight size={16} aria-hidden="true" />
+        </a>
+      </div>
+      <div className="harness-instructions">
+        <h3>Optional · One text response</h3>
+        <p>Where enabled, the verified creator who still owns the workspace can
+          review the revision and reservation, then choose <strong>Request response</strong> for
+          one attempt. Work keeps the request and reply. No tools run.</p>
+        <p>Once the cost settles, compare the current reply with your criteria and record why
+          you accept or refuse it. Use a separate Work request for code changes.</p>
+      </div>
+    </section>
+  )
+}
+
+function Harness() {
+  return (
+    <details id="harness" className="harness-instructions">
+      <summary>Optional branch access over MCP</summary>
+      <p>For a coding harness, the operator must qualify the runtime images, enable pinned starts
+        and issue a scoped branch grant. The token cannot approve commands or publish changes.</p>
+      <p>Save the token in your client’s secret store and replace the example hostname.</p>
+      <pre><code>{`codex mcp add aboiteau-branches \\
+  --url https://your-worker.example.com/mcp/branches \\
+  --bearer-token-env-var ABOITEAU_BRANCH_TOKEN`}</code></pre>
+      <p>Check your assigned scope with <code>list_branches</code> and reconnect with <code>branch_status</code>.</p>
+      <a className="text-link" href={branchGuide}>
+        Branch client guide <ArrowUpRight size={16} aria-hidden="true" />
+      </a>
+    </details>
   )
 }
 
@@ -176,33 +203,31 @@ export function MarketingPage() {
       <SiteHeader page="home" />
       <main id="main" className="marketing-main">
         <MarketingHero />
-        <nav className="marketing-principles" aria-label="Ways to use Aboiteau">
+        <nav className="marketing-principles" aria-label="Explore Aboiteau">
           <a href="#how-it-works">
-            <Monitor aria-hidden="true" /><strong>Work in the browser</strong>
-            <span>Start a task without a repository.</span>
+            <ListChecks aria-hidden="true" /><strong>Review a change</strong>
+            <span>Follow one fix from request to patch.</span>
           </a>
-          <a href="#harness">
-            <Terminal aria-hidden="true" /><strong>Coding harnesses <span>· Optional</span></strong>
-            <span>Access assigned branches over MCP.</span>
+          <a href="#limits">
+            <Settings2 aria-hidden="true" /><strong>Set boundaries</strong>
+            <span>Choose what needs your approval.</span>
           </a>
-          <a href={repository + "#slack-adapter"}>
-            <MessageSquare aria-hidden="true" /><strong>Connect Slack <span>· Optional</span></strong>
-            <span>Start work and answer approvals in a thread.</span>
+          <a href="#saved-goal">
+            <Target aria-hidden="true" /><strong>Save a goal</strong>
+            <span>Return to an open decision by ID.</span>
           </a>
         </nav>
         <TaskWorkflow />
         <Controls />
-        <Harness />
-        <section className="marketing-section marketing-start" aria-labelledby="start-title">
-          <h2 id="start-title" className="text-balance">Try a task without a repository.</h2>
-          <p>
-            Sign in on a configured deployment, connect a provider and choose a model.
-            Open a new conversation and ask “Write a small script that counts duplicate lines.
-            Test it with a sample file.” Work starts when you send the request.
-          </p>
-          <LinkButton href="/onboarding/" size="touch">Get started <span aria-hidden="true">→</span></LinkButton>
+        <SavedGoal />
+        <section id="first-task" className="marketing-section marketing-start" aria-labelledby="start-title">
+          <h2 id="start-title" className="text-balance">Try it without a repository.</h2>
+          <p>Sign in on a configured deployment and choose a provider. Ask for a small script
+            that simulates GET and POST retries. Check the attempt counts yourself.</p>
+          <LinkButton href="/onboarding/" size="touch">Set up Work <span aria-hidden="true">→</span></LinkButton>
           <a className="text-link" href={deploymentGuide}>Read the deployment guide <span aria-hidden="true">↗</span></a>
         </section>
+        <Harness />
       </main>
       <SiteFooter />
     </>

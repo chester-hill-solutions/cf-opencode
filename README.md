@@ -1,71 +1,118 @@
 # Aboiteau
 
-Run [OpenCode](https://opencode.ai) in your Cloudflare account. Give your
-agent a task in the browser, close the tab and return to the same files and
-conversation. One agent can write code, run tests and explain what changed.
-You can [try a first task](#first-run-in-the-browser) without a repository.
+[Canonical plan](docs/roadmap.md) · [Live work register](TODO.md) · [Contributor rules](AGENTS.md)
+
+**Intelligent work you can entrust, verify and own.**
+
+Aboiteau is an operator-owned platform for accountable delegation. It runs
+[OpenCode](https://opencode.ai) in your Cloudflare account. Give one agent
+a goal, set limits and return to the same work after you close the tab.
+You decide whether the evidence supports the result.
+
+For example, a retry test passes for a dropped page request. Could a payment
+be sent twice? Inspect the change, ask for the missing test and check the new
+revision before you take the patch.
 
 | I want to… | Start here |
 | --- | --- |
-| Try a task on an existing deployment | [First run in the browser](#first-run-in-the-browser) |
-| Review a repository change | [Work and patch downloads](#browser-workspace) · [Draft pull requests](docs/runbook.md#publishing-a-bound-branch) |
-| Run Aboiteau in my Cloudflare account | [Deployment checklist](#deploy-workers-builds-no-local-docker) |
-| Build an integration | [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
-| Use a coding harness over MCP (optional) | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
-
-**Use trusted repositories and collaborators.** Separate workspaces keep
-changes apart, but code running in a sandbox can access provider credentials.
-The [release gates](docs/roadmap.md#current-gate-ledger) track credential
-isolation, tenant limits and upgrade recovery. The code and deployment
-identifier is still `cf-opencode`.
+| Try a task on a configured deployment | [First run in the browser](#first-run-in-the-browser) |
+| Return to a plan before spending anything | [Save a goal](#save-a-goal) |
+| Review a code change | [Check the retry fix](#check-the-retry-fix) · [Download a patch](#browser-workspace) |
+| Run Aboiteau in my Cloudflare account | [Access and trust](#access-and-trust) · [Deploy](#deploy-workers-builds-no-local-docker) · [Limits](#limits-and-open-work) |
+| Connect an existing client | [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
+| Use a coding harness over MCP | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
 
 ## First run in the browser
 
-You need a configured deployment and access to a model. GitHub, Slack and
-an OpenCode subscription are optional. Provider usage can incur charges.
+Start with a simulation. You need access to a configured deployment and a
+model. GitHub, Slack and an OpenCode account are optional. Provider usage can
+incur charges. **Use trusted repositories and collaborators.** Code in a workspace
+can access provider credentials.
 
-1. Open `/onboarding/` on your deployment. It opens Settings in setup mode.
-   Sign in, or create an account if registration is enabled. Verify your email
-   and choose **Continue to Aboiteau**.
-2. Under **Providers & API keys**, choose your provider and **Add API key**,
-   or use a provider already connected to this agent. Choose an available
-   model under **Model & progress**. Leave the repository blank.
-3. Choose **Save and open conversation**, or **Open new conversation** if
-   your defaults are unchanged. No request has been sent yet.
-4. Send this in Work and review any permission requests before approving them.
+1. **Set up.** Open `/onboarding/` to enter Settings. Sign in, or create an
+   account if registration is enabled. Verify your email and choose
+   **Continue to Aboiteau**. Check the selected workspace and agent.
+2. **Set limits.** Use an existing provider or, if authorized, choose
+   **Providers & API keys → Add API key**. Choose a model under **Model &
+   progress** and leave the repository blank. Check the daily budget and
+   command rules in **Limits & rules**. The budget gates new work. A running
+   turn can exceed it.
+3. **Review before sending.** Choose **Save and open conversation**, or
+   **Open new conversation** if nothing changed. Neither starts a request.
+   In Work, enter the request below. Expand **Add work order details (optional)**
+   for the other fields.
 
-   > Write a small script that counts duplicate lines. Test it with a sample
-   > file and tell me which lines were repeated.
+   | Field | Example |
+   | --- | --- |
+   | Request | Write and run a small script that retries a failed GET once and never retries a payment POST. |
+   | Constraints | Simulate failures locally. Use no network, real payments or new packages. |
+   | Acceptance criteria | With every attempt failing, report exactly two GET attempts and one POST attempt. |
 
-5. After the turn finishes, close the tab. Reopen the same conversation in
-   Work and ask the agent to explain the saved script. A new conversation
-   starts a separate workspace. If the container stopped, the next turn can
-   restore a saved checkpoint. A crash can lose work in progress.
+4. **Authorize.** Choose **Send request** when ready to use the provider.
+   Written constraints guide the agent. Settings enforce the available
+   restrictions. If a command needs approval, inspect the action and resources
+   before allowing or refusing it.
+5. **Resume and check.** Reopen the same conversation in Work. After a
+   disconnect, inspect the turn before retrying. Compare the script and its
+   output with both counts. If only GET was tested, ask for the POST case.
+   A [checkpoint](#how-work-survives-a-restart) can restore settled work.
+   A crash can lose newer changes.
 
-**For a repository task**, choose **Set up a branch** before the first
-request. Enter a credential-free GitHub HTTPS URL, base and working branch.
-**Save branch** records the selection. The first request starts checkout.
-For example, ask the agent to limit a failed request to one retry, add a
-test and commit the change. Open **Review workspace** to compare recorded
-checks with the observed commit and tree. [Download a patch](#browser-workspace)
-without publishing credentials. If GitHub publishing is configured, you can
-[publish a draft pull request](docs/runbook.md#publishing-a-bound-branch)
-after review.
+### Check the retry fix
 
-**For recurring work**, open **Name & automations** to give a persistent
-conversation a [daily schedule](#manage-an-agent). In **Limits & rules** you
-can adjust the daily budget, container limit, command policies and Internet
-access within operator limits. A budget can block new requests. Running work
-can still exceed it.
+For a real code change, start a new conversation. Before the first request,
+choose **Set up a branch**, enter a trusted GitHub HTTPS URL, base and working
+branch, then **Save branch**. Saving records the choice. The first request
+starts checkout. Never put credentials in the URL.
 
-**For a web task**, an operator can attach a dedicated [CrabScape browser](docs/runbooks/agent-browser.md)
-to a trusted conversation. The agent can inspect a rendered page, interact
-with its controls and capture a screenshot. Crab is off by default and uses
-its own Chromium profile. Opening Work does not share your tabs or logins.
+Ask the agent to apply the same retry rule, test both cases and commit locally.
+In **Review workspace**, select the turn and compare its order with the diff.
+Check whether the recorded tests match the commit and tree you are reviewing.
+If the revision changed, recheck it. A passing GET test leaves the payment
+risk open until you inspect the POST behavior.
+
+Choose **Download patch** to inspect the committed changes locally. Opening a
+[draft pull request](docs/runbook.md#publishing-a-bound-branch) requires
+separate publication access and explicit confirmation. The agent’s
+[GitHub connection](docs/runbook.md#check-a-github-repository-for-one-agent)
+checks repository metadata only. It grants neither private checkout nor publication.
+
+### Save a goal
+
+If the decision can wait, open **Saved goal** in Work. Record the criteria,
+constraints, spending ceiling and open questions. Save the goal ID and
+resume it as the same person under the same workspace and agent. Saving a
+revision starts no work.
+
+On eligible deployments, the verified creator who still owns the workspace
+can authorize **one text response** for that goal. Choose **Review request**,
+check the revision and reservation, then **Request response**. No tools run
+and no code changes. Work keeps the request and reply. Once usage settles,
+review the current reply, accept or refuse it and record your reason. See [eligibility and recovery](docs/objectives.md).
+Use a separate Work request for coding.
+
+## Access and trust
+
+The project and deployment identifier is `cf-opencode`.
+
+One operator runs the deployment. A team workspace controls membership and
+roles. Each conversation gets separate files and state within that deployment.
+Tenant and agent IDs scope access, settings and secrets. They do not create
+separate Cloudflare accounts or bills.
+
+| Entry | Required authority |
+| --- | --- |
+| [Work and Chat](#browser-workspace) | Verified sign-in and access to the selected workspace and agent |
+| [Settings](#settings-ui) | Workspace permissions for each action. The owner manages GitHub connections. |
+| [Slack](#slack-adapter) | Signed events, the configured mapping and Slack access policy |
+| [Operator API](#httpsse-api) and [CLI](#reference-cli) | Private deployment token |
+| [MCP](#mcp-connectors-optional) | Explicitly enabled operator connector or a separate scoped branch grant |
+| [Automation webhook](#trigger-an-automation-from-a-webhook) | Signed delivery for one configured trigger |
 
 ## Connect a branch client
 
-The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
+This operator-gated path requires qualified container images and
+`WORKSPACE_PINNED_STARTS=true`. The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
 each with its own conversation and working branch. A worker can instead
 receive a token for one slot. The operator must first
 [verify pinned starts](docs/runbook.md#prepare-and-recover-a-branch-in-work)
@@ -146,9 +193,9 @@ grant with an unused `tests` slot, send these arguments to `start_branch`.
 ```json
 {
   "slot": "tests",
-  "goal": "Cover reconnects after a lost submission response.",
-  "constraints": "Only change tests. Do not publish.",
-  "acceptanceCriteria": "A passing test proves exactly one request was queued."
+  "goal": "Test the retry policy after a dropped request.",
+  "constraints": "Simulate failures locally. Only change tests. Do not publish.",
+  "acceptanceCriteria": "A failing GET is attempted twice. A payment POST is attempted once."
 }
 ```
 
@@ -262,11 +309,12 @@ waiting turn it removes that entry and keeps the rest of the queue. For an
 active turn, a 202 response acknowledges the stop request. Turn status
 reports the runtime's confirmed interruption and usage settlement
 independently. If the acknowledgement is lost, inspect the turn before
-acting again. A cold runtime returns 409 and leaves the queue and usage hold
-in place.
+acting again. A cold ordinary Work runtime returns 409 and keeps the queue
+and usage hold. The [private broker rehearsal](docs/provider-channel.md#stop-and-account-for-one-repository-slot)
+can seal its exact slot while offline. This does not prove that execution stopped.
 
-State includes `turnObservation`: the 15-minute threshold observes and alerts;
-it does not enforce an execution deadline. The daily budget gates admission and
+The 30-minute `turnObservation` threshold flags an overdue turn. It does not
+prove a provider stopped. Check outstanding holds before recovery. The daily budget gates admission and
 can be exceeded by an already admitted turn.
 
 Frames:
@@ -450,8 +498,8 @@ browser work with the selected agent. Each message (up to 2,000 characters)
 is saved as a Work order goal, visible to people with access to the
 conversation. Keep secrets out of messages. Chat shows recent turns and
 retained replies. Older Work requests without a saved goal show a placeholder.
-Use **Open in Work** to answer questions, approve tools, inspect changes or
-recover a workspace. Chat uses the same agent permissions, usage budget and
+Answer eligible questions and permission requests inline. Use **Open in
+Work** to inspect changes or recover a workspace. Chat uses the same agent permissions, usage budget and
 queue as Work. It needs no client API key or OpenAI-compatible channel.
 
 Open `/workspace/` and sign in. Choose **New
@@ -571,7 +619,12 @@ Optional. Set `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` and `SLACK_BOT_USER_ID`,
 - **Interactivity & Shortcuts** → `https://<worker>/slack/interactivity`
 - **Socket Mode → off**
 
-Without the Slack secrets the Slack routes return 503 and the harness is HTTP-only.
+Without the Slack secrets the Slack routes return 503. Workspace membership
+and browser access are independent of Slack. Review channel bindings, DM
+policy and allowed users before inviting collaborators. Members of an
+authorized channel may be able to start work, spend the agent’s budget or
+approve actions. Operator restrictions still apply. `!leave` stops following
+a thread without revoking access.
 
 Slack controls are handled directly, before any model prompt or budget admission:
 
@@ -605,19 +658,21 @@ and rollout evidence, and the [runbook](docs/runbook.md) for the live connection
 
 ## Permissions
 
-"Smart allow" rules are written into the container's OpenCode config (`entrypoint.sh`):
+[OpenCode configuration](control-server.ts) applies [command rules](src/permissions.ts).
+Defaults include the following permissions.
 
 - allow reads/edits inside `/workspace`, web access
-- allow a safe command list (`ls`, `cat`, `rg`, `git status\|diff\|log`, `bun test`, …)
+- allow commands on the default list (`ls`, `cat`, `rg`, `git status\|diff\|log`, `bun test`, …)
 - ask for everything else (Slack buttons or the SSE permission event)
 - deny `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `.ssh`, `.env`, cloud metadata
 
-A rejection denies one tool call, not the turn. It is delivered to the agent as
-a failed tool result, so the same turn continues and can choose another
-approach. An optional `message` (up to 500 characters) carries the operator's
-narrower instruction; without one the harness supplies a default denial note.
-Use `!stop` or the cancel endpoint to end a turn deliberately. One-time and
-always approvals are unchanged.
+**Allow once** covers one request. Where offered, **Always allow** saves
+the displayed rules for the OpenCode project. Other matching requests in
+this or later sessions may run without asking. **Reject** can deny other
+requests from the same step. The agent may continue with another approach.
+Keep secrets out of any feedback message (up to 500 characters).
+Use `!stop` or the cancel endpoint to request a stop. Verify interruption
+and usage settlement separately.
 
 ## Failures and retries
 
@@ -681,8 +736,8 @@ Use `/settings/` to change those defaults, set the progress polling interval
 [Internet access](docs/runbook.md#set-workspace-internet-access) within the
 operator’s bounds.
 
-Settings uses `GET` and `PUT /api/agent/preferences` for the verified owner's
-agent. Failed saves keep the draft. If a second tab saves first, copy any edits
+Settings uses `GET` and `PUT /api/agent/preferences` for the selected agent
+within your workspace permissions. Failed saves keep the draft. If a second tab saves first, copy any edits
 you need before choosing **Discard edits and reload**.
 
 `bun run build:ui` builds React and Tailwind assets into `public/`; Wrangler runs it automatically before development and deployment. `bun run dev:ui` starts a frontend preview at `http://127.0.0.1:4173`. Set `ABOITEAU_API_ORIGIN` to proxy a running API. `bun test tests` also checks the UI kit registry, exports and theme contract.
@@ -697,7 +752,8 @@ Sane defaults:
 | poll seconds | 2 |
 | streaming | on |
 
-`GET /api/models` returns the catalogue plus the recommended reference.
+Settings reads the selected agent’s catalogue from `GET /api/agent/models`.
+The legacy operator endpoint `GET /api/models` returns its own catalogue and recommendation.
 
 The deployment settings endpoint uses the global `Settings` Durable Object.
 Namespaced conversations use their agent's Settings object. Saving bumps the
@@ -757,15 +813,27 @@ Apple `container` needs macOS 26+ on Apple silicon. `wrangler dev` with containe
   machine).
 - `bun run test:workers` — integration tests in workerd (Worker surface, DO state,
   Slack signature/routing, SSE, concurrency and admission-queue regressions, a
-  latency guard). Current pass counts and evidence dates live in the roadmap.
+  latency guard). See the [work register](TODO.md) for dated checkpoints.
 - `bun run check:config` — fails CI when the prod and test Wrangler configs drift on bindings, exports or vars.
 - `bun run coverage` — compare Bun and Worker line coverage for each source module. See [coverage limits, telemetry checks and restore evidence](docs/quality-evidence.md).
-- `bun run check:quality` — the RatchetStrap 0.6.0 gate: the package's twelve open-source defaults plus the profiles this repository enables (`typescript`, `react`, `web`, `quality`, `telemetry`; `ui`/`vault` partial; `react-router`/`release` not applicable). `tests/golden-profiles.test.ts` maps every default and profile to local evidence, and `bun run tools:*:baseline` seeds a first adoption or removes repaired debt. Baselines live in `scripts/baselines/` and may only tighten. The zero-tolerance client-bundle scan is `bun run check:client-bundle`.
+- `bun run check:quality` — checks tenancy boundaries, lint, stricter types,
+  duplication, telemetry and file sizes. Existing debt is recorded in
+  `scripts/baselines/`. Baselines may only tighten. See
+  [RatchetStrap profile coverage](tests/golden-profiles.test.ts).
 - `bun run ci:local` — the same aggregate gate CI runs: config drift, typecheck, provider-egress preflight, UI build, quality ratchets, client-bundle budget, unit tests and Worker tests.
 - `bench/measure.ts` — deployed Worker/SSE/turn latency.
 - `bench/container.sh` — cold start, checkpoint size/time, restore time.
 
-Local numbers (workerd): `/health` p50 1.0 ms / p95 1.0 ms; DO state p50 1.0 ms / p95 2.0 ms; Worker bundle 103 KB. Targets and results live in [bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md); the test pyramid is in [docs/testing.md](docs/testing.md).
+See [recorded local measurements](bench/RESULTS.md) and [benchmark
+instructions](bench/README.md). Re-measure on your target before relying on
+latency figures. Coverage is measured separately from the default gate.
+
+GitHub CI also exercises browser journeys and a local [OpenCode patch and
+restart rehearsal](scripts/repository-runtime/README.md) with a scripted
+provider. The Linux image job checks upgrades and rollback. Cross-host
+handoff is a separate opt-in check. These tests cannot establish live provider
+quality, billed cost, Slack access or production egress. See the [test
+layers](docs/testing.md) and [release gates](docs/roadmap.md#current-gate-ledger).
 
 The provider-egress prototype has an offline gate:
 `bun run qualification:provider-egress`. Its [fixed native fixture](scripts/provider-egress-qualification/README.md)
@@ -776,7 +844,8 @@ Git/package egress remain gated in R1-7a/R1-7.
 ## Roadmap
 
 The [Aboiteau master plan](docs/roadmap.md) owns product direction, release gates
-and acceptance criteria. Start with the [ordered work queue](docs/roadmap.md#current-product-sequence).
+and acceptance criteria. Follow its [delivery order](docs/roadmap.md#product-work-order).
+See [active assignments and stops](TODO.md) for owners, evidence and next steps.
 The [document index](docs/roadmap.md#document-index) links supporting designs
 and evidence. Operating notes (deploy, health, first turn, failures, rollback) are in
 [docs/runbook.md](docs/runbook.md); [secret requests](docs/secret-requests.md)
@@ -786,8 +855,14 @@ the test layers are in [docs/testing.md](docs/testing.md).
 ## Limits and open work
 
 - The reply pump uses a warm event stream while the container is up, with a 2s alarm poll as fallback.
-- One container per conversation, with a global `maxContainers` cap; extra
-  conversations queue on alarms.
+- One container per conversation. Each agent’s `maxContainers` limit defaults
+  to two. Additional conversations wait for capacity.
+- Aboiteau has no application-level cross-region failover. Test restores
+  before relying on the deployment for critical work.
+- GitHub is the supported repository host. Private checkout requires
+  [separate access](docs/runbook.md#workspace-default-and-github-access).
+- Independent verification across harnesses and self-hosted Linux deployment
+  remain [roadmap work](docs/roadmap.md#accountable-delegation).
 - Checkpoints follow settled turns. A crash can lose changes made since the last successful checkpoint.
 - Channel-level engagement (`!leave`) lives in the Slack adapter and is not ported.
 - Uploads and clip rendering are deferred; `slack_upload_file` lives in the container-side plugin.

@@ -1,12 +1,13 @@
 # Aboiteau master plan
 
-**This is the single canonical plan.** Status and sequencing live here. Every other
-document under `docs/` is evidence, design input, research or an operational
-reference; none of them schedules work. If another document disagrees with this
-one, this one wins. The reconciliation record in §8 says what each former plan
-became.
+**This is the single canonical plan.** Product direction, sequencing, acceptance
+and gate status live here. The [live work register](../TODO.md) tracks assignments,
+checkpoints and stops. See the [README](../README.md) and [update rules](../AGENTS.md).
+Other documents under `docs/` provide evidence, design input, research or
+operational guidance. This plan resolves conflicts. Section 8 records the
+reconciliation.
 
-Last reconciled 2026-12-12. Previous planning authorities folded in here include
+Last reconciled 2026-12-13. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -53,9 +54,9 @@ full-machine-first cutover.
 - **Bounded change.** Prefer one supported path, hard cuts with named retained
   data, and no compatibility adapter without a concrete caller or retained-data
   requirement.
-- **Update rule.** When a slice completes, update its row and the gate ledger in
-  the same change. Keep exact operational receipts in the owning runbook/evidence
-  file; keep this plan to status, order, acceptance and links.
+- **Update rule.** Update your [work item](../TODO.md) at pickup, progress,
+  stops, handoffs and closeout. When a slice completes, update its acceptance
+  and gate evidence here in the same change. Link the detailed receipts.
 
 ## 2. Product and boundary
 
@@ -1336,8 +1337,9 @@ fallback. No WASM/AgentOS rewrite, no stow POSIX shim, no snapshot-first recover
 <a id="current-product-sequence"></a>
 ### 5.3 Current product sequence — 2026-12-12
 
-This is the single execution queue for next steps. The work packets below use
-existing IDs; §5.1 retains foundation dependencies, §5.6 owns PORT acceptance,
+Follow the [delivery order](#product-work-order) and track current assignments
+in the [live work register](../TODO.md). The packets below use existing IDs.
+§5.1 retains foundation dependencies, §5.6 owns PORT acceptance,
 and §5.7 retains the detailed workflow scenarios. Owners below are responsible
 roles, not new assignments to people. Independent local preparation can proceed
 while a hosted scenario is on hold. This reconciliation authorizes no deployment,
@@ -1800,12 +1802,15 @@ the criteria and give a reason. Reject a changed response or stale decision.
 Keep earlier verdicts historical. A text verdict cannot verify an external
 effect, a code change or a release.
 
-**Evidence at [#417](https://github.com/chester-hill-solutions/cf-opencode/pull/417).**
-The [Work rehearsal](../scripts/smoke-objective-contract.ts) reopens a saved
-plan through fresh sign-in after restart. A CLI link locates it. The
-[configuration change test](evidence/objective-portability.md) preserves the
-plan, with no live execution. The [decision record](objectives.md) still
-lacks a bound result and independent acceptance. [GitHub Connect in #414](github-app.md)
+**Evidence through #432.** The [Work rehearsal](../scripts/smoke-objective-contract.ts)
+reopens a saved plan through fresh sign-in after restart. A CLI link locates
+it. The [configuration change test](evidence/objective-portability.md) preserves
+the plan. The [decision record](objectives.md) binds one owner-authorized
+text attempt and human verdict (#422, #423). [Portable review](evidence/objective-portable-proof.md)
+is offline. The [private coding rehearsal](../scripts/repository-runtime/README.md)
+exercises a local edit, stop and restart with scripted inference (#427, #431,
+#432). Independent acceptance of coding effects and hosted qualification remain
+open. [GitHub Connect in #414](github-app.md)
 checks metadata for one selected repository. It grants no checkout, code
 access, execution, push or publication authority.
 
@@ -5210,6 +5215,7 @@ status field.
 
 | Document | Role now | What was folded into this plan |
 |---|---|---|
+| [Live work register](../TODO.md) | Current assignments, evidence, stops and next actions | Priorities and gates stay in this plan. [Update rules](../AGENTS.md) govern contributions. |
 | `docs/plans/execution-service-delivery.md` | **Historical delivery record**; evidence for R0-15/R0-16 and the measurement protocol | Delivery order, R1-4 slices, measurement/pilot protocol, gate-honesty rules |
 | `docs/plans/sandbox-lighter-plan.md` | **Technical evidence** for shape, image, cold path and the Computer spike | SL decisions, targets, gates SL-A…SL-E, non-goals, cost model |
 | `docs/plans/stow-workspace-integration.md` | **Storage evidence** for R0-15 | Native Workspace startup, split recovery, recovery inventory, cutover rule, artifact provenance |
@@ -5483,6 +5489,9 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-13** — link the [live work register](../TODO.md) and reconcile
+  local stop evidence through #432. All release gates remain unchanged.
 
 - **2026-12-12 (product direction)** — define [accountable delegation](#accountable-delegation),
   the [delivery order](#product-work-order) and privacy and outcome tests.
