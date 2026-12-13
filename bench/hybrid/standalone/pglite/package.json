@@ -1,0 +1,13 @@
+{
+  "name": "port-pglite-durability",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "probe": "bun probe.ts",
+    "qualify": "bun probe.ts --qualify"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  }
+}

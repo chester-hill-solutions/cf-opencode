@@ -1,0 +1,111 @@
+[
+  {
+    "root": ".",
+    "owner": "Worker adapter",
+    "policy": "worker",
+    "entry": "src/index.ts",
+    "lockSha256": "f3aa36a37d533ef83444387746d0527d57cdaf2e98a92ea04a64e869e201909f",
+    "allowed": {
+      "@aboiteau/ui": "0.1.0",
+      "@better-auth/drizzle-adapter": "1.7.30",
+      "@chester-hill-solutions/app-origin": "0.2.0",
+      "@chester-hill-solutions/auth": "0.16.0",
+      "@chester-hill-solutions/auth-d1": "0.11.1",
+      "@chester-hill-solutions/credential-catalog": "0.4.0",
+      "@chester-hill-solutions/encoding": "0.1.0",
+      "@chester-hill-solutions/telemetry": "0.1.0",
+      "@chester-hill-solutions/vault": "0.9.0",
+      "@modelcontextprotocol/sdk": "1.32.2",
+      "@modelcontextprotocol/server": "2.4.0",
+      "@opencode/client": "2.4.2",
+      "agents": "0.34.1",
+      "better-auth": "1.7.30",
+      "cookie": "1.1.1",
+      "drizzle-orm": "0.45.4",
+      "jose": "6.2.17",
+      "react": "19.3.1",
+      "react-dom": "19.3.1",
+      "zod": "4.6.7"
+    },
+    "assets": {}
+  },
+  {
+    "root": "runtime/opencode",
+    "owner": "Isolated executor",
+    "policy": "guest",
+    "entry": "runtime/opencode/server.ts",
+    "lockSha256": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
+    "allowed": {
+      "@effect/platform-node": "4.1.0",
+      "@effect/platform-node-shared": "4.1.0",
+      "@opencode/plugin": "2.4.2",
+      "@opencode/schema": "2.4.2",
+      "@opencode/server": "2.4.2",
+      "@opencode/util": "2.4.2",
+      "effect": "4.1.0"
+    },
+    "assets": {}
+  },
+  {
+    "root": "bench/hybrid/harness",
+    "owner": "Harness adapter",
+    "policy": "worker",
+    "entry": "bench/hybrid/harness/worker.ts",
+    "lockSha256": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+    "allowed": {
+      "@modelcontextprotocol/sdk": "1.32.2",
+      "@modelcontextprotocol/server": "2.4.0",
+      "@opencode/plugin": "2.4.2",
+      "@opencode/sdk": "2.4.2",
+      "agents": "0.34.1"
+    },
+    "assets": {}
+  },
+  {
+    "root": "bench/hybrid/storage",
+    "owner": "Storage adapter",
+    "policy": "worker",
+    "entry": "bench/hybrid/storage/worker.js",
+    "lockSha256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+    "allowed": {
+      "@chester-hill-solutions/stow-s3": "0.4.4"
+    },
+    "assets": {
+      "@chester-hill-solutions/stow-s3/dist/wasm_exec.js": "0c949f4996f9a89698e4b5c586de32249c3b69b7baadb64d220073cc04acba14",
+      "@chester-hill-solutions/stow-s3/dist/stow-runtime.wasm": "4ce745af23cce43a515d9e50b2c682fbc5fe65fea49fbc02e0e993d84192d7df"
+    }
+  },
+  {
+    "root": "bench/hybrid/standalone/pglite",
+    "owner": "Storage qualification",
+    "policy": "portable",
+    "entry": "bench/hybrid/standalone/pglite/probe.ts",
+    "lockSha256": "ba77d622519243579ed0d4e5afe022bfcd35b06035cf1bf2ac5a20fd445ea4fc",
+    "allowed": {
+      "@electric-sql/pglite": "0.6.3"
+    },
+    "assets": {
+      "@electric-sql/pglite/dist/initdb.wasm": "c2c2d7405169331202a2cdeb8cf7a5fe617c5f5b012e1f35186ae0d08b026584",
+      "@electric-sql/pglite/dist/pglite.wasm": "7bff1593788f8125cd9d1aeaef1ec7fd6f078f1f3949966d13023b900f7663e0",
+      "@electric-sql/pglite/dist/pglite.data": "5585c97caed99887444d9910803384acc6a9a966d49302b61a56e6e7ed0c13bd"
+    }
+  },
+  {
+    "root": "scripts/portability/vector",
+    "owner": "Portable controller",
+    "policy": "portable",
+    "entry": "scripts/portability/vector/smoke.ts",
+    "lockSha256": "0a153ddfd1fc138ba86d5a0d7ef7e89a96169b050132c6b32ddedf2194f27375",
+    "allowed": {
+      "@electric-sql/pglite": "0.6.3",
+      "@electric-sql/pglite-pgvector": "0.1.3",
+      "drizzle-orm": "0.45.4"
+    },
+    "assets": {
+      "@electric-sql/pglite/dist/initdb.wasm": "c2c2d7405169331202a2cdeb8cf7a5fe617c5f5b012e1f35186ae0d08b026584",
+      "@electric-sql/pglite/dist/pglite.wasm": "7bff1593788f8125cd9d1aeaef1ec7fd6f078f1f3949966d13023b900f7663e0",
+      "@electric-sql/pglite/dist/pglite.data": "5585c97caed99887444d9910803384acc6a9a966d49302b61a56e6e7ed0c13bd",
+      "@electric-sql/pglite-pgvector/dist/vector.tar.gz": "b58dc33182a0f65a4035b5970e544649a9f46f164da80cae7995eb602fe69bb3"
+    }
+  }
+]
