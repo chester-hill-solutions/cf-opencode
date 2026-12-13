@@ -4,16 +4,13 @@ import { Button, Dialog, DialogDescription, DialogHeader, DialogTitle, Field, Fi
 import { objectiveID, objectiveRevisionLimit } from "../../src/objective-record"
 import { objectiveLink } from "../../src/objective-link"
 import type { AgentRef } from "../../src/tenancy"
-import { activeAgent } from "../shared/agent-scope"
+import { activeAgent, type BrowserAgent } from "../shared/agent-scope"
 import { useSession } from "../shared/session"
 import { writeGoal } from "./goal-data"
+import { closesReview, reservation } from "./goal-response"
 import { GoalFields, LinkRow, SavedGoal } from "./goal-view"
 import { useGoal, type GoalEditor } from "./use-goal"
-
-function focusBody(node: HTMLElement | null) {
-  node?.focus({ preventScroll: true })
-  node?.scrollIntoView({ block: "nearest" })
-}
+import { GoalResponse, focusBody } from "./goal-response-view"
 
 function Resume({ editor }: { editor: GoalEditor }) {
   const [id, setID] = useState("")
@@ -47,9 +44,16 @@ function DraftActions({ editor }: { editor: GoalEditor }) {
 
 function Actions({ editor }: { editor: GoalEditor }) {
   const { view: { form, saved, retry }, pending, edit, load } = editor
-  if (pending) return <p role="status">{pending === "read" ? "Checking saved goal…" : "Saving goal…"}</p>
+  if (pending) return <p role="status">{{ read: "Checking saved goal…", write: "Saving goal…",
+    dispatch: "Requesting one response…", result: "Verifying response…", review: "Recording decision…", settle: "Reconciling cost…" }[pending]}</p>
+  if (editor.view.confirming || editor.view.reply) return <>
+    {editor.view.confirming && <p className="objective-note">Confirm the ${reservation} USD reservation at the end of the order.</p>}
+    <Button variant="outline" onPress={() => {
+      if (editor.canLeave()) editor.discard()
+    }}>Back to goal</Button>
+  </>
   if (form) return <DraftActions editor={editor} />
-  if (retry) return <Button onPress={() => void load(retry)}>Try again</Button>
+  if (retry) return <Button onPress={() => void load(retry)}>{saved ? "Refresh goal" : "Try again"}</Button>
   if (!saved) return <Button onPress={edit}>New goal</Button>
   return <>
     <Button variant="outline" onPress={() => void load(saved.objectiveID)}>Refresh goal</Button>
@@ -71,6 +75,9 @@ function DraftEditor({ editor }: { editor: GoalEditor }) {
   return <form id="goal-plan" className="goal-fields" onSubmit={event => { event.preventDefault(); save() }}>
       <h3 tabIndex={-1} ref={focusBody}>{saved ? "Your draft" : "New goal"}</h3>
       <p className="objective-note">Use only details you want saved. Keep passwords, tokens and private links out of this plan.</p>
+      {closesReview(saved) && <p className="objective-warning">
+        Saving a new revision closes review of the original response. You can still read it, but can’t request another.
+      </p>}
       <GoalFields draft={form.draft} disabled={!!pending || comparing || !!retry}
         update={next => { setInvalid(false); update(next) }} />
       {invalid && <p role="alert" className="objective-warning" ref={focusBody} tabIndex={-1}>
@@ -97,12 +104,13 @@ function Current({ editor }: { editor: GoalEditor }) {
   </>
 }
 
-function Content({ editor }: { editor: GoalEditor }) {
+function Content({ editor, agent }: { editor: GoalEditor; agent?: BrowserAgent }) {
   const { view: { form, saved, problem, notice } } = editor
   return <div className="objective-body goal-fields" key={form?.id ?? saved?.current.revision ?? "start"}>
     {problem && <p key={problem} role="alert" ref={focusBody} tabIndex={-1} className="objective-warning">{problem}</p>}
     {notice && <p role="status" tabIndex={-1} ref={focusBody}>{notice}</p>}
-    <Current editor={editor} />
+    <GoalResponse editor={editor} agent={agent} />
+    {!editor.view.confirming && !editor.view.reply && <Current editor={editor} />}
     <DraftEditor editor={editor} />
   </div>
 }
@@ -110,18 +118,19 @@ function Content({ editor }: { editor: GoalEditor }) {
 function GoalDialog({ agent, initial, close }: { agent: AgentRef; initial?: string | null; close(): void }) {
   const editor = useGoal(agent, initial)
   const session = useSession()
-  const name = session.status === "signed-in" ? activeAgent(session.session)?.name : undefined
+  const current = session.status === "signed-in" ? activeAgent(session.session) : undefined
+  const writing = editor.pending && ["write", "dispatch", "review", "settle"].includes(editor.pending)
   function dismiss() {
-    if (editor.pending === "write") return
+    if (writing || !editor.canLeave()) return
     if (!editor.view.form || window.confirm("Discard this unsaved goal draft?")) close()
   }
   return <Dialog className="objective-panel" isOpen onOpenChange={open => { if (!open) dismiss() }}
-    showCloseButton={editor.pending !== "write"} isDismissable={!editor.pending}>
+    showCloseButton={!writing} isDismissable={!editor.pending}>
     <DialogHeader>
       <DialogTitle>Saved goal</DialogTitle>
-      <DialogDescription>Private to your account on {name || "this agent"}. Saving starts no work and authorizes no spending.</DialogDescription>
+      <DialogDescription>Private plan · {current?.name || "This agent"}. Saving starts no work and authorizes no spending.</DialogDescription>
     </DialogHeader>
-    <Content editor={editor} />
+    <Content editor={editor} agent={current} />
     <div className="objective-footer"><Actions editor={editor} /></div>
   </Dialog>
 }

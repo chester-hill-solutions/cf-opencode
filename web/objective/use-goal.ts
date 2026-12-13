@@ -3,6 +3,7 @@ import { objectiveID, type ObjectiveWrite } from "../../src/objective-record"
 import type { AgentRef } from "../../src/tenancy"
 import { api, ApiError } from "../shared/api"
 import { readGoal, makeDraft, sameIntent, writeGoal, type Draft, type Goal } from "./goal-data"
+import { runAction, type GoalAction, type ReviewDraft } from "./goal-response"
 
 function rememberAddress(id: string) {
   const url = new URL(window.location.href)
@@ -22,7 +23,25 @@ async function goalRequest(agent: AgentRef, id: string, signal: AbortSignal, wri
 }
 
 type Form = { id: string; revision: number; draft: Draft }
-type Screen = { saved?: Goal; form?: Form; stale?: boolean; notice?: string; problem?: string; retry?: string }
+type Screen = {
+  saved?: Goal; form?: Form; stale?: boolean; notice?: string; problem?: string; retry?: string
+  confirming?: boolean; reply?: string; review?: ReviewDraft
+}
+type Pending = "read" | "write" | GoalAction["type"]
+
+function actionFailure(saved: Goal, action: GoalAction, cause: unknown): Screen {
+  if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) return failure({}, saved.objectiveID, cause, false)
+  if (cause instanceof ApiError && cause.status === 429 && action.type === "dispatch") {
+    return { saved, stale: true, retry: saved.objectiveID, problem: "Request or daily budget limit reached. Refresh before trying again." }
+  }
+  const problem = {
+    dispatch: "Request unconfirmed. Check the current goal before taking any further action.",
+    result: "Couldn’t verify this response. Refresh to check the current result.",
+    settle: "Settlement unconfirmed. Refresh to check the current cost.",
+    review: "Decision unconfirmed. Check the current goal before reviewing again.",
+  }[action.type]
+  return { saved, stale: true, retry: saved.objectiveID, problem }
+}
 
 function failure(previous: Screen, id: string, cause: unknown, saving: boolean): Screen {
   const status = cause instanceof ApiError ? cause.status : 0
@@ -46,7 +65,7 @@ function missingOrChanged(previous: Screen, id: string, status: number): Screen 
 
 function confirmed(previous: Screen, saved: Goal, write?: ObjectiveWrite): Screen {
   const { form } = previous
-  if (!form) return { saved }
+  if (!form) return { saved, notice: previous.retry ? "Status refreshed." : undefined }
   if (sameIntent(saved.current, write ?? writeFrom(form))) return { saved, notice: "Goal saved." }
   if (form.revision === saved.current.revision) return { saved, form, notice: "The last save wasn’t recorded. Your draft is still here." }
   return { saved, form, problem: "Your draft differs from the latest revision. Review both before continuing." }
@@ -60,7 +79,7 @@ function writeFrom({ draft, revision }: Form) {
 
 export function useGoal(agent: AgentRef, initial?: string | null) {
   const [view, setView] = useState<Screen>(initial === null ? { problem: "Invalid goal link. Enter a single goal ID." } : {})
-  const [pending, setPending] = useState<"read" | "write" | null>(initial ? "read" : null)
+  const [pending, setPending] = useState<Pending | null>(initial ? "read" : null)
   const request = useRef<AbortController | null>(null)
   const { tenantID, agentID } = agent
 
@@ -91,24 +110,39 @@ export function useGoal(agent: AgentRef, initial?: string | null) {
     }
   }, [initial, tenantID, agentID])
 
-  async function load(id: string, write?: ObjectiveWrite) {
+  async function perform(kind: Pending, task: (signal: AbortSignal) => Promise<Screen>, failed: (cause: unknown) => Screen) {
     if (request.current) return
     const controller = new AbortController()
     request.current = controller
-    setPending(write ? "write" : "read")
+    setPending(kind)
     try {
-      rememberAddress(id)
-      const saved = await goalRequest(agent, id, controller.signal, write)
-      if (view.saved && saved.current.revision < view.saved.current.revision) throw new Error("Older revision")
-      if (!controller.signal.aborted) setView(confirmed(view, saved, write))
+      const next = await task(controller.signal)
+      if (!controller.signal.aborted) setView(next)
     } catch (cause) {
-      if (!controller.signal.aborted) setView(failure(view, id, cause, !!write))
+      if (!controller.signal.aborted) setView(failed(cause))
     } finally {
       if (request.current === controller) {
         request.current = null
         setPending(null)
       }
     }
+  }
+
+  function load(id: string, write?: ObjectiveWrite) {
+    return perform(write ? "write" : "read", async signal => {
+      rememberAddress(id)
+      const saved = await goalRequest(agent, id, signal, write)
+      if (view.saved && saved.current.revision < view.saved.current.revision) throw new Error("Older revision")
+      return confirmed(view, saved, write)
+    }, cause => failure(view, id, cause, !!write))
+  }
+
+  function act(action: GoalAction) {
+    const { saved, stale, form, confirming, reply } = view
+    if (!saved || stale || form) return
+    if (action.type === "dispatch" && !confirming) return
+    if (action.type === "review" && !reply) return
+    void perform(action.type, signal => runAction(saved, action, signal), cause => actionFailure(saved, action, cause))
   }
 
   const edit = () => {
@@ -125,6 +159,9 @@ export function useGoal(agent: AgentRef, initial?: string | null) {
     })
   }
   const discard = () => setView(view.stale ? { ...view, form: undefined } : { saved: view.saved })
-  return { view, pending, load, edit, update, compare, discard }
+  const confirm = () => setView({ saved: view.saved, confirming: true })
+  const review = (draft: ReviewDraft) => setView({ ...view, review: draft })
+  const canLeave = () => !view.review || window.confirm("Discard this unsaved decision?")
+  return { view, pending, load, edit, update, compare, discard, confirm, act, review, canLeave }
 }
 export type GoalEditor = ReturnType<typeof useGoal>

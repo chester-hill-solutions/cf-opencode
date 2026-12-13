@@ -1,5 +1,7 @@
 import { z } from "zod"
 import { objectiveID, objectiveRevision, objectiveRevisionLimit, objectiveWrite, type ObjectiveRevision, type ObjectiveWrite } from "../../src/objective-record"
+import { objectiveAvailability, objectiveExecution } from "../../src/objective-execution"
+import { validObjectiveExecution } from "../../src/objective-execution-integrity"
 import type { AgentRef } from "../../src/tenancy"
 
 const decision = z.object({
@@ -13,6 +15,7 @@ const response = z.object({
   schemaVersion: z.literal(1), objectiveID, tenantID: z.string(), agentID: z.string(),
   current: objectiveRevision, history: z.array(objectiveRevision).max(objectiveRevisionLimit - 1),
   decision: decision.optional(),
+  availability: objectiveAvailability.optional(), execution: objectiveExecution.nullable().optional(),
 })
 
 export type Goal = z.infer<typeof response>
@@ -45,6 +48,7 @@ export function readGoal(input: unknown, id: string, agent: AgentRef): Goal {
   const record = response.parse(input)
   if (record.objectiveID !== id || record.tenantID !== agent.tenantID || record.agentID !== agent.agentID ||
     ![...record.history, record.current].every((item, index) => item.revision === index + 1)) throw new Error("Invalid goal record")
+  if (record.execution && !validObjectiveExecution(record.execution, record)) throw new Error("Invalid response receipt")
   return record
 }
 
