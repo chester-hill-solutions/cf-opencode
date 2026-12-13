@@ -1,22 +1,17 @@
 # Aboiteau
 
-Run [OpenCode](https://opencode.ai) in your Cloudflare account. Give each task a
-workspace, close your laptop and come back to the files and conversation.
-Start in a browser, connect a coding harness over MCP or use Slack if your
-operator has enabled it.
-
-For a reconnect bug, you could ask one worker to fix the retry and another
-to document recovery. Start them from the same commit on separate branches.
-In Work, review each result against its own checks before taking a patch or
-publishing a draft pull request.
+Run [OpenCode](https://opencode.ai) in your Cloudflare account. Give your
+agent a task in the browser, close the tab and return to the same files and
+conversation. One agent can write code, run tests and explain what changed.
+You can [try a first task](#first-run-in-the-browser) without a repository.
 
 | I want to… | Start here |
 | --- | --- |
 | Try a task on an existing deployment | [First run in the browser](#first-run-in-the-browser) |
-| Delegate parallel tasks from a coding harness | [Connect a branch client](#connect-a-branch-client) |
+| Review a repository change | [Work and patch downloads](#browser-workspace) · [Draft pull requests](docs/runbook.md#publishing-a-bound-branch) |
 | Run Aboiteau in my Cloudflare account | [Deployment checklist](#deploy-workers-builds-no-local-docker) |
-| Check a delegated branch in a compatible MCP client | [Branch status app](docs/mcp-apps.md) |
 | Build an integration | [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
+| Use a coding harness over MCP (optional) | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
 
 **Use trusted repositories and collaborators.** Separate workspaces keep
 changes apart, but code running in a sandbox can access provider credentials.
@@ -42,16 +37,20 @@ an OpenCode subscription are optional. Provider usage can incur charges.
    > Write a small script that counts duplicate lines. Test it with a sample
    > file and tell me which lines were repeated.
 
-5. After the turn finishes, reopen that conversation and ask the agent to
-   explain the saved script. A new conversation starts a separate workspace.
+5. After the turn finishes, close the tab. Reopen the same conversation in
+   Work and ask the agent to explain the saved script. A new conversation
+   starts a separate workspace. If the container stopped, the next turn can
+   restore a saved checkpoint. A crash can lose work in progress.
 
 **For a repository task**, choose **Set up a branch** before the first
 request. Enter a credential-free GitHub HTTPS URL, base and working branch.
 **Save branch** records the selection. The first request starts checkout.
-Ask the agent to commit its changes. Open **Review workspace** to compare
-recorded checks with the observed commit and tree. [Download a patch](#browser-workspace)
-or [publish a draft pull request](docs/runbook.md#publishing-a-bound-branch)
-when publishing is configured.
+For example, ask the agent to limit a failed request to one retry, add a
+test and commit the change. Open **Review workspace** to compare recorded
+checks with the observed commit and tree. [Download a patch](#browser-workspace)
+without publishing credentials. If GitHub publishing is configured, you can
+[publish a draft pull request](docs/runbook.md#publishing-a-bound-branch)
+after review.
 
 **For recurring work**, open **Name & automations** to give a persistent
 conversation a [daily schedule](#manage-an-agent). In **Limits & rules** you
