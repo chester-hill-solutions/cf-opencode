@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto"
-import type { StoredAutomation } from "./conversation/automations"
 import type { KeyValueStorage } from "./state"
 import { STATE_VERSION, type ConversationState } from "./conversation-state"
 import type { WorkOrder } from "./work-order"
@@ -60,11 +59,14 @@ function removedTurns(previous: ConversationState, next: ConversationState) {
   return previous.turns.filter(turn => !retained.has(turn.id)).map(turn => reconcileLostQueueTurn(previous, turn))
 }
 
+// Keep the portable turn store independent of the Worker automation adapter.
+type AutomationRunLink = { trigger: string; turnID?: string; ruleID: string; requestID?: string; runID: string }
+
 // A queue turn can outlive its detail and later its automation history row.
 // Preserve only the generation that owns the signed delivery, never the task.
 async function webhookMarkers(storage: KeyValueStorage, pending: TurnRecord[]) {
   const ids = new Set(pending.map(turn => turn.id))
-  const stored = await storage.get<StoredAutomation>("conversationAutomation")
+  const stored = await storage.get<{ runs: AutomationRunLink[] }>("conversationAutomation")
   const markers = new Map<string, string>()
   for (const run of stored?.runs ?? []) {
     if (run.trigger !== "webhook" || !run.turnID || !ids.has(run.turnID)) continue
