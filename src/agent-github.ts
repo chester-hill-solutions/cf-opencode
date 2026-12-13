@@ -1,9 +1,10 @@
 import { getActiveAccess } from "./agent-access"
-import { readAuthBinding, type AuthActor } from "./auth-session"
+import { authenticateRequest, readAuthBinding, withSessionCookies, type AuthActor } from "./auth-session"
 import type { AuthorizedWorkspace } from "./workspace-authorization"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import type { AgentRef } from "./tenancy"
+import { githubCallbackPath, githubStartPath } from "./agent-github-contract"
 import { agentSettingsName } from "./vault"
 import { hasWorkspacePermission } from "./workspace-permissions"
 import { parseWorkspaceRepositoryURL } from "./workspace-repository"
@@ -23,6 +24,8 @@ export interface GithubAuthority {
 }
 
 type Action = { method: "GET" }
+  | { method: "START"; expectedRevision: string; resource: string }
+  | { method: "CALLBACK"; state: string; code: string | null; cancelled?: boolean }
   | { method: "PUT"; expectedRevision: string; resource: string; token: string }
   | { method: "POST" | "DELETE"; expectedRevision: string }
 export type GithubCommand = { authority: GithubAuthority; action: Action }
@@ -30,6 +33,8 @@ export type GithubCommand = { authority: GithubAuthority; action: Action }
 export function githubPermission(method: string) {
   switch (method) {
     case "GET": return "github.read"
+    case "CALLBACK":
+    case "START":
     case "PUT": return "github.manage"
     case "POST": return "github.inspect"
     case "DELETE": return "github.disconnect"
@@ -42,7 +47,7 @@ export function githubResponse(status: number, body: object) {
 }
 
 async function readAction(request: Request): Promise<Action | undefined> {
-  const { method } = request
+  const method = new URL(request.url).pathname === githubStartPath ? "START" : request.method
   if (method === "GET") return { method }
   const value = await readBoundedJsonResponse(new Response(request.body), 2048, 5000).catch(() => null)
   if (!value || typeof value !== "object" || Array.isArray(value)) return
@@ -53,24 +58,41 @@ function parseAction(method: string, value: Record<string, unknown>): Action | u
   const { expectedRevision } = value
   if (typeof expectedRevision !== "string" || !/^(?:initial|[a-f0-9-]{36})$/.test(expectedRevision)) return
   if ((method === "POST" || method === "DELETE") && Object.keys(value).length === 1) return { method, expectedRevision }
-  if (method === "PUT" && Object.keys(value).length === 3) return replacement(value, expectedRevision)
+  return parseTarget(method, value, expectedRevision)
+}
+
+function parseTarget(method: string, value: Record<string, unknown>, expectedRevision: string): Action | undefined {
+  const resource = target(value.repository)
+  if (!resource) return
+  if (method === "START" && Object.keys(value).length === 2) return { method, expectedRevision, resource }
+  if (method === "PUT" && Object.keys(value).length === 3) return replacement(value.token, resource, expectedRevision)
   return undefined
 }
 
-function replacement({ repository, token }: Record<string, unknown>, expectedRevision: string): Action | undefined {
-  if (typeof token !== "string" || !/^github_pat_[A-Za-z0-9_]{40,200}$/.test(token)) return
+function target(repository: unknown) {
   try {
     const resource = parseWorkspaceRepositoryURL(repository).slice("https://github.com/".length)
-    if (!resource.includes("github_pat_")) return { method: "PUT", expectedRevision, token, resource }
+    if (!/(?:github_pat_|gh[oprsu]_[a-z0-9_]{20})/i.test(resource)) return resource
   } catch { return }
   return undefined
 }
 
+function replacement(token: unknown, resource: string, expectedRevision: string): Action | undefined {
+  if (typeof token !== "string" || !/^github_pat_[A-Za-z0-9_]{40,200}$/.test(token)) return
+  return { method: "PUT", expectedRevision, token, resource }
+}
+
 export async function agentGithub(request: Request, env: Env, actor: Session, { agent, agentScope }: AuthorizedWorkspace) {
-  const { sessionID, userID, binding } = actor
-  if (!binding || new URL(request.url).search) return githubResponse(400, { error: "Invalid request" })
+  if (!actor.binding || new URL(request.url).search) return githubResponse(400, { error: "Invalid request" })
   const action = await readAction(request)
   if (!action) return githubResponse(400, { error: "Check the GitHub repository and fine-grained token." })
+  if (action.method === "START" && new URL(request.url).origin !== env.APP_ORIGIN) return githubResponse(403, { error: "Use the configured app origin." })
+  return send(env, actor, { agent, agentScope }, action)
+}
+
+function send(env: Env, { sessionID, userID, binding }: Session,
+  { agent, agentScope }: Pick<AuthorizedWorkspace, "agent" | "agentScope">, action: Action) {
+  if (!binding) return githubResponse(403, { error: "Missing session." })
   const home = { tenantID: binding.tenantID, agentID: binding.agentID }
   const authority = { userID, sessionID, home, agentScope, expiresAt: Date.now() + 30_000 }
   return env.SETTINGS.getByName(githubBrokerPrefix + agentSettingsName(agent)).fetch(githubBrokerURL, {
@@ -107,4 +129,55 @@ async function liveSession(env: Env, { home, userID, sessionID }: GithubAuthorit
 
 function validExpiry(expiry: number) {
   return Number.isSafeInteger(expiry) && expiry > Date.now() && expiry <= Date.now() + 30_000
+}
+
+
+function callbackAction(params: URLSearchParams): Action | undefined {
+  const state = params.get("state")
+  if (!state || !/^[0-9a-f]{64}$/.test(state) || params.getAll("state").length !== 1) return
+  if (params.has("error")) {
+    if (params.getAll("error").length !== 1 || params.has("code")) return
+    return { method: "CALLBACK", state, code: null, cancelled: params.get("error") === "access_denied" }
+  }
+  const code = params.get("code")
+  if (params.size !== 2 || !code || !/^[a-z0-9_-]{1,256}$/i.test(code)) return
+  return { method: "CALLBACK", state, code }
+}
+
+function back(result: "connected" | "cancelled" | "stale" | "failed" | "unavailable") {
+  return new Response(null, { status: 303, headers: {
+    "cache-control": "private, no-store", "referrer-policy": "no-referrer",
+    location: "/settings/?github=" + result + "#github",
+  } })
+}
+
+/** A GitHub browser redirect has no agent headers. The latest authorized
+ * selection locates the broker. Only the original session and scope can
+ * consume its single-use challenge, before any exchange or credential use. */
+async function finish(request: Request, env: Env, url: URL) {
+  if (request.method !== "GET" || url.origin !== env.APP_ORIGIN) return back("failed")
+  const action = callbackAction(url.searchParams)
+  if (!action) return back("failed")
+  const auth = await authenticateRequest(request, env)
+  if (!auth.ok || auth.actor.kind !== "session") return back("stale")
+  const { active, agentScope, role } = await getActiveAccess(env, auth.actor)
+  if (!active || !hasWorkspacePermission(role, "github.manage")) return back("stale")
+  const response = await send(env, auth.actor, { agent: active, agentScope }, action)
+  return withSessionCookies(callbackResponse(response.status), auth.actor)
+}
+
+function callbackResponse(status: number) {
+  switch (status) {
+    case 200: return back("connected")
+    case 204: return back("cancelled")
+    case 403:
+    case 409: return back("stale")
+    case 503: return back("unavailable")
+    default: return back("failed")
+  }
+}
+
+export function githubCallback(request: Request, env: Env, url: URL) {
+  if (url.pathname === githubCallbackPath) return finish(request, env, url).catch(() => back("unavailable"))
+  return undefined
 }

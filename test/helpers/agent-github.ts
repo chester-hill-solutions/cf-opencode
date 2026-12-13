@@ -1,3 +1,4 @@
+import { registerAppConnectionTests } from "./agent-github-app"
 import { runInDurableObject } from "cloudflare:test"
 import { describe, expect, it, vi } from "vitest"
 import { githubBrokerPrefix, githubConnectionPath, type GithubConnection } from "../../src/agent-github"
@@ -96,8 +97,9 @@ async function lifecycle(env: Env, app: Client, github: ReturnType<typeof fakeGi
   expect(github.calls).toHaveLength(calls)
 }
 
-export function registerGithubTests(environment: () => Env, login: () => Promise<Owner>) {
+export function registerGithubTests(environment: () => Env, login: () => Promise<Owner>, signIn: Parameters<typeof registerAppConnectionTests>[2]) {
   const env = environment()
+  registerAppConnectionTests(env, login, signIn)
   describe("agent GitHub broker", () => {
     it("checks only the selected repository, replaces atomically and revokes without revealing a secret", async () => {
       const app = await client(env, await login())
@@ -106,7 +108,7 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
       const logs = vi.spyOn(console, "log").mockImplementation(() => {})
       try {
         await lifecycle(env, app, github)
-        expect(await other.saved()).toEqual({ revision: "initial", connection: null })
+        expect(await other.saved()).toMatchObject({ revision: "initial", connection: null })
         expect(JSON.stringify(logs.mock.calls)).toContain("github.connection.use")
         expect(JSON.stringify(logs.mock.calls)).not.toMatch(/github_pat_|example\/project/)
       } finally {
@@ -145,6 +147,7 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
         const { tenantID, agentID } = owner.owner
         expect((await admin.call(admin.view, "/api/session/agent", { tenantID, agentID })).status).toBe(200)
         const view = await browser(env, admin.owner).read()
+        expect((await admin.call(view, path + "/start", { expectedRevision: saved.revision, repository })).status).toBe(403)
         for (const method of ["GET", "POST", "PUT", "DELETE"]) {
           const body = method === "GET" ? undefined : { expectedRevision: saved.revision }
           expect((await admin.call(view, path, body, method)).status).toBe(403)

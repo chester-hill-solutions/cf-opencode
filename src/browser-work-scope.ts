@@ -1,3 +1,4 @@
+import { githubStartPath } from "./agent-github-contract"
 import { objectiveRoute } from "./objective-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
 import { keyPath, manageProviderKeys } from "./provider-channel/keys"
@@ -173,7 +174,7 @@ function workAction(request: Request, env: Env, url: URL, { actor, workspace }: 
 function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: WorkspaceRequest) {
   const { agent, role } = workspace
   const { pathname } = new URL(request.url)
-  if (pathname === githubConnectionPath) return githubAction(request, env, actor, workspace)
+  if (githubOperation(pathname, request.method)) return githubAction(request, env, actor, workspace)
   if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
   if (!can(workspace, "agent.configure")) return denied()
   if (pathname === "/api/agent/name" && request.method === "GET") {
@@ -211,8 +212,13 @@ function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspa
   return can(workspace, "approvals.persist") ? "manager" : "work"
 }
 
+function githubOperation(pathname: string, method: string) {
+  return pathname === githubConnectionPath || (method === "POST" && pathname === githubStartPath)
+}
+
 function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
-  const permission = githubPermission(request.method)
+  if (!["GET", "POST", "PUT", "DELETE"].includes(request.method)) return denied()
+  const permission = githubPermission(new URL(request.url).pathname === githubStartPath ? "START" : request.method)
   if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()
   return agentGithub(request, env, actor, workspace)
 }

@@ -164,7 +164,7 @@ async function branchClient() {
 }
 
 registerMiddlewareTests(authEnv, boundSession)
-registerGithubTests(authEnv, boundSession)
+registerGithubTests(authEnv, boundSession, signIn)
 registerObjectiveTests(authEnv, boundSession, signIn)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {

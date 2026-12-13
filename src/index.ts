@@ -1,3 +1,4 @@
+import { githubCallback } from "./agent-github"
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
@@ -134,7 +135,8 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
 
 /** Public sign-in configuration, then endpoints that apply their own authorization. */
 function accountRoute(request: Request, env: Env, url: URL) {
-  return authConfigRoute(request, env, url) ?? authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
+  return authConfigRoute(request, env, url) ?? authRoute(request, env) ??
+    githubCallback(request, env, url) ?? workRunTransferRoute(request, env, url.pathname)
 }
 
 function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {

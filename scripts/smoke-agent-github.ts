@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import type { Page, Route } from "playwright"
-import { githubConnectionPath } from "../src/agent-github-contract"
+import { githubAppAuthorize } from "../src/github-app"
+import { githubConnectionPath, githubStartPath, type GithubConnection } from "../src/agent-github-contract"
 
 const repository = "https://github.com/test/project"
 const token = "github_pat_" + "notasecret".repeat(7)
@@ -39,6 +40,8 @@ export async function githubJourney(page: Page, snapshot: (page: Page, name: str
   const press = (name: string) => panel.getByRole("button", { name, exact: true }).press("Enter")
   const secret = panel.getByLabel("Fine-grained GitHub token")
   await press("View GitHub connection")
+  await panel.getByText(/authorization isn’t configured here/).waitFor()
+  assert.equal(await panel.getByText("Connect with GitHub").count(), 0)
   await press("Connect GitHub")
   assert(await page.getByLabel("Choose agent").isDisabled())
   await panel.getByLabel("Repository to check").fill(repository)
@@ -72,4 +75,89 @@ export async function githubJourney(page: Page, snapshot: (page: Page, name: str
   await press("Confirm disconnect")
   await panel.getByText(/Disconnected\./).waitFor()
   assert(!await page.evaluate(() => JSON.stringify([sessionStorage, localStorage, document.body.innerText]).includes("github_pat_")))
+  await appJourney(page, snapshot)
+}
+
+const installURL = "https://github.com/apps/fixture/installations/new"
+const app = { installURL }
+const authorization = "https://github.com/login/oauth/authorize"
+
+async function appFixture(page: Page) {
+  const origin = new URL(page.url()).origin
+  const saved: GithubConnection = { revision: "initial", connection: null, app }
+  const url = await githubAppAuthorize({
+    APP_ORIGIN: origin, GITHUB_APP_ID: "123", GITHUB_APP_SLUG: "fixture",
+    GITHUB_APP_CLIENT_ID: "sample", GITHUB_APP_CLIENT_SECRET: "synthetic-only",
+  }, "test".repeat(10), "test".repeat(12))
+  let attempts = 0
+  await page.route(origin + githubConnectionPath, route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: saved })
+    return route.fallback()
+  })
+  await page.route(origin + githubStartPath, route => {
+    const request = route.request()
+    assert.equal(request.method(), "POST")
+    assert.equal(request.headers()["x-aboiteau-session-id"], "browser-one")
+    assert(request.headers()["x-csrf-token"])
+    assert(request.headers()["x-aboiteau-agent-scope"])
+    assert.deepEqual(request.postDataJSON(), { repository, expectedRevision: saved.revision })
+    return route.fulfill({ json: { url } })
+  })
+  // Exact offline provider intercept. Never contact GitHub or use a real account.
+  await page.route(authorization + "**", route => {
+    assert.equal(route.request().url(), url)
+    attempts++
+    if (attempts === 2) {
+      saved.connection = { login: "fixture-owner", resource: "test/project", expiresAt: Date.now() + 28_800_000 }
+      saved.revision = crypto.randomUUID()
+    }
+    const result = attempts === 1 ? "cancelled" : "connected"
+    return route.fulfill({ status: 302, headers: { location: origin + "/settings/?github=" + result + "#github" } })
+  })
+  return { saved, attempts: () => attempts }
+}
+
+async function appJourney(page: Page, snapshot: (page: Page, name: string) => Promise<void>) {
+  const fixture = await appFixture(page)
+  const panel = page.locator("#github")
+  const button = (name: string) => panel.getByRole("button", { name, exact: true })
+  const url = new URL("/settings/?github=connected#github", page.url())
+  await page.goto(url.href)
+  await panel.getByText(/Couldn’t confirm a new GitHub App/).waitFor()
+  assert.equal(new URL(page.url()).search, "")
+  await page.locator("#pollSeconds").fill("9")
+  await button("Connect with GitHub").press("Enter")
+  assert(await button("Authorize GitHub").isDisabled())
+  await page.getByRole("button", { name: "Discard changes" }).press("Enter")
+  assert(await button("Authorize GitHub").isEnabled())
+  const link = panel.getByRole("link", { name: "Install or configure the GitHub App" })
+  assert.equal(await link.getAttribute("href"), installURL)
+  assert.equal(await link.getAttribute("target"), "_blank")
+  const input = panel.getByLabel("Repository to check")
+  await input.fill("https://example.invalid/test/project")
+  await input.press("Enter")
+  assert.equal(fixture.attempts(), 0)
+  await input.fill(repository)
+  await snapshot(page, "github-app")
+  await input.press("Enter")
+  await panel.getByText(/authorization cancelled/).waitFor()
+  assert.equal(fixture.attempts(), 1)
+  await button("Connect with GitHub").press("Enter")
+  await input.fill(repository)
+  await button("Authorize GitHub").press("Enter")
+  await panel.getByText("@fixture-owner").waitFor()
+  assert.equal(fixture.attempts(), 2)
+  assert.equal(new URL(page.url()).search, "")
+  assert.equal(new URL(page.url()).hash, "#github")
+  assert(await panel.getByText("@fixture-owner").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight))
+  await snapshot(page, "github-app-connected")
+  assert(fixture.saved.connection)
+  fixture.saved.connection.expiresAt = Date.now() - 1000
+  await page.reload()
+  await button("Reconnect with GitHub").waitFor()
+  assert.equal(await button("Check repository access").count(), 0)
+  await snapshot(page, "github-app-expired")
+  assert(!await page.evaluate(() => JSON.stringify([sessionStorage, localStorage, document.body.innerText]).includes("test".repeat(10))))
+  await page.unrouteAll()
+  await page.goto(new URL("/settings/", page.url()).href)
 }
