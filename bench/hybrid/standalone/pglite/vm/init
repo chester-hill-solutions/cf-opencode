@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+# This is PID 1 in the disposable guest only.
+[ "$$" = 1 ] && [ -f /port456-guest ] || exit 2
+export PATH=/bin HOME=/tmp
+/bin/busybox --install -s /bin
+mount -t devtmpfs none /dev
+mount -t proc none /proc
+mount -t sysfs none /sys
+exec </dev/console >/dev/console 2>&1
+insmod /virtio_blk.ko
+sleep 0.2
+if grep -q 'oracle=journal-dir,' /proc/cmdline; then
+  mount -t ext4 /dev/vda /tmp
+  cd /work
+  exec bun --no-env-file --no-install /bench/hybrid/standalone/pglite/vm/journal.ts
+fi
+mount -t ext4 /dev/vda /data
+cd /work
+exec bun --no-env-file --no-install guest.ts
