@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
 import { objectiveID, objectiveWrite, type ObjectiveRevision } from "../src/objective-record"
+import { responseFixture, reviewResponse } from "./smoke-goal-response"
 
 const origin = "https://workspace.invalid"
 const agent = { tenantID: "tenant-fixture", agentID: "test-agent" }
@@ -15,7 +16,8 @@ const question = "Should the receipt include a timestamp?"
 function store() {
   const revisions: ObjectiveRevision[] = []
   const flags = { revoked: false, lose: false, stale: false, writes: 0, id: "" }
-  function routeRequest(route: Route, id: string) {
+  const responses = responseFixture()
+  async function routeRequest(route: Route, id: string, action?: string) {
     const request = route.request()
     if (flags.revoked) return route.fulfill({ status: 403, json: { error: "Denied" } })
     if (flags.id && flags.id !== id) return route.fulfill({ status: 404, json: { error: "Missing" } })
@@ -30,12 +32,13 @@ function store() {
     }
     const current = revisions.at(-1)
     assert(current)
+    if (action && await responses.routeAction(route, action, current)) return undefined
     const decision = { schemaVersion: 1, objectiveRevision: current.revision - Number(flags.stale), costUSD: null,
       status: current.unresolvedDecisions.length ? "blocked" : "unverified", accepted: false, check: null, result: null,
       requires: [], residualRisks: [] }
-    return route.fulfill({ json: { ...agent, schemaVersion: 1, objectiveID: id, current, history: revisions.slice(0, -1), decision } })
+    return route.fulfill({ json: { ...agent, schemaVersion: 1, objectiveID: id, current, history: revisions.slice(0, -1), decision, ...responses.status(current) } })
   }
-  return { routeRequest, flags }
+  return { routeRequest, flags, responses }
 }
 
 async function client(browser: Browser, width: number, id: string, fixture: ReturnType<typeof store>) {
@@ -61,7 +64,8 @@ async function client(browser: Browser, width: number, id: string, fixture: Retu
     assert.equal(request.headers()["x-aboiteau-session-id"], id)
     assert.equal(request.headers()["x-aboiteau-agent-scope"], "initial")
     if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], session.csrfToken)
-    return fixture.routeRequest(route, path.split("/")[3])
+    const [, , , goalID, action] = path.split("/")
+    return fixture.routeRequest(route, goalID, action)
   })
   return page
 }
@@ -116,7 +120,7 @@ async function conflictingEdits(first: Page, second: Page) {
   await second.fill("#goal-intent", "A third reviewed revision")
 }
 
-async function resumeGoals(browser: Browser, width: number) {
+async function resumeGoals(browser: Browser, width: number, review = false) {
   const fixture = store()
   const first = await client(browser, width, "first", fixture)
   const second = await client(browser, width, "second", fixture)
@@ -130,6 +134,7 @@ async function resumeGoals(browser: Browser, width: number) {
       await second.getByText(text, { exact: true }).waitFor()
     }
     await layout(second, "resume")
+    if (review) return await reviewResponse(first, second, fixture.responses, { layout, revoke() { fixture.flags.revoked = true } })
     await conflictingEdits(first, second)
     fixture.flags.lose = true
     await button(second, "Save goal").click()
@@ -170,5 +175,10 @@ async function resumeGoals(browser: Browser, width: number) {
 }
 
 const browser = await chromium.launch({ ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) })
-try { for (const width of [1240, 320]) await resumeGoals(browser, width) }
+try {
+  for (const width of [1240, 320]) {
+    await resumeGoals(browser, width)
+    await resumeGoals(browser, width, true)
+  }
+}
 finally { await browser.close() }

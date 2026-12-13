@@ -8,13 +8,13 @@ Generated from [@aboiteau/ui](../../packages/ui/src/index.ts) 0.1.0 and the [CHS
 
 | Highest observed use | Component files | Component names |
 | --- | ---: | ---: |
-| Direct | 28 | 73 |
+| Direct | 29 | 75 |
 | Composed | 4 | 13 |
-| Gallery | 60 | 199 |
+| Gallery | 59 | 197 |
 | Tests | 0 | 0 |
 | Unseen | 0 | 37 |
 
-Product code reaches **86 names across 32 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 80 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
+Product code reaches **88 names across 33 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 82 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
 
 Product components with no gallery reference — `InkField`, `SecretInput`, `Dial`, `InputGroupText`, `InputGroupTextarea`, `SidebarTrigger`.
 
@@ -76,7 +76,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | [label](../../packages/ui/src/components/ui/label.tsx) | – | `Label` | – | – | – |
 | [checkbox](../../packages/ui/src/components/ui/checkbox.tsx) | `Checkbox` | – | – | – | – |
 | [switch](../../packages/ui/src/components/ui/switch.tsx) | – | – | `Switch` | – | – |
-| [radio-group](../../packages/ui/src/components/ui/radio-group.tsx) | – | – | `RadioGroup`, `RadioGroupItem` | – | – |
+| [radio-group](../../packages/ui/src/components/ui/radio-group.tsx) | `RadioGroup`, `RadioGroupItem` | – | – | – | – |
 | [slider](../../packages/ui/src/components/ui/slider.tsx) | – | – | `Slider` | – | – |
 | [dial](../../packages/ui/src/components/dial.tsx) ★ | `Dial` | – | – | – | – |
 | [input-otp](../../packages/ui/src/components/ui/input-otp.tsx) | – | – | `InputOTP`, `InputOTPGroup`, `InputOTPSlot`, `InputOTPSeparator` | – | – |
@@ -191,7 +191,8 @@ These named top-level views include internal React compositions. A dash in the l
 | [chat/thread.tsx](../../web/chat/thread.tsx) | `ChatThread`, `ThreadBody`, `Exchange`, `Prompt`, `Loading`, `Reply`, `EmptyReply`, `ThreadStart`, `Welcome`, `ActiveControls` | `Logo`, `Status`, `Typography`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle`, `Bubble`, `Message`, `MessageScroller` |
 | [home.tsx](../../web/home.tsx) | `MarketingPage`, `MarketingHero`, `BranchExample`, `TaskWorkflow`, `Controls`, `Harness` | `InkField`, `Status`, `LinkButton` |
 | [objective/goal-dialog.tsx](../../web/objective/goal-dialog.tsx) | `GoalLauncher`, `GoalDialog`, `Content`, `Current`, `Resume`, `DraftEditor`, `Actions`, `DraftActions` | `Button`, `Input`, `Field`, `FieldLabel`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle` |
-| [objective/goal-view.tsx](../../web/objective/goal-view.tsx) | `SavedGoal`, `LinkRow`, `Summary`, `Evidence`, `GoalFields`, `Decisions` | `Status`, `Button`, `Input`, `Textarea`, `Field`, `FieldDescription`, `FieldLabel` |
+| [objective/goal-response-view.tsx](../../web/objective/goal-response-view.tsx) | `GoalResponse`, `ReadResponse`, `Receipt`, `Cost`, `Decision`, `ResponseStatus`, `Offer`, `ConfirmRequest` | `Status`, `Button`, `Textarea`, `RadioGroup`, `RadioGroupItem`, `Field`, `FieldLabel` |
+| [objective/goal-view.tsx](../../web/objective/goal-view.tsx) | `Summary`, `SavedGoal`, `LinkRow`, `Evidence`, `GoalFields`, `Decisions` | `Status`, `Button`, `Input`, `Textarea`, `Field`, `FieldDescription`, `FieldLabel` |
 | [objective/panel.tsx](../../web/objective/panel.tsx) | `ObjectivePanel`, `ReviewContents`, `SnapshotHeader`, `Instructions` | `Button`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle`, `DialogTrigger` |
 | [objective/report.tsx](../../web/objective/report.tsx) | `Report`, `Scope`, `Worker`, `Facts`, `Integration`, `Revision`, `Recovery`, `ExecutionRecovery` | `Status` |
 | [onboarding/app.tsx](../../web/onboarding/app.tsx) | `SetupAction` | `Button` |

@@ -192,3 +192,7 @@
 .goal-fields input, .goal-fields textarea { font-size: 1rem; }
 .goal-fields .objective-row { align-items: baseline; }
 .goal-fields [role="alert"] { color: var(--destructive); }
+.goal-response > :not(:first-child) { margin-top: .75rem; }
+.goal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-fields [data-slot="radio-group"] { gap: 0; }
+.goal-fields [data-slot="radio-group-item"] { min-height: 2.75rem; width: 100%; }

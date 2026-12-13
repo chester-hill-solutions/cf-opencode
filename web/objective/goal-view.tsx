@@ -63,7 +63,7 @@ export function GoalFields({ draft, update, disabled }: {
   </fieldset>
 }
 
-function Summary({ value }: { value: ObjectiveRevision }) {
+export function Summary({ value }: { value: ObjectiveRevision }) {
   return <article className="objective-card">
     <p className="objective-note">Revision {value.revision} · Saved {new Date(value.recordedAt).toLocaleString()}</p>
     <h3>{value.workOrder.goal}</h3>
@@ -99,7 +99,7 @@ export function SavedGoal({ goal, stale }: { goal: Goal; stale: boolean }) {
   return <>
     <LinkRow id={goal.objectiveID} />
     <Summary value={goal.current} />
-    <Evidence goal={goal} stale={stale} />
+    {(!goal.execution || stale) && <Evidence goal={goal} stale={stale} />}
     {goal.history.length > 0 && <details>
       <summary>Original goal and earlier revisions ({goal.history.length})</summary>
       {goal.history.map(item => <Summary key={item.revision} value={item} />)}

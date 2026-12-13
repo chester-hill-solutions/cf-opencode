@@ -7,10 +7,15 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { AgentProviderStore } from "../src/agent-provider-store"
+import { agentSettingsName } from "../src/vault"
+import type { AgentRef } from "../src/tenancy"
 import { applyMigration } from "../test/helpers/tenancy-schema"
 import { mailbox, tokenFromMailbox } from "../test/helpers/auth-mailbox"
 
 const root = dirname(import.meta.dir)
+const vaultKey = "a5".repeat(32)
+export const syntheticReply = "Only row A has a reference. Row B is unmatched."
 const mailURL = "https://mail.invalid/outbox"
 const entry = `
 import worker from "./src/index.ts"
@@ -50,7 +55,19 @@ async function fixture(directory: string) {
   const writes: string[] = []
   const secret = crypto.randomUUID()
   const apiToken = crypto.randomUUID()
+  const providerKey = crypto.randomUUID()
+  let requests = 0
   async function outboundService(request: Request) {
+    if (request.url === "https://api.openai.com/v1/chat/completions" && request.method === "POST") {
+      requests++
+      assert(request.headers.get("authorization") === "Bearer " + providerKey)
+      const body = await request.json() as { model: string; store: boolean; tools?: unknown }
+      assert.equal(body.model, "gpt-6-luna")
+      assert.equal(body.store, false)
+      assert.equal(body.tools, undefined)
+      return LocalResponse.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: syntheticReply } }],
+        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } })
+    }
     if (request.url !== mailURL) {
       egress.push(new URL(request.url).hostname)
       return new LocalResponse(null, { status: 403 })
@@ -67,7 +84,7 @@ async function fixture(directory: string) {
         durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
         d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], outboundService,
         bindings: { API_TOKEN: apiToken, APP_ORIGIN: origin, EMAIL_FROM: "sender@example.invalid", SIGNUP_ENABLED: "true",
-          BETTER_AUTH_SECRET: secret, VAULT_MASTER_KEY: "a5".repeat(32), POLL_SECONDS: "2" },
+          BETTER_AUTH_SECRET: secret, VAULT_MASTER_KEY: vaultKey, PROVIDER_CHANNEL_MODES: "model", POLL_SECONDS: "2" },
       }] }))
   }
   // Preserve one browser origin while replacing the Worker and its private loopback port.
@@ -102,6 +119,18 @@ async function fixture(directory: string) {
   } catch (cause) { await dispose(); throw cause }
   return {
     origin, apiToken, dispose, writes,
+    requests: () => requests,
+    prepare: async (agent: AgentRef) => {
+      const settings = await local.getDurableObjectNamespace("SETTINGS")
+      const stub = settings.get(settings.idFromName(agentSettingsName(agent)))
+      const store = new AgentProviderStore(stub, agent, vaultKey)
+      await store.save(await store.load(), "openai", { id: "cred_fixture", integrationID: "openai",
+        label: "Local fixture", active: true, value: { type: "key", key: providerKey } })
+      const changed = await stub.fetch("https://settings/put", { method: "POST",
+        body: JSON.stringify({ model: "openai/gpt-6-luna", dailyBudgetUSD: 1 }) })
+      assert.equal(changed.status, 200)
+      await changed.text()
+    },
     verification: () => tokenFromMailbox(outbox, "/verify-email"),
     restart: async () => { await local.dispose(); local = open(); await local.ready },
     verifyOffline: () => assert.deepEqual(egress, []),

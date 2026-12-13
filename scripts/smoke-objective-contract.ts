@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { chromium, type Browser, type Page, type Response } from "playwright"
 import type { ObjectiveRecord } from "../src/objective-record"
 import type { ObjectiveDecisionPacket } from "../src/objective-acceptance"
-import { withLocalWork, type LocalWork } from "./objective-contract-local"
+import { syntheticReply, withLocalWork, type LocalWork } from "./objective-contract-local"
 
 const owner = { email: "owner@example.test", password: crypto.randomUUID() }
 const goal = "Reconcile the synthetic journal"
@@ -106,6 +106,7 @@ async function lostAcknowledgement(page: Page, record: Saved) {
   await button(page, "Remove question 1").click()
   await button(page, "Save goal").click()
   await page.getByText(/Save unconfirmed/).waitFor()
+  await page.unroute("**" + path)
   const read = objective(page, "GET")
   await button(page, "Check saved version").click()
   const current = await saved(await read)
@@ -115,6 +116,53 @@ async function lostAcknowledgement(page: Page, record: Saved) {
   assert.notEqual(current.decision.inputSHA256, record.decision.inputSHA256)
   assert.equal(current.decision.criteriaSHA256, record.decision.criteriaSHA256)
   await page.getByText("Goal saved.").waitFor()
+}
+
+async function requestResponse(page: Page, app: LocalWork, record: Saved) {
+  await app.prepare(record)
+  await button(page, "Edit goal").click()
+  await page.fill("#goal-budget", "0.266")
+  await page.fill("#goal-context", "Row A has reference Q. Row B has no reference.")
+  const write = objective(page, "PUT")
+  await button(page, "Save goal").click()
+  const order = await (await write).json()
+  assert.equal(order.availability, "ready")
+  await button(page, "Review request").press("Enter")
+  assert.equal(app.requests(), 0)
+  const submitted = objective(page, "POST")
+  await button(page, "Request response").press("Enter")
+  const result = await submitted
+  assert.equal(result.status(), 200)
+  assert(!(await result.text()).includes(syntheticReply))
+  await button(page, "View response").waitFor()
+  assert.equal(app.requests(), 1)
+  await page.close()
+}
+
+async function reviewAfterRestart(browser: Browser, app: LocalWork, link: string) {
+  await app.restart()
+  const page = await login(browser, app, owner, false)
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.goto(link)
+  await button(page, "View response").waitFor()
+  assert(await page.getByText(syntheticReply).isHidden())
+  await button(page, "View response").press("Enter")
+  await page.getByText(syntheticReply).waitFor()
+  await page.getByRole("radio", { name: "Accept response" }).press("Space")
+  await page.fill("#goal-reason", "Cross-checked both rows manually.")
+  await button(page, "Record decision").press("Enter")
+  await page.getByText("Accepted by owner · Revision 3").waitFor()
+  await page.reload()
+  await page.getByText("Accepted by owner · Revision 3").waitFor()
+  const revoked = await page.request.post(app.origin + "/api/auth/sign-out", { headers: { origin: app.origin }, data: {} })
+  assert.equal(revoked.status(), 200)
+  const read = objective(page, "GET")
+  await button(page, "View response").click()
+  const denied = await read
+  assert([401, 403].includes(denied.status()))
+  assert(!(await denied.text()).includes(syntheticReply))
+  assert.equal(app.requests(), 1)
+  await page.close()
 }
 
 async function exercise(app: LocalWork, browser: Browser) {
@@ -134,10 +182,14 @@ async function exercise(app: LocalWork, browser: Browser) {
   // Two explicit saves only. No new turn, implicit retry or action on resume.
   const savePath = "PUT /api/objectives/" + record.objectiveID
   assert.deepEqual(app.writes, [savePath, savePath])
+  await requestResponse(resumed, app, record)
+  await reviewAfterRestart(browser, app, link)
+  const postPath = "POST /api/objectives/" + record.objectiveID
+  assert.deepEqual(app.writes, [savePath, savePath, savePath, postPath + "/dispatch", postPath + "/review"])
 }
 
 await withLocalWork(async app => {
   const browser = await chromium.launch({ executablePath: Bun.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined })
   try { await exercise(app, browser) } finally { await browser.close() }
 })
-console.log("Objective contract passed. Worker restart, CLI link, scope denial, fresh Work sign-in and lost save response.")
+console.log("Objective contract passed. Worker restart, CLI link, scope denial, lost save response, one private response, fresh owner review and revoked access.")
