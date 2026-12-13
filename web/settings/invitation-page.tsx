@@ -55,7 +55,7 @@ function InvitationFailure({ kind, retry }: { kind: "wrong" | "expired" | "retry
   const [message, setMessage] = useState("")
   if (kind === "wrong") return (
     <>
-      <p role="alert">This account can’t accept the invitation. Sign in with the invited email address.</p>
+      <p role="alert">This invitation isn’t available to this account. Check that you signed in with the invited email address. If it matches, ask a workspace administrator for a new link.</p>
       <Button variant="outline" onPress={() => { void signOut().catch(() => setMessage("Couldn’t sign out. Try again.")) }}>
         Use another account
       </Button>

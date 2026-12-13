@@ -122,8 +122,14 @@ async function people(page: Page, state: State) {
   await page.locator("#people").getByText(/manage administrators/).waitFor()
   await page.locator("#people").getByText(/see provider status/).waitFor()
   await inspect(page, "#people", "permissions")
-  await page.locator("#people summary").press("Enter")
-  await button(page, "Manage people").press("Enter")
+  await page.keyboard.press("Tab")
+  await page.waitForFunction(() => {
+    const action = document.activeElement
+    if (action?.textContent !== "Manage people") return false
+    const { left, top, width, height } = action.getBoundingClientRect()
+    return action.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+  })
+  await page.keyboard.press("Enter")
   assert.equal(await button(page, "Remove " + owner.email).count(), 0)
   await page.locator("#team-email").fill(guest)
   await page.locator("#team-role").selectOption("admin")
@@ -234,6 +240,8 @@ async function join(page: Page, state: State) {
   await page.goto(origin + "/workspace/")
   await page.goto(url)
   await button(page, "Use another account").waitFor()
+  await page.getByRole("alert").filter({ hasText: /ask a workspace administrator for a new link/ }).waitFor()
+  assert.equal(await button(page, "Accept invitation").count(), 0)
   assert(!page.url().includes(token))
   await button(page, "Use another account").click()
   await page.getByText(/New here/).waitFor()
@@ -266,7 +274,7 @@ const browser = await chromium.launch({ channel: Bun.env.PLAYWRIGHT_CHANNEL, hea
 try {
   if (capture) await mkdir(capture, { recursive: true })
   for (const width of [1280, 375, 320]) {
-    const context = await browser.newContext({ viewport: { width, height: 840 }, serviceWorkers: "block" })
+    const context = await browser.newContext({ viewport: { width, height: width === 320 ? 568 : 840 }, serviceWorkers: "block" })
     const { state, handle } = membership()
     context.setDefaultTimeout(6000)
     await context.route("**/*", handle)
