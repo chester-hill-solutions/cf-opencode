@@ -193,9 +193,9 @@ function deliveredEvidenceLine(pullUrl: unknown, commentURL: unknown): string {
 
 function failedEvidenceLine(requestID: unknown): string {
   const retry = typeof requestID === "string" && WORKSPACE_UUID.test(requestID)
-    ? ` Use \`!publish retry ${requestID}\` to deliver it.`
+    ? ` \`!publish retry ${requestID}\` can resend evidence only for recent publications.`
     : ""
-  return `\nReview evidence was not delivered.${retry}`
+  return `\nReview evidence was not delivered. Check the pull request for an evidence comment.${retry}`
 }
 
 function publicationEvidenceLine(pullUrl: unknown, requestID: unknown, evidence: unknown): string {

@@ -776,6 +776,24 @@ remote branch and pull request. Work offers an explicit retry. In Slack, use
 changed, refresh Review and inspect any reported partial effects before starting
 a new publication.
 
+The journal holds eight recent requests. Before replacing a completed or
+stale entry, the controller saves its outcome and hashes of the request and
+repository binding. Retrying the same ID alone or with the same reviewed
+input returns that outcome. An archived retry does not push, create a draft,
+or resend evidence. If evidence delivery failed, check the pull request.
+Changed input or a different binding returns a conflict. This cannot recover
+outcomes discarded before the archive existed.
+
+Pending requests keep their slots. If all eight are pending, or an outcome
+cannot be saved, the controller refuses to start another publication.
+After an uncertain draft creation, retries look for an open pull request
+matching the original repository, branches and commit. If none is found,
+the operation remains pending. This also applies if GitHub rejected the
+creation or an older journal cannot prove whether it was attempted.
+Check for a closed or merged pull request and reconcile any partial
+effects. Correcting permissions alone does not authorize a second creation.
+Once the matching pull request is open, retry the original ID to verify it.
+
 ## Ticket intake (new GitHub issues)
 
 A signed `issues.opened` delivery starts one triage turn in a conversation bound
