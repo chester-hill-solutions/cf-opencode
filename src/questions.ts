@@ -1,5 +1,5 @@
 import { visibleFields, type Form, type FormField } from "./slack-forms"
-import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS } from "./repository-inspection"
+import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest } from "./repository-inspection"
 
 /**
  * Caller-facing pending interactions (R1-4a D4).
@@ -23,7 +23,7 @@ export type QuestionField = Pick<FormField,
 >
 
 export type PendingQuestion = PendingInteraction & (
-  { kind: "permission" } | { kind: "question"; fields: QuestionField[] }
+  { kind: "permission"; action?: string; save?: string[] } | { kind: "question"; fields: QuestionField[] }
 )
 
 /** Longest denial note carried into the runtime; the prompt is not a chat message. */
@@ -36,6 +36,34 @@ export interface PendingInteractionSummary {
   id: string
   action: string
   resources: string[]
+  save?: string[]
+  metadata?: Record<string, unknown>
+}
+
+export interface BrowserPermissionScope {
+  canPersist: boolean
+  repositoryActions: boolean
+}
+
+/** OpenCode saves the entire list as project rules. Never display or grant just a subset. */
+function visiblePattern(value: string): boolean {
+  return typeof value === "string" && !!value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value)
+}
+
+function projectPatterns({ action, save }: PendingInteractionSummary) {
+  if (action === REPOSITORY_INSPECTION || !visiblePattern(action)) return
+  return Array.isArray(save) && save.length && save.every(visiblePattern) ? save : undefined
+}
+
+export function browserPermission(permission: PendingInteractionSummary, scope: BrowserPermissionScope) {
+  const { action } = permission
+  const save = scope.canPersist ? projectPatterns(permission) : undefined
+  const options = permissionOptions(action, scope.repositoryActions).filter(option => {
+    if (option === "always") return Boolean(save)
+    if (option === ALLOW_REPOSITORY_INSPECTION) return Boolean(repositoryInspectionRequest(permission))
+    return true
+  })
+  return { action, options, ...(save ? { save } : {}) }
 }
 
 function permissionPrompt(permission: PendingInteractionSummary): string {
@@ -45,9 +73,9 @@ function permissionPrompt(permission: PendingInteractionSummary): string {
     : permission.action
 }
 
-function permissionOptions(action: string, turnID: string | undefined): string[] {
-  if (turnID && action === REPOSITORY_INSPECTION) return ["once", ALLOW_REPOSITORY_INSPECTION, "reject"]
-  if (turnID && action === "shell") return [...PERMISSION_OPTIONS, USE_REPOSITORY_TOOLS]
+function permissionOptions(action: string, repositoryActions: boolean): string[] {
+  if (repositoryActions && action === REPOSITORY_INSPECTION) return ["once", ALLOW_REPOSITORY_INSPECTION, "reject"]
+  if (repositoryActions && action === "shell") return [...PERMISSION_OPTIONS, USE_REPOSITORY_TOOLS]
   return [...PERMISSION_OPTIONS]
 }
 
@@ -74,6 +102,7 @@ function questionField(field: FormField): QuestionField {
 export function projectQuestions(input: {
   forms?: Form[]
   permissions?: PendingInteractionSummary[]
+  browser?: BrowserPermissionScope
   turnID?: string
 }): PendingQuestion[] {
   const turn = input.turnID ? { turnID: input.turnID } : {}
@@ -85,7 +114,7 @@ export function projectQuestions(input: {
     id: permission.id,
     kind: "permission" as const,
     prompt: permissionPrompt(permission),
-    options: permissionOptions(permission.action, input.turnID),
+    ...(input.browser ? browserPermission(permission, input.browser) : { options: permissionOptions(permission.action, Boolean(input.turnID)) }),
     ...turn,
   }))
   // A form id and a permission id are both runtime-owned UUIDs; a duplicate
