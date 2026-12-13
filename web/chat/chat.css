@@ -17,7 +17,7 @@
   min-block-size: 0;
   block-size: 100%;
   max-inline-size: 92rem;
-  overflow: hidden;
+  overflow: clip;
   margin: 0 auto;
   overflow-wrap: anywhere;
 }
@@ -312,5 +312,57 @@
   }
   .chat-send:has(button + button, .work-actions) > span {
     flex-basis: 100%;
+  }
+}
+.chat-exchange .work-questions {
+  margin: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .625rem;
+}
+.chat-exchange .work-questions h3 {
+  font-weight: 700;
+  scroll-margin-block-start: .5rem;
+}
+.chat-exchange .question-card {
+  padding: clamp(.75rem, 3vw, 1.25rem);
+  background: var(--background);
+}
+.chat-exchange .question-form,
+.chat-exchange .question-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+.chat-exchange .question-option {
+  inline-size: 100%;
+  cursor: pointer;
+}
+.chat-exchange .question-option:has(:checked) {
+  color: var(--primary);
+  font-weight: 600;
+}
+.chat-answer-status {
+  margin-block-end: .5rem;
+  font-size: .875rem;
+}
+.chat-viewport:has(.work-questions :focus) + div {
+  display: none;
+}
+@media (max-width: 38rem) {
+  .chat-thread:has(.work-questions) .chat-attention {
+    gap: .25rem;
+    font-size: .8125rem;
+  }
+  .chat-thread:has(.work-questions) .chat-attention button {
+    padding-inline: .5rem;
+  }
+  .chat-thread:has(.work-questions) .chat-dock [data-slot="alert"] {
+    padding: .25rem .5rem;
+  }
+  .chat-thread:has(.work-questions) #chat-hint,
+  .chat-thread:has(.work-questions) .chat-send > span:not(.field-error) {
+    display: none;
+  }
+  .chat-thread:has(.work-questions) .chat-input textarea {
+    min-block-size: 2rem;
+    block-size: 2.5rem;
   }
 }
