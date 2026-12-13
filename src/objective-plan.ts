@@ -2,16 +2,13 @@ import { z } from "zod"
 import { branchGrant, branchTargets, type BranchTarget } from "./branch-grant"
 import { sha256Hex } from "./control-auth"
 import { turnDigest } from "./turns"
-import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "./work-order"
+import { objectiveGoal as goal, objectiveWorkOrder as order } from "./objective-record"
 
 // This pilot has one fixed dependency graph. Integration consumes both outputs.
 // No dynamic fan-out, repository-supplied policy, or paid execution.
 export const objectiveSlots = ["contract", "consumer"] as const
 export type ObjectiveSlot = typeof objectiveSlots[number]
 const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/)
-const goal = z.string().trim().min(1).max(WORK_ORDER_GOAL_LIMIT)
-const detail = z.string().trim().min(1).max(WORK_ORDER_DETAIL_LIMIT)
-const order = z.strictObject({ goal, acceptanceCriteria: detail, context: detail.optional(), constraints: detail.optional() })
 const plan = branchGrant.pick({
   runID: true, tenantID: true, agentID: true, repository: true, baseBranch: true, expectedBaseCommit: true,
 }).extend({
