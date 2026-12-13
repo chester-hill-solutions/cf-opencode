@@ -1,4 +1,4 @@
-import { parsePublicationReceipt, PUBLICATION_COMMIT, PUBLICATION_UUID, type PublicationReceipt } from "../../src/workspace-publication-contract"
+import { parsePublicationReceipt, publicationBlockReason, PUBLICATION_COMMIT, PUBLICATION_UUID, type PublicationReceipt } from "../../src/workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "../../src/workspace-review-evidence"
 import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
@@ -11,6 +11,7 @@ export interface PublicationAttempt {
 }
 
 interface PublicationStatus {
+  blockReason: string | null
   selection: WorkspaceRevisionSelection | null
   pending: PublicationAttempt | null
   publication: PublicationReceipt | null
@@ -53,8 +54,9 @@ function publicationPath(key: string): string {
 
 export async function readPublicationStatus(token: string, key: string, controller: AbortSignal): Promise<PublicationStatus> {
   const signal = AbortSignal.any([controller, AbortSignal.timeout(35_000)])
-  const { selection, pending, publication, evidence } = record(await api<unknown>(token, publicationPath(key), { signal }))
+  const { selection, pending, publication, evidence, blocked } = record(await api<unknown>(token, publicationPath(key), { signal }))
   return {
+    blockReason: blocked === undefined ? null : publicationBlockReason(blocked),
     selection: selection === null ? null : parseWorkspaceRevision(selection),
     pending: pending === null ? null : parseAttempt(pending),
     publication: publication === null ? null : parsePublicationReceipt(publication),

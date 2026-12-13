@@ -7,6 +7,18 @@ export class WorkspacePublicationError extends Error {
   }
 }
 
+const publicationBlocks = {
+  WORKSPACE_BUSY: "Wait for work and settlement to finish, then refresh Review before publishing.",
+  GITHUB_CREDENTIAL_UNAVAILABLE: "GitHub publishing is unavailable for this agent. Ask your operator about GitHub access, then refresh Review.",
+}
+export type PublicationBlock = keyof typeof publicationBlocks
+
+/** Share guidance across passive status and action refusals. Unknown blocks still prevent publishing. */
+export function publicationBlockReason(blocked: unknown): string {
+  if (typeof blocked === "string" && Object.hasOwn(publicationBlocks, blocked)) return publicationBlocks[blocked as PublicationBlock]
+  return "Publishing is unavailable. Refresh Review to check the current status."
+}
+
 export interface PullRequest {
   number: number
   url: string

@@ -17,7 +17,7 @@ interface PublicationSource {
 
 type Observation = Awaited<ReturnType<typeof readPublicationStatus>>
 type PublishMode = "new" | "local" | "server"
-const unavailable: Observation = { selection: null, pending: null, publication: null, evidence: null }
+const unavailable: Observation = { blockReason: null, selection: null, pending: null, publication: null, evidence: null }
 
 function savedPublication({ scope, conversation }: PublicationSource) {
   try { return { attempt: readPublicationAttempt(scope, conversation), error: "" } }
@@ -161,7 +161,7 @@ function PublishSelection({ review, selection, slackConnected }: {
       <dl className="review-facts">
         <div><dt>GitHub working branch head</dt><dd>{selection.remoteHead ? <code>{selection.remoteHead}</code> : "New branch"}</dd></div>
       </dl>
-      <p>Push the reviewed commit to <code>{review.repository?.workingBranch}</code> for a draft pull request into <code>{review.repository?.baseBranch}</code>.</p>
+      <p>Draft pull request from <code>{review.repository?.workingBranch}</code> into <code>{review.repository?.baseBranch}</code>.</p>
       {slackConnected && <SlackPublishCommand selection={selection} />}
     </div>
   )
@@ -193,8 +193,10 @@ function PublicationControls({ review, current, state, slackConnected, onFinishe
   const action = publicationAction(review, current, saved.attempt)
   if (!action) return null
   const retry = action.kind === "retry"
+  const disabled = !observation?.value || Boolean(current.blockReason) || (!retry && Boolean(saved.error))
 
   const confirm = async () => {
+    if (disabled) return
     await (action.kind === "retry" ? execute(action.attempt, action.mode)
       : execute({ requestID: crypto.randomUUID(), revision: action.selection }, "new"))
     onFinished()
@@ -203,8 +205,8 @@ function PublicationControls({ review, current, state, slackConnected, onFinishe
   return (
     <div className="work-summary-status">
       {retry ? <p>Publication needs confirmation for commit <code>{action.attempt.revision.commit}</code>.</p>
-        : <PublishSelection review={review} selection={action.selection} slackConnected={slackConnected} />}
-      <Button variant="outline" isDisabled={retry ? !observation : Boolean(saved.error)} pending={pending !== null}
+        : <PublishSelection review={review} selection={action.selection} slackConnected={slackConnected && !current.blockReason} />}
+      <Button variant="outline" isDisabled={disabled} pending={pending !== null}
         pendingLabel={pending === "new" ? "Publishing…" : "Checking publication…"} onPress={() => void confirm()}>
         {retry ? "Retry publication" : "Publish draft pull request"}
       </Button>
@@ -212,12 +214,21 @@ function PublicationControls({ review, current, state, slackConnected, onFinishe
   )
 }
 
+function publicationError({ observation, saved, error }: ReturnType<typeof usePublish>) {
+  return observation?.error || saved.error || (observation?.value?.blockReason ? null : error)
+}
+
 function PublicationFeedback({ review, state }: { review: WorkspaceReview; state: ReturnType<typeof usePublish> }) {
-  const { observation, saved, error } = state
+  const { observation, saved } = state
   const current = observation?.value
-  const message = error || observation?.error || saved.error
+  const message = publicationError(state)
   if (message) return <p role="alert" className="field-error">{message}</p>
   if (!observation) return <p role="status" className="connection-note">Reading publication status…</p>
+  if (current?.blockReason) return (
+    <p role="status" className="connection-note">
+      {current.blockReason}{review.head && " You can still use Download patch to share these changes."}
+    </p>
+  )
   if (current && !recoveryAttempt(current, saved.attempt) && !reviewedPublicationSelection(review, current.selection)) {
     return <p className="connection-note">Refresh Review when the current checkout and GitHub branch can be verified.</p>
   }
