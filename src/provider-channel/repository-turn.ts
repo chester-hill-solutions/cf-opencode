@@ -1,5 +1,29 @@
 import type { ConversationState } from "../conversation-state"
-import type { Call, Session } from "./repository-broker-calls"
+import type { AgentRef } from "../tenancy"
+import type { ProviderProxyScope } from "../provider-egress"
+import type { Charge, ModelHold } from "./types"
+
+export type Call = {
+  id: string
+  digest: string
+  phase: "reserving" | "cancelling" | "uncertain" | "settling" | "settled" | "reconciled" | "declined"
+  hold?: ModelHold
+  charge?: Charge
+  receiptID?: string
+}
+export type Stop = "requested" | "budget" | "recovery" | "unknown" | "refused"
+export type Session = {
+  sessionID: string
+  allocation: { objectiveID: string; turnID: string; slot: string; envelopeUSD: number }
+  stop?: Stop
+  scope: ProviderProxyScope
+  image: string
+  fingerprint: string
+  actor: AgentRef
+  revision: number
+  generation?: string
+  calls: Call[]
+}
 
 export const brokerState = "repository-broker:v1"
 type Reader = { get<T>(key: string): Promise<T | undefined> }
