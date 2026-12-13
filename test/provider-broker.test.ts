@@ -133,6 +133,23 @@ it("blocks cancelled, revoked and downgraded jobs before calling upstream", asyn
   expect(fetch).not.toHaveBeenCalled()
 })
 
+it("a cancelled job cannot spend after loading its Vault key", async () => {
+  const { call, job } = await fixture()
+  const load = AgentProviderStore.prototype.load
+  const read = vi.spyOn(AgentProviderStore.prototype, "load").mockImplementationOnce(async function (this: AgentProviderStore) {
+    const snapshot = await load.call(this)
+    await runInDurableObject(job, (_instance, ctx) => ctx.storage.put("cancel", true))
+    return snapshot
+  })
+  const response = await call()
+  expect(read).toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
+  expect(response.ok).toBe(false)
+  const ledger = await (await settings.fetch("https://settings/usage/today")).json<{ costUSD: number; reservedUSD: number }>()
+  expect(ledger.reservedUSD).toBe(0)
+  expect(ledger.costUSD).toBe(0)
+})
+
 it("caps parallel grants independently of usage reported by the sandbox", async () => {
   const { call } = await fixture()
   const responses = await Promise.all(Array.from({ length: 10 }, () => call()))
