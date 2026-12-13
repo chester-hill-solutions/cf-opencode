@@ -424,7 +424,7 @@ export class ConversationCheckpoints {
         })
         return true
       } catch (err) {
-        span.recordException(err as Error)
+        span.setAttribute("checkpoint.failed", true)
         void this.options.count("checkpoint.failed")
         this.emitTelemetry({
           event: "checkpoint.failed",

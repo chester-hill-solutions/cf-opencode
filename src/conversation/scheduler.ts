@@ -430,10 +430,10 @@ export class ConversationScheduler {
       try {
         outcome = await withSpan("conversation.job", () => work(), { kind })
       } catch (error) {
-        // Observe the failure on the span: the message never becomes a log line.
-        withSpan("conversation.job.failed", (span) => {
+        // A bounded reason on both spans and logs keeps exception text private.
+        await withSpan("conversation.job.failed", (span) => {
           span.setAttribute("kind", kind)
-          span.setAttribute("error.message", displayError(error).slice(0, 300))
+          span.setAttribute("error.type", jobFailureReason(error))
         })
         failure = error
       }
@@ -459,7 +459,7 @@ export class ConversationScheduler {
           }
         })
       } catch (error) {
-        console.warn("conversation lifecycle handoff completion failed", { kind, error: displayError(error) })
+        console.warn("conversation lifecycle handoff completion failed", { kind, reason: jobFailureReason(error) })
       } finally {
         this.active.delete(kind)
       }

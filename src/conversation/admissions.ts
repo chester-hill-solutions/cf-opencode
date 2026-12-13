@@ -173,8 +173,8 @@ export class ConversationAdmissions {
           })
           return true
         })
-      } catch (error) {
-        console.warn("admission claim was not persisted", { error: errorMessage(error) })
+      } catch {
+        console.warn("admission claim was not persisted")
       }
       if (claimed) {
         this.admitting = true
@@ -190,7 +190,7 @@ export class ConversationAdmissions {
       outcome = await this.withLock(() =>
         mutateConversation(this.options, scope => this.enqueueOwned(text, slack, options, scope)))
     } catch (error) {
-      console.warn("queue admission was not persisted", { error: errorMessage(error) })
+      console.warn("queue admission was not persisted")
       return { kind: "unavailable", message: errorMessage(error) }
     }
     return this.accepted(outcome, slack)
@@ -644,8 +644,8 @@ export class ConversationAdmissions {
     }
     // The dispatch marker already persisted turn observation. A best-effort
     // wake for the next queue head must never prevent this head's one prompt.
-    await this.scheduleCurrentQueueHead("queued-after-head-dispatch").catch((error) => {
-      console.warn("next queued admission wake was not persisted", { error: errorMessage(error) })
+    await this.scheduleCurrentQueueHead("queued-after-head-dispatch").catch(() => {
+      console.warn("next queued admission wake was not persisted")
     })
     try {
       // Once marked, request failure is ambiguous and this queue item must not
