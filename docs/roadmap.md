@@ -1320,14 +1320,20 @@ and again with it available but untouched.
 - Complete onboarding, choose a provider, set limits and run a repository-free
   task. Answer a question or approval, disconnect, reopen the same work and
   recover after interruption. Verify the original turn, decisions and cost.
-- With a repository bound, edit, run checks, inspect the exact change and
-  explicitly publish a draft under the usual permissions. Preserve stop,
-  restore and retry controls. Require no invitation, branch slot, second
-  agent, extra grant for collaboration or prompt to enable it in either flow.
-- Verify ordinary submissions, retries, schedules, webhooks and recovery
-  never introduce additional agents on their own. Separately, find the
-  optional coordination controls, request scoped branch work and confirm
-  only the requested assignments run. A later unrelated task starts solo.
+- Bind a repository, edit, run checks and inspect the exact change. Download
+  a patch without a publishing credential. Exercise explicit draft publication
+  against local fixtures while hosted publication is on hold. Preserve normal
+  permission checks, confirmations, stop, restore and retry in both flows.
+- Require no invitation, branch slot, second agent or extra collaboration
+  grant. Verify ordinary submissions, retries, schedules, webhooks and
+  reconnects produce no coordination prompts, dispatch calls, child sessions
+  or charges for extra agents. Check actual tool permissions even when a
+  model prompt recommends delegation.
+- Separately, find the optional controls and request scoped branch work.
+  Show the scope, agent count, budget, unknown costs and stop and review
+  controls before dispatch. Verify only the requested assignments run.
+  A failed worker cannot widen authority or replace a sibling branch.
+  A later unrelated task starts solo.
 
 This supersedes [the earlier default hypothesis](https://github.com/chester-hill-solutions/cf-opencode/pull/383).
 The [matched trials](#delegated-work-measures) can inform the design of
