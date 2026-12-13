@@ -5,6 +5,23 @@ runtime. Keep the ID when you close the originating client. In a new session,
 sign in as the same person, select the same workspace and agent, then fetch the
 objective. This works before any prompt is sent. No container needs to stay up.
 
+## In Work
+
+1. Open **Saved goal** in Work. Choose **New goal** or paste the goal ID
+   and select **Resume goal**. Saving records the plan without starting work.
+2. For eligible plans, select **Review request**. Check the workspace, agent,
+   exact revision, provider and reservation. Select **Request response** at
+   the end of the order only when ready to use this goal’s single attempt.
+3. Select **Refresh goal** if confirmation was lost. This only reads status.
+   **Reconcile cost** appears for a measured charge with unconfirmed settlement.
+4. Select **View response** to verify the reply and compare it with the original
+   criteria. For a settled current response, choose **Accept response** or
+   **Refuse response**, give a reason and select **Record decision**. Editing
+   first closes review of that revision.
+
+**Review local receipt** opens a separate offline artifact. It cannot authorize
+a request or record a decision on a saved goal.
+
 ## Version 1
 
 Use `/api/objectives/<id>` with a lowercase UUIDv4 from `crypto.randomUUID()`.
@@ -158,6 +175,12 @@ and `bun test tests/objective*.test.ts`. The [plan](../test/helpers/objective-re
 fixtures use isolated D1, Durable Objects and synthetic provider traffic.
 They cover fresh sign-in, false reviews, revocation, budget checks, lost
 responses, interrupted settlement and changing revisions.
+
+For the browser path, install Playwright Chromium, run `bun run build:ui`,
+then `bun --no-env-file scripts/smoke-objective-resume.ts` and
+`bun --no-env-file scripts/smoke-objective-contract.ts`. The first simulates
+lost responses, competing edits and settlement at desktop and phone widths.
+The second uses a loopback Worker, two restarts and a synthetic provider.
 
 The [delegation pilot](../integrations/harness/objective-pilot.md) remains
 separate. Independent external clients, bounded tool-enabled Work, independent

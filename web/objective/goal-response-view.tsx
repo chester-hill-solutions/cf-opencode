@@ -21,7 +21,7 @@ const unavailable = {
 function Cost({ run }: { run: ObjectiveExecution }) {
   const amount = run.costUSD === null ? "Cost unknown" : "$" + run.costUSD + " USD"
   if (run.settlement === "settled") return <p>Settled cost · {amount}</p>
-  return <p>{run.settlement === "held" ? "$" + run.reservationUSD + " USD on hold" : "Settlement unknown"} · {amount}</p>
+  return <p>{run.settlement === "held" ? "$" + run.reservationUSD + " USD reserved · Settlement unconfirmed" : "Settlement unknown"} · {amount}</p>
 }
 
 function Receipt({ run }: { run: ObjectiveExecution }) {
@@ -40,6 +40,7 @@ function Receipt({ run }: { run: ObjectiveExecution }) {
       <summary>Request and evidence</summary>
       <p>Authorized by owner · {new Date(run.authorizedAt).toLocaleString()}</p>
       <p>{run.model} · Reserved ${run.reservationUSD} USD</p>
+      <p className="objective-note">Cost covers reported model usage. Infrastructure and unreported charges are excluded.</p>
       {run.finishedAt !== null && <p>Finished {new Date(run.finishedAt).toLocaleString()}</p>}
       <dl className="objective-facts">
         <div><dt>Turn</dt><dd><code>{run.turnID}</code></dd></div>
@@ -55,7 +56,7 @@ function ResponseStatus({ run, editor }: { run: ObjectiveExecution; editor: Goal
   return <section className="objective-card goal-response">
     <Receipt run={run} />
     {canSettle(run) && <>
-      <p>Apply the recorded cost to release this hold. This won’t send another request.</p>
+      <p>Reconcile this charge with the reservation. This won’t send another request.</p>
       <Button isDisabled={!!editor.pending} onPress={() => editor.act({ type: "settle" })}>Reconcile cost</Button>
     </>}
     {canRead(run) ? <Button variant="outline" isDisabled={!!editor.pending}
@@ -70,7 +71,7 @@ function ConfirmRequest({ saved, agent, editor }: { saved: Goal; agent: BrowserA
     <h3 tabIndex={-1} ref={focusBody}>Request one response · Revision {saved.current.revision}</h3>
     <p><strong>{agent.workspaceName || agent.tenantID} · {agent.name || agent.agentID}</strong></p>
     <p>Send the goal, context, criteria and constraints below to OpenAI GPT-6 Luna using this agent’s key.
-      Work saves the private reply. No repository access, tools or code changes.</p>
+      Work saves the order and private reply. Up to 4,096 output tokens. No repository access, tools or code changes.</p>
     <Summary value={saved.current} />
     <section className="objective-card goal-response">
       <p>Reserve <strong>${reservation} USD</strong> for one attempt. Actual cost may differ.
@@ -84,7 +85,7 @@ function Decision({ editor }: { editor: GoalEditor }) {
   const draft = editor.view.review ?? { rationale: "" }
   return <section className="objective-card goal-fields">
     <h4>Does this response meet the criteria?</h4>
-    <p>This decision is final for the response. It grants no further work or spending.</p>
+    <p>Check the claims yourself. Work saves your reason with this final decision. No further work or spending is authorized.</p>
     <RadioGroup aria-label="Decision" isDisabled={!!editor.pending} onChange={value => {
       if (value === "accept" || value === "refuse") editor.review({ ...draft, verdict: value })
     }}>

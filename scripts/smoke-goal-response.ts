@@ -82,7 +82,7 @@ async function dispatch(page: Page, fixture: ResponseFixture, layout: Layout) {
   await page.getByText(/Request unconfirmed/).waitFor()
   assert(await button(page, "Request response").isHidden())
   await button(page, "Refresh goal").click()
-  const hold = page.getByText(/on hold · Cost unknown/)
+  const hold = page.getByText(/reserved · Settlement unconfirmed · Cost unknown/)
   await hold.waitFor()
   const bounds = await page.locator(".objective-body").boundingBox()
   const amount = await hold.boundingBox()
