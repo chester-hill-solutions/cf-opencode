@@ -165,7 +165,7 @@ async function branchClient() {
 }
 
 registerMiddlewareTests(authEnv, boundSession)
-registerGithubTests(authEnv, boundSession)
+registerGithubTests(authEnv, boundSession, signIn)
 registerObjectiveTests(authEnv, boundSession, signIn)
 registerPortabilityTest(authEnv, boundSession, signIn)
 describe("prepared browser branches", () => {

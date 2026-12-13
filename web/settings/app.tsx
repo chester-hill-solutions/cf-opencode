@@ -4,7 +4,7 @@ import { activeAgent } from "../shared/agent-scope"
 import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { YourAccess } from "./team-access"
 import { WorkspaceTeamPanel } from "./workspace-team"
-import { GithubPanel } from "./github-panel"
+import { GithubPanel, type GithubEdit } from "./github-panel"
 import { OpenAIChannel } from "./openai-channel"
 import { SlackAccess } from "./slack-access"
 import { AgentName } from "./agent-name"
@@ -167,7 +167,8 @@ function ManagedPreferences({ email }: { email: string }) {
   const [teamDirty, setTeamDirty] = useState(false)
   const [slackDirty, setSlackDirty] = useState(false)
   const [keyDirty, setKeyDirty] = useState(false)
-  const [githubDirty, setGithubDirty] = useState(false)
+  const [githubEdit, setGithubEdit] = useState<GithubEdit>()
+  const githubDirty = githubEdit === "token" || githubEdit === "disconnect"
   const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty || githubDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
@@ -177,7 +178,7 @@ function ManagedPreferences({ email }: { email: string }) {
     </main>
   )
   return <Editor state={state} email={email} setNameDirty={setNameDirty} setScheduleDirty={setScheduleDirty}
-    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} setGithubDirty={setGithubDirty} />
+    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} githubEdit={githubEdit} setGithubEdit={setGithubEdit} />
 }
 
 function editFlags(state: SettingsState, switching: boolean, provider: boolean) {
@@ -189,13 +190,17 @@ function useChannelKeyAccess() {
   return state.status === "signed-in" && hasWorkspacePermission(activeAgent(state.session)?.role, "provider-keys.manage")
 }
 
-function savedRepository(state: SettingsState) {
-  return state.saved?.workspaceRepo || ""
+function githubGuards(state: SettingsState, provider: boolean, writing: boolean) {
+  return {
+    repository: state.saved?.workspaceRepo || "",
+    leaveBlocked: state.dirty || state.managing || provider,
+    switchingBlocked: state.pending || provider || writing,
+  }
 }
 
-function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty, setGithubDirty }: {
+function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty, githubEdit, setGithubEdit }: {
   state: SettingsState; email: string
-  setGithubDirty(value: boolean): void
+  githubEdit?: GithubEdit; setGithubEdit(value?: GithubEdit): void
   setKeyDirty(value: boolean): void
   setTeamDirty(value: boolean): void; setSlackDirty(value: boolean): void
   setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
@@ -207,6 +212,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
   const [switching, setSwitching] = useState(false)
   const writing = usePendingWorkRequests()
   const { inactive, editing, dirty } = editFlags(state, switching, providers.editing)
+  const github = githubGuards(state, providers.editing, writing)
   const reviewModel = setup && models.status === "ready" && !selectedModel(models, state.draft.model)
   return (
     <>
@@ -229,7 +235,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
           </div>
           <Section section={sections[0]}>
             <Account email={email} />
-            <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={dirty} onPendingChange={setSwitching} />
+            <AgentSwitcher disabled={github.switchingBlocked || githubEdit === "app"} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
           <Section section={sections[1]} description="Workspace roles apply to all agents. Slack access is separate.">
             <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
@@ -261,7 +267,8 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />
           </Section>
           <Section section={sections[8]}>
-            <GithubPanel disabled={inactive} onDirtyChange={setGithubDirty} repository={savedRepository(state)} />
+            <GithubPanel disabled={inactive} leaveBlocked={github.leaveBlocked}
+              edit={githubEdit} onEdit={setGithubEdit} repository={github.repository} />
           </Section>
         </main>
       </div>

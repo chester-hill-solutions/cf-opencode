@@ -1,7 +1,8 @@
+import type { GithubAppEnv } from "./github-app"
 import type { BrowserContainerSource } from "./browser-mcp"
 import type { WorkspaceFeatureEnv } from "./workspace-features"
 
-export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv {
+export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, GithubAppEnv {
   /** Scoped inbound API. Off unless enabled for trusted or brokered agents, model or both. */
   PROVIDER_CHANNEL_MODES?: string
   /** First provider-proxy credential; read by the Worker entrypoint only. */
