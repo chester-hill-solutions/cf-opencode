@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto"
 import { canTransition, type BudgetReservation, type ConversationState, type SlackTarget } from "./conversation-state"
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
-import type { NativeCheckGrantRequest, SlackAccessRequester } from "./conversation/requests"
+import type { SlackAccessRequester } from "./conversation/requests"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
-import type { WorkOrder } from "./work-order"
+import { isTerminalTurn, TURN_KEY_WINDOW_MS, type TurnState } from "./turn-policy"
+
+export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDigest, TURN_KEY_WINDOW_MS, type TurnState } from "./turn-policy"
 
 /**
  * Turn records are the caller-facing identity of one accepted request
@@ -11,17 +14,6 @@ import type { WorkOrder } from "./work-order"
  * credential and no output, so status can be served without reading the
  * workspace.
  */
-
-/** Caller-facing lifecycle of one accepted request (R1-4a D1). */
-export type TurnState =
-  | "queued"
-  | "accepted"
-  | "dispatched"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "unknown"
 
 export type AdmissionFailure = "session_start_retry_limit" | "queue_entry_lost" | "model_unavailable"
 
@@ -44,6 +36,8 @@ export interface TurnRecord {
   delivery: "queue" | "steer" | "interrupt"
   /** Content digest binding an idempotency key to one request. */
   digest: string
+  /** Private lookup after the bounded key index rolls over. */
+  replayKey?: { fingerprint: string; at: number }
   /** Structured details live separately for exact-turn reads. */
   hasWorkOrder?: true
   configuration?: TurnConfiguration
@@ -88,34 +82,11 @@ export type TurnBeginResult =
 export const TURN_RETENTION_COUNT = 50
 /** A turn younger than this is retained even when older than the count window. */
 export const TURN_RETENTION_MS = 72 * 60 * 60 * 1000
-/** An idempotency key replays its turn for this long, then starts a new turn. */
-export const TURN_KEY_WINDOW_MS = 24 * 60 * 60 * 1000
-/** Bounded key map so a burst of distinct keys cannot grow state forever. */
+/** Maximum number of raw keys in the fast lookup index. */
 export const TURN_KEY_LIMIT = 200
-
-export const TERMINAL_TURN_STATES: readonly TurnState[] = ["completed", "failed", "cancelled"]
-
-export function isTerminalTurn(state: TurnState): boolean {
-  return TERMINAL_TURN_STATES.includes(state)
-}
 
 export function hasVerifiedStop(turn: TurnRecord | undefined): boolean {
   return turn?.cancellation?.verified === true && turn.cancellation.observedStop
-}
-
-/** Content digest: the same key with different work is a conflict, not a replay. */
-export async function turnDigest(input: {
-  text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest; workOrder?: WorkOrder
-}): Promise<string> {
-  // Keep the existing digest shape for retained unstructured requests.
-  const grant = typeof input.nativeCheckGrant === "string" ? input.nativeCheckGrant : input.nativeCheckGrant
-    ? JSON.stringify({ scope: input.nativeCheckGrant.scope, paths: [...input.nativeCheckGrant.paths].sort() }) : undefined
-  const order = input.workOrder
-  const body = JSON.stringify([input.user ?? null, input.delivery, input.text,
-    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : []),
-    ...(order ? ["work-order", [order.goal, order.context ?? null, order.constraints ?? null, order.acceptanceCriteria ?? null]] : [])])
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)
 }
 
 export function newTurn(input: {
@@ -159,11 +130,41 @@ export function retainTurns(
   const kept = turns.filter((turn) => referenced.has(turn.id) || pendingGitHubReview(turn) ||
     newest.has(turn.id) ||
     now - turn.acceptedAt < TURN_RETENTION_MS)
+    .map(turn => expireReplayKey(turn, now))
   const keys = Object.entries(state.turnKeys ?? {})
     .filter(([, key]) => now - key.at <= TURN_KEY_WINDOW_MS)
     .sort(([, left], [, right]) => left.at - right.at)
-    .slice(-TURN_KEY_LIMIT)
+  transferOverflowKeys(kept, keys)
   return { turns: kept, turnKeys: Object.fromEntries(keys) }
+}
+
+function keyFingerprint(key: string): string {
+  return createHash("sha256").update(JSON.stringify(key)).digest("hex")
+}
+
+// Both arrays are private to this sweep. Keep legacy entries without a matching
+// turn in the index so a 410 cannot silently turn into a new admission.
+function transferOverflowKeys(turns: TurnRecord[], keys: [string, TurnKey][]) {
+  let index = 0
+  while (keys.length > TURN_KEY_LIMIT) {
+    const pair = keys[index]
+    if (!pair) throw new Error("Cannot safely retain turn keys")
+    const [key, entry] = pair
+    const position = turns.findIndex(turn => turn.id === entry.turnID && turn.digest === entry.digest)
+    const turn = turns[position]
+    if (!turn || turn.replayKey) {
+      index++
+      continue
+    }
+    turns[position] = { ...turn, replayKey: { fingerprint: keyFingerprint(key), at: entry.at } }
+    keys.splice(index, 1)
+  }
+}
+
+function expireReplayKey(turn: TurnRecord, now: number): TurnRecord {
+  if (!turn.replayKey || now - turn.replayKey.at <= TURN_KEY_WINDOW_MS) return turn
+  const { replayKey: _expired, ...rest } = turn
+  return rest
 }
 
 function pendingGitHubReview(turn: TurnRecord): boolean {
@@ -396,8 +397,13 @@ function replayTurnKey(
   key: string,
   digest: string,
 ): Exclude<TurnBeginResult, { kind: "created" }> | undefined {
-  const existing = retained.turnKeys[key]
-  if (!existing) return undefined
+  const existing = Object.hasOwn(retained.turnKeys, key) ? retained.turnKeys[key] : undefined
+  if (!existing) {
+    const fingerprint = keyFingerprint(key)
+    const found = retained.turns.find(turn => turn.replayKey?.fingerprint === fingerprint)
+    if (!found) return undefined
+    return found.digest === digest ? { kind: "replayed", turn: found } : { kind: "conflict", turnID: found.id }
+  }
   if (existing.digest !== digest) return { kind: "conflict", turnID: existing.turnID }
   const found = retained.turns.find((candidate) => candidate.id === existing.turnID)
   return found ? { kind: "replayed", turn: found } : { kind: "expired" }
@@ -405,18 +411,6 @@ function replayTurnKey(
 
 export function existingTurnKey(state: ConversationState, key: string, digest: string) {
   return replayTurnKey(retainTurns(state), key, digest)
-}
-
-/** Project older retry-limit receipts from committed state without touching in-flight writes. */
-export function reconcileLostQueueTurn(state: ConversationState, turn: TurnRecord): TurnRecord {
-  if (!unresolvedQueueTurn(turn, state.turnID)) return turn
-  if (state.queue?.some(entry => entry.turnID === turn.id || entry.id === turn.queueID)) return turn
-  return { ...turn, state: "failed", admissionFailure: "queue_entry_lost" }
-}
-
-function unresolvedQueueTurn(turn: TurnRecord, activeID: string | undefined): boolean {
-  return turn.state === "queued" && Boolean(turn.queueID) && !turn.githubReview && turn.id !== activeID &&
-    turn.startedAt === undefined && turn.reservationID === undefined
 }
 
 function withTurnKey(
