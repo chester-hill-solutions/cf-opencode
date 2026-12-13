@@ -144,6 +144,25 @@ capture_readiness() {
   READINESS_FILES+=("$path")
 }
 
+# Check the running process, including the Bun and setpriv launch path. Never
+# emit a command line, a link target or anything read from the child streams.
+check_opencode_stdio() {
+  exec_agent env -u CONTROL_TOKEN python3 -B -c '
+import os
+from pathlib import Path
+found = []
+for path in Path("/proc").glob("[0-9]*/cmdline"):
+    try:
+        if b"/app/runtime/opencode/server.ts" in path.read_bytes().split(b"\0"):
+            found.append(path.parent)
+    except OSError:
+        continue
+if len(found) != 1 or not all(os.path.samefile(found[0] / "fd" / fd, "/dev/null") for fd in ("1", "2")):
+    raise SystemExit(1)
+' || fail "OpenCode output isolation could not be verified"
+  ok "OpenCode stdout and stderr discarded"
+}
+
 run_agent_probe() {
   local mode="$1"
   local output="${WORK}/probe-main-${mode}.json"
@@ -418,6 +437,7 @@ echo "completed runtime start"
 status="$(curl -fsS "${AUTH[@]}" "${BASE}/status")"
 echo "$status" | jq -e '.initialized and .running and .s3' >/dev/null || fail "status not ready: ${status}"
 ok "OpenCode and native Stow running"
+check_opencode_stdio
 
 verify_pinned_native
 ok "pinned native Stow binary verified"
@@ -525,6 +545,7 @@ run_agent_probe native-process-check | jq -e '.ok' >/dev/null \
 run_agent_probe workspace-root-native-restarted | jq -e \
   '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
   >/dev/null || fail "state restore lost native files or object metadata"
+check_opencode_stdio
 ok "state restore round-trip"
 
 # A same-conversation restore with its registry removed must fail closed and
