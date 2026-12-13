@@ -162,6 +162,33 @@ function prepareHost(root: string, fixture: Awaited<ReturnType<typeof makeGitFix
   return { workspace, stateRoot, runDir, binding, host }
 }
 
+describe("managed Stow blob conflicts", () => {
+  test("reuses verified identical content across distinct paths and file modes", async () => {
+    const shared = new Map<string, Uint8Array>()
+    const { api, read } = stowProcess(shared)
+    const revisionID = uuid(), data = Uint8Array.of(0, 255)
+    const files = [{ path: "one", data, executable: false }, { path: "two", data, executable: true }]
+    expect(await stowModule.createWorkspace(api, files, revisionID)).toMatchObject({ status: "committed", revisionID })
+    expect([...shared.keys()].filter(key => key.startsWith("workspace/blobs/"))).toHaveLength(1)
+    expect((await read(revisionID)).files).toMatchObject([{ path: "one", mode: 0o644, data }, { path: "two", mode: 0o755, data }])
+  })
+
+  test("refuses conflicting bytes and unrelated write failures before publishing a revision", async () => {
+    const data = Uint8Array.of(0, 255), files = [{ path: "one", data, executable: false }]
+    const key = "workspace/blobs/" + createHash("sha256").update(data).digest("hex")
+    const shared = new Map([[key, Uint8Array.of(255, 0)]])
+    const { api } = stowProcess(shared)
+    await expect(stowModule.createWorkspace(api, files, uuid())).rejects.toThrow("immutable blob key contains different bytes")
+    shared.set(key, data)
+    const unavailable: StowAPI = { ...api, async put(name, bytes, options) {
+      if (name === key) throw new Error("storage unavailable")
+      await api.put(name, bytes, options)
+    } }
+    await expect(stowModule.createWorkspace(unavailable, files, uuid())).rejects.toThrow("storage unavailable")
+    expect([...shared.keys()]).toEqual([key])
+  })
+})
+
 describe("authenticated private Git import into Stow", () => {
   test("materializes through the repository controller and restores the named Stow base after restart", async () => {
     const root = mkdtempSync(join(tmpdir(), "aboiteau-private-import-")), fixture = await makeGitFixture(root)
