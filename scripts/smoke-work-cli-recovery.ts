@@ -44,9 +44,15 @@ function runtimeFixture() {
     prompts.push(String(payload.id))
     return data({})
   }
+  function livePermission() {
+    if (prompts.length === 1 && !decisions.length) return data(request)
+    return Response.json({ _tag: "PermissionNotFoundError", requestID: approvalID }, { status: 404 })
+  }
   async function runtime(input: Request, pathname: string): Promise<Response> {
     if (pathname === `${sessionPath}/prompt` && input.method === "POST") return acceptPrompt(input)
+    if (pathname === `${sessionPath}/permission/${approvalID}` && input.method === "GET") return livePermission()
     if (pathname === `${sessionPath}/permission/${approvalID}/reply` && input.method === "POST") {
+      assert(routes.includes(`GET 4001/opencode${sessionPath}/permission/${approvalID}`), "recheck the exact permission before replying")
       assert.equal(decisions.length, 0)
       decisions.push(await input.json())
       return empty()

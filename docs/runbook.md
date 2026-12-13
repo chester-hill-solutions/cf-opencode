@@ -393,7 +393,17 @@ AGENT_IMAGE=cf-opencode:local-recovery CHECK_IMAGE=cf-opencode:local-checker \
 The script reports the evidence directory. Confirm the restored commit,
 recorded base and offline setup receipts in `summary.json`. The separate
 `bun --no-env-file scripts/smoke-work-cli-recovery.ts` checks a synthetic
-approval and usage settlement across a local Worker restart.
+CLI issue submission, MCP approval and usage settlement across a local Worker
+restart. It verifies one prompt after replay.
+
+For a [saved Objective](objectives.md), run `bun run build:ui` and
+`bun --no-env-file scripts/smoke-objective-contract.ts` with Playwright Chromium
+installed. The loopback fixture signs in synthetic users and captures email
+locally. It verifies Work after a Worker restart, access denial for another
+account, recovery of a lost save response and exactly two intentional writes.
+The CLI prints a link. The new browser session authorizes the read. These
+separate checks leave direct external Objective access, original turn linkage
+and independent acceptance open under G1-C.
 
 ## First turn (once the image exists)
 
