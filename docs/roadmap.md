@@ -11,6 +11,7 @@ Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
+Start with [accountable delegation](#accountable-delegation).
 Prioritize [one durable Objective](#product-work-order) for [one agent](#single-agent-acceptance).
 Prove that another client can [resume and verify it](#objective-continuity). The
 [hybrid follow-up](#hybrid-qualification-review) covers when that same agent
@@ -58,16 +59,25 @@ full-machine-first cutover.
 
 ## 2. Product and boundary
 
-**User promise to prove.** Start in Work or connect your existing harness
-through the API. Set a goal, choose a provider and limit what the agent
+<a id="accountable-delegation"></a>
+**Aboiteau is an operator-owned platform for accountable delegation.**
+Build for the person responsible for the result. When the agent finishes,
+can that person answer “Can I stand behind this work?” Start with individual
+professionals and small teams doing verifiable engineering work. Serve
+platform builders through the same public API. Qualify consequential uses
+separately before extending the promise to them.
+
+**Product promise to prove.** Intelligent work you can entrust, verify and own.
+
+Start in Work or connect your existing harness through the API. Set a
+goal, choose a provider and limit what the agent
 can do and spend. The agent borrows a sandbox when needed. Your workspace
 keeps the changes, decisions and evidence after that sandbox is gone.
 Resume from another authorized tool, verify the result and take the work
 to a host you control. [Test each claim separately](#objective-portability).
 
-**Product.** **Aboiteau** — an operator-owned, durable coding-agent execution
-service currently hosted on Cloudflare. The user-directed replacement track in
-§5.6 targets a standalone Linux host. A team installs it in its own account or
+**Current foundation.** Aboiteau runs on Cloudflare. The replacement track
+in §5.6 targets a standalone Linux host. A team installs it in its own account or
 host, connects a provider, and starts general
 work in a disposable or persistent workspace through a public API or connector.
 Work can start from nothing and remain repository-free; repository integration
@@ -79,6 +89,44 @@ input available when a delegation
 client closes. ChatGPT and other AI surfaces delegate through explicitly selected
 context and an authenticated handle (§5.9). R2-9.7 adds owner-configured agent
 runs on a schedule or when an authorized event matches a saved rule (§5.7.1).
+
+**Six capabilities.** Apply these tests to one Objective, using the
+[existing owners](#integrated-review-map) and [delivery order](#product-work-order).
+
+| Capability | What the responsible person must be able to verify | Owners |
+|---|---|---|
+| Objectives | Reopen the same goal, constraints, success criteria, decisions and ceiling by ID. Compare revisions. | WP-01 |
+| Authority | Identify who authorized which agent, actions, resources and limits. Revoke access and verify the next action is refused. | WP-04 |
+| Execution | Trace the authorized revision to its turn, effects, holds and settlement. Stop and reconcile an uncertain attempt before retrying. | WP-01, WP-09 |
+| Verification | Inspect independent evidence for each criterion on the exact result. Reject stale proof and show untested coverage. | WP-08 |
+| Continuity | Resume after losing the initiating session or runtime. Demonstrate a real harness change without repeating an effect. | WP-01, WP-12 |
+| Accountability | Have another authorized person reconstruct the result, costs, unknowns and decision to accept or refuse it. | WP-00, WP-08 |
+
+**Five principles.** Test the boundaries as well as the successful path.
+
+- **Intelligence is replaceable.** Exercise [provider and harness changes](#objective-portability)
+  separately. Keep the original attribution.
+- **Work is enduring.** Recover the same workspace, receipts and unresolved
+  decisions after replacing compute. Preserve gaps in the record.
+- **Authority is explicit.** Require fresh authorization when the reviewed
+  revision, target, scope or grant changes. A prompt or saved plan grants nothing.
+- **Trust is verifiable.** Withhold acceptance when required evidence is
+  missing, even after a clean exit or a persuasive completion report.
+- **Ownership stays with the customer.** Demonstrate customer control over
+  keys, access, retention, export and independent restore.
+
+**Complexity is optional.** A simple request needs no planning form.
+Offer explicit review and authorization for a saved Objective. Exercise
+both paths under the [one-agent tests](#single-agent-acceptance).
+
+**Navigation to validate.** Product and UX should test whether a first-time
+user can find what needs attention in Home, set and resume objectives in
+Work, exercise judgment in Review and explain what happened and why in
+Activity. Test whether they can inspect ongoing authorizations in Automations,
+check scope in Connections and change boundaries, preferences and policies
+in Settings. Keep Chat conversational and agents accessible. Verify keyboard
+and narrow-screen use, including return by private link. Keep one decision
+record across surfaces. These labels are proposals for usability testing.
 
 **One agent is the complete default experience.** A user can set up and
 use one agent without configuring a team, supervisor or branch client.
@@ -1717,40 +1765,68 @@ composite-workspace checks.
 [December 3 assessment](evidence/code-assessment-2026-12-03.md).
 
 <a id="product-work-order"></a>
-**Delivery order · user direction, 12 December 2026.** This order supersedes
-the sequence in the packet register below. Keep the original packet labels
-for tracing dependencies, ownership and existing evidence.
+**Delivery order · user direction, 12 December 2026.** Preserve packet
+labels below for tracing owners and dependencies. This order governs work.
+The [harness review](evidence/harness-decisions-2026-12-12.md) supplies
+counterexamples to test. It separates stopping, acceptance and later impact.
 
-1. **Make the Objective durable.** Give it a stable address and version its
-   intent, constraints, spend ceiling, decisions and acceptance criteria.
-   A session or harness can be replaced without replacing the Objective.
-   Prove [cross-client recovery](#objective-continuity) with one agent.
-2. **Require independent acceptance.** Check the actual result against each
-   criterion on the reviewed input and result revisions. A model can submit
-   work. Only an independent check or authorized independent reviewer can
-   accept it. A changed revision requires fresh evidence. Retain failed,
-   blocked, unverified and stale attempts and their costs.
-3. **Close [G0, G1 and G1-C](#current-gate-ledger) with evidence.** Demonstrate
-   reliable completion and recovery, isolation and revocation, then public
-   Work and external client conformance on the same lifecycle and ledger.
-   A browser handoff alone cannot establish independent client operation.
-   All three gates remain open.
-4. **Activate durable principals on scoped triggers.** Keep identity, policy
-   and history while idle. Recheck authorization and limits on each wake.
-   No agent requires an always-running container. Make light execution the
-   default only for profiles that pass [hybrid qualification](#hybrid-qualification-review)
-   and release review. Retain native execution for work that requires it.
+**P0 · Bind intent to accountable execution.** WP-01, WP-04, WP-08 and
+WP-09 own the first complete path. Keep [G0, G1 and G1-C](#current-gate-ledger)
+open until their completion, isolation and public caller tests pass.
 
-**First proof.** Save and reopen a revision in Work after a restart. A CLI
-link can locate it. Next bind the reviewed revision to its original turn,
-creator and agent. Inspect approvals, effects, holds and settlement without
-replaying work. Verify a direct external read with explicit scoped consent,
-including denial after revocation. For Slack, require personal binding and
-current channel access. Keep private details out of public threads.
+1. Bind the exact reviewed Objective revision, creator, owner, workspace,
+   agent, permissions, target and enforceable limit to one authorized turn.
+   Refuse stale or missing authority and budgets that cannot be enforced.
+   Retain identity, policy and history while idle. Wake only on an authorized
+   trigger. No agent requires an always-running container.
+2. Follow approvals, effects, holds and settlement through loss of a reply.
+   Reconcile against the original turn before any retry. Fail closed if a
+   required receipt cannot be persisted. Keep failed attempts and unknown
+   costs visible.
+3. Have an independent check or authorized independent reviewer assess each
+   criterion on the exact inputs and result. Record acceptance or refusal,
+   actor, rationale, coverage and what invalidates it. The executing model
+   cannot accept its own work. Missing or stale proof blocks acceptance.
+   A changed revision requires new evidence. Verify
+   [reconstruction from outside the session](#objective-continuity).
+4. Apply [privacy by design](#customer-held-data) to every step, including
+   trace storage, export and the separately gated zero-content path.
 
-Defer new coordination and institutional features. Keep existing collaboration
-strictly [opt-in](#single-agent-acceptance). Work on individual packets below
-when needed for these priorities or existing safety and recovery commitments.
+**First exercise.** Authorize one bounded private text response on the
+reviewed revision with the selected provider and model. Explain the limits
+before consent. This profile offers no tools, repository access, publication,
+mid-response stop or retry. Have a human review the exact response against
+the criteria and give a reason. Reject a changed response or stale decision.
+Keep earlier verdicts historical. A text verdict cannot verify an external
+effect, a code change or a release.
+
+**Evidence at [#417](https://github.com/chester-hill-solutions/cf-opencode/pull/417).**
+The [Work rehearsal](../scripts/smoke-objective-contract.ts) reopens a saved
+plan through fresh sign-in after restart. A CLI link locates it. The
+[configuration change test](evidence/objective-portability.md) preserves the
+plan, with no live execution. The [decision record](objectives.md) still
+lacks a bound result and independent acceptance. [GitHub Connect in #414](github-app.md)
+checks metadata for one selected repository. It grants no checkout, code
+access, execution, push or publication authority.
+
+**P1 · Make one agent sufficient and prove interoperability.** Product and UX
+with WP-07 and WP-12 own the [unaided path](#single-agent-acceptance).
+Preserve it throughout P0. Exercise [independent continuation](#objective-portability)
+via the public API with the same lifecycle and ledger. Verify direct reads
+with scoped consent and denial after revocation. For Slack require personal
+binding and current channel access. Keep private details out of public threads.
+
+**P2 · Qualify optional extensions.** WP-01 and WP-08 own the
+[one-time review](#objective-outcome-review). Treat a maintained goal as
+a separate opt-in with bounded triggers, expiry, stop and renewed consent
+for changes. Test that a review never activates it. WP-09 and PORT retain
+native support and require [hybrid evidence](#hybrid-qualification-review)
+and release review before any profile defaults to light execution.
+
+**P3 · Expand only on demonstrated demand.** Product and Ecosystem use
+G2 and G3 evidence before expanding organization-wide features. Keep
+coordination [strictly opt-in](#single-agent-acceptance). Existing safety,
+recovery and qualification commitments continue.
 
 | Packet label | Work packet and existing owner | Deliverable and dependency | Exit evidence |
 |---|---|---|---|
@@ -2973,6 +3049,28 @@ owner generations; do not copy SDK internals as an executable queue. Preserve
 sequence continuity for existing `Last-Event-ID` clients, then test reconnect and
 retry of a previously accepted request. Do not widen bounded dedupe into a
 permanent exactly-once promise.
+
+<a id="customer-held-data"></a>
+**Customer-held data and privacy by design · P0 requirements.** Security,
+Control Plane and Runtime own these checks under WP-04, PORT and G1.
+Document where each data class is processed, who can decrypt it, where
+copies persist and how to delete them. Minimize collection at source.
+Keep operational receipts separate from content and training consent.
+
+- Require customer-held encryption keys for retained customer data and
+  traces. Test isolation by tenant and purpose, key rotation, revoked or
+  missing keys, encrypted backup restore and deletion across indexes and
+  exports. Refuse plaintext fallback. Disclose what the executor and
+  selected provider can see while processing.
+- Gate any zero-content retention path separately. Require explicit selection,
+  qualified provider behavior and a clear warning about unavailable replay.
+  Identify who processes plaintext in transit and the exact retention boundary.
+  Inject distinctive synthetic content into success, failure and interrupted
+  requests. Verify no content persists in stores, backups, diagnostics,
+  traces or retries. Keep only authorized minimal accounting and safety
+  metadata. Refuse unsupported requests without falling back to retention.
+  Where this precludes required proof, withhold acceptance. No provider,
+  deployment or compliance claim follows from local tests.
 
 **Trace ownership — required product behavior (2026-11-15).** It must be easy for
 an operator to own the records needed to explain an agent run. This includes
@@ -5037,6 +5135,15 @@ time to first useful output, lost work, native occupancy, fairness and
 unresolved outcomes alongside cost. Preserve the separate
 [hybrid per-task comparison](#hybrid-qualification-review).
 
+- **Product outcomes (WP-00, WP-08).** For each cohort report independently
+  accepted Objectives per attempted Objective and incorrect acceptances per
+  audited acceptance. Count every unauthorized effect, including during
+  ordinary runs. Report duplicate-free recoveries per interruption and
+  successful continuations per attempted harness switch. Count evidence
+  bundles independently verified and customer exports successfully restored
+  against all attempts at each. For opt-in reviews report outcomes sustained
+  at the agreed observation point, missed reviews and inconclusive findings
+  separately. Include counts, observation windows and missing data.
 - **Unaided journey (WP-07, WP-12).** Rehearse locally, then observe
   independent operators only when G2 access and outreach are authorized.
   Separate clean host installation from first use on a configured deployment.
@@ -5052,10 +5159,10 @@ unresolved outcomes alongside cost. Preserve the separate
   [transition](#objective-portability) separately. Record time to first
   usable result, time from interruption to verified recovery, manual
   reconstruction steps and minutes, repeated effects, successful swaps
-  per attempt and false acceptances among independently audited acceptance
-  claims. Retain failures, denominators, unknowns, operator time and cost
-  receipts for each run. Report missing proof as inconclusive. These
-  measurements authorize no paid comparison or rollout.
+  per attempt and the independently audited outcomes above. Retain failures,
+  denominators, unknowns, operator time and cost receipts for each run.
+  Report missing proof as inconclusive. These measurements authorize no
+  paid comparison or rollout.
 
 - Compare native OpenCode with supervised execution, isolated work with
   relevant context then dependency checks, self-report with independent
@@ -5376,6 +5483,10 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (product direction)** — define [accountable delegation](#accountable-delegation),
+  the [delivery order](#product-work-order) and privacy and outcome tests.
+  Preserve the current gates and optional one-time review.
 
 - **2026-12-12 (accountability)** — added an independent reconstruction
   test and an optional [post-delivery review](#objective-outcome-review)
