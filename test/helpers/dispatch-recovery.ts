@@ -167,6 +167,7 @@ const receipts = [
 export function registerDispatchRecovery(environment: (overrides?: Partial<Env>) => Env, login: () => Promise<Owner>, signIn: SignIn) {
   const modelEnv = () => environment({ PROVIDER_CHANNEL_MODES: "model" })
   historicalRecovery(modelEnv, login)
+  authorityRecovery(modelEnv, login)
   for (const fault of faults) it(`dispatch recovery after loss ${fault.name} keeps the original hold and never redispatches`, async ({ onTestFinished }) => {
     onTestFinished(() => { vi.restoreAllMocks() })
     const env = modelEnv()
@@ -253,6 +254,37 @@ function historicalRecovery(modelEnv: () => Env, login: () => Promise<Owner>) {
     expect(await read(first)).toEqual({ ...prior, current: false, settlement: "settled" })
     expect((await first.review(prior.turnID, digest)).status).toBe(409)
     expect(await balance(env, owner)).toEqual({ costUSD: 0.00002, reservedUSD: 0 })
+    expect(await count()).toEqual({ requests: 1, effects: 1 })
+  })
+}
+
+function authorityRecovery(modelEnv: () => Env, login: () => Promise<Owner>) {
+  it("dispatch recovery cannot transfer a held receipt or amend its goal to a replacement agent", async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.restoreAllMocks() })
+    const env = modelEnv()
+    const owner = await login()
+    const { first, count } = await prepare(env, owner)
+    const interrupted = interruptTurn("finish", false)
+    await submitOnce(first, 503)
+    expect(interrupted()).toBe(true)
+    const prior = await read(first)
+    const db = env.TENANCY
+    if (!db) throw new Error("Missing fixture tenancy")
+    const replace = (offset: number) => db.prepare("UPDATE agents SET created_at=created_at+? WHERE tenant_id=? AND id=?")
+      .bind(offset, owner.tenantID, owner.agentID).run()
+    await restart(env, owner, prior.turnID)
+    await replace(1)
+    try {
+      for (const response of [await first.read(), await first.submit(1), await first.settle(prior.turnID), await first.result(),
+        await first.save({ ...order, expectedRevision: 1, spendCeilingUSD: 2 })]) {
+        expect(response.status).toBe(403)
+        expect(await response.text()).not.toContain(answer)
+      }
+    } finally {
+      await replace(-1)
+    }
+    expect(await read(first)).toEqual(prior)
+    expect(await balance(env, owner)).toEqual({ costUSD: 0, reservedUSD: 0.266 })
     expect(await count()).toEqual({ requests: 1, effects: 1 })
   })
 }
