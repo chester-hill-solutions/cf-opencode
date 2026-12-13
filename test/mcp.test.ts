@@ -35,10 +35,23 @@ function rpc(body: unknown, token?: string, options: { url?: string; headers?: R
   })
 }
 
-async function result(response: Response): Promise<{ isError?: boolean; structuredContent: Record<string, unknown>; content: { text?: string }[] }> {
+async function rpcResult(response: Response) {
   const raw = await response.text()
   expect(response.status, raw).toBe(200)
   return JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw).result
+}
+
+function result(response: Response): Promise<{ isError?: boolean; structuredContent: Record<string, unknown>; content: { text?: string }[] }> {
+  return rpcResult(response)
+}
+
+async function submitResult(delivery: string, receipt: object) {
+  const binding = { getByName: () => ({ fetch: async () => Response.json(receipt) }) }
+  const auth = runtime({ CONVERSATION: binding as unknown as Env["CONVERSATION"] })
+  const request = rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: {
+    name: "submit", arguments: { conversation: "mcp:control", text: "synthetic work", delivery },
+  } }, "test-token")
+  return result(await mcpRoute(request, auth, ctx) as Response)
 }
 
 describe("MCP connector", () => {
@@ -57,12 +70,38 @@ describe("MCP connector", () => {
       runtime(),
       ctx,
     ) as Promise<Response>)
-    const body = await response.text()
-    expect(response.status).toBe(200)
+    const { tools } = await rpcResult(response) as { tools: { name: string; outputSchema: unknown }[] }
     for (const name of ["submit", "status", "wait", "read", "cancel", "questions", "answer", "preview_github_review"]) {
-      expect(body).toContain(`"${name}"`)
+      expect(tools.some(tool => tool.name === name)).toBe(true)
     }
-    expect(body).toContain('"workURL"')
+    expect(tools.find(tool => tool.name === "submit")?.outputSchema).toMatchObject({
+      type: "object",
+      anyOf: [
+        { required: ["turn"], properties: { workURL: { type: "string" } } },
+        { required: ["ok", "status", "delivery", "outcome"], properties: {
+          delivery: { enum: ["steer", "interrupt"] }, outcome: { const: "acknowledged" },
+        } },
+      ],
+    })
+  }, 15_000)
+
+  it("returns acknowledged controls without inventing a turn or a Work link", async () => {
+    for (const delivery of ["steer", "interrupt"]) {
+      const receipt = { ok: true, status: 200, delivery, outcome: "acknowledged", turnID: "original",
+        ...(delivery === "steer" ? { consumed: null } : { stopRequested: true, observedStop: null, settled: false }) }
+      const reply = await submitResult(delivery, receipt)
+      expect(reply.isError).not.toBe(true)
+      expect(reply.structuredContent).toEqual(receipt)
+      expect(JSON.parse(reply.content[0]?.text ?? "null")).toEqual(receipt)
+    }
+  }, 15_000)
+
+  it("requires a turn for queued work and a matching acknowledgement for a control without a turn", async () => {
+    const ack = { ok: true, status: 200, delivery: "interrupt", outcome: "acknowledged" }
+    expect((await submitResult("queue", { ok: true, queued: true })).isError).toBe(true)
+    expect((await submitResult("queue", ack)).isError).toBe(true)
+    expect((await submitResult("steer", ack)).isError).toBe(true)
+    expect((await submitResult("interrupt", { ...ack, outcome: "ambiguous" })).isError).toBe(true)
   }, 15_000)
 
   it("returns a credential-free Work URL for the exact submission and its replay", async () => {

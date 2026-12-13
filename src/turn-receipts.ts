@@ -10,8 +10,9 @@ const EXPIRY = "submissionExpiry:"
 export const TURN_REPLY_PREFIX = "turnReply:"
 export const TURN_WORK_ORDER_PREFIX = "turnWorkOrder:"
 
+export const UNRESOLVED_CONTROL_PREFIX = "controlUnresolved:"
 export const UNRESOLVED_HOOK_PREFIX = "hook-unresolved:"
-export const TURN_ARCHIVE_PREFIXES = [TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX, RECEIPT, EXPIRY, UNRESOLVED_HOOK_PREFIX] as const
+export const TURN_ARCHIVE_PREFIXES = [TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX, RECEIPT, EXPIRY, UNRESOLVED_HOOK_PREFIX, UNRESOLVED_CONTROL_PREFIX] as const
 
 export function keyFingerprint(key: string): string {
   return createHash("sha256").update(JSON.stringify(key)).digest("hex")
@@ -91,6 +92,10 @@ export async function writeState(storage: KeyValueStorage, previous: Conversatio
   ])
 }
 
+function unresolvedControl(turn: TurnRecord) {
+  return turn.controlFollowUp && !isTerminalTurn(turn.state) && turn.queueID
+}
+
 // Explicit abandonment releases its identity. Only the admission sweep archives it.
 function archiveChanges(storage: KeyValueStorage, previous: ConversationState, removed: TurnRecord[], pruning: boolean) {
   if (!removed.length) return []
@@ -99,6 +104,8 @@ function archiveChanges(storage: KeyValueStorage, previous: ConversationState, r
   return removed.flatMap(turn => {
     const writes: Promise<unknown>[] = [storage.delete(TURN_REPLY_PREFIX + turn.id)]
     if (turn.hasWorkOrder) writes.push(storage.delete(TURN_WORK_ORDER_PREFIX + turn.id))
+    const unresolved = pruning && unresolvedControl(turn)
+    if (unresolved) writes.push(storage.put(UNRESOLVED_CONTROL_PREFIX + unresolved, turn.id))
     const key = keyed.get(turn.id)
     const fingerprint = turn.replayKey?.fingerprint ?? (key && keyFingerprint(key))
     if (pruning && fingerprint) {

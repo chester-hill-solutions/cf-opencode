@@ -27,7 +27,7 @@ export function turnExpiredReceipt(): Response {
 
 /** The same key with different content is a conflict, not a replay. */
 export function turnConflictReceipt(turnID: string): Response {
-  return Response.json({ ok: false, error: "idempotency_conflict", turnID }, { status: 409 })
+  return Response.json({ ok: false, error: "idempotency_conflict", turnID: turnID || undefined }, { status: 409 })
 }
 
 /** The waiting queue entry behind a key, if it is still queued. */

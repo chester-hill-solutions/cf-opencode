@@ -1,3 +1,4 @@
+import { controlConflict } from "./conversation/control-receipts"
 import { writeState, archivedTurn, collectExpired, TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX } from "./turn-receipts"
 import { withRepositorySettlement } from "./provider-channel/repository-turn"
 /**
@@ -137,6 +138,11 @@ const EVENT_LIMIT = 200
 export { TURN_REPLY_PREFIX } from "./turn-receipts"
 /** Dedupe tombstones live this long before an event id may be re-processed. */
 const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000
+
+function blocksEvent(ts: unknown, now: number, strict: boolean) {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0 || ts > now) return strict
+  return now - ts < TOMBSTONE_TTL_MS
+}
 
 export class ConversationStore {
   /**
@@ -305,7 +311,7 @@ export class ConversationStore {
   }
 
   /** Check whether an event id is blocked by a persistent tombstone. */
-  private async isTombstoned(eventID: string): Promise<boolean> {
+  async isTombstoned(eventID: string, strict = false): Promise<boolean> {
     const now = Date.now()
     const today = new Date(now)
     const dates = [today, new Date(now - 24 * 60 * 60 * 1000)]
@@ -313,9 +319,7 @@ export class ConversationStore {
       const store = await this.storage.get<Record<string, unknown>>(`tombstones:${date.toISOString().slice(0, 10)}`)
       const value = store?.[eventID]
       const ts = benignTombstone(value) ? value.at : value
-      if (typeof ts === "number" && Number.isFinite(ts) && now >= ts && now - ts < TOMBSTONE_TTL_MS) {
-        return true
-      }
+      if (store && Object.hasOwn(store, eventID) && blocksEvent(ts, now, strict)) return true
     }
     return false
   }
@@ -505,7 +509,8 @@ export class ConversationStore {
       const { next, result } = admitTurn(state, entry, { ...options, now })
       if (!next) return result
       if (options.key) {
-        const prior = await archivedTurn(this.storage, options.key, turn.digest, now)
+        const prior = await archivedTurn(this.storage, options.key, turn.digest, now) ??
+          await controlConflict(this.storage, options.key, now)
         if (prior) return prior
         await collectExpired(this.storage, now)
       }
