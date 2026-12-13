@@ -26,6 +26,9 @@ export type PendingQuestion = PendingInteraction & (
   { kind: "permission" } | { kind: "question"; fields: QuestionField[] }
 )
 
+/** Longest denial note carried into the runtime; the prompt is not a chat message. */
+export const PERMISSION_FEEDBACK_MAX = 500
+
 /** The three decisions the existing permission route already accepts. */
 export const PERMISSION_OPTIONS = ["once", "always", "reject"] as const
 

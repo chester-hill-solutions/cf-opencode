@@ -4,7 +4,7 @@ import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
 import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
-import { projectQuestions, type PendingQuestion } from "../questions"
+import { PERMISSION_FEEDBACK_MAX, projectQuestions, type PendingQuestion } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
 import {
@@ -26,9 +26,6 @@ export interface PermissionRequest {
    */
   message?: string
 }
-
-/** Longest denial note carried into the runtime; the prompt is not a chat message. */
-export const PERMISSION_FEEDBACK_MAX = 500
 
 /**
  * A rejection without a note is a *plain* rejection, which the runtime treats as
