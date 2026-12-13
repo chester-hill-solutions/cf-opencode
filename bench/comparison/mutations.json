@@ -1,0 +1,17 @@
+[
+  { "task": "L1", "id": "physical-line", "from": "index + 1", "to": "rows.length + 1" },
+  { "task": "L2", "id": "negative-zero", "from": "return Number(signed) || 0", "to": "return negative && signed === 0n ? -0 : Number(signed)" },
+  { "task": "L3", "id": "special-keys", "from": "totals[row.currency] = next", "to": "if (row.currency !== '__proto__') totals[row.currency] = next" },
+  { "task": "L4", "id": "no-alias", "from": "const copy = { ...row }", "to": "const copy = row" },
+  { "task": "L5", "id": "replace-output", "file": "src/cli.ts", "from": "await Bun.write(temporary, text); await rename(temporary, output)", "to": "await Bun.write(output, text)" },
+  { "task": "Q1", "id": "concurrency", "from": "this.running < this.concurrency", "to": "this.running <= this.concurrency" },
+  { "task": "Q2", "id": "priority-order", "from": "b.priority - a.priority", "to": "a.priority - b.priority" },
+  { "task": "Q3", "id": "queued-abort", "from": "options.signal?.addEventListener", "to": "if (false) options.signal?.addEventListener" },
+  { "task": "Q3", "id": "preserve-neighbor", "from": "this.jobs.splice(at,1)", "to": "this.jobs.splice(at)" },
+  { "task": "Q3", "id": "active-slot", "from": "this.running++", "to": "this.running++; job.signal?.addEventListener('abort', () => { this.running--; this.drain() })" },
+  { "task": "Q3", "id": "release-listener", "from": "if (job.abort) job.signal?.removeEventListener(\"abort\", job.abort)", "to": "" },
+  { "task": "Q3", "id": "cancel-listener", "from": "{ once: true }", "to": "{ once: false }" },
+  { "task": "Q3", "id": "never-run-canceled", "from": "this.jobs.splice(at,1)", "to": "this.jobs.splice(at,1); void job.work()" },
+  { "task": "Q4", "id": "limit-range", "from": "value > 16", "to": "value > 17" },
+  { "task": "Q5", "id": "wait-for-idle", "from": "this.running === 0 && this.jobs.length === 0 ?", "to": "this.jobs.length === 0 ?" }
+]
