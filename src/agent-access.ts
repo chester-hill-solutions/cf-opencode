@@ -79,6 +79,9 @@ type GrantOption = Awaited<ReturnType<typeof currentGrant>>
 function distinctGrant(grant: GrantOption, teams: TeamOptions) {
   return grant && !teams.some(item => matches(item, DEFAULT_AGENT)) ? grant : undefined
 }
+function activeRole(agents: AgentOption[], active: AgentRef | null) {
+  return active ? agents.find(option => matches(option, active))?.role : undefined
+}
 function scopeOptions({ grant, options, choice, personal, target }: {
   grant: GrantOption; options: TeamOptions; choice: AgentChoice; personal: AgentOption; target?: AgentRef
 }) {
@@ -91,7 +94,7 @@ function scopeOptions({ grant, options, choice, personal, target }: {
   const member = teams.find(option => option.selector === choice.grantRevision)
   const active = member ? { tenantID: member.tenantID, agentID: member.agentID } : activeAgent(personal, choice, legacy?.revision)
   const next = target && teams.find(option => matches(option, target))
-  return { active, agents, agentScope, role: member?.role, grantRevision: next?.selector ?? legacy?.revision }
+  return { active, agents, agentScope, role: activeRole(agents, active), grantRevision: next?.selector ?? legacy?.revision }
 }
 
 /** The login remains bound to its personal agent for revocation, even while using a grant. */
