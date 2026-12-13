@@ -19,7 +19,7 @@ const button = (page: Page, name: string) => page.getByRole("button", { name, ex
 
 function fixture() {
   const state = {
-    key: "", receipt: "", team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
+    key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
     unexpected: [] as string[],
   }
   function turn(id: string) {
@@ -31,6 +31,7 @@ function fixture() {
   function turns(route: Route) {
     if (state.outage) return route.fulfill({ status: 503, json: {} })
     const ids = state.writes > 1 ? ["second", "first"] : ["first"]
+    if (state.older) ids.push("old1", "old2", "old3", "old4", "old5", "old6")
     return route.fulfill({ json: {
       phase: state.active ? "running" : "idle", activeTurnID: state.active ? "second" : null, queueDepth: 0,
       settlementBlocked: false, pendingApprovals: state.active ? 1 : 0, attention: state.active ? "approval" : null,
@@ -80,6 +81,13 @@ function fixture() {
     assert.match(decoded, /^tenant:mine:agent:default:work-[a-f\d-]{36}$/)
     state.key ||= decoded
     assert.equal(state.key, decoded)
+    const older = /^turns\/(old[1-6])(\/reply)?$/.exec(suffix)
+    if (older?.[1] && state.older && route.request().method() === "GET") {
+      const id = older[1]
+      const json = older[2] ? { available: true, replay: "retained", reply: "Earlier result " + id }
+        : { turn: { ...turn(id), workOrder: { goal: "Earlier goal " + id } } }
+      return route.fulfill({ json })
+    }
     const action = conversation[route.request().method() + " " + suffix]
     assert(action, "Unexpected conversation route " + path)
     return action(route)
@@ -123,7 +131,7 @@ type State = ReturnType<typeof fixture>["state"]
 
 async function check(page: Page, label: string) {
   const width = page.viewportSize()?.width
-  if (screenshots) await page.screenshot({ path: resolve(screenshots, "chat-" + label + "-" + width + ".png"), animations: "disabled" })
+  if (screenshots) await page.screenshot({ path: resolve(screenshots, "chat-" + label + "-" + width + ".png") })
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label + " overflow at " + width)
 }
 
@@ -131,10 +139,19 @@ async function recover(page: Page, state: State) {
   await page.goto(origin + "/chat/")
   const message = page.getByRole("textbox", { name: "Message" })
   await message.waitFor()
+  await page.locator('[data-slot="sidebar-wrapper"] [data-slot="toolbar"]').waitFor()
+  await page.locator('[data-slot="empty"] h1').waitFor()
+  const group = page.locator('[data-slot="input-group"]')
+  assert.equal(await message.getAttribute("data-slot"), "input-group-control")
+  await group.locator('[data-slot="input-group-addon"]').getByRole("button", { name: "Send message" }).waitFor()
   await check(page, "welcome")
+  await message.fill("Unsent draft")
+  page.once("dialog", dialog => dialog.dismiss())
+  await button(page, "New chat").click()
+  assert.equal(await message.inputValue(), "Unsent draft")
   await message.fill(prompt)
   await button(page, "Send message").click()
-  await page.getByRole("alert").waitFor()
+  await page.locator('[data-slot="alert"][role="alert"]').waitFor()
   await check(page, "recovery")
   assert.equal(await message.inputValue(), prompt)
   await message.fill("Changed request")
@@ -148,7 +165,11 @@ async function recover(page: Page, state: State) {
   assert.equal(state.replay, 1)
   assert.equal(new URL(page.url()).searchParams.get("conversation"), state.key)
   await page.reload()
-  await page.locator(".chat-user").getByText(prompt).waitFor()
+  const scroller = page.locator('[data-slot="message-scroller"]')
+  const log = scroller.getByRole("log", { name: "Messages" })
+  await log.locator('[data-slot="message"][data-align="end"] [data-slot="bubble"]').getByText(prompt).waitFor()
+  await log.locator('[data-slot="message"][data-align="start"] [data-slot="message-header"]').getByText("Cove").waitFor()
+  await log.locator('h3[data-slot="typography"]').waitFor()
   await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
   assert.equal(await page.locator(".chat-message img").count(), 0)
   assert.equal(await page.locator(".chat-message strong").innerText(), "one queue")
@@ -169,6 +190,85 @@ async function recover(page: Page, state: State) {
   await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
 }
 
+async function atBottom(page: Page) {
+  await page.waitForFunction(() => {
+    const box = document.querySelector(".chat-viewport")
+    return box && box.scrollTop + box.clientHeight >= box.scrollHeight - 2
+  })
+}
+
+async function earlier(page: Page, state: State) {
+  state.older = true
+  await page.reload()
+  const log = page.getByRole("log", { name: "Messages" })
+  await log.getByText("Earlier result old2").waitFor()
+  assert.equal(await log.locator("[data-message-id]").count(), 4)
+  await log.press("Home")
+  const jump = button(page, "Jump to latest")
+  await jump.waitFor()
+  await page.waitForFunction(() => document.querySelector(".chat-viewport")?.scrollTop === 0)
+  await button(page, "Load earlier messages").press("Enter")
+  await log.getByText("Earlier result old6").waitFor()
+  assert.equal(await log.locator("[data-message-id]").count(), 8)
+  await jump.press("Enter")
+  await jump.waitFor({ state: "hidden" })
+  await atBottom(page)
+}
+
+async function settled(page: Page, selector: string) {
+  await page.waitForFunction(slot => {
+    const overlay = document.querySelector(slot)
+    return overlay && getComputedStyle(overlay).opacity === "1" && !overlay.hasAttribute("data-entering") &&
+      overlay.getAnimations().every(animation => animation.playState === "finished")
+  }, selector)
+}
+
+async function history(page: Page) {
+  await button(page, "New chat").click()
+  await page.locator(".chat-welcome").waitFor()
+  const open = button(page, "Open history")
+  if (await open.isVisible()) {
+    await open.press("Enter")
+    const close = page.locator('[data-slot="sheet-close"]')
+    await close.waitFor()
+    await page.waitForFunction(() => document.activeElement?.closest('[data-slot="sheet"]'))
+    await settled(page, '[data-slot="sidebar"][data-mobile="true"]')
+    await settled(page, '[data-slot="sheet-content"]')
+    await close.press("Enter")
+    await close.waitFor({ state: "hidden" })
+    await open.click()
+    await close.waitFor()
+    await settled(page, '[data-slot="sidebar"][data-mobile="true"]')
+    await settled(page, '[data-slot="sheet-content"]')
+    const refreshBox = await button(page, "Refresh history").boundingBox()
+    const closeBox = await close.boundingBox()
+    assert(refreshBox && closeBox && closeBox.width >= 44 && closeBox.x >= refreshBox.x + refreshBox.width)
+  } else {
+    const toggle = button(page, "Toggle history")
+    await toggle.press("Enter")
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false")
+    await toggle.press("Enter")
+  }
+  const row = page.locator('[data-slot="sidebar-menu-button"]').first()
+  await row.waitFor()
+  await check(page, "history")
+  await row.press("Enter")
+  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
+}
+
+async function workRecovery(page: Page, state: State) {
+  await page.evaluate(conversation => {
+    const bucket = Object.keys(sessionStorage).find(key => key.startsWith("aboiteau.work.submissions."))
+    if (!bucket) throw new Error("Missing recovery bucket")
+    sessionStorage.setItem(bucket, JSON.stringify([{ conversation, key: crypto.randomUUID(), kind: "pending",
+      startedAt: Date.now(), fingerprint: "0".repeat(64) }]))
+  }, state.key)
+  await page.reload()
+  await page.getByRole("link", { name: /Recover in Work/ }).waitFor()
+  await button(page, "Stop turn").waitFor()
+  assert.equal(await page.getByRole("textbox", { name: "Message" }).count(), 0)
+}
+
 async function follow(page: Page, state: State) {
   const message = page.getByRole("textbox", { name: "Message" })
   await message.fill(nextPrompt)
@@ -182,25 +282,41 @@ async function follow(page: Page, state: State) {
   await page.getByText("Running checks").waitFor()
   const handoff = page.getByRole("link", { name: /Review in Work/ })
   assert.equal(await handoff.getAttribute("href"), "/workspace/?" + new URLSearchParams({ conversation: state.key }))
-  await page.waitForFunction(() => {
-    const box = document.querySelector(".chat-viewport")
-    return box && box.scrollTop + box.clientHeight >= box.scrollHeight - 2
-  })
+  await atBottom(page)
   await check(page, "running")
-  await button(page, "Stop turn").click()
-  await page.getByText("Stop confirmed.", { exact: true }).waitFor()
+  const stop = button(page, "Stop turn")
+  assert.equal(await stop.count(), 1)
+  assert(await stop.evaluate(node => !!node.closest('[data-slot="input-group"]')))
+  if (page.viewportSize()?.width === 375) await workRecovery(page, state)
+  await stop.press("Enter")
+  const confirmed = page.getByText("Stop confirmed.", { exact: true })
+  await confirmed.waitFor()
+  assert(await confirmed.evaluate(node => node === document.activeElement))
   assert(state.stopped)
-  await button(page, "New chat").click()
-  await page.locator(".chat-welcome").waitFor()
-  if (await button(page, "Open history").isVisible()) await button(page, "Open history").click()
-  await check(page, "history")
-  await page.locator(".chat-history button").first().click()
-  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
-  await page.locator(".chat-agent summary").click()
+  const resume = button(page, "Resume work")
+  if (page.viewportSize()?.width === 375) assert.equal(await resume.count(), 0)
+  else {
+    await resume.press("Enter")
+    assert(await message.evaluate(node => node === document.activeElement))
+  }
+  await history(page)
+  await earlier(page, state)
+  const agent = page.locator(".chat-agent")
+  await agent.press("Enter")
+  const picker = page.getByLabel("Choose agent", { exact: true })
+  await picker.waitFor()
+  await page.waitForFunction(() => document.activeElement?.closest('[data-slot="popover-content"]'))
+  await settled(page, '[data-slot="popover-content"]')
+  await page.keyboard.press("Escape")
+  await picker.waitFor({ state: "hidden" })
+  await page.waitForFunction(() => document.activeElement?.matches(".chat-agent"))
+  await agent.click()
+  await picker.waitFor()
+  await settled(page, '[data-slot="popover-content"]')
   await check(page, "agents")
-  await page.getByLabel("Choose agent", { exact: true }).selectOption("group/default")
+  await picker.selectOption("group/default")
   await button(page, "Switch agent").click()
-  await page.locator(".chat-agent summary").getByText("Team assistant").waitFor()
+  await page.locator(".chat-agent").getByText("Team assistant").waitFor()
   assert.equal(page.url(), origin + "/chat/")
   assert.equal(await page.locator(".chat-history button").count(), 0)
   assert.equal(await page.locator(".chat-user").count(), 0)

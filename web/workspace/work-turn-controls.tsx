@@ -55,7 +55,7 @@ export interface TurnControlContext {
   token: string
   conversation: string
   onRefresh(): number
-  onResume(): void
+  onResume?: () => void
 }
 
 export function WorkTurnControls({ turn, context }: { turn: ListedTurn; context: TurnControlContext }) {
@@ -96,7 +96,7 @@ export function WorkTurnControls({ turn, context }: { turn: ListedTurn; context:
       <p className="text-xs text-muted-foreground" ref={status} role={notice ? "status" : undefined} tabIndex={-1}>
         {notice}
       </p>
-      {canResume(turn, work) && <Button type="button" size="sm" variant="outline" onPress={onResume}>Resume work</Button>}
+      {onResume && canResume(turn, work) && <Button type="button" size="sm" variant="outline" onPress={onResume}>Resume work</Button>}
     </div>
   )
 }

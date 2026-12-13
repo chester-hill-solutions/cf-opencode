@@ -17,9 +17,9 @@ test("markup, tracking images and scripts in chat replies stay inert while code 
   const text = ["# Results", "", "- Use **typed** `responses`", "", "```js", "<script>attack()</script>", "```",
     "![image](https://example.invalid)", "<img src=x onerror=attack()>", "[link](javascript:attack())"].join("\n")
   const html = renderToStaticMarkup(createElement(ChatMessage, { text, live: false }))
-  expect(html).toContain("<h3>Results</h3>")
+  expect(html).toMatch(/<h3 data-slot="typography"[^>]*>Results<\/h3>/)
   expect(html).toContain("<strong>typed</strong>")
-  expect(html).toContain("<code>responses</code>")
+  expect(html).toMatch(/<code data-slot="typography"[^>]*>responses<\/code>/)
   expect(html).toContain('data-slot="code-block-viewport"')
   expect(html).toContain("&lt;script&gt;attack()&lt;/script&gt;")
   expect(html).not.toMatch(/<(script|img|a)[ >]/)

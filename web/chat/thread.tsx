@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react"
-import { Button, Logo, Status } from "@aboiteau/ui"
+import {
+  Alert, AlertDescription, Bubble, Button, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
+  LinkButton, Logo, Message, MessageScroller, Spinner, Status, Typography, type MessageScrollerHandle,
+} from "@aboiteau/ui"
 import { workAttentionLabel, workProgressLabel } from "../../src/work-progress"
 import { conversationLink } from "../shared/work-link"
 import { WorkComposer } from "../workspace/work-composer"
@@ -47,10 +50,18 @@ function Prompt({ conversation, id, title, sent }: {
     })
     return () => controller.abort()
   }, [conversation, id, title, revision, sent])
-  if (result === undefined) return <p className="chat-muted">Loading message…</p>
+  if (result === undefined) return <Loading text="Loading message…" />
   if (result === null) return <Button variant="ghost" size="xs" onPress={() => retry(value => value + 1)}>Load message</Button>
   if (!result) return <p className="chat-muted">Original message not retained.</p>
-  return <div className="chat-user"><span className="sr-only">You</span>{result}</div>
+  return (
+    <Message author="You" align="end">
+      <Bubble variant="muted" align="end" className="chat-user">{result}</Bubble>
+    </Message>
+  )
+}
+
+function Loading({ text }: { text: string }) {
+  return <Status tone="busy" role="status"><Spinner aria-hidden="true" />{text}</Status>
 }
 
 function EmptyReply({ replay }: { replay: string }) {
@@ -63,10 +74,10 @@ function Reply({ turn, conversation }: { turn: ListedTurn; conversation: string 
   const { reply, error, reconnecting } = useWorkReply({ token: "", conversation, turnID: turn.id }, live, revision)
   return <>
     {reply?.available && <ChatMessage text={reply.reply} live={live} />}
-    {reconnecting && <p role="status">Reconnecting to the reply…</p>}
-    {error && <div role="alert">Couldn’t refresh this reply. <Button variant="outline" size="xs"
-      onPress={() => reload(current => current + 1)}>Retry reply</Button></div>}
-    {!reply && ![error, reconnecting].some(Boolean) && <p className="chat-muted">Loading reply…</p>}
+    {reconnecting && <Loading text="Reconnecting to the reply…" />}
+    {error && <Alert variant="destructive" role="alert"><AlertDescription>Couldn’t refresh this reply. <Button variant="outline" size="xs"
+      onPress={() => reload(current => current + 1)}>Retry reply</Button></AlertDescription></Alert>}
+    {!reply && ![error, reconnecting].some(Boolean) && <Loading text="Loading reply…" />}
     {reply && !reply.available && !live && <EmptyReply replay={reply.replay} />}
   </>
 }
@@ -77,17 +88,16 @@ function Exchange({ turn, context, name, title, sent }: {
   const progress = context.work.lastProgress
   const label = progress?.turnID === turn.id ? progress.kind : turn.state
   return (
-    <article className="chat-exchange">
+    <div className="chat-exchange">
       <Prompt conversation={context.conversation} id={turn.id} title={title} sent={sent} />
-      <div className="chat-author">
-        <Logo /><strong>{name}</strong><time dateTime={turn.acceptedAt}>{dateTime(turn.acceptedAt)}</time>
-      </div>
-      {label !== "completed" && <p className="chat-progress" role="status">
-        {workProgressLabel[label]}{turn.queuePosition !== null && " · Position " + turn.queuePosition}
-      </p>}
-      {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} />}
-      <WorkTurnControls turn={turn} context={context} />
-    </article>
+      <Message author={name} avatar={<Logo />} timestamp={<time dateTime={turn.acceptedAt}>{dateTime(turn.acceptedAt)}</time>}
+        footer={dockedTurn(context.work)?.id !== turn.id && <WorkTurnControls turn={turn} context={context} />}>
+        {label !== "completed" && <Status className="chat-progress" role="status">
+          {workProgressLabel[label]}{turn.queuePosition !== null && " · Position " + turn.queuePosition}
+        </Status>}
+        {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} />}
+      </Message>
+    </div>
   )
 }
 
@@ -95,75 +105,63 @@ function Attention({ work, conversation }: TurnControlContext) {
   const attention = work.attention ?? (work.settlementBlocked ? "settlement" : undefined)
   if (!attention && !work.pendingApprovals) return null
   return (
-    <p className="chat-attention" role="status">
+    <Alert variant="warning" role="status"><AlertDescription className="chat-attention">
       {workAttentionLabel[attention ?? "approval"]}{" "}
       <a href={conversationLink(conversation)} target="_blank" rel="noopener noreferrer">Review in Work ↗</a>
-    </p>
+    </AlertDescription></Alert>
   )
 }
 
 function Welcome({ name }: { name: string }) {
   return (
-    <div className="chat-welcome">
-      <Logo />
-      <h1>What would you like to build?</h1>
-      <p>Ask {name} to explore a problem, write code or check a change. This agent can use tools and incur provider charges.</p>
-      <a href="/settings/#providers">Model and provider settings →</a>
-    </div>
+    <Empty className="chat-welcome">
+      <EmptyHeader className="max-w-xl">
+        <EmptyMedia><Logo /></EmptyMedia>
+        <EmptyTitle><Typography as="h1" variant="title">What would you like to build?</Typography></EmptyTitle>
+        <EmptyDescription className="max-w-md">Ask {name} to explore a problem, write code or check a change. This agent can use tools and incur provider charges.</EmptyDescription>
+      </EmptyHeader>
+      <LinkButton href="/settings/#providers" variant="link">Model and provider settings →</LinkButton>
+    </Empty>
   )
 }
 
 const recent = 4
-function ThreadBody({ context, name, sent, remember, browse }: {
-  context: TurnControlContext; name: string; sent: Record<string, string>; remember(text: string): void; browse(): void
+const turnKey = (turn: ListedTurn) => turn.id
+function ThreadBody({ context, name, sent, remember, viewport }: {
+  context: TurnControlContext; name: string; sent: Record<string, string>; remember(text: string): void
+  viewport: React.RefObject<MessageScrollerHandle | null>
 }) {
   const [count, show] = useState(recent)
   const { turns, activeTurnID } = context.work
   const visible = turns.filter((turn, index) => index < count || activeTurnID === turn.id).reverse()
   const first = turns.at(-1)?.id
-  return <>
-    {turns.length > visible.length && <Button type="button" variant="outline" size="sm"
-      onPress={() => { browse(); show(current => current + recent) }}>Show earlier messages</Button>}
-    {visible.map(turn => <Exchange key={turn.id} turn={turn} context={context} name={name}
-      sent={sent[turn.id]} title={turn.id === first ? remember : undefined} />)}
-  </>
+  return (
+    <MessageScroller ref={viewport} items={visible} label="Messages" getKey={turnKey}
+      hasOlder={turns.length > visible.length} onLoadOlder={() => show(current => current + recent)}
+      viewportClassName="chat-viewport" className="rounded-none border-0 bg-transparent"
+      renderMessage={turn => <Exchange turn={turn} context={context} name={name}
+        sent={sent[turn.id]} title={turn.id === first ? remember : undefined} />} />
+  )
 }
 
-function useFollow(conversation: string) {
-  const viewport = useRef<HTMLDivElement>(null)
-  const feed = useRef<HTMLDivElement>(null)
-  const follows = useRef(true)
-  const lastTop = useRef(0)
-  /**
-   * @effect Follow appended messages while the reader remains at the end.
-   * @effect-deps conversation
-   * @effect-side-effects Disconnect the layout observer when changing conversation.
-   * @effect-why-not-loader Browser layout changes as assistant text streams in.
-   */
-  useEffect(() => {
-    const box = viewport.current
-    const content = feed.current
-    if (!box || !content) return
-    const observer = new ResizeObserver(() => {
-      if (!follows.current) return
-      const overflow = box.scrollHeight - box.clientHeight
-      box.scrollTop = content.querySelector(".chat-welcome") || overflow < 70 ? 0 : box.scrollHeight
-    })
-    observer.observe(content)
-    observer.observe(box)
-    return () => observer.disconnect()
-  }, [conversation])
-  function scroll() {
-    const box = viewport.current
-    if (!box) return
-    const atEnd = box.scrollHeight - box.clientHeight - box.scrollTop < 70
-    if (atEnd || box.scrollTop < lastTop.current) follows.current = atEnd
-    lastTop.current = box.scrollTop
-  }
-  return { viewport, feed, scroll, follows }
+// Keep the stop acknowledgement and keyboard focus in the same place through settlement.
+function dockedTurn(work: TurnControlContext["work"]) {
+  if (work.slackConnected) return
+  if (work.activeTurnID) return work.turns.find(item => item.id === work.activeTurnID)
+  const latest = work.turns[0]
+  return latest?.cancellation.requested ? latest : undefined
 }
 
-function turnContext(snapshot: ReturnType<typeof useWork>["snapshot"], conversation: string, onRefresh: () => number, onResume: () => void) {
+function ActiveControls({ context }: { context: TurnControlContext | null }) {
+  const turn = context && dockedTurn(context.work)
+  return turn && context ? <WorkTurnControls key={turn.id} turn={turn} context={context} /> : null
+}
+
+function turnContext(snapshot: ReturnType<typeof useWork>["snapshot"], props: ThreadProps,
+  onRefresh: () => number, prompt: React.RefObject<HTMLTextAreaElement | null>) {
+  const { conversation, submission } = props
+  const recoverInWork = submission?.kind === "pending" && !submission.chat
+  const onResume = recoverInWork ? undefined : () => prompt.current?.focus()
   return snapshot && { work: snapshot.work, token: "", conversation, readRevision: snapshot.revision, onRefresh, onResume }
 }
 
@@ -180,11 +178,11 @@ export function ChatThread(props: ThreadProps) {
   const { snapshot, error, refresh } = useWork("", conversation, !fresh)
   const prompt = useRef<HTMLTextAreaElement>(null)
   const [sent, setSent] = useState<Record<string, string>>({})
-  const { viewport, feed, scroll, follows } = useFollow(conversation)
+  const viewport = useRef<MessageScrollerHandle>(null)
   const work = snapshot?.work
-  const context = turnContext(snapshot, conversation, refresh, () => prompt.current?.focus())
+  const context = turnContext(snapshot, props, refresh, prompt)
   function accepted(turnID: string, text: string) {
-    follows.current = true
+    viewport.current?.scrollToLatest()
     if (!hasMessages(work)) props.remember(text)
     setSent(current => ({ ...current, [turnID]: text }))
     props.onAccepted()
@@ -193,21 +191,17 @@ export function ChatThread(props: ThreadProps) {
   }
   return (
     <div className="chat-thread" inert={locked}>
-      <div className="chat-viewport" role="region" aria-label="Messages" ref={viewport} onScroll={scroll}>
-        <div className="chat-feed" ref={feed}>
-          {context && hasMessages(context.work) ? <ThreadBody context={context} name={name} sent={sent}
-            remember={props.remember} browse={() => { follows.current = false }} />
-            : <ThreadStart name={name} ready={fresh || !!work} error={error} />}
-        </div>
-      </div>
+      {context && hasMessages(context.work) ? <ThreadBody context={context} name={name} sent={sent}
+        remember={props.remember} viewport={viewport} />
+        : <div className="chat-start"><ThreadStart name={name} ready={fresh || !!work} error={error} /></div>}
       <div className="chat-dock">
-        {error && <p className="chat-attention" role="alert">Conversation status unavailable. {error}{" "}
-          <Button type="button" size="sm" variant="outline" onPress={refresh}>Reconnect</Button></p>}
+        {error && <Alert variant="destructive" role="alert"><AlertDescription className="chat-attention">Conversation status unavailable. {error}{" "}
+          <Button type="button" size="sm" variant="outline" onPress={refresh}>Reconnect</Button></AlertDescription></Alert>}
         {context && <Attention {...context} />}
         {work?.slackConnected ? <p>Continue this conversation in Slack.</p> : (
           <WorkComposer token="" conversation={conversation} scope={scope} promptRef={prompt} submission={props.submission}
             onSubmissions={props.onSubmissions} onAccepted={accepted} bindingSaving={!canCompose(props, context, error)}
-            chat={{ queued: !!work?.activeTurnID, onDirty: props.onDirty }} />
+            chat={{ queued: !!work?.activeTurnID, onDirty: props.onDirty, controls: <ActiveControls context={context} /> }} />
         )}
       </div>
     </div>
@@ -216,6 +210,6 @@ export function ChatThread(props: ThreadProps) {
 
 function ThreadStart({ name, ready, error }: { name: string; ready: boolean; error: string }) {
   if (error) return null
-  if (!ready) return <Status role="status">Loading messages…</Status>
+  if (!ready) return <Loading text="Loading messages…" />
   return <Welcome name={name} />
 }

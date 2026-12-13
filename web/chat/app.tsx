@@ -1,7 +1,11 @@
 import { ObjectivePanel } from "../objective/panel"
-import { useCallback, useEffect, useRef, useState } from "react"
-import { ChevronDown, History, MessageSquare, Plus, RefreshCw, X } from "lucide-react"
-import { Button } from "@aboiteau/ui"
+import { useCallback, useState } from "react"
+import { ChevronDown, MessageSquare, Plus, RefreshCw } from "lucide-react"
+import {
+  Alert, AlertDescription, Button, Empty, EmptyDescription, LinkButton, Popover, PopoverTrigger,
+  Sidebar, SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem,
+  SidebarProvider, SidebarTrigger, Spinner, Toolbar, Typography, useSidebar,
+} from "@aboiteau/ui"
 import { agentKeyPrefix, conversationKey, type AgentRef } from "../../src/tenancy"
 import { activeAgent } from "../shared/agent-scope"
 import { AgentSwitcher } from "../shared/agent-switcher"
@@ -54,11 +58,14 @@ interface HistoryProps {
 
 function HistoryList({ rows, selected, disabled, titles, pending, select }: HistoryProps) {
   const unresolved = new Set(pending.filter(item => item.kind !== "receipt").map(item => item.conversation))
+  if (!rows.length) return (
+    <Empty className="p-3"><EmptyDescription>Chats you start here and browser conversations from Work will appear here.</EmptyDescription></Empty>
+  )
   return (
-    <ul className="chat-history">
+    <SidebarMenu className="chat-history">
       {rows.map(row => (
-        <li key={row.key}>
-          <Button type="button" variant="ghost" isDisabled={disabled} aria-current={selected === row.key ? "page" : undefined}
+        <SidebarMenuItem key={row.key}>
+          <SidebarMenuButton type="button" isDisabled={disabled} isActive={selected === row.key} aria-current={selected === row.key ? "page" : undefined}
             onPress={() => select({ key: row.key, fresh: false })}>
             <MessageSquare size={16} aria-hidden="true" />
             <span>
@@ -66,43 +73,26 @@ function HistoryList({ rows, selected, disabled, titles, pending, select }: Hist
               <small>{unresolved.has(row.key) ? "Check previous request" : new Date(row.lastSeenAt).toLocaleString(undefined,
                 { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</small>
             </span>
-          </Button>
-        </li>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
       ))}
-      {!rows.length && <li className="chat-muted">Chats you start here and browser conversations from Work will appear here.</li>}
-    </ul>
+    </SidebarMenu>
   )
 }
 
-function AgentMenu({ name, dirty, changing }: { name: string; dirty: boolean; changing(value: boolean): void }) {
-  const menu = useRef<HTMLDetailsElement>(null)
-  /**
-   * @effect Dismiss the agent popover from outside or via Escape.
-   * @effect-deps none
-   * @effect-side-effects Remove both document listeners when the chat closes.
-   * @effect-why-not-loader The native details control owns its open state.
-   */
-  useEffect(() => {
-    function outside(event: PointerEvent) {
-      if (menu.current?.open && !menu.current.contains(event.target as Node)) menu.current.open = false
-    }
-    function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape" || !menu.current?.open) return
-      menu.current.open = false
-      menu.current.querySelector("summary")?.focus()
-    }
-    document.addEventListener("pointerdown", outside)
-    document.addEventListener("keydown", escape)
-    return () => {
-      document.removeEventListener("pointerdown", outside)
-      document.removeEventListener("keydown", escape)
-    }
-  }, [])
+function AgentMenu({ name, dirty, switching, changing }: {
+  name: string; dirty: boolean; switching: boolean; changing(value: boolean): void
+}) {
+  const [open, setOpen] = useState(false)
   return (
-    <details className="chat-agent" ref={menu}>
-      <summary><span>{name}</span><ChevronDown size={16} aria-hidden="true" /></summary>
-      <AgentSwitcher dirty={dirty} confirmDiscard="Switch agents and discard the unsent message?" onPendingChange={changing} />
-    </details>
+    <PopoverTrigger isOpen={open} onOpenChange={next => { if (!switching) setOpen(next) }}>
+      <Button type="button" className="chat-agent" variant="ghost" aria-label={"Current agent: " + name}>
+        <span>{name}</span><ChevronDown size={16} aria-hidden="true" />
+      </Button>
+      <Popover className="chat-agent-menu" placement="bottom start" aria-label="Choose workspace and agent">
+        <AgentSwitcher dirty={dirty} confirmDiscard="Switch agents and discard the unsent message?" onPendingChange={changing} />
+      </Popover>
+    </PopoverTrigger>
   )
 }
 
@@ -114,7 +104,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
   const [initial] = useState(() => freshChat(props.agent))
   const choice = props.selection ?? initial
   const [titles, setTitles] = useState<Record<string, string>>({})
-  const [drawer, setDrawer] = useState(false)
+  const { isMobile, open, setOpenMobile } = useSidebar()
   const [switching, setSwitching] = useState(false)
   const [unsent, setUnsent] = useState(false)
   const busy = usePendingWorkRequests()
@@ -123,7 +113,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
   function select(next: Choice) {
     if (disabled) return
     if (choice.key !== next.key && unsent && !window.confirm("Discard this unsent message?")) return
-    setDrawer(false)
+    setOpenMobile(false)
     if (choice.key === next.key) return
     setUnsent(false)
     setAddress(next.key)
@@ -140,35 +130,38 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
   }, [choice.key])
   const create = () => select(freshChat(props.agent))
   return (
-    <div className="chat-layout" data-history={drawer}>
-      <aside aria-label="Conversation history" id="chat-history" inert={switching}>
-        <div className="chat-history-actions">
-          <Button type="button" isDisabled={disabled} onPress={create}><Plus size={17} aria-hidden="true" />New chat</Button>
-          <Button variant="ghost" type="button" aria-label="Refresh history" isDisabled={disabled} onPress={() => props.reload()}>
-            <RefreshCw size={16} aria-hidden="true" />
-          </Button>
-          <Button className="chat-mobile" variant="outline" aria-label="Close history" onPress={() => setDrawer(false)}>
-            <X size={16} aria-hidden="true" />
-          </Button>
-        </div>
-        <h2>Recent conversations</h2>
-        <HistoryList rows={chatHistory(rows, props.recovery.entries, props.agent)} selected={choice.key}
-          pending={props.recovery.entries} disabled={disabled} select={select} titles={titles} />
-        <div className="objective-entry">
-          <ObjectivePanel />
-          <a href="/workspace/">All conversations in Work →</a>
-        </div>
-      </aside>
+    <>
+      <Sidebar>
+        <nav aria-label="Conversation history" className="chat-list" inert={switching || (!isMobile && !open)}>
+          <SidebarHeader>
+            <div className="chat-history-actions">
+              <Button type="button" isDisabled={disabled} onPress={create}><Plus size={17} aria-hidden="true" />New chat</Button>
+              <Button variant="ghost" type="button" aria-label="Refresh history" isDisabled={disabled} onPress={() => props.reload()}>
+                <RefreshCw size={16} aria-hidden="true" />
+              </Button>
+            </div>
+            <Typography as="h2" variant="caption" className="mt-4 font-semibold">Recent conversations</Typography>
+          </SidebarHeader>
+          <SidebarContent>
+            <HistoryList rows={chatHistory(rows, props.recovery.entries, props.agent)} selected={choice.key}
+              pending={props.recovery.entries} disabled={disabled} select={select} titles={titles} />
+          </SidebarContent>
+          <SidebarFooter className="objective-entry">
+            <ObjectivePanel />
+            <LinkButton variant="link" href="/workspace/">All conversations in Work →</LinkButton>
+          </SidebarFooter>
+        </nav>
+      </Sidebar>
       <section className="chat-room" aria-label="Chat">
-        <div className="chat-toolbar">
-          <Button type="button" variant="ghost" className="chat-mobile" aria-controls="chat-history" aria-label="Open history"
-            onPress={() => setDrawer(true)}><History size={19} aria-hidden="true" /></Button>
-          <AgentMenu name={name} dirty={unsent} changing={setSwitching} />
-          <a href={conversationLink(choice.key)} target="_blank" rel="noopener noreferrer">Open in Work ↗</a>
-          <Button className="chat-mobile" variant="outline" aria-label="New chat" isDisabled={disabled} onPress={create}>
+        <Toolbar className="chat-toolbar" aria-label="Conversation" actions={<>
+          <LinkButton variant="link" href={conversationLink(choice.key)} target="_blank" rel="noopener noreferrer">Open in Work ↗</LinkButton>
+          {isMobile && <Button variant="outline" aria-label="New chat" isDisabled={disabled} onPress={create}>
             <Plus size={18} aria-hidden="true" />
-          </Button>
-        </div>
+          </Button>}
+        </>}>
+          <SidebarTrigger aria-label={isMobile ? "Open history" : "Toggle history"} aria-expanded={isMobile ? undefined : open} />
+          <AgentMenu name={name} dirty={unsent} switching={switching} changing={setSwitching} />
+        </Toolbar>
         {eligible ? <ChatThread key={choice.key} conversation={choice.key} fresh={choice.fresh} name={name}
           locked={switching} scope={props.recovery.scope} remember={remember} onDirty={setUnsent}
           submission={props.recovery.entries.find(entry => entry.conversation === choice.key)}
@@ -176,23 +169,29 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
           <p className="chat-muted">This conversation uses another channel. Open it in Work to continue.</p>
         )}
       </section>
-    </div>
+    </>
   )
 }
 
 export function ChatWorkspace(props: Props) {
   const session = useSession()
   if (session.status !== "signed-in") return null
-  if (!props.overview) return <p role="status">Loading conversations…</p>
+  if (!props.overview) return <p role="status"><Spinner aria-hidden="true" /> Loading conversations…</p>
   const { conversations } = props.overview
   if (props.foreign || conversations.kind === "error") return (
     <section className="chat-access">
       <h1>Chat</h1>
-      <p role="alert">{conversations.kind === "error" ? conversations.message : "This conversation belongs to another agent."}</p>
+      <Alert role="alert" variant="destructive"><AlertDescription>
+        {conversations.kind === "error" ? conversations.message : "This conversation belongs to another agent."}
+      </AlertDescription></Alert>
       <AgentSwitcher />
-      {props.foreign ? <a href="/chat/">Start a chat here</a>
+      {props.foreign ? <LinkButton href="/chat/">Start a chat here</LinkButton>
         : <Button isDisabled={props.blocked} onPress={() => props.reload()}>Reconnect</Button>}
     </section>
   )
-  return <ChatContent props={props} name={activeAgent(session.session)?.name || "Your agent"} rows={conversations.data} />
+  return (
+    <SidebarProvider className="chat-layout">
+      <ChatContent props={props} name={activeAgent(session.session)?.name || "Your agent"} rows={conversations.data} />
+    </SidebarProvider>
+  )
 }

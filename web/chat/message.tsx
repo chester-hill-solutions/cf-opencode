@@ -1,6 +1,6 @@
 import { Check, Copy } from "lucide-react"
 import { useState, type ReactNode } from "react"
-import { Button, CodeBlock } from "@aboiteau/ui"
+import { Button, CodeBlock, Typography } from "@aboiteau/ui"
 
 type Code = { kind: "code"; language: string; text: string }
 type Block = Code | { kind: "heading" | "paragraph" | "quote" | "ordered" | "bullets"; lines: string[] }
@@ -66,7 +66,7 @@ function CopyText({ text, label }: { text: string; label: string }) {
 function inline(text: string): ReactNode {
   return text.split(/(`[^`\n]{1,500}`|\*\*[^*\n]{1,500}\*\*)/g).map((part, index) => {
     if (index % 2 === 0) return part
-    return part.startsWith("`") ? <code key={index}>{part.slice(1, -1)}</code> : <strong key={index}>{part.slice(2, -2)}</strong>
+    return part.startsWith("`") ? <Typography as="code" variant="code" key={index}>{part.slice(1, -1)}</Typography> : <strong key={index}>{part.slice(2, -2)}</strong>
   })
 }
 
@@ -76,9 +76,9 @@ function BlockView({ block }: { block: Block }) {
     return diff ? <CodeBlock variant="diff" title="Suggested diff" code={block.text} /> :
       <CodeBlock language={block.language || "Code"} code={block.text} />
   }
-  if (block.kind === "heading") return <h3>{inline((block.lines[0] ?? "").replace(/^#+ /, ""))}</h3>
-  if (block.kind === "quote") return <blockquote>{inline(block.lines.map(line => line.slice(2)).join("\n"))}</blockquote>
-  if (block.kind === "paragraph") return <p>{inline(block.lines.join("\n"))}</p>
+  if (block.kind === "heading") return <Typography as="h3" variant="heading">{inline((block.lines[0] ?? "").replace(/^#+ /, ""))}</Typography>
+  if (block.kind === "quote") return <Typography as="blockquote" variant="quote">{inline(block.lines.map(line => line.slice(2)).join("\n"))}</Typography>
+  if (block.kind === "paragraph") return <Typography>{inline(block.lines.join("\n"))}</Typography>
   const List = block.kind === "ordered" ? "ol" : "ul"
   return <List>{block.lines.map((line, i) => <li key={i}>{inline(line.slice(line.indexOf(" ") + 1))}</li>)}</List>
 }
@@ -87,7 +87,7 @@ export function ChatMessage({ text, live = false }: { text: string; live?: boole
   const plain = text.length > 80_000 || text.split("\n", 1001).length > 1000
   return (
     <div className="chat-message">
-      {plain ? <p>{text}</p> : messageBlocks(text).map((block, i) => <BlockView key={i} block={block} />)}
+      {plain ? <Typography>{text}</Typography> : messageBlocks(text).map((block, i) => <BlockView key={i} block={block} />)}
       {!live && <CopyText text={text} label="Copy reply" />}
     </div>
   )
