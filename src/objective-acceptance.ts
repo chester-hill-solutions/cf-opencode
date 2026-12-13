@@ -1,5 +1,5 @@
 import { sha256Hex } from "./control-auth"
-import { assessObjectiveEvidence } from "./objective-evidence"
+import { assessObjectiveEvidence, type ObjectiveEvidenceOutput } from "./objective-evidence"
 import type { ObjectiveRecord } from "./objective-record"
 import { parseWorkspaceCheckIntent, workspaceCheckRequestSHA256, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt } from "./workspace-check"
 import { parseWorkspaceCheckExecution, type WorkspaceCheckExecution } from "./workspace-check-dispatch"
@@ -80,13 +80,15 @@ function freshness(current: Versions, pin: Pin, actual: Result, receipt: Workspa
     { id: "input", revision: JSON.stringify([version.objectiveRevision, version.inputSHA256]) },
   ]
   const output = (result: WorkspacePatchRevision) => ({ id: "result", revision: JSON.stringify([result.base, result.commit, result.tree]) })
-  return assessObjectiveEvidence({
+  const match = assessObjectiveEvidence({
     facts: [...inputs(current).map(input => ({ kind: "input" as const, ...input })), { kind: "output", ...output(actual) }],
     history: [{ id: "check", source: receipt.outcome === "passed" ? "verified" : "observed", output: output(checked), builtFrom: inputs(pin) }],
   }).outputs[0]
+  if (!match) throw new Error("objective_check_unobserved")
+  return match
 }
 
-function staleReason(match: ReturnType<typeof freshness>) {
+function staleReason(match: ObjectiveEvidenceOutput) {
   if (match.reason === "output_changed") return "result_changed"
   if (match.path[1] === "criteria") return "criteria_changed"
   return "input_changed"
@@ -151,7 +153,7 @@ export async function objectiveDecisionPacket(record: ObjectiveRecord, selection
     ? await inspect(current, selection).catch(() => unavailable("invalid_evidence"))
     : unavailable("result_unbound")
   const pending = record.current.unresolvedDecisions.length > 0
-  const requires = []
+  const requires: string[] = []
   if (pending) requires.push("Resolve the open planning decisions.")
   if (!evidence.result) requires.push("A verified Work result must be linked to this objective revision.")
   requires.push(evidence.status === "verified"
