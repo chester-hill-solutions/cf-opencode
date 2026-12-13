@@ -20,7 +20,8 @@ test("markup, tracking images and scripts in chat replies stay inert while code 
   expect(html).toContain("<h3>Results</h3>")
   expect(html).toContain("<strong>typed</strong>")
   expect(html).toContain("<code>responses</code>")
-  expect(html).toContain("<pre><code>&lt;script&gt;attack()&lt;/script&gt;</code></pre>")
+  expect(html).toContain('data-slot="code-block-viewport"')
+  expect(html).toContain("&lt;script&gt;attack()&lt;/script&gt;")
   expect(html).not.toMatch(/<(script|img|a)[ >]/)
   expect(html).toContain("Copy reply")
   expect(renderToStaticMarkup(createElement(ChatMessage, { text, live: true }))).not.toContain("Copy reply")
@@ -49,4 +50,17 @@ test("saving the goal is explicit and bounded, with a distinct recovery identity
   expect(result.order).toEqual({ goal })
   expect(workOrderPrompt(goal, result.order)).toBe(goal)
   expect(await workPromptFingerprint("previous", goal, marker)).not.toEqual(await workPromptFingerprint("previous", goal))
+})
+
+test("assistant patch fences use the kit diff view without conferring review evidence", () => {
+  for (const language of ["diff", "patch"]) {
+    const text = ["```" + language, "--- a/file", "+++ b/file", "@@ -1 +1 @@", "-before", "+<img src=x>", "```"].join("\n")
+    const html = renderToStaticMarkup(createElement(ChatMessage, { text, live: false }))
+    expect(html).toContain('data-variant="diff"')
+    expect(html).toContain("Suggested diff")
+    expect(html).toContain('data-change="added"')
+    expect(html).toContain('data-change="removed"')
+    expect(html).toContain("+&lt;img src=x&gt;")
+    expect(html).not.toContain("<img")
+  }
 })

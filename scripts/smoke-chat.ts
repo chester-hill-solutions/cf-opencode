@@ -11,8 +11,9 @@ const agents = [
 ] as const
 const prompt = "How can I make the queue easier to test?"
 const code = "await queue.drain()"
+const suggestion = ["--- a/queue.ts", "+++ b/queue.ts", "@@ -1 +1 @@", "-await delay(30)", "+await queue.drain()"].join("\n")
 const answer = ["## Check the result", "Use **one queue** per test.", "", "```ts", code, "```",
-  "- Assert the order", "- Verify retries", "", "<img src=x>"].join("\n")
+  "- Assert the order", "- Verify retries", "", "```diff", suggestion, "```", "", "<img src=x>"].join("\n")
 const nextPrompt = "Can you run those checks?"
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
 
@@ -142,19 +143,22 @@ async function recover(page: Page, state: State) {
   assert.equal(state.replay, 0)
   await message.fill(prompt)
   await button(page, "Retry request").click()
-  await page.locator(".chat-code").waitFor()
+  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
   assert.equal(state.writes, 1)
   assert.equal(state.replay, 1)
   assert.equal(new URL(page.url()).searchParams.get("conversation"), state.key)
   await page.reload()
   await page.locator(".chat-user").getByText(prompt).waitFor()
-  await page.locator(".chat-code").waitFor()
+  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
   assert.equal(await page.locator(".chat-message img").count(), 0)
   assert.equal(await page.locator(".chat-message strong").innerText(), "one queue")
   await check(page, "thread")
-  await button(page, "Copy code").click()
-  await page.getByText("Copied", { exact: true }).waitFor()
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), code)
+  for (const [variant, expected] of [["code", code], ["diff", suggestion]] as const) {
+    const block = page.locator(`[data-slot="code-block"][data-variant="${variant}"]`)
+    await block.getByRole("button", { name: "Copy code" }).click()
+    await block.getByRole("button", { name: "Copied" }).waitFor()
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected)
+  }
   assert(!await page.evaluate(text => JSON.stringify([sessionStorage, localStorage]).includes(text), prompt))
   state.outage = true
   await page.reload()
@@ -162,7 +166,7 @@ async function recover(page: Page, state: State) {
   await check(page, "error")
   state.outage = false
   await button(page, "Reconnect").click()
-  await page.locator(".chat-code").waitFor()
+  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
 }
 
 async function follow(page: Page, state: State) {
@@ -191,7 +195,7 @@ async function follow(page: Page, state: State) {
   if (await button(page, "Open history").isVisible()) await button(page, "Open history").click()
   await check(page, "history")
   await page.locator(".chat-history button").first().click()
-  await page.locator(".chat-code").waitFor()
+  await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
   await page.locator(".chat-agent summary").click()
   await check(page, "agents")
   await page.getByLabel("Choose agent", { exact: true }).selectOption("group/default")
