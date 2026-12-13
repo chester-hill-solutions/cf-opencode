@@ -11,8 +11,8 @@ Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
-Begin with [one agent](#single-agent-acceptance) and test whether a user can
-[resume the same objective](#objective-continuity) from another client. The
+Prioritize [one durable Objective](#product-work-order) for [one agent](#single-agent-acceptance).
+Prove that another client can [resume and verify it](#objective-continuity). The
 [hybrid follow-up](#hybrid-qualification-review) covers when that same agent
 needs native compute. See the [delegated work review](#delegated-work-review)
 for the December 12 proposal, [four qualification baselines](#qualification-baselines) and
@@ -1297,7 +1297,7 @@ or changes that migrate retained user state.
 <a id="delegated-work-review"></a>
 **Delegated work review · 12 December 2026**
 
-**Decision.** Keep the [current order](#product-work-order) and the
+**Decision.** Follow the [current order](#product-work-order) and the
 [gate ledger](#current-gate-ledger). The integrated competitive and engineering
 review supplies a candidate test for the existing contract. Can a small
 engineering team delegate work, close its client and recover independently
@@ -1355,7 +1355,7 @@ checkout exclusion, parallel scheduler or automatic publication.
 <a id="objective-continuity"></a>
 **Objective continuity · 12 December goal document.** The operator should
 be able to leave and later verify what happened, what it cost and which
-result was accepted. This candidate test for WP-01, WP-08 and WP-12
+result was accepted. This required test for WP-01, WP-08 and WP-12
 uses [the existing owners](#integrated-review-map) and adds no release gate.
 
 1. Give one agent a task with versioned intent, limits and acceptance
@@ -1378,9 +1378,8 @@ uses [the existing owners](#integrated-review-map) and adds no release gate.
    percentages or permission to publish.
 4. Verify continuity without the model's working context. The execution
    record retains approvals, effects and settlement. The objective retains
-   intent, relevant messages and evidence. Institutional records preserve
-   governed sources, policy and decision history. When a decision changes,
-   retain its provenance and the record that superseded it. A dormant
+   intent, relevant messages and evidence. Defer institutional memory.
+   When a decision changes, retain its provenance and the record that superseded it. A dormant
    agent needs no running job. Restoring history cannot restore authority
    or opt the user into coordination.
 
@@ -1643,8 +1642,42 @@ composite-workspace checks.
 [December 3 assessment](evidence/code-assessment-2026-12-03.md).
 
 <a id="product-work-order"></a>
+**Delivery order · user direction, 12 December 2026.** This order supersedes
+the sequence in the packet register below. Keep the original packet labels
+for tracing dependencies, ownership and existing evidence.
 
-| Order | Work packet and existing owner | Deliverable and dependency | Exit evidence |
+1. **Make the Objective durable.** Give it a stable address and version its
+   intent, constraints, spend ceiling, decisions and acceptance criteria.
+   A session or harness can be replaced without replacing the Objective.
+   Prove [cross-client recovery](#objective-continuity) with one agent.
+2. **Require independent acceptance.** Check the actual result against each
+   criterion on the reviewed input and result revisions. A model can submit
+   work. Only an independent check or authorized independent reviewer can
+   accept it. A changed revision requires fresh evidence. Retain failed,
+   blocked, unverified and stale attempts and their costs.
+3. **Close [G0, G1 and G1-C](#current-gate-ledger) with evidence.** Demonstrate
+   reliable completion and recovery, isolation and revocation, then public
+   Work and external client conformance on the same lifecycle and ledger.
+   A browser handoff alone cannot establish independent client operation.
+   All three gates remain open.
+4. **Activate durable principals on scoped triggers.** Keep identity, policy
+   and history while idle. Recheck authorization and limits on each wake.
+   No agent requires an always-running container. Make light execution the
+   default only for profiles that pass [hybrid qualification](#hybrid-qualification-review)
+   and release review. Retain native execution for work that requires it.
+
+**First proof.** Save and reopen a revision in Work after a restart. A CLI
+link can locate it. Next bind the reviewed revision to its original turn,
+creator and agent. Inspect approvals, effects, holds and settlement without
+replaying work. Verify a direct external read with explicit scoped consent,
+including denial after revocation. For Slack, require personal binding and
+current channel access. Keep private details out of public threads.
+
+Defer new coordination and institutional features. Keep existing collaboration
+strictly [opt-in](#single-agent-acceptance). Work on individual packets below
+when needed for these priorities or existing safety and recovery commitments.
+
+| Packet label | Work packet and existing owner | Deliverable and dependency | Exit evidence |
 |---|---|---|---|
 | **Now 1** | **Continue Slack work after granting workspace access — E27, R1-4b/c, R1-7, R2-9.8; connector + runtime maintainers** | Accept an ordinary Slack request about a named workspace. Ask for access in the originating thread as needed, collect the key in the browser, verify it and continue the same turn. Add delegated sign-in for operations that require a user session. | Following credential submission and eviction, the verified key wakes exactly one continuation on the original turn and OpenCode session. Reproduce consistently in the full Workers suite and verify the hosted restart scenario when qualified. [Slack workspace access](#slack-workspace-access). |
 | **Now 2** | **Align permission behavior — E19/E20 / R1-7a/7, R1-4b/c, #142; security + caller maintainers** | Repair workspace secret-file shell guardrails and expose the existing scoped decisions in Work. Preserve the deny floor, server-owned grants and current public routes. | Installed-parser/evaluator regressions plus rendered/browser and Worker conformance; exact expected choices, protected-file denial, ownership, expiry, audited use and reconnect. G1 stays open. |
@@ -2651,8 +2684,12 @@ be able to complete work in every supported profile.
    native demand and bursts in [Q4](#qualification-baselines) and measure
    waiting and starvation across tenants. Fewer occupied slots alone
    cannot establish savings.
-5. Product and Platform record which profiles merit further qualification,
-   narrowing or deferral. Keep missing costs, insufficient samples and
+5. Apply the [frozen thresholds](../bench/hybrid/acceptance.json). Require
+   at least 90% accepted and at most five percentage points below all-native.
+   Require at least 20% lower cost or fewer interventions per accepted task,
+   with at most 10% regression in the other metric and in median time to first
+   useful output. Count failed attempts and retries. Any hard violation fails
+   the candidate. Keep missing costs, insufficient samples and
    unequal arms inconclusive. A favorable result leaves PORT-G, G0, G1 and
    G1-C in force. Release, live spend and external pilots still need approval.
 
@@ -5244,6 +5281,11 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (priority update)** — [sequence delivery](#product-work-order)
+  around one durable Objective, independent acceptance and evidence for
+  G0, G1 and G1-C. Defer coordination and institutional expansion. Keep
+  light-first routing conditional on the existing comparison and release gates.
 
 - **2026-12-12 (goal document)** — added [cross-client acceptance](#objective-continuity)
   and whole-objective cost reporting to the existing review. The sequence,
