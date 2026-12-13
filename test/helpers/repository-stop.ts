@@ -52,7 +52,7 @@ export function registerBoundStops(environment: () => Env, login: () => Promise<
 
   it.each([true, false])("seals in-flight private broker work and recovers known=%s after restart", async known => {
     try {
-      const { stop, call, restart, readTurn, host, stub, current } = await prepare(environment(), await login())
+      const { stop, call, restart, readTurn, host, stub, current, client, view, path } = await prepare(environment(), await login())
       vi.mocked(fetch).mockImplementationOnce(async () => {
         expect((await stop()).status).toBe(202)
         if (!known) throw new Error("Provider acknowledgement lost")
@@ -79,6 +79,12 @@ export function registerBoundStops(environment: () => Env, login: () => Promise<
         expect((await readStopObservation(ctx.storage, store))?.settled).toBe(known ? true : null)
       })
       await restart()
+      const status = await client.call(view, path.slice(0, -"/cancel".length))
+      expect(status.status).toBe(200)
+      expect(await status.json()).toMatchObject({ turn: {
+        id: current.turnID, cancellation: { requested: true, observedStop: false, settled: known },
+        accounting: { state: known ? "settled" : "unknown" },
+      } })
       expect((await readTurn())?.cancellation).toMatchObject({ requested: true, observedStop: false, settled: known })
       expect((await call("different request")).status).toBe(403)
       expect(fetch).toHaveBeenCalledTimes(1)

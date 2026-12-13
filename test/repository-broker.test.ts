@@ -1,6 +1,8 @@
+import { publicTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
 import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
-import { cancelTurn } from "../src/conversation/turn-replies"
+import { WORK_RUN_TRANSFER_SOURCE_PATH } from "../src/work-run-transfer"
+import { cancelTurn, passiveReadRoute, turnStatusReceipt } from "../src/conversation/turn-replies"
 import { afterEach, beforeAll, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { repositoryFixture, secret } from "./helpers/repository-fixture"
@@ -125,7 +127,7 @@ it("serializes duplicate submissions and closes the last-check revocation window
   }))
 
 it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings reconciliation (unknown=%s)", unknown =>
-  exercise(async ({ host, start }) => {
+  exercise(async ({ host, start, stub, current }) => {
     const { call, confirm } = await start()
     await confirm()
     vi.mocked(fetch).mockRejectedValueOnce(new Error(secret))
@@ -134,6 +136,16 @@ it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings
     const pending = await recoverRepositoryCall(host)
     if (!pending?.hold) throw new Error("expected hold")
     expect(pending.phase).toBe("uncertain")
+    const closure = () => runInDurableObject(stub(), async (_, ctx) => {
+      const turn = await new ConversationStore(ctx.storage).getTurn(current.turnID)
+      return turn && publicTurn(turn)
+    })
+    await runInDurableObject(stub(), async (_, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      await store.markTurnStopRequested(current.turnID)
+      await store.settleTurnRecord(current.turnID, true)
+    })
+    expect(await closure()).toMatchObject({ accounting: { state: "unknown" }, cancellation: { settled: false } })
     const { reservationID, conversationID, date } = pending.hold
     const sessionID = reservationID
     const route = "https://settings/usage/reconciliation"
@@ -152,6 +164,9 @@ it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings
     }
     expect((await settings.fetch(route, { method: "POST", body: JSON.stringify(proposal) })).ok).toBe(true)
     expect(await recoverRepositoryCall(host)).toMatchObject({ phase: "reconciled", receiptID: proposal.receiptID })
+    expect(await closure()).toMatchObject({
+      accounting: { state: unknown ? "unknown" : "settled" }, cancellation: { settled: true, observedStop: false },
+    })
     expect(await repositorySpend(host)).toMatchObject({
       ledgerConfirmed: true, knownUSD: unknown ? 0 : 0.01, costUSD: unknown ? null : 0.01, overEnvelope: unknown ? null : false,
       attempts: [{ receiptID: proposal.receiptID }],
@@ -264,4 +279,32 @@ it.each([true, false])("rolls back a failed deferred stop but retains an ambiguo
     expect((await readSession(host)).stop).toBe(warm ? "requested" : undefined)
     expect((await call()).status).toBe(warm ? 403 : 200)
     expect(fetch).toHaveBeenCalledTimes(warm ? 0 : 1)
+  }))
+
+it("rejects a grant for a different checkout of the same branch", () =>
+  exercise(async ({ current, prepare }) => {
+    current.repository.bindingID = crypto.randomUUID()
+    await expect(prepare()).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("keeps missing provider usage visible on an otherwise completed turn and refuses transfer", () =>
+  exercise(async ({ stub, current, start }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    vi.mocked(fetch).mockRejectedValueOnce(new Error("unknown usage"))
+    expect((await call()).status).toBe(502)
+    const id = current.turnID
+    await runInDurableObject(stub(), async (_, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      await store.settleTurnRecord(id, false)
+      const status = await turnStatusReceipt(store, id)
+      expect(await status.json()).toMatchObject({ turn: {
+        state: "completed", accounting: { state: "unknown" }, cancellation: { requested: false },
+      } })
+      const unused = async () => { throw new Error("unexpected action") }
+      const result = await passiveReadRoute(new Request("https://conversation" + WORK_RUN_TRANSFER_SOURCE_PATH + id),
+        store, { cancel: unused, questions: unused, answer: unused })
+      expect(await result?.json()).toEqual({ error: "transfer_source_not_settled" })
+    })
   }))

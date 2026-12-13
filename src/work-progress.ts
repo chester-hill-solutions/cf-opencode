@@ -58,7 +58,7 @@ function finishedMilestone(turn: TurnRecord, stopped: boolean): Milestone | unde
   if (!isTerminalTurn(turn.state) && turn.state !== "unknown") return undefined
   const observedAt = turn.finishedAt ?? null
   if (turn.state !== "cancelled" || !turn.cancellation?.settled) return { kind: turn.state, observedAt }
-  if (stopped) return { kind: "stop_settled", observedAt }
+  if (stopped) return { kind: turn.repositoryUsageUnknown ? "stop_confirmed" : "stop_settled", observedAt }
   return { kind: turn.startedAt === undefined ? "removed_from_queue" : "cancelled", observedAt }
 }
 
