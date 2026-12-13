@@ -42,6 +42,8 @@ jobs:
       - run: bun install --cwd runtime/opencode --frozen-lockfile
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      - name: Verify portable package boundaries and offline assets
+        run: bun --no-env-file --no-install scripts/portability/check.ts --install
       - name: Run the local CI gate
         env:
           QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}

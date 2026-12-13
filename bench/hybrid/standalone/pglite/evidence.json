@@ -1,0 +1,265 @@
+{
+  "version": 1,
+  "verdict": "Durability unproven. Keep budgets and approvals on the current store.",
+  "eligible": false,
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "kernel": "6.18.64",
+    "bun": "1.4.5",
+    "pglite": "0.6.3",
+    "filesystem": "overlay",
+    "vfs": "NodeFS",
+    "relaxedDurability": false,
+    "mountOptions": [
+      "rw",
+      "relatime"
+    ]
+  },
+  "cases": [
+    {
+      "id": "default/before-commit",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "off",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [],
+        "observed": []
+      }
+    },
+    {
+      "id": "default/after-ack",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "off",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "default/next-open",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "off",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "default/sync",
+      "status": "PASS",
+      "detail": "Trace captured database opens and a separate positive fsync control.",
+      "next": "Inspect persistence separately.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "off",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "controlSync": 1,
+        "dbOpens": 2124,
+        "dbSync": 0,
+        "dbSyncOpens": 0,
+        "msync": 0,
+        "sync": 0,
+        "syncfs": 0
+      }
+    },
+    {
+      "id": "fsync-on/before-commit",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "on",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [],
+        "observed": []
+      }
+    },
+    {
+      "id": "fsync-on/after-ack",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "on",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "fsync-on/next-open",
+      "status": "PASS",
+      "detail": "Restart matched the parent acknowledgement ledger.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "on",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "signal": "SIGKILL",
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "fsync-on/sync",
+      "status": "PASS",
+      "detail": "Trace captured database opens and a separate positive fsync control.",
+      "next": "Inspect persistence separately.",
+      "evidence": {
+        "postgres": "19.0",
+        "fsync": "on",
+        "full_page_writes": "on",
+        "synchronous_commit": "on",
+        "controlSync": 1,
+        "dbOpens": 2130,
+        "dbSync": 0,
+        "dbSyncOpens": 0,
+        "msync": 0,
+        "sync": 0,
+        "syncfs": 0
+      }
+    },
+    {
+      "id": "injected-enospc",
+      "status": "PASS",
+      "detail": "A synthetic NodeFS write failure rejected the second transaction and preserved the first.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "injected": true,
+        "rejected": true,
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "timedOut": false,
+        "signal": null
+      }
+    },
+    {
+      "id": "injected-wal-enospc",
+      "status": "BLOCKED",
+      "detail": "No completion within 5 seconds of the injected write failure. Only the first pair survived SIGKILL.",
+      "next": "Keep the current spending authority. Inspect the original request before retrying.",
+      "evidence": {
+        "injected": true,
+        "rejected": false,
+        "acknowledged": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "observed": [
+          {
+            "receipt": "receipt-1",
+            "wake": "wake-1"
+          }
+        ],
+        "timedOut": true,
+        "signal": "SIGKILL"
+      }
+    },
+    {
+      "id": "corrupt-directory",
+      "status": "PASS",
+      "detail": "Opening a truncated pg_control was rejected.",
+      "next": "Isolate the directory and recover from a verified backup.",
+      "evidence": {}
+    },
+    {
+      "id": "persistence",
+      "status": "BLOCKED",
+      "detail": "Neither configuration showed a database sync, even with CHECKPOINT and close.",
+      "next": "Verify file and directory ordering and propagation of write errors.",
+      "evidence": {}
+    },
+    {
+      "id": "disk-full",
+      "status": "BLOCKED",
+      "detail": "Real disk exhaustion untested.",
+      "next": "Repeat on a bounded disposable volume isolated from the host.",
+      "evidence": {}
+    },
+    {
+      "id": "power-loss",
+      "status": "BLOCKED",
+      "detail": "Process interruption cannot establish machine-loss safety.",
+      "next": "Reset a disposable VM and compare recovered pairs to acknowledgements logged outside that VM.",
+      "evidence": {}
+    }
+  ]
+}
