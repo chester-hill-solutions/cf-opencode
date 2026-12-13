@@ -84,12 +84,13 @@ export function qualifyImages(commit: string, run: Run) {
   run(["bash", "scripts/smoke-container.sh", "--existing-image", candidate.id], {
     CONTROL_TOKEN: randomBytes(32).toString("hex"),
   })
+  run(["bash", "scripts/smoke-turn-loss.sh", candidate.id])
   const transition = (from: string, to: string) => run(["bash", "scripts/smoke-evented-runtime.sh"], {
     SOURCE_EVENTED: "1", LEGACY_IMAGE: from, EVENTED_IMAGE: to,
   })
   transition(current.id, candidate.id)
   transition(candidate.id, current.id)
-  return { ...proposal, revision, current, candidate, platform: "linux/amd64", coldRestore: true, upgrade: true, rollback: true }
+  return { ...proposal, revision, current, candidate, platform: "linux/amd64", coldRestore: true, midTurnRestore: true, upgrade: true, rollback: true }
 }
 
 function execute(command: string[], env: Record<string, string> = {}) {
