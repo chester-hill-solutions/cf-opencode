@@ -11,7 +11,8 @@ Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
-Begin with [one agent](#single-agent-acceptance). The
+Begin with [one agent](#single-agent-acceptance) and test whether a user can
+[resume the same objective](#objective-continuity) from another client. The
 [hybrid follow-up](#hybrid-qualification-review) covers when that same agent
 needs native compute. See the [delegated work review](#delegated-work-review)
 for the December 12 proposal, [four qualification baselines](#qualification-baselines) and
@@ -1351,7 +1352,40 @@ before acceptance. Keep one authoritative workspace per assignment, one
 lifecycle and one accounting owner. No universal task graph, inferred
 checkout exclusion, parallel scheduler or automatic publication.
 
-**Source checkpoint.** This review uses the [brief baseline at 167dc34, #377](https://github.com/chester-hill-solutions/cf-opencode/tree/167dc34ff69aa09aef0677ca150150a8f5d2e8e0)
+<a id="objective-continuity"></a>
+**Objective continuity · 12 December goal document.** The operator should
+be able to leave and later verify what happened, what it cost and which
+result was accepted. This candidate test for WP-01, WP-08 and WP-12
+uses [the existing owners](#integrated-review-map) and adds no release gate.
+
+1. Give one agent a task with versioned intent, limits and acceptance
+   criteria. Close the initiating client while a decision is pending.
+   Replace the runtime, then reopen the same objective from another
+   qualified client. Recheck identity, workspace, agent and grants before
+   live reads or actions. Deny revoked access. For an authorized user,
+   recover the pending request under the original turn and usage owner
+   without resubmission or duplicate effects.
+2. In Work, lead with the decision or blocker, its consequence and the next
+   authorized action. Require the run owner's authorization to answer from
+   another client. Confirm again if scope, target or reviewed content changed.
+   Reconcile unconfirmed sends before retry. Show resource use, known spend,
+   unsettled holds and missing costs separately.
+3. Link each acceptance criterion to the exact result, check and input
+   revisions. Distinguish stale or missing proof from failed checks. Keep
+   the session, diff and receipts available for inspection. Show when
+   offline evidence was verified. Keep receipts read-only and omit
+   credentials, authorizing links and raw requests. Never infer progress
+   percentages or permission to publish.
+4. Verify continuity without the model's working context. The execution
+   record retains approvals, effects and settlement. The objective retains
+   intent, relevant messages and evidence. Institutional records preserve
+   governed sources, policy and decision history. When a decision changes,
+   retain its provenance and the record that superseded it. A dormant
+   agent needs no running job. Restoring history cannot restore authority
+   or opt the user into coordination.
+
+**Source checkpoint.** The goal review covers merged source through [#388](https://github.com/chester-hill-solutions/cf-opencode/pull/388).
+The earlier review uses the [brief baseline at 167dc34, #377](https://github.com/chester-hill-solutions/cf-opencode/tree/167dc34ff69aa09aef0677ca150150a8f5d2e8e0)
 and updates the [#344 mapping](https://github.com/chester-hill-solutions/cf-opencode/pull/344).
 The earlier rehearsal baseline was [c556841](https://github.com/chester-hill-solutions/cf-opencode/tree/c556841f720f84403ecb6800ca1612221448d04d). The [December 12 serving
 receipt](evidence/production-readiness-2026-12-12.md#serving-deployment)
@@ -1370,7 +1404,7 @@ result and reviewer. Keep proposals and missing evidence explicit.
 | #364 and #371 add the [local CLI and MCP adapter](../integrations/harness/objective-client.md). #366 adds [read-only receipt inspection](../web/objective/panel.tsx). | Reuse its private grant and retained receipts. Recovery by two processes on one trusted machine does not qualify independent hosted clients or general orchestration. |
 | #365 and #368 add a [private repository broker rehearsal](provider-channel.md#private-repository-rehearsal). | The host adapter and synthetic tests establish no public isolated repository mode. A repository process can spend its scoped grant. Native interception, credential isolation and real billing remain open. |
 | #372–377 cover [component reuse](design/component-audit.md), Chat, exact Review and publication eligibility. | Preserve revision-bound checks and patch download. Legacy global GitHub onboarding cannot provision the agent vault for Work. A scoped connection flow needs server authorization. No hosted publication is approved. |
-| #380 adds [browser approval fences](../test/browser-questions.test.ts) for the active turn, request and workspace role. | Track [Chat controls in #381](https://github.com/chester-hill-solutions/cf-opencode/pull/381) separately from independent public-API qualification. No channel can confer approval authority by itself. |
+| #380 and #381 add [browser approval fences](../test/browser-questions.test.ts) and [in-chat decisions](../web/chat/questions.tsx). #385–387 add [workspace permissions](../src/workspace-authorization.ts), account recovery and [scoped pricing](../src/request-pricing.ts). | Recheck access after interruption. Account recovery cannot establish objective recovery or approval authority. Provider rates alone cannot establish total cost. Independent public-API qualification remains open. |
 | [#332 recovery drill](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49028039736) at `d404401` checked synthetic Stow identity, files, S3 data and metadata across Linux hosts after both restarts. Source builds preserved session events in both directions with `166432da`. Separate Worker fixtures retained the runtime through interrupted approval and usage settlement. | Repeat on the exact Worker and both proposed images, including optional components, before rollout. A killed sandbox with a paid request in flight remains unproved. [Recovery procedure](runbook.md#rehearse-recovery-on-a-different-host). |
 | [#335 private agent broker](provider-channel.md#isolated-private-agent-runs) merged at `45f5170`. Its opt-in path requires a fresh repository-free run, a fixed model and native interception. | Keep it off pending native qualification. It cannot isolate the repository workers below. Ordinary Work and Slack retain their credential exposure. Keep the one-operator, trusted-repository boundary. |
 | [Configuration](../wrangler.jsonc) at Git blob `18f240fa` pins base and evented to `sha256:86d9b9d79f00fcd5537900ddf6af86020681e9b01f080662a8afe240c027cfd9`. [#362](evidence/image-recovery-2026-12-12.md) checked source builds. Registry bytes, deployed configuration and serving identities remain unverified. #342 closed unmerged. [#343](https://github.com/chester-hill-solutions/cf-opencode/pull/343) was an earlier candidate. Automated image PRs can supersede one another. | Recheck the latest candidate and serving versions independently. Keep [pinned starts](runbook.md#prepare-and-recover-a-branch-in-work) disabled until both images qualify, old warm instances drain and a fresh checkout passes. Never silently follow a moving base. |
@@ -4883,6 +4917,14 @@ acceptance rate, time to first accepted result and review effort alongside it.
 Record provider spend in USD, billing uncertainty, total currency and conversion.
 Include queue wait, repeated calls and task-level variation in the results.
 
+For [objective continuity](#objective-continuity), divide total attributable
+cost by the number of independently accepted objectives. Count each once.
+Include light and native work, failed attempts, recovery and operator
+effort across clients. Deduplicate shared receipts. Report acceptance,
+time to first useful output, lost work, native occupancy, fairness and
+unresolved outcomes alongside cost. Preserve the separate
+[hybrid per-task comparison](#hybrid-qualification-review).
+
 - Compare native OpenCode with supervised execution, isolated work with
   relevant context then dependency checks, self-report with independent
   checks, warm with cold recovery, and existing with proposed cache or
@@ -5202,6 +5244,10 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (goal document)** — added [cross-client acceptance](#objective-continuity)
+  and whole-objective cost reporting to the existing review. The sequence,
+  single-agent default, release gates and approvals remain unchanged.
 
 - **2026-12-12 (hybrid follow-up and user direction)** — defined the
   [complete one-agent path](#single-agent-acceptance) and made coordination
