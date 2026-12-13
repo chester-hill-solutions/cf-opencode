@@ -1,3 +1,4 @@
+import { objectiveRoute } from "./objective-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
 import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
@@ -157,6 +158,15 @@ function scopedAction({ request, env, url, actor, workspace, operation }: {
     return can(workspace, "automations.manage") ? agentAutomations(env, url, agent) : denied()
   }
   if (url.pathname.startsWith("/api/agent/")) return settingsAction(request, env, actor, workspace)
+  return workAction(request, env, url, { actor, workspace })
+}
+
+function workAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: AuthorizedWorkspace }) {
+  const { agent, agentScope } = workspace
+  if (url.pathname.startsWith("/api/objectives/")) {
+    if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
+    return objectiveRoute(request, env, agent, actor.userID)
+  }
   return authorizedWork(request, url, actor, workspace)
 }
 

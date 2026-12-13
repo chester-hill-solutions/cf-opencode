@@ -1,3 +1,4 @@
+import { objectiveStore } from "./objective-route"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
@@ -66,11 +67,10 @@ const OAUTH_STATE_TTL_MS = 10 * 60_000
 /** How long a conversation's container lease lasts without a heartbeat. */
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
-const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
+const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore]])
 /** Days of per-day counters, alerts and usage ledger entries to keep. */
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
-/** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
   async readSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string) {
     return new WorkspaceCredentialVault(this.env, this.ctx).read(owner, workspace)

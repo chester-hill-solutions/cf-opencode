@@ -1,3 +1,4 @@
+import { registerObjectiveTests } from "./helpers/objective-record"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
 import { registerGithubTests } from "./helpers/agent-github"
@@ -164,6 +165,7 @@ async function branchClient() {
 
 registerMiddlewareTests(authEnv, boundSession)
 registerGithubTests(authEnv, boundSession)
+registerObjectiveTests(authEnv, boundSession, signIn)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {
     const a = await branchClient()
