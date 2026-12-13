@@ -83,12 +83,13 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     return true
   }
 
-  function reconcile(resolved?: string) {
+  function reconcile(reset?: string, outcome?: AnswerOutcome) {
     answering.current = false
     read.current?.abort()
-    if (resolved !== undefined) removed.current.add(resolved)
+    // A stale choice can still have a live request with a narrower set of options.
+    if (outcome === "answered" && reset !== undefined) removed.current.add(reset)
     setList((current) => ({
-      items: current.items.filter(({ id }) => id !== resolved),
+      items: current.items.filter(({ id }) => id !== reset),
       error: "",
       checking: true,
     }))
@@ -102,7 +103,7 @@ const resultNotice: Record<AnswerOutcome, string> = {
   answered: "Answer sent.",
   edit: "",
   forbidden: "You’re not authorized to answer this request. Review access in Work.",
-  stale: "The previous request is no longer pending.",
+  stale: "This request changed or is no longer pending.",
   unconfirmed: "The answer could not be confirmed. Review current requests before trying again.",
 }
 
@@ -163,7 +164,7 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
 
   function applyOutcome(id: string, outcome: AnswerOutcome, decision?: PermissionDecision) {
     if (!heading.current) return
-    reconcile(outcome === "unconfirmed" || outcome === "edit" ? undefined : id)
+    reconcile(outcome === "unconfirmed" || outcome === "edit" ? undefined : id, outcome)
     notified.current = true
     onNotice(decision ? decisionNotice[decision] : resultNotice[outcome])
     onRefresh()

@@ -25,8 +25,7 @@ function requests(step: number) {
     { ...shell, id: "foreign", prompt: "Another turn", turnID: "first" },
   ]
   if (step === 1) return [{ ...shell, id: "stale", options: ["once", "always", "reject"], save: ["bun test *"] }]
-  if (step === 2) return [{ ...shell, id: "deny", options: ["once", "allow_repository_inspection", "reject"],
-    action: "repository_inspection", prompt: "repository_inspection: src/queue.ts" }]
+  if (step === 2) return [{ ...shell, id: "stale" }]
   if (step === 3) return [{ turnID: "second", id: "format", kind: "question", prompt: "Which format?", options: ["format"],
     fields: [{ key: "format", type: "string", title: "Output format", required: true }] }]
   return []
@@ -90,11 +89,11 @@ function fixture() {
       return route.fulfill({ status: 204 })
     },
     "POST questions/stale": route => {
-      assert.equal(state.answers++, 1)
-      assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "always" })
-      return route.fulfill({ status: 409, json: { error: "not_pending" } })
-    },
-    "POST questions/deny": route => {
+      if (state.answers === 1) {
+        state.answers++
+        assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "always" })
+        return route.fulfill({ status: 409, json: { error: "stale" } })
+      }
       assert.equal(state.answers++, 2)
       assert.deepEqual(route.request().postDataJSON(), { turnID: "second", decision: "reject", message: "Use the fixture" })
       return route.fulfill({ status: 204 })
@@ -336,8 +335,9 @@ async function approvals(page: Page, state: State) {
   await send.scrollIntoViewIfNeeded()
   await check(page, "project-scope")
   await send.press("Enter")
-  await page.getByText("The previous request is no longer pending.").waitFor()
-  await radio("Allow repository inspection").waitFor()
+  await page.getByText("This request changed or is no longer pending.").waitFor()
+  await radio("Allow once").waitFor()
+  assert.equal(await radio("Always allow").count(), 0)
   assert.equal(await page.getByRole("radio", { checked: true }).count(), 0)
   await radio("Reject").check()
   const note = page.getByLabel("Reason for the agent (optional)")
