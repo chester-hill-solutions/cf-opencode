@@ -531,3 +531,129 @@ it.each(["unknown", "completed"] as const)("remembers whether a %s delivery can 
     expect(renewed.runID).not.toBe(first.runID)
   } finally { clock.mockRestore() }
 })
+
+type ProfileResponse = { workspace: { profileID: string; revision: number } }
+
+function workspace(action: string, method = "GET", body?: object) {
+  return SELF.fetch(url.replace(/automation$/, action), { method, body: JSON.stringify(body), headers: credentials })
+}
+
+function bindRepository() {
+  return workspace("repository", "PUT", {
+    repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/example",
+  })
+}
+
+function discardRequest(profile: ProfileResponse["workspace"]) {
+  return { requestID: crypto.randomUUID(), expectedProfileID: profile.profileID, expectedRevision: profile.revision }
+}
+
+async function prepareDiscard() {
+  const { workspace: initial } = await (await workspace("profile")).json<ProfileResponse>()
+  const profile = await workspace("profile", "PUT", { expectedProfileID: initial.profileID,
+    expectedRevision: initial.revision, retention: "disposable", name: null })
+  expect(profile.status).toBe(200)
+  return discardRequest((await profile.json<ProfileResponse>()).workspace)
+}
+
+function hookRecords() {
+  return withStorage(storage => storage.list({ prefix: "hook-" }))
+}
+
+async function filteredDelivery(issued: Created) {
+  const first = await (await send(issued, "filtered", filteredBody)).json<Acknowledgement>()
+  expect(first).toMatchObject({ status: "skipped", replayed: false })
+  return first
+}
+
+it.each(["unused", "filtered", "removed"])("allows fresh binding after discard of a workspace with a %s hook", async kind => {
+  const issued = await create()
+  if (kind !== "unused") await filteredDelivery(issued)
+  if (kind === "removed") {
+    expect((await api("DELETE", fence)).status).toBe(200)
+    expect(await withStorage(storage => storage.get("conversationAutomation"))).toBeUndefined()
+  }
+  expect((await hookRecords()).size).toBe(kind === "unused" ? 0 : 3)
+  const body = await prepareDiscard()
+  const discard = await workspace("discard", "POST", body)
+  expect(discard.status).toBe(200)
+  const { workspace: successor } = await discard.json<ProfileResponse>()
+  expect(successor.profileID).not.toBe(body.expectedProfileID)
+  expect((await send(issued)).status).toBe(403)
+  expect((await hookRecords()).size).toBe(0)
+  const fresh = await bindRepository()
+  expect(fresh.status).toBe(201)
+  const binding = await fresh.json()
+  expect(await (await workspace("discard", "POST", body)).json()).toMatchObject({ workspace: successor, discard: { status: "complete" } })
+  expect(await (await workspace("repository")).json()).toEqual(binding)
+})
+
+it("preserves live webhook retry protection when a persistent workspace refuses discard", async () => {
+  const issued = await create()
+  const first = await filteredDelivery(issued)
+  const current = await (await workspace("profile")).json<ProfileResponse>()
+  expect((await workspace("discard", "POST", discardRequest(current.workspace))).status).toBe(409)
+  expect(await (await send(issued, "filtered", filteredBody)).json()).toEqual({ ...first, replayed: true })
+  expect((await send(issued, "filtered", changedBody)).status).toBe(409)
+  expect((await status()).runs).toHaveLength(1)
+})
+
+async function seedOlderDeliveries(storage: DurableObjectStorage) {
+  // One real delivery plus 128 historical rows in each index requires two batches per prefix.
+  const rule = crypto.randomUUID()
+  const at = Date.now() - 60_000
+  const receipts: Record<string, object> = {}, expiry: Record<string, string> = {}
+  for (let index = 0; index < 128; index++) {
+    const runID = crypto.randomUUID()
+    const receipt = "hook-receipt:" + rule + ":" + index.toString(16).padStart(64, "0")
+    receipts[receipt] = { at, runID, status: "skipped", digest: "a".repeat(64) }
+    expiry["hook-expiry:" + String(at + week).padStart(15, "0") + ":" + runID] = receipt
+  }
+  await storage.put(receipts)
+  await storage.put(expiry)
+}
+
+it("rolls back all delivery batches on interrupted discard and resumes the frozen request", async () => {
+  const issued = await create()
+  await filteredDelivery(issued)
+  const body = await prepareDiscard()
+  await withStorage(seedOlderDeliveries)
+  const before = await hookRecords()
+  expect(before.size).toBe(259)
+  await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
+    const automation = Reflect.get(instance, "automations")
+    const options = Reflect.get(automation, "options") as { cancel(): Promise<void> }
+    // Cancellation is the last step inside the automation cleanup transaction.
+    vi.spyOn(options, "cancel").mockRejectedValueOnce(new Error("synthetic cancellation failure"))
+  })
+  expect((await workspace("discard", "POST", body)).status).toBe(503)
+  expect(await hookRecords()).toEqual(before)
+  expect(await withStorage(async storage => await storage.get("conversationAutomation") !== undefined)).toBe(true)
+  expect(await (await workspace("discard?requestID=" + body.requestID)).json()).toMatchObject({ discard: { ...body, status: "pending" } })
+  expect(await (await workspace("profile")).json()).toMatchObject({ workspace: { status: "discarding" } })
+  expect((await send(issued)).status).toBe(403)
+  const refused = await bindRepository()
+  expect(refused.status).toBe(409)
+  expect(await refused.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
+  expect((await workspace("discard", "POST", body)).status).toBe(200)
+  expect((await hookRecords()).size).toBe(0)
+  expect((await bindRepository()).status).toBe(201)
+})
+
+it.each(["reset", "delete"])("%s retires hook records but unrelated lookalikes still block rebinding", async action => {
+  const issued = await create()
+  await filteredDelivery(issued)
+  const unrelated = { "hook-rate-other": 1, "hook-expiry-other": 2, "hook-receipt-other": 3 }
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+    await storage.put(unrelated)
+    const cleanup = await instance.fetch(new Request("https://conversation/" + action, {
+      method: action === "reset" ? "POST" : "DELETE",
+    }))
+    expect(cleanup.status).toBe(200)
+  })
+  expect((await send(issued)).status).toBe(403)
+  expect(Object.fromEntries(await hookRecords())).toEqual(unrelated)
+  expect((await bindRepository()).status).toBe(409)
+  await withStorage(storage => storage.delete(Object.keys(unrelated)))
+  expect((await bindRepository()).status).toBe(201)
+})

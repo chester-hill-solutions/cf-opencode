@@ -2,7 +2,7 @@ import {
   archiveManual, bounded, clearManualHistory, liveReceipts, manualReceipt, ManualHistoryUnavailable,
   publicRun, RECEIPT_LIMIT, rememberManualScope, scopeDigest, type ManualReceipt,
 } from "./automation-receipts"
-import { processWebhook, isWebhookRoute } from "./webhook-delivery"
+import { clearWebhookHistory, processWebhook, isWebhookRoute } from "./webhook-delivery"
 export { verifiedAutomationScope } from "./webhook-delivery"
 import type { SavedHook } from "./webhook-settings"
 import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
@@ -320,6 +320,7 @@ export class ConversationAutomations {
         await txn.put(REMOVED_RULE, true)
       } else {
         await clearManualHistory(txn)
+        await clearWebhookHistory(txn)
         await txn.delete(REMOVED_RULE)
       }
       await txn.delete(STORAGE_KEY)

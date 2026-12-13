@@ -39,6 +39,20 @@ interface Context {
   bounded(txn: DurableObjectTransaction, runs: RunReceipt[], scope: AutomationScope): Promise<RunReceipt[]>
 }
 
+async function clearBatches(txn: DurableObjectTransaction, prefix: typeof receiptPrefix | typeof logPrefix): Promise<void> {
+  const limit = 128
+  const rows = await txn.list({ prefix, limit })
+  if (rows.size) await txn.delete([...rows.keys()])
+  if (rows.size === limit) return clearBatches(txn, prefix)
+}
+
+// Only a workspace reset retires delivery history across every rule generation.
+export async function clearWebhookHistory(txn: DurableObjectTransaction) {
+  await clearBatches(txn, receiptPrefix)
+  await clearBatches(txn, logPrefix)
+  await txn.delete(rateKey)
+}
+
 async function rateLimited(txn: DurableObjectTransaction, now: number) {
   const recent = (await txn.get<number[]>(rateKey) ?? []).filter(at => at > now - 60_000)
   if (recent.length >= 30) return true
