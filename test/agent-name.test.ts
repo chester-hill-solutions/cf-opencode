@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest"
 // @ts-expect-error Worker test harness loads the production SQL as text.
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { normalizeAgentName } from "../src/agent-name"
+import { workspaceFeatures } from "../src/workspace-features"
 import { agentNameRoute } from "../src/agent-name-route"
 import { ProviderFixture } from "./helpers/agent-providers"
 import { providerRevisionHeader, liveModelHeader } from "../src/agent-provider-route"
@@ -24,7 +25,7 @@ const suggestion = () => send("POST", {}, home, "/suggest")
 
 function send(method = "GET", body?: object, target = home, suffix = "") {
   const request = new Request("https://local.test/api/agent/name" + suffix, { method, body: JSON.stringify(body) })
-  return agentNameRoute(request, env, actor, target)
+  return agentNameRoute(request, env, actor, { agent: target, features: workspaceFeatures(env, target.tenantID) })
 }
 
 async function connect() {

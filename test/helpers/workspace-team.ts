@@ -1,4 +1,6 @@
 import { expect } from "vitest"
+import { PINNED_STARTS_HEADER } from "../../src/agent-preferences"
+import { agentSettingsName } from "../../src/vault"
 import { browser } from "./agent-switch"
 import type { Env } from "../../src/env"
 import type { WorkspaceTeam } from "../../src/workspace-team"
@@ -22,6 +24,18 @@ function questionProbe(env: Env, guest: Actor, owner: Actor) {
   const target = encodeURIComponent(conversationKey(owner.target, "work-questions"))
   const invited = browser(context, guest.user)
   return (view: Awaited<ReturnType<typeof invited.read>>) => invited.call(view, `/api/conversations/${target}/questions`)
+}
+
+async function verifySelectedPolicy(env: Env, owner: Actor, guest: Actor, view: Parameters<ReturnType<typeof browser>["call"]>[0]) {
+  const flags = { [owner.target.tenantID]: { pinnedStarts: true, nameSuggestions: true } }
+  const selected = browser({ ...env, WORKSPACE_FEATURE_FLAGS: JSON.stringify(flags) }, guest.user)
+  const settings = env.SETTINGS.getByName(agentSettingsName(owner.target))
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 4 }) })
+  const preferences = await selected.call(view, "/api/agent/preferences")
+  expect(preferences.status).toBe(200)
+  expect(preferences.headers.get(PINNED_STARTS_HEADER)).toBe("1")
+  expect(await (await selected.call(view, "/api/usage?include=pricing")).json()).toMatchObject({ budgetUSD: 4, pricing: { plan: null } })
+  expect((await selected.call(view, "/api/agent/name/suggest", {})).status).toBe(403)
 }
 
 export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
@@ -57,6 +71,13 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   const probe = questionProbe(env, guest, owner)
   expect(await (await probe(shared)).json()).toEqual({ access: "work" })
   expect((await invitee.call(shared, "/api/conversations")).ok).toBe(true)
+  const key = encodeURIComponent(conversationKey(owner.target, "work-questions"))
+  for (const path of ["/api/agent/integrations", "/api/agent/models", "/api/agent/automations",
+    "/api/conversations/" + key + "/workspace/automation", "/api/conversations/" + key + "//workspace/automation"]) {
+    expect((await invitee.call(shared, path)).status).toBe(403)
+  }
+  expect((await invitee.call(shared, "/api/agent/slack-access", {}, "PUT")).status).toBe(403)
+  expect((await invitee.call(shared, "/api/agent/integrations/openai/connect/key", { key: "synthetic" })).status).toBe(403)
   expect((await invitee.call(shared, "/api/agent/preferences")).status).toBe(403)
   expect((await invitee.call(shared, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(shared, send, issue)).status).toBe(403)
@@ -69,7 +90,10 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(shared, select, owner.target)).status).toBe(200)
   const admin = await invitee.read()
   expect(await (await probe(admin)).json()).toEqual({ access: "manager" })
-  expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(200)
+  await verifySelectedPolicy(env, owner, guest, admin)
+  expect((await invitee.call(admin, "/api/agent/name")).status).toBe(200)
+  expect((await invitee.call(admin, "/api/agent/name", {}, "PUT")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/conversations/" + key + "/workspace/automation/webhook")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/provider-keys", {
     expectedRevision: "initial", mode: "agent", dailyRequests: 1, expiresDays: 1, name: "Shared",
@@ -80,6 +104,8 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(admin, send, { ...adminInvite, role: "member" })).status).toBe(200)
   expect((await manage()).ok).toBe(true)
   expect((await probe(admin)).status).toBe(403)
+  expect((await invitee.call(admin, "/api/models")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/usage?include=pricing")).status).toBe(403)
   expect((await directory()).invitations).toHaveLength(0)
   expect((await invitee.call(admin, "/api/conversations")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(403)

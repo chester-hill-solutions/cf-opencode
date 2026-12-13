@@ -1,4 +1,4 @@
-import type { TeamRole } from "./workspace-team"
+import type { DelegatedRole, TeamRole } from "./workspace-team"
 
 // Eligibility within an already verified selection. A role cannot select a
 // tenant, identify an actor, or substitute for an operation-specific grant.
@@ -26,4 +26,9 @@ export function workspacePermissions(role: TeamRole | undefined): readonly Works
 
 export function hasWorkspacePermission(role: TeamRole | undefined, permission: WorkspacePermission): boolean {
   return workspacePermissions(role).includes(permission)
+}
+
+export function canDelegate(role: TeamRole | undefined, target: unknown): target is DelegatedRole {
+  if (target === "admin") return hasWorkspacePermission(role, "admins.manage")
+  return target === "member" && hasWorkspacePermission(role, "members.manage")
 }
