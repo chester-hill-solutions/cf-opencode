@@ -176,8 +176,28 @@ it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings
     expect(fetch).toHaveBeenCalledTimes(1)
   }))
 
+async function closedWorkStatus(stub: Awaited<ReturnType<typeof repositoryFixture>>["stub"], id: string) {
+  return runInDurableObject(stub(), async (_, ctx) => {
+    const store = new ConversationStore(ctx.storage)
+    await store.markTurnStopRequested(id)
+    await store.settleTurnRecord(id, true)
+    return (await turnStatusReceipt(store, id)).json()
+  })
+}
+
+it("keeps a pending admission distinct from a billable send during Work closure", () =>
+  exercise(async ({ host, start, stub, current }) => {
+    await (await start()).confirm()
+    await update(host, saved => saved.calls.push({ id: crypto.randomUUID(), digest: "c".repeat(64), phase: "reserving" }))
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: { cancellation: { settled: false } } })
+    expect(await repositorySpend(host)).toMatchObject({ costUSD: 0, ledgerConfirmed: false })
+    await recoverRepositoryCall(host)
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: { cancellation: { settled: true } } })
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
 it.each(["usage", "release"])("recovers a lost %s acknowledgement without repeating inference", stage =>
-  exercise(async ({ host, start }) => {
+  exercise(async ({ host, start, stub, current }) => {
     await (await start()).confirm()
     const session = await readSession(host)
     const hold = await beginCall(host, "c".repeat(64), session)
@@ -194,8 +214,14 @@ it.each(["usage", "release"])("recovers a lost %s acknowledgement without repeat
       expect((await settings.fetch("https://settings/usage", { method: "POST", body: JSON.stringify(data) })).ok).toBe(true)
     }
     expect(await repositorySpend(host)).toMatchObject({ ledgerConfirmed: false, unconfirmedReservationUSD: 0.266, costUSD: 0.01 })
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: {
+      cancellation: { settled: false }, accounting: { state: "unknown" },
+    } })
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: {
+      cancellation: { settled: true }, accounting: { state: "settled" },
+    } })
     expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.01 })
     expect(fetch).not.toHaveBeenCalled()
   }))
