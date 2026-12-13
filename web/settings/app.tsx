@@ -4,6 +4,7 @@ import { activeAgent } from "../shared/agent-scope"
 import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { YourAccess } from "./team-access"
 import { WorkspaceTeamPanel } from "./workspace-team"
+import { GithubPanel } from "./github-panel"
 import { OpenAIChannel } from "./openai-channel"
 import { SlackAccess } from "./slack-access"
 import { AgentName } from "./agent-name"
@@ -32,6 +33,7 @@ const sections = [
   { id: "repository", number: "06", accent: "pink", title: "Repository defaults" },
   { id: "permissions", number: "07", accent: "ultramarine", title: "Limits & rules" },
   { id: "channels", number: "08", accent: "vermilion", title: "Channels" },
+  { id: "github", number: "09", accent: "ultramarine", title: "GitHub connection" },
 ] as const
 
 function SectionLinks() {
@@ -165,7 +167,8 @@ function ManagedPreferences({ email }: { email: string }) {
   const [teamDirty, setTeamDirty] = useState(false)
   const [slackDirty, setSlackDirty] = useState(false)
   const [keyDirty, setKeyDirty] = useState(false)
-  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty)
+  const [githubDirty, setGithubDirty] = useState(false)
+  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty || githubDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
       <div className="page-heading"><h1>Settings</h1></div>
@@ -174,7 +177,7 @@ function ManagedPreferences({ email }: { email: string }) {
     </main>
   )
   return <Editor state={state} email={email} setNameDirty={setNameDirty} setScheduleDirty={setScheduleDirty}
-    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} />
+    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} setGithubDirty={setGithubDirty} />
 }
 
 function editFlags(state: SettingsState, switching: boolean, provider: boolean) {
@@ -186,8 +189,13 @@ function useChannelKeyAccess() {
   return state.status === "signed-in" && hasWorkspacePermission(activeAgent(state.session)?.role, "provider-keys.manage")
 }
 
-function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty }: {
+function savedRepository(state: SettingsState) {
+  return state.saved?.workspaceRepo || ""
+}
+
+function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty, setGithubDirty }: {
   state: SettingsState; email: string
+  setGithubDirty(value: boolean): void
   setKeyDirty(value: boolean): void
   setTeamDirty(value: boolean): void; setSlackDirty(value: boolean): void
   setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
@@ -251,6 +259,9 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
           <Section section={sections[7]} description="Use Work in your browser with no other channels connected.">
             {canManageKeys && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />
+          </Section>
+          <Section section={sections[8]}>
+            <GithubPanel disabled={inactive} onDirtyChange={setGithubDirty} repository={savedRepository(state)} />
           </Section>
         </main>
       </div>

@@ -11,6 +11,7 @@ export interface PublicationAttempt {
 }
 
 interface PublicationStatus {
+  missingGithub?: boolean
   blockReason: string | null
   selection: WorkspaceRevisionSelection | null
   pending: PublicationAttempt | null
@@ -56,6 +57,7 @@ export async function readPublicationStatus(token: string, key: string, controll
   const signal = AbortSignal.any([controller, AbortSignal.timeout(35_000)])
   const { selection, pending, publication, evidence, blocked } = record(await api<unknown>(token, publicationPath(key), { signal }))
   return {
+    ...(blocked === "GITHUB_CREDENTIAL_UNAVAILABLE" ? { missingGithub: true } : {}),
     blockReason: blocked === undefined ? null : publicationBlockReason(blocked),
     selection: selection === null ? null : parseWorkspaceRevision(selection),
     pending: pending === null ? null : parseAttempt(pending),

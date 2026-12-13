@@ -1,5 +1,6 @@
 import { applyMigration } from "./helpers/tenancy-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
+import { registerGithubTests } from "./helpers/agent-github"
 import { registerMiddlewareTests } from "./helpers/request-middleware"
 import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
@@ -98,18 +99,10 @@ async function signUp(email: string): Promise<SignedIn> {
   // tests sessions, binding and CSRF, so the address is marked verified
   // directly; the verification flow has its own file (auth-signup.test.ts).
   await d1().prepare('UPDATE "user" SET email_verified = 1 WHERE id = ?1').bind(created.response.user.id).run()
-  const result = (await auth.api.signInEmail({
-    body: { email, password: PASSWORD },
-    returnHeaders: true,
-  })) as unknown as { headers: Headers; response: { user: { id: string } } }
-  const cookie = cookieHeader(result.headers)
-  const session = await auth.api.getSession({ headers: new Headers({ cookie }) })
-  if (!session?.session.id) throw new Error("sign-up produced no session")
-  return { email, userID: result.response.user.id, sessionID: session.session.id, cookie, headers: result.headers }
+  return signIn(email, auth)
 }
 
-async function signIn(email: string): Promise<SignedIn> {
-  const auth = createAuth(authEnv())
+async function signIn(email: string, auth = createAuth(authEnv())): Promise<SignedIn> {
   const result = (await auth.api.signInEmail({
     body: { email, password: PASSWORD },
     returnHeaders: true,
@@ -170,6 +163,7 @@ async function branchClient() {
 }
 
 registerMiddlewareTests(authEnv, boundSession)
+registerGithubTests(authEnv, boundSession)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {
     const a = await branchClient()

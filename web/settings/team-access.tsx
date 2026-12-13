@@ -19,6 +19,10 @@ const actions: Record<WorkspacePermission, [typeof groups[number], ...string[]]>
   "agent.rename": ["Agents", "rename agents"],
   "provider-keys.manage": ["Agents", "manage OpenAI-compatible channel keys"],
   "webhooks.manage": ["Agents", "manage webhooks"],
+  "github.read": ["Agents", "see GitHub status"],
+  "github.inspect": ["Agents", "check repository access"],
+  "github.manage": ["Agents", "connect or replace GitHub"],
+  "github.disconnect": ["Agents", "disconnect GitHub"],
 }
 
 const list = new Intl.ListFormat("en", { style: "long", type: "conjunction" })

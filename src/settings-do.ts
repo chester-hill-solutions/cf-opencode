@@ -8,6 +8,8 @@ import { automationSources, pruneRecentConversations } from "./automation-index"
 import { conversationRegistry } from "./conversation-registry"
 import { providerStoreRoute } from "./agent-provider-store"
 import { agentNameQuota } from "./agent-name-suggestion"
+import { githubBrokerPrefix } from "./agent-github"
+import { githubBroker } from "./agent-github-broker"
 import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
@@ -88,13 +90,11 @@ export class Settings extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    if (this.ctx.id.name?.startsWith(githubBrokerPrefix)) return githubBroker(request, this.ctx, this.env)
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
-    if (new URL(request.url).pathname === "/credentials/use" && request.method === "POST") {
-      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx))
-      this.tail = run.then(() => undefined, () => undefined)
-      return run
-    }
-    const run = this.tail.then(() => providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
+    const run = this.tail.then(() => new URL(request.url).pathname === "/credentials/use" && request.method === "POST"
+      ? credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
+      : providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }

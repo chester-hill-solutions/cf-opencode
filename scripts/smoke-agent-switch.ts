@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type BrowserContext, type Page, type Route } from "playwright"
 
+import { githubFixture, githubJourney } from "./smoke-agent-github"
 import { management, managementFixture } from "./smoke-agent-management"
 
 const origin = "https://agent-switch.invalid"
@@ -49,6 +50,7 @@ function fixture() {
   const { routes: managementRoutes, checks } = managementFixture(() => state.active)
   const routes: Record<string, (route: Route) => Promise<void>> = {
     ...managementRoutes,
+    ...githubFixture(),
     "POST /api/session/agent": activate,
     "GET /api/agent/preferences": preferences,
     "GET /api/agent/models": route => route.fulfill({ json: { models: [
@@ -205,11 +207,13 @@ try {
     try {
       const page = await switching(context, state)
       await management(page, checks, () => { personal.role = "owner" })
+      await githubJourney(page, check)
       personal.role = "admin"
       await page.reload()
       await button(page, "Manage automations").click()
       await page.getByText("New daily task").waitFor()
       assert.equal(await button(page, "Webhook").count(), 0)
+      assert.equal(await button(page, "View GitHub connection").count(), 0)
       delete personal.role
       await page.reload()
       await verify(page, personal)

@@ -22,3 +22,18 @@ and the SHA-256 below is the exact identity of what is vendored here.
 
 `app-origin` and `telemetry` are here because `auth` and `auth-d1` depend on
 them; none of the four is on the public npm registry.
+
+## Agent GitHub connection packages
+
+These three archives come from the clean CHS monorepo source at
+[1529a1e310a6b0c93b9e8ea3cadf94007dbcda62](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/1529a1e310a6b0c93b9e8ea3cadf94007dbcda62)
+on 2026-12-12. The Vault dependency on encoding uses the same local package
+as the application. The catalog contains the fixed GitHub identity and
+repository metadata checks. The Vault core binds encrypted credential use
+to a resource, operation, actor, workspace, revision and expiry.
+
+| File | Package | Version | SHA-256 |
+|---|---|---|---|
+| `chester-hill-solutions-credential-catalog-0.4.0.tgz` | `@chester-hill-solutions/credential-catalog` | 0.4.0 | `4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962` |
+| `chester-hill-solutions-encoding-0.1.0.tgz` | `@chester-hill-solutions/encoding` | 0.1.0 | `fe3ad98286923f2e26167ead18020c3a962fa4872cef26285bff00a24e35b90c` |
+| `chester-hill-solutions-vault-0.9.0.tgz` | `@chester-hill-solutions/vault` | 0.9.0 | `17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928` |

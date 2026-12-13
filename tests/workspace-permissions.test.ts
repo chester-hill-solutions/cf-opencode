@@ -16,6 +16,10 @@ const actions: Record<WorkspacePermission, readonly TeamRole[]> = {
   "agent.rename": ["owner"],
   "provider-keys.manage": ["owner"],
   "webhooks.manage": ["owner"],
+  "github.read": ["owner"],
+  "github.inspect": ["owner"],
+  "github.manage": ["owner"],
+  "github.disconnect": ["owner"],
 }
 
 describe("workspace role eligibility", () => {
