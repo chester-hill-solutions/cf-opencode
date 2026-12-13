@@ -246,7 +246,7 @@ async function storeBlob(api, data) {
   try {
     await api.put(key, data, { ifNoneMatch: "*", contentType: "application/octet-stream" })
   } catch (error) {
-    if (!api.precondition?.(error)) throw error
+    if (!isPrecondition(api, error)) throw error
     const existing = await api.get(key)
     if (!(existing.data instanceof Uint8Array) || !equal(existing.data, data) || await digest(existing.data) !== hash) {
       fail("immutable blob key contains different bytes")

@@ -12,6 +12,15 @@ sh bench/hybrid/run-local.sh storage
 
 Each profile installs its locked dependencies in a fresh temporary directory, binds loopback and writes a JSON receipt there. The script prints the directory and result. Allow enough space for the temporary package installation. The native storage profile needs a platform binary supplied by Stow 0.4.4. The recorded host was macOS arm64 with Node 26.3.1, Bun 1.4.4, Wrangler 4.169.0 and workerd 1.20261127.1. The workers have local fixture bindings and fixed inputs. Use them only with the local runner.
 
+Run `bunx vitest run test/hybrid-file-recovery.test.ts` to check recovery
+between two separate file tool calls in one operation. The first edit
+commits. The second loses contact either before the write or after commit,
+and immediate inspection fails. After Durable Object eviction the test
+reads both receipts. It expects the first edit to stay committed and the
+second to remain unknown until Stow can prove publication. Neither edit
+is sent again. This checks the tool boundary. Resuming a complete program
+or a pending approval needs separate qualification.
+
 For a local test of the native writer across Durable Object evictions, run
 `bunx vitest run test/hybrid-native-recovery.test.ts`. It uses the Worker
 coordinator and grants, Stow workspace operations over emulated R2, and the

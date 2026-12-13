@@ -1,7 +1,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
-import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision, type WorkspaceObjectAPI } from "../runtime/stow/workspace.mjs"
+import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
 import { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import { NATIVE_CHECK_WRITE_SCOPE } from "../src/conversation/requests"
@@ -9,6 +9,7 @@ import { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
 import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { ConversationStore } from "../src/state"
+import { workspaceObjects } from "./helpers/hybrid-object-store"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import { newTurn, turnDigest } from "../src/turns"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
@@ -21,25 +22,9 @@ const machine = { schemaVersion: 1, profile: "offline-qemu-arm64-v1", accelerato
   imageID: "sha256:" + "2".repeat(64), identityHash: "2".repeat(64) }
 const measured = { state: "measured", starts: 1, activeMs: 1000, costUSD: null }
 
-function objects(prefix: string): WorkspaceObjectAPI {
-  return {
-    async get(key) {
-      const object = await env.CHECKPOINTS.get(prefix + key)
-      if (!object) throw Object.assign(new Error("Missing workspace object"), { status: 404 })
-      return { data: new Uint8Array(await object.arrayBuffer()), etag: object.etag }
-    },
-    async put(key, value, { ifNoneMatch, ifMatch }) {
-      if (!ifNoneMatch && !ifMatch) throw new Error("Unconditional workspace write")
-      const onlyIf = ifNoneMatch ? { etagDoesNotMatch: ifNoneMatch } : { etagMatches: ifMatch }
-      const saved = await env.CHECKPOINTS.put(prefix + key, new Uint8Array(value), { onlyIf })
-      if (!saved) throw Object.assign(new Error("Workspace precondition failed"), { status: 412 })
-    },
-  }
-}
-
 async function workspace() {
   const conversationID = crypto.randomUUID()
-  const api = objects(`hybrid-test/${conversationID}/`)
+  const api = workspaceObjects(`hybrid-test/${conversationID}/`)
   const revisionID = crypto.randomUUID(), inputRevision = crypto.randomUUID()
   const imported = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, repository: "https://github.com/example/hybrid",
     baseBranch: "main", workingBranch: "work/hybrid", bindingID: crypto.randomUUID(), status: "bound", baseCommit: "a".repeat(40) })
