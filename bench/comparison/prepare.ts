@@ -4,12 +4,13 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fixtureFiles, referenceFiles, type FixtureID } from "./fixtures"
+import { checkPublicTests, prepareOracle, qualifyTask } from "./qualification"
 import { protocol, tasks } from "./protocol"
 import { QUALIFICATION_ARTIFACT } from "../../scripts/native-storage-qualification/artifact"
 
 export const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 export const fixtureDigest = (id: FixtureID) => digest(JSON.stringify(fixtureFiles[id]))
-const frozenInputs=["fixtures.ts","protocol.ts","oracle.ts","prepare.ts","results.ts","cli.ts","live.ts","operator-credential.ts","baseline/preflight.ts","baseline/local-smoke.ts","baseline/wrangler.local.json","baseline/worker.ts","baseline/linux.ts","baseline/provider.ts","baseline/journal.ts","baseline/task-model.ts","baseline/task-plugin.ts","baseline/task-request.ts","baseline/task-workspace.ts","baseline/task-worker.ts","baseline/task-runtime.ts","baseline/task-probe.ts","baseline/evaluator.ts","baseline/native-qualification.ts","baseline/native-checks.ts","baseline/aboiteau-arm.ts","baseline/smoke-provider.ts","baseline/smoke-contract.ts","baseline/smoke-scope.ts","baseline/package.json","baseline/bun.lock","baseline/wrangler.template.jsonc","../../src/control-auth.ts","../../src/conversation.ts","../../src/conversation/event-stream.ts"]
+const frozenInputs=["fixtures.ts","protocol.ts","oracle.ts","qualification.ts","mutations.json","prepare.ts","results.ts","cli.ts","live.ts","operator-credential.ts","baseline/preflight.ts","baseline/local-smoke.ts","baseline/wrangler.local.json","baseline/worker.ts","baseline/linux.ts","baseline/provider.ts","baseline/journal.ts","baseline/task-model.ts","baseline/task-plugin.ts","baseline/task-request.ts","baseline/task-workspace.ts","baseline/task-worker.ts","baseline/task-runtime.ts","baseline/task-probe.ts","baseline/evaluator.ts","baseline/native-qualification.ts","baseline/native-checks.ts","baseline/aboiteau-arm.ts","baseline/smoke-provider.ts","baseline/smoke-contract.ts","baseline/smoke-scope.ts","baseline/package.json","baseline/bun.lock","baseline/wrangler.template.jsonc","../../src/control-auth.ts","../../src/conversation.ts","../../src/conversation/event-stream.ts"]
 export const protocolDigest = () => digest(JSON.stringify({protocol,nativeArtifact:QUALIFICATION_ARTIFACT,sources:Object.fromEntries(frozenInputs.map(path=>[path,digest(readFileSync(resolve(import.meta.dir,path),"utf8"))]))}))
 
 async function command(argv: string[], cwd: string): Promise<{ code: number; output: string }> {
@@ -28,22 +29,20 @@ export async function materialize(id: FixtureID, destination: string): Promise<s
   return (await command(["git","rev-parse","HEAD"],destination)).output.trim()
 }
 
-export async function selfcheck() {
+export async function selfcheck(requirePreflight = false) {
   const root=await mkdtemp(join(tmpdir(),"aboiteau-r0-23-"))
-  const observed: Array<{taskID:string;baseRejected:boolean;referencePassed:boolean}>=[]
+  const observed = []
   const commits: Record<string,string>={}
   try {
+    await prepareOracle(root, requirePreflight)
     for(const id of ["ledger","queue"] as const) {
       const baseline=join(root,id,"base"), reference=join(root,id,"reference")
       commits[id]=await materialize(id,baseline); const second=await materialize(id,reference)
       if(second!==commits[id]) throw new Error("fixture Git commits are not reproducible")
       for(const [path,content] of Object.entries(referenceFiles[id])) await writeFile(join(reference,path),content)
-      for(const directory of [baseline,reference]) {const result=await command([process.execPath,"test"],directory);if(result.code!==0) throw new Error("public fixture regressions failed: "+result.output)}
+      await Promise.all([checkPublicTests(baseline, id + " base"), checkPublicTests(reference, id + " reference")])
       for(const task of tasks.filter(task=>task.repo===id)) {
-        const base=await command([process.execPath,resolve(import.meta.dir,"oracle.ts"),task.id,baseline],root)
-        const repaired=await command([process.execPath,resolve(import.meta.dir,"oracle.ts"),task.id,reference],root)
-        if(base.code===0 || repaired.code!==0) throw new Error(task.id+" oracle discrimination failed: "+JSON.stringify({base,repaired}))
-        observed.push({taskID:task.id,baseRejected:true,referencePassed:true})
+        observed.push(await qualifyTask(task, root, baseline, reference))
       }
     }
     return {schemaVersion:1,kind:"local-oracle-selfcheck",protocolSHA256:protocolDigest(),platform:process.platform,arch:process.arch,bun:Bun.version,fixtureCommits:commits,fixtureSHA256:{ledger:fixtureDigest("ledger"),queue:fixtureDigest("queue")},observed,providerCalls:0,modelEffectiveness:"unmeasured"}
