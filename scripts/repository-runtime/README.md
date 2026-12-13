@@ -13,8 +13,7 @@ A disposable OpenCode home and checkout are created for every case.
 
 OpenCode sends actual model request bodies through a private loopback bridge.
 The bridge checks the temporary grant and relays each body to the private
-repository broker at its expected host. Only the upstream model is scripted.
-It reports 100 input tokens and 20 output tokens per known response.
+repository broker at its expected host. The synthetic upstream model reports 100 input tokens and 20 output tokens per known response.
 The test observes the actual file and cold session log for one read and one
 patch. On interruption it kills OpenCode while the last request is outstanding.
 It reopens the same session without submitting another prompt, aborts the local
@@ -27,7 +26,7 @@ against its stored slot and the local Settings ledger.
 | Cancel before final send | 2 | 0.00004 | 0 | No third inference |
 | Cancel with final send in flight | 3 | 0.00006 | 0 | Charge settles, output withheld |
 | Drop usage acknowledgement | 3 | 0.00006 | 0 | Replay settles the known charge once |
-| Lose provider response | 3 | 0.00004 | 0.266 | Total remains unknown |
+| Lose provider response | 3 | 0.00004 | 0.266 | Broker and failed Work receipt both show unknown cost |
 
 The trusted fixture supplies the Work admission, checkout, container labels
 and startup acknowledgements. It invokes the cancellation controller with

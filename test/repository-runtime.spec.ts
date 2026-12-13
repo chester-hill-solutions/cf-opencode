@@ -7,6 +7,7 @@ import { boot, budget, db, grant, prepareTenant, secret } from "./helpers/reposi
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
+import { turnStatusReceipt } from "../src/conversation/turn-replies"
 import { ConversationStore } from "../src/state"
 import { Settings } from "../src/settings-do"
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
@@ -158,6 +159,14 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
         turnID: granted.current.turnID, objectiveID: granted.current.intent.objectiveID,
       })
       await verifySettlement(host, mode)
+      if (mode === "unknown") {
+        // Ordinary Work failure can close while the last inference is still unpriced.
+        const store = new ConversationStore(ctx.storage)
+        await store.settleTurnRecord(granted.current.turnID, true)
+        await store.patch({ phase: "idle" })
+        const status = await turnStatusReceipt(store, granted.current.turnID)
+        expect(await status.json()).toMatchObject({ turn: { state: "failed", accounting: { state: "unknown" } } })
+      }
       expect((await repositoryBrokerRequest(host, request(replay.token, replay.body))).status).toBe(403)
       expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     })
