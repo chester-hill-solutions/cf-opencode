@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { outputTokenLimit } from "./pricing"
 import { channelModel, providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
 import {
   agentPrompt, chatChoice, chatMessages, chatTools, completeHistory, responseChoice,
@@ -6,7 +7,7 @@ import {
 } from "./protocol-messages"
 export { serializeProviderReply } from "./protocol-replies"
 
-const outputLimit = z.number().int().min(1).max(4096)
+const outputLimit = z.number().int().min(1).max(outputTokenLimit)
 const shared = {
   model: z.string().min(1).max(256),
   stream: z.boolean().default(false),
@@ -75,7 +76,7 @@ function forModel(request: Request, messages: Chat["messages"]) {
   const { tools, choice, format, limit } = settings
   const upstream = {
     model: channelModel, reasoning_effort: "none", service_tier: "default", stream: false, store: false,
-    n: 1, max_completion_tokens: limit ?? 4096, messages,
+    n: 1, max_completion_tokens: limit ?? outputTokenLimit, messages,
     ...(format && { response_format: format }),
     ...(tools?.length && { tools, tool_choice: choice, parallel_tool_calls: request.parallel_tool_calls }),
   }

@@ -4,11 +4,11 @@ import type { AgentRef } from "../tenancy"
 import { readBoundedJsonResponse } from "../http-json"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest } from "../provider-egress"
 import { agentSettingsName } from "../vault"
-import { channelCostUSD } from "./pricing"
+import { channelCostUSD, channelTokenLimit, outputTokenLimit } from "./pricing"
 import { openAIKey } from "./keys"
 import { channelModel as MODEL, type ProviderResult } from "./types"
 
-const tokens = z.number().int().nonnegative().max(1_050_000)
+const tokens = z.number().int().nonnegative().max(channelTokenLimit)
 const completion = z.object({
   choices: z.tuple([z.object({
     finish_reason: z.enum(["stop", "length", "tool_calls", "content_filter"]),
@@ -21,7 +21,7 @@ const completion = z.object({
     }),
   })]),
   usage: z.object({
-    prompt_tokens: tokens, completion_tokens: tokens.max(4096), total_tokens: tokens,
+    prompt_tokens: tokens, completion_tokens: tokens.max(outputTokenLimit), total_tokens: tokens,
     prompt_tokens_details: z.object({ cached_tokens: tokens.optional(), cache_write_tokens: tokens.optional() }).nullish(),
   }),
 })
@@ -85,8 +85,12 @@ function ledger(env: Env, agent: AgentRef, path: string, data: object) {
     { method: "POST", body: JSON.stringify(data) })
 }
 
+export function modelReservation(reservationID: string) {
+  return { conversationID: "provider-" + reservationID, reservationID }
+}
+
 export async function reserveModel(env: Env, agent: AgentRef, execution: string): Promise<ModelHold | number> {
-  const owner = { conversationID: "provider-" + execution, reservationID: execution }
+  const owner = modelReservation(execution)
   // Reserve above the long-context maximum of 1.05M cache writes + 4096 output.
   const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: modelReservationUSD })
   if (!res.ok) return res.status
