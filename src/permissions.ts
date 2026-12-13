@@ -137,6 +137,9 @@ export function buildPermissionRules(
     ...(lists.allow ?? []).map((resource) => ({ action: "shell", resource, effect: "allow" as const })),
     ...(lists.ask ?? []).map((resource) => ({ action: "shell", resource, effect: "ask" as const })),
     ...shellDenies.map((resource) => ({ action: "shell", resource, effect: "deny" as const })),
+    // A scoped branch is started by the host under its own grant. An
+    // ordinary model turn cannot opt into extra workers or ask to do so.
+    { action: "subagent", resource: "*", effect: "deny" },
     // Harness state holds the OpenCode config and provider credentials.
     ...stateShellDenies.map((resource) => ({ action: "shell", resource, effect: "deny" as const })),
     { action: "shell", resource: "*169.254.169.254*", effect: "deny" },

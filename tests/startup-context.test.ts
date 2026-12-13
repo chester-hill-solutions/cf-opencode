@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { startupBrief } from "../runtime/opencode/startup/brief"
+import { soloInstructions, startupBrief } from "../runtime/opencode/startup/brief"
 import type { ConversationState } from "../src/conversation-state"
 import { queuedSource, StartupContext } from "../src/conversation/startup-context"
 import { defaultSettings } from "../src/settings"
@@ -71,6 +71,13 @@ describe("dispatch snapshot", () => {
 })
 
 describe("system guidance", () => {
+  test("only known native template guidance changes", () => {
+    const hint = "- When doing file search, prefer to use the subagent tool in order to reduce context usage."
+    const system = [{ text: "Retain subagent test names.\n" + hint }, { text: hint }]
+    soloInstructions({ system })
+    expect(system).toEqual([{ text: "Retain subagent test names." }, { text: hint }])
+  })
+
   test("ignores malformed and adversarial metadata, tool labels and missing capabilities", () => {
     const input = { v: 1, network: "toString", source: "__proto__", repository: "sensitive", timeoutMinutes: "sensitive", extra: "sensitive" }
     const text = startupBrief(input, { "sensitive": { description: "sensitive" } }, () => false)
