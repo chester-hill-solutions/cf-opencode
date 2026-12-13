@@ -1,3 +1,4 @@
+import { registerBoundStops } from "./helpers/repository-stop"
 import { registerPortabilityTest } from "./helpers/objective-portability"
 import { registerDispatchRecovery } from "./helpers/dispatch-recovery"
 import { registerObjectiveTests } from "./helpers/objective-record"
@@ -796,3 +797,4 @@ it("accepts an email-bound workspace invitation without Slack and fences role ch
   }
   await exerciseTeam(authEnv(), await actor("owner@team.invalid"), await actor("member@team.invalid"))
 })
+registerBoundStops(authEnv, boundSession)
