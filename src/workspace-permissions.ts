@@ -3,7 +3,9 @@ import type { TeamRole } from "./workspace-team"
 // Eligibility within an already verified selection. A role cannot select a
 // tenant, identify an actor, or substitute for an operation-specific grant.
 const worker = ["work.use", "usage.read"] as const
-const settings = [...worker, "agent.configure", "automations.manage"] as const
+// Work can consume configured credentials. Reading provider status and
+// replacing a connection are separate operations. No role can reveal a key.
+const settings = [...worker, "agent.configure", "providers.read", "providers.manage", "automations.manage"] as const
 const admin = [...settings, "members.manage", "slack.manage", "approvals.persist"] as const
 const owner = [...admin, "admins.manage", "agent.rename", "provider-keys.manage", "webhooks.manage"] as const
 

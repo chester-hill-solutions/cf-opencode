@@ -5,6 +5,8 @@ import type { TeamRole } from "../src/workspace-team"
 const actions: Record<WorkspacePermission, readonly TeamRole[]> = {
   "work.use": ["owner", "admin", "member", "legacy"],
   "usage.read": ["owner", "admin", "member", "legacy"],
+  "providers.read": ["owner", "admin", "legacy"],
+  "providers.manage": ["owner", "admin", "legacy"],
   "agent.configure": ["owner", "admin", "legacy"],
   "automations.manage": ["owner", "admin", "legacy"],
   "members.manage": ["owner", "admin"],
@@ -23,7 +25,7 @@ describe("workspace role eligibility", () => {
         const allowed = actions[permission].includes(role)
         expect(hasWorkspacePermission(role, permission)).toBe(allowed)
       }
-      expect(hasWorkspacePermission(role, "unregistered" as WorkspacePermission)).toBe(false)
+      expect(hasWorkspacePermission(role, "providers.reveal" as WorkspacePermission)).toBe(false)
     })
   }
 

@@ -167,8 +167,9 @@ function scopedAction({ request, env, url, actor, workspace, operation }: {
 }
 
 function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
-  const { agent, agentScope, role } = workspace
+  const { agent, role } = workspace
   const { pathname } = new URL(request.url)
+  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
   if (!can(workspace, "agent.configure")) return denied()
   if (pathname === "/api/agent/name" && request.method === "GET") {
     return role === "admin" ? adminName(env, agent) : agentNameRoute(request, env, actor, agent)
@@ -177,10 +178,13 @@ function settingsAction(request: Request, env: Env, actor: BrowserActor, workspa
     return can(workspace, "agent.rename") ? agentNameRoute(request, env, actor, agent) : denied()
   }
   if (pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent)
-  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) {
-    return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope]))
-  }
   return denied()
+}
+
+function providerAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  const { agent, agentScope } = workspace
+  if (!can(workspace, request.method === "GET" ? "providers.read" : "providers.manage")) return denied()
+  return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope]))
 }
 
 function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
