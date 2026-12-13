@@ -1,19 +1,18 @@
 import { strict as assert } from "node:assert"
-import { readFile } from "node:fs/promises"
+import { capture, freezeChecker, inspectPatch, requireCoverage, type ReviewPlan } from "./check"
 import { join } from "node:path"
 import { startRuntime } from "../../integrations/harness/objective-execution-runtime"
 import { z } from "zod"
-import { checkout, git, seed } from "../../integrations/harness/objective-git"
+import { checkout, seed } from "../../integrations/harness/objective-git"
 import { orders, pilot } from "../../integrations/harness/objective-spec"
 import { brokerConfig } from "../../src/provider-proxy-config"
 import { PROVIDER_PROXY_ID, PROVIDER_PROXY_PATH } from "../../src/provider-egress"
 import { channelModel } from "../../src/provider-channel/types"
 
-export interface Launch {
+export interface Launch extends ReviewPlan {
   mode: "complete" | "stop" | "late" | "settling" | "unknown"
   sessionID: string
   turnID: string
-  branch: string
   token: string
 }
 
@@ -56,21 +55,14 @@ function transport(token: string) {
   }
 }
 
-async function verifyEdit(root: string, branch: string) {
-  assert.equal(await git(root, "branch", "--show-current"), branch)
-  assert.equal(await git(root, "diff", "--numstat"), "1\t1\tcontract.json")
-  assert.equal(await git(root, "diff", "--summary"), "")
-  assert.equal(await git(root, "rev-parse", "HEAD"), pilot.expectedBaseCommit)
-  assert.equal(await git(root, "status", "--porcelain", "--untracked-files=all"), "M contract.json")
-  assert.equal(await readFile(join(root, "contract.json"), "utf8"), '{"unit":"mill","scale":1000}\n')
-}
-
 export async function launch(scratch: string, input: Launch) {
+  requireCoverage(input)
   const root = join(scratch, "checkout")
   const source = join(scratch, "source")
   const home = join(scratch, "runtime")
   assert.equal(await seed(source), pilot.expectedBaseCommit)
   await checkout(root, source, input.branch)
+  const checker = await freezeChecker()
   const wire = transport(input.token)
   const run = (signal?: AbortSignal) => startRuntime({ home, root, config: wire.config, signal })
   const killed = new AbortController()
@@ -88,16 +80,16 @@ export async function launch(scratch: string, input: Launch) {
     return {
       close, next, async reply(text: string) { wire.respond(text); return next() },
       async finish(text: string) {
-        await verifyEdit(root, input.branch)
+        const initial = await capture(root, input.branch)
         if (input.mode === "complete") {
           wire.respond(text)
           await client.session.wait({ sessionID })
         } else killed.abort()
         await runtime.close()
         const cold = await run()
-        await verifyLog(cold.client, input, messageID).finally(cold.close)
-        await verifyEdit(root, input.branch)
-        return { requests: wire.count(), edits: 1, restarted: true }
+        const completed = await verifyLog(cold.client, input, messageID).finally(cold.close)
+        const proof = await inspectPatch(scratch, input, initial, checker)
+        return { requests: wire.count(), edits: 1, restarted: true, completed, ...proof }
       },
     }
   } catch (error) { await close(); throw error }
@@ -133,5 +125,7 @@ async function verifyLog(client: Awaited<ReturnType<typeof startRuntime>>["clien
     '+{"unit":"mill","scale":1000}', "*** End Patch",
   ])
   assert.equal(named("execution.started").length, 1)
-  assert.equal(named("execution.succeeded").length, run.mode === "complete" ? 1 : 0)
+  const completed = named("execution.succeeded").length
+  assert.equal(completed, run.mode === "complete" ? 1 : 0)
+  return completed === 1
 }

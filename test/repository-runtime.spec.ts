@@ -4,6 +4,7 @@ import { beforeAll, expect, it, vi } from "vitest"
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { boot, budget, db, grant, prepareTenant, secret } from "./helpers/repository-runtime"
+import { reviewPlan, verdict, type Proof } from "./helpers/repository-verdict"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
@@ -102,7 +103,9 @@ async function stepResponse(mode: Mode, step: number, ready: Awaited<ReturnType<
 async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
   const { current, token, sessionID, cancel } = ready
   const sent = syntheticProvider(cancel, mode)
-  const start = { mode, sessionID, turnID: current.turnID, branch: current.repository.workingBranch, token }
+  const plan = await reviewPlan(ready.host, ready.store, ready.record)
+  if (!plan || plan.turnID !== current.turnID) throw new Error("Missing authorized turn")
+  const start = { ...plan, mode, sessionID, token }
   let wire = await exchange<Wire>({ start })
   for (let step = 1; step <= 3; step++) {
     expect(wire.sessionID).toBe(sessionID)
@@ -110,11 +113,12 @@ async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
     const text = await stepResponse(mode, step, ready, wire)
     expect(sent()).toBe(Math.min(step, scenarios[mode].sends))
     if (step === 3) {
-      const proof = await exchange({ finish: text })
-      expect(proof).toEqual({ requests: 3, edits: 1, restarted: true })
+      const proof = await exchange<Proof>({ finish: text })
+      expect(proof).toMatchObject({ requests: 3, edits: 1, restarted: true, check: { pass: true } })
+      return { token, body: wire.body, proof }
     } else wire = await exchange<Wire>({ reply: text })
   }
-  return { token, body: wire.body }
+  throw new Error("Missing result")
 }
 
 async function verifySettlement(host: RepositoryHost, mode: Mode) {
@@ -140,6 +144,7 @@ async function verifySettlement(host: RepositoryHost, mode: Mode) {
   const ledger = await budget()
   expect(ledger.costUSD).toBeCloseTo(known * 0.00002, 10)
   expect(ledger.reservedUSD).toBe(mode === "unknown" ? 0.266 : 0)
+  return spend
 }
 
 for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broker accounting " + mode, async () => {
@@ -158,10 +163,16 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
       expect(await repositorySpend(host)).toMatchObject({
         turnID: granted.current.turnID, objectiveID: granted.current.intent.objectiveID,
       })
-      await verifySettlement(host, mode)
+      const spend = await verifySettlement(host, mode)
+      const store = new ConversationStore(ctx.storage)
+      const plan = await reviewPlan(host, store, granted.record)
+      const result = verdict(plan, spend, replay.proof)
+      if (mode === "complete") {
+        expect(result).toBe("verified-local")
+        await rejectInvalidEvidence({ host, store, granted }, spend, replay.proof)
+      } else expect(result).toBe(mode === "unknown" ? "unsettled" : "interrupted")
       if (mode === "unknown") {
         // Ordinary Work failure can close while the last inference is still unpriced.
-        const store = new ConversationStore(ctx.storage)
         await store.settleTurnRecord(granted.current.turnID, true)
         await store.patch({ phase: "idle" })
         const status = await turnStatusReceipt(store, granted.current.turnID)
@@ -175,3 +186,48 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     vi.unstubAllGlobals()
   }
 }, 55_000)
+
+type Context = { host: RepositoryHost; store: ConversationStore; granted: Awaited<ReturnType<typeof grant>> }
+
+async function rejectInvalidEvidence({ host, store, granted }: Context,
+  spend: Awaited<ReturnType<typeof repositorySpend>>, proof: Proof) {
+  const { current, record } = granted
+  const plan = await reviewPlan(host, store, record)
+  if (!plan || !proof.check) throw new Error("Missing check")
+  const { check } = proof
+  const changed = "0".repeat(64)
+  for (const delta of [{ assignment: changed }, { criteria: changed }, { checker: changed }]) {
+    expect(verdict(plan, spend, { ...proof, check: { ...check, ...delta } })).toBe("stale")
+  }
+  for (const delta of [{ patch: changed }, { workspace: changed }]) {
+    expect(verdict(plan, spend, { ...proof, ...delta })).toBe("stale")
+  }
+  for (const key of ["checker", "workspace", "patch"]) {
+    const missing = structuredClone({ ...proof, check })
+    Reflect.deleteProperty(missing, key)
+    Reflect.deleteProperty(missing.check, key)
+    expect(verdict(plan, spend, missing)).toBe("unverified")
+    const malformed = { ...proof, [key]: "invalid", check: { ...check, [key]: "invalid" } }
+    expect(verdict(plan, spend, malformed)).toBe("unverified")
+  }
+  expect(verdict(plan, spend, { ...proof, check: undefined })).toBe("unverified")
+  expect(verdict(plan, spend, { ...proof, check: { ...check, pass: false } })).toBe("failed")
+  expect(verdict(plan, spend, { ...proof, completed: false })).toBe("interrupted")
+  expect(verdict(plan, { ...spend, stop: "requested" }, proof)).toBe("interrupted")
+  expect(verdict(plan, { ...spend, turnID: "other" }, proof)).toBe("unbound")
+  for (const delta of [{ ledgerConfirmed: false }, { costUSD: null }, { unconfirmedReservationUSD: 0.266 }]) {
+    expect(verdict(plan, { ...spend, ...delta }, proof)).toBe("unsettled")
+  }
+  const first = spend.attempts[0]
+  if (!first) throw new Error("Missing reservation")
+  const duplicate = spend.attempts.map(() => first)
+  expect(verdict(plan, { ...spend, attempts: duplicate }, proof)).toBe("unsettled")
+  for (const delta of [{ goal: "New goal" }, { acceptanceCriteria: "New criterion" }]) {
+    const workOrder = { ...record.current.workOrder, ...delta }
+    const changedRecord = { ...record, current: { ...record.current, workOrder } }
+    expect(verdict(await reviewPlan(host, store, changedRecord), spend, proof)).toBe("unbound")
+  }
+  const repository = { ...current.repository, bindingID: crypto.randomUUID() }
+  const moved = { ...host, current: async () => ({ ...current, repository }) }
+  expect(verdict(await reviewPlan(moved, store, record), spend, proof)).toBe("unbound")
+}
