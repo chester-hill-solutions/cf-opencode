@@ -33,7 +33,7 @@ async function profile(key: string) {
 }
 
 async function save(key: string, scope: { profileID: string; revision: number }, input: Partial<{
-  cron: string | null; scheduleEnabled: boolean; expectedRuleID: string;
+  cron: string | null; scheduleEnabled: boolean; expectedRuleID: string | null;
   expectedRevision: number | null; expectedBindingID: string | null; task: string; localTime: string; timeZone: string; enabled: boolean;
 }>) {
   return api(key, "automation", { method: "PUT", body: {
@@ -178,7 +178,31 @@ describe("workspace automation Worker API", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     try {
       const current = await profile(key)
-      const created = await save(key, current, { enabled: true, localTime: "12:01" })
+      const first = await save(key, current, {})
+      const { rule: original } = await first.json<{ rule: { ruleID: string; revision: number } }>()
+      const stub = env.CONVERSATION.getByName(key)
+      await runInDurableObject(stub, async instance => {
+        const admissions = Reflect.get(instance, "admissions") as ConversationAdmissions
+        vi.spyOn(admissions, "enqueueOwned").mockResolvedValueOnce({ kind: "queue_full", depth: 5, limit: 5 })
+      })
+      const blocked = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+      expect(await blocked.json()).toMatchObject({ run: { status: "blocked", reason: "queue_full" } })
+      const removed = await api(key, "automation", { method: "DELETE", body: {
+        expectedRuleID: original.ruleID, expectedRevision: original.revision,
+      } })
+      expect(removed.status).toBe(200)
+      await runInDurableObject(stub, async (_instance, { storage }) => {
+        expect(await storage.get("automationManualOutcome:" + runID)).toMatchObject({ retired: true })
+        expect(await storage.get("removedAutomationRule")).toBe(true)
+        // Cross the 128-entry cleanup batch boundary without generating extra Work turns.
+        const extra = Array.from({ length: 128 }, () => {
+          const requestID = crypto.randomUUID()
+          return ["automationManualOutcome:" + requestID, { schemaVersion: 1, requestID, retired: true }] as const
+        })
+        await storage.put(Object.fromEntries(extra))
+        expect((await storage.list({ prefix: "automationManualOutcome:" })).size).toBe(129)
+      })
+      const created = await save(key, current, { enabled: true, localTime: "12:01", expectedRuleID: null })
       const rule = (await created.json() as { rule: { ruleID: string; revision: number } }).rule
       const changed = await api(key, "profile", { method: "PUT", body: {
         expectedProfileID: current.profileID, expectedRevision: current.revision, retention: "disposable", name: null,
@@ -201,6 +225,14 @@ describe("workspace automation Worker API", () => {
         expectedProfileID: disposable.profileID, expectedRevision: disposable.revision,
       } })
       expect(discarded.status).toBe(200)
+      await runInDurableObject(stub, async (_instance, { storage }) => {
+        expect((await storage.list({ prefix: "automationManualOutcome:" })).size).toBe(0)
+        expect(await storage.get("removedAutomationRule")).toBeUndefined()
+      })
+      const fresh = await api(key, "repository", { method: "PUT", body: {
+        repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/example",
+      } })
+      expect(fresh.status).toBe(201)
       expect(await (await api(key, "automation")).json()).toMatchObject({ rule: null, scope: expect.objectContaining({ profileID: expect.any(String) }), runs: [] })
     } finally {
       clock.mockRestore()

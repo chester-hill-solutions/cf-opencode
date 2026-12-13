@@ -4,6 +4,7 @@ import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:te
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { ensureSessionBinding } from "../src/auth-session"
 import { browserWorkBoundary } from "../src/browser-work-scope"
+import type { StoredAutomation } from "../src/conversation/automations"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
 import { webhookManagement } from "../src/automation-webhook-route"
 import { verifiedAutomationScope } from "../src/conversation/webhook-delivery"
@@ -268,4 +269,39 @@ it("rolls back a failed receipt commit and accepts a retry just once across evic
   const duplicate = await send(issued)
   expect(await duplicate.json()).toMatchObject({ status: "accepted", runID: first.runID, replayed: true })
   expect((await status()).runs).toHaveLength(1)
+})
+
+it("keeps a manual receipt when a signed event displaces it from run history", async () => {
+  const issued = await create()
+  const requestID = crypto.randomUUID()
+  const manual = () => SELF.fetch(url + "/run", {
+    method: "POST", headers: credentials, body: JSON.stringify({ requestID, ...fence }),
+  })
+  const stub = env.CONVERSATION.getByName(key)
+  await runInDurableObject(stub, async instance => {
+    const { admissions } = instance as unknown as { admissions: ConversationAdmissions }
+    vi.spyOn(admissions, "enqueueOwned").mockResolvedValueOnce({ kind: "queue_full", depth: 5, limit: 5 })
+  })
+  const first = await (await manual()).json<{ run: { runID: string } }>()
+  expect(first.run).toMatchObject({ trigger: "manual", status: "blocked", reason: "queue_full" })
+  await runInDurableObject(stub, async (_instance, { storage }) => {
+    const stored = await storage.get<StoredAutomation>("conversationAutomation")
+    if (!stored) throw new Error("Missing automation")
+    const newer = Array.from({ length: 199 }, (_, index) => ({
+      trigger: "scheduled", ruleID: fence.expectedRuleID, ruleRevision: 1, runID: crypto.randomUUID(),
+      at: Date.now() + index, localDate: "2030-01-01", dueAt: Date.now() + index, status: "skipped", reason: "missed",
+    }))
+    await storage.put("conversationAutomation", { ...stored, runs: [...stored.runs, ...newer] })
+  })
+  const filtered = await send(issued, "filtered", JSON.stringify({ event: "skip" }))
+  expect(await filtered.json()).toMatchObject({ status: "skipped", replayed: false })
+  const { runs } = await status()
+  expect(runs).toHaveLength(200)
+  expect(runs.some(entry => entry.runID === first.run.runID)).toBe(false)
+  await evictDurableObject(stub)
+  expect(await (await manual()).json()).toEqual(first)
+  await runInDurableObject(stub, async (_instance, { storage }) => {
+    const state = await storage.get<{ queue?: unknown[] }>("state")
+    expect(state?.queue ?? []).toHaveLength(0)
+  })
 })
