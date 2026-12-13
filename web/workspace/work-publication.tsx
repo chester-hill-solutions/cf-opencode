@@ -3,6 +3,9 @@ import { Button, Field, FieldLabel, Input, LinkButton, Status } from "@aboiteau/
 import type { PublicationReceipt } from "../../src/workspace-publication-contract"
 import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
+import { activeAgent } from "../shared/agent-scope"
+import { useSession } from "../shared/session"
+import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { errorMessage } from "./work-data"
 import {
   alreadyPublished, definitivePublicationRefusal, publishWork, readPublicationAttempt, readPublicationStatus, replacePublicationAttempt,
@@ -218,6 +221,12 @@ function publicationError({ observation, saved, error }: ReturnType<typeof usePu
   return observation?.error || saved.error || (observation?.value?.blockReason ? null : error)
 }
 
+function GithubAccessLink({ missing }: { missing?: boolean }) {
+  const session = useSession()
+  if (!missing || session.status !== "signed-in" || !hasWorkspacePermission(activeAgent(session.session)?.role, "github.inspect")) return null
+  return <> <a href="/settings/#github" target="_blank" rel="noopener noreferrer">Check GitHub access in Settings</a> (read-only, opens a new tab).</>
+}
+
 function PublicationFeedback({ review, state }: { review: WorkspaceReview; state: ReturnType<typeof usePublish> }) {
   const { observation, saved } = state
   const current = observation?.value
@@ -226,7 +235,7 @@ function PublicationFeedback({ review, state }: { review: WorkspaceReview; state
   if (!observation) return <p role="status" className="connection-note">Reading publication status…</p>
   if (current?.blockReason) return (
     <p role="status" className="connection-note">
-      {current.blockReason}{review.head && " You can still use Download patch to share these changes."}
+      {current.blockReason}<GithubAccessLink missing={current.missingGithub} />{review.head && " You can still use Download patch to share these changes."}
     </p>
   )
   if (current && !recoveryAttempt(current, saved.attempt) && !reviewedPublicationSelection(review, current.selection)) {

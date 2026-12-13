@@ -486,6 +486,39 @@ For 503, check D1, the agent's Settings object and any legacy repository,
 branch or model defaults. Invalid legacy URLs stay out of browser responses.
 Correct them in the affected agent's scope.
 
+### Check a GitHub repository for one agent
+
+A workspace owner can open **Settings → GitHub connection** for the selected
+agent. Choose **View GitHub connection**, then **Connect GitHub**. Paste a
+credential-free repository URL and a short-lived
+[fine-grained GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+limited to that repository. Keep only
+[Metadata read](https://docs.github.com/en/rest/repos/repos#get-a-repository).
+Never send the token in a prompt.
+
+**Verify and connect** checks the GitHub login and exact repository before
+saving. **Check repository access** repeats just the metadata check.
+A public repository may be readable without private repository privileges.
+This check cannot establish access to source code, branch protection,
+Git pushes or pull requests. A blocked publication in Work still needs
+operator support. Download the patch to keep working.
+
+**Replace connection** verifies the new token before replacing the saved
+one. **Disconnect GitHub** removes the local copy and invalidates its
+revision. Already-sent requests can finish. To invalidate the token at
+its source, [revoke it on GitHub](https://github.com/settings/personal-access-tokens).
+
+The session-only endpoint `/api/agent/connections/github` requires the
+current session ID and agent scope. GET reads the saved login, repository
+and revision without making a provider request. PUT, POST and DELETE
+respectively connect or replace, check and disconnect. Each requires a
+matching revision and CSRF token. Refresh after a conflict. A dedicated
+agent-scoped Settings object holds the encrypted token. The CHS Vault
+operation binds the owner, workspace, agent, revision, repository and
+30-second expiry. The connector only calls GitHub’s authenticated user and
+repository metadata endpoints. This credential stays separate from
+Aboiteau sign-in, operator onboarding and the runtime used by repository code.
+
 ### Agent provider connections
 
 Sign in to Aboiteau and open **Settings → Providers & API keys**. Choose a

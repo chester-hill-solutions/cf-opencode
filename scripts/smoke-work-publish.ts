@@ -90,7 +90,8 @@ function fixture() {
   function authenticate(route: Route, path: string) {
     const request = route.request()
     assert.equal(request.headers().authorization, undefined)
-    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent } })
+    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent,
+      agents: [{ ...agent, name: "Fixture", role: "owner", personal: true, slack: false }] } })
     if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], csrfToken)
     if (path === "/api/usage") return route.fulfill({ json: { date: "2026-11-24", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 } })
     if (path === "/api/agent/preferences") return route.fulfill({ json: { workspaceRepo: "", workspaceBranch: "main" } })
@@ -143,6 +144,9 @@ async function readOnlyPublication(page: Page, set: Fixture) {
   set.status.publication = receipt(crypto.randomUUID())
   await openReview(page)
   await page.getByText(/Ask your operator about GitHub access/).waitFor()
+  const access = page.getByRole("link", { name: "Check GitHub access in Settings" })
+  assert.equal(await access.getAttribute("href"), "/settings/#github")
+  assert.equal(await access.getAttribute("target"), "_blank")
   await page.getByRole("link", { name: "Draft pull request #42" }).waitFor()
   const publish = button(page, "Publish draft pull request")
   const command = page.getByRole("textbox", { name: "Slack publish command" })
@@ -154,6 +158,7 @@ async function readOnlyPublication(page: Page, set: Fixture) {
   set.status.blocked = "FUTURE_RESTRICTION"
   await button(page, "Refresh review").click()
   await page.getByText(/Publishing is unavailable. Refresh Review/).waitFor()
+  assert(await access.isHidden())
   assert(await publish.isDisabled())
   assert(await command.isHidden())
 
