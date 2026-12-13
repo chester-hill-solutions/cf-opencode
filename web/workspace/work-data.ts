@@ -72,8 +72,35 @@ export function verifySlackDestination(token: string, key: string, body: SlackDe
   return api<{ destination: SlackAutomationDestination }>(token, `${conversationPath(key)}${SLACK_DESTINATION_VERIFY_PATH}`, { body, signal })
 }
 
-export function runAutomation(token: string, key: string, requestID: string, rule: NonNullable<AutomationStatus["rule"]>) {
+type RuleIdentity = Pick<NonNullable<AutomationStatus["rule"]>, "ruleID" | "revision">
+export type AutomationAttempt = Readonly<RuleIdentity & { conversation: string; requestID: string }>
+
+export function newAutomationAttempt(conversation: string, { ruleID, revision }: RuleIdentity): AutomationAttempt {
+  return { conversation, requestID: crypto.randomUUID(), ruleID, revision }
+}
+
+export function runAutomation(token: string, key: string, requestID: string, rule: RuleIdentity) {
   return api<{ run: AutomationRun }>(token, `${automationPath(key)}/run`, { body: { requestID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision } })
+}
+
+function staleAutomationRule(cause: unknown) {
+  if (!(cause instanceof ApiError) || cause.status !== 409) return false
+  const details = cause.details
+  return !!details && typeof details === "object" && "code" in details && details.code === "AUTOMATION_RULE_STALE"
+}
+
+export async function submitAutomationAttempt(token: string, key: string, attempt: AutomationAttempt) {
+  if (attempt.conversation !== key) throw new Error("Switch back to the original conversation to retry this run.")
+  try {
+    const { run } = await runAutomation(token, key, attempt.requestID, attempt)
+    if (!run?.runID || run.trigger !== "manual" || !["queued", "blocked"].includes(run.status) ||
+      run.ruleID !== attempt.ruleID || run.ruleRevision !== attempt.revision) {
+      throw new Error("The server returned no matching run receipt.")
+    }
+    return { run, unresolved: null }
+  } catch (cause) {
+    return { run: null, unresolved: staleAutomationRule(cause) ? null : attempt, cause }
+  }
 }
 
 export function previewGitHubReview(token: string, key: string, body: GitHubReviewPreviewInput, signal: AbortSignal) {

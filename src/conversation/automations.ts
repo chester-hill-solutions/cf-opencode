@@ -1,3 +1,7 @@
+import {
+  archiveManual, bounded, clearManualHistory, liveReceipts, manualReceipt, ManualHistoryUnavailable,
+  publicRun, RECEIPT_LIMIT, rememberManualScope, scopeDigest, type ManualReceipt,
+} from "./automation-receipts"
 import { processWebhook, isWebhookRoute } from "./webhook-delivery"
 export { verifiedAutomationScope } from "./webhook-delivery"
 import type { SavedHook } from "./webhook-settings"
@@ -23,7 +27,6 @@ import { formatAutomationSlackDelivery } from "../automation-delivery"
 import { workTurnPath } from "../work-turn-link"
 
 const STORAGE_KEY = "conversationAutomation"
-const RECEIPT_LIMIT = 200
 const REMOVED_RULE = "removedAutomationRule"
 
 export type { AutomationQueueOwner, AutomationScope } from "../conversation-state"
@@ -37,6 +40,7 @@ export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_un
 
 export interface RunReceipt extends AutomationRun {
   requestID?: string
+  scopeDigest?: string
   deliveryText?: string
   deliveryAttempts?: number
 }
@@ -50,7 +54,7 @@ export interface StoredAutomation {
   runs: RunReceipt[]
 }
 
-interface AutomationOptions {
+export interface AutomationOptions {
   env?: Pick<Env, "TENANCY" | "VAULT_MASTER_KEY">
   storage: DurableObjectStorage
   withLock: <T>(task: () => Promise<T>) => Promise<T>
@@ -87,7 +91,9 @@ function staleSchedule(rule: DailyScheduleRule | undefined, input: z.infer<typeo
   return input.expectedRuleID !== undefined && input.expectedRuleID !== (rule?.ruleID ?? null)
 }
 
-function staleRule() { return response({ error: "The automation changed. Refresh before trying again." }, 409) }
+function staleRule(error = "The automation changed. Refresh before trying again.") {
+  return response({ error, code: "AUTOMATION_RULE_STALE" }, 409)
+}
 export function isAutomationControl(method: string, path: string): boolean {
   return isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
@@ -123,22 +129,6 @@ export async function verifyDailyAutomation(owner: AutomationQueueOwner, options
   } catch { return "repository_unavailable" }
 }
 
-async function liveReceipts(runs: RunReceipt[], options: AutomationOptions) {
-  const [queued, states] = await Promise.all([options.queuedRunIDs?.(), options.turnStates?.()])
-  const active = new Set(queued)
-  return runs.filter(run => {
-    const state = run.turnID && states?.get(run.turnID)
-    return run.slackDelivery === "pending" || active.has(run.runID) || (state && !isTerminalTurn(state))
-  })
-}
-
-async function bounded(runs: RunReceipt[], options: AutomationOptions): Promise<RunReceipt[]> {
-  if (runs.length <= RECEIPT_LIMIT) return runs
-  const live = await liveReceipts(runs, options)
-  const liveIDs = new Set(live.map((run) => run.runID))
-  return [...runs.filter((run) => !liveIDs.has(run.runID)).slice(-RECEIPT_LIMIT), ...live]
-}
-
 function blockPending(run: RunReceipt): RunReceipt {
   return run.slackDelivery === "pending" ? { ...run, slackDelivery: "blocked", slackDeliveryReason: "scope_changed" } : run
 }
@@ -147,24 +137,6 @@ function nextOccurrence(stored: StoredAutomation, now: number): AutomationStatus
   if (!stored.rule.enabled) return null
   const plan = planDailySchedule(stored.rule, { now, processedThrough: stored.processedThrough })
   return plan.due ?? (plan.next ? { ...plan.next, disposition: "scheduled" } : null)
-}
-
-function publicRun(run: RunReceipt): AutomationRun {
-  return {
-    runID: run.runID,
-    trigger: run.trigger,
-    ruleID: run.ruleID,
-    ruleRevision: run.ruleRevision,
-    localDate: run.localDate,
-    dueAt: run.dueAt,
-    at: run.at,
-    ...(run.webhookDuplicates ? { webhookDuplicates: run.webhookDuplicates, webhookLastDuplicateAt: run.webhookLastDuplicateAt } : {}),
-    status: run.status,
-    ...(run.turnID ? { turnID: run.turnID } : {}),
-    ...(run.reason ? { reason: run.reason } : {}),
-    ...(run.slackDelivery ? { slackDelivery: run.slackDelivery } : {}),
-    ...(run.slackDeliveryReason ? { slackDeliveryReason: run.slackDeliveryReason } : {}),
-  }
 }
 
 function projectedTurnStates(state: ConversationState): ReadonlyMap<string, TurnState> {
@@ -240,12 +212,20 @@ export class ConversationAutomations {
   constructor(private readonly options: AutomationOptions) {}
 
   async fetch(request: Request): Promise<Response> {
+    try { return await this.route(request) }
+    catch (error) {
+      if (!(error instanceof ManualHistoryUnavailable)) throw error
+      return response({ error: "Could not verify manual run history. Retry the same request.", code: "AUTOMATION_HISTORY_UNAVAILABLE" }, 503)
+    }
+  }
+
+  private async route(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname
     if (isWebhookRoute(path)) return processWebhook({
       storage: this.options.storage, storageKey: STORAGE_KEY, env: this.options.env, key: this.options.conversationKey,
       scope: this.options.scope, matches: sameAutomationScope, withLock: this.options.withLock,
       accept: (stored, task, id) => this.explicitReceipt(stored, id, "webhook", task),
-      bounded: runs => bounded(runs, this.options),
+      bounded: (txn, runs, scope) => bounded(txn, runs, scope, this.options),
     }, request)
     if (path === "/workspace/automation/index") return request.method === "GET" ? this.indexSummary() : new Response(null, { status: 405 })
     if (path === "/workspace/automation/preview") return this.preview(request)
@@ -333,10 +313,16 @@ export class ConversationAutomations {
 
   async clear(removed = false): Promise<void> {
     await this.options.storage.transaction(async (txn) => {
+      if (removed) {
+        const previous = await txn.get<StoredAutomation>(STORAGE_KEY)
+        if (previous) await archiveManual(txn, previous.runs)
+        // A replacement starts at revision 1. Require its exact rule identity.
+        await txn.put(REMOVED_RULE, true)
+      } else {
+        await clearManualHistory(txn)
+        await txn.delete(REMOVED_RULE)
+      }
       await txn.delete(STORAGE_KEY)
-      // Older clients supplied only a revision. A replacement starts at 1
-      // again, so require rule identity after the first explicit removal.
-      if (removed) await txn.put(REMOVED_RULE, true)
       await this.options.cancel()
     })
   }
@@ -584,7 +570,8 @@ export class ConversationAutomations {
       if (previous) {
         const same = previous.slackDestination && previous.slackDestination.url === stored.slackDestination?.url &&
           sameAutomationScope(previous.scope, stored.scope)
-        stored.runs = await bounded(same ? previous.runs : previous.runs.map(blockPending), this.options)
+        if (!sameAutomationScope(previous.scope, stored.scope)) await rememberManualScope(previous)
+        stored.runs = await bounded(txn, same ? previous.runs : previous.runs.map(blockPending), previous.scope, this.options)
       }
       await txn.put(STORAGE_KEY, stored)
       if (rule.enabled) await this.arm(stored)
@@ -645,18 +632,26 @@ export class ConversationAutomations {
   private async runNow(requestID: string, expected?: RuleFence): Promise<Response> {
     return this.options.storage.transaction(async (txn) => {
       const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
-      if (!stored) return response({ error: "Save an automation before running it." }, 409)
-      const prior = stored.runs.find((run) => run.trigger === "manual" && run.requestID === requestID)
-      if (prior) return response({ run: publicRun(prior) })
+      if (!stored) return staleRule("Save an automation before running it.")
+      const prior = await manualReceipt(txn, stored, requestID)
+      if (prior) return this.replayManual(stored, prior, expected)
       if (expected ? !matchesRule(stored.rule, expected) : await txn.get(REMOVED_RULE)) return staleRule()
       if (deliveryFull(stored)) {
         return response({ error: "Wait for pending Slack deliveries before starting another run." }, 409)
       }
       const run = await this.explicitReceipt(stored, requestID, "manual", stored.rule.task)
-      stored.runs = await bounded([...stored.runs, run], this.options)
+      stored.runs = await bounded(txn, [...stored.runs, run], stored.scope, this.options)
       await txn.put(STORAGE_KEY, stored)
       return response({ run: publicRun(run) })
     })
+  }
+
+  private async replayManual(stored: StoredAutomation, prior: ManualReceipt, expected?: RuleFence) {
+    if ("retired" in prior || prior.run.ruleID !== stored.rule.ruleID) return staleRule()
+    const { run } = prior
+    if (expected && (expected.expectedRuleID !== run.ruleID || expected.expectedRevision !== run.ruleRevision)) return staleRule()
+    if (!sameAutomationScope(stored.scope, await this.options.scope()) || prior.scopeDigest !== await scopeDigest(stored.scope)) return staleRule()
+    return response({ run })
   }
 
   private async explicitReceipt(stored: StoredAutomation, requestID: string, trigger: "manual" | "webhook", task: string): Promise<RunReceipt> {
@@ -715,7 +710,7 @@ export class ConversationAutomations {
     const occurrence = plan.due
     const receipt = await this.occurrenceReceipt(stored, occurrence, now)
     stored.processedThrough = occurrenceCursor(stored.rule, occurrence)
-    stored.runs = await bounded([...stored.runs, receipt], this.options)
+    stored.runs = await bounded(txn, [...stored.runs, receipt], stored.scope, this.options)
     await txn.put(STORAGE_KEY, stored)
     await this.scheduleReceiptDelivery(receipt, now)
     // A short cron can cross its next minute while admission is in progress.

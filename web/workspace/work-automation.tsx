@@ -6,7 +6,7 @@ import type { DailyScheduleRule } from "../../src/automation-schedule"
 import { defaults, executionLabel, reasonText, settings, ScheduleSummary, PreviewTimes, type Preview, scheduleUpdate, type Edit } from "./automation-settings"
 import type { AutomationDraft, AutomationRun, AutomationStatus } from "../../src/workspace-automation"
 import { automationReasonAdvice } from "../../src/automation-delivery"
-import { dateTime, errorMessage, previewAutomation, readAutomation, runAutomation, saveAutomation } from "./work-data"
+import { dateTime, errorMessage, newAutomationAttempt, previewAutomation, readAutomation, saveAutomation, submitAutomationAttempt, type AutomationAttempt } from "./work-data"
 import { WorkAutomationEditor } from "./work-automation-editor"
 import { WorkSlackDestination } from "./work-slack-destination"
 import { useWorkPoll } from "./work-poll"
@@ -19,7 +19,8 @@ interface WorkAutomationProps {
   onViewTurn(turnID: string): void
 }
 
-type Action = "save" | "toggle" | "preview" | "run"
+type RunAction = "run" | "retry"
+type Action = "save" | "toggle" | "preview" | RunAction
 
 const runStatus: Record<AutomationRun["status"], string> = {
   queued: "Admission accepted", skipped: "Admission skipped", blocked: "Admission blocked",
@@ -128,14 +129,25 @@ function useScheduleDraft(status: AutomationStatus | null) {
   return { input, hasEdits: edit !== null, draft, change, rebase, reset: () => setEdit(null) }
 }
 
+function runNotice(run: AutomationRun, action: RunAction) {
+  if (action === "retry") {
+    const when = Number.isFinite(run.at) ? " on " + dateTime(run.at).replace(/\.$/, "") : ""
+    const outcome = run.status === "queued" ? "Run accepted" + when + "." : runStatus[run.status] + when + ". " + reasonText(run)
+    return "Previous request confirmed. " + outcome
+  }
+  if (run.status === "queued") return "Run accepted. Turn progress will refresh in Automations."
+  return runStatus[run.status] + ". " + reasonText(run)
+}
+
 function useAutomationActions(props: WorkAutomationProps, open: boolean) {
   const { token, conversation, onSaved } = props
   const [pending, setPending] = useState<Action | null>(null)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
+  const [runFeedback, setRunFeedback] = useState(false)
   const [preview, setPreview] = useState<Preview | null>(null)
   const active = useRef(false)
-  const attempt = useRef<string | null>(null)
+  const [previous, setPrevious] = useState<AutomationAttempt | null>(null)
   const generation = useRef(0)
   const read = useAutomationRead(props, open, pending !== null, generation)
   const { status, acceptStatus } = read
@@ -148,6 +160,7 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     active.current = true
     generation.current++
     setPending(action)
+    setRunFeedback(action === "run" || action === "retry")
     setNotice("")
     setError("")
     try { await operation() }
@@ -179,19 +192,26 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
     setPreview(await previewAutomation(token, conversation, schedule.draft))
   })
 
-  const runNow = () => perform("run", async () => {
+  const runNow = (action: RunAction) => perform(action, async () => {
     if (!status?.rule) return
-    const requestID = attempt.current ??= crypto.randomUUID()
-    const { run } = await runAutomation(token, conversation, requestID, status.rule)
-    attempt.current = null
-    acceptStatus({ ...status, runs: [run, ...status.runs.filter((item) => item.runID !== run.runID)] })
+    const attempt = action === "retry" ? previous : newAutomationAttempt(conversation, status.rule)
+    if (!attempt) return
+    setPreview(null)
+    const result = await submitAutomationAttempt(token, conversation, attempt)
     read.refresh()
-    setNotice(run.status === "queued" ? "Run accepted. Turn progress will refresh in Automations." : reasonText(run))
+    if (!result.run) {
+      if (action === "retry" || result.unresolved) setPrevious(result.unresolved)
+      throw result.cause
+    }
+    setPrevious(null)
+    const { run } = result
+    if (action === "run") acceptStatus({ ...status, runs: [run, ...status.runs.filter((item) => item.runID !== run.runID)] })
+    setNotice(runNotice(run, action))
   })
 
   function clearDraftFeedback() { setPreview(null); setError("") }
 
-  return { ...read, draft: schedule.draft, hasEdits: schedule.hasEdits, pending, notice, error, preview, save, toggle, showPreview, runNow, slackDelivery,
+  return { ...read, draft: schedule.draft, hasEdits: schedule.hasEdits, pending, notice, error, preview, save, toggle, showPreview, runNow, previous, runFeedback, slackDelivery,
     setSlackDelivery: (value: boolean) => setSlackEdit(value),
     change: (next: AutomationDraft) => { schedule.change(next); clearDraftFeedback() },
     reset: () => { schedule.reset(); clearDraftFeedback() },
@@ -200,8 +220,28 @@ function useAutomationActions(props: WorkAutomationProps, open: boolean) {
 
 type AutomationActions = ReturnType<typeof useAutomationActions>
 
+function RunControls({ rule, actions }: { rule: DailyScheduleRule; actions: AutomationActions }) {
+  const { previous, pending, runNow } = actions
+  const changed = previous && (previous.ruleID !== rule.ruleID || previous.revision !== rule.revision)
+  return (
+    <>
+      {previous && <p role="status" className="connection-note">
+        We couldn’t confirm the previous run. It may already be in Run history.
+        {changed && " The schedule changed. Starting a new run uses the saved task and could repeat work."}
+      </p>}
+      <div className="work-actions">
+        {previous && <Button variant="outline" isDisabled={pending !== null} pending={pending === "retry"}
+          pendingLabel="Retrying…" onPress={() => void runNow("retry")}>Retry previous run</Button>}
+        {(!previous || changed) && <Button variant="outline" isDisabled={pending !== null} pending={pending === "run"}
+          pendingLabel="Queueing…" onPress={() => void runNow("run")}>{changed ? "Start new run" : "Run now"}</Button>}
+        {actions.hasEdits && <span className="connection-note">Save your edits to run the updated task.</span>}
+      </div>
+    </>
+  )
+}
+
 function SavedSchedule({ status, actions }: { status: AutomationStatus; actions: AutomationActions }) {
-  if (!status.rule) return null
+  if (!status.scope || !status.rule) return null
   return (
     <>
       <ScheduleSummary rule={status.rule} nextRun={status.nextRun} />
@@ -209,8 +249,7 @@ function SavedSchedule({ status, actions }: { status: AutomationStatus; actions:
         <Button variant="outline" isDisabled={actions.pending !== null} pending={actions.pending === "toggle"} pendingLabel="Updating…" onPress={() => void actions.toggle()}>
           {status.rule.enabled ? "Pause automation" : "Enable automation"}
         </Button>
-        <Button variant="outline" isDisabled={actions.pending !== null} pending={actions.pending === "run"} pendingLabel="Queueing…" onPress={() => void actions.runNow()}>Run now</Button>
-        {actions.hasEdits && <span className="connection-note">Run now uses the saved task.</span>}
+        <RunControls rule={status.rule} actions={actions} />
       </div>
     </>
   )
@@ -232,14 +271,23 @@ function AutomationNotice({ preview, notice, timeZone }: { preview: Preview | nu
 
 function AutomationBody({ actions, token, conversation, onViewTurn }: Pick<WorkAutomationProps, "token" | "conversation" | "onViewTurn"> & { actions: AutomationActions }) {
   const { status, loadError, draft, preview, notice, error } = actions
+  const feedback = (
+    <>
+      <AutomationNotice preview={preview} notice={notice} timeZone={draft.timeZone} />
+      <FieldError className="field-error">{error}</FieldError>
+    </>
+  )
   return (
     <div className="automation-body">
       {!status && !loadError && <p role="status">Reading automations…</p>}
       {loadError && <AutomationLoadError message={loadError} onRefresh={actions.refresh} />}
-      {status && <AutomationSettings actions={actions} status={status} />}
-      {status && <WorkSlackDestination token={token} conversation={conversation} status={status} />}
-      <AutomationNotice preview={preview} notice={notice} timeZone={draft.timeZone} />
-      <FieldError className="field-error">{error}</FieldError>
+      {status && <SavedSchedule status={status} actions={actions} />}
+      {actions.runFeedback && feedback}
+      {status && <>
+        <AutomationSettings actions={actions} status={status} />
+        <WorkSlackDestination token={token} conversation={conversation} status={status} />
+      </>}
+      {!actions.runFeedback && feedback}
       {status?.rule && <RunHistory runs={status.runs} onViewTurn={onViewTurn} />}
     </div>
   )
@@ -249,7 +297,6 @@ function AutomationSettings({ actions, status }: { actions: AutomationActions; s
   if (!status.scope) return <p className="connection-note">Automations are available in persistent Work conversations.</p>
   return (
     <>
-      <SavedSchedule status={status} actions={actions} />
       {status.slackDestination && <div className="review-sync-option">
         <input id="automation-slack-delivery" type="checkbox" checked={actions.slackDelivery} disabled={actions.pending !== null}
           onChange={(event) => actions.setSlackDelivery(event.currentTarget.checked)} />
@@ -266,7 +313,7 @@ function AutomationSettings({ actions, status }: { actions: AutomationActions; s
 export function WorkAutomation(props: WorkAutomationProps) {
   const session = useSession()
   if (session.status === "signed-in" && activeAgent(session.session)?.role === "member") return null
-  return <AutomationPanel {...props} />
+  return <AutomationPanel key={props.conversation} {...props} />
 }
 
 function AutomationPanel(props: WorkAutomationProps) {

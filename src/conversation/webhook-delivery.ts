@@ -24,7 +24,7 @@ interface Context {
   matches(left: AutomationScope, right: AutomationScope | null): boolean
   withLock<T>(task: () => Promise<T>): Promise<T>
   accept(stored: StoredAutomation, task: string, id: string): Promise<RunReceipt>
-  bounded(runs: RunReceipt[]): Promise<RunReceipt[]>
+  bounded(txn: DurableObjectTransaction, runs: RunReceipt[], scope: AutomationScope): Promise<RunReceipt[]>
 }
 
 async function rateLimited(txn: DurableObjectTransaction, now: number) {
@@ -101,7 +101,7 @@ async function receive(context: Context, txn: DurableObjectTransaction, stored: 
   const entry = await run(context, stored, hook, event)
   const status = entry.status === "queued" ? "accepted" : entry.status === "skipped" ? "skipped" : "failed"
   const receipt: Receipt = { digest, at: now, runID: entry.runID, status }
-  stored.runs = await context.bounded([...stored.runs, entry])
+  stored.runs = await context.bounded(txn, [...stored.runs, entry], stored.scope)
   await txn.put(context.storageKey, stored)
   await txn.put(key, receipt)
   await txn.put(logPrefix + String(now + windowMs).padStart(15, "0") + ":" + entry.runID, key)
