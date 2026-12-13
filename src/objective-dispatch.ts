@@ -21,7 +21,7 @@ import { ownerIdentity } from "./workspace-owner-identity"
 
 export type ObjectiveContext = {
   request: Request; env: Env; agent: AgentRef; userID: string; owner: boolean
-  store(action?: object, write?: object): Promise<Response>
+  store(action?: object, write?: object, writerHash?: string): Promise<Response>
 }
 
 export async function currentOwner({ env, agent, userID, owner }: ObjectiveContext) {
@@ -31,14 +31,18 @@ export async function currentOwner({ env, agent, userID, owner }: ObjectiveConte
 }
 
 async function live(ctx: ObjectiveContext, ownerHash: string) {
-  const { request, env, userID, agent } = ctx
+  const { request, env, userID } = ctx
   const auth = await authenticateRequest(request, env)
   if (!auth.ok || auth.actor.kind !== "session" || auth.actor.userID !== userID ||
     auth.actor.sessionID !== request.headers.get("x-aboiteau-session-id")) return false
   const fresh = await authorizeWorkspace(request, env, auth.actor)
   if (fresh instanceof Response || fresh.role !== "owner" || !can(fresh, "work.use")) return false
-  return fresh.agentScope === request.headers.get("x-aboiteau-agent-scope") && fresh.agent.tenantID === agent.tenantID &&
-    fresh.agent.agentID === agent.agentID && await currentOwner(ctx) === ownerHash
+  return fresh.agentScope === request.headers.get("x-aboiteau-agent-scope") &&
+    sameAgent(fresh.agent, ctx.agent) && await currentOwner(ctx) === ownerHash
+}
+
+function sameAgent(first: AgentRef, second: AgentRef) {
+  return first.tenantID === second.tenantID && first.agentID === second.agentID
 }
 
 async function settings({ env, agent }: ObjectiveContext) {
@@ -62,13 +66,8 @@ export async function eligibility(ctx: ObjectiveContext, value: StoredObjective)
 
 async function beforeSend(ctx: ObjectiveContext, link: ObjectiveBinding) {
   if (!await live(ctx, link.ownerHash)) return false
-  const response = await ctx.store()
-  if (!response.ok) return false
-  const { record, link: saved } = await response.json<StoredObjective>()
-  const current = await settings(ctx)
-  return saved?.turnID === link.turnID && record.current.revision === link.objectiveRevision &&
-    current.version === link.settingsVersion && current.onboarding.providerRevision === link.providerRevision &&
-    !dispatchBlock(record, current) && Date.now() - link.authorizedAt < 60_000
+  const response = await ctx.store({ confirmTurn: link.turnID })
+  return response.status === 204
 }
 
 function target({ env, agent }: ObjectiveContext, link: ObjectiveBinding, mutation?: ObjectiveTurnMutation) {
@@ -110,31 +109,35 @@ async function run(ctx: ObjectiveContext, value: StoredObjective, link: Objectiv
   if (result.charge) await settle(ctx, link, result.charge)
 }
 
+function modelInput(order: StoredObjective["record"]["current"]["workOrder"]) {
+  const content = workOrderPrompt(order.goal, order)
+  const input = normalizeProviderRequest("chat", { model: channelModel, messages: [{ role: "user", content }] },
+    { mode: "model", alias: channelModel })
+  return input instanceof Response ? undefined : input.upstream
+}
+
 export async function dispatch(ctx: ObjectiveContext, value: StoredObjective, dispatch: ObjectiveDispatch, ownerHash: string) {
   const { record } = value
   if (dispatch.expectedRevision !== record.current.revision) return issue(409, "Review the latest goal revision.")
   if (value.link) return retry(ctx, value, value.link)
   const ready = await eligibility(ctx, value)
   if (typeof ready === "string") return issue(409, "This goal cannot start. Check its questions, budget and agent configuration.")
-  const { workOrder } = record.current
-  const prompt = workOrderPrompt(workOrder.goal, workOrder)
-  const input = normalizeProviderRequest("chat", { model: channelModel, messages: [{ role: "user", content: prompt }] },
-    { mode: "model", alias: channelModel })
-  if (input instanceof Response || !input.upstream) return issue(422, "This order cannot be sent as one text response.")
+  const upstream = modelInput(record.current.workOrder)
+  if (!upstream) return issue(422, "This order cannot be sent as one text response.")
   const { inputSHA256, criteriaSHA256, objectiveRevision } = await objectiveDecisionPacket(record)
   const pin = { ...ready, inputSHA256, criteriaSHA256, objectiveRevision, ownerHash, turnID: "turn_" + crypto.randomUUID() }
   if (!await live(ctx, ownerHash)) return issue(403, "Workspace access changed.")
   const response = await ctx.store({ dispatch, pin })
   if (!response.ok) return response
   const saved = await response.json<StoredObjective>()
-  if (saved.created && saved.link?.turnID === pin.turnID) await run(ctx, saved, saved.link, input.upstream)
+  if (saved.created && saved.link?.turnID === pin.turnID) await run(ctx, saved, saved.link, upstream)
   return ctx.store()
 }
 
 async function retry(ctx: ObjectiveContext, value: StoredObjective, link: ObjectiveBinding) {
   if (link.objectiveRevision !== value.record.current.revision) return issue(409, "An earlier revision already used this response.")
   const row = await read(ctx, link)
-  if (row?.outcome?.charge && !row.outcome.settled) await settle(ctx, link, row.outcome.charge)
+  if (row?.outcome?.charge && !row.outcome.settled) return reconcile(ctx, value, link.turnID)
   return ctx.store()
 }
 
@@ -150,10 +153,11 @@ async function read(ctx: ObjectiveContext, link: ObjectiveBinding) {
 async function matching(ctx: ObjectiveContext, { record }: StoredObjective, link: ObjectiveBinding) {
   const current = [...record.history, record.current][link.objectiveRevision - 1]
   if (!current) throw new Error("Work revision missing")
-  const input = await objectiveDecisionPacket({ ...record, current })
   const order = current.workOrder
-  const digest = await turnDigest({ text: order.goal, workOrder: order, model: objectiveModel, delivery: "queue" })
-  const row = await read(ctx, link)
+  const [input, digest, row] = await Promise.all([
+    objectiveDecisionPacket({ ...record, current }),
+    turnDigest({ text: order.goal, workOrder: order, model: objectiveModel, delivery: "queue" }), read(ctx, link),
+  ])
   if (input.criteriaSHA256 !== link.criteriaSHA256 || input.inputSHA256 !== link.inputSHA256 ||
     (row && row.digest !== digest)) throw new Error("Work order mismatch")
   return row
@@ -167,20 +171,26 @@ function state(row: ObjectiveTurn | null, authorizedAt: number) {
 
 export async function inspect(ctx: ObjectiveContext, value: StoredObjective, link: ObjectiveBinding) {
   const row = await matching(ctx, value, link)
-  const { objectiveRevision, turnID, inputSHA256, criteriaSHA256, authorizedAt, review } = link
-  const receipt = row?.outcome
-  const execution = objectiveExecution.parse({
-    schemaVersion: 1, profile: "one-response-v1", objectiveRevision, turnID, inputSHA256, criteriaSHA256, authorizedAt,
-    role: "owner", model: objectiveModel, reservationUSD: modelReservationUSD, finishedAt: row?.finishedAt ?? null,
-    state: state(row, authorizedAt), replySHA256: receipt?.replySHA256 ?? null, costUSD: receipt?.charge?.costUSD ?? null,
-    settlement: receipt?.settled ? "settled" : "held", current: objectiveRevision === value.record.current.revision, review,
-  })
+  const execution = projection(value, link, row)
   if (!await live(ctx, link.ownerHash)) return issue(403, "Workspace access changed.")
   if (!validObjectiveExecution(execution, value.record)) throw new Error("Work evidence mismatch")
-  if (!row?.reply || !execution.replySHA256) return { execution }
+  const charge = row?.outcome?.charge
+  if (!row?.reply || !execution.replySHA256) return { execution, charge }
   const reply = row.reply
   if (await sha256Hex(reply) !== execution.replySHA256) throw new Error("Work reply mismatch")
-  return { execution, result: objectiveResult.parse({ schemaVersion: 1, objectiveRevision, turnID, replySHA256: execution.replySHA256, reply }) }
+  const { objectiveRevision, turnID } = link
+  return { execution, charge, result: objectiveResult.parse({ schemaVersion: 1, objectiveRevision, turnID, replySHA256: execution.replySHA256, reply }) }
+}
+
+function projection(value: StoredObjective, link: ObjectiveBinding, row: ObjectiveTurn | null) {
+  const { objectiveRevision, turnID, inputSHA256, criteriaSHA256, authorizedAt, review } = link
+  const receipt = row?.outcome ?? { charge: null, settled: false, replySHA256: null }
+  return objectiveExecution.parse({
+    schemaVersion: 1, profile: "one-response-v1", objectiveRevision, turnID, inputSHA256, criteriaSHA256, authorizedAt,
+    role: "owner", model: objectiveModel, reservationUSD: modelReservationUSD, finishedAt: row?.finishedAt ?? null,
+    state: state(row, authorizedAt), replySHA256: receipt.replySHA256, costUSD: receipt.charge?.costUSD ?? null,
+    settlement: receipt.settled ? "settled" : "held", current: objectiveRevision === value.record.current.revision, review,
+  })
 }
 
 export async function reconcile(ctx: ObjectiveContext, value: StoredObjective, turnID: string) {
@@ -188,8 +198,7 @@ export async function reconcile(ctx: ObjectiveContext, value: StoredObjective, t
   if (!link || turnID !== link.turnID) return issue(409, "Check the original turn before reconciling its usage.")
   const checked = await inspect(ctx, value, link)
   if (checked instanceof Response) return checked
-  const row = await matching(ctx, value, link)
-  if (!row?.outcome?.charge) return issue(409, "No known charge to reconcile.")
-  if (!row.outcome.settled) await settle(ctx, link, row.outcome.charge)
+  if (!checked.charge) return issue(409, "No known charge to reconcile.")
+  if (checked.execution.settlement !== "settled") await settle(ctx, link, checked.charge)
   return ctx.store()
 }

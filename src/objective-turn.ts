@@ -46,6 +46,10 @@ async function update(txn: DurableObjectTransaction, id: string, action: Objecti
     return new Response(null, { status: 204 })
   }
   if (raw || turn.state !== "dispatched") return invalid()
+  return complete(txn, store, id, action)
+}
+
+async function complete(txn: DurableObjectTransaction, store: ConversationStore, id: string, action: z.infer<typeof finish>) {
   const { reply, charge } = action
   if (reply && !charge) return invalid()
   if (reply) await store.appendEvent({ type: "assistant", turnID: id, text: reply })
@@ -54,20 +58,24 @@ async function update(txn: DurableObjectTransaction, id: string, action: Objecti
   return new Response(null, { status: 204 })
 }
 
+function observedState(item: ObjectiveTurn["outcome"], reply?: string) {
+  return !item ? "dispatched" : !item.charge ? "unknown" : reply ? "completed" : "failed"
+}
+
 async function read(txn: DurableObjectTransaction, id: string) {
   const saved = await new ConversationStore(txn).readTurnOutput(id)
   if (!saved) return new Response(null, { status: 404 })
   const { digest, finishedAt } = saved.turn
   const item = outcome.nullable().parse(await txn.get(receipt) ?? null)
   const reply = saved.reply
-  const state = !item ? "dispatched" : !item.charge ? "unknown" : reply ? "completed" : "failed"
+  const state = observedState(item, reply)
   if (saved.turn.state !== state || (item?.replySHA256 ?? null) !== (reply ? await sha256Hex(reply) : null)) return invalid()
   return Response.json({ id, digest, finishedAt, outcome: item, reply } satisfies ObjectiveTurn)
 }
 
 /** Private, single-turn Work address outside the public conversation alphabet.
  * No scheduler, runtime, public mutation or client-selected completion input. */
-export function objectiveTurn(request: Request, ctx: DurableObjectState, key?: string) {
+export function objectiveTurn(request: Request, ctx: DurableObjectState, key = ctx.id.name) {
   const agent = parseConversationKey(key)
   const id = key?.split("/objective-turn-")[1]
   if (!agent || !id || key !== conversationKey(agent, "/objective-turn-" + id)) return

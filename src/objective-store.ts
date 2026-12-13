@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { admission, objectiveAdmission, issue as error } from "./objective-admission"
+import { admission, objectiveAdmission, objectiveBinding, issue as error } from "./objective-admission"
 import type { HarnessSettings } from "./settings"
 import {
   objectiveID, objectiveRevision, objectiveRevisionLimit, objectiveWrite,
@@ -12,18 +12,18 @@ const conflict = () => error(409, "Objective changed. Reload and compare your ed
 const address = z.strictObject({
   objectiveID, tenantID: z.string(), agentID: z.string(), subject: z.string().regex(/^[a-f0-9]{64}$/),
 })
-const internal = address.extend({ write: objectiveWrite.optional(), action: admission.optional() })
+const internal = address.extend({ writerHash: objectiveBinding.shape.ownerHash.optional(), write: objectiveWrite.optional(), action: admission.optional() })
 type Input = z.infer<typeof internal>
 type Address = z.infer<typeof address>
 
 const head = address.extend({
-  schemaVersion: z.literal(1), revision: z.int().positive().max(objectiveRevisionLimit),
+  link: objectiveBinding.optional(), schemaVersion: z.literal(1), revision: z.int().positive().max(objectiveRevisionLimit),
 })
 const maxObjectives = 128
 
-function readRecord(rows: Map<string, unknown>, key: string, owner: Address): ObjectiveRecord | null {
+function readRecord(rows: Map<string, unknown>, key: string, owner: Address) {
   if (rows.size === 0) return null
-  const { schemaVersion, revision, ...identity } = head.parse(rows.get(key))
+  const { schemaVersion, revision, link, ...identity } = head.parse(rows.get(key))
   if (JSON.stringify(identity) !== JSON.stringify(owner) || rows.size !== revision + 1) throw new Error("objective scope or revision mismatch")
   const versions = Array.from({ length: revision }, (_, index) => {
     const item = objectiveRevision.parse(rows.get(key + (index + 1)))
@@ -33,7 +33,7 @@ function readRecord(rows: Map<string, unknown>, key: string, owner: Address): Ob
   const current = versions.pop()
   if (!current) throw new Error("objective history missing")
   const { tenantID, agentID, objectiveID } = owner
-  return { schemaVersion, objectiveID, tenantID, agentID, current, history: versions }
+  return { record: { schemaVersion, objectiveID, tenantID, agentID, current, history: versions }, link: link ?? null }
 }
 
 function unchanged(current: ObjectiveRevision, write: ObjectiveWrite) {
@@ -62,21 +62,35 @@ function reconcile(record: ObjectiveRecord | null, write: ObjectiveWrite) {
 
 // One append and head in the same transaction. Nothing here can create an
 // execution, spend reservation, decision answer, or durable delegation.
-async function change(txn: DurableObjectTransaction, owner: Address, write?: ObjectiveWrite) {
-  const key = `objective-record:v1:${owner.subject}:${owner.objectiveID}:`
+async function change(txn: DurableObjectTransaction, key: string, owner: Address, input: Input) {
   const rows = await txn.list({ prefix: key, limit: objectiveRevisionLimit + 2 })
-  const record = readRecord(rows, key, owner)
-  if (!write) return record ?? error(404, "Objective not found.")
-  const known = reconcile(record, write)
+  const saved = readRecord(rows, key, owner)
+  const { write, writerHash } = input
+  if (!write) return saved ?? error(404, "Objective not found.")
+  if (saved?.link && saved.link.ownerHash !== writerHash) return error(403, "Workspace owner changed.")
+  const known = resolveEdit(saved, write)
   if (known) return known
+  return append({ txn, key, owner }, saved, write)
+}
+
+function resolveEdit(saved: ReturnType<typeof readRecord>, write: ObjectiveWrite) {
+  const known = reconcile(saved?.record ?? null, write)
+  if (known instanceof Response) return known
+  return known ? saved : undefined
+}
+
+async function append({ txn, key, owner }: { txn: DurableObjectTransaction; key: string; owner: Address },
+  saved: ReturnType<typeof readRecord>, write: ObjectiveWrite) {
+  const record = saved?.record ?? null
   const { schemaVersion, expectedRevision, ...intent } = write
   if (!record && !await reserveRecord(txn, owner)) return error(409, "This workspace account has reached its objective limit.")
   const revision = expectedRevision + 1
   const current = { ...intent, revision, recordedAt: Date.now() }
-  await txn.put({ [key]: { schemaVersion, ...owner, revision }, [key + revision]: current })
+  const link = saved?.link ?? null
+  await txn.put({ [key]: { schemaVersion, ...owner, revision, link: link ?? undefined }, [key + revision]: current })
   const { tenantID, agentID, objectiveID } = owner
   const history = record ? [...record.history, record.current] : []
-  return { schemaVersion, objectiveID, tenantID, agentID, current, history, created: !record }
+  return { record: { schemaVersion, objectiveID, tenantID, agentID, current, history }, link, created: !record }
 }
 
 export async function objectiveStore(request: Request, ctx: DurableObjectState, settings: HarnessSettings) {
@@ -90,11 +104,11 @@ export async function objectiveStore(request: Request, ctx: DurableObjectState, 
 }
 
 async function apply(txn: DurableObjectTransaction, input: Input, settings: HarnessSettings) {
-  const { write, action, ...owner } = input
+  const { write, action, writerHash: _writer, ...owner } = input
   if (write && action) return error(400, "Save and authorize separately.")
-  const value = await change(txn, owner, write)
+  const key = `objective-record:v1:${owner.subject}:${owner.objectiveID}:`
+  const value = await change(txn, key, owner, input)
   if (value instanceof Response) return value
-  const { created, ...record } = value as ObjectiveRecord & { created?: boolean }
-  const key = `objective-turn:v1:${owner.subject}:${owner.objectiveID}`
-  return objectiveAdmission(txn, key, record, settings, action, created ? 201 : 200)
+  const status = "created" in value && value.created ? 201 : 200
+  return objectiveAdmission({ txn, key, ...value, settings }, action, status)
 }
