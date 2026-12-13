@@ -11,8 +11,10 @@ Last reconciled 2026-12-12. Previous planning authorities folded in here include
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
 
-See the [delegated work review](#delegated-work-review) for the December 12
-proposal, [four qualification baselines](#qualification-baselines) and
+Begin with [one agent](#single-agent-acceptance). The
+[hybrid follow-up](#hybrid-qualification-review) covers when that same agent
+needs native compute. See the [delegated work review](#delegated-work-review)
+for the December 12 proposal, [four qualification baselines](#qualification-baselines) and
 [the existing package owners](#integrated-review-map).
 
 Start with the [current product sequence](#current-product-sequence). The
@@ -69,6 +71,14 @@ input available when a delegation
 client closes. ChatGPT and other AI surfaces delegate through explicitly selected
 context and an authenticated handle (§5.9). R2-9.7 adds owner-configured agent
 runs on a schedule or when an authorized event matches a saved rule (§5.7.1).
+
+**One agent is the complete default experience.** A user can set up and
+use one agent without configuring a team, supervisor or branch client.
+Keep coordination discoverable through a user-invoked action or documentation.
+Only an explicit user request can enable it for the selected work. Never
+prompt users to add agents, upsell coordination or delegate automatically.
+A native job, a check or a change of client preserves the original agent
+and session.
 
 **User control across harnesses.** An existing coding harness should be able
 to connect once, delegate independent branch work and reconnect after losing
@@ -1302,13 +1312,27 @@ priority labels and sprint list confer no delivery dates, assignments or
 authority for experiments. [Package and review decisions](#integrated-review-map)
 map to existing work. The non-goals in §9, decisions in §10 and gate status stand.
 
-**Working hypothesis from the Chief of Staff brief, December 12.** Start with
-one capable agent. Let the supervisor choose whether to delegate, how to
-sequence work and when to ask for help within the granted budget. Promote
-collaboration for a workload class only if [matched trials](#delegated-work-measures)
-improve independently accepted objectives per total cost under the same
-safety and quality constraints. This tests a product default. Engineering
-assignments still go through the Engineering Manager.
+<a id="single-agent-acceptance"></a>
+**User direction · 12 December 2026.** Product and UX own the one-agent
+journey. Independent QA should exercise it with coordination unavailable
+and again with it available but untouched.
+
+- Complete onboarding, choose a provider, set limits and run a repository-free
+  task. Answer a question or approval, disconnect, reopen the same work and
+  recover after interruption. Verify the original turn, decisions and cost.
+- With a repository bound, edit, run checks, inspect the exact change and
+  explicitly publish a draft under the usual permissions. Preserve stop,
+  restore and retry controls. Require no invitation, branch slot, second
+  agent, extra grant for collaboration or prompt to enable it in either flow.
+- Verify ordinary submissions, retries, schedules, webhooks and recovery
+  never introduce additional agents on their own. Separately, find the
+  optional coordination controls, request scoped branch work and confirm
+  only the requested assignments run. A later unrelated task starts solo.
+
+This supersedes [the earlier default hypothesis](https://github.com/chester-hill-solutions/cf-opencode/pull/383).
+The [matched trials](#delegated-work-measures) can inform the design of
+user-requested collaboration. Engineering assignments still go through
+the Engineering Manager.
 
 Treat inferred overlap, suspected dependencies and estimated cost as advice.
 Enforce explicit authorized prerequisites, identity, tenant and grant
@@ -1414,7 +1438,7 @@ bounded internal research within existing authority.
    and a public-API repo-to-draft integration. G3 still requires demand.
 
 <a id="delegated-work-exercise"></a>
-**Proposed minimum exercise · R1-4, R2-9, G0/G1-C**
+**Proposed opt-in coordination exercise · R1-4, R2-9, G0/G1-C**
 
 1. Run read-only setup diagnostics. From a supported client freeze the goal,
    base commit, policy, independent acceptance test and cost ceiling. Keep
@@ -2554,6 +2578,43 @@ Cost per accepted task includes failed attempts and the persistent Stow
 service's idle time. Record this digest with the candidate, fixture digests,
 rates and run budget before comparative measurement. The hosted-run holds
 still apply.
+
+<a id="hybrid-qualification-review"></a>
+**Hybrid harness follow-up · 12 December 2026.** Keep Now 3 and WP-09
+under the existing PORT owners. The [local mixed run](evidence/hybrid-mixed-2026-12-02.json)
+and [storage recovery checks](evidence/hybrid-storage-recovery-2026-12-02.json)
+cover deterministic execution and Stow 0.4.4. The blocked eviction probe
+remains unverified. Hosted cost, arbitrary crash recovery and release
+readiness remain open. Retain the supported native path. One agent must
+be able to complete work in every supported profile.
+
+1. Runtime and Release pin each candidate and document the operations
+   supported in each profile. Storage reproduces metadata, competing writer,
+   exact materialization and crash tests on both persistent Stow candidates.
+   Record which backend owns the one writable revision.
+2. Runtime and Security apply [Q1 and Q2](#qualification-baselines) to
+   light and native execution. Check CPU, time, output and network limits, then
+   scoped native jobs, revocation, cancellation and descendant cleanup.
+   Reconcile a lost dispatch reply against the original handle. Require
+   confirmed termination and durable edits or retained conflicts before
+   releasing compute. Bounded effect recovery comes first under PORT-5b.2.
+3. Evaluation and independent QA seek separate operator approval and an
+   enforceable spending ceiling before the matched experiment. The protocol
+   remains `not-measured` with `executionEligible: false`. Keep its 36 ordinary
+   and 24 fault attempts, separate Git fixture and startup and idle samples.
+   Preserve the R0-23 matrix. Compare compute routing with one agent in
+   both arms. Keep the [coordination study](#delegated-work-measures) separate.
+4. Link raw receipts, acceptance counts, 95% confidence intervals and failures
+   by workload in the weekly decision packet. Reconcile billed light and
+   native resource time, idle time, materialization, Stow, inference and
+   interventions per accepted task. Show evaluator cost separately. Vary
+   native demand and bursts in [Q4](#qualification-baselines) and measure
+   waiting and starvation across tenants. Fewer occupied slots alone
+   cannot establish savings.
+5. Product and Platform record which profiles merit further qualification,
+   narrowing or deferral. Keep missing costs, insufficient samples and
+   unequal arms inconclusive. A favorable result leaves PORT-G, G0, G1 and
+   G1-C in force. Release, live spend and external pilots still need approval.
 
 | Slice | Depends / reuse | Deliverable and verification |
 |---|---|---|
@@ -4783,14 +4844,15 @@ admission estimate is insufficient.
 For the collaboration study the unit is one whole objective, graded once
 on the integrated revision. A successful tool call or child task contributes
 no separate success. Keep the existing R0-23 matrix and diagnostic suite.
-The proposed arms below supplement them. Use a common hidden grader in
-every arm, including when the harness has no internal verification step.
+The proposed arms below supplement them. B–D require explicit selection
+for the study. Use a common hidden grader in every arm, including when
+the harness has no internal verification step.
 
 | Arm | Treatment |
 | --- | --- |
 | A · Single | One capable agent using ordinary OpenCode. |
 | B · Parallel | Independent workers on fixed isolated assignments with ordinary integration and no shared coordination evidence. |
-| C · Agent-led | The agent chooses delegation and sequencing within the allocation. Provide relevant messages and revision invalidation. |
+| C · Agent-led | Within the user’s explicit delegation request and allocation, the agent chooses assignments and sequencing. Provide relevant messages and revision invalidation. |
 | D · Prescribed | Hold authority, harness and model constant against C. Fix the task graph and prerequisites externally. |
 
 Include isolated fixes, semantic changes without an import edge, multi-module
@@ -4800,9 +4862,10 @@ failure schedule, aggregate spend and time before admission. Record substrate
 differences as confounds. Within C compare context alone, then add messages,
 invalidation and finally an independent operational check one at a time.
 Never expose the held grader to the worker. Predeclare improvement and
-non-inferiority thresholds by workload. Keep the single-agent default for
-inconclusive results. Prefer the least restrictive qualifying mechanism and
-require matched evidence and review before enforcing a graph.
+non-inferiority thresholds by workload. Results cannot change the
+[single-agent default](#single-agent-acceptance) or authorize a prompt to
+delegate. Prefer the least restrictive qualifying mechanism and require
+matched evidence and review before enforcing a graph in an opted-in study.
 
 **Cost per independently accepted task** equals total attributable inference,
 compute, storage and human review/intervention cost across all attempts
@@ -4992,7 +5055,7 @@ nor a channel identity can authorize an effect. Require eligible execution host,
 inference endpoint and network path before scoring. Stale required evidence
 blocks placement. Observation alone cannot enforce a route.
 
-**Candidate collaboration contract.** Reuse the [branch connector](../integrations/harness/README.md)
+**Candidate contract for user-requested collaboration.** Reuse the [branch connector](../integrations/harness/README.md)
 and its five operations. Extend [startupBrief](../runtime/opencode/startup/brief.ts)
 with bounded assignment, revisions, blockers, current grants, recovery,
 remaining allocation, slot and cost facts. Label unknown and stale facts.
@@ -5133,6 +5196,11 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (hybrid follow-up and user direction)** — defined the
+  [complete one-agent path](#single-agent-acceptance) and made coordination
+  strictly user-initiated. Mapped the [hybrid proposal](#hybrid-qualification-review)
+  to existing owners, experiments and gates. No rollout or spend approved.
 
 - **2026-12-12 (Chief of Staff brief)** — reconciled [the #344 mapping](#integrated-review-map)
   with the #377 baseline and #380, the single-agent hypothesis, four proposed
