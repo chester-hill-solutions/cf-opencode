@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
-import { isTerminalTurn } from "../../src/turns"
+import { isTerminalTurn } from "../../src/turn-policy"
 import { ApiError } from "../shared/api"
 import { cancelWork, errorMessage, type ListedTurn } from "./work-data"
 

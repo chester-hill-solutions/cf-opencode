@@ -1,6 +1,6 @@
 import { KEY_PATTERN } from "../../src/conversation-key"
 import { agentKeyPrefix, parseConversationKey, type AgentRef } from "../../src/tenancy"
-import { TURN_KEY_WINDOW_MS } from "../../src/turns"
+import { TURN_KEY_WINDOW_MS } from "../../src/turn-policy"
 import type { WorkOrderInput } from "../../src/work-order"
 
 const STORAGE_PREFIX = "aboiteau.work.submissions."

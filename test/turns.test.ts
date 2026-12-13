@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationStore, TURN_REPLY_PREFIX, type ConversationState } from "../src/state"
-import { newTurn, TURN_RETENTION_COUNT, TURN_RETENTION_MS, turnDigest } from "../src/turns"
+import {
+  abandonedTurn, admitTurn, newTurn, transitionedTurn, turnDigest,
+  TURN_KEY_LIMIT, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS,
+} from "../src/turns"
 
 /**
  * R1-4a D1: one turn reference per accepted request, replayable, conflict
@@ -117,6 +120,51 @@ describe("turn identity", () => {
 })
 
 describe("turn retention", () => {
+  it("protects a legacy admission on rollover without renewing its key or blocking an abandoned retry", () => {
+    const start = Date.now()
+    // Simulate a pre-upgrade record with the key-to-turn mapping only in the bounded index.
+    const turns = Array.from({ length: TURN_KEY_LIMIT }, (_, index) => newTurn({
+      delivery: "queue", state: index === 0 ? "accepted" : "completed", digest: `digest-${index}`, acceptedAt: start + index,
+    }))
+    const turnKeys = Object.fromEntries(turns.map(turn => [`key-${turn.digest}`, {
+      turnID: turn.id, digest: turn.digest, at: turn.acceptedAt,
+    }]))
+    const first = turns[0]
+    if (!first) throw new Error("Expected a legacy admission")
+    const key = `key-${first.digest}`
+    const now = start + TURN_KEY_LIMIT
+    const fresh = (digest: string, acceptedAt = now) => newTurn({ delivery: "queue", state: "accepted", digest, acceptedAt })
+    const { next } = admitTurn({ seen: [], pending: {}, turns, turnKeys }, fresh("rollover"), { key: "next", now })
+    if (!next) throw new Error("Expected a distinct admission")
+    expect(next.turnKeys?.[key]).toBeUndefined()
+    const retry = admitTurn(next, fresh(first.digest), { key, now })
+    expect(retry.result).toMatchObject({ kind: "replayed", turn: { id: first.id } })
+    expect(retry.next).toBeUndefined()
+    expect(admitTurn(next, fresh("changed"), { key, now }).result).toEqual({ kind: "conflict", turnID: first.id })
+
+    const released = abandonedTurn(next, first.id, key)
+    if (!released) throw new Error("Expected pre-dispatch abandonment")
+    expect(admitTurn(released, fresh(first.digest), { key, now }).result.kind).toBe("created")
+    const completed = transitionedTurn(next, first.id, { state: "completed", finishedAt: now })
+    if (!completed) throw new Error("Expected retained turn")
+    const boundary = start + TURN_KEY_WINDOW_MS
+    expect(admitTurn(completed.next, fresh(first.digest, boundary), { key, now: boundary }).result.kind).toBe("replayed")
+    const expired = boundary + 1
+    expect(admitTurn(completed.next, fresh(first.digest, expired), { key, now: expired }).result.kind).toBe("created")
+  })
+
+  it("keeps missing legacy turns closed on rollover and replays a newly accepted key", () => {
+    const now = Date.now()
+    const turnKeys = Object.fromEntries(Array.from({ length: TURN_KEY_LIMIT }, (_, i) =>
+      [`legacy-${i}`, { turnID: `pruned-${i}`, digest: "prior", at: now - 1 }]))
+    const fresh = newTurn({ delivery: "queue", state: "accepted", digest: "new", acceptedAt: now })
+    const { next } = admitTurn({ seen: [], pending: {}, turnKeys }, fresh, { key: "constructor", now })
+    if (!next) throw new Error("Expected a distinct admission")
+    expect(Object.keys(next.turnKeys ?? {})).toHaveLength(TURN_KEY_LIMIT)
+    expect(admitTurn(next, { ...fresh, digest: "prior" }, { key: "legacy-0", now }).result.kind).toBe("expired")
+    expect(admitTurn(next, fresh, { key: "constructor", now }).result.kind).toBe("replayed")
+  })
+
   it("keeps the newest window and never prunes a referenced turn", async () => {
     const stub = env.CONVERSATION.getByName("turns:retention")
     const result = await runInDurableObject(stub, async (_instance, runtime) => {

@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { branchGrant, branchTargets, type BranchTarget } from "./branch-grant"
 import { sha256Hex } from "./control-auth"
-import { turnDigest } from "./turns"
+import { turnDigest } from "./turn-policy"
 import { objectiveGoal as goal, objectiveWorkOrder as order } from "./objective-record"
 
 // This pilot has one fixed dependency graph. Integration consumes both outputs.

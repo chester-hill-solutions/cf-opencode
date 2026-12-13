@@ -1,6 +1,6 @@
 import type { ConversationState } from "./conversation-state"
 import type { AdmissionFailure, TurnRecord, TurnState } from "./turns"
-import { isTerminalTurn, reconcileLostQueueTurn } from "./turns"
+import { isTerminalTurn, reconcileLostQueueTurn } from "./turn-policy"
 import { settlementStatus } from "./settlement"
 import { turnRetryStatus } from "./conversation/failure-policy"
 
