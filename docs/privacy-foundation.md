@@ -31,7 +31,7 @@ Display the scope, recipient, lack of retrieval, retry costs, retained metadata 
 
 [Archive encryption](../src/conversation/archive-keys.ts) uses deployment secrets and supports old keys for recovery. The current archive workspace identifier comes from deployment configuration. Encrypted, restorable content is still retained. The current archive design does not provide independent customer key custody.
 
-The next [owned trace](roadmap.md) work must meet these gates before accepting any payloads.
+The [offline trace tool](customer-trace-bundles.md) supports customer-held decryption for separately approved bundles. It leaves the existing archive system unchanged. Hosted [trace capture](roadmap.md#customer-held-data) still needs these gates before accepting any payloads.
 
 1. Use metadata by default. Require a distinct authorized tenant policy for payload capture, with purpose and expiry. Redact before indexing, spooling or exporting. Keep support, training and ordinary diagnostics separate.
 2. Generate a fresh data key for each bundle. Authenticate tenant, workspace, run, purpose, schema and key version with the ciphertext. Wrap keys under a distinct tenant key outside agent access. Deny plaintext fallback. A customer-controlled decrypt grant allows service access while valid. For customer-only offline decryption, seal to a customer public key without retaining a service-readable copy.
