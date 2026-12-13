@@ -286,6 +286,24 @@ describe("trusted workspace check dispatch", () => {
     expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
   })
 
+  it("rejects an ordinary review if the binding changes during the head read", async () => {
+    const key = "review-binding-moved"
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
+      const { graph, store } = await fixture(instance, state)
+      instance.transport = () => ({ async fetch() {
+        const workspaceRepository = { ...graph.workspaceRepository, bindingID: crypto.randomUUID() }
+        await state.storage.put("state", { ...await store.get(), workspaceRepository })
+        return Response.json({ ...graph, objects: undefined })
+      } })
+    })
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(response.status).toBe(409)
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(await response.json()).toEqual({ error: "The workspace binding changed. Refresh Review to read the current evidence." })
+  })
+
   it("retains the offline setup source export without counting it as review evidence", async () => {
     const key = "review-offline-setup-export", stub = env.CONVERSATION.getByName(key)
     const requestID = crypto.randomUUID(), apiHeaders = { authorization: "Bearer test-token" }
@@ -517,7 +535,9 @@ describe("trusted workspace check dispatch", () => {
     expect(result.headers.get("content-disposition")).toBe(`attachment; filename="aboiteau-${selection.commit.slice(0, 12)}.patch"`)
     expect(result.headers.get("cache-control")).toBe("no-store")
     const { bindingID: _bindingID, ...revision } = selection
-    expect(parseWorkspacePatch(new Uint8Array(await result.arrayBuffer()))).toEqual({ revision, diff: payload })
+    const bytes = new Uint8Array(await result.arrayBuffer())
+    expect(parseWorkspacePatch(bytes)).toEqual({ revision, diff: payload })
+    expect(() => parseWorkspacePatch(bytes.slice(0, -1))).toThrow("byte count")
     expect((await SELF.fetch(query({ tree: "e".repeat(40) }), { headers: auth })).status).toBe(409)
 
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {

@@ -23,8 +23,8 @@ export function workspacePatchFilename(commit: string): string {
   return `aboiteau-${commit.slice(0, 12)}.patch`
 }
 
-export function workspacePatchHeader(repository: string, revision: WorkspacePatchRevision): string {
-  return `${patchTitle}${JSON.stringify({ repository, ...revision })}\n\n`
+export function workspacePatchHeader(repository: string, revision: WorkspacePatchRevision, diffBytes?: number): string {
+  return `${patchTitle}${JSON.stringify({ repository, ...revision, diffBytes })}\n\n`
 }
 
 /** Read only the metadata as text. The Git patch itself may have non-UTF-8 bytes. */
@@ -32,9 +32,13 @@ export function parseWorkspacePatch(bytes: Uint8Array<ArrayBuffer>, expectedRepo
   const end = bytes.subarray(0, WORKSPACE_PATCH_HEADER_MAX_BYTES).indexOf(10, patchTitle.length)
   const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(0, Math.max(0, end)))
   if (!header.startsWith(patchTitle) || bytes[end + 1] !== 10) throw new Error("The file has no Aboiteau patch metadata.")
-  const { repository, base, commit, tree } = JSON.parse(header.slice(patchTitle.length)) as Record<string, unknown>
+  const { repository, base, commit, tree, diffBytes } = JSON.parse(header.slice(patchTitle.length)) as Record<string, unknown>
   if (expectedRepository !== undefined && repository !== expectedRepository) throw new Error("The patch belongs to a different repository.")
   const diff = bytes.subarray(end + 2)
   if (diff.byteLength > WORKSPACE_PATCH_MAX_BYTES) throw new Error("The patch exceeds the 4 MiB size limit.")
+  // Older v1 patches omit the count. Never infer completeness from the last Git line.
+  if (diffBytes !== undefined && diffBytes !== diff.byteLength) {
+    throw new Error("The patch byte count does not match its header. Refresh Review and download the patch again.")
+  }
   return { revision: parseWorkspacePatchRevision(base, commit, tree), diff }
 }

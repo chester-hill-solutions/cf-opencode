@@ -89,7 +89,7 @@ async function revisionResponse(checks: ConversationWorkspaceChecks, binding: Wo
   revision: ReturnType<typeof workspaceReviewSelection>["revision"], changes: boolean): Promise<Response> {
   if (changes) return Response.json(await checks.reviewChanges(binding, revision), { headers: noStore })
   const diff = await checks.reviewPatch(binding, revision)
-  const header = workspacePatchHeader(binding.repository, revision)
+  const header = workspacePatchHeader(binding.repository, revision, diff.byteLength)
   return new Response(new Blob([header, new Uint8Array(diff)]), { headers: {
     ...noStore, "content-type": "application/octet-stream", "x-content-type-options": "nosniff",
     "content-disposition": `attachment; filename="${workspacePatchFilename(revision.commit)}"`,
@@ -182,17 +182,12 @@ async function reviewRequest(
   try {
     const state = await store.get()
     const review = await readPublicReview(state, checks, dispatcher, request)
-    if (await reviewEvidenceBindingChanged(review, store, state)) {
+    if (JSON.stringify(reviewBinding(await store.get())) !== JSON.stringify(reviewBinding(state))) {
       return patchError(409, "The workspace binding changed. Refresh Review to read the current evidence.")
     }
     return Response.json(review, { headers: noStore })
   }
   catch { return patchError(503, "Workspace review is unavailable.") }
-}
-
-async function reviewEvidenceBindingChanged(review: WorkspaceReview, store: ConversationStore, state: ConversationState): Promise<boolean> {
-  if (!review.offlineSetup?.length && !review.projectSetup?.length && !review.githubCI?.observations.length) return false
-  return JSON.stringify((await store.get()).workspaceRepository) !== JSON.stringify(state.workspaceRepository)
 }
 
 function reviewBinding(state: ConversationState) {

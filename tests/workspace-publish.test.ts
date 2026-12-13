@@ -165,6 +165,25 @@ describe("reviewed workspace publish route", () => {
     expect(f.store.size).toBe(0)
   })
 
+  test("rejects a publication selection and prior receipt if the binding changes during observation", async () => {
+    const f = fixture()
+    f.github()
+    f.store.set(PUBLICATION_KEY, legacy)
+    let current = binding
+    const response = await status(f.deps({
+      state: async () => ({ ...await f.deps().state(), workspaceRepository: current }),
+      reviewHead: async () => {
+        current = { ...binding, bindingID: otherID }
+        return { commit: revision.commit, tree: revision.tree }
+      },
+    }))
+    expect(response.status).toBe(409)
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(await response.json()).toEqual({ code: "WORKSPACE_REVIEW_BINDING_CHANGED", error: "The repository binding changed. Refresh Review before publishing." })
+    expect(f.store.get(PUBLICATION_KEY)).toEqual(legacy)
+    expect(f.controlBodies).toEqual([])
+  })
+
   test("sends the frozen revision to explicit runtime preparation and records the draft at that commit", async () => {
     const f = fixture()
     f.github()

@@ -147,6 +147,9 @@ async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   if (!binding) return reply({ selection: null, pending: null, publication: null })
   const { pending, publication, evidence } = await readWorkspacePublicationReview(deps.storage, binding)
   const selection = pending ? null : await readSelection(deps, binding)
+  if (JSON.stringify(await currentBinding(deps)) !== JSON.stringify(binding)) {
+    return reply({ code: "WORKSPACE_REVIEW_BINDING_CHANGED", error: "The repository binding changed. Refresh Review before publishing." }, 409)
+  }
   return reply({ selection, pending, publication, ...(evidence ? { evidence } : {}) })
 }
 
