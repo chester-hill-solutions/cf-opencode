@@ -4,10 +4,9 @@ import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { webhookManagement } from "./automation-webhook-route"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
-import { activeBrowserAgent } from "./browser-agent-access"
+import { authorizeWorkspace, can, type AuthorizedWorkspace } from "./workspace-authorization"
 import type { AuthActor } from "./auth-session"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
-import type { TeamRole } from "./workspace-team"
 import type { BrowserQuestionAccess } from "./questions"
 import { isBranchConversation, KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
@@ -117,60 +116,75 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef): P
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | BrowserQuestionAccess | undefined> {
   if (actor.kind === "bearer") return undefined
-  const operation = `${request.method} ${url.pathname}`
   try {
-    const selection = await activeBrowserAgent(request, env, actor)
-    if (selection instanceof Response) return selection
-    if (operation === "GET /api/models") return undefined
-    const { active: agent, agentScope } = selection
-    if (!agent) return denied()
-    if (url.pathname === "/api/agent/slack-access") return slackRoute(request, env, actor.userID, agent).catch(unavailable)
-    if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent).catch(unavailable)
-    const delegated = await delegatedAction(selection.role, operation, env, agent)
-    if (delegated) return delegated
-    const response = await scopedAction({ request, env, url, actor, agent, operation, agentScope })
-    if (response) return response
-    return questionAccess(actor, agent, selection.role)
+    const workspace = await authorizeWorkspace(request, env, actor)
+    if (workspace instanceof Response) return workspace
+    return await browserWorkspaceAction(request, env, url, { actor, workspace })
   } catch { return unavailable() }
 }
 
-/** Work access alone cannot save project rules or overwrite agent credentials. */
-function questionAccess(actor: BrowserActor, agent: AgentRef, role?: TeamRole): BrowserQuestionAccess {
-  const home = actor.binding?.tenantID === agent.tenantID && actor.binding.agentID === agent.agentID
-  return home || role === "owner" || role === "admin" ? "manager" : "work"
+function browserWorkspaceAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: AuthorizedWorkspace }) {
+  const operation = request.method + " " + url.pathname
+  const { agent } = workspace
+  if (operation === "GET /api/models") return undefined
+  if (url.pathname === "/api/agent/slack-access") {
+    if (!can(workspace, "slack.manage")) return request.method === "GET"
+      ? Response.json({ role: "restricted" }, { headers: noStore }) : denied()
+    return slackRoute(request, env, actor.userID, agent)
+  }
+  // Invitations and team edits are authorized in the serialized directory.
+  // A recipient can preview and join without already being a member.
+  if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent)
+  if (operation === "GET /api/conversations") return can(workspace, "work.use") ? scopedRegistry(env, agent) : denied()
+  if (operation === "GET /api/usage") return can(workspace, "usage.read") ? scopedUsage(env, agent) : denied()
+  return scopedAction({ request, env, url, actor, workspace, operation })
 }
 
-async function delegatedAction(role: string | undefined, operation: string, env: Env, agent: AgentRef) {
-  if (role === "member" && memberRestricted(operation)) return denied()
-  if (role !== "admin" || operation !== "GET /api/agent/name") return
+async function adminName(env: Env, agent: AgentRef) {
   const row = await env.TENANCY?.prepare("SELECT name FROM agents WHERE id=?1 AND tenant_id=?2")
     .bind(agent.agentID, agent.tenantID).first<{ name: string }>()
   if (!row) return unavailable()
   return Response.json({ name: row.name, canRename: false, suggestionAvailable: false }, { headers: noStore })
 }
 
-function memberRestricted(operation: string) {
-  const path = operation.slice(operation.indexOf(" ") + 1).split("/").filter(Boolean).join("/")
-  return path.startsWith("api/agent/") || /^api\/conversations\/[^/]+\/workspace\/automation(?:\/|$)/.test(path)
+function scopedAction({ request, env, url, actor, workspace, operation }: {
+  request: Request; env: Env; url: URL; actor: BrowserActor; workspace: AuthorizedWorkspace; operation: string
+}) {
+  const { agent, agentScope } = workspace
+  if (url.pathname === keyPath) {
+    if (!can(workspace, "provider-keys.manage")) return denied()
+    return manageProviderKeys(request, env, actor, { agent, scope: agentScope })
+  }
+  if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
+    if (!can(workspace, "webhooks.manage") || !matchesSelection(request, actor, agentScope)) return denied()
+    return webhookManagement(request, env, agent, actor.userID)
+  }
+  if (operation === "GET /api/agent/automations") {
+    return can(workspace, "automations.manage") ? agentAutomations(env, url, agent) : denied()
+  }
+  if (url.pathname.startsWith("/api/agent/")) return settingsAction(request, env, actor, workspace)
+  return authorizedWork(request, url, actor, workspace)
 }
 
-function scopedAction({ request, env, url, actor, agent, operation, agentScope }: {
-  request: Request; env: Env; url: URL; actor: BrowserActor; agent: AgentRef; operation: string; agentScope: string
-}) {
-  if (url.pathname === keyPath) return manageProviderKeys(request, env, actor, { agent, scope: agentScope }).catch(unavailable)
-  if (/^\/api\/agent\/name(?:\/suggest)?$/.test(url.pathname)) return agentNameRoute(request, env, actor, agent)
-  if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
-    if (!matchesSelection(request, actor, agentScope)) return denied()
-    return webhookManagement(request, env, agent, actor.userID).catch(unavailable)
+function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  const { agent, role } = workspace
+  const { pathname } = new URL(request.url)
+  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
+  if (!can(workspace, "agent.configure")) return denied()
+  if (pathname === "/api/agent/name" && request.method === "GET") {
+    return role === "admin" ? adminName(env, agent) : agentNameRoute(request, env, actor, agent)
   }
-  if (operation === "GET /api/agent/automations") return agentAutomations(env, url, agent).catch(unavailable)
-  if (url.pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent).catch(unavailable)
-  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(url.pathname)) {
-    return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope])).catch(unavailable)
+  if (/^\/api\/agent\/name(?:\/suggest)?$/.test(pathname)) {
+    return can(workspace, "agent.rename") ? agentNameRoute(request, env, actor, agent) : denied()
   }
-  if (operation === "GET /api/conversations") return scopedRegistry(env, agent).catch(unavailable)
-  if (operation === "GET /api/usage") return scopedUsage(env, agent).catch(unavailable)
-  return authorizedWork(request, url, actor, agent)
+  if (pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, agent)
+  return denied()
+}
+
+function providerAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  const { agent, agentScope } = workspace
+  if (!can(workspace, request.method === "GET" ? "providers.read" : "providers.manage")) return denied()
+  return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope]))
 }
 
 function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
@@ -178,13 +192,16 @@ function matchesSelection(request: Request, actor: BrowserActor, agentScope: str
     request.headers.get("x-aboiteau-agent-scope") === agentScope
 }
 
-function authorizedWork(request: Request, url: URL, actor: BrowserActor, agent: AgentRef) {
+function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspace: AuthorizedWorkspace): Response | BrowserQuestionAccess {
+  const { agent } = workspace
   const parts = url.pathname.split("/").filter(Boolean)
   if (!scopedConversation(request, parts, agent)) return denied()
+  const automation = parts[3] === "workspace" && parts[4] === "automation"
+  if (!can(workspace, automation ? "automations.manage" : "work.use")) return denied()
   // A long-lived stream would outlive the access grant. Require a separately
   // authorized snapshot for every shared-agent reply update.
   if (parts[3] === "events" && actor.binding?.tenantID !== agent.tenantID) {
     return new Response(null, { status: 204, headers: noStore })
   }
-  return undefined
+  return can(workspace, "approvals.persist") ? "manager" : "work"
 }

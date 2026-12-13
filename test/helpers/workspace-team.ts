@@ -57,6 +57,13 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   const probe = questionProbe(env, guest, owner)
   expect(await (await probe(shared)).json()).toEqual({ access: "work" })
   expect((await invitee.call(shared, "/api/conversations")).ok).toBe(true)
+  const key = encodeURIComponent(conversationKey(owner.target, "work-questions"))
+  for (const path of ["/api/agent/integrations", "/api/agent/models", "/api/agent/automations",
+    "/api/conversations/" + key + "/workspace/automation", "/api/conversations/" + key + "//workspace/automation"]) {
+    expect((await invitee.call(shared, path)).status).toBe(403)
+  }
+  expect((await invitee.call(shared, "/api/agent/slack-access", {}, "PUT")).status).toBe(403)
+  expect((await invitee.call(shared, "/api/agent/integrations/openai/connect/key", { key: "synthetic" })).status).toBe(403)
   expect((await invitee.call(shared, "/api/agent/preferences")).status).toBe(403)
   expect((await invitee.call(shared, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(shared, send, issue)).status).toBe(403)
@@ -70,6 +77,9 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   const admin = await invitee.read()
   expect(await (await probe(admin)).json()).toEqual({ access: "manager" })
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(200)
+  expect((await invitee.call(admin, "/api/agent/name")).status).toBe(200)
+  expect((await invitee.call(admin, "/api/agent/name", {}, "PUT")).status).toBe(403)
+  expect((await invitee.call(admin, "/api/conversations/" + key + "/workspace/automation/webhook")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/provider-keys")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/provider-keys", {
     expectedRevision: "initial", mode: "agent", dailyRequests: 1, expiresDays: 1, name: "Shared",
@@ -80,6 +90,7 @@ export async function exerciseTeam(env: Env, owner: Actor, guest: Actor) {
   expect((await invitee.call(admin, send, { ...adminInvite, role: "member" })).status).toBe(200)
   expect((await manage()).ok).toBe(true)
   expect((await probe(admin)).status).toBe(403)
+  expect((await invitee.call(admin, "/api/models")).status).toBe(403)
   expect((await directory()).invitations).toHaveLength(0)
   expect((await invitee.call(admin, "/api/conversations")).status).toBe(403)
   expect((await invitee.call(admin, "/api/agent/preferences")).status).toBe(403)
