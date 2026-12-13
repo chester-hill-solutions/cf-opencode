@@ -87,6 +87,8 @@ jobs:
           bun scripts/smoke-work-setup-evidence.ts
           bun scripts/smoke-work-github-ci.ts
           bun scripts/smoke-work-run-claim.ts
+      - name: Exercise private repository accounting through OpenCode and a local Worker
+        run: bun --no-env-file scripts/smoke-repository-runtime.ts
       - name: Recover both delegated turns and verify the offline review
         env:
           OBJECTIVE_REVIEW_SCREENSHOTS: ${{ runner.temp }}/work-review
