@@ -1,5 +1,5 @@
 import type { ConversationState } from "../conversation-state"
-import type { Session } from "./repository-broker-calls"
+import type { Call, Session } from "./repository-broker-calls"
 
 export const brokerState = "repository-broker:v1"
 type Reader = { get<T>(key: string): Promise<T | undefined> }
@@ -30,4 +30,22 @@ export async function repositoryTurn(storage: Reader, target: Target) {
 export async function sealRepositoryTurn(storage: Writer, target: Target) {
   const session = await repositoryTurn(storage, target)
   if (session && !session.stop) await storage.put(brokerState, { ...session, stop: "requested" } satisfies Session)
+}
+
+export function repositoryCallConfirmed(call: Call) {
+  return ["settled", "reconciled", "declined"].includes(call.phase)
+}
+
+/** Ordinary turn closure cannot prove a co-located model hold settled.
+ * Project pending until every exact reservation is accounted for, even
+ * when an operator later reconciles an unknown amount. Never rewrite history. */
+export async function withRepositorySettlement(storage: Reader, state: ConversationState) {
+  if (!state.turns?.some(turn => turn.sessionID && turn.cancellation?.settled)) return state
+  const session = await storage.get<Session>(brokerState)
+  if (!session || session.calls.every(repositoryCallConfirmed)) return state
+  const turns = state.turns.map(turn =>
+    turn.id === session.allocation.turnID && turn.sessionID === session.sessionID && turn.cancellation?.settled
+      ? { ...turn, cancellation: { ...turn.cancellation, settled: false } } : turn,
+  )
+  return { ...state, turns }
 }

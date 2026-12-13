@@ -261,20 +261,8 @@ export class ConversationDeliveryControls {
     target: InterruptIntent,
   ): Promise<StopPreparation> {
     return this.options.storage.transaction(async (): Promise<StopPreparation> => {
-      if (!await this.canPrepareStop(target, text, options)) {
-        return { ok: false, result: failure("interrupt", 409, "runtime_unavailable") }
-      }
-      const state = await this.options.store.get()
-      if (this.options.admitting() || state.phase === "admitting") {
-        return { ok: false, result: failure("interrupt", 409, "admission_in_progress") }
-      }
-      if (!matchesLiveTurn(state, target)) {
-        return { ok: false, result: failure("interrupt", 409, "active turn changed; retry status") }
-      }
-      const existing = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
-      if (existing && sameTurn(existing, target)) {
-        return { ok: false, result: failure("interrupt", 409, "interrupt_pending") }
-      }
+      const refused = await this.interruptRefusal(target, text, options)
+      if (refused) return { ok: false, result: refused }
       const queueWrite = text ? await this.writeQueue(text, options, true) : { kind: "unchanged" as const }
       if (queueWrite.kind === "full") return { ok: false, result: failure("interrupt", 429, "queue_full") }
       const marked = await this.options.store.markTurnStopRequested(target.turnID)
@@ -284,6 +272,16 @@ export class ConversationDeliveryControls {
       await this.persistInterrupt(target)
       return { ok: true, queueWrite }
     })
+  }
+
+  private async interruptRefusal(target: InterruptIntent, text: string | undefined, options: InterruptOptions) {
+    if (!await this.canPrepareStop(target, text, options)) return failure("interrupt", 409, "runtime_unavailable")
+    const state = await this.options.store.get()
+    if (this.options.admitting() || state.phase === "admitting") return failure("interrupt", 409, "admission_in_progress")
+    if (!matchesLiveTurn(state, target)) return failure("interrupt", 409, "active turn changed; retry status")
+    const existing = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
+    if (existing && sameTurn(existing, target)) return failure("interrupt", 409, "interrupt_pending")
+    return undefined
   }
 
   private async canPrepareStop(target: InterruptIntent, text: string | undefined, options: InterruptOptions) {

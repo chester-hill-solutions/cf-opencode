@@ -90,19 +90,28 @@ The broker is an internal prerequisite for coding. A saved [Objective](objective
 still supports only an explicitly approved private text response. There is no route
 from that response to a repository broker.
 
-* Bind one durable slot to the trusted objective, turn and checkout for its entire
-  lifetime. A new process must recover that same slot. Never remint a fresh one
-  on retry. The trusted host supplies committed spend outside this allocation.
+* Store the private broker in the same Conversation Durable Object as its
+  Work turn. Bind one slot to the trusted objective, running turn, session
+  and checkout for its lifetime. The broker checks the active Work record
+  before setup and every send. A new process must recover that same slot.
+  Never remint a fresh one on retry. The trusted host supplies committed
+  spend outside this allocation.
 * Before startup the child must cover three $0.266 calls ($0.798), plus prior
   commitments. The parent must cover that amount for every approved sibling.
   A lower daily cap can still stop a subsequent call. Before sending, the
   broker verifies the exact hold and current authority. A daily refusal seals
   the slot without recording an inference charge.
-* Call [stopRepositoryBroker](../src/provider-channel/repository-broker-calls.ts)
-  to deny new sends, then stop the sender. A request past the last authorization
-  point can still cost money. Its reported usage settles even if its response
-  is withheld. Stopping the broker cannot terminate a local process or undo
-  tool effects. After quiescence, recovery seals the slot before settling.
+* Use the existing authorized [Work Stop](../src/conversation/delivery-controls.ts)
+  action for the exact turn. It seals the matching broker in the same
+  transaction as the interrupt intent. If that runtime is offline, HTTP 202
+  records a deferred request. A failed interrupt acknowledgement leaves the
+  seal in place. Re-read the turn before acting again. Stopping the broker
+  cannot prove interruption or undo tool effects.
+* A request past the last authorization point can still cost money. Reported
+  usage settles even if its output is withheld. Work keeps cancellation
+  settlement pending while any matching broker hold is unresolved. For
+  internal teardown [seal the broker](../src/provider-channel/repository-broker-calls.ts),
+  stop the sender and recover only after quiescence.
 * Inspect [repositorySpend](../src/provider-channel/repository-spend.ts) inside
   the trusted host. Match its objective, turn, slot and per-call reservation
   IDs. Report known charges separately from the total. The unconfirmed
@@ -123,4 +132,4 @@ continues to show how a $0.10 hold can precede $5 of reported cost.
 A real coding launch still needs enforced native isolation, one canonical
 host allocation across restarts, provider limits and independent effect checks.
 
-The [Worker tests](../test/repository-broker.test.ts) use real local Settings and D1 with a synthetic native container binding and mocked upstream. Hosted checkout, interception, archive handling and provider billing still require separate qualification. No production image or deployment setting changes here.
+The [Worker tests](../test/repository-broker.test.ts) and [signed-in stop cases](../test/helpers/repository-stop.ts) use real local Settings and D1 with a synthetic native container binding and mocked upstream. Hosted checkout, interception, archive handling and provider billing still require separate qualification. No production image or deployment setting changes here.
