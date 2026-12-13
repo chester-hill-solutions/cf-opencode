@@ -2,6 +2,8 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 // @ts-expect-error SQL file loaded as raw text by Vite.
 import migration from "../migrations/0002_auth_identity.sql?raw"
+import { exerciseSpend } from "./helpers/repository-spend"
+import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { ACCOUNTING_POLICY_ID } from "../src/accounting-policy"
 import { AgentProviderStore } from "../src/agent-provider-store"
@@ -115,6 +117,8 @@ async function exercise(run: (context: Awaited<ReturnType<typeof fixture>>) => P
   return run(await fixture(storage))
 }
 
+exerciseSpend(exercise, settings)
+
 it("constructs a fresh, network-disabled launch and exposes only a scoped model capability", () =>
   exercise(async ({ host, container, start, token, intercept }) => {
     const { startup, configure, confirm, call } = await start()
@@ -205,7 +209,7 @@ it("serializes duplicate submissions and closes the last-check revocation window
     expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
   }))
 
-it("keeps an uncertain dispatch held until a matching reviewed Settings reconciliation", () =>
+it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings reconciliation (unknown=%s)", unknown =>
   exercise(async ({ host, start }) => {
     const { call, confirm } = await start()
     await confirm()
@@ -228,15 +232,21 @@ it("keeps an uncertain dispatch held until a matching reviewed Settings reconcil
       quiescenceDigest: await hashOperatorQuiescence(quiescence), kind: "observed_actual", actualCostUSD: 0.01,
       input: 12, output: 5, assistantMessageID: "observed", evidenceReference: "fixture", evidenceSHA256: "a".repeat(64),
       operator: "tester", approvalReference: "synthetic-review",
+      ...(unknown && { kind: "acknowledged_unknown", usageDate: null, actualCostUSD: null, input: null, output: null,
+        assistantMessageID: undefined, acceptUnknownRisk: true }),
     }
     expect((await settings.fetch(route, { method: "POST", body: JSON.stringify(proposal) })).ok).toBe(true)
     expect(await recoverRepositoryCall(host)).toMatchObject({ phase: "reconciled", receiptID: proposal.receiptID })
+    expect(await repositorySpend(host)).toMatchObject({
+      ledgerConfirmed: true, knownUSD: unknown ? 0 : 0.01, costUSD: unknown ? null : 0.01, overEnvelope: unknown ? null : false,
+      attempts: [{ receiptID: proposal.receiptID }],
+    })
     expect((await call("other")).status).toBe(403)
-    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.01 })
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: unknown ? 0 : 0.01 })
     expect(fetch).toHaveBeenCalledTimes(1)
   }))
 
-it("recovers a lost settlement acknowledgement idempotently without repeating inference", () =>
+it.each(["usage", "release"])("recovers a lost %s acknowledgement without repeating inference", stage =>
   exercise(async ({ host, start }) => {
     await (await start()).confirm()
     const session = await readSession(host)
@@ -248,7 +258,12 @@ it("recovers a lost settlement acknowledgement idempotently without repeating in
       if (!call) throw new Error("Missing call")
       Object.assign(call, { phase: "settling", charge })
     })
-    await settleModel(host.env, actor, hold, charge)
+    if (stage === "release") await settleModel(host.env, actor, hold, charge)
+    else {
+      const data = { ...hold, ...charge, sourceID: hold.reservationID, sessionID: hold.reservationID }
+      expect((await settings.fetch("https://settings/usage", { method: "POST", body: JSON.stringify(data) })).ok).toBe(true)
+    }
+    expect(await repositorySpend(host)).toMatchObject({ ledgerConfirmed: false, unconfirmedReservationUSD: 0.266, costUSD: 0.01 })
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
     expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.01 })

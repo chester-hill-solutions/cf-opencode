@@ -11,9 +11,11 @@ import { ownerIdentity } from "../workspace-owner-identity"
 import { parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { brokerEnabled, openAIKey } from "./keys"
 import { modelReservationUSD } from "./model"
+import { channelChargeBoundUSD } from "./pricing"
 import { channelModel } from "./types"
 
 export const callLimit = 3
+export const envelopeUSD = modelReservationUSD * callLimit
 export const denied = () => new Error("Repository broker unavailable")
 
 // Host-only facts. Re-read the live turn, trusted checkout receipt, grant,
@@ -37,7 +39,7 @@ export type RepositoryHost = {
 }
 
 function eligible(env: Env, intent: ObjectiveIntent) {
-  return brokerEnabled(env) && !env.CONTAINER_URL && env.WORKSPACE_PINNED_STARTS === "true"
+  return channelChargeBoundUSD() <= modelReservationUSD && brokerEnabled(env) && !env.CONTAINER_URL && env.WORKSPACE_PINNED_STARTS === "true"
     && intent.operation === "dispatch" && intent.audience === "repository-broker"
 }
 
@@ -74,7 +76,7 @@ async function authorizeTurn(env: Env, turn: RepositoryTurn, actor: AgentRef) {
   if (!/^turn_[a-zA-Z0-9_-]{1,120}$/.test(turnID)) throw denied()
   // Conservative envelope for the bounded read/edit/finish loop across every
   // sibling. Settings still acquires one real hold for each actual attempt.
-  const budget = { ...snapshot.budget, requestedUSD: modelReservationUSD * callLimit }
+  const budget = { ...snapshot.budget, requestedUSD: envelopeUSD }
   const envelope = budget.spentUSD + budget.reservedUSD + budget.requestedUSD * snapshot.parent.slots.length
   if (exceedsObjectiveBudget(envelope, snapshot.parent.budgetUSD)) throw denied()
   const result = await decideObjectiveAuthority({
@@ -82,7 +84,8 @@ async function authorizeTurn(env: Env, turn: RepositoryTurn, actor: AgentRef) {
   })
   if (result.decision !== "allow" || !result.fingerprint) throw denied()
   const identity = [key, turnID, receipt.bindingID, result.fingerprint, revision, settings.version, channelModel]
-  return { actor, revision, key, receipt, generation: turn.generation, fingerprint: await sha256Hex(JSON.stringify(identity)), permissions: settings.permissions }
+  const allocation = { objectiveID: intent.objectiveID, slot: intent.slot, turnID, envelopeUSD }
+  return { actor, revision, key, receipt, allocation, generation: turn.generation, fingerprint: await sha256Hex(JSON.stringify(identity)), permissions: settings.permissions }
 }
 
 export async function repositoryAuthority(host: RepositoryHost) {

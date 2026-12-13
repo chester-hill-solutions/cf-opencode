@@ -84,4 +84,43 @@ The only model grant supplied to OpenCode expires within five minutes. Repositor
 
 Each attempt acquires the existing Settings model hold. A private receipt records uncertainty before dispatch. A duplicate, concurrent call or unresolved attempt cannot repeat inference. After the sender stops, [recovery](../src/provider-channel/repository-broker-calls.ts) can finish a known settlement or release a provably unsubmitted reservation. An unconfirmed dispatch retains its hold pending an exact, reviewed Settings reconciliation. Reconciliation never supplies another inference attempt. Treat expired grant files as private and retire the checkout and its temporary state after use.
 
+### Stop and account for one repository slot
+
+The broker is an internal prerequisite for coding. A saved [Objective](objectives.md)
+still supports only an explicitly approved private text response. There is no route
+from that response to a repository broker.
+
+* Bind one durable slot to the trusted objective, turn and checkout for its entire
+  lifetime. A new process must recover that same slot. Never remint a fresh one
+  on retry. The trusted host supplies committed spend outside this allocation.
+* Before startup the child must cover three $0.266 calls ($0.798), plus prior
+  commitments. The parent must cover that amount for every approved sibling.
+  A lower daily cap can still stop a subsequent call. Before sending, the
+  broker verifies the exact hold and current authority. A daily refusal seals
+  the slot without recording an inference charge.
+* Call [stopRepositoryBroker](../src/provider-channel/repository-broker-calls.ts)
+  to deny new sends, then stop the sender. A request past the last authorization
+  point can still cost money. Its reported usage settles even if its response
+  is withheld. Stopping the broker cannot terminate a local process or undo
+  tool effects. After quiescence, recovery seals the slot before settling.
+* Inspect [repositorySpend](../src/provider-channel/repository-spend.ts) inside
+  the trusted host. Match its objective, turn, slot and per-call reservation
+  IDs. Report known charges separately from the total. The unconfirmed
+  reservation amount is potential held capacity. Its release may have
+  succeeded already. Read Settings for live headroom. Missing usage after
+  possible dispatch leaves the total unknown, including after an HTTP error.
+  An operator may acknowledge uncertainty without supplying a cost. A confirmed
+  ledger entry does not resolve that uncertainty. An observed charge above
+  the allocation remains visible in full.
+
+These are bounds on [modeled token charges](../src/provider-channel/pricing.ts).
+The broker uses one fixed model, the standard rate card, a 4,096-token output
+limit and validates reported totals up to 1,050,000 tokens. It cannot guarantee
+an invoice ceiling, detect unreported usage, account for infrastructure or
+price arbitrary external tools. Other providers and direct SDK credentials
+do not qualify for this path. The [ordinary Work admission regression](../test/budget-exposure.test.ts)
+continues to show how a $0.10 hold can precede $5 of reported cost.
+A real coding launch still needs enforced native isolation, one canonical
+host allocation across restarts, provider limits and independent effect checks.
+
 The [Worker tests](../test/repository-broker.test.ts) use real local Settings and D1 with a synthetic native container binding and mocked upstream. Hosted checkout, interception, archive handling and provider billing still require separate qualification. No production image or deployment setting changes here.
