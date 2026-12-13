@@ -43,13 +43,14 @@ async function interceptWork(context: BrowserContext, initial: Viewer = "signed-
     }
     if (path === "/api/auth/sign-up/email") {
       const request = route.request()
+      assert.equal(request.postDataJSON().name, "")
       assert(!request.postData()?.includes(id) && !request.headers().referer?.includes(id))
-      return route.fulfill({ json: { pending: true } })
+      return route.fulfill({ json: { pendingVerification: true } })
     }
     if (path === "/api/auth/verify-email") {
       assert(!route.request().url().includes(id))
       viewer = "owner"
-      return route.fulfill({ json: {} })
+      return route.fulfill({ json: { status: true } })
     }
     return undefined
   }
@@ -140,6 +141,12 @@ async function signUpAndReturn(page: Page, fixture: Awaited<ReturnType<typeof in
   assert(await signIn.evaluate(element => document.activeElement === element))
   if (Bun.env.WORK_CLAIM_SCREENSHOTS) {
     await page.screenshot({ animations: "disabled", fullPage: true, path: resolve(Bun.env.WORK_CLAIM_SCREENSHOTS, `work-result-check-inbox-${width}.png`) })
+  }
+  if (width === 390) {
+    await page.getByRole("button", { name: "Request another link" }).click()
+    assert.equal(await page.getByLabel("Email", { exact: true }).inputValue(), "fixture-claim@example.invalid")
+    assert.equal(await page.locator('input[type="password"]').count(), 0)
+    assert.equal(page.url(), opener)
   }
   if (width === 913) {
     await page.keyboard.press("Enter")
@@ -270,8 +277,86 @@ async function verifyExpiryAfterPreview(browser: Browser) {
   } finally { await context.close() }
 }
 
+async function exerciseRecovery(page: Page, width: number) {
+  const email = "missing-link@example.invalid"
+  const sends: string[] = []
+  const leaked: string[] = []
+  page.on("request", request => {
+    if (request.headers().referer?.includes("token=")) leaked.push(request.resourceType())
+  })
+  await page.route("**/api/auth/sign-in/email", route =>
+    route.fulfill({ status: 403, json: { code: "EMAIL_NOT_VERIFIED" } }))
+  await page.route("**/api/auth/send-verification-email", async route => {
+    const request = route.request()
+    assert.equal(request.method(), "POST")
+    assert.equal((await request.allHeaders()).origin, origin)
+    assert.deepEqual(request.postDataJSON(), { email })
+    assert.equal((await request.allHeaders()).cookie, undefined)
+    sends.push(request.url())
+    if (sends.length === 1) return route.fulfill({ status: 429, json: {} })
+    return route.fulfill({ json: { status: true } })
+  })
+  await page.goto(opener)
+  await page.getByRole("button", { name: "Sign in instead" }).click()
+  const address = page.getByLabel("Email", { exact: true })
+  await address.fill(email)
+  await page.getByLabel("Password", { exact: true }).fill("synthetic-password")
+  await page.getByRole("button", { name: "Sign in", exact: true }).press("Enter")
+  const send = page.getByRole("button", { name: "Send verification link" })
+  await send.waitFor()
+  assert.equal(await address.inputValue(), email)
+  assert.equal(await page.locator('input[type="password"]').count(), 0)
+  assert.equal(sends.length, 0)
+  await send.press("Enter")
+  await page.getByText(/Too many attempts/).waitFor()
+  await send.press("Enter")
+  await page.getByRole("heading", { name: "Check your inbox" }).waitFor()
+  assert.equal(sends.length, 2)
+  assert.equal(page.url(), opener)
+
+  await page.route("**/api/auth/verify-email?*", route => route.fulfill({ status: 401, json: {} }))
+  await page.goto(origin + "/verify-email/?token=expired-synthetic")
+  await page.getByText("This link didn’t work").waitFor()
+  assert.equal(page.url(), origin + "/verify-email/")
+  await page.getByRole("link", { name: "Get a new verification link" }).click()
+  await send.waitFor()
+  assert.equal(await address.inputValue(), "")
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  if (Bun.env.WORK_CLAIM_SCREENSHOTS) {
+    await page.screenshot({ animations: "disabled", fullPage: true, path: resolve(Bun.env.WORK_CLAIM_SCREENSHOTS, `recover-account-${width}.png`) })
+  }
+  await address.fill(email)
+  await send.click()
+  await page.getByRole("heading", { name: "Check your inbox" }).waitFor()
+  assert.equal(sends.length, 3)
+  await page.goto(origin + "/reset-password/?token=reset-synthetic")
+  await page.getByLabel("New password", { exact: true }).waitFor()
+  await page.waitForURL(origin + "/reset-password/")
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    user: { id: "signed-in", email: "another@example.invalid" }, session: { id: "active" }, csrfToken: csrf, binding: null,
+  } }))
+  await page.goto(origin + "/verify-email/?token=unspent-synthetic")
+  await page.getByText("You’re already signed in").waitFor()
+  assert.equal(page.url(), origin + "/verify-email/")
+  assert.deepEqual(leaked, [])
+}
+
+async function verifyRecovery(browser: Browser, width: number) {
+  const context = await browser.newContext({ viewport: { width, height: 700 } })
+  try {
+    await interceptWork(context)
+    const page = await context.newPage()
+    page.setDefaultTimeout(8000)
+    await context.addCookies([{ name: "fixture-cookie", value: "must-not-forward", url: origin }])
+    await exerciseRecovery(page, width)
+    console.log(`PASS account verification recovery at ${width}px`)
+  } finally { await context.close() }
+}
+
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) })
 try {
+  await verifyRecovery(browser, 320)
+  await verifyRecovery(browser, 1280)
   await verifyClaim(browser, 390)
   await verifyClaim(browser, 913, 1161)
   await verifyClaim(browser, 1240)

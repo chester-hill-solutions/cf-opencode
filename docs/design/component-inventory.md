@@ -183,7 +183,7 @@ These named top-level views include internal React compositions. A dash in the l
 | Source | Reachable views | Direct kit references |
 | --- | --- | --- |
 | [auth/reset-password.tsx](../../web/auth/reset-password.tsx) | `ResetPasswordPage`, `ResetPasswordView`, `AuthCard`, `Feedback`, `AuthSubmitForm`, `RequestResetView` | `Status`, `Button`, `LinkButton`, `Input`, `Field`, `FieldDescription`, `FieldLabel`, `Alert`, `AlertDescription`, `AlertTitle` |
-| [auth/verify-email.tsx](../../web/auth/verify-email.tsx) | `VerifyEmailPage`, `VerifyEmailView` | `Status`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `AlertTitle` |
+| [auth/verify-email.tsx](../../web/auth/verify-email.tsx) | `VerifyEmailPage`, `VerifyEmailView`, `VerificationStatus` | `Status`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `AlertTitle` |
 | [chat/app.tsx](../../web/chat/app.tsx) | `ChatWorkspace`, `ChatContent`, `HistoryList`, `AgentMenu` | `Typography`, `Button`, `LinkButton`, `Toolbar`, `Sidebar`, `SidebarContent`, `SidebarFooter`, `SidebarHeader`, `SidebarMenu`, `SidebarMenuButton`, `SidebarMenuItem`, `SidebarProvider`, `SidebarTrigger`, `Popover`, `PopoverTrigger`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription` |
 | [chat/composer.tsx](../../web/chat/composer.tsx) | `ChatInput` | `InputGroup`, `InputGroupAddon`, `InputGroupButton`, `InputGroupText`, `InputGroupTextarea`, `Alert`, `AlertDescription`, `Kbd` |
 | [chat/message.tsx](../../web/chat/message.tsx) | `ChatMessage`, `BlockView`, `CopyText` | `Typography`, `Button`, `CodeBlock` |

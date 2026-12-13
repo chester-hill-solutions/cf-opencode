@@ -7,6 +7,7 @@ import {
   readSession,
   refreshSession,
   requestPasswordReset,
+  requestVerification,
   resetPassword,
   sessionFetch,
   sessionSnapshot,
@@ -35,7 +36,7 @@ const {
   defaultAuthConfig,
 } = (await import("../web/shared/token-form" as string)) as {
   AuthFormView: (props: {
-    state: { mode: "sign-in" | "sign-up" | "request-reset"; pending: boolean; error?: string; message?: string }
+    state: { mode: "sign-in" | "sign-up" | "request-reset" | "request-verification"; pending: boolean; error?: string; message?: string }
     fields?: typeof emptyAuthFields
     slack?: boolean
     signup?: boolean
@@ -45,7 +46,7 @@ const {
   defaultAuthConfig: { slack: boolean; signup: boolean }
   emptyAuthFields: { name: string; email: string; password: string; confirm: string }
   submitAuth: (
-    mode: "sign-in" | "sign-up" | "request-reset",
+    mode: "sign-in" | "sign-up" | "request-reset" | "request-verification",
     fields: { name: string; email: string; password: string; confirm: string },
     notify: (state: { mode: string; pending: boolean; error?: string; message?: string }) => void,
   ) => Promise<boolean>
@@ -166,14 +167,10 @@ describe("session client", () => {
       expect(call.init?.credentials).toBe("include")
       expect(new Headers(call.init?.headers).has("authorization")).toBe(false)
     }
-    calls = mockFetch((path) =>
-      path === "/api/session"
-        ? Response.json(sessionBody)
-        : new Response(null, { status: 302, headers: { location: "/workspace/" } }),
-    )
+    calls = verificationFetch()
     await verifyEmail("verify-token")
-    expect(calls[0]?.path).toBe("/api/auth/verify-email?token=verify-token")
-    expect(calls[0]?.init?.method).toBe("GET")
+    expect(calls.map(call => call.path)).toEqual(["/api/session", "/api/auth/verify-email?token=verify-token", "/api/session"])
+    expect(calls[1]?.init?.method).toBe("GET")
   })
 })
 
@@ -365,7 +362,7 @@ describe("browser auth form", () => {
   })
 
   test("a sign-up is answered with a neutral inbox message", async () => {
-    mockFetch(() => Response.json({ pendingVerification: true }))
+    const calls = mockFetch(() => Response.json({ pendingVerification: true }))
     const phases: Array<{ pending: boolean; message?: string }> = []
     const ok = await submitAuth(
       "sign-up",
@@ -375,16 +372,57 @@ describe("browser auth form", () => {
     expect(ok).toBe(true)
     expect(phases[0]?.pending).toBe(true)
     expect(phases[1]?.message).toContain("Check your email")
+    expect(JSON.parse(String(calls[0]?.init?.body))).toMatchObject({ name: "" })
   })
 })
 
+function verificationFetch() {
+  let verified = false
+  return mockFetch(path => {
+    if (path === "/api/session") return verified ? Response.json(sessionBody) : new Response(null, { status: 401 })
+    verified = true
+    return Response.json({ status: true })
+  })
+}
+
 describe("verify-email page", () => {
+  test("a signed-in browser leaves the link unused and does not replace the current account", async () => {
+    const calls = mockFetch(() => Response.json(sessionBody))
+    expect(await verifyEmail("unspent")).toBe("existing")
+    expect(calls.map(call => call.path)).toEqual(["/api/session"])
+  })
+
+  test("confirmed verification without a new session directs the user to sign in", async () => {
+    mockFetch(path => path === "/api/session" ? new Response(null, { status: 401 }) : Response.json({ status: true }))
+    expect(await verifyEmail("already-confirmed")).toBe("sign-in")
+  })
+
+  test("resend omits cookies, saved credentials and session headers and handles rate limiting", async () => {
+    const calls = mockFetch(() => Response.json({ status: true }))
+    await requestVerification(" ada@example.com ")
+    expect(calls[0]?.path).toBe("/api/auth/send-verification-email")
+    expect(calls[0]?.init).toMatchObject({ credentials: "omit", method: "POST", body: JSON.stringify({ email: "ada@example.com" }) })
+    expect(new Headers(calls[0]?.init?.headers).has("x-csrf-token")).toBe(false)
+    mockFetch(() => Response.json({ message: "account detail" }, { status: 429 }))
+    await expect(requestVerification("ada@example.com")).rejects.toThrow("Too many attempts")
+    mockFetch(() => Response.json({ status: false }))
+    await expect(requestVerification("ada@example.com")).rejects.toThrow("Couldn’t confirm")
+  })
+
+  test("an unverified sign-in offers recovery without sending another email on its own", async () => {
+    const calls = mockFetch(() => Response.json({ code: "EMAIL_NOT_VERIFIED" }, { status: 403 }))
+    const steps: Array<{ mode: string }> = []
+    const ok = await submitAuth("sign-in", { ...emptyAuthFields, email: "ada@example.com", password: "synthetic" }, value => steps.push(value))
+    expect(ok).toBe(false)
+    expect(steps.at(-1)?.mode).toBe("request-verification")
+    expect(calls).toHaveLength(1)
+    const markup = renderToStaticMarkup(createElement(AuthFormView, { state: { mode: "request-verification", pending: false } }))
+    expect(markup).toContain("Send verification link")
+    expect(markup).not.toContain('type="password"')
+  })
+
   test("a successful verification reports pending then done", async () => {
-    mockFetch((path) =>
-      path === "/api/session"
-        ? Response.json(sessionBody)
-        : new Response(null, { status: 302, headers: { location: "/workspace/" } }),
-    )
+    verificationFetch()
     const phases: string[] = []
     await runVerifyEmail("verify-token", (state) => phases.push(state.phase))
     expect(phases).toEqual(["pending", "done"])
@@ -405,7 +443,7 @@ describe("verify-email page", () => {
   })
 
   test("a spent link reports a neutral error and renders it", async () => {
-    mockFetch(() => Response.json({ error: "verification link has already been used" }, { status: 400 }))
+    mockFetch(path => path === "/api/session" ? new Response(null, { status: 401 }) : Response.json({ error: "verification link has already been used" }, { status: 400 }))
     const phases: Array<{ phase: string; message?: string }> = []
     await runVerifyEmail("spent-token", (state) => phases.push(state))
     expect(phases.map((phase) => phase.phase)).toEqual(["pending", "error"])

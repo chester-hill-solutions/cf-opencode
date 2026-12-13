@@ -417,6 +417,33 @@ describe("AUTH-2 signup and verification", () => {
     expect(repaired).toMatchObject({ tenantID: signed.tenantID, createdTenant: false, createdAgent: true })
   })
 
+  it("recovers an unnamed signup without exposing registration or creating sessions on resend", async () => {
+    const email = "blank-name@test.invalid"
+    const signup = await authRequest("/api/auth/sign-up/email", { body: { email, password: PASSWORD, name: "" } }, { mailbox: mailbox() })
+    expect(await signup.json()).toEqual({ pendingVerification: true })
+    const request = async (address: string, box: Mailbox) => {
+      const response = await authRequest("/api/auth/send-verification-email", { body: { email: address } }, { mailbox: box })
+      expect(response.status).toBe(200)
+      expect(response.headers.get("set-cookie")).toBeNull()
+      return response.text()
+    }
+    const delivered = mailbox(), quiet = mailbox()
+    const limited = authEnv({ AUTH_RATE_LIMIT: { limit: async () => ({ success: false }) } as unknown as RateLimit })
+    const blocked = await authRequest("/api/auth/send-verification-email", { body: { email } }, { env: limited, mailbox: quiet })
+    expect(blocked.status).toBe(429)
+    expect(quiet.messages).toHaveLength(0)
+    const pending = await request(email, delivered)
+    expect(delivered.messages).toHaveLength(1)
+    expect(await request("absent@test.invalid", quiet)).toBe(pending)
+    expect((await signIn(email)).status).toBe(403)
+    const token = tokenFromMailbox(delivered, "/verify-email")
+    const session = await sessionActor(cookieHeader(await verify(token, delivered)))
+    expect(session).toMatchObject({ kind: "session", userID: await userIDByEmail(email) })
+    expect((await verify(token, delivered)).status).toBe(400)
+    expect(await request(email, quiet)).toBe(pending)
+    expect(quiet.messages).toHaveLength(0)
+  })
+
   it("establishes a session from the verification link and binds it to the tenant", async () => {
     const email = "verified@test.invalid"
     const box = mailbox()

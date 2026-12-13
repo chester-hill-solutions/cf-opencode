@@ -3,7 +3,7 @@
  * password reset. It talks to the session client only; no token is collected,
  * shown or stored.
  */
-import { useEffect, useId, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import {
   Alert,
   AlertDescription,
@@ -14,9 +14,9 @@ import {
   FieldLabel,
   Input,
 } from "@aboiteau/ui"
-import { requestPasswordReset, signIn, signUp } from "./session"
+import { requestPasswordReset, requestVerification, SessionError, signIn, signUp } from "./session"
 
-export type AuthMode = "sign-in" | "sign-up" | "request-reset"
+export type AuthMode = "sign-in" | "sign-up" | "request-reset" | "request-verification"
 
 export type AuthFields = { name: string; email: string; password: string; confirm: string }
 
@@ -72,12 +72,25 @@ const copy: Record<AuthMode, { title: string; lead: string; submit: string; pend
     submit: "Create account",
     pending: "Creating account…",
   },
+  "request-verification": {
+    title: "Get a new verification link",
+    lead: "Use the email address you signed up with. If it still needs verification, we’ll email a new link.",
+    submit: "Send verification link",
+    pending: "Sending…",
+  },
   "request-reset": {
     title: "Reset your password",
     lead: "Enter your email address and we’ll send a reset link if an account exists.",
     submit: "Send reset link",
     pending: "Sending…",
   },
+}
+
+function signupIssue(mode: AuthMode, fields: AuthFields) {
+  if (mode !== "sign-up") return undefined
+  if (fields.password !== fields.confirm) return "The passwords do not match."
+  if (fields.password.length < MIN_PASSWORD) return `Use a password of at least ${MIN_PASSWORD} characters.`
+  return undefined
 }
 
 /**
@@ -89,12 +102,9 @@ export async function submitAuth(
   fields: AuthFields,
   notify: (state: AuthViewState) => void,
 ): Promise<boolean> {
-  if (mode === "sign-up" && fields.password !== fields.confirm) {
-    notify({ mode, pending: false, error: "The passwords do not match." })
-    return false
-  }
-  if (mode === "sign-up" && fields.password.length < MIN_PASSWORD) {
-    notify({ mode, pending: false, error: `Use a password of at least ${MIN_PASSWORD} characters.` })
+  const error = signupIssue(mode, fields)
+  if (error) {
+    notify({ mode, pending: false, error })
     return false
   }
   notify({ mode, pending: true })
@@ -104,7 +114,10 @@ export async function submitAuth(
       notify({ mode, pending: false, message: "Signed in." })
     } else if (mode === "sign-up") {
       await signUp({ email: fields.email, password: fields.password, name: fields.name })
-      notify({ mode, pending: false, message: "Check your email to verify your address, then sign in." })
+      notify({ mode, pending: false, message: "Check your email to verify your address. If you already have an account, sign in instead." })
+    } else if (mode === "request-verification") {
+      await requestVerification(fields.email)
+      notify({ mode, pending: false, message: "If this address still needs verification, check your inbox and spam folder. Already verified? Sign in." })
     } else {
       await requestPasswordReset(fields.email)
       notify({
@@ -115,6 +128,10 @@ export async function submitAuth(
     }
     return true
   } catch (error) {
+    if (error instanceof SessionError && error.verificationRequired) {
+      notify({ mode: "request-verification", pending: false, focusHeading: true })
+      return false
+    }
     notify({
       mode,
       pending: false,
@@ -211,7 +228,7 @@ function AuthFieldsView({
         required
         onChange={change("email")}
       />
-      {mode !== "request-reset" && (
+      {(mode === "sign-in" || mode === "sign-up") && (
         <AuthField
           id={fieldID("password")}
           name="password"
@@ -328,7 +345,7 @@ export function AuthFormView({
   signup?: boolean
 }) {
   const id = useId()
-  if (state.mode === "sign-up" && state.message) {
+  if (["sign-up", "request-verification"].includes(state.mode) && state.message) {
     return (
       <section key="confirmation" className="settings-section token-section auth-panel" aria-labelledby={`${id}-heading`}>
         <div className="section-heading">
@@ -339,7 +356,10 @@ export function AuthFormView({
             <p id={`${id}-instructions`}>{state.message}</p>
           </div>
         </div>
-        <Button variant="outline" onPress={() => onMode("sign-in")}>Sign in</Button>
+        <div className="setup-actions">
+          <Button variant="outline" onPress={() => onMode("sign-in")}>Sign in</Button>
+          <Button variant="ghost" onPress={() => onMode("request-verification")}>Request another link</Button>
+        </div>
       </section>
     )
   }
@@ -414,18 +434,23 @@ export function AuthForm({
     })
     return () => controller.abort()
   }, [])
+  const sending = useRef(false)
   function switchMode(mode: AuthMode) {
-    setState({ mode, pending: false, focusHeading: state.mode === "sign-up" && Boolean(state.message) })
+    setState({ mode, pending: false, focusHeading: true })
     setFields((current) => ({ ...emptyAuthFields, email: current.email }))
   }
   async function submit() {
-    const mode = state.mode
-    if (await submitAuth(mode, fields, setState)) {
-      if (mode === "sign-up") setFields({ ...emptyAuthFields, email: fields.email })
-      if (mode !== "sign-in") return
+    if (sending.current) return
+    sending.current = true
+    try {
+      const ok = await submitAuth(state.mode, fields, next => {
+        if (next.mode !== state.mode || next.message) setFields({ ...emptyAuthFields, email: fields.email })
+        setState(next)
+      })
+      if (!ok || state.mode !== "sign-in") return
       if (onSignedIn) onSignedIn()
       else if (redirectTo) window.location.assign(redirectTo)
-    }
+    } finally { sending.current = false }
   }
   return (
     <AuthFormView
