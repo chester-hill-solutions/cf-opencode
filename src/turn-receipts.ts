@@ -10,7 +10,8 @@ const EXPIRY = "submissionExpiry:"
 export const TURN_REPLY_PREFIX = "turnReply:"
 export const TURN_WORK_ORDER_PREFIX = "turnWorkOrder:"
 
-export const TURN_ARCHIVE_PREFIXES = [TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX, RECEIPT, EXPIRY] as const
+export const UNRESOLVED_HOOK_PREFIX = "hook-unresolved:"
+export const TURN_ARCHIVE_PREFIXES = [TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX, RECEIPT, EXPIRY, UNRESOLVED_HOOK_PREFIX] as const
 
 export function keyFingerprint(key: string): string {
   return createHash("sha256").update(JSON.stringify(key)).digest("hex")
@@ -52,21 +53,46 @@ function saveReceipt(storage: KeyValueStorage, turn: TurnRecord, fingerprint: st
   return writes
 }
 
-// Issue the receipt writes in the same SQLite batch as state and detail removal.
+function removedTurns(previous: ConversationState, next: ConversationState) {
+  if (!previous.turns || previous.turns === next.turns) return []
+  const retained = new Set(next.turns?.map(turn => turn.id))
+  return previous.turns.filter(turn => !retained.has(turn.id)).map(turn => reconcileLostQueueTurn(previous, turn))
+}
+
+// Keep the portable turn store independent of the Worker automation adapter.
+type AutomationRunLink = { trigger: string; turnID?: string; ruleID: string; requestID?: string; runID: string }
+
+// A queue turn can outlive its detail and later its automation history row.
+// Preserve only the generation that owns the signed delivery, never the task.
+async function webhookMarkers(storage: KeyValueStorage, pending: TurnRecord[]) {
+  const ids = new Set(pending.map(turn => turn.id))
+  const stored = await storage.get<{ runs: AutomationRunLink[] }>("conversationAutomation")
+  const markers = new Map<string, string>()
+  for (const run of stored?.runs ?? []) {
+    if (run.trigger !== "webhook" || !run.turnID || !ids.has(run.turnID)) continue
+    if (!run.requestID || !/^[a-f0-9]{64}$/.test(run.requestID)) throw new Error("Invalid webhook delivery hash")
+    const key = UNRESOLVED_HOOK_PREFIX + run.ruleID + ":" + run.requestID
+    markers.set(key, run.runID)
+  }
+  return [...markers]
+}
+
+// Finish any lookup before issuing the state, receipt and detail writes together.
 export async function writeState(storage: KeyValueStorage, previous: ConversationState, next: ConversationState,
   { workOrder, prune }: { workOrder?: ArchivedWorkOrder; prune?: boolean }) {
+  const removed = removedTurns(previous, next)
+  const pending = prune ? removed.filter(turn => turn.delivery === "queue" && !isTerminalTurn(turn.state)) : []
+  const markers = pending.length ? await webhookMarkers(storage, pending) : []
   await Promise.all([
     storage.put("state", { ...next, stateVersion: STATE_VERSION }),
-    ...archiveChanges(storage, previous, next, Boolean(prune)),
+    ...markers.map(([key, runID]) => storage.put(key, runID)),
+    ...archiveChanges(storage, previous, removed, Boolean(prune)),
     ...(workOrder ? [storage.put(TURN_WORK_ORDER_PREFIX + workOrder.turnID, workOrder.order)] : []),
   ])
 }
 
 // Explicit abandonment releases its identity. Only the admission sweep archives it.
-function archiveChanges(storage: KeyValueStorage, previous: ConversationState, next: ConversationState, pruning: boolean) {
-  if (!previous.turns || previous.turns === next.turns) return []
-  const retained = new Set(next.turns?.map(turn => turn.id))
-  const removed = previous.turns.filter(turn => !retained.has(turn.id))
+function archiveChanges(storage: KeyValueStorage, previous: ConversationState, removed: TurnRecord[], pruning: boolean) {
   if (!removed.length) return []
   const keyed = new Map(Object.entries(previous.turnKeys ?? {}).map(([key, value]) => [value.turnID, key]))
   const now = Date.now()
@@ -76,7 +102,7 @@ function archiveChanges(storage: KeyValueStorage, previous: ConversationState, n
     const key = keyed.get(turn.id)
     const fingerprint = turn.replayKey?.fingerprint ?? (key && keyFingerprint(key))
     if (pruning && fingerprint) {
-      writes.push(...saveReceipt(storage, reconcileLostQueueTurn(previous, turn), fingerprint, now))
+      writes.push(...saveReceipt(storage, turn, fingerprint, now))
     }
     return writes
   })
