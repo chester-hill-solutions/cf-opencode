@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { hasWorkspacePermission, workspacePermissions, type WorkspacePermission } from "../src/workspace-permissions"
+import { canDelegate, hasWorkspacePermission, workspacePermissions, type WorkspacePermission } from "../src/workspace-permissions"
 import type { TeamRole } from "../src/workspace-team"
 
 const actions: Record<WorkspacePermission, readonly TeamRole[]> = {
@@ -25,6 +25,9 @@ describe("workspace role eligibility", () => {
         const allowed = actions[permission].includes(role)
         expect(hasWorkspacePermission(role, permission)).toBe(allowed)
       }
+      expect(canDelegate(role, "member")).toBe(role === "owner" || role === "admin")
+      expect(canDelegate(role, "admin")).toBe(role === "owner")
+      for (const target of ["owner", "legacy", "caller", null]) expect(canDelegate(role, target)).toBe(false)
       expect(hasWorkspacePermission(role, "providers.reveal" as WorkspacePermission)).toBe(false)
     })
   }
