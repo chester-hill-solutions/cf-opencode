@@ -114,6 +114,15 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
   })
 
+  test("workspace startup pins child depth while preserving scheduler and unrelated settings", () => {
+    const env = { ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      automations: true, experimental: { subagent_depth: 3, other: true },
+    }) }
+    const content = serverOptions(env, runtimePaths(env), "2.4.2").config?.content
+    expect(content).toEqual(env.OPENCODE_CONFIG_CONTENT)
+    expect(JSON.parse(content ?? "{}")).toMatchObject({ automations: true, experimental: { subagent_depth: 0, other: true } })
+  })
+
   test("resolves configured plugin directories through the pinned plugin host", () => {
     const env: RuntimeEnvironment = {
       ...base,
