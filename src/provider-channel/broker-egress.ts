@@ -8,15 +8,20 @@ import { channelModel, type ProviderInput } from "./types"
 
 const denied = (status = 403) => new Response(null, { status })
 
-async function dispatch(env: Env, key: string, input: ProviderInput) {
+async function dispatch(env: Env, key: string, input: ProviderInput, tokenHash: string) {
   if (!input.upstream) return denied()
-  const { agent, revision } = await brokerAccess(env, key, true)
+  const { agent, revision, scope } = await brokerAccess(env, key, "consume")
+  if (scope.tokenSHA256 !== tokenHash) return denied()
+  const beforeSend = async () => {
+    const current = await brokerAccess(env, key, "recheck")
+    return current.scope.tokenSHA256 === tokenHash && current.revision === revision
+  }
   const id = crypto.randomUUID()
   // Custom model pricing is unavailable inside OpenCode. Reserve and meter
   // each request here even when another process uses the scoped credential.
   const hold = await reserveModel(env, agent, id)
   if (typeof hold === "number") return denied(hold === 429 ? 429 : 503)
-  const outcome = await infer(env, { ...agent, revision }, id, input.upstream)
+  const outcome = await infer(env, { ...agent, revision, beforeSend }, id, input.upstream)
   if (outcome.outcome === "unknown") return denied(502) // retain uncertain hold
   if (outcome.outcome !== "reported") {
     await settleModel(env, agent, hold)
@@ -36,7 +41,7 @@ export async function brokerRequest(env: Env, key: string, request: Request) {
     if (body instanceof Response) return body
     const input = normalizeProviderRequest("chat", body, { mode: "model", alias: channelModel })
     if (input instanceof Response) return input
-    return await dispatch(env, key, input)
+    return await dispatch(env, key, input, scope.tokenSHA256)
   } catch { return denied() }
 }
 
