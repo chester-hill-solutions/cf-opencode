@@ -8,13 +8,13 @@ Generated from [@aboiteau/ui](../../packages/ui/src/index.ts) 0.1.0 and the [CHS
 
 | Highest observed use | Component files | Component names |
 | --- | ---: | ---: |
-| Direct | 26 | 63 |
-| Composed | 4 | 12 |
-| Gallery | 62 | 210 |
+| Direct | 28 | 73 |
+| Composed | 4 | 13 |
+| Gallery | 60 | 199 |
 | Tests | 0 | 0 |
 | Unseen | 0 | 37 |
 
-Product code reaches **75 names across 30 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 69 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
+Product code reaches **86 names across 32 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 80 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
 
 Product components with no gallery reference — `InkField`, `SecretInput`, `Dial`, `InputGroupText`, `InputGroupTextarea`, `SidebarTrigger`.
 
@@ -114,7 +114,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | File | Direct | Composed | Gallery | Tests | Unseen |
 | --- | --- | --- | --- | --- | --- |
 | [dialog](../../packages/ui/src/components/ui/dialog.tsx) | `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle`, `DialogTrigger` | `DialogClose`, `DialogOverlay` | `DialogFooter` | – | – |
-| [alert-dialog](../../packages/ui/src/components/ui/alert-dialog.tsx) | – | – | `AlertDialog`, `AlertDialogAction`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogOverlay`, `AlertDialogTitle`, `AlertDialogTrigger` | – | `AlertDialogContent`, `AlertDialogMedia` |
+| [alert-dialog](../../packages/ui/src/components/ui/alert-dialog.tsx) | `AlertDialog`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogTitle` | `AlertDialogOverlay` | `AlertDialogAction`, `AlertDialogTrigger` | – | `AlertDialogContent`, `AlertDialogMedia` |
 | [sheet](../../packages/ui/src/components/ui/sheet.tsx) | – | `Sheet`, `SheetClose`, `SheetDescription`, `SheetHeader`, `SheetTitle` | `SheetContent`, `SheetFooter`, `SheetTrigger` | – | – |
 | [drawer](../../packages/ui/src/components/ui/drawer.tsx) | – | – | `Drawer`, `DrawerClose`, `DrawerContent`, `DrawerDescription`, `DrawerFooter`, `DrawerHeader`, `DrawerOverlay`, `DrawerPortal`, `DrawerSwipeHandle`, `DrawerTitle`, `DrawerTrigger` | – | – |
 | [popover](../../packages/ui/src/components/ui/popover.tsx) | `Popover`, `PopoverTrigger` | – | `PopoverDescription`, `PopoverHeader`, `PopoverTitle` | – | – |
@@ -137,7 +137,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | [spinner](../../packages/ui/src/components/ui/spinner.tsx) | `Spinner` | – | – | – | – |
 | [empty](../../packages/ui/src/components/ui/empty.tsx) | `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle` | – | `EmptyContent` | – | – |
 | [metric-card](../../packages/ui/src/components/ui/metric-card.tsx) | – | – | `MetricCard` | – | – |
-| [description-list](../../packages/ui/src/components/ui/description-list.tsx) | – | – | `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` | – | – |
+| [description-list](../../packages/ui/src/components/ui/description-list.tsx) | `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` | – | – | – | – |
 | [item](../../packages/ui/src/components/ui/item.tsx) | – | – | `Item`, `ItemActions`, `ItemContent`, `ItemDescription`, `ItemGroup`, `ItemMedia`, `ItemSeparator`, `ItemTitle` | – | `ItemFooter`, `ItemHeader` |
 | [kbd](../../packages/ui/src/components/ui/kbd.tsx) | `Kbd` | – | `KbdGroup` | – | – |
 | [table](../../packages/ui/src/components/ui/table.tsx) | – | – | `Table`, `TableBody`, `TableCaption`, `TableCell`, `TableFooter`, `TableHead`, `TableHeader`, `TableRow` | – | – |
@@ -166,6 +166,7 @@ A shared wrapper is counted where it is defined. Work and Chat share a bundle. S
 | `InputGroupInput` | [ComboboxInput](../../packages/ui/src/components/ui/combobox.tsx) |
 | `DialogClose` | [Dialog](../../packages/ui/src/components/ui/dialog.tsx) |
 | `DialogOverlay` | [Dialog](../../packages/ui/src/components/ui/dialog.tsx) |
+| `AlertDialogOverlay` | [AlertDialog](../../packages/ui/src/components/ui/alert-dialog.tsx) |
 | `Sheet` | [Sidebar](../../packages/ui/src/components/ui/sidebar.tsx) |
 | `SheetClose` | [Sheet](../../packages/ui/src/components/ui/sheet.tsx) |
 | `SheetDescription` | [Sidebar](../../packages/ui/src/components/ui/sidebar.tsx) |
@@ -209,7 +210,8 @@ These named top-level views include internal React compositions. A dash in the l
 | [settings/schedule-editor.tsx](../../web/settings/schedule-editor.tsx) | `ScheduleEditor` | `Button`, `Checkbox` |
 | [settings/slack-access.tsx](../../web/settings/slack-access.tsx) | `SlackAccess`, `PolicyEditor`, `Constraints`, `Summary`, `Audience`, `Edit`, `Review` | `Button`, `Checkbox` |
 | [settings/slack-editor.tsx](../../web/settings/slack-editor.tsx) | `SlackEditor`, `AccessMode`, `Members`, `Conversations`, `ChannelList` | `Button`, `Input`, `Checkbox`, `Field`, `FieldDescription`, `FieldError`, `FieldLabel` |
-| [settings/team-directory.tsx](../../web/settings/team-directory.tsx) | `ConfirmChange`, `Directory`, `Person` | `Status`, `Button` |
+| [settings/team-access.tsx](../../web/settings/team-access.tsx) | `InvitationAccess`, `YourAccess`, `RoleChange` | `Status`, `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` |
+| [settings/team-directory.tsx](../../web/settings/team-directory.tsx) | `ConfirmChange`, `Effect`, `Directory`, `Person` | `Status`, `Button`, `AlertDialog`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogTitle` |
 | [settings/webhook-details.tsx](../../web/settings/webhook-details.tsx) | `HookEndpoint`, `Copy`, `HookSecret`, `HookHistory`, `Delivery` | `Button`, `Input`, `SecretInput`, `Field`, `FieldLabel` |
 | [settings/webhook-editor.tsx](../../web/settings/webhook-editor.tsx) | `WebhookEditor`, `HookBody`, `ConfirmChange`, `HookForm`, `TestHook` | `Button`, `Input`, `Checkbox`, `Field`, `FieldLabel` |
 | [settings/workspace-team.tsx](../../web/settings/workspace-team.tsx) | `WorkspaceTeamPanel`, `People`, `CopyLink`, `PeopleGate`, `InviteForm` | `Button`, `Input`, `NativeSelect`, `Field`, `FieldLabel` |

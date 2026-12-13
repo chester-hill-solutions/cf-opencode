@@ -2759,8 +2759,7 @@ html:has(.agent-settings) {
   padding-block: 0.625rem;
 }
 .slack-review,
-.team-invitation,
-.team-confirm {
+.team-invitation {
   padding: 1rem;
   background: var(--background);
   border-radius: var(--radius);
@@ -2808,12 +2807,29 @@ html:has(.agent-settings) {
   border-block-start: 1px solid var(--border);
 }
 .team-panel .team-directory h3,
-.team-panel .team-invitation h3,
-.team-confirm h3 {
+.team-panel .team-invitation h3 {
   margin: 0;
 }
-.team-confirm p {
-  margin-block: 0.5rem 1rem;
+.team-access summary {
+  cursor: pointer;
+}
+.team-access [data-slot="status"] {
+  margin-inline: .375rem;
+}
+.team-confirm {
+  max-block-size: calc(100dvh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.team-panel :is(button, input, select, summary) {
+  scroll-margin-block: 6rem;
+}
+.team-access [data-slot="description-list"] {
+  margin-block-start: 1rem;
+}
+.team-access p,
+.team-confirm p + p {
+  margin-block-start: .625rem;
 }
 .team-panel input[readonly] {
   font-family: var(--style-font-mono);
