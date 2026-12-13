@@ -67,6 +67,9 @@ export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
   await save(secret)
   await storage.transaction(async txn => {
     const work = new ConversationStore(txn)
+    const { repository, baseBranch, workingBranch, expectedBaseCommit, bindingID } = current.repository
+    await work.selectWorkspaceRepository({ repository, baseBranch, workingBranch, expectedBaseCommit }, bindingID)
+    expect(await work.acknowledgeWorkspaceRepository(current.repository)).toBe(true)
     const turn = newTurn({ delivery: "queue", state: "running", digest: current.intent.digest })
     const sessionID = "ses_synthetic"
     await work.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true })

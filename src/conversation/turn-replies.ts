@@ -215,7 +215,7 @@ async function transferSource(store: ConversationStore, turnID: string): Promise
   const retained = await store.readTurnOutput(turnID)
   if (!retained) return Response.json({ error: "unknown_turn" }, { status: 404 })
   const { turn, state, reply } = retained
-  if (turn.state !== "completed" || turn.finishedAt === undefined || ownsSettlement(state, turn) || turn.githubReview?.held) {
+  if (turn.state !== "completed" || turn.finishedAt === undefined || ownsSettlement(state, turn) || turn.githubReview?.held || turn.repositoryUsageUnknown) {
     return Response.json({ error: "transfer_source_not_settled" }, { status: 409 })
   }
   if (typeof reply !== "string" || !workRunTransferReplyFits(reply)) return Response.json({ error: "transfer_reply_unavailable" }, { status: 409 })

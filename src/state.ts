@@ -703,7 +703,7 @@ export class ConversationStore {
   /** Read a reply and its live cursor without interleaving a log rollover. */
   async readTurnOutput(id: string, includeWorkOrder = false) {
     return this.serial(async () => {
-      const state = await this.read()
+      const state = await this.get()
       const turn = turnByID(state, id)
       if (!turn) return undefined
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])

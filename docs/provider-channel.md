@@ -93,7 +93,7 @@ from that response to a repository broker.
 * Store the private broker in the same Conversation Durable Object as its
   Work turn. Bind one slot to the trusted objective, running turn, session
   and checkout for its lifetime. The broker checks the active Work record
-  before setup and every send. A new process must recover that same slot.
+  and its bound repository receipt before setup and every send. A new process must recover that same slot.
   Never remint a fresh one on retry. The trusted host supplies committed
   spend outside this allocation.
 * Before startup the child must cover three $0.266 calls ($0.798), plus prior
@@ -119,7 +119,9 @@ from that response to a repository broker.
   succeeded already. Read Settings for live headroom. Missing usage after
   possible dispatch leaves the total unknown, including after an HTTP error.
   An operator may acknowledge uncertainty without supplying a cost. A confirmed
-  ledger entry does not resolve that uncertainty. An observed charge above
+  ledger entry does not resolve that uncertainty. After that acknowledgement
+  the stopped turn reports a closed reservation and unknown cost. A terminal
+  turn with uncertain private usage cannot transfer its output. An observed charge above
   the allocation remains visible in full.
 
 These are bounds on [modeled token charges](../src/provider-channel/pricing.ts).

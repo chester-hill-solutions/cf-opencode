@@ -1,4 +1,6 @@
 import type { ConversationState } from "../conversation-state"
+import { isTerminalTurn, type TurnRecord } from "../turns"
+import { sameWorkspaceRepositorySelection, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { AgentRef } from "../tenancy"
 import type { ProviderProxyScope } from "../provider-egress"
 import type { Charge, ModelHold } from "./types"
@@ -31,9 +33,12 @@ type Writer = Reader & { put(key: string, value: unknown): Promise<void> }
 type Target = { turnID?: string; sessionID: string }
 
 /** A host grant alone cannot revive an ended or replaced Work turn. */
-export async function activeRepositorySession(storage: Reader, turnID: string) {
+export async function activeRepositorySession(storage: Reader, turnID: string, receipt: WorkspaceRepositoryReceipt) {
   const state = await storage.get<ConversationState>("state")
   if (!state?.sessionID || state.turnID !== turnID || state.phase !== "running") return
+  const binding = state.workspaceRepository
+  if (binding?.status !== "bound" || binding.bindingID !== receipt.bindingID || binding.baseCommit !== receipt.baseCommit) return
+  if (!sameWorkspaceRepositorySelection(binding, receipt)) return
   return runningSession(state, turnID)
 }
 
@@ -41,6 +46,7 @@ function runningSession(state: ConversationState, turnID: string) {
   const turn = state.turns?.find(item => item.id === turnID)
   if (!turn || turn.sessionID !== state.sessionID || turn.cancellation?.requested) return
   if (turn.state === "dispatched" || turn.state === "running") return state.sessionID
+  return undefined
 }
 
 /** These keys share one Conversation DO. Only the matching Work turn may
@@ -49,6 +55,7 @@ export async function repositoryTurn(storage: Reader, target: Target) {
   if (!target.turnID) return
   const session = await storage.get<Session>(brokerState)
   if (session?.allocation?.turnID === target.turnID && session.sessionID === target.sessionID) return session
+  return undefined
 }
 
 export async function sealRepositoryTurn(storage: Writer, target: Target) {
@@ -60,16 +67,20 @@ export function repositoryCallConfirmed(call: Call) {
   return ["settled", "reconciled", "declined"].includes(call.phase)
 }
 
-/** Ordinary turn closure cannot prove a co-located model hold settled.
- * Project pending until every exact reservation is accounted for, even
- * when an operator later reconciles an unknown amount. Never rewrite history. */
-export async function withRepositorySettlement(storage: Reader, state: ConversationState) {
-  if (!state.turns?.some(turn => turn.sessionID && turn.cancellation?.settled)) return state
+/** A closed Work reservation alone cannot prove a private model charge.
+ * Report operator retirement separately from knowledge of the amount.
+ * This is a read projection, never a rewrite of the Work record. */
+export async function withRepositorySettlement(storage: Reader, state: ConversationState): Promise<ConversationState> {
+  if (!state.workspaceRepository || !state.turns?.some(turn => isTerminalTurn(turn.state))) return state
   const session = await storage.get<Session>(brokerState)
-  if (!session || session.calls.every(repositoryCallConfirmed)) return state
-  const turns = state.turns.map(turn =>
-    turn.id === session.allocation.turnID && turn.sessionID === session.sessionID && turn.cancellation?.settled
-      ? { ...turn, cancellation: { ...turn.cancellation, settled: false } } : turn,
-  )
-  return { ...state, turns }
+  if (!session) return state
+  const settled = session.calls.every(repositoryCallConfirmed)
+  if (settled && !session.calls.some(call => call.phase === "reconciled" && !call.charge)) return state
+  return { ...state, turns: state.turns.map(turn => projectCharge(turn, session, settled)) }
+}
+
+function projectCharge(turn: TurnRecord, session: Session, settled: boolean): TurnRecord {
+  if (turn.id !== session.allocation?.turnID || turn.sessionID !== session.sessionID) return turn
+  const cancellation = turn.cancellation?.settled ? { ...turn.cancellation, settled } : turn.cancellation
+  return { ...turn, repositoryUsageUnknown: true, cancellation }
 }

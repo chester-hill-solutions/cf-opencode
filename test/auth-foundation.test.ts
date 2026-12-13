@@ -17,12 +17,7 @@ import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 import tenancyMigration from "../migrations/0001_tenancy.sql?raw"
 // @ts-expect-error SQL text asset applied by the test harness
 import authMigration from "../migrations/0002_auth_identity.sql?raw"
-import {
-  SESSION_ABSOLUTE_SECONDS,
-  SESSION_COOKIE_NAME,
-  SESSION_IDLE_SECONDS,
-  createAuth,
-} from "../src/auth"
+import { SESSION_ABSOLUTE_SECONDS, SESSION_COOKIE_NAME, SESSION_IDLE_SECONDS, createAuth } from "../src/auth"
 import {
   authenticateRequest,
   ensureSessionBinding,
