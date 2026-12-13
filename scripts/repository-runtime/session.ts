@@ -56,7 +56,10 @@ function transport(token: string) {
   }
 }
 
-async function verifyEdit(root: string) {
+async function verifyEdit(root: string, branch: string) {
+  assert.equal(await git(root, "branch", "--show-current"), branch)
+  assert.equal(await git(root, "diff", "--numstat"), "1\t1\tcontract.json")
+  assert.equal(await git(root, "diff", "--summary"), "")
   assert.equal(await git(root, "rev-parse", "HEAD"), pilot.expectedBaseCommit)
   assert.equal(await git(root, "status", "--porcelain", "--untracked-files=all"), "M contract.json")
   assert.equal(await readFile(join(root, "contract.json"), "utf8"), '{"unit":"mill","scale":1000}\n')
@@ -85,7 +88,7 @@ export async function launch(scratch: string, input: Launch) {
     return {
       close, next, async reply(text: string) { wire.respond(text); return next() },
       async finish(text: string) {
-        await verifyEdit(root)
+        await verifyEdit(root, input.branch)
         if (input.mode === "complete") {
           wire.respond(text)
           await client.session.wait({ sessionID })
@@ -93,13 +96,12 @@ export async function launch(scratch: string, input: Launch) {
         await runtime.close()
         const cold = await run()
         await verifyLog(cold.client, input, messageID).finally(cold.close)
-        await verifyEdit(root)
+        await verifyEdit(root, input.branch)
         return { requests: wire.count(), edits: 1, restarted: true }
       },
     }
   } catch (error) { await close(); throw error }
 }
-
 
 const event = z.object({
   type: z.string(), durable: z.object({ aggregateID: z.string() }),

@@ -8,7 +8,7 @@ import { agentSettingsName } from "../../src/vault"
 import { ConversationStore } from "../../src/state"
 import { ConversationDeliveryControls } from "../../src/conversation/delivery-controls"
 import { cancelTurn } from "../../src/conversation/turn-replies"
-import { newTurn } from "../../src/turns"
+import { newTurn, turnDigest } from "../../src/turns"
 import { ownerIdentity } from "../../src/workspace-owner-identity"
 import { confirmRepositoryBroker, prepareRepositoryBroker, repositoryBrokerRequest } from "../../src/provider-channel/repository-broker"
 import type { RepositoryHost, RepositoryTurn } from "../../src/provider-channel/repository-broker-authority"
@@ -74,7 +74,8 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
   const host = granted.host(storage)
   const store = new ConversationStore(storage)
   const sessionID = "ses_" + crypto.randomUUID().replaceAll("-", "")
-  const turn = newTurn({ delivery: "queue", digest: current.intent.digest, state: "running" })
+  const digest = await turnDigest({ delivery: "queue", text: orders.contract.goal })
+  const turn = newTurn({ delivery: "queue", digest, state: "running" })
   await store.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true })
   await store.patch({ phase: "running", sessionID })
   const intercept: Fetcher = {

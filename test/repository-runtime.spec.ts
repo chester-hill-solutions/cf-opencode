@@ -10,6 +10,7 @@ import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { ConversationStore } from "../src/state"
 import { Settings } from "../src/settings-do"
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
+import { orders } from "../integrations/harness/objective-spec"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
 
 declare const __REPOSITORY_LOOPBACK__: string
@@ -50,7 +51,8 @@ function syntheticProvider(cancel: () => Promise<void>, mode: Mode) {
     if (request.url !== "https://api.openai.com/v1/chat/completions" || request.headers.get("authorization") !== "Bearer " + secret) {
       throw new Error("Unexpected model request")
     }
-    const body = await request.json<{ messages: { role: string; tool_call_id?: string }[] }>()
+    const body = await request.json<{ messages: { role: string; tool_call_id?: string; content?: string }[] }>()
+    expect(body.messages.filter(m => m.role === "user").map(m => m.content)).toEqual([orders.contract.goal])
     const tools = body.messages.filter(m => m.role === "tool").map(m => m.tool_call_id)
     expect(tools).toEqual(["read_contract", "patch_contract"].slice(0, calls))
     calls++
@@ -103,6 +105,7 @@ async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
   let wire = await exchange<Wire>({ start })
   for (let step = 1; step <= 3; step++) {
     expect(wire.sessionID).toBe(sessionID)
+    expect(wire.body.includes(secret)).toBe(false)
     const text = await stepResponse(mode, step, ready, wire)
     expect(sent()).toBe(Math.min(step, scenarios[mode].sends))
     if (step === 3) {
