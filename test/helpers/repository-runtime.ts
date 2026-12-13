@@ -73,6 +73,9 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
   const { current, container, labels } = granted
   const host = granted.host(storage)
   const store = new ConversationStore(storage)
+  const { repository, baseBranch, workingBranch, expectedBaseCommit, bindingID } = current.repository
+  await store.selectWorkspaceRepository({ repository, baseBranch, workingBranch, expectedBaseCommit }, bindingID)
+  expect(await store.acknowledgeWorkspaceRepository(current.repository)).toBe(true)
   const sessionID = "ses_" + crypto.randomUUID().replaceAll("-", "")
   const digest = await turnDigest({ delivery: "queue", text: orders.contract.goal })
   const turn = newTurn({ delivery: "queue", digest, state: "running" })
