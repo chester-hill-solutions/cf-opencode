@@ -29,7 +29,19 @@ Use `SecretInput` with a labelled field for API keys, authorization codes and va
 - `src/components/brand.tsx`, `status.tsx`, `secret-input.tsx` and `src/brand.ts` are Aboiteau compositions. They add brand/display behaviour without replacing control semantics.
 - Product layout and API logic stay in `web/`, outside the kit.
 
-Upstream: [CHS UI kit](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/ui-kit). Add new primitives through its registry/CLI, then export the public API from `src/index.ts`. There are no behaviour forks in this version. `StatusTone` is exported from the Aboiteau `Status`; the CHS status-badge tone is re-exported as `StatusBadgeTone` to avoid the collision.
+There are no behaviour forks in this version. `StatusTone` is exported from the Aboiteau `Status`. The CHS status-badge tone is re-exported as `StatusBadgeTone` to avoid the collision.
+
+## Design the decision
+
+Follow the user's path from entry to a confirmed result or recovery. Identify the choice, the safest useful default and the evidence needed to decide. Show the affected workspace or revision and the consequence beside the action. Reveal detail on demand. Prefer undo where possible. For irreversible changes, name the loss in an `AlertDialog` and give the user a safe way out.
+
+Keep one source of truth on the server for scope, permissions and outcomes. Recheck authority and revision when acting. Expose a stable typed contract so clients can show the same evidence and available actions without rebuilding policy. Distinguish loading, empty, partial, failed and confirmed results. On error, explain what happened, preserve drafts and offer a next step. If a response is lost, check the original request's status before offering a retry.
+
+## Reuse before adding controls
+
+Check [the public exports](src/index.ts), `/ui-kit/` and existing product compositions first. For a missing primitive, check the [upstream CHS registry](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/ui-kit) and add supported components through its CLI. Export them from `@aboiteau/ui`. If a reusable pattern is still missing, compose it once in this package. Avoid page-specific copies of the same interaction.
+
+For a unified diff, show the file and compared revisions above the change. Use `<CodeBlock variant="diff" code={patch} />` for the original text, copy feedback and keyboard scrolling. Keep the patch's own hunk coordinates. Label omissions and offer a way to retrieve the complete change when available. Verify long lines on a narrow screen, keyboard focus and recovery when the revision changes.
 
 ## Candidates for the CHS UI kit
 
