@@ -166,7 +166,7 @@ function workAction(request: Request, env: Env, url: URL, { actor, workspace }: 
   const { agent, agentScope } = workspace
   if (url.pathname.startsWith("/api/objectives/")) {
     if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
-    return objectiveRoute(request, env, agent, actor.userID)
+    return objectiveRoute(request, env, agent, actor.userID, workspace.role === "owner")
   }
   return authorizedWork(request, url, actor, workspace)
 }

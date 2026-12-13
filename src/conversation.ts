@@ -58,6 +58,7 @@ import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
+import { objectiveTurn } from "./objective-turn"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
 import { settleMissingSession } from "./conversation/missing-session"
@@ -658,6 +659,8 @@ export class Conversation extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
+    const objective = objectiveTurn(request, this.ctx, this.key ?? this.ctx.id.name)
+    if (objective) return objective
     this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
       () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
     if (this.providerAccount) return this.providerAccount.fetch(request)
@@ -733,7 +736,7 @@ export class Conversation extends DurableObject<Env> {
     }
     if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest)
     if (url.pathname === "/form" && request.method === "POST") return this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest)
-    if (url.pathname === "/events") return this.onEvents(request)
+    if (url.pathname === "/events") return this.eventStream.open(request)
     if (url.pathname === "/context") return this.onContext()
     if (url.pathname === "/accounting/cutover" && request.method === "GET") return this.accountingCutover.preview()
     if (url.pathname === "/accounting/cutover" && request.method === "POST") {
@@ -1133,10 +1136,6 @@ export class Conversation extends DurableObject<Env> {
   }
 
   // -------------------------------------------------------------------- SSE
-
-  private async onEvents(request: Request): Promise<Response> {
-    return this.eventStream.open(request)
-  }
 
   /** Emit to SSE and, when the conversation has a Slack target, post there too. */
   private async deliver(event: ConversationEvent, options: { slack?: boolean } = {}): Promise<void> {
