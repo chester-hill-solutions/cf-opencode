@@ -135,7 +135,7 @@ const COMPONENT_BY_EVENT: Record<ConversationTelemetryEventName, ConversationTel
   "idle.skipped": "runtime",
 }
 
-const RESULTS = new Set<ConversationTelemetryResult>([
+const RESULTS: ReadonlySet<string> = new Set<ConversationTelemetryResult>([
   "started", "scheduled", "settled", "succeeded", "failed", "blocked", "skipped",
   "renewed", "released", "requested", "approved", "denied", "stopped",
 ])
@@ -168,6 +168,15 @@ function safeTraceId(getTraceId?: ConversationTelemetryTraceId): string | undefi
   }
 }
 
+function measurements(input: ConversationTelemetryInput, envelope: ConversationTelemetryEnvelope) {
+  for (const field of ["attempt", "bytes", "count"] as const) {
+    const value = input[field]
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) envelope[field] = value
+  }
+  const { durationMs } = input
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) envelope.durationMs = durationMs
+}
+
 /**
  * Emit a versioned, allowlisted lifecycle event. Logging and tracing are
  * observational only: provider/runtime transitions must not depend on them.
@@ -179,7 +188,7 @@ export function emitConversationTelemetry(
   getTraceId?: ConversationTelemetryTraceId,
 ): void {
   try {
-    if (!Object.hasOwn(COMPONENT_BY_EVENT, input.event)) return
+    if (!isConversationEventName(input.event)) return
     const envelope: ConversationTelemetryEnvelope = {
       schemaVersion: 1,
       at: new Date().toISOString(),
@@ -187,23 +196,14 @@ export function emitConversationTelemetry(
       component: COMPONENT_BY_EVENT[input.event],
     }
 
-    const conversationID = safeIdentifier(input.conversationID)
-    const sessionID = safeIdentifier(input.sessionID)
-    const turnID = safeIdentifier(input.turnID)
-    const jobID = safeIdentifier(input.jobID)
-    const runtimeGeneration = safeRuntimeGeneration(input.runtimeGeneration)
-    if (conversationID !== undefined) envelope.conversationID = conversationID
-    if (sessionID !== undefined) envelope.sessionID = sessionID
-    if (turnID !== undefined) envelope.turnID = turnID
-    if (jobID !== undefined) envelope.jobID = jobID
-    if (runtimeGeneration !== undefined) envelope.runtimeGeneration = runtimeGeneration
-    if (Number.isSafeInteger(input.attempt) && input.attempt! >= 0) envelope.attempt = input.attempt
-    if (input.result && RESULTS.has(input.result)) envelope.result = input.result
-    if (typeof input.durationMs === "number" && Number.isFinite(input.durationMs) && input.durationMs >= 0) {
-      envelope.durationMs = input.durationMs
+    for (const field of ["conversationID", "sessionID", "turnID", "jobID"] as const) {
+      const id = safeIdentifier(input[field])
+      if (id !== undefined) envelope[field] = id
     }
-    if (Number.isSafeInteger(input.bytes) && input.bytes! >= 0) envelope.bytes = input.bytes
-    if (Number.isSafeInteger(input.count) && input.count! >= 0) envelope.count = input.count
+    const generation = safeRuntimeGeneration(input.runtimeGeneration)
+    if (generation !== undefined) envelope.runtimeGeneration = generation
+    if (isConversationResult(input.result)) envelope.result = input.result
+    measurements(input, envelope)
     const reasonCode = safeReasonCode(input.reasonCode)
     if (reasonCode !== undefined) envelope.reasonCode = reasonCode
 
@@ -215,4 +215,13 @@ export function emitConversationTelemetry(
   } catch {
     // Telemetry must never change the result of the transition being observed.
   }
+}
+
+/** Reuse the live vocabulary when validating an offline trace timeline. */
+export function isConversationEventName(value: unknown): value is ConversationTelemetryEventName {
+  return typeof value === "string" && Object.hasOwn(COMPONENT_BY_EVENT, value)
+}
+
+export function isConversationResult(value: unknown): value is ConversationTelemetryResult {
+  return typeof value === "string" && RESULTS.has(value)
 }
