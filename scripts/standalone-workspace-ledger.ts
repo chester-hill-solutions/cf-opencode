@@ -237,7 +237,8 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
       return result
     } catch (error) {
       active = false
-      db.exec("ROLLBACK")
+      // SQLite can roll back automatically on errors such as SQLITE_FULL.
+      if (db.inTransaction) db.exec("ROLLBACK")
       throw error
     }
   }

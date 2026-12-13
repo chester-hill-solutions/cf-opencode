@@ -10,7 +10,14 @@ mount -t sysfs none /sys
 exec </dev/console >/dev/console 2>&1
 insmod /virtio_blk.ko
 sleep 0.2
-if grep -q 'oracle=journal-dir,' /proc/cmdline; then
+if grep -Eq 'oracle=journal-(dir|owner),' /proc/cmdline; then
+  if grep -q 'oracle=journal-owner,read,' /proc/cmdline; then
+    # Receive the killed owner's generation over serial, off the test disk.
+    stty -echo icanon
+    echo READY journal-owner
+    IFS= read -r PREVIOUS
+    export PREVIOUS
+  fi
   mount -t ext4 /dev/vda /tmp
   cd /work
   exec bun --no-env-file --no-install /bench/hybrid/standalone/pglite/vm/journal.ts
