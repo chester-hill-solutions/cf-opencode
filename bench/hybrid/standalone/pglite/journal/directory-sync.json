@@ -1,0 +1,46 @@
+{
+  "eligible": false,
+  "directorySync": true,
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "kernel": "6.18.64",
+    "filesystem": "overlay",
+    "bun": "1.4.5",
+    "sqlite": "3.54.1",
+    "journalMode": "delete",
+    "sourceBytes": 12288,
+    "projectionBytes": 40090476,
+    "pglite": "0.6.3"
+  },
+  "writers": 1,
+  "operations": 10,
+  "acknowledgement": {
+    "initializeMs": 18.057,
+    "samplesMs": [
+      2.708,
+      2.378,
+      2.721,
+      5.778,
+      2.293,
+      2.984,
+      3.409,
+      2.405,
+      2.306,
+      1.653
+    ],
+    "medianMs": 2.557,
+    "totalMs": 28.637
+  },
+  "recovery": {
+    "reopenThroughLookupMs": 1.553,
+    "reopenThroughValidationMs": 1.855,
+    "verifiedRows": 10,
+    "projection": {
+      "freshOpenMs": 4868.866,
+      "replayAndVerifyMs": 13.631,
+      "totalMs": 4882.497
+    }
+  },
+  "limits": "One local sample. Source acknowledgements exclude setup and projection. No power-loss or settlement proof."
+}
