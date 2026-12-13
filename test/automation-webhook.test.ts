@@ -5,10 +5,13 @@ import migration from "../migrations/0002_auth_identity.sql?raw"
 import { ensureSessionBinding } from "../src/auth-session"
 import { browserWorkBoundary } from "../src/browser-work-scope"
 import type { StoredAutomation } from "../src/conversation/automations"
+import type { ConversationState } from "../src/conversation-state"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
 import { webhookManagement } from "../src/automation-webhook-route"
 import { verifiedAutomationScope } from "../src/conversation/webhook-delivery"
-import { bytesToHex } from "../src/control-auth"
+import { bytesToHex, sha256Hex } from "../src/control-auth"
+import { ConversationStore } from "../src/state"
+import { newTurn, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
 import { conversationKey } from "../src/tenancy"
 import type { AutomationStatus, AutomationWebhook } from "../src/workspace-automation"
 import { applyMigration } from "./helpers/tenancy-schema"
@@ -284,7 +287,170 @@ it("keeps a manual receipt when a signed event displaces it from run history", a
   })
   const first = await (await manual()).json<{ run: { runID: string } }>()
   expect(first.run).toMatchObject({ trigger: "manual", status: "blocked", reason: "queue_full" })
+  await rollRunHistory(issued, first.run.runID)
+  await evictDurableObject(stub)
+  expect(await (await manual()).json()).toEqual(first)
   await runInDurableObject(stub, async (_instance, { storage }) => {
+    const state = await storage.get<{ queue?: unknown[] }>("state")
+    expect(state?.queue ?? []).toHaveLength(0)
+  })
+})
+
+const week = 7 * 86_400_000
+const filteredBody = JSON.stringify({ event: "unrelated" })
+const changedBody = JSON.stringify({ ...event, number: 27 })
+type Acknowledgement = { runID: string; status: string; replayed: boolean }
+
+function withStorage<T>(inspect: (storage: DurableObjectStorage) => Promise<T>) {
+  return runInDurableObject(env.CONVERSATION.getByName(key), (_instance, { storage }) => inspect(storage))
+}
+
+async function expectOnlyTurn(runID: string, queued: boolean) {
+  const run = (await status()).runs.find(entry => entry.runID === runID)
+  expect(run?.turnID).toBeTruthy()
+  await withStorage(async storage => {
+    const state = await storage.get<ConversationState>("state")
+    expect(state?.queue?.map(entry => entry.turnID)).toEqual(queued ? [run?.turnID] : [])
+    expect(state?.turns?.map(turn => turn.id)).toEqual([run?.turnID])
+    expect(state?.budgetReservation).toBeUndefined()
+  })
+}
+
+it("keeps a queued delivery across eviction and concurrent retries at exactly seven days", async () => {
+  const issued = await create()
+  const start = Date.now()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start)
+  try {
+    const first = await (await send(issued)).json<Acknowledgement>()
+    expect(first).toMatchObject({ status: "accepted", replayed: false })
+    const replay = { ...first, replayed: true }
+    clock.mockReturnValue(start + week - 1)
+    expect(await (await send(issued)).json()).toEqual(replay)
+    await evictDurableObject(env.CONVERSATION.getByName(key))
+    clock.mockReturnValue(start + week)
+    const [left, right, conflict] = await Promise.all([send(issued), send(issued), send(issued, "delivery-a", changedBody)])
+    expect([left.status, right.status, conflict.status]).toEqual([202, 202, 409])
+    expect(await left.json()).toEqual(replay)
+    expect(await right.json()).toEqual(replay)
+    expect(await conflict.json()).toMatchObject({ error: "Delivery ID already used for another body." })
+    expect((await status()).runs).toMatchObject([{ runID: first.runID, executionState: "queued", webhookDuplicates: 3 }])
+    await expectOnlyTurn(first.runID, true)
+  } finally { clock.mockRestore() }
+})
+
+async function setExecution(state: "completed" | "unknown") {
+  await withStorage(async storage => {
+    const current = await storage.get<ConversationState>("state")
+    if (!current?.turns?.length) throw new Error("Expected an admitted turn")
+    await storage.put("state", { ...current, phase: "idle", queue: [], turns: current.turns.map(turn => ({
+      ...turn, state, finishedAt: Date.now(),
+    })) })
+  })
+}
+
+async function pruneRun(runID: string) {
+  await withStorage(async storage => {
+    const current = await storage.get<StoredAutomation>("conversationAutomation")
+    if (!current) throw new Error("Missing saved automation")
+    await storage.put("conversationAutomation", { ...current, runs: current.runs.filter(run => run.runID !== runID) })
+  })
+}
+
+it.each(["completed", "unknown"] as const)("an unrelated sweep protects a retained %s turn past seven days", async state => {
+  const issued = await create()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now())
+  try {
+    const first = await (await send(issued)).json<Acknowledgement>()
+    await setExecution(state)
+    clock.mockReturnValue(Date.now() + week + 1)
+    expect(await (await send(issued, "sweep", filteredBody)).json()).toMatchObject({ status: "skipped" })
+    expect((await status()).runs.find(entry => entry.runID === first.runID)?.executionState).toBe(state)
+    expect((await send(issued, "delivery-a", changedBody)).status).toBe(409)
+    expect(await (await send(issued)).json()).toEqual({ ...first, replayed: true })
+    await expectOnlyTurn(first.runID, false)
+    if (state === "completed") {
+      await pruneRun(first.runID)
+      const renewed = await (await send(issued)).json<Acknowledgement>()
+      expect(renewed).toMatchObject({ status: "accepted", replayed: false })
+      expect(renewed.runID).not.toBe(first.runID)
+    }
+  } finally { clock.mockRestore() }
+})
+
+it("cleans expired receipts behind a full batch of protected rows without admitting blocked work", async () => {
+  const issued = await create()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now())
+  try {
+    const invalid = JSON.stringify({ ...event, number: {} })
+    const first = await (await send(issued, "blocked", invalid)).json<Acknowledgement>()
+    expect(first.status).toBe("failed")
+    for (let index = 0; index < 7; index++) await (await send(issued, "keep-" + index, filteredBody)).json()
+    clock.mockReturnValue(Date.now() + 1)
+    const expired = await (await send(issued, "pruned", filteredBody)).json<Acknowledgement>()
+    await pruneRun(expired.runID)
+    clock.mockReturnValue(Date.now() + week)
+    const receiptIDs = () => withStorage(async storage => {
+      const receipts = await storage.list<{ runID: string }>({ prefix: "hook-receipt:" })
+      return [...receipts.values()].map(receipt => receipt.runID)
+    })
+    await (await send(issued, "sweep-a", filteredBody)).json()
+    expect(await receiptIDs()).toContain(expired.runID)
+    await (await send(issued, "sweep-b", filteredBody)).json()
+    const retained = await receiptIDs()
+    expect(retained).toContain(first.runID)
+    expect(retained).not.toContain(expired.runID)
+    expect(await (await send(issued, "blocked", invalid)).json()).toEqual({ ...first, replayed: true })
+    expect((await send(issued, "blocked")).status).toBe(409)
+    expect((await send(issued, "keep-0")).status).toBe(409)
+    expect((await status()).runs.some(entry => entry.turnID)).toBe(false)
+  } finally { clock.mockRestore() }
+})
+
+it("ignores a stale expiry marker after renewing a pruned delivery at the seven-day boundary", async () => {
+  const issued = await create()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now())
+  try {
+    const first = await (await send(issued, "renew", filteredBody)).json<Acknowledgement>()
+    const marker = await withStorage(async storage => Object.fromEntries(await storage.list<string>({ prefix: "hook-expiry:" })))
+    expect(Object.keys(marker)).toHaveLength(1)
+    await pruneRun(first.runID)
+    clock.mockReturnValue(Date.now() + week)
+    const renewed = await (await send(issued, "renew")).json<Acknowledgement>()
+    expect(renewed).toMatchObject({ replayed: false, status: "accepted" })
+    expect(renewed.runID).not.toBe(first.runID)
+    await withStorage(storage => storage.put(marker))
+    expect(await (await send(issued, "renew")).json()).toEqual({ ...renewed, replayed: true })
+    await expectOnlyTurn(renewed.runID, true)
+  } finally { clock.mockRestore() }
+})
+
+it.each(["receipt", "digest"])("fails closed on a retained legacy delivery with a missing %s", async missing => {
+  const issued = await create()
+  const first = await (await send(issued)).json<Acknowledgement>()
+  await withStorage(async storage => {
+    const receipts = await storage.list<{ digest?: string }>({ prefix: "hook-receipt:" })
+    expect(receipts.size).toBe(1)
+    for (const [receiptKey, row] of receipts) {
+      if (missing === "receipt") await storage.delete(receiptKey)
+      else {
+        delete row.digest
+        await storage.put(receiptKey, row)
+      }
+    }
+  })
+  for (const body of [JSON.stringify(event), changedBody]) {
+    const retry = await send(issued, "delivery-a", body)
+    expect(retry.status).toBe(409)
+    expect(await retry.json()).toEqual({
+      error: "Cannot verify the original delivery. No new run started. Check automation history before sending a new event.",
+    })
+  }
+  await expectOnlyTurn(first.runID, true)
+})
+
+// Seed 199 intervening inactive rows, then use signed ingestion for the run that crosses the limit.
+async function rollRunHistory(issued: Created, runID: string) {
+  await withStorage(async storage => {
     const stored = await storage.get<StoredAutomation>("conversationAutomation")
     if (!stored) throw new Error("Missing automation")
     const newer = Array.from({ length: 199 }, (_, index) => ({
@@ -297,11 +463,71 @@ it("keeps a manual receipt when a signed event displaces it from run history", a
   expect(await filtered.json()).toMatchObject({ status: "skipped", replayed: false })
   const { runs } = await status()
   expect(runs).toHaveLength(200)
-  expect(runs.some(entry => entry.runID === first.run.runID)).toBe(false)
-  await evictDurableObject(stub)
-  expect(await (await manual()).json()).toEqual(first)
-  await runInDurableObject(stub, async (_instance, { storage }) => {
-    const state = await storage.get<{ queue?: unknown[] }>("state")
-    expect(state?.queue ?? []).toHaveLength(0)
+  expect(runs.some(entry => entry.runID === runID)).toBe(false)
+}
+
+async function pruneTurnHistory(turnID: string) {
+  await withStorage(async storage => {
+    const store = new ConversationStore(storage)
+    for (let index = 0; index < TURN_RETENTION_COUNT; index++) {
+      const recent = newTurn({ state: "completed", delivery: "queue", digest: "later-" + index })
+      expect((await store.beginTurn(recent)).kind).toBe("created")
+    }
+    expect(await store.getTurn(turnID)).toBeUndefined()
   })
+}
+
+async function checkUnresolved(issued: Created, first: Acknowledgement, suffix: string) {
+  const repeat = await send(issued)
+  expect(repeat.status).toBe(202)
+  expect(await repeat.json()).toEqual({ ...first, replayed: true })
+  expect((await send(issued, "delivery-a", changedBody)).status).toBe(409)
+  const receiptKey = "hook-receipt:" + suffix
+  await withStorage(async storage => {
+    const receipt = await storage.get<{ runID: string }>(receiptKey)
+    expect(receipt?.runID).toBe(first.runID)
+    await storage.put(receiptKey, { ...receipt, runID: crypto.randomUUID() })
+  })
+  expect((await send(issued)).status).toBe(409)
+  await withStorage(storage => storage.delete(receiptKey))
+  expect((await send(issued)).status).toBe(409)
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+    const state = await storage.get<ConversationState>("state")
+    expect(state?.queue).toEqual([])
+    expect(state?.budgetReservation).toBeUndefined()
+    const reset = await instance.fetch(new Request("https://conversation/reset", { method: "POST" }))
+    expect(reset.status).toBe(200)
+    expect(await storage.get("hook-unresolved:" + suffix)).toBeUndefined()
+  })
+}
+
+it.each(["unknown", "completed"] as const)("remembers whether a %s delivery can renew after both histories roll over", async phase => {
+  const issued = await create()
+  const start = Date.now()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start)
+  try {
+    const first = await (await send(issued)).json<Acknowledgement>()
+    const [original] = (await status()).runs
+    if (!original?.turnID) throw new Error("Expected a queued webhook turn")
+    // Simulate a detached turn with no active hold or queue reference keeping it in history.
+    await setExecution(phase)
+    expect((await status()).runs[0]?.executionState).toBe(phase)
+    clock.mockReturnValue(start + TURN_RETENTION_MS + 1)
+    await pruneTurnHistory(original.turnID)
+    await rollRunHistory(issued, first.runID)
+    const suffix = fence.expectedRuleID + ":" + await sha256Hex("delivery-a")
+    const marker = await withStorage(storage => storage.get("hook-unresolved:" + suffix))
+    expect(marker).toBe(phase === "unknown" ? first.runID : undefined)
+    clock.mockReturnValue(start + week - 1)
+    expect(await (await send(issued)).json()).toEqual({ ...first, replayed: true })
+    clock.mockReturnValue(start + week)
+    expect(await (await send(issued, "sweep", filteredBody)).json()).toMatchObject({ status: "skipped" })
+    if (phase === "unknown") {
+      clock.mockReturnValue(start + week + 86_400_000)
+      return await checkUnresolved(issued, first, suffix)
+    }
+    const renewed = await (await send(issued)).json<Acknowledgement>()
+    expect(renewed).toMatchObject({ replayed: false, status: "accepted" })
+    expect(renewed.runID).not.toBe(first.runID)
+  } finally { clock.mockRestore() }
 })

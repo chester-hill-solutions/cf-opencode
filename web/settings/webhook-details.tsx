@@ -33,11 +33,13 @@ export function HookEndpoint({ hook }: { hook: AutomationWebhook }) {
         Allow up to 30 authenticated requests per minute.</p>
       <ul>
         <li><code>X-Aboiteau-Timestamp</code> · Unix seconds within five minutes.</li>
-        <li><code>X-Aboiteau-Delivery</code> · A unique ID of 1–128 letters, digits, periods, underscores, colons or hyphens.
-          Reuse the ID on retry. Duplicates are ignored for seven days.</li>
+        <li><code>X-Aboiteau-Delivery</code> · Use a fresh ID for each new event.
+          Use 1–128 letters, digits, periods, underscores, colons or hyphens.</li>
         <li><code>X-Aboiteau-Signature</code> · <code>sha256=</code> followed by the hexadecimal HMAC-SHA256 digest.
           Use the signing secret as a UTF-8 key and sign <code>timestamp.deliveryID.rawBody</code>, including the periods and exact request bytes.</li>
       </ul>
+      <p>For retries, keep the same ID and exact body. Sign again with a fresh timestamp.
+        Duplicate protection lasts at least seven days and continues while the run is on record.</p>
     </details>
   </>
 }
