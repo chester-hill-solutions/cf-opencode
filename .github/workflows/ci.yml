@@ -118,6 +118,11 @@ jobs:
           test "$(docker info --format '{{.OSType}} {{.Architecture}}')" = "linux x86_64"
           python3 -B scripts/test-native-handoff.py
           bash scripts/smoke-container.sh
+      - name: Verify scoped provider access on the isolated native image
+        timeout-minutes: 5
+        run: |
+          bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
+          bash scripts/smoke-provider-boundary.sh
       - name: Restore sessions across an image upgrade and rollback
         if: github.event_name != 'workflow_dispatch' || inputs.transition_base
         env:
@@ -144,7 +149,6 @@ jobs:
             echo "Both revisions produced the same image $candidate"
             exit 0
           fi
-          bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
           LEGACY_IMAGE="$previous" EVENTED_IMAGE="$candidate" bash scripts/smoke-evented-runtime.sh
           LEGACY_IMAGE="$candidate" EVENTED_IMAGE="$previous" bash scripts/smoke-evented-runtime.sh
       - name: Verify a restored commit with the offline checker

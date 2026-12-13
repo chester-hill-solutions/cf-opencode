@@ -185,6 +185,8 @@ export async function proxyProviderRequest(
   }
   if (!credential || !/^[\x21-\x7e]{1,4096}$/.test(credential)) return jsonError(503, "provider unavailable")
 
+  if (!validScope(scope, ports.now?.() ?? Date.now())) return jsonError(403, "provider proxy grant expired or invalid")
+
   let outbound: Request
   try {
     const headers = new Headers({
