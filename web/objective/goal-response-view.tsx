@@ -108,6 +108,7 @@ export function focusBody(node: HTMLElement | null) {
 
 function ReadResponse({ saved, run, editor }: { saved: Goal; run: ObjectiveExecution; editor: GoalEditor }) {
   const revision = run.current ? saved.current : saved.history[run.objectiveRevision - 1]
+  if (!revision) return <p role="alert">Original revision unavailable. Refresh the goal.</p>
   return <>
     <h3 tabIndex={-1} ref={focusBody}>Response · Revision {run.objectiveRevision}</h3>
     <section className="objective-card goal-response"><Receipt run={run} /></section>
