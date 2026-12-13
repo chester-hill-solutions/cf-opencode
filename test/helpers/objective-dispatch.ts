@@ -59,6 +59,27 @@ async function verifyReview(call: Awaited<ReturnType<typeof setup>>["call"], exe
 }
 
 export function objectiveDispatchTests(environment: () => Env, login: () => Promise<Owner>) {
+  it("rejects conflicting, injected and unaffordable requests before any effect or hold", async () => {
+    const { call, edit, usage } = await setup(environment(), await login())
+    const fake = vi.fn(async () => response())
+    vi.stubGlobal("fetch", fake)
+    try {
+      await snapshot(await call("", { ...initial, unresolvedDecisions: ["Check?"] }, "PUT"), 201)
+      expect((await call("/dispatch", submit)).status).toBe(409)
+      await snapshot(await call("", { ...initial, expectedRevision: 1, spendCeilingUSD: 0.265 }, "PUT"))
+      expect((await call("/dispatch", { ...submit, expectedRevision: 2 })).status).toBe(409)
+      const third = { ...submit, expectedRevision: 3 }
+      await snapshot(await call("", { ...initial, expectedRevision: 2 }, "PUT"))
+      expect((await call("/dispatch", submit)).status).toBe(409)
+      expect((await call("/dispatch", { ...third, workOrder: order })).status).toBe(422)
+      expect((await edit({ dailyBudgetUSD: 0.1 })).ok).toBe(true)
+      expect((await call("/dispatch", third)).status).toBe(429)
+      expect((await snapshot(await call())).execution).toBeNull()
+      expect(await usage()).toMatchObject({ costUSD: 0, reservedUSD: 0 })
+      expect(fake).not.toHaveBeenCalled()
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it("runs one private Work turn and independently reviews the exact text, retaining the decision on edits", async () => {
     const { call, usage } = await setup(environment(), await login())
     const fake = vi.fn(async (_request: Request) => response())
@@ -75,7 +96,8 @@ export function objectiveDispatchTests(environment: () => Env, login: () => Prom
       expect(await usage()).toMatchObject({ costUSD: execution.costUSD, reservedUSD: 0 })
       await verifyReview(call, execution)
       expect(fake).toHaveBeenCalledTimes(1)
-      const outbound = fake.mock.calls[0]![0]
+      const outbound = fake.mock.calls[0]?.[0]
+      if (!outbound) throw new Error("Missing provider request")
       expect(outbound.url).toBe("https://api.openai.com/v1/chat/completions")
       const sent = await outbound.text()
       expect(sent).toContain(order.acceptanceCriteria)

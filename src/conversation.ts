@@ -659,7 +659,7 @@ export class Conversation extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
-    const objective = objectiveTurn(request, this.ctx, this.key ?? this.ctx.id.name)
+    const objective = objectiveTurn(request, this.ctx, this.key)
     if (objective) return objective
     this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
       () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))

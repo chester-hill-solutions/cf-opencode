@@ -17,12 +17,12 @@ async function view(ctx: ObjectiveContext, response: Response) {
   if (!response.ok) return response
   const saved = await response.json<StoredObjective>()
   const { record, link } = saved
-  const details = link && await inspect(ctx, saved, link)
+  const [details, eligible, decision] = await Promise.all([
+    link && inspect(ctx, saved, link), eligibility(ctx, saved).catch(() => "unavailable"), link ? undefined : objectiveDecisionPacket(record),
+  ])
   if (details instanceof Response) return details
   const execution = details?.execution ?? null
-  const eligible = await eligibility(ctx, saved).catch(() => "unavailable")
   const availability = typeof eligible === "string" ? eligible : "ready"
-  const decision = await objectiveDecisionPacket(record)
   return Response.json({ ...record, decision, availability, execution }, { status: response.status, headers })
 }
 
@@ -47,6 +47,10 @@ async function action(ctx: ObjectiveContext, path: string) {
   const value = await saved.json<StoredObjective>()
   if (value.link && value.link.ownerHash !== ownerHash) return denied()
   if (path === "review") return review(ctx, value, ownerHash)
+  return operation(ctx, path, value, ownerHash)
+}
+
+async function operation(ctx: ObjectiveContext, path: string, value: StoredObjective, ownerHash: string) {
   if (path === "settle") {
     const body = z.strictObject({ schemaVersion: z.literal(1), turnID: z.string() }).safeParse(await ctx.request.json().catch(() => null))
     if (!body.success) return issue(422, "Specify the original Work turn.")
@@ -75,12 +79,12 @@ async function execute(ctx: ObjectiveContext, path?: string) {
   if (request.method !== "PUT") return issue(405, "Use GET or PUT.")
   const write = objectiveWrite.safeParse(await request.json().catch(() => null))
   if (!write.success) return issue(422, "Check the objective version, work order, budget and open decisions.")
-  return view(ctx, await ctx.store(undefined, write.data))
+  return view(ctx, await ctx.store(undefined, write.data, await currentOwner(ctx)))
 }
 
 /** Only a verified, explicitly selected workspace can call this adapter.
  * Neither authority nor the order sent to the model comes from the dispatch body. */
-export async function objectiveRoute(request: Request, env: Env, agent: AgentRef, userID: string, owner: boolean) {
+export async function objectiveRoute(request: Request, env: Env, agent: AgentRef, { userID, owner }: Pick<ObjectiveContext, "userID" | "owner">) {
   const url = new URL(request.url)
   const match = /^\/api\/objectives\/([^/]+)(?:\/(dispatch|result|review|settle))?$/.exec(url.pathname)
   const id = objectiveID.safeParse(match?.[1])
@@ -88,8 +92,8 @@ export async function objectiveRoute(request: Request, env: Env, agent: AgentRef
   const { tenantID, agentID } = agent
   const subject = await sha256Hex(JSON.stringify(["objective-owner-v1", tenantID, agentID, userID]))
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  const store = (action?: object, write?: object) => settings.fetch("https://settings/agent-objectives", {
-    method: "POST", body: JSON.stringify({ objectiveID: id.data, tenantID, agentID, subject, write, action }),
+  const store = (action?: object, write?: object, writerHash?: string) => settings.fetch("https://settings/agent-objectives", {
+    method: "POST", body: JSON.stringify({ objectiveID: id.data, tenantID, agentID, subject, write, action, writerHash }),
   })
   return execute({ request, env, agent, userID, owner, store }, match?.[2])
     .catch(() => issue(503, "Goal status unavailable. Refresh the goal before retrying."))

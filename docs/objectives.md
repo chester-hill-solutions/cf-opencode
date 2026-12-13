@@ -11,7 +11,7 @@ Use `/api/objectives/<id>` with a lowercase UUIDv4 from `crypto.randomUUID()`.
 Keep the ID before sending the first request so a dropped acknowledgement can
 be reconciled. The ID is an address, never an access token.
 
-Both operations require the current verified browser session with Work access,
+All operations require the current verified browser session with Work access,
 `x-aboiteau-session-id` and `x-aboiteau-agent-scope` from the live session view.
 Writes require the usual trusted origin and `x-csrf-token`. Access is private
 to the creator within that agent. Another workspace member, even an admin,
@@ -64,12 +64,11 @@ Clients should tolerate additive read-only response fields.
 
 ## Reading the decision
 
-Successful reads and writes include a read-only [decision](../src/objective-acceptance.ts)
+Before dispatch, reads and writes include a read-only [decision](../src/objective-acceptance.ts)
 for the current revision. Compare `objectiveRevision`, `inputSHA256` and
 `criteriaSHA256` before relying on evidence. Editing or reverting a plan
 invalidates earlier checks. Open questions yield `blocked`. Otherwise the
-current API reports `unverified` because it has no trusted link to a Work
-result yet. `result`, `check` and actual `costUSD` are null. `accepted` stays
+plan reports `unverified` because it has no trusted link to a Work result yet. `result`, `check` and actual `costUSD` are null. `accepted` stays
 false. Never send a decision back in a write.
 
 `requires` lists the outstanding checks and `residualRisks` explains remaining
@@ -77,18 +76,90 @@ uncertainties. Even an independent check on an exact committed tree establishes
 only that command's result. Accepting the goal requires evidence covering the
 criteria or an authorized review of that revision. Publishing is separate.
 
-## Scope of the proof
+## Request one private text response
 
-A zero ceiling means no spend. A positive ceiling records intent without
-granting a budget or changing any agent limits. No read or write queues a
-turn, answers an approval, reserves usage or claims success. Open planning
-questions are separate from runtime permission requests. Execution, acceptance
-and publication require their own live authority and evidence.
+Saving a plan never starts work. The first execution profile allows the
+verified creator who still owns the workspace to authorize **one** Work turn
+across the entire revision history. The [contract](../src/objective-execution.ts)
+returns `availability` and a nullable `execution`. Use only `ready` with no
+existing execution, and confirm the exact revision, agent and scope first.
 
-The [Worker proof](../test/helpers/objective-record.ts) exercises the signed-in
-route with disposable D1 and Durable Objects. Run
-`bun run test:workers test/auth-foundation.test.ts test/request-body.test.ts`
-and `bun test tests/objective-record.test.ts`. The [existing pilot](../integrations/harness/objective-pilot.md)
-still exercises separately authorized child turn receipts. This increment
-does not bind a live turn to a saved objective or qualify hosted cross-client
-execution. Follow [the roadmap](roadmap.md#delegated-work-review) for those checks.
+The deployment must already allow the model channel. The selected agent
+must have its own active OpenAI API key, use `openai/gpt-6-luna` and
+permit unrestricted Internet access. Restricted agents cannot use this
+profile. A missing key, unsupported model or disabled channel leaves plans
+readable. No installation or credential is provisioned by this action.
+
+**POST** `/api/objectives/<id>/dispatch` with the current selection and CSRF.
+
+```json
+{"schemaVersion":1,"expectedRevision":1,"profile":"one-response-v1"}
+```
+
+The server sends the saved goal, context, constraints and criteria to the
+named provider in one text request. No tools, branch, checkout, publication,
+container or ordinary shared conversation are involved. The private Work
+turn retains the order and response. The provider receives no review,
+planning questions or browser identity from the adapter. Keep credentials
+out of all text. No response can approve itself or authorize another run.
+
+Unresolved questions, a stale revision, a ceiling under $0.266 or inadequate
+agent daily budget block admission. The [bounded request](../src/provider-channel/model.ts)
+allows at most 4,096 output tokens. The hold covers one model call under the
+[fixed rate card](../src/provider-channel/pricing.ts), including long context.
+The recorded cost uses returned token counts. It excludes infrastructure,
+human review and unreported provider charges. This bound only applies to
+this profile. Ordinary Work's $0.10 admission hold does not cap running cost.
+
+### Reconstruct and review
+
+1. Read the saved goal. Once admitted, `execution` replaces the unbound
+   file-check decision. Match its `objectiveRevision` to `current` or
+   `history`. The server recomputes input, criteria, Work order and reply
+   hashes and checks the current owner against the original owner identity.
+   The receipt records the role, authorization time, model, turn, reservation,
+   outcome, reported charge and settlement. It conveys no offline authority.
+2. Deliberately retrieve the private text with **GET** `/api/objectives/<id>/result`.
+   Match the revision, turn and SHA-256 of the returned UTF-8 reply to the
+   execution. Treat the reply as untrusted. A completed response means that
+   text arrived. Check each criterion yourself, including constraints the
+   model could not verify. Record any unsupported claims or unresolved risks.
+3. Only the verified owner can review a completed, settled response to the
+   current revision. **POST** `/api/objectives/<id>/review` with
+   `schemaVersion: 1`, `expectedRevision`, `turnID`, `replySHA256`, a
+   `verdict` of `accept` or `refuse`, and a nonempty `rationale`.
+   The decision is final for these bytes. An identical retry returns it.
+   A later edit retains the decision with `execution.current` false, even if
+   the wording is subsequently restored. Only a current accepted review
+   supports human acceptance of this text. It proves no external effects.
+
+### Recover without repeating work
+
+After a lost acknowledgement, GET the goal first. The original claim and
+usage hold share a transaction and survive Work key expiry. An exact
+dispatch retry can return the original receipt or finish recording an
+already measured charge. It cannot send an admitted request again. A
+response pending for two minutes without a receipt becomes unknown.
+Unknown cost remains null. Keep the original reservation for investigation
+when a send or its effects cannot be established.
+
+For a known completed or failed charge with unconfirmed settlement, **POST**
+`/api/objectives/<id>/settle` with `schemaVersion: 1` and the original
+`turnID`. This reconciles only that receipt, including after an edit.
+A held receipt means release has not been confirmed. The ledger might
+already have applied a release whose acknowledgement was lost. An unknown
+charge cannot be reconciled by guessing zero.
+
+## Verification and limits
+
+Run `bun run test:workers test/auth-foundation.test.ts test/request-body.test.ts`
+and `bun test tests/objective*.test.ts`. The [plan](../test/helpers/objective-record.ts),
+[turn](../test/helpers/objective-dispatch.ts) and [fault](../test/helpers/dispatch-recovery.ts)
+fixtures use isolated D1, Durable Objects and synthetic provider traffic.
+They cover fresh sign-in, false reviews, revocation, budget checks, lost
+responses, interrupted settlement and changing revisions.
+
+The [delegation pilot](../integrations/harness/objective-pilot.md) remains
+separate. Independent external clients, bounded tool-enabled Work, independent
+artifact checks and observed downstream effects remain open in the
+[roadmap](roadmap.md#product-work-order). No live provider run is implied.
