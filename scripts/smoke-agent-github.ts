@@ -112,7 +112,11 @@ async function appFixture(page: Page) {
       saved.revision = crypto.randomUUID()
     }
     const result = attempts === 1 ? "cancelled" : "connected"
-    return route.fulfill({ status: 302, headers: { location: origin + "/settings/?github=" + result + "#github" } })
+    // Start a fresh, intercepted navigation from the synthetic consent page.
+    // A mocked 302 can bypass the fixture route on the next request in headless Chromium.
+    const target = origin + "/settings/?github=" + result + "#github"
+    const choice = attempts === 1 ? "Cancel fixture access" : "Grant fixture access"
+    return route.fulfill({ contentType: "text/html", body: `<a href="${target}">${choice}</a>` })
   })
   return { saved, attempts: () => attempts }
 }
@@ -140,11 +144,13 @@ async function appJourney(page: Page, snapshot: (page: Page, name: string) => Pr
   await input.fill(repository)
   await snapshot(page, "github-app")
   await input.press("Enter")
+  await page.getByRole("link", { name: "Cancel fixture access" }).press("Enter")
   await panel.getByText(/authorization cancelled/).waitFor()
   assert.equal(fixture.attempts(), 1)
   await button("Connect with GitHub").press("Enter")
   await input.fill(repository)
   await button("Authorize GitHub").press("Enter")
+  await page.getByRole("link", { name: "Grant fixture access" }).press("Enter")
   await panel.getByText("@fixture-owner").waitFor()
   assert.equal(fixture.attempts(), 2)
   assert.equal(new URL(page.url()).search, "")
