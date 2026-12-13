@@ -39,6 +39,8 @@ Keep one source of truth on the server for scope, permissions and outcomes. Rech
 
 ## Reuse before adding controls
 
+Browse the [component index and usage map](../../docs/design/component-inventory.md), [recommendations by surface](../../docs/design/component-audit.md) and [upstream comparison](../../docs/design/component-upstream.md). After a change to component usage, refresh the index with `node scripts/inventory-ui.mjs --write` from the repository root.
+
 Check [the public exports](src/index.ts), `/ui-kit/` and existing product compositions first. For a missing primitive, check the [upstream CHS registry](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/main/packages/ui-kit) and add supported components through its CLI. Export them from `@aboiteau/ui`. If a reusable pattern is still missing, compose it once in this package. Avoid page-specific copies of the same interaction.
 
 For a unified diff, show the file and compared revisions above the change. Use `<CodeBlock variant="diff" code={patch} />` for the original text, copy feedback and keyboard scrolling. Keep the patch's own hunk coordinates. Label omissions and offer a way to retrieve the complete change when available. Verify long lines on a narrow screen, keyboard focus and recovery when the revision changes.

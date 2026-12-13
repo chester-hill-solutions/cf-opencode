@@ -1,5 +1,7 @@
 # Aboiteau identity decisions
 
+See [where to improve each surface](component-audit.md), the [component index](component-inventory.md) and the [CHS and OpenCode comparison](component-upstream.md) for implementation choices and evidence.
+
 ## Approved by the user
 
 - Kinetic screenprint as the visual starting point: ultramarine, vermilion, warm paper, a broad yellow ink swatch and restrained pink overprinting.
