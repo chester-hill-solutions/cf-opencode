@@ -168,6 +168,24 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
       } finally { vi.unstubAllGlobals() }
     })
 
+    it("admits one concurrent writer and discards an inspection racing disconnect", async () => {
+      const app = await client(env, await login())
+      const github = fakeGithub()
+      try {
+        const writes = await Promise.all([app.connect(), app.connect("initial", second)])
+        expect(writes.map(response => response.status).sort()).toEqual([200, 409])
+        const saved = await app.saved()
+        let removed = false
+        github.beforeReply = async () => { removed = (await app.remove(saved.revision)).ok }
+        expect((await app.check(saved.revision)).status).toBe(409)
+        expect(removed).toBe(true)
+        expect((await app.saved()).connection).toBeNull()
+        const calls = github.calls.length
+        expect((await app.check(saved.revision)).status).toBe(409)
+        expect(github.calls).toHaveLength(calls)
+      } finally { vi.unstubAllGlobals() }
+    })
+
     it("denies a replacement after session revocation during verification", async () => {
       const app = await client(env, await login())
       const github = fakeGithub()
