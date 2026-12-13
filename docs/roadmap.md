@@ -58,6 +58,13 @@ full-machine-first cutover.
 
 ## 2. Product and boundary
 
+**User promise to prove.** Start in Work or connect your existing harness
+through the API. Set a goal, choose a provider and limit what the agent
+can do and spend. The agent borrows a sandbox when needed. Your workspace
+keeps the changes, decisions and evidence after that sandbox is gone.
+Resume from another authorized tool, verify the result and take the work
+to a host you control. [Test each claim separately](#objective-portability).
+
 **Product.** **Aboiteau** — an operator-owned, durable coding-agent execution
 service currently hosted on Cloudflare. The user-directed replacement track in
 §5.6 targets a standalone Linux host. A team installs it in its own account or
@@ -1379,9 +1386,42 @@ uses [the existing owners](#integrated-review-map) and adds no release gate.
 4. Verify continuity without the model's working context. The execution
    record retains approvals, effects and settlement. The objective retains
    intent, relevant messages and evidence. Defer institutional memory.
-   When a decision changes, retain its provenance and the record that superseded it. A dormant
-   agent needs no running job. Restoring history cannot restore authority
-   or opt the user into coordination.
+   When a decision changes, retain its provenance and the record that
+   superseded it. A dormant agent needs no running job. Restoring history
+   cannot restore authority or opt the user into coordination.
+
+<a id="objective-portability"></a>
+**Portability and exit tests.** Use the [existing owners](#integrated-review-map)
+and [delivery order](#product-work-order). Report the last demonstrated step
+for each supported pairing. A link locates a record. A new authenticated
+read proves access. Neither proves execution continued.
+
+1. **Change harnesses (WP-01, WP-12, G1-C).** After binding the original turn,
+   stop the first harness at a pending decision. Start another supported
+   harness with no local state. Use the public contract to retrieve the
+   Objective, resolve the decision once and finish the same work. Verify
+   the outcome against the exact revision under WP-08.
+2. **Change provider or model (WP-01, WP-09, PORT-7a).** Keep the harness
+   fixed. Interrupt after an acknowledged effect. Show changes in access,
+   rates and evidence coverage before consent. Replace the provider or
+   model by explicit choice and complete the next authorized step under the
+   same Objective. Record both configurations and reconcile charges against
+   their respective rates. Test an unsupported replacement and an unsettled
+   effect. Stop and explain the blocker before any unsafe retry. Changing
+   settings and reading a saved plan proves only that the plan survived.
+3. **Check both transitions.** Reauthorize the same owner, workspace and
+   agent. Deny revoked or broader grants. Compare the Objective and revision,
+   workspace head, decisions, receipts, outstanding holds and remaining
+   budget before and after. Preserve original attribution. Reject stale
+   approvals and prove no repeated effects or charges.
+4. **Prove exit (WP-07, WP-08, PORT-G).** Verify a versioned, redacted export
+   of the Objective, revision history, decisions, evidence and receipts
+   offline. Restore the corresponding protected workspace checkpoint on a
+   clean operator-owned host with access to the original service disabled.
+   Compare hashes and provenance, detect corruption, then resume under
+   freshly established local identity and grants. Export no credentials,
+   authorizing links or reusable approvals. Record missing data and any
+   required service dependency. Offline inspection alone proves no migration.
 
 **Source checkpoint.** The goal review covers merged source through [#388](https://github.com/chester-hill-solutions/cf-opencode/pull/388).
 The earlier review uses the [brief baseline at 167dc34, #377](https://github.com/chester-hill-solutions/cf-opencode/tree/167dc34ff69aa09aef0677ca150150a8f5d2e8e0)
@@ -4962,6 +5002,26 @@ time to first useful output, lost work, native occupancy, fairness and
 unresolved outcomes alongside cost. Preserve the separate
 [hybrid per-task comparison](#hybrid-qualification-review).
 
+- **Unaided journey (WP-07, WP-12).** Rehearse locally, then observe
+  independent operators only when G2 access and outreach are authorized.
+  Separate clean host installation from first use on a configured deployment.
+  Record prior experience. Measure actions, elapsed time and active time for
+  each step to set up an account and provider, connect a supported harness and
+  reach the first independently accepted Objective. Repeat for device or
+  credential loss, upgrade and rollback. Exercise keyboard and narrow screens.
+  Require no Slack, additional agent, secret in chat or shell troubleshooting.
+  Log retries, abandonment and interventions. Keep assisted completions
+  separate.
+- **Matched comparison (WP-00, WP-08).** Freeze equivalent inputs, limits,
+  faults and independent checks. Include a no-switch run and each
+  [transition](#objective-portability) separately. Record time to first
+  usable result, time from interruption to verified recovery, manual
+  reconstruction steps and minutes, repeated effects, successful swaps
+  per attempt and false acceptances among independently audited acceptance
+  claims. Retain failures, denominators, unknowns, operator time and cost
+  receipts for each run. Report missing proof as inconclusive. These
+  measurements authorize no paid comparison or rollout.
+
 - Compare native OpenCode with supervised execution, isolated work with
   relevant context then dependency checks, self-report with independent
   checks, warm with cold recovery, and existing with proposed cache or
@@ -5281,6 +5341,10 @@ Review with source maintainers before adopting dependencies.
     any browser-side uploader is a separate decision.
 
 ## 11. Change log
+
+- **2026-12-12 (ownership and portability)** — separate [harness, provider
+  and exit tests](#objective-portability) and measure the unaided path and
+  cost of recovery. No change to release status or collaboration defaults.
 
 - **2026-12-12 (priority update)** — [sequence delivery](#product-work-order)
   around one durable Objective, independent acceptance and evidence for
