@@ -5,8 +5,9 @@ import type { AgentRef } from "../tenancy"
 import { agentSettingsName } from "../vault"
 import { modelReservation, modelReservationUSD, reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { callLimit, denied, envelopeUSD, type RepositoryHost } from "./repository-broker-authority"
+import { brokerState } from "./repository-turn"
 
-export const brokerState = "repository-broker:v1"
+export { brokerState }
 export type Call = {
   id: string
   digest: string
@@ -17,6 +18,7 @@ export type Call = {
 }
 type Stop = "requested" | "budget" | "recovery" | "unknown" | "refused"
 export type Session = {
+  sessionID: string
   allocation: { objectiveID: string; turnID: string; slot: string; envelopeUSD: number }
   stop?: Stop
   scope: ProviderProxyScope

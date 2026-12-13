@@ -1,0 +1,33 @@
+import type { ConversationState } from "../conversation-state"
+import type { Session } from "./repository-broker-calls"
+
+export const brokerState = "repository-broker:v1"
+type Reader = { get<T>(key: string): Promise<T | undefined> }
+type Writer = Reader & { put(key: string, value: unknown): Promise<void> }
+type Target = { turnID?: string; sessionID: string }
+
+/** A host grant alone cannot revive an ended or replaced Work turn. */
+export async function activeRepositorySession(storage: Reader, turnID: string) {
+  const state = await storage.get<ConversationState>("state")
+  if (!state?.sessionID || state.turnID !== turnID || state.phase !== "running") return
+  return runningSession(state, turnID)
+}
+
+function runningSession(state: ConversationState, turnID: string) {
+  const turn = state.turns?.find(item => item.id === turnID)
+  if (!turn || turn.sessionID !== state.sessionID || turn.cancellation?.requested) return
+  if (turn.state === "dispatched" || turn.state === "running") return state.sessionID
+}
+
+/** These keys share one Conversation DO. Only the matching Work turn may
+ * defer its exact stop, and the broker is sealed in the intent transaction. */
+export async function repositoryTurn(storage: Reader, target: Target) {
+  if (!target.turnID) return
+  const session = await storage.get<Session>(brokerState)
+  if (session?.allocation?.turnID === target.turnID && session.sessionID === target.sessionID) return session
+}
+
+export async function sealRepositoryTurn(storage: Writer, target: Target) {
+  const session = await repositoryTurn(storage, target)
+  if (session && !session.stop) await storage.put(brokerState, { ...session, stop: "requested" } satisfies Session)
+}

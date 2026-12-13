@@ -2,6 +2,8 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 // @ts-expect-error SQL file loaded as raw text by Vite.
 import migration from "../migrations/0002_auth_identity.sql?raw"
+import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
 import { exerciseSpend } from "./helpers/repository-spend"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { applyMigration } from "./helpers/tenancy-schema"
@@ -76,6 +78,13 @@ async function fixture(storage: RepositoryHost["storage"]) {
   })
   await save(secret)
   const { current, bearer, token } = await authority()
+  await storage.transaction(async txn => {
+    const work = new ConversationStore(txn)
+    const turn = newTurn({ delivery: "queue", state: "running", digest: current.intent.digest })
+    const sessionID = "ses_synthetic"
+    await work.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true })
+    await work.patch({ phase: "running", sessionID })
+  })
   const body = JSON.stringify({ model, workspaceRepo: current.repository.repository, dailyBudgetUSD: 0.3 })
   expect((await settings.fetch("https://settings/put", { method: "POST", body })).ok).toBe(true)
   const labels: Record<string, string> = {}
