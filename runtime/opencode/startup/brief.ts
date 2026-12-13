@@ -55,6 +55,7 @@ export function startupBrief(metadata: unknown, tools: Record<string, unknown>, 
   const commands = binaries.filter(installed)
   return [
     "## Aboiteau workspace",
+    "Complete this assignment yourself. Do not launch additional agents or ask for delegation. The host starts any separately authorized work.",
     "Work in the current workspace. Preserve existing edits. Inspect only relevant files and avoid searching other filesystem roots.",
     label(source, facts.source),
     label(binding, facts.repository),
@@ -69,4 +70,23 @@ export function startupBrief(metadata: unknown, tools: Record<string, unknown>, 
     "Deny rules include sudo, git push --force and git reset --hard. Keep clear of .env files, SSH keys and harness state. Never hunt for credentials or request secrets through chat.",
     "Only publish or contact external services when the task authorizes it. Report outcomes backed by receipts.",
   ].filter(Boolean).join("\n")
+}
+
+// The pinned Muse, Trinity, GPT and Kimi system templates can still
+// recommend an unavailable tool. Match only those upstream instructions,
+// never user messages, repository instructions or subsequent system parts.
+const delegationGuidance = [
+  "# Tool Use - `subagent` Tool",
+  "- You should proactively use the `subagent` tool",
+  "- If the user's prompt itself says multiple areas, components, or workstreams are independent, launch subagents",
+  "- Use the `subagent` tool to minimize context",
+  "- When doing file search, prefer to use the subagent tool",
+  "Do not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents",
+  "If the `subagent` tool is available, you can use it to delegate",
+]
+
+export function soloInstructions({ system }: { system: Array<{ text: string }> }) {
+  const first = system[0]
+  if (!first?.text.includes("subagent")) return
+  first.text = first.text.split("\n").filter(line => !delegationGuidance.some(start => line.startsWith(start))).join("\n")
 }
