@@ -69,6 +69,8 @@ async function client(browser: Browser, width: number, id: string, fixture: Retu
 async function layout(page: Page, label: string) {
   assert(await page.evaluate(() => [document.documentElement, ...document.querySelectorAll(".objective-panel, .objective-body")]
     .every(node => node.scrollWidth <= node.clientWidth + 1)))
+  const box = await page.locator(".objective-footer").boundingBox()
+  assert(box && box.y > 0 && box.y + box.height <= 760)
   if (process.env.OBJECTIVE_RESUME_SCREENSHOTS) {
     await page.screenshot({ animations: "disabled", path: resolve(process.env.OBJECTIVE_RESUME_SCREENSHOTS, label + "-" + page.viewportSize()?.width + ".png") })
   }
@@ -137,6 +139,14 @@ async function resumeGoals(browser: Browser, width: number) {
     await second.getByText(/Original goal and earlier revisions/).click()
     await second.getByText(goal, { exact: true }).waitFor()
     assert.equal(fixture.flags.writes, 4)
+    await second.keyboard.press("Escape")
+    await button(second, "Saved goal").press("Enter")
+    await second.fill("#resume-goal", "invalid")
+    await button(second, "Resume goal").press("Enter")
+    await second.getByText("Enter a valid goal ID.").waitFor()
+    await second.fill("#resume-goal", fixture.flags.id)
+    await second.press("#resume-goal", "Enter")
+    await second.getByText("A third reviewed revision").waitFor()
     fixture.flags.stale = true
     await button(second, "Refresh goal").click()
     await second.getByText(/snapshot may be out of date/).waitFor()
