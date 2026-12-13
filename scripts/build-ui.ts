@@ -78,6 +78,9 @@ function pageHead(page: Page): string {
     `    <title>${page.title}</title>`,
   ]
   if (page.description) lines.push(`    <meta name="description" content="${page.description}" />`)
+  if (page.entry === "verify-email" || page.entry === "reset-password") {
+    lines.push('    <meta name="referrer" content="no-referrer" />')
+  }
   if (page.robots) lines.push('    <meta name="robots" content="noindex" />')
   if (page.social) {
     const { title, description, url, image, imageAlt } = page.social
