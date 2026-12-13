@@ -1,3 +1,4 @@
+import { objectiveDispatchTests } from "./objective-dispatch"
 import { createExecutionContext, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { ensureSessionBinding, revokeAuthBinding } from "../../src/auth-session"
@@ -120,6 +121,7 @@ function registerStorageTests(environment: () => Env, login: () => Promise<Bound
 
 export function registerObjectiveTests(environment: () => Env, login: () => Promise<Bound>, signIn: (email: string) => Promise<Login>) {
   registerStorageTests(environment, login)
+  objectiveDispatchTests(environment, login)
   it("resumes by ID across revocation, cold storage and fresh sign-in without admitting a turn or hold", async () => {
     const env = environment()
     const noRuntime = { getByName() { throw new Error("Unexpected runtime") } } as unknown as Env["CONVERSATION"]
