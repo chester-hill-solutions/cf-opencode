@@ -9,7 +9,7 @@ const path = "/workspace/?objective=" + id
 const agent = { tenantID: "one", agentID: "two" }
 const plan = { goal: "Check intent", context: "Source", acceptanceCriteria: "Include proof", constraints: "No sends" }
 const current = { workOrder: plan, revision: 1, recordedAt: 10, spendCeilingUSD: 0, unresolvedDecisions: ["Why?"] }
-const record = { ...agent, objectiveID: id, schemaVersion: 1, current, history: [] }
+const record = { ...agent, objectiveID: id, schemaVersion: 1 as const, current, history: [] }
 
 test("same ID in CLI, Work and copied link without a session, goal or client-controlled path", async () => {
   const opened: string[] = []
