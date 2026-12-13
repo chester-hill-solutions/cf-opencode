@@ -62,6 +62,21 @@ Clients should tolerate additive read-only response fields.
   dropping earlier data. There is no automatic expiry or deletion endpoint.
   Keep sensitive credentials and approval links out of plan text.
 
+## Reading the decision
+
+Successful reads and writes include a read-only [decision](../src/objective-acceptance.ts)
+for the current revision. Compare `objectiveRevision`, `inputSHA256` and
+`criteriaSHA256` before relying on evidence. Editing or reverting a plan
+invalidates earlier checks. Open questions yield `blocked`. Otherwise the
+current API reports `unverified` because it has no trusted link to a Work
+result yet. `result`, `check` and actual `costUSD` are null. `accepted` stays
+false. Never send a decision back in a write.
+
+`requires` lists the outstanding checks and `residualRisks` explains remaining
+uncertainties. Even an independent check on an exact committed tree establishes
+only that command's result. Accepting the goal requires evidence covering the
+criteria or an authorized review of that revision. Publishing is separate.
+
 ## Scope of the proof
 
 A zero ceiling means no spend. A positive ceiling records intent without

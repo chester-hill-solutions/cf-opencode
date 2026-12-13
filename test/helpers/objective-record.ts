@@ -2,6 +2,7 @@ import { createExecutionContext, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { ensureSessionBinding, revokeAuthBinding } from "../../src/auth-session"
 import type { Env } from "../../src/env"
+import type { ObjectiveDecisionPacket } from "../../src/objective-acceptance"
 import type { ObjectiveRecord, ObjectiveWrite } from "../../src/objective-record"
 import type { AgentRef } from "../../src/tenancy"
 import { agentSettingsName } from "../../src/vault"
@@ -33,7 +34,14 @@ async function open(client: Client, path = "/api/objectives/" + crypto.randomUUI
 async function record(response: Response, status = 200) {
   expect(response.status).toBe(status)
   expect(response.headers.get("cache-control")).toContain("no-store")
-  return response.json<ObjectiveRecord>()
+  const saved = await response.json<ObjectiveRecord & { decision: ObjectiveDecisionPacket }>()
+  const pending = saved.current.unresolvedDecisions.length > 0
+  expect(saved.decision).toMatchObject({
+    schemaVersion: 1, objectiveRevision: saved.current.revision, accepted: false,
+    status: pending ? "blocked" : "unverified", reason: pending ? "unresolved_decisions" : "result_unbound",
+    costUSD: null, check: null, result: null,
+  })
+  return saved
 }
 
 async function resume(env: Env, owner: Bound, signIn: (email: string) => Promise<Login>) {
@@ -131,6 +139,8 @@ export function registerObjectiveTests(environment: () => Env, login: () => Prom
     const updated = await record(await doc.read())
     expect(updated.current).toMatchObject({ revision: 2, unresolvedDecisions: [], spendCeilingUSD: winner.spendCeilingUSD })
     expect(updated.history).toEqual([original.current])
+    expect(updated.decision.inputSHA256).not.toEqual(original.decision.inputSHA256)
+    expect(updated.decision.criteriaSHA256).toEqual(original.decision.criteriaSHA256)
     expect(await record(await doc.put(winner))).toEqual(updated)
     expect((await doc.put()).status).toBe(409)
     expect(await record(await doc.put({ ...winner, expectedRevision: 2 }))).toEqual(updated)
@@ -150,6 +160,21 @@ export function registerObjectiveTests(environment: () => Env, login: () => Prom
     expect((await revoke()).ok).toBe(true)
     expect((await shared.read()).status).toBe(403)
     expect((await shared.put()).status).toBe(403)
+  })
+
+  it("never accepts a caller verdict and re-evaluates revised criteria after resume", async () => {
+    const doc = await open(browser(environment(), await login()))
+    const original = await record(await doc.put(), 201)
+    const workOrder = { ...intent.workOrder, acceptanceCriteria: "Agent reports all checks passed." }
+    const next = { ...intent, expectedRevision: 1, workOrder, unresolvedDecisions: [] }
+    for (const extra of [{ decision: { ...original.decision, accepted: true } }, { check: { outcome: "passed" } }, { accepted: true }]) {
+      expect((await doc.put({ ...next, ...extra })).status).toBe(422)
+    }
+    expect(await record(await doc.read())).toEqual(original)
+    const changed = await record(await doc.put(next))
+    expect(changed.decision.criteriaSHA256).not.toEqual(original.decision.criteriaSHA256)
+    expect(changed.decision.inputSHA256).not.toEqual(original.decision.inputSHA256)
+    expect(await record(await doc.read())).toEqual(changed)
   })
 
   it("requires CSRF and narrow versioned edits, without accepting status or caller identity", async () => {
