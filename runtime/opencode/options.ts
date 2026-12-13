@@ -91,7 +91,10 @@ function configContent(env: RuntimeEnvironment): string | undefined {
   const browser = !investigation && browserMcpConfigured(env)
   const enabled = { reporting, investigation, inspection, capabilities, secrets }
   if (!Object.values(enabled).some(Boolean) && !browser) return env.OPENCODE_CONFIG_CONTENT
-  const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown> }
+  const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown>; experimental?: Record<string, unknown> }
+  // OpenCode checks this limit before creating a child through either its
+  // native tool or scheduler. Reapply it above restored and project config.
+  if (inspection) content.experimental = { ...content.experimental, subagent_depth: 0 }
   const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, secrets, browser }) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,

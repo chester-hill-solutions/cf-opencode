@@ -36,15 +36,15 @@ const pages: Page[] = [
   {
     source: "web/home.html",
     output: "index.html",
-    title: "Aboiteau · Cloud workspaces for coding agents",
+    title: "Aboiteau · A cloud workspace for your coding agent",
     description:
-      "Run OpenCode in your Cloudflare account. Delegate branch work from a browser or MCP client, resume saved workspaces and review commits before publishing.",
+      "Run OpenCode in your Cloudflare account. Give your agent a task in the browser, return to the same workspace and review changes before publishing.",
     entry: "home-auth",
     canonical: origin + "/",
     social: {
-      title: "Aboiteau · Cloud workspaces for coding agents",
+      title: "Aboiteau · A cloud workspace for your coding agent",
       description:
-        "Give parallel coding tasks separate branches. Bring your own model, resume from saved checkpoints and review each change.",
+        "Choose a model and give your agent a task. Reopen the same conversation, resume from a saved checkpoint and review the changes.",
       url: origin + "/",
       image: origin + "/brand/ink-field.png",
       imageAlt: "Aboiteau ink field brand artwork",

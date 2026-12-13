@@ -33,6 +33,12 @@ test("installed OpenCode shell policy denies dotenv reads under default settings
 })
 
 describe("buildPermissionRules", () => {
+  test("extra agents are denied even with broad shell permissions", () => {
+    const policy = fromRules(buildPermissionRules({ allow: ["*"] }))
+    expect(evaluate(policy, "subagent", "general").effect).toBe("deny")
+    expect(evaluate(policy, "subagent", "explore").effect).toBe("deny")
+  })
+
   test("allows workspace edits and web access", () => {
     const rules = buildPermissionRules({}, "/workspace")
     expect(rules).toContainEqual({ action: "edit", resource: "/workspace/**", effect: "allow" })
