@@ -5,7 +5,9 @@
 The roadmap owns priorities, dependencies, acceptance criteria and release
 gates. `TODO.md` owns current assignments, progress and stops. Use evidence
 files for detailed receipts. Keep personal notes, issues and PR checklists as
-supporting material. Do not maintain another plan or task list.
+supporting material. Do not maintain another plan or task list. The proposed
+Aboiteau trial (WP-12-REGISTER) uses synthetic items only. Continue updating
+`TODO.md` until a verified, approved cutover replaces it with a pointer.
 
 ## Each contributor updates the register
 

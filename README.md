@@ -88,8 +88,7 @@ On eligible deployments, the verified creator who still owns the workspace
 can authorize **one text response** for that goal. Choose **Review request**,
 check the revision and reservation, then **Request response**. No tools run
 and no code changes. Work keeps the request and reply. Once usage settles,
-review the current reply, accept or
-refuse it and record your reason. See [eligibility and recovery](docs/objectives.md).
+review the current reply, accept or refuse it and record your reason. See [eligibility and recovery](docs/objectives.md).
 Use a separate Work request for coding.
 
 ## Access and trust
@@ -667,10 +666,11 @@ Defaults include the following permissions.
 - ask for everything else (Slack buttons or the SSE permission event)
 - deny `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `.ssh`, `.env`, cloud metadata
 
-A rejection denies one tool call, not the turn. It is delivered to the agent as
-a failed tool result, so the same turn continues and can choose another
-approach. An optional `message` (up to 500 characters) carries the operator's
-narrower instruction; without one the harness supplies a default denial note.
+**Allow once** covers one request. Where offered, **Always allow** saves
+the displayed rules for the OpenCode project. Other matching requests in
+this or later sessions may run without asking. **Reject** can deny other
+requests from the same step. The agent may continue with another approach.
+Keep secrets out of any feedback message (up to 500 characters).
 Use `!stop` or the cancel endpoint to request a stop. Verify interruption
 and usage settlement separately.
 

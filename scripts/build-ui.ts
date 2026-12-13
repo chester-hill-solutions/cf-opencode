@@ -32,19 +32,20 @@ type Page = {
   marketing?: boolean
 }
 
+const homeTitle = "Aboiteau · Accountable delegation for coding work"
+const homeDescription = "Run a coding agent in your Cloudflare account. Set limits, return to the same work and review the exact change before you decide what to keep."
+
 const pages: Page[] = [
   {
     source: "web/home.html",
     output: "index.html",
-    title: "Aboiteau · A cloud workspace for your coding agent",
-    description:
-      "Run OpenCode in your Cloudflare account. Give your agent a task in the browser, return to the same workspace and review changes before publishing.",
+    title: homeTitle,
+    description: homeDescription,
     entry: "home-auth",
     canonical: origin + "/",
     social: {
-      title: "Aboiteau · A cloud workspace for your coding agent",
-      description:
-        "Choose a model and give your agent a task. Reopen the same conversation, resume from a saved checkpoint and review the changes.",
+      title: homeTitle,
+      description: homeDescription,
       url: origin + "/",
       image: origin + "/brand/ink-field.png",
       imageAlt: "Aboiteau ink field brand artwork",
@@ -92,7 +93,11 @@ function pageHead(page: Page): string {
     )
     if (image) lines.push(`    <meta property="og:image" content="${image}" />`)
     if (imageAlt) lines.push(`    <meta property="og:image:alt" content="${imageAlt}" />`)
-    lines.push('    <meta name="twitter:card" content="summary_large_image" />')
+    lines.push(
+      '    <meta name="twitter:card" content="summary_large_image" />',
+      `    <meta name="twitter:title" content="${title}" />`,
+      `    <meta name="twitter:description" content="${description}" />`,
+    )
   }
   if (page.canonical) lines.push(`    <link rel="canonical" href="${page.canonical}" />`)
   lines.push('    <link rel="icon" href="/brand/logo.svg" type="image/svg+xml" />')
