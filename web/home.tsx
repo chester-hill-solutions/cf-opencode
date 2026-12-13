@@ -96,8 +96,9 @@ function TaskWorkflow() {
           <span className="section-number" aria-hidden="true">03</span>
           <div>
             <h3>Review the result</h3>
-            <p>Ask your agent to explain the changes. For a branch, open Review workspace to check
-              the exact commit. Download a patch or, if GitHub publishing is configured, open a draft pull request.</p>
+            <p>Ask your agent to explain the changes. For a branch, ask it to commit the work, then open
+              Review workspace to check that commit. Download a patch or, if GitHub publishing is configured,
+              open a draft pull request.</p>
           </div>
         </li>
       </ol>
@@ -113,7 +114,7 @@ function Harness() {
         <p>
           A coding harness can use a scoped token to start and inspect a branch task.
           If you choose parallel work, each assignment gets its own workspace at the same starting commit.
-          Approvals and publication stay in Work.
+          The branch token cannot approve commands or publish changes.
         </p>
         <a className="text-link" href={branchGuide}>
           Branch client guide <ArrowUpRight size={16} aria-hidden="true" />
