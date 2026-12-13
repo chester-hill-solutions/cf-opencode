@@ -4,7 +4,7 @@ Use the same private grant from two processes on one trusted machine. You
 can leave one client running while the other checks progress, requests a stop
 or recovers the exact original result.
 
-This adapter runs the [local pilot](objective-pilot.md). It accepts one fixed,
+By default the adapter runs the [local pilot](objective-pilot.md). It accepts one fixed,
 two-task goal and a zero provider budget. Git edits are deterministic fixtures.
 The local Worker checks and recovers real scoped branch admissions, then
 cancels the queued turns. No arbitrary prompts, hosted route, real provider,
@@ -12,7 +12,9 @@ publication or credential supplied by the caller is supported.
 
 ## Prepare a private run
 
-Use the pilot's prerequisites and a trusted checkout. From its root:
+Use the pilot's prerequisites and a trusted checkout. Run
+`bun --no-env-file scripts/objective-harness.ts --help` for the command list.
+To prepare the pilot, start from the repository root.
 
 ```sh
 bun install --frozen-lockfile
@@ -54,12 +56,36 @@ JSON for review, run this after completion:
 bun --no-env-file scripts/objective-harness.ts receipt "$id" > /tmp/aboiteau-objective.json
 ```
 
+## Choose the isolated OpenCode run
+
+For two real OpenCode sessions with a scripted provider on loopback,
+install the locked runtime dependencies and issue a separate execution
+grant. Use the same create, run, status, recover and cancel commands.
+
+```sh
+bun install --cwd runtime/opencode --frozen-lockfile
+export ABOITEAU_OBJECTIVE_DIR="$(bun --no-env-file scripts/objective-harness.ts init execution)"
+bun --no-env-file scripts/objective-harness.ts create
+```
+
+Check for `"profile":"execution"` before running. Each session gets a
+temporary checkout and home directory. A local provider supplies fixed
+tool calls. The driver verifies session recovery, both edits and the
+combined revision. The top-level provider count covers external requests.
+`execution.metrics.localProviderCalls` counts the scripted requests.
+There is no live reasoning, paid dispatch or hosted sandbox proof.
+
+Only the CLI can select this profile when issuing a new grant. The
+original grant always runs its original profile. To exercise both
+stdio clients, the CLI and revocation for this profile, run
+`bun --no-env-file scripts/smoke-objective-harness.ts execution`.
+
 ## Connect a stdio MCP client
 
 Set your harness's command to `bun`, arguments to
 `["--no-env-file", "/absolute/checkout/scripts/objective-harness.ts", "stdio"]`,
-and `ABOITEAU_OBJECTIVE_DIR` to the private directory. No listener or public
-MCP endpoint is created. Keep this configuration out of the repository.
+and `ABOITEAU_OBJECTIVE_DIR` to the private directory. MCP uses stdio only. The execution profile uses
+private loopback sockets for its local test processes. Keep this configuration out of the repository.
 
 | MCP tool | Input | Effect |
 | --- | --- | --- |

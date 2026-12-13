@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { objective } from "../integrations/harness/objective-spec"
+import { openObjective } from "../web/objective/receipt"
 
 const home = await mkdtemp(join(tmpdir(), "objective-owner-"))
 const args = ["--no-env-file", "scripts/objective-harness.ts"]
@@ -25,7 +26,8 @@ async function connect() {
 }
 
 async function run() {
-  env.ABOITEAU_OBJECTIVE_DIR = await cli("init")
+  const profile = process.argv[2] ?? "pilot"
+  env.ABOITEAU_OBJECTIVE_DIR = await cli("init", profile)
   assert(env.ABOITEAU_OBJECTIVE_DIR.startsWith(home + "/"))
   const { id, goal } = JSON.parse(await cli("create"))
   assert.equal(goal, objective.goal)
@@ -42,8 +44,11 @@ async function run() {
     const raw = JSON.stringify(recovered.structuredContent)
     const token = await readFile(join(env.ABOITEAU_OBJECTIVE_DIR, "client.token"), "utf8")
     assert(!raw.includes(token) && !raw.includes(env.ABOITEAU_OBJECTIVE_DIR))
+    const { review } = await openObjective(JSON.parse(raw))
+    assert.deepEqual(review?.problems, [])
     const { result } = JSON.parse(raw)
     assert.deepEqual(result, JSON.parse(await cli("receipt", id)))
+    assert.equal(result.kind, "local-objective-" + profile)
     assert.equal(result.integration.accepted, true)
     assert.equal(result.recovered.turnID, result.workers[0].turnID)
     assert.equal(result.usage.providerCalls, 0)

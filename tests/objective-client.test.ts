@@ -7,16 +7,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { objectiveCommand } from "../integrations/harness/objective-client"
 import { issueObjectiveClient, openObjectiveAccess } from "../integrations/harness/objective-client-access"
+import type { ObjectiveExecutionReceipt } from "../integrations/harness/objective-execution"
 import type { PilotReceipt } from "../integrations/harness/objective-pilot-types"
 import { objective } from "../integrations/harness/objective-spec"
 
 const homes: string[] = []
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }) })
 
-async function setup() {
+async function setup(profile: "pilot" | "execution" = "pilot") {
   const home = mkdtempSync(join(tmpdir(), "objective-grant-"))
   homes.push(home)
-  const dir = await issueObjectiveClient(home)
+  const dir = await issueObjectiveClient(home, profile)
   const a = openObjectiveAccess(dir)
   const b = openObjectiveAccess(dir)
   const args = { id: a.id }
@@ -156,4 +157,31 @@ test("losing the journal cannot transform an issued grant into a second invitati
   db.exec("DELETE FROM operation")
   db.close()
   await expect(objectiveCommand(b, "create", {}, idle)).rejects.toThrow("Unverified receipt")
+})
+
+test("only CLI issuance chooses OpenCode execution and the wrong result cannot complete it", async () => {
+  const { a, b, idle, args } = await setup("execution")
+  await expect(objectiveCommand(a, "create", { profile: "execution" }, idle)).rejects.toThrow()
+  const goal = await objectiveCommand(a, "create", {}, idle)
+  expect(goal.profile).toBe("execution")
+  expect((await objectiveCommand(b, "run", args, async () => receipt)).state).toBe("failed")
+  expect((await objectiveCommand(a, "recover", args, idle)).result).toBeUndefined()
+})
+
+test("execution needs a separate matched cold receipt for each original worker", async () => {
+  const contract = { slot: "contract", turnID: "first", sessionID: "a", toolCallID: "edit1" }
+  const consumer = { slot: "consumer", turnID: "second", sessionID: "b", toolCallID: "edit2" }
+  const proof = { coldReplay: "matched", originalPrompts: 1, completedEdits: 1 }
+  const metrics = { provider: "scripted-loopback", externalProviderCalls: 0, paidUSD: 0 }
+  for (const change of [{ sessionID: "a" }, { turnID: "other" }, { coldReplay: "missing" }, { completedEdits: 2 }]) {
+    const { a, b, idle, args } = await setup("execution")
+    await objectiveCommand(a, "create", {}, idle)
+    const invalid = {
+      ...receipt, kind: "local-objective-execution", workers: [contract, consumer],
+      execution: { status: "accepted", incorporation: "confirmed", metrics,
+        recoveredSessions: [{ ...contract, ...proof }, { ...consumer, ...proof, ...change }] },
+    } as unknown as ObjectiveExecutionReceipt
+    expect((await objectiveCommand(a, "run", args, async () => invalid)).state).toBe("failed")
+    expect((await objectiveCommand(b, "recover", args, idle)).result).toBeUndefined()
+  }
 })
