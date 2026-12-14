@@ -246,20 +246,25 @@ describe("authenticated private Git import into Stow", () => {
     }
   })
 
-  test("rejects a non-gpx credential before any Git request or Stow head publication", async () => {
+  test("rejects a non-matching gpx grant at the loopback proxy before Stow head publication", async () => {
     const root = mkdtempSync(join(tmpdir(), "aboiteau-private-import-denied-")), fixture = await makeGitFixture(root)
     const shared = new Map<string, Uint8Array>()
     let writes = 0
     try {
-      const wrongCredential = "wrongprivateimporttoken2026"
+      const wrongCredential = "gpx_" + "b".repeat(64)
+      // The old direct GitHub Basic header is refused by the loopback proxy.
+      const old = await fetch(fixture.url + "/info/refs?service=git-upload-pack", {
+        headers: { authorization: `Basic ${Buffer.from("x-access-token:real-github-token").toString("base64")}` },
+      })
+      expect(old.status).toBe(401)
       const host = prepareHost(root, fixture, wrongCredential)
       const store = stowProcess(shared)
       await expect(importWorkspaceRepository({ host: host.host, workspace: host.workspace, store: {
         ...store.store,
         create: async (files, candidateRevisionID) => { writes++; return store.store.create(files, candidateRevisionID) },
       } })).rejects.toThrow()
-      // Fail closed before transport: only a Worker-issued gpx_ grant is accepted.
-      expect(fixture.counts().rejected).toBe(0)
+      // The loopback proxy accepts only the issued gpx_ grant; the old direct GitHub header is refused.
+      expect(fixture.counts().rejected).toBeGreaterThan(0)
       expect(writes).toBe(0)
       expect(await import("node:fs/promises").then(fs => fs.readdir(host.workspace))).toEqual([".stow"])
       expect(shared.size).toBe(0)
