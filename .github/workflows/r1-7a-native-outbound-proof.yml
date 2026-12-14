@@ -24,13 +24,52 @@ on:
         required: false
         type: boolean
         default: false
+      dry_run_only:
+        description: Only run cf deploy --dry-run on this runner; never deploy
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  dry-run:
+    if: inputs.dry_run_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install cf
+        run: |
+          npm install --global cf@1.1.0
+          cf --version
+      - name: Install fixture build dev-server
+        run: |
+          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification wrangler@latest
+          node -e "console.log('wrangler', require('./scripts/provider-egress-qualification/node_modules/wrangler/package.json').version)"
+      - name: Install harness dependencies
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd runtime/opencode --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      - name: Generate the qualification probe bundle
+        run: bun scripts/provider-egress-qualification/build-probe.ts
+      - name: Dry-run the disposable qualification fixture
+        run: |
+          set -euo pipefail
+          cd scripts/provider-egress-qualification
+          cf deploy --dry-run 2>&1 | tee "$RUNNER_TEMP/cf-dry-run.log"
+
   native-outbound-proof:
-    if: inputs.confirm == 'run-disposable-cloudflare-container'
+    if: inputs.confirm == 'run-disposable-cloudflare-container' && !inputs.dry_run_only
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
