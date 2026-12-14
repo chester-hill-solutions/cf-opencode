@@ -35,6 +35,7 @@ export function useWork(token: string, conversation: string, enabled = true) {
   const [snapshot, setSnapshot] = useState<{ work: ConversationTurnList; revision: number } | null>(null)
   const [error, setError] = useState("")
   const [revision, setRevision] = useState(0)
+  const [denied, setDenied] = useState(false)
   const latestRevision = useRef(0)
   const polling = useRef(false)
 
@@ -52,12 +53,14 @@ export function useWork(token: string, conversation: string, enabled = true) {
       try {
         const result = await readWork(token, conversation, controller.signal)
         if (controller.signal.aborted) return
+        setDenied(false)
         setSnapshot({ work: result, revision })
         setError("")
         polling.current = hasPendingWork(result)
       } catch (cause) {
         if (controller.signal.aborted) return
         if (cause instanceof ApiError && [401, 403, 409].includes(cause.status)) {
+          setDenied(true)
           setSnapshot(null)
           polling.current = false
         }
@@ -78,7 +81,7 @@ export function useWork(token: string, conversation: string, enabled = true) {
     return nextRevision
   }, [])
 
-  return { snapshot, error, refresh }
+  return { snapshot, error, refresh, denied }
 }
 
 function ProgressSummary({ work }: { work: ConversationTurnList }) {
@@ -286,6 +289,9 @@ function RecentTurns({ snapshot, error, token, conversation, refresh, prompt, se
   submission: WorkSubmission | undefined
 }) {
   if (!snapshot) return error ? null : <p>Reading turns…</p>
+  if (!snapshot.work.turns.length && !selection && submission && submission.kind !== "receipt") {
+    return <p className="connection-note">No recent turns are visible. This does not rule out an active request.</p>
+  }
   return (
     <WorkTurns work={snapshot.work} readRevision={snapshot.revision} token={token} conversation={conversation}
       onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selectedWorkTurn(selection, submission)} />
@@ -332,10 +338,14 @@ function WorkDiagnostics({ work, error }: { work: ConversationTurnList | undefin
   )
 }
 
+function canCompose(work: ConversationTurnList | undefined, fresh: boolean, denied: boolean) {
+  return !denied && (work ? !work.slackConnected : fresh)
+}
+
 export function WorkPanel({
   branch, token, conversation, fresh, focusPrompt, initialTurnID, recoveryScope, submission, onSubmissions, onAccepted, onClose,
 }: WorkPanelProps) {
-  const { snapshot, error, refresh } = useWork(token, conversation)
+  const { snapshot, error, refresh, denied } = useWork(token, conversation)
   const work = snapshot?.work
   const heading = useRef<HTMLHeadingElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
@@ -358,7 +368,7 @@ export function WorkPanel({
   useEffect(() => { (focusPrompt ? prompt.current : heading.current)?.focus() }, [focusPrompt])
 
   const slackConnected = Boolean(work?.slackConnected)
-  const canSend = work ? !work.slackConnected : fresh
+  const canSend = canCompose(work, fresh, denied)
   return (
     <section className="settings-section inspection-panel" aria-labelledby="inspection-heading">
       <div className="work-actions work-panel-heading">
@@ -375,7 +385,7 @@ export function WorkPanel({
       <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
 
       {/* The request the user is most likely here to send. */}
-      {canSend && <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
+      {canSend && <WorkComposer onActivity={refresh} token={token} conversation={conversation} scope={recoveryScope}
         submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
         onAccepted(conversation)
         refresh()
@@ -384,7 +394,7 @@ export function WorkPanel({
       {slackConnected && <p className="connection-note">Send follow-up requests in the connected Slack conversation.</p>}
 
       {/* What just happened, newest first. */}
-      <h3>Recent turns</h3>
+      <h3 id="work-recent-turns" tabIndex={-1}>Recent turns</h3>
       <RecentTurns snapshot={snapshot} error={error} token={token} conversation={conversation} refresh={refresh}
         prompt={prompt} selection={selection} submission={submission} />
 

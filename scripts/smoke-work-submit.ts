@@ -1,13 +1,19 @@
 import assert from "node:assert/strict"
+import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
 import { TURN_KEY_WINDOW_MS } from "../src/turn-policy"
+import { workSubmissionScope } from "../web/workspace/work-submissions"
 import { workTurnPath } from "../src/work-turn-link"
 
 // Run after building the UI. All page requests are intercepted in a fresh browser context.
 const publicDirectory = resolve(import.meta.dir, "../public")
+const screenshots = Bun.env.WORK_SUBMIT_SCREENSHOTS
 const origin = "https://workspace.invalid"
-const token = "synthetic-work-submit-token"
+const csrf = "synthetic-work-submit-csrf"
+const agent = { tenantID: "fixture", agentID: "primary", name: "Primary", role: "owner", personal: true, slack: false }
+const session = { user: { id: "user", email: "user@example.invalid" }, session: { id: "browser" },
+  csrfToken: csrf, agents: [agent], binding: agent, agentScope: "initial" }
 const prompt = "Retain the receipt for this synthetic Work request."
 const date = "2026-11-24"
 const overview = { date, costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 }
@@ -16,7 +22,7 @@ const emptyWork = {
   checkpointAt: null, sessionID: null, slackConnected: false, pendingApprovals: 0, turns: [],
 }
 
-type Reply = "drop" | "conflict" | "expired" | "admitting" | "unknown"
+type Reply = "limited" | "legacy" | "missing" | "drop" | "conflict" | "expired" | "admitting" | "unknown"
 interface SubmitCall {
   conversation: string
   text: string
@@ -32,6 +38,9 @@ function turn(id: string, state = "completed") {
 }
 
 const refusals = new Map<Reply, { status: number; json: object }>([
+  ["limited", { status: 429, json: { error: "Too many requests" } }],
+  ["legacy", { status: 409, json: { ok: false, error: "idempotency_conflict" } }],
+  ["missing", { status: 410, json: { ok: false, error: "submission_key_missing", disposition: "missing" } }],
   ["conflict", { status: 409, json: { error: "idempotency_conflict", turnID: "conflicting-turn" } }],
   ["expired", { status: 410, json: { error: "turn_expired" } }],
   ["admitting", { status: 409, json: { error: "admission_in_progress" } }],
@@ -39,20 +48,28 @@ const refusals = new Map<Reply, { status: number; json: object }>([
 
 function submissionFixture(replies: Reply[]) {
   const calls: SubmitCall[] = []
+  const counts = { dispatch: 0, lookup: 0 }
+  const auth = { signedIn: true, sessionID: "browser", revoked: false }
+  const denied: string[] = []
+  const gate = { pauseLookup: false, release: Promise.withResolvers<void>() }
   const receipts = new Map<string, string>()
   const unknown = new Set<string>()
 
-  function submit(route: Route, conversation: string) {
+  async function submit(route: Route, conversation: string, replay: boolean) {
     const body = route.request().postDataJSON() as Omit<SubmitCall, "conversation">
+    assert.equal(route.request().method(), "POST")
+    counts[replay ? "lookup" : "dispatch"]++
     calls.push({ conversation, text: body.text, idempotencyKey: body.idempotencyKey })
+    const key = JSON.stringify([conversation, body.idempotencyKey])
+    const prior = receipts.get(key)
+    assert.equal(replay, Boolean(prior), "Retries must use /messages/replay and new work must use /messages")
+    if (gate.pauseLookup) await gate.release.promise
     const reply = replies.shift()
     const refusal = reply ? refusals.get(reply) : undefined
     if (refusal) return route.fulfill(refusal)
 
-    const key = JSON.stringify([conversation, body.idempotencyKey])
-    const prior = receipts.get(key)
     const id = prior ?? `fixture-turn-${receipts.size + 1}`
-    receipts.set(key, id)
+    if (!replay) receipts.set(key, id)
     if (reply === "drop") return route.abort("failed")
     if (reply === "unknown") {
       unknown.add(id)
@@ -67,14 +84,53 @@ function submissionFixture(replies: Reply[]) {
     return route.fulfill({ json: { turn: turn(id, unknown.has(id) ? "unknown" : "completed") } })
   }
 
-  function authenticate(route: Route, path: string) {
-    if (route.request().headers()["authorization"] !== `Bearer ${token}`) {
-      return route.fulfill({ status: 401, json: { error: "unauthorized" } })
+  function account(route: Route, path: string) {
+    if (path === "/api/auth/config") return route.fulfill({ json: { slack: false, signup: true } })
+    if (path === "/api/auth/sign-in/email") {
+      assert.equal(route.request().method(), "POST")
+      const body = route.request().postDataJSON()
+      auth.signedIn = body.email === session.user.email && body.password === "fixture-password"
+      auth.sessionID = "fresh-session"
+      return route.fulfill({ status: auth.signedIn ? 200 : 401, json: {} })
     }
-    if (path === "/api/usage") return route.fulfill({ json: overview })
-    if (path === "/api/conversations") return route.fulfill({ json: { conversations: [] } })
-    const conversation = /^\/api\/conversations\/([^/]+)\/messages$/.exec(path)?.[1]
-    if (conversation) return submit(route, decodeURIComponent(conversation))
+    if (path === "/api/session") {
+      if (!auth.signedIn) return route.fulfill({ status: 401, json: {} })
+      return route.fulfill({ json: { ...session, session: { id: auth.sessionID }, agents: auth.revoked ? [] : [agent] } })
+    }
+  }
+
+  function authenticate(route: Route, path: string) {
+    const headers = route.request().headers()
+    assert(!headers.authorization)
+    const response = account(route, path)
+    if (response) return response
+    if (!auth.signedIn || auth.revoked) {
+      denied.push(path)
+      return route.fulfill({ status: auth.revoked ? 403 : 401, json: {} })
+    }
+    if (route.request().method() === "POST") {
+      assert.equal(headers["x-aboiteau-session-id"], auth.sessionID)
+      assert.equal(headers["x-csrf-token"], csrf)
+      assert.equal(headers["x-aboiteau-agent-scope"], session.agentScope)
+    }
+    const fixture = endpoints.get(path)
+    if (fixture) return route.fulfill({ json: fixture })
+    return conversationRoute(route, path)
+  }
+
+  const endpoints = new Map<string, object>([
+    ["/api/work-run-transfers/results", { results: [] }],
+    ["/api/agent/preferences", { workspaceRepo: "", workspaceBranch: "main" }],
+    ["/api/usage", overview],
+    ["/api/conversations", { conversations: [] }],
+  ])
+
+  function conversationRoute(route: Route, path: string) {
+    if (path.endsWith("/events")) return route.fulfill({ status: 204 })
+    if (path.endsWith("/reply")) return route.fulfill({ json: { available: false, replay: "none", reply: "" } })
+    if (path.endsWith("/workspace/repository")) return route.fulfill({ json: { workspaceRepository: null } })
+    const conversation = /^\/api\/conversations\/([^/]+)\/messages(?:\/replay)?$/.exec(path)?.[1]
+    if (conversation) return submit(route, decodeURIComponent(conversation), path.endsWith("/replay"))
     if (path.endsWith("/turns")) return route.fulfill({ json: emptyWork })
     const id = /\/turns\/([^/]+)$/.exec(path)?.[1]
     if (id) return readTurn(route, decodeURIComponent(id))
@@ -89,7 +145,7 @@ function submissionFixture(replies: Reply[]) {
     return route.fulfill({ path: resolve(publicDirectory, "." + path) })
   }
 
-  return { calls, receipts, intercept }
+  return { calls, receipts, intercept, auth, counts, denied, gate }
 }
 
 type Fixture = ReturnType<typeof submissionFixture>
@@ -107,10 +163,24 @@ async function submit(page: Page, text: string, name = "Send request") {
   await action(page, name).click()
 }
 
+async function capture(page: Page, label: string) {
+  const width = page.viewportSize()?.width
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label + " overflow at " + width)
+  if (screenshots) await page.screenshot({ path: resolve(screenshots, `work-${label}-${width}.png`), fullPage: true })
+}
+
+async function signIn(page: Page, password = "fixture-password") {
+  await page.getByLabel("Email", { exact: true }).fill(session.user.email)
+  await page.getByLabel("Password", { exact: true }).fill(password)
+  await action(page, "Sign in").click()
+}
+
 async function dropped(page: Page) {
   await submit(page, prompt)
-  await page.getByText(/couldn.t reach Aboiteau/i).waitFor()
-  await action(page, "Retry request").waitFor()
+  await page.getByText(/Your request may already be running/i).waitFor()
+  await page.getByRole("textbox", { name: "Request (required)", description: /may already be running/i }).waitFor()
+  assert(await page.getByText(/Couldn.t reach Aboiteau/i).isHidden())
+  await action(page, "Check receipt").waitFor()
 }
 
 function selectedTurn(page: Page, id: string) {
@@ -120,28 +190,26 @@ function selectedTurn(page: Page, id: string) {
 function firstCall(fixture: Fixture) {
   const first = fixture.calls[0]
   assert(first, "The synthetic endpoint did not receive the first submission.")
-  assert.match(first.conversation, /^work-/)
+  assert.match(first.conversation, /^tenant:fixture:agent:primary:work-/)
   assert.match(first.idempotencyKey, /^[0-9a-f-]{36}$/)
   assert.equal(first.text, prompt)
   return first
 }
 
-async function scenario(browser: Browser, name: string, replies: Reply[], check: (page: Page, fixture: Fixture) => Promise<void>) {
-  const context = await browser.newContext({ serviceWorkers: "block" })
+async function scenario(name: string, replies: Reply[], check: (page: Page, fixture: Fixture) => Promise<void>, width = 1280) {
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: width < 800 ? 680 : 830 }, hasTouch: width < 800 })
   try {
     const page = await context.newPage()
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
-    page.setDefaultTimeout(5000)
+    page.setDefaultTimeout(15_000)
     const fixture = submissionFixture(replies)
     await page.route("**/*", fixture.intercept)
     await page.goto(`${origin}/workspace/`)
-    await page.getByLabel("Deployment API token (required)").fill(token)
-    await page.getByRole("button", { name: "Connect workspace", exact: true }).click()
     await page.getByRole("button", { name: "New conversation", exact: true }).click()
     await check(page, fixture)
     assert.deepEqual(errors, [], "Unexpected exceptions in the Work page.")
-    console.log(`PASS ${name}`)
+    console.log(`PASS ${name}`, fixture.counts)
   } finally {
     await context.close()
   }
@@ -150,14 +218,29 @@ async function scenario(browser: Browser, name: string, replies: Reply[], check:
 async function samePanel(page: Page, fixture: Fixture) {
   await dropped(page)
   const first = firstCall(fixture)
-  await submit(page, `  ${prompt}  `, "Retry request")
+  await capture(page, "lost-ack")
+  await page.getByRole("link", { name: "View recent activity" }).click()
+  await page.getByRole("heading", { name: "Recent turns" }).waitFor()
+  assert.equal(new URL(page.url()).hash, "#work-recent-turns")
+  await page.locator("#work-recent-turns:focus").waitFor()
+  assert(await page.getByText("No turns recorded yet.").isHidden())
+  await composer(page).press("Enter")
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  fixture.gate.pauseLookup = true
+  await submit(page, `  ${prompt}  `, "Check receipt")
+  try {
+    await action(page, "Checking…").waitFor()
+    assert(await action(page, "Send as new").isDisabled())
+  } finally {
+    fixture.gate.release.resolve()
+  }
   await selectedTurn(page, "fixture-turn-1").waitFor()
   assert.deepEqual(fixture.calls, [first, first], "The same normalized request should reuse the same key.")
   assert.equal(fixture.receipts.size, 1)
 
   await submit(page, prompt)
   await selectedTurn(page, "fixture-turn-2").waitFor()
-  assert.equal(fixture.calls.length, 3)
+  assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 1 })
   assert.notEqual(fixture.calls[2]?.idempotencyKey, first.idempotencyKey)
   assert.equal(fixture.calls[2]?.conversation, first.conversation)
   assert.equal(fixture.receipts.size, 2, "An intentional identical request should receive a fresh receipt.")
@@ -169,47 +252,98 @@ async function afterReload(page: Page, fixture: Fixture) {
   const storage = await page.evaluate(() => JSON.stringify(Object.entries(sessionStorage)))
   assert(storage.includes(first.conversation) && storage.includes(first.idempotencyKey), "Recovery identity was not persisted.")
   assert(!storage.includes(prompt), "The raw request was persisted.")
-  assert(!storage.includes(token), "The bearer was persisted with recovery metadata.")
+  assert(!storage.includes(csrf), "The CSRF token was persisted with recovery metadata.")
 
+  fixture.auth.signedIn = false
   await page.reload()
+  await page.getByLabel("Email", { exact: true }).waitFor()
+  assert.equal(await page.getByText(first.conversation, { exact: true }).count(), 0)
+  await signIn(page)
   const panel = page.getByRole("region", { name: "Conversation", exact: true })
   await panel.getByText(first.conversation, { exact: true }).waitFor()
-  await action(page, "Retry request").waitFor()
+  await action(page, "Check receipt").waitFor()
   assert.equal(fixture.calls.length, 1, "Reload must only read, even for an unpublished conversation.")
   assert.equal(await composer(page).inputValue(), "")
 
-  await submit(page, "This changed text must never replay.", "Retry request")
-  await page.getByRole("alert").filter({ hasText: /same (?:request )?text to retry/i }).waitFor()
-  assert.equal(fixture.calls.length, 1, "Changed text must not send a request under either key.")
-  await submit(page, prompt, "Retry request")
+  await capture(page, "restored")
+  await submit(page, "This changed text must never replay.", "Check receipt")
+  await page.getByRole("alert").filter({ hasText: /same request text/i }).waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  await capture(page, "changed-input")
+  await page.getByText("Add work order details (optional)").click()
+  const details = page.getByLabel("Acceptance criteria")
+  await details.fill("Changed criteria")
+  await submit(page, prompt, "Check receipt")
+  await page.getByRole("alert").filter({ hasText: /same request text/i }).waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  await details.fill("")
+  await submit(page, prompt, "Check receipt")
   await selectedTurn(page, "fixture-turn-1").waitFor()
   assert.deepEqual(fixture.calls, [first, first])
   assert.equal(fixture.receipts.size, 1)
 }
 
+async function revoked(page: Page, fixture: Fixture) {
+  await dropped(page)
+  const first = firstCall(fixture)
+  fixture.auth.revoked = true
+  await page.reload()
+  await page.getByText("Workspace access unavailable").waitFor()
+  assert.equal(await page.getByText(first.conversation, { exact: true }).count(), 0)
+  assert(await action(page, "Check receipt").isHidden())
+  assert(!fixture.denied.some(path => path.startsWith("/api/conversations")))
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+}
+
 async function terminalRefusal(page: Page, fixture: Fixture, message: RegExp) {
   await dropped(page)
   const first = firstCall(fixture)
-  await submit(page, prompt, "Retry request")
+  await submit(page, prompt, "Check receipt")
   await page.getByText(message).last().waitFor()
   assert.deepEqual(fixture.calls, [first, first])
-  assert(await action(page, "Retry request").isHidden() || await action(page, "Retry request").isDisabled())
+  assert(await action(page, "Check receipt").isHidden() || await action(page, "Check receipt").isDisabled())
 
-  await action(page, "Send as new request").click()
+  await composer(page).press("Enter")
+  await composer(page).fill(prompt)
+  page.once("dialog", dialog => dialog.dismiss())
+  await action(page, "Send as new").click()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+  page.once("dialog", dialog => dialog.accept())
+  await action(page, "Send as new").click()
   await selectedTurn(page, "fixture-turn-2").waitFor()
-  assert.equal(fixture.calls.length, 3)
+  assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 1 })
   assert.notEqual(fixture.calls[2]?.idempotencyKey, first.idempotencyKey)
   assert.equal(fixture.receipts.size, 2)
 }
 
-async function admitting(page: Page, fixture: Fixture) {
+async function refusedReplacement(page: Page, fixture: Fixture) {
   await dropped(page)
   const first = firstCall(fixture)
-  await submit(page, prompt, "Retry request")
-  await page.getByText(/admission|being admitted|still being accepted/i).last().waitFor()
-  await submit(page, prompt, "Retry request")
+  page.once("dialog", dialog => dialog.accept())
+  await submit(page, "A separate synthetic request.", "Send as new")
+  await page.getByRole("alert").filter({ hasText: /new request was refused/ }).waitFor()
+  await action(page, "Check receipt").waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 0 })
+  assert.notEqual(fixture.calls[1]?.idempotencyKey, first.idempotencyKey)
+  assert.equal(fixture.receipts.size, 1)
+  await page.reload()
+  await submit(page, prompt, "Check receipt")
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.calls[2], first)
+  assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 1 })
+  assert.equal(fixture.receipts.size, 1)
+}
+
+async function retryLookup(page: Page, fixture: Fixture, reason: RegExp) {
+  await dropped(page)
+  const first = firstCall(fixture)
+  await submit(page, prompt, "Check receipt")
+  await page.getByRole("alert").filter({ hasText: reason }).waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+  await submit(page, prompt, "Check receipt")
   await selectedTurn(page, "fixture-turn-1").waitFor()
   assert.deepEqual(fixture.calls, [first, first, first])
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 2 })
   assert.equal(fixture.receipts.size, 1)
 }
 
@@ -218,7 +352,7 @@ async function knownUnknown(page: Page, fixture: Fixture) {
   await page.getByText(/dispatch is unconfirmed/i).waitFor()
   const selected = selectedTurn(page, "fixture-turn-1")
   await selected.waitFor()
-  assert(await action(page, "Retry request").isHidden())
+  assert(await action(page, "Check receipt").isHidden())
   await page.reload()
   await selected.waitFor()
   assert.equal(fixture.calls.length, 1, "A known receipt should reopen by turn ID without sending again.")
@@ -230,15 +364,106 @@ async function localExpiry(page: Page, fixture: Fixture) {
   await dropped(page)
   const first = firstCall(fixture)
   await page.clock.setFixedTime(startedAt + TURN_KEY_WINDOW_MS)
-  const retry = action(page, "Retry request")
+  const retry = action(page, "Check receipt")
   if (await retry.isVisible()) await retry.click()
-  await page.getByText(/retry window has expired|no longer be retried/i).last().waitFor()
+  await page.getByText(/receipt lookup window has expired/i).last().waitFor()
   assert.deepEqual(fixture.calls, [first])
 
   await page.reload()
-  await action(page, "Send as new request").waitFor()
-  assert(await action(page, "Retry request").isHidden() || await action(page, "Retry request").isDisabled())
+  await action(page, "Send as new").waitFor()
+  assert(await action(page, "Check receipt").isHidden() || await action(page, "Check receipt").isDisabled())
   assert.deepEqual(fixture.calls, [first])
+}
+
+const bucket = await workSubmissionScope(session.user.id) + ".requests.tenant:fixture:agent:primary:"
+const damageCases = ["broken JSON", "invalid row", "mixed", "full", "read denied", "write denied"] as const
+type Damage = typeof damageCases[number]
+
+async function seedCache(page: Page, bucket: string, damage: Damage) {
+  await page.evaluate(({ bucket, damage }) => {
+    if (damage === "read denied" || damage === "write denied") {
+      const method = damage === "read denied" ? "getItem" : "setItem"
+      const original = Storage.prototype[method]
+      Object.defineProperty(Storage.prototype, method, { value(this: Storage, key: string, ...args: string[]) {
+        if (this === sessionStorage && key === bucket) throw new DOMException("Storage denied", "SecurityError")
+        return Reflect.apply(original, this, [key, ...args])
+      } })
+      return
+    }
+    const pending = () => ({
+      kind: "pending", key: crypto.randomUUID(), conversation: "tenant:fixture:agent:primary:work-" + crypto.randomUUID(),
+      fingerprint: "0".repeat(64), startedAt: Date.now(),
+    })
+    const samples = {
+      "broken JSON": "{", "invalid row": "[{}]",
+      mixed: JSON.stringify([{}, { ...pending(), unexpected: "drop this data" }, null]),
+      full: JSON.stringify(Array.from({ length: 20 }, pending)),
+    }
+    sessionStorage.setItem(bucket, samples[damage])
+  }, { bucket, damage })
+}
+
+async function cacheRecovery(page: Page, fixture: Fixture, damage: Damage) {
+  await seedCache(page, bucket, damage)
+  await dropped(page)
+  const first = firstCall(fixture)
+  const temporary = damage.endsWith("denied") || damage === "full"
+  if (temporary) await page.getByText(/Keep this page open/i).first().waitFor()
+  if (damage === "write denied") await capture(page, "temporary")
+  if (!temporary) {
+    await page.reload()
+    await action(page, "Check receipt").waitFor()
+    assert.equal(await composer(page).inputValue(), "")
+  }
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  await submit(page, prompt, "Check receipt")
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.calls, [first, first])
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+  assert.equal(fixture.receipts.size, 1)
+  if (damage.endsWith("denied")) return
+  const saved = await page.evaluate(key => JSON.parse(sessionStorage.getItem(key) || "[]"), bucket)
+  const retained = damage === "full" ? 20 : damage === "mixed" ? 1 : 0
+  assert.equal(saved.filter((entry: { kind: string }) => entry.kind === "pending").length, retained)
+  assert.equal(saved.length, retained + Number(!temporary))
+  assert(!JSON.stringify(saved).includes("drop this data"))
+}
+
+async function restoredCache(page: Page, fixture: Fixture) {
+  // The page has no readable baseline until after this request loses its ACK.
+  const restore = await page.evaluateHandle(bucket => {
+    const getItem = Storage.prototype.getItem
+    Storage.prototype.getItem = function (key) {
+      if (this === sessionStorage && key === bucket) throw new DOMException("Storage denied", "SecurityError")
+      return getItem.call(this, key)
+    }
+    return (conversation: string) => {
+      const older = { conversation, kind: "receipt", key: crypto.randomUUID(), startedAt: 1, turnID: "old-turn" }
+      sessionStorage.setItem(bucket, JSON.stringify([older]))
+      Storage.prototype.getItem = getItem
+    }
+  }, bucket)
+  await dropped(page)
+  const first = firstCall(fixture)
+  await page.getByText(/Keep this page open/i).first().waitFor()
+  await restore.evaluate((resume, conversation) => resume(conversation), first.conversation)
+  await submit(page, prompt, "Check receipt")
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  await page.reload()
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.calls, [first, first])
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+}
+
+async function staleCache(page: Page, fixture: Fixture) {
+  await dropped(page)
+  await page.evaluate(key => {
+    const [entry] = JSON.parse(sessionStorage.getItem(key) || "[]")
+    sessionStorage.setItem(key, JSON.stringify([{ ...entry, key: crypto.randomUUID() }]))
+  }, bucket)
+  await submit(page, prompt, "Check receipt")
+  await page.getByText(/This request changed/i).waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
 }
 
 async function linkedTurn(browser: Browser) {
@@ -246,16 +471,17 @@ async function linkedTurn(browser: Browser) {
   try {
     const page = await context.newPage()
     const fallback = submissionFixture([])
-    const conversation = "tenant:fixture:work.1"
+    const conversation = "tenant:fixture:agent:primary:work-123e4567-e89b-42d3-a456-426614174000"
     const turnID = "fixture-linked-turn"
     const turnRoute = `/api/conversations/${encodeURIComponent(conversation)}/turns/${turnID}`
     const requests: { method: string; path: string }[] = []
+    fallback.auth.signedIn = false
     await page.route("**/*", (route) => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin !== origin || !url.pathname.startsWith("/api/")) return fallback.intercept(route)
       requests.push({ method: request.method(), path: url.pathname })
-      if (request.headers().authorization !== `Bearer ${token}`) return fallback.intercept(route)
+      if (url.pathname.startsWith(turnRoute)) assert.equal(request.headers()["x-aboiteau-session-id"], "fresh-session")
       if (url.pathname === turnRoute) return route.fulfill({ json: { turn: turn(turnID) } })
       if (url.pathname === `${turnRoute}/reply`) {
         return route.fulfill({ json: { available: true, replay: "retained", reply: "The linked turn's reply." } })
@@ -266,42 +492,57 @@ async function linkedTurn(browser: Browser) {
       return fallback.intercept(route)
     })
     await page.goto(`${origin}${workTurnPath(conversation, turnID)}`)
-    const field = page.getByLabel("Deployment API token (required)")
-    await field.waitFor()
-    assert.deepEqual(requests, [], "Opening the link before connection must not start a Work request.")
-    await field.fill("wrong-token")
-    await action(page, "Connect workspace").click()
-    await page.getByText("Connection unavailable", { exact: true }).waitFor()
-    assert(!requests.some(({ path }) => path.startsWith(turnRoute)), "A failed connection must not read the linked turn.")
-    await field.fill(token)
-    await action(page, "Connect workspace").click()
+    await page.getByLabel("Email", { exact: true }).waitFor()
+    assert(!requests.some(({ path }) => path.startsWith(turnRoute)), "A signed-out visitor must not read the linked turn.")
+    await signIn(page, "wrong-password")
+    await page.getByText("Email or password is incorrect.").waitFor()
+    assert(!requests.some(({ path }) => path.startsWith(turnRoute)), "A failed sign-in must not read the linked turn.")
+    await signIn(page)
     await selectedTurn(page, turnID).waitFor()
     await page.getByText("The linked turn's reply.", { exact: true }).waitFor()
     assert(requests.some(({ path }) => path === turnRoute), "The linked turn must be read by ID when absent from the recent list.")
 
     await page.goto(`${origin}${workTurnPath(conversation, "fixture-missing")}`)
     await page.getByRole("alert").filter({ hasText: "This Work turn is no longer retained." }).waitFor()
-    assert(requests.every(({ method }) => method === "GET"), "Reopening and inspecting linked work must only read.")
+    assert(requests.every(({ method, path }) => method === "GET" || path === "/api/auth/sign-in/email"), "Reopening and inspecting linked work must only read.")
     console.log("PASS Work link opens an authenticated exact turn and handles expiry without submitting")
   } finally {
     await context.close()
   }
 }
 
+if (screenshots) await mkdir(screenshots, { recursive: true })
 const browser = await chromium.launch({
+  executablePath: Bun.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
   headless: true,
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
 })
 try {
-  await scenario(browser, "same-panel replay and intentional identical request", ["drop"], samePanel)
-  await scenario(browser, "reload, unpublished conversation, privacy and changed text", ["drop"], afterReload)
-  await scenario(browser, "409 idempotency conflict requires a fresh request", ["drop", "conflict"],
-    (page, fixture) => terminalRefusal(page, fixture, /conflict|belongs to different input/i))
-  await scenario(browser, "410 receipt expiry requires a fresh request", ["drop", "expired"],
+  await scenario("same-panel replay and intentional identical request", ["drop"], samePanel)
+  await scenario("reload, unpublished conversation, privacy and changed text", ["drop"], afterReload)
+  for (const reply of ["legacy", "conflict"] as const) {
+    await scenario(`409 ${reply} requires a deliberate new request`, ["drop", reply],
+      (page, fixture) => terminalRefusal(page, fixture, /couldn.t verify that this matches/i))
+  }
+  await scenario("410 receipt expiry requires a fresh request", ["drop", "expired"],
     (page, fixture) => terminalRefusal(page, fixture, /expired|no longer retained/i))
-  await scenario(browser, "409 admission in progress remains retryable", ["drop", "admitting"], admitting)
-  await scenario(browser, "502 with a turn receipt opens that exact turn", ["unknown"], knownUnknown)
-  await scenario(browser, "local recovery expiry refuses to replay", ["drop"], localExpiry)
+  await scenario("refused new request retains original lookup", ["drop", "limited"], refusedReplacement)
+  await scenario("409 admission in progress remains retryable", ["drop", "admitting"],
+    (page, fixture) => retryLookup(page, fixture, /still being admitted/i))
+  await scenario("lost lookup response keeps the pending key", ["drop", "drop"],
+    (page, fixture) => retryLookup(page, fixture, /couldn.t reach|couldn.t check|could not check/i))
+  await scenario("502 with a turn receipt opens that exact turn", ["unknown"], knownUnknown)
+  await scenario("local recovery expiry refuses to replay", ["drop"], localExpiry)
+  await scenario("410 missing key never silently starts work", ["drop", "missing"],
+    (page, fixture) => terminalRefusal(page, fixture, /No receipt was found/i))
+  await scenario("revoked agent cannot reopen saved work", ["drop"], revoked)
+  await scenario("storage reads resume with an older receipt", ["drop"], restoredCache)
+  await scenario("stale panel cannot overwrite a replacement", ["drop"], staleCache)
+  for (const damage of damageCases) {
+    await scenario("recovery with storage " + damage, ["drop"], (page, fixture) => cacheRecovery(page, fixture, damage))
+  }
+  await scenario("phone reload and fresh sign-in", ["drop"], afterReload, 375)
+  await scenario("phone same-panel recovery", ["drop"], samePanel, 375)
   await linkedTurn(browser)
 } finally {
   await browser.close()

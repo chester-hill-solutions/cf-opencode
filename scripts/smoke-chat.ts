@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
-import { chromium, type Page, type Route } from "playwright"
+import { chromium, type Browser, type Page, type Route } from "playwright"
 
 const origin = "https://chat.invalid"
 const screenshots = Bun.env.CHAT_SCREENSHOTS
@@ -34,6 +34,7 @@ function requests(step: number) {
 function fixture() {
   const state = {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
+    emptyActivity: false, denyActivity: false, turnReads: 0,
     unexpected: [] as string[], answers: 0, stream: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
   function turn(id: string) {
@@ -42,10 +43,17 @@ function fixture() {
     return { id, sessionID: "runtime-second", state: running ? "running" : stopped ? "cancelled" : "completed", acceptedAt: new Date().toISOString(),
       queuePosition: null, cancellation: { requested: stopped, observedStop: stopped, settled: stopped } }
   }
-  function turns(route: Route) {
-    if (state.outage) return route.fulfill({ status: 503, json: {} })
+  function listedTurns() {
+    if (state.emptyActivity) return []
     const ids = state.writes > 1 ? ["second", "first"] : ["first"]
     if (state.older) ids.push("old1", "old2", "old3", "old4", "old5", "old6")
+    return ids
+  }
+  function turns(route: Route) {
+    state.turnReads++
+    if (state.denyActivity) return route.fulfill({ status: 403, json: { error: "Access revoked" } })
+    if (state.outage) return route.fulfill({ status: 503, json: {} })
+    const ids = listedTurns()
     const permission = state.active && state.answers < 3
     return route.fulfill({ json: {
       sessionID: "runtime-second",
@@ -60,6 +68,7 @@ function fixture() {
     assert.equal(body.delivery, "queue")
     if (state.writes++) {
       assert.equal(body.text, nextPrompt)
+      assert.notEqual(body.idempotencyKey, state.receipt)
       state.active = true
       return route.fulfill({ status: 202, json: { turn: turn("second") } })
     }
@@ -179,6 +188,59 @@ async function check(page: Page, label: string) {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label + " overflow at " + width)
 }
 
+async function recheckAccess(page: Page, state: State) {
+  const activity = page.getByRole("region", { name: "Recent turns" })
+  await activity.getByRole("alert").waitFor()
+  assert.equal(await activity.getByRole("listitem").count(), 0)
+  assert(await page.getByRole("textbox", { name: "Message" }).isHidden())
+  for (const name of ["Send as new", "Send message", "Check receipt", "Back to message"]) {
+    assert(await button(page, name).isHidden())
+  }
+  await check(page, "activity-denied")
+  state.denyActivity = false
+  await button(page, "Recheck access").click()
+  await button(page, "Back to message").waitFor()
+  await page.locator("#chat-recent-turns:focus").waitFor()
+}
+
+async function inspectActivity(page: Page, state: State) {
+  assert(await page.getByRole("link", { name: /Open in Work/ }).isHidden())
+  const here = page.url()
+  assert.equal(here, origin + "/chat/")
+  const reads = state.turnReads
+  const methods: string[] = []
+  const collect = (request: { method(): string }) => methods.push(request.method())
+  page.on("request", collect)
+  const width = page.viewportSize()?.width
+  state.emptyActivity = width === 375
+  state.denyActivity = width === 320
+  await button(page, "View recent activity").click()
+  const heading = page.getByRole("heading", { name: "Recent turns" })
+  await heading.waitFor()
+  await page.waitForFunction(() => document.activeElement?.textContent === "Recent turns")
+  if (state.denyActivity) await recheckAccess(page, state)
+  assert.equal(state.turnReads, reads + (width === 320 ? 2 : 1))
+  assert.equal(page.context().pages().length, 1)
+  assert.equal(page.url(), here)
+  assert(await page.getByRole("textbox", { name: "Message" }).isHidden())
+  assert(await button(page, "Send as new").isHidden())
+  assert(await button(page, "Send message").isHidden())
+  const activity = page.getByRole("region", { name: "Recent turns" })
+  if (state.emptyActivity) await activity.getByText(/No recent turns are visible.*may already be running/i).waitFor()
+  else await activity.getByRole("listitem").filter({ hasText: /completed.*first/i }).waitFor()
+  assert.equal(await activity.getByRole("button").count(), 1)
+  assert.equal(await activity.getByRole("link").count(), 0)
+  assert(await page.getByText("No turns recorded yet.").isHidden())
+  await check(page, "recovery-activity")
+  await button(page, "Back to message").click()
+  await page.locator("#workspace-prompt:focus").waitFor()
+  state.emptyActivity = false
+  page.off("request", collect)
+  assert(methods.every(method => method === "GET"))
+  assert.equal(state.writes, 1)
+  assert.equal(state.replay, 0)
+}
+
 async function recover(page: Page, state: State) {
   await page.goto(origin + "/chat/")
   const message = page.getByRole("textbox", { name: "Message" })
@@ -195,15 +257,22 @@ async function recover(page: Page, state: State) {
   assert.equal(await message.inputValue(), "Unsent draft")
   await message.fill(prompt)
   await button(page, "Send message").click()
-  await page.locator('[data-slot="alert"][role="alert"]').waitFor()
+  await page.getByRole("textbox", { name: "Message", description: /may already be running/i }).waitFor()
+  assert.match(await message.getAttribute("aria-describedby") ?? "", /\bchat-recovery\b/)
+  assert(await page.getByText(/Messages are saved/i).isHidden())
+  assert(await page.getByRole("alert").isHidden())
+  assert.equal(await button(page, "Check receipt").locator("svg").count(), 0)
   await check(page, "recovery")
+  await inspectActivity(page, state)
   assert.equal(await message.inputValue(), prompt)
   await message.fill("Changed request")
-  await button(page, "Retry request").click()
+  if (page.viewportSize()?.width === 1280) await message.press("Enter")
+  else await button(page, "Check receipt").click()
   await page.getByText(/Enter the same request text/).waitFor()
   assert.equal(state.replay, 0)
+  assert.equal(state.writes, 1)
   await message.fill(prompt)
-  await button(page, "Retry request").click()
+  await button(page, "Check receipt").click()
   await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
   assert.equal(state.writes, 1)
   assert.equal(state.replay, 1)
@@ -232,6 +301,33 @@ async function recover(page: Page, state: State) {
   state.outage = false
   await button(page, "Reconnect").click()
   await page.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
+}
+
+async function deliberateSend(browser: Browser) {
+  const context = await browser.newContext({ serviceWorkers: "block" })
+  try {
+    const { state, handle } = fixture()
+    await context.route("**/*", handle)
+    const page = await context.newPage()
+    await page.goto(origin + "/chat/")
+    const message = page.getByRole("textbox", { name: "Message" })
+    await message.fill(prompt)
+    await button(page, "Send message").click()
+    const sendNew = button(page, "Send as new")
+    await sendNew.waitFor()
+    await message.fill(nextPrompt)
+    page.once("dialog", dialog => dialog.dismiss())
+    await sendNew.click()
+    assert.equal(state.writes, 1)
+    page.once("dialog", dialog => dialog.accept())
+    await sendNew.click()
+    await button(page, "Stop turn").waitFor()
+    assert.equal(state.writes, 2)
+    assert.equal(state.replay, 0)
+    console.log("Chat sends a fresh request only after confirmation")
+  } finally {
+    await context.close()
+  }
 }
 
 async function atBottom(page: Page) {
@@ -424,6 +520,7 @@ async function follow(page: Page, state: State) {
 if (screenshots) await mkdir(screenshots, { recursive: true })
 const browser = await chromium.launch({ executablePath: Bun.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined })
 try {
+  await deliberateSend(browser)
   for (const width of [1280, 375, 320]) {
     const context = await browser.newContext({ viewport: { width, height: width === 1280 ? 830 : 680 },
       hasTouch: width < 800, permissions: ["clipboard-read", "clipboard-write"], serviceWorkers: "block" })

@@ -85,6 +85,7 @@ jobs:
           bun scripts/smoke-agent-preferences.ts
           bun scripts/smoke-agent-switch.ts
           bun scripts/smoke-chat.ts
+          bun --no-env-file --no-install scripts/smoke-work-submit.ts
           bun --no-env-file scripts/smoke-objective-contract.ts
           bun --no-env-file scripts/smoke-work-cli-recovery.ts
           bun --no-env-file scripts/smoke-provider-clients.ts
