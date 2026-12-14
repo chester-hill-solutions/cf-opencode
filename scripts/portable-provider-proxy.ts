@@ -1,0 +1,53 @@
+import { lstatSync, readFileSync, realpathSync } from "node:fs"
+import { createProviderProxyGrant, proxyProviderRequest } from "../src/provider-egress"
+import { configureProviderProxyBase } from "../src/provider-proxy-base"
+
+function credential(root: string): string {
+  const value = process.env.ABOITEAU_PROVIDER_CREDENTIAL
+  delete process.env.ABOITEAU_PROVIDER_CREDENTIAL
+  if (value) return value
+  const path = process.env.ABOITEAU_PROVIDER_CREDENTIAL_FILE
+  delete process.env.ABOITEAU_PROVIDER_CREDENTIAL_FILE
+  if (!path) throw new Error("Portable provider proxy requires a credential")
+  const real = realpathSync(path), scopeRoot = realpathSync(root)
+  if (real === scopeRoot || real.startsWith(scopeRoot + "/")) throw new Error("Provider credential file must live outside the checkout")
+  const stat = lstatSync(real)
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("Provider credential file must be a private file")
+  return readFileSync(real, "utf8").trim()
+}
+
+/** Loopback provider proxy for the packaged host. Worker path is untouched. */
+export async function localProviderProxy(root: string, alias = "portable") {
+  const secret = credential(root)
+  const upstream = process.env.ABOITEAU_PROVIDER_UPSTREAM
+  const model = process.env.ABOITEAU_PROVIDER_MODEL
+  delete process.env.ABOITEAU_PROVIDER_UPSTREAM
+  delete process.env.ABOITEAU_PROVIDER_MODEL
+  if (!upstream) throw new Error("Portable provider proxy requires ABOITEAU_PROVIDER_UPSTREAM")
+  const { scope, token } = await createProviderProxyGrant("portable", alias)
+  scope.expiresAt = Date.now() + 24 * 60 * 60_000
+  let live = true
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 255,
+    async fetch(request) {
+      if (!live) return new Response(null, { status: 503 })
+      const url = new URL(request.url)
+      if (request.method === "GET" && url.pathname === "/v1/models") {
+        return Response.json({ object: "list", data: [{ id: alias, object: "model" }] }, { headers: { "cache-control": "no-store" } })
+      }
+      if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") return new Response(null, { status: 404 })
+      const rewritten = new Request("http://provider.aboiteau/v1/chat/completions", request)
+      return proxyProviderRequest(rewritten, scope, {
+        credential: async () => secret,
+        fetch,
+        upstream,
+        ...(model ? { model } : {}),
+      })
+    },
+  })
+  const base = configureProviderProxyBase(`http://127.0.0.1:${server.port}`)
+  delete process.env.GIT_PROXY_BASE_URL
+  delete process.env.ABOITEAU_PROVIDER_PROXY_BASE_URL
+  return { base, token, alias,
+    async close() { live = false; await server.stop(true); configureProviderProxyBase(undefined) } }
+}

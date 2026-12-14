@@ -7,6 +7,14 @@ export const PROVIDER_PROXY_TTL_MS = 900_000
 
 const PROVIDER_API_URL = "https://api.openai.com/v1/chat/completions"
 const MAX_BODY_BYTES = 1024 * 1024
+
+function upstreamTarget(override: string | undefined): string | undefined {
+  if (override === undefined) return PROVIDER_API_URL
+  try {
+    const url = new URL(override)
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash ? url.href : undefined
+  } catch { return undefined }
+}
 const TOKEN_PREFIX = "prx_"
 
 export interface ProviderProxyScope {
@@ -21,6 +29,10 @@ export interface ProviderProxyPorts {
   credential(): Promise<string | undefined>
   fetch(request: Request): Promise<Response>
   now?(): number
+  /** Portable override: fixed https upstream; Worker never sets this. */
+  upstream?: string
+  /** Portable override: real provider model sent upstream for the scoped alias. */
+  model?: string
 }
 
 export async function createProviderProxyGrant(
@@ -170,6 +182,18 @@ export async function authorizeProviderRequest(
   return payload
 }
 
+function buildOutbound(request: Request, payload: Record<string, unknown>, credential: string, ports: ProviderProxyPorts): Request {
+  const target = upstreamTarget(ports.upstream)
+  if (!target) throw new Error("provider unavailable")
+  const headers = new Headers({
+    "content-type": "application/json",
+    authorization: `Bearer ${credential}`,
+    accept: payload.stream === true ? "text/event-stream" : "application/json",
+  })
+  const body = ports.model ? JSON.stringify({ ...payload, model: ports.model }) : JSON.stringify(payload)
+  return new Request(target, { method: "POST", headers, body, redirect: "manual", signal: request.signal })
+}
+
 export async function proxyProviderRequest(
   request: Request,
   scope: ProviderProxyScope,
@@ -189,18 +213,7 @@ export async function proxyProviderRequest(
 
   let outbound: Request
   try {
-    const headers = new Headers({
-      "content-type": "application/json",
-      authorization: `Bearer ${credential}`,
-      accept: payload.stream === true ? "text/event-stream" : "application/json",
-    })
-    outbound = new Request(PROVIDER_API_URL, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      redirect: "manual",
-      signal: request.signal,
-    })
+    outbound = buildOutbound(request, payload, credential, ports)
   } catch {
     return jsonError(503, "provider unavailable")
   }
