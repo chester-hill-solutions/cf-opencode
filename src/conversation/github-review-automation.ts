@@ -4,6 +4,8 @@ import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
 import { readCredential } from "../credential-read"
 import { GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
+import { modelCredential } from "../provider-channel/keys"
+import { parseConversationKey } from "../tenancy"
 import { readGitHubReviewRepository } from "../github-review-source"
 import { deriveGitHubReviewWebhookSecret, GITHUB_REVIEW_DELIVERY_PATH, githubReviewWebhookPath } from "../github-review-webhook"
 import { githubReviewPreviewInput } from "../github-review-preview-contract"
@@ -53,19 +55,25 @@ export class GitHubReviewAutomation {
   private readonly runner: GitHubReviewRunner
 
   constructor(private readonly options: AutomationOptions) {
-    const { env, id } = options
+    const { id } = options
     this.journal = new GitHubReviewJournal({ storage: options.storage, store: options.store, schedule: options.schedule, now: () => Date.now() })
     this.runner = new GitHubReviewRunner({
       conversationID: id, journal: this.journal,
       accounting: new GitHubReviewAccounting(id, { fetch: (input, init) => this.settings().fetch(input, init) }),
       lock: options.lock, scope: () => this.scope(), token: () => this.token(),
-      configuration: () => this.providerConfig(), providerCredential: async () => env.PROVIDER_PROXY_API_KEY,
+      configuration: () => this.providerConfig(), providerCredential: () => this.providerCredential(),
       fetchProvider: (request) => fetch(request), now: () => Date.now(),
     })
   }
 
   private providerConfig() {
     return parseGitHubReviewProviderConfig(this.options.env.GITHUB_REVIEW_PROVIDER)
+  }
+
+  /** Per-agent provider credential from the vault; no deployment-wide fallback. */
+  private async providerCredential(): Promise<string | undefined> {
+    const agent = parseConversationKey(this.options.key())
+    return agent ? (await modelCredential(this.options.env, agent))?.key : undefined
   }
 
   private settings() { return conversationSettings(this.options.env, this.options.key()) }
@@ -150,9 +158,9 @@ export class GitHubReviewAutomation {
   }
 
   private async available(): Promise<boolean> {
-    const { GITHUB_REVIEW_WEBHOOK_KEY: master, PROVIDER_PROXY_API_KEY: provider } = this.options.env
+    const { GITHUB_REVIEW_WEBHOOK_KEY: master } = this.options.env
     const key = this.options.key()
-    if (!master || !key || !provider || !this.providerConfig()) return false
+    if (!master || !key || !await this.providerCredential() || !this.providerConfig()) return false
     return Boolean(await deriveGitHubReviewWebhookSecret(master, key, "00000000-0000-4000-8000-000000000000").catch(() => undefined))
   }
 

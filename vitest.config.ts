@@ -9,7 +9,6 @@ export default defineConfig({
         bindings: {
           WORKSPACE_PINNED_STARTS: "true",
           API_TOKEN: "test-token",
-          PROVIDER_PROXY_API_KEY: "R1_7A_UPSTREAM_TEST_ONLY",
           GITHUB_APP_ID: "12345",
           GITHUB_APP_SLUG: "fixture-app",
           GITHUB_APP_CLIENT_ID: "Iv1.test_123",

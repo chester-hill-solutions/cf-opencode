@@ -5,8 +5,6 @@ import type { WorkspaceFeatureEnv } from "./workspace-features"
 export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, GithubAppEnv {
   /** Scoped inbound API. Off unless enabled for trusted or brokered agents, model or both. */
   PROVIDER_CHANNEL_MODES?: string
-  /** First provider-proxy credential; read by the Worker entrypoint only. */
-  PROVIDER_PROXY_API_KEY?: string
   /** Durable pending-message capacity, integer 1..100; default 10. */
   QUEUE_LIMIT?: string
   /** Decision model for the post-turn memory filter. All three or none; no host in code. */
