@@ -80,6 +80,7 @@ import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
+import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
 import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
@@ -104,11 +105,7 @@ const ONBOARDING_KEY = "onboarding"
 export const ACCOUNT_STATE_KEY = LEGACY_ACCOUNT_STATE_KEY
 
 export type { BudgetReservationResult } from "./conversation/budget-reservations"
-
-/**
- * One Durable Object per conversation. Transport-neutral: every event is
- * emitted to SSE subscribers, and delivered to Slack when a Slack target is set.
- */
+/** One Durable Object per conversation: SSE subscribers plus optional Slack delivery. */
 export class Conversation extends DurableObject<Env> {
   private readonly lifecycle: Lifecycle<Env>
   private readonly runtime: ConversationRuntime
@@ -333,7 +330,7 @@ export class Conversation extends DurableObject<Env> {
       env: () => this.env,
       configuration: {
         settings: () => this.settings(),
-        githubToken: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+        githubToken: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), gitProxyAvailable: () => typeof Reflect.get(this.ctx.exports, "GitEgress") === "function",
       },
       activity: {
         pumping: () => this.turnExecution.isPumping,
@@ -865,7 +862,9 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private publishDeps(agentPublish: boolean): WorkspacePublishDeps {
-    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), now: () => Date.now() }
+    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+      preparePush: () => installPushGitEgress(this.ctx, this.ctx.container, this.key || this.ctx.id.name || this.ctx.id.toString()),
+      now: () => Date.now() }
   }
   /** Server-resolved reviewed publish for Slack `!publish now` (R2-9.8a). */
   private async workspacePublishReviewed(requestID: string): Promise<Response> { return workspacePublishReviewedSelection(this.publishDeps(false), requestID) }
