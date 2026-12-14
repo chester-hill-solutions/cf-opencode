@@ -32,9 +32,17 @@ const workOrder = z.strictObject({
 const TURN_ENVELOPE = z.object({
   turn: z.object({ id: z.string(), state: z.string() }).passthrough(),
 }).passthrough()
-const SUBMIT_ENVELOPE = TURN_ENVELOPE.extend({
-  workURL: z.url().optional().describe("Browser link to this turn. The recipient needs deployment access."),
-})
+const CONTROL_ACK = z.object({
+  ok: z.literal(true), status: z.literal(200), delivery: z.enum(["steer", "interrupt"]), outcome: z.literal("acknowledged"),
+  turn: z.never().optional(), workURL: z.never().optional(),
+}).passthrough()
+// Keep an object root so older MCP clients receive the same unwrapped receipts.
+const SUBMIT_ENVELOPE = z.union([
+  TURN_ENVELOPE.extend({
+    workURL: z.url().optional().describe("Browser link to this turn. The recipient needs deployment access."),
+  }),
+  CONTROL_ACK,
+]).meta({ type: "object" })
 const WAIT_ENVELOPE = z.object({ timedOut: z.boolean() }).passthrough()
 const REPLY = z.object({
   available: z.boolean(),
@@ -91,11 +99,15 @@ function structured(payload: unknown) {
   }
 }
 
-function submitReceipt(payload: unknown, conversation: string, requestURL?: string): unknown {
-  if (!requestURL) return payload
+function submitReceipt(payload: unknown, input: { conversation: string; delivery?: string }, requestURL?: string): unknown {
   const receipt = TURN_ENVELOPE.safeParse(payload)
-  if (!receipt.success) return payload
-  const workURL = workTurnURL(new URL(requestURL), conversation, receipt.data.turn.id)
+  if (!receipt.success) {
+    const control = CONTROL_ACK.safeParse(payload)
+    if (!control.success || control.data.delivery !== input.delivery) throw new Error("Submission returned no matching receipt.")
+    return control.data
+  }
+  if (!requestURL) return payload
+  const workURL = workTurnURL(new URL(requestURL), input.conversation, receipt.data.turn.id)
   return workURL ? { ...receipt.data, workURL } : payload
 }
 
@@ -126,7 +138,7 @@ function server(requestURL?: string): McpServer {
 
   mcp.registerTool("submit", {
     title: "Submit a turn",
-    description: "Start work in a conversation. Returns a turn ID and a Work link when available. Use wait or status to follow it.",
+    description: "Start work in a conversation. Queued work returns a turn for wait or status. Steer and interrupt may return an acknowledgement without a turn.",
     inputSchema: z.object({
       conversation,
       text: z.string().min(1).describe("The request or work order goal"),
@@ -138,7 +150,7 @@ function server(requestURL?: string): McpServer {
       model: z.string().max(192).optional().describe("Optional provider/model for this queued turn"),
     }),
     outputSchema: SUBMIT_ENVELOPE,
-  }, async (input) => structured(submitReceipt(await call(env, input.conversation, "/message", input), input.conversation, requestURL)))
+  }, async (input) => structured(submitReceipt(await call(env, input.conversation, "/message", input), input, requestURL)))
 
   mcp.registerTool("status", {
     title: "Turn status",

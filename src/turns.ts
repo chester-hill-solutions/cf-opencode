@@ -33,6 +33,8 @@ export interface TurnRecord {
   runtimeGeneration?: string
   /** Queue entry that will become this turn, while it waits. */
   queueID?: string
+  /** Private link for a keyed HTTP interrupt that must survive follow-up pruning. */
+  controlFollowUp?: true
   delivery: "queue" | "steer" | "interrupt"
   /** Content digest binding an idempotency key to one request. */
   digest: string

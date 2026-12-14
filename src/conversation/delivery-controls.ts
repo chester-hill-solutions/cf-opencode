@@ -1,6 +1,10 @@
 import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/repository-turn"
 import type { ConversationEvent } from "../events"
-import { ConversationStore, type ConversationState, type QueuedMessage, type SlackTarget } from "../state"
+import { ConversationStore, type ConversationState, type KeyValueStorage, type QueuedMessage, type SlackTarget } from "../state"
+import {
+  acknowledgeControl, readControl, reserveControl,
+  type ControlIdentity, type ControlPersistence, type ControlReceipt, type ControlStorage, type ControlTarget,
+} from "./control-receipts"
 import { isTerminalTurn, newTurn, turnDigest } from "../turns"
 
 export interface DeliveryControlResult {
@@ -12,6 +16,9 @@ export interface DeliveryControlResult {
   queue?: { id: string; position: number; depth: number }
   stopRequested?: boolean
   turnID?: string
+  sessionID?: string
+  duplicate?: boolean
+  replayed?: boolean
   consumed?: null
   observedStop?: null
   settled?: boolean
@@ -35,29 +42,19 @@ export interface ConversationDeliveryControlsOptions {
 }
 
 /** Minimal storage surface shared by the real DO storage and focused tests. */
-export interface DeliveryControlStorage {
-  get<T>(key: string): Promise<T | undefined>
-  put(key: string, value: unknown): Promise<void>
-  transaction<T>(task: () => Promise<T>): Promise<T>
-}
+export type DeliveryControlStorage = ControlStorage
 
 /** One interrupt or cancel request. */
 export interface InterruptOptions {
   replaceQueue?: boolean
   requireActive?: boolean
   slack?: SlackTarget
-  idempotencyKey?: string
+  identity?: ControlIdentity
   turnID?: string
 }
 
 /** The turn a stop was prepared against. */
-interface InterruptTarget {
-  turnID?: string
-  sessionID: string
-  runStartedAt: number | null
-  reservationID: string | null
-  requestedAt: number
-}
+type InterruptTarget = ControlTarget
 
 interface InterruptIntent extends InterruptTarget {
   status: "waiting_for_runtime" | "requested" | "acknowledged" | "ambiguous"
@@ -69,7 +66,7 @@ export type TurnCancellationResult =
 
 type StopPreparation =
   | { ok: false; result: DeliveryControlResult }
-  | { ok: true; queueWrite: QueueWrite }
+  | { ok: true; queueWrite: QueueWrite; receipt?: ControlReceipt }
 
 type QueueWrite =
   | { kind: "queued"; queue: { id: string; position: number; depth: number } }
@@ -116,31 +113,75 @@ export async function scheduleDeliveryJobs(
 export class ConversationDeliveryControls {
   constructor(private readonly options: ConversationDeliveryControlsOptions) {}
 
-  async steer(text: string): Promise<DeliveryControlResult> {
+  /** Read-only for both retry and lookup. Never attach the currently active turn. */
+  async lookupControl(identity: ControlIdentity, delivery: "steer" | "interrupt" | "queue"): Promise<DeliveryControlResult | undefined> {
+    try {
+      const row = await readControl(this.options.storage, identity.key)
+      if (row) {
+        if (row.delivery !== delivery || row.digest !== identity.digest) {
+          return { ...failure(row.delivery, 409, "idempotency_conflict"), turnID: row.target.turnID }
+        }
+        return { ...controlResult(row, row.status === "acknowledged"), duplicate: true, replayed: true }
+      }
+      if (delivery !== "queue") return await this.legacyControl(identity, delivery)
+    } catch {
+      return failure(delivery === "interrupt" ? delivery : "steer", 503, "Control history unavailable. Do not resend. Check with HTTP POST messages/replay using the original request.")
+    }
+    return undefined
+  }
+
+  private async legacyControl(identity: ControlIdentity, delivery: "steer" | "interrupt") {
+    const { store } = this.options
+    const prior = await store.lookupTurnKey(identity.key, identity.digest)
+    if (prior?.kind === "conflict") return { ...failure(delivery, 409, "idempotency_conflict"), turnID: prior.turnID }
+    const eventID = "msg:" + identity.key
+    const [state, marked] = await Promise.all([store.get(), store.isTombstoned(eventID, true)])
+    if (prior || marked || state.seen.includes(eventID) || state.queue?.some(entry => entry.idempotencyKey === identity.key)) {
+      return { ...unknownControl(delivery), duplicate: true, replayed: true }
+    }
+    return undefined
+  }
+
+  async steer(text: string, identity?: ControlIdentity): Promise<DeliveryControlResult> {
     const guidance = text.trim()
     if (!guidance) return failure("steer", 400, "steer_text_required")
     return this.options.withLock(async () => {
+      const prepared = await this.prepareSteer(identity).catch(() => failure("steer", 503, "conversation_unavailable"))
+      if ("ok" in prepared) return prepared
+      const { target, receipt } = prepared
       try {
-        if (await this.options.unavailable()) return failure("steer", 503, "conversation_unavailable")
+        await this.options.steer(target.sessionID, guidance)
       } catch {
-        return failure("steer", 503, "conversation_unavailable")
+        if (receipt) return controlResult(receipt, false)
+        return { ...failure("steer", 502, "steer outcome is unknown"), outcome: "ambiguous" }
       }
-      if (this.options.admitting()) return failure("steer", 409, "admission_in_progress")
-      const state = await this.options.store.get()
+      if (receipt && identity && !await acknowledgeControl(this.options.storage, identity.key, receipt).catch(() => false)) {
+        return controlResult(receipt, false)
+      }
+      await this.options.event({ type: "steered", sessionID: target.sessionID }).catch(() => {})
+      return receipt ? controlResult(receipt, true) : {
+        ok: true, status: 200, delivery: "steer", outcome: "acknowledged", consumed: null,
+      }
+    })
+  }
+
+  private async prepareSteer(identity?: ControlIdentity) {
+    if (identity) {
+      const prior = await this.lookupControl(identity, "steer")
+      if (prior) return prior
+    }
+    if (await this.options.unavailable()) return failure("steer", 503, "conversation_unavailable")
+    if (this.options.admitting()) return failure("steer", 409, "admission_in_progress")
+    const prepare = async (txn?: KeyValueStorage) => {
+      const state = await (txn ? new ConversationStore(txn) : this.options.store).get()
       if (state.phase !== "running" || !state.sessionID || state.budgetReservation?.dispatched !== true) {
         return failure("steer", 409, "no_active_turn")
       }
-      try {
-        await this.options.steer(state.sessionID, guidance)
-      } catch {
-        return {
-          ...failure("steer", 502, "steer outcome is unknown"),
-          outcome: "ambiguous",
-        }
-      }
-      await this.options.event({ type: "steered", sessionID: state.sessionID }).catch(() => {})
-      return { ok: true, status: 200, delivery: "steer", outcome: "acknowledged", consumed: null }
-    })
+      const target = interruptTarget({ ...state, sessionID: state.sessionID })
+      const receipt = identity && await reserveControl(txn ?? this.options.storage, identity, target)
+      return { target, receipt }
+    }
+    return identity ? this.options.storage.transaction(prepare) : prepare()
   }
 
   async stop(
@@ -179,6 +220,10 @@ export class ConversationDeliveryControls {
 
   /** A stop is either a queue action or an interrupt; both run under the lock. */
   private async stopLocked(text: string | undefined, options: InterruptOptions): Promise<DeliveryControlResult> {
+    if (options.identity) {
+      const prior = await this.lookupControl(options.identity, "interrupt")
+      if (prior) return prior
+    }
     const external = await this.unavailableRefusal()
     if (external) return external
     const before = await this.options.store.get()
@@ -249,8 +294,10 @@ export class ConversationDeliveryControls {
       ok: false as const, result: failure("interrupt", 503, "conversation_unavailable"),
     }))
     if (!preparation.ok) return preparation.result
-    const outcome = deferred ? "waiting_for_runtime" : await this.dispatchInterrupt(target)
+    const keyed = options.identity && preparation.receipt ? { key: options.identity.key, receipt: preparation.receipt } : undefined
+    const outcome = deferred ? "waiting_for_runtime" : await this.dispatchInterrupt(target, keyed)
     if (!deferred) await this.options.schedule().catch(() => {})
+    if (keyed) return controlResult(keyed.receipt, outcome === "acknowledged")
     return interruptResponse(outcome, preparation.queueWrite, target.turnID)
   }
 
@@ -260,23 +307,30 @@ export class ConversationDeliveryControls {
     options: InterruptOptions,
     target: InterruptIntent,
   ): Promise<StopPreparation> {
-    return this.options.storage.transaction(async (): Promise<StopPreparation> => {
-      const refused = await this.interruptRefusal(target, text, options)
+    return this.options.storage.transaction(async txn => {
+      const store = txn ? new ConversationStore(txn) : this.options.store
+      const storage = txn ?? this.options.storage
+      const refused = await this.interruptRefusal(target, text, options, store)
       if (refused) return { ok: false, result: refused }
-      const queueWrite = text ? await this.writeQueue(text, options, true) : { kind: "unchanged" as const }
+      const queueWrite = text ? await this.writeQueue(text, options, true, store) : { kind: "unchanged" as const }
       if (queueWrite.kind === "full") return { ok: false, result: failure("interrupt", 429, "queue_full") }
-      const marked = await this.options.store.markTurnStopRequested(target.turnID)
+      const marked = await store.markTurnStopRequested(target.turnID)
       if (options.turnID && !marked) {
         return { ok: false, result: failure("interrupt", 409, "cannot_target") }
       }
-      await this.persistInterrupt(target)
+      await this.persistInterrupt(target, storage)
+      if (options.identity && queueWrite.kind === "queued") {
+        const { status: _status, ...original } = target
+        const receipt = await reserveControl(storage, options.identity, original, queueWrite.queue)
+        return { ok: true, queueWrite, receipt }
+      }
       return { ok: true, queueWrite }
     })
   }
 
-  private async interruptRefusal(target: InterruptIntent, text: string | undefined, options: InterruptOptions) {
+  private async interruptRefusal(target: InterruptIntent, text: string | undefined, options: InterruptOptions, store: ConversationStore) {
     if (!await this.canPrepareStop(target, text, options)) return failure("interrupt", 409, "runtime_unavailable")
-    const state = await this.options.store.get()
+    const state = await store.get()
     if (this.options.admitting() || state.phase === "admitting") return failure("interrupt", 409, "admission_in_progress")
     if (!matchesLiveTurn(state, target)) return failure("interrupt", 409, "active turn changed; retry status")
     const existing = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
@@ -291,15 +345,23 @@ export class ConversationDeliveryControls {
     return Boolean(target.turnID || target.reservationID || target.runStartedAt !== null)
   }
 
-  private async persistInterrupt(intent: InterruptIntent): Promise<void> {
-    await sealRepositoryTurn(this.options.storage, intent)
-    await this.options.storage.put(INTERRUPT_INTENT_KEY, intent)
+  private async persistInterrupt(intent: InterruptIntent, storage: ControlPersistence): Promise<void> {
+    await sealRepositoryTurn(storage, intent)
+    await storage.put(INTERRUPT_INTENT_KEY, intent)
     if (intent.status === "waiting_for_runtime") await this.options.schedule()
   }
 
-  private async dispatchInterrupt(target: InterruptTarget): Promise<"acknowledged" | "ambiguous"> {
+  private async dispatchInterrupt(
+    target: InterruptTarget, keyed?: { key: string; receipt: ControlReceipt },
+  ): Promise<"acknowledged" | "ambiguous"> {
     const outcome = await this.sendInterrupt(target.sessionID)
-    await this.recordInterrupt(target, outcome)
+    const storage = this.options.storage
+    const record = (txn: ControlPersistence) => this.recordInterrupt(txn, target, outcome)
+    if (keyed && outcome === "acknowledged") {
+      const committed = await acknowledgeControl(storage, keyed.key, keyed.receipt, record).catch(() => false)
+      return committed ? outcome : "ambiguous"
+    }
+    await storage.transaction(txn => record(txn ?? storage)).catch(() => {})
     return outcome
   }
 
@@ -313,13 +375,13 @@ export class ConversationDeliveryControls {
   }
 
   /** Record the outcome only for the intent this stop wrote, never a newer one. */
-  private async recordInterrupt(target: InterruptTarget, status: "acknowledged" | "ambiguous"): Promise<void> {
-    await this.options.storage.transaction(async () => {
-      const current = await this.options.storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
-      if (current && sameTurn(current, target) && current.requestedAt === target.requestedAt) {
-        await this.options.storage.put(INTERRUPT_INTENT_KEY, { ...current, status })
-      }
-    }).catch(() => {})
+  private async recordInterrupt(
+    storage: ControlPersistence, target: InterruptTarget, status: "acknowledged" | "ambiguous",
+  ): Promise<boolean> {
+    const current = await storage.get<InterruptIntent>(INTERRUPT_INTENT_KEY)
+    if (!current || !sameTurn(current, target) || current.requestedAt !== target.requestedAt) return false
+    await storage.put(INTERRUPT_INTENT_KEY, { ...current, status })
+    return true
   }
 
   /** Queue handling for a stop that has no interrupt to send. */
@@ -342,12 +404,12 @@ export class ConversationDeliveryControls {
   /** Write the stop's queue intent and schedule its drain in one transaction. */
   private async withQueueWrite(
     text: string | undefined,
-    options: { replaceQueue?: boolean; slack?: SlackTarget; idempotencyKey?: string },
+    options: InterruptOptions,
   ): Promise<StopPreparation> {
     let queueWrite!: QueueWrite
     try {
       await this.options.storage.transaction(async () => {
-        queueWrite = await this.writeQueue(text, options, false)
+        queueWrite = await this.writeQueue(text, options, false, this.options.store)
         if (queueWrite.kind === "queued") await this.options.schedule()
       })
     } catch {
@@ -359,16 +421,12 @@ export class ConversationDeliveryControls {
 
   private async writeQueue(
     text: string | undefined,
-    options: { replaceQueue?: boolean; slack?: SlackTarget; idempotencyKey?: string },
+    options: InterruptOptions,
     active: boolean,
+    store: ConversationStore,
   ): Promise<QueueWrite> {
-    const state = await this.options.store.get()
-    if (!text) {
-      await this.options.store.clearQueue()
-      if (!active && (state.phase ?? "idle") === "queued") await this.options.store.patch({ phase: "idle" })
-      return { kind: "cleared" }
-    }
-    const currentQueue = state.queue ?? []
+    if (!text) return clearWaiting(store, active)
+    const currentQueue = (await store.get()).queue ?? []
     const replace = options.replaceQueue === true || options.slack !== undefined
     if (!replace && currentQueue.length >= this.options.queueLimit) return { kind: "full", depth: currentQueue.length }
     const turn = newTurn({ state: "queued", delivery: "interrupt", digest: await turnDigest({ text, delivery: "interrupt" }) })
@@ -378,14 +436,14 @@ export class ConversationDeliveryControls {
       turnID: turn.id,
       source: options.slack ? "slack" : "http",
       text,
-      ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
       ...(options.slack ? { slack: options.slack } : {}),
       attempts: 0,
       nextAttemptAt: Date.now() + 5000,
     }
-    const result = await this.options.store.enqueue(entry, this.options.queueLimit, replace)
+    const result = await store.enqueue(entry, this.options.queueLimit, replace)
     if (result.kind !== "enqueued") return { kind: "full", depth: result.depth }
-    await this.options.store.beginTurn({ ...turn, queueID: entry.id })
+    if (options.identity) turn.controlFollowUp = true
+    await store.beginTurn({ ...turn, queueID: entry.id })
     return { kind: "queued", queue: { id: result.id, position: result.position, depth: result.depth } }
   }
 }
@@ -407,6 +465,31 @@ export function stopMessage(result: DeliveryControlResult, followUp: string | un
 
 function isActive(state: ConversationState): state is ConversationState & { sessionID: string } {
   return (state.phase === "running" || state.phase === "settling") && Boolean(state.sessionID)
+}
+
+async function clearWaiting(store: ConversationStore, active: boolean): Promise<QueueWrite> {
+  const state = await store.get()
+  await store.clearQueue()
+  if (!active && state.phase === "queued") await store.patch({ phase: "idle" })
+  return { kind: "cleared" }
+}
+
+function unknownControl(delivery: "steer" | "interrupt"): DeliveryControlResult {
+  return {
+    ...failure(delivery, 502, "Delivery outcome is unknown. Do not resend. Check with HTTP POST messages/replay using the original request."),
+    outcome: "ambiguous",
+    ...(delivery === "steer" ? { consumed: null } : {}),
+  }
+}
+
+function controlResult(row: ControlReceipt, acknowledged: boolean): DeliveryControlResult {
+  return {
+    ...(acknowledged ? { ok: true, status: 200, delivery: row.delivery, outcome: "acknowledged" as const } : unknownControl(row.delivery)),
+    turnID: row.target.turnID, sessionID: row.target.sessionID,
+    ...(row.delivery === "steer" ? { consumed: null } : {
+      stopRequested: true, observedStop: null, settled: false, queue: row.queue,
+    }),
+  }
 }
 
 function interruptTarget(state: ConversationState & { sessionID: string }): InterruptTarget {

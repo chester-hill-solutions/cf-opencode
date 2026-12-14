@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationAdmissions } from "./admissions"
@@ -17,8 +18,6 @@ import type { OperatorNativeCheckGrants } from "./native-check-grants"
 import {
   queueAcceptedReceipt,
   queueRefusalReceipt,
-  queuedEntry,
-  queuedEntryReceipt,
   refusedTurnReceipt,
 } from "./turn-replies"
 
@@ -49,7 +48,7 @@ export interface ConversationMessagePipelineOptions {
   nativeUsage?: Pick<NativeExecutionUsage, "get" | "getMany">
   store: ConversationStore
   admissions: ConversationAdmissions
-  deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop">
+  deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop" | "lookupControl">
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   recovery: {
     providerRepairPending(): Promise<boolean>
@@ -80,8 +79,10 @@ export class ConversationMessagePipeline {
     const identity = this.parseIdentity(input)
     if (!identity.ok) return identity.response
     const { body, key } = identity.value
-    if (input.revision !== undefined) return (await this.maintenance(body.delivery)) ?? submitWorkspaceRevision(this.options, input, body.text, key)
     const message = await describeMessage(input, body, key)
+    const prior = await this.priorMessage(message)
+    if (prior) return prior
+    if (input.revision !== undefined) return (await this.maintenance(body.delivery)) ?? submitWorkspaceRevision(this.options, input, body.text, key)
     if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
     return this.queueMessage(message)
   }
@@ -93,14 +94,18 @@ export class ConversationMessagePipeline {
     const { body, key } = identity.value
     if (!key) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
     const message = await describeMessage(input, body, key)
-    const prior = await this.options.store.lookupTurnKey(key, message.digest)
-    if (!prior) return Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
-    return this.replayMessage(message, key, prior)
+    return (await this.priorMessage(message, true)) ??
+      Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
   }
 
   private parseIdentity(input: MessageRequest): Parsed<MessageIdentity> {
     const body = messageBody(input)
     if (!body.ok) return body
+    if (input.revision !== undefined && body.value.delivery !== "queue") {
+      return { ok: false, response: Response.json({
+        ok: false, error: "A revision requires an idempotency key and ordinary queue delivery.", code: "INVALID_WORKSPACE_REVISION",
+      }, { status: 400, headers: { "cache-control": "no-store" } }) }
+    }
     const key = messageKey(input.idempotencyKey)
     if (!key.ok) return key
     const grantError = nativeCheckGrantError(input, body.value, key.value, {
@@ -123,44 +128,41 @@ export class ConversationMessagePipeline {
     return undefined
   }
 
-  /**
-   * Steer joins the active turn and interrupt's follow-up queues a new one;
-   * neither creates a turn here, so the key guard stays the event tombstone.
-   */
+  private async priorMessage(message: TurnMessage, replayOnly = false): Promise<Response | undefined> {
+    const key = message.idempotencyKey
+    if (!key) return undefined
+    const control = await this.options.deliveryControls.lookupControl({ key, digest: message.digest }, message.delivery)
+    if (control) return this.controlResponse(control, true)
+    if (message.delivery !== "queue") return undefined
+    const prior = await this.options.store.lookupTurnKey(key, message.digest)
+    // A real queue receipt outranks legacy msg: evidence. Revisions have their own digest.
+    if (prior) return replayOnly || message.input.revision === undefined ? this.replayMessage(message, key, prior) : undefined
+    const eventID = "msg:" + key
+    const [state, marked] = await Promise.all([this.options.store.get(), this.options.store.isTombstoned(eventID, true)])
+    if (marked || state.seen.includes(eventID)) {
+      return Response.json({ ok: false, error: "idempotency_conflict" }, { status: 409 })
+    }
+    return undefined
+  }
+
   private async deliveryMessage(message: TurnMessage): Promise<Response> {
     const key = message.idempotencyKey
-    if (key && !(await this.options.store.claimEvent(`msg:${key}`))) return this.duplicateDelivery(key)
+    const identity = key ? { key, digest: message.digest } : undefined
     const result = message.delivery === "steer"
-      ? await this.options.deliveryControls.steer(message.prompt)
+      ? await this.options.deliveryControls.steer(message.prompt, identity)
       : await this.options.deliveryControls.stop(message.prompt, {
-        requireActive: true, replaceQueue: message.input.replaceQueue, idempotencyKey: key,
+        requireActive: true, replaceQueue: message.input.replaceQueue, identity,
       })
-    await this.settleKey(result, key)
-    const turn = result.ok && message.delivery === "steer" ? await this.activeTurn() : undefined
-    return Response.json({ ...result, ...(turn ? { turn: publicTurn(turn) } : {}) }, { status: result.status })
+    return this.controlResponse(result, !!identity)
   }
 
-  /** A consumed key only stays consumed once the delivery was accepted. */
-  private async settleKey(result: DeliveryControlResult, key?: string): Promise<void> {
-    if (!key) return
-    if (!result.ok && result.outcome !== "ambiguous") {
-      await this.options.store.releaseEvent(`msg:${key}`).catch(() => {})
-      return
+  private async controlResponse(result: DeliveryControlResult, keyed: boolean): Promise<Response> {
+    let turn: TurnRecord | undefined
+    if (result.ok && result.delivery === "steer") {
+      if (!keyed) turn = await this.activeTurn()
+      else if (result.turnID) turn = await this.options.store.getTurn(result.turnID).catch(() => undefined)
     }
-    await this.options.store.markTombstone(`msg:${key}`).catch(() => {})
-  }
-
-  private async duplicateDelivery(key: string): Promise<Response> {
-    const state = await this.options.store.get()
-    const entry = queuedEntry(state.queue ?? [], (candidate) => candidate.idempotencyKey === key)
-    const turn = state.turnID ? await this.options.store.getTurn(state.turnID) : undefined
-    return Response.json({
-      ok: true,
-      duplicate: true,
-      sessionID: state.sessionID,
-      ...queuedEntryReceipt(entry),
-      ...(turn ? { turn: publicTurn(turn) } : {}),
-    })
+    return Response.json({ ...result, ...(turn ? { turn: publicTurn(turn) } : {}) }, { status: result.status })
   }
 
   private async activeTurn(): Promise<TurnRecord | undefined> {
@@ -171,9 +173,6 @@ export class ConversationMessagePipeline {
   }
 
   private async queueMessage(message: TurnMessage): Promise<Response> {
-    const key = message.idempotencyKey
-    const prior = key ? await this.options.store.lookupTurnKey(key, message.digest) : undefined
-    if (prior) return this.replayMessage(message, key, prior)
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
     // Structured orders and explicit model preparation use a durable queue receipt first.
@@ -373,7 +372,9 @@ async function describeMessage(input: MessageRequest, body: ParsedMessage, key?:
   const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
   const prompt = input.user ? `${input.user}: ${body.text}` : body.text
   const { workOrder, text, delivery, model } = body
-  const digest = await turnDigest({ text: prompt, delivery, model, nativeCheckGrant, workOrder })
+  const digest = delivery === "queue"
+    ? await turnDigest({ text: prompt, delivery, model, nativeCheckGrant, workOrder })
+    : createHash("sha256").update(JSON.stringify([prompt.trim(), delivery, input.replaceQueue === true])).digest("hex")
   return { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
     prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt }
 }
