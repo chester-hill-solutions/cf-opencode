@@ -105,6 +105,7 @@ function permissionPayload(options: {
 }): Record<string, unknown> {
   return {
     type: "block_actions",
+    team: { id: "T1" },
     ...(options.userId ? { user: { id: options.userId } } : {}),
     ...(options.channelId ? { channel: { id: options.channelId } } : {}),
     actions: [
@@ -204,7 +205,7 @@ describe("Slack event routing", () => {
 
   it("uses one conversation per DM and replies without a thread", async () => {
     const { status, calls } = await dispatch(
-      { type: "message", channel: "D1", channel_type: "im", ts: "10", text: "hello" },
+      { type: "message", channel: "D1", channel_type: "im", ts: "10", user: "U1", text: "hello" },
       "evt_dm",
       eyes("D1", "10"),
     )
@@ -216,7 +217,7 @@ describe("Slack event routing", () => {
 
   it("uses the thread root for a threaded mention", async () => {
     const { calls } = await dispatch(
-      { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", text: "<@UBOT> hello" },
+      { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", user: "U1", text: "<@UBOT> hello" },
       "evt_thread",
       eyes("C1", "11"),
     )
@@ -225,7 +226,7 @@ describe("Slack event routing", () => {
 
   it("roots a top-level mention at its own timestamp", async () => {
     const { calls } = await dispatch(
-      { type: "app_mention", channel: "C1", ts: "12", text: "<@UBOT> hello" },
+      { type: "app_mention", channel: "C1", ts: "12", user: "U1", text: "<@UBOT> hello" },
       "evt_top",
       eyes("C1", "12"),
     )
