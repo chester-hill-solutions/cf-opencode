@@ -40,6 +40,7 @@ import {
   chownSync,
   chmodSync,
   existsSync,
+  lchownSync,
   lstatSync,
   readFileSync,
   readlinkSync,
@@ -485,21 +486,50 @@ async function opencodeFetch(path: string, init?: { method?: string; body?: unkn
   })
 }
 
-/** Clone arguments, adding a credential header for private GitHub repositories. */
-function cloneArgs(repo: string): string[] {
-  const auth = githubToken && /^https:\/\/github\.com\//.test(repo)
-  const encoded = Buffer.from(`x-access-token:${githubToken}`).toString("base64")
-  return [
-    ...(auth
-      ? ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${encoded}`]
-      : []),
-    "clone",
-    "--depth",
-    "1",
-    "--branch",
-    workspaceBranch,
-    repo,
-  ]
+/**
+ * Credential header for one private clone.
+ *
+ * Git accepts the same config through GIT_CONFIG_COUNT/KEY/VALUE. The token is
+ * deliberately not an argument: the clone runs as root, and argv is visible to
+ * every UID. A root-only environment is not readable by the agent.
+ */
+export function cloneEnvironment(token: string): Record<string, string> {
+  const encoded = Buffer.from(`x-access-token:${token}`).toString("base64")
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${encoded}`,
+  }
+}
+
+/** Clone arguments; credentials travel in {@link cloneEnvironment}, never argv. */
+export function cloneArgs(repo: string, branch = workspaceBranch): string[] {
+  return ["clone", "--depth", "1", "--branch", branch, repo]
+}
+
+/** GitHub-only credential injection for a clone of `repo`. */
+function cloneEnvironmentFor(repo: string): Record<string, string> {
+  return githubToken && /^https:\/\/github\.com\//.test(repo) ? cloneEnvironment(githubToken) : {}
+}
+
+/**
+ * Clone as root so the credential environment stays outside the agent's UID.
+ * The caller copies the result into /workspace and hands ownership back.
+ */
+function cloneWorkspace(repo: string, target: string) {
+  return spawn(["git", ...cloneArgs(repo), target], {
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      HOME: STATE_ROOT,
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      ...cloneEnvironmentFor(repo),
+    },
+    stdout: "ignore",
+    stderr: "pipe",
+  })
 }
 
 export async function waitFor(url: string, attempts = 150, headers?: Record<string, string>, child?: Bun.Subprocess): Promise<void> {
@@ -1326,6 +1356,32 @@ function chownTreeRequired(path: string, uid: number, gid: number): void {
   }
 }
 
+/**
+ * Hand a freshly cloned tree to the agent without following repository symlinks.
+ * `cp -a` preserves root ownership, so the whole tree needs an lchown walk.
+ */
+function chownTreeBestEffort(path: string, uid: number, gid: number): void {
+  try {
+    lchownSync(path, uid, gid)
+  } catch {
+    /* best effort: a path may disappear while a repository is being cloned */
+  }
+  let directory = false
+  try {
+    directory = lstatSync(path).isDirectory()
+  } catch {
+    return
+  }
+  if (!directory) return
+  let entries: string[] = []
+  try {
+    entries = readdirSync(path)
+  } catch {
+    return
+  }
+  for (const entry of entries) chownTreeBestEffort(`${path}/${entry}`, uid, gid)
+}
+
 /** The workspace belongs to the agent. */
 function fixWorkspacePermissions(): void {
   if (!existsSync(WORKSPACE)) return
@@ -1388,10 +1444,7 @@ async function startRuntime(): Promise<Response> {
     timer.mark("workspaceRepository")
   } else if (!initialized() && workspaceRepo) {
     const tmp = `/tmp/workspace-clone-${randomBytes(8).toString("hex")}`
-    const clone = spawn(asAgentCommand(["git", ...cloneArgs(workspaceRepo), tmp]), {
-      stdout: "ignore",
-      stderr: "pipe",
-    })
+    const clone = cloneWorkspace(workspaceRepo, tmp)
     const cloneError = await new Response(clone.stderr as ReadableStream).text()
     const code = await clone.exited
     if (code !== 0) return fail("workspace clone failed", 500, cloneError.trim().slice(-600))
@@ -1404,6 +1457,7 @@ async function startRuntime(): Promise<Response> {
     rmSync(tmp, { recursive: true, force: true })
     if (copied !== 0) return fail("workspace copy failed", 500)
     timer.mark("copy")
+    chownTreeBestEffort(WORKSPACE, AGENT_UID, AGENT_GID)
     fixWorkspacePermissions()
     try {
       await assertWorkspaceLinks()
