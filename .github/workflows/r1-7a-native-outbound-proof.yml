@@ -46,7 +46,7 @@ jobs:
         with:
           bun-version: latest
       - name: Install cf
-        run: npm install --global cf@1.0.0-beta.10
+        run: npm install --global cf@1.1.0
       - name: Install the fixture build dev-server
         run: npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification wrangler@latest
       - name: Install harness dependencies
@@ -86,7 +86,7 @@ jobs:
           : "${CLOUDFLARE_API_TOKEN:?api token is required}"
           API_TOKEN="r1-7a-native-$(openssl rand -hex 24)"
           UPSTREAM_SECRET="R1_7A_UPSTREAM_$(openssl rand -hex 24)"
-          NAME=$(python3 -c 'import json;print(json.load(open("scripts/provider-egress-qualification/wrangler.jsonc"))["name"])')
+          NAME="aboiteau-provider-egress-r1-7a-qualification"
           printf '{"API_TOKEN":"%s","PROVIDER_PROXY_API_KEY":"%s"}\n' "$API_TOKEN" "$UPSTREAM_SECRET" > scripts/provider-egress-qualification/.native-secrets.json
           OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
             printf '%s\n' "$OUT"
