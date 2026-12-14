@@ -46,6 +46,8 @@ jobs:
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
+      - name: Compare scoped edit recovery in local workerd and Bun
+        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts

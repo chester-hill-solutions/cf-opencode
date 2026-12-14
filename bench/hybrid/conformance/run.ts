@@ -1,0 +1,103 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { inventory } from "../workflows/check"
+import { corpus, fresh, validate, type Host, type Run } from "./contract"
+
+const command = "bun --no-env-file --no-install bench/hybrid/conformance/run.ts"
+const limits = {
+  fullQualification: false, prerequisites: [475, 469],
+  unverified: ["portable PGlite controller", "tenant identity and settlement", "native and interactive execution",
+    "session recovery", "hosted deployment", "other #482 workflows"],
+}
+
+type Inventory = ReturnType<typeof inventory>
+function requireEntry(entries: Inventory["registrations"], id: string) {
+  const matches = entries.filter(entry => entry.id === id)
+  const [first] = matches
+  if (matches.length !== 1 || first?.workflow !== "files" || first.status !== "current") {
+    throw Error("Unmapped or disabled #482 edit registration")
+  }
+}
+
+export function coverage(source: Inventory) {
+  const row = source.workflows.find(workflow => workflow.id === "files")
+  if (row?.mode !== "scoped" || row.status !== "current" || row.candidate !== "edit") {
+    throw Error("Missing or disabled #482 files workflow")
+  }
+  for (const id of [corpus.edit, corpus.inspect]) {
+    if (!row.entries.includes(id)) throw Error("Missing #482 files binding")
+    requireEntry(source.registrations, id)
+  }
+  return {
+    registrations: [corpus.edit, corpus.inspect],
+    disabled: source.workflows.filter(item => item.status === "disabled").map(item => item.id),
+    proposed: source.workflows.filter(item => item.status === "proposed").map(item => item.id),
+    otherWorkflows: source.workflows.length - 1,
+  }
+}
+
+const commands = {
+  bun: [process.execPath, "--no-env-file", "--no-install", "bench/hybrid/conformance/bun-host.ts"],
+  worker: ["node_modules/.bin/vitest", "run", "--config", "bench/hybrid/conformance/vitest.config.ts",
+    "--maxWorkers=1", "--reporter=verbose", "--no-color", "test/portable-conformance.test.ts"],
+}
+
+async function invoke(host: Host, run: Run) {
+  let home: string | undefined
+  let peakRSSBytes: number | null = null
+  try {
+    home = mkdtempSync(join(tmpdir(), "scoped-host-"))
+    const child = Bun.spawnSync({
+      cmd: commands[host], timeout: 90_000, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe", stdin: "ignore",
+      env: { PATH: process.env.PATH, HOME: home, CONFORMANCE_RUN: JSON.stringify(run), NO_COLOR: "1",
+        WRANGLER_SEND_METRICS: "false", npm_config_offline: "true" },
+    })
+    peakRSSBytes = child.resourceUsage.maxRSS || null
+    if (!child.success) {
+      const reason = child.signalCode ? "interrupted or timed out" : "host command failed"
+      const fix = host === "worker" ? "Check local workerd installation and loopback access." : "Check Bun and SQLite storage."
+      return { host, passed: false, blocker: reason + ". " + fix, peakRSSBytes }
+    }
+    const evidence = await validate(run, host, child.stdout.toString())
+    return { host, passed: true, evidence, peakRSSBytes }
+  } catch {
+    return { host, passed: false, blocker: "Missing backend or invalid evidence. Check frozen inputs and rerun.", peakRSSBytes }
+  } finally {
+    if (home) rmSync(home, { recursive: true, force: true })
+  }
+}
+
+export async function paired() {
+  const scope = coverage(inventory())
+  const run = fresh()
+  const hosts = []
+  for (const host of ["worker", "bun"] as const) {
+    const start = performance.now()
+    const outcome = await invoke(host, run)
+    hosts.push({ ...outcome, elapsedMs: Math.ceil(performance.now() - start) })
+  }
+  return { scope, hosts, scopedPass: hosts.length === 2 && hosts.every(item => item.passed) }
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2)
+  const header = { schema: "scoped-conformance/v1", profile: "scoped-edit-pr-smoke", command, ...limits }
+  if (args.length === 1 && args[0] === "--qualify") {
+    console.log(JSON.stringify({ ...header, profile: "full", command: command + " --qualify", status: "blocked",
+      blocker: "Requires #475, #469 and full #482 coverage. The scoped edit smoke cannot qualify either host." }))
+    process.exit(1)
+  }
+  if (args.length) {
+    console.error("Usage: " + command + " [--qualify]")
+    process.exit(2)
+  }
+  try {
+    const report = await paired()
+    console.log(JSON.stringify({ ...header, ...report }))
+    if (!report.scopedPass) process.exitCode = 1
+  } catch {
+    console.log(JSON.stringify({ ...header, scopedPass: false, blocker: "Check #482 inventory and local fixture directories." }))
+    process.exitCode = 1
+  }
+}
