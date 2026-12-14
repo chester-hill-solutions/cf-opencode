@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 import { TURN_KEY_WINDOW_MS } from "../src/turn-policy"
 import { workSubmissionScope } from "../web/workspace/work-submissions"
 import { workTurnPath } from "../src/work-turn-link"
@@ -12,7 +13,7 @@ const screenshots = Bun.env.WORK_SUBMIT_SCREENSHOTS
 const origin = "https://workspace.invalid"
 const csrf = "synthetic-work-submit-csrf"
 const agent = { tenantID: "fixture", agentID: "primary", name: "Primary", role: "owner", personal: true, slack: false }
-const session = { user: { id: "user", email: "user@example.invalid" }, session: { id: "browser" },
+const session = { user: recentCreator, session: { id: "browser" },
   csrfToken: csrf, agents: [agent], binding: agent, agentScope: "initial" }
 const prompt = "Retain the receipt for this synthetic Work request."
 const date = "2026-11-24"
@@ -22,7 +23,7 @@ const emptyWork = {
   checkpointAt: null, sessionID: null, slackConnected: false, pendingApprovals: 0, turns: [],
 }
 
-type Reply = "limited" | "legacy" | "missing" | "drop" | "conflict" | "expired" | "admitting" | "unknown"
+type Reply = "index" | "unavailable" | "limited" | "legacy" | "missing" | "drop" | "conflict" | "expired" | "admitting" | "unknown"
 interface SubmitCall {
   conversation: string
   text: string
@@ -38,6 +39,7 @@ function turn(id: string, state = "completed") {
 }
 
 const refusals = new Map<Reply, { status: number; json: object }>([
+  ["index", { status: 503, json: { error: "request_index_unavailable" } }],
   ["limited", { status: 429, json: { error: "Too many requests" } }],
   ["legacy", { status: 409, json: { ok: false, error: "idempotency_conflict" } }],
   ["missing", { status: 410, json: { ok: false, error: "submission_key_missing", disposition: "missing" } }],
@@ -53,13 +55,22 @@ function submissionFixture(replies: Reply[]) {
   const denied: string[] = []
   const gate = { pauseLookup: false, release: Promise.withResolvers<void>() }
   const receipts = new Map<string, string>()
+  const admissions = new Map<string, Awaited<ReturnType<typeof admittedRequest>>>()
   const unknown = new Set<string>()
+
+  async function admit(key: string, call: SubmitCall) {
+    const id = `fixture-turn-${receipts.size + 1}`
+    receipts.set(key, id)
+    admissions.set(id, await admittedRequest(call.idempotencyKey, call.conversation, call.text))
+    return id
+  }
 
   async function submit(route: Route, conversation: string, replay: boolean) {
     const body = route.request().postDataJSON() as Omit<SubmitCall, "conversation">
     assert.equal(route.request().method(), "POST")
     counts[replay ? "lookup" : "dispatch"]++
-    calls.push({ conversation, text: body.text, idempotencyKey: body.idempotencyKey })
+    const call = { conversation, text: body.text, idempotencyKey: body.idempotencyKey }
+    calls.push(call)
     const key = JSON.stringify([conversation, body.idempotencyKey])
     const prior = receipts.get(key)
     assert.equal(replay, Boolean(prior), "Retries must use /messages/replay and new work must use /messages")
@@ -68,9 +79,9 @@ function submissionFixture(replies: Reply[]) {
     const refusal = reply ? refusals.get(reply) : undefined
     if (refusal) return route.fulfill(refusal)
 
-    const id = prior ?? `fixture-turn-${receipts.size + 1}`
-    if (!replay) receipts.set(key, id)
+    const id = prior ?? await admit(key, call)
     if (reply === "drop") return route.abort("failed")
+    if (reply === "unavailable") return route.fulfill({ status: 503, json: { error: "temporarily_unavailable" } })
     if (reply === "unknown") {
       unknown.add(id)
       return route.fulfill({
@@ -145,7 +156,7 @@ function submissionFixture(replies: Reply[]) {
     return route.fulfill({ path: resolve(publicDirectory, "." + path) })
   }
 
-  return { calls, receipts, intercept, auth, counts, denied, gate }
+  return { calls, receipts, intercept, auth, counts, denied, gate, admissions }
 }
 
 type Fixture = ReturnType<typeof submissionFixture>
@@ -246,6 +257,21 @@ async function samePanel(page: Page, fixture: Fixture) {
   assert.equal(fixture.receipts.size, 2, "An intentional identical request should receive a fresh receipt.")
 }
 
+async function recentRequests(page: Page, fixture: Fixture) {
+  await dropped(page)
+  const accepted = fixture.admissions.get("fixture-turn-1")
+  assert(accepted)
+  await verifyRecentRequests(page, {
+    agent, user: session.user, sessionID: fixture.auth.sessionID, scope: session.agentScope,
+  }, accepted, composer(page))
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  assert.equal(fixture.receipts.size, 1)
+  await action(page, "Check receipt").click()
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+  assert.equal(fixture.calls[1]?.idempotencyKey, accepted.key)
+}
+
 async function afterReload(page: Page, fixture: Fixture) {
   await dropped(page)
   const first = firstCall(fixture)
@@ -316,12 +342,41 @@ async function terminalRefusal(page: Page, fixture: Fixture, message: RegExp) {
   assert.equal(fixture.receipts.size, 2)
 }
 
-async function refusedReplacement(page: Page, fixture: Fixture) {
+async function indexRefusal(page: Page, fixture: Fixture) {
+  await submit(page, prompt)
+  await page.getByRole("alert").filter({ hasText: "Request not sent. Recent requests are unavailable." }).waitFor()
+  const first = firstCall(fixture)
+  assert.equal(await composer(page).inputValue(), prompt)
+  assert(await action(page, "Check receipt").isHidden())
+  assert(await action(page, "Send as new").isHidden())
+  assert(await page.getByText(/may already be running/i).isHidden())
+  assert(!await page.evaluate(key => JSON.stringify(sessionStorage).includes(key), first.idempotencyKey))
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  assert.equal(fixture.receipts.size, 0)
+  await action(page, "Send request").click()
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 0 })
+  assert.notEqual(fixture.calls[1]?.idempotencyKey, first.idempotencyKey)
+  assert.equal(fixture.receipts.size, 1)
+}
+
+async function ambiguousServiceError(page: Page, fixture: Fixture) {
+  await dropped(page)
+  const first = firstCall(fixture)
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
+  await action(page, "Check receipt").click()
+  await selectedTurn(page, "fixture-turn-1").waitFor()
+  assert.deepEqual(fixture.calls, [first, first])
+  assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })
+  assert.equal(fixture.receipts.size, 1)
+}
+
+async function refusedReplacement(page: Page, fixture: Fixture, reason = /new request was refused/) {
   await dropped(page)
   const first = firstCall(fixture)
   page.once("dialog", dialog => dialog.accept())
   await submit(page, "A separate synthetic request.", "Send as new")
-  await page.getByRole("alert").filter({ hasText: /new request was refused/ }).waitFor()
+  await page.getByRole("alert").filter({ hasText: reason }).waitFor()
   await action(page, "Check receipt").waitFor()
   assert.deepEqual(fixture.counts, { dispatch: 2, lookup: 0 })
   assert.notEqual(fixture.calls[1]?.idempotencyKey, first.idempotencyKey)
@@ -518,6 +573,13 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
 })
 try {
+  await scenario("503 index refusal allows an explicit fresh send", ["index"], indexRefusal)
+  await scenario("503 index refusal retains the earlier lookup", ["drop", "index"],
+    (page, fixture) => refusedReplacement(page, fixture, /New request not sent. Check the earlier request/))
+  await scenario("generic 503 keeps the original lookup", ["unavailable"], ambiguousServiceError)
+  for (const width of [1280, 375, 320]) {
+    await scenario("recent requests leave the original lookup intact at " + width, ["drop"], recentRequests, width)
+  }
   await scenario("same-panel replay and intentional identical request", ["drop"], samePanel)
   await scenario("reload, unpublished conversation, privacy and changed text", ["drop"], afterReload)
   for (const reply of ["legacy", "conflict"] as const) {

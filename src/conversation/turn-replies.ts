@@ -169,6 +169,7 @@ function cancelTarget(request: Request, pathname: string): string | undefined {
  */
 export interface TurnControl {
   nativeUsage?: UsageReader
+  recent?(): Promise<Response>
   questions(): Promise<Response>
   answer(requestID: string, body: unknown): Promise<Response>
   cancel(turnID: string): Promise<Response>
@@ -180,6 +181,7 @@ export async function passiveReadRoute(
   control: TurnControl,
 ): Promise<Response | undefined> {
   const pathname = new URL(request.url).pathname
+  if (pathname === "/recent-requests") return control.recent?.()
   const cancelID = cancelTarget(request, pathname)
   if (cancelID !== undefined) {
     return cancelID ? control.cancel(cancelID) : Response.json({ error: "invalid turn id" }, { status: 400 })

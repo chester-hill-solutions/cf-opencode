@@ -24,7 +24,7 @@ export async function messageRoute(
   request: Request,
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   recordConversation: (() => void) | undefined,
-  { replayOnly = false, browser = false }: { replayOnly?: boolean; browser?: boolean } = {},
+  { replayOnly = false, browser = false, creator }: { replayOnly?: boolean; browser?: boolean; creator?: () => string | undefined } = {},
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
@@ -35,11 +35,19 @@ export async function messageRoute(
   if (error) return Response.json({ error }, { status: 400 })
   if (!replayOnly) recordConversation?.()
   const message = messageFromBody(body, nativeCheckGrant)
+  bindCreator(message, { browser, replayOnly, creator })
   const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, {
     method: "POST",
     body: JSON.stringify(message),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })
+}
+
+function bindCreator(message: MessageRequest, { browser, replayOnly, creator }: { browser: boolean; replayOnly: boolean; creator?: () => string | undefined }) {
+  if (!browser || replayOnly) return
+  if (message.idempotencyKey && message.revision === undefined && (message.delivery ?? "queue") === "queue") {
+    message.browserCreator = creator?.()
+  }
 }
 
 function messageError(body: Record<string, unknown>, grant: ReturnType<typeof publicNativeCheckGrant>): string | undefined {

@@ -50,6 +50,8 @@ function hasPathPrefixConflict(paths: string[]): boolean {
 }
 
 export interface MessageRequest {
+  /** Set by the authenticated browser gateway only. */
+  browserCreator?: string
   /** Internal only. Issued by the branch connector after selecting a workspace. */
   branchBindingID?: string
   text: string

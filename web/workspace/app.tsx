@@ -25,6 +25,7 @@ import type { BranchReference } from "../../src/workspace-repository"
 import { pendingBranches, type BranchAttempt } from "./branch-recovery"
 import { ChatWorkspace } from "../chat/app"
 import { WorkPanel } from "./work-panel"
+import { RecentRequestsButton } from "./recent-requests"
 import { ClaimedWorkResults } from "./work-run-claimed-results"
 import { readWorkSubmissions, workSubmissionScope, type WorkSubmission } from "./work-submissions"
 
@@ -465,6 +466,7 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
   }
 
   const recoveryScope = recovery.scope
+  const selectedKey = selection?.key
   function recordSubmissions(entries: WorkSubmission[]) {
     setRecovery(current => current.scope === recoveryScope ? { ...current, entries } : current)
   }
@@ -485,10 +487,11 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
       {!bothFailed && (
         <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
+          <RecentRequestsButton recovery={recovery} conversation={selectedKey} />
           <GoalLauncher agent={agent} />
           <ObjectivePanel />
           <BranchRecovery active={Boolean(selection)} attempts={attempts} conversations={conversations} open={openConversation} />
-          <RecoverRequests entries={recovery.entries} selected={selection?.key} open={openConversation} />
+          <RecoverRequests entries={recovery.entries} selected={selectedKey} open={openConversation} />
         </div>
       )}
       <div inert={switching}>

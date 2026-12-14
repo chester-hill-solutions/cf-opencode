@@ -4,6 +4,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
+import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
@@ -221,7 +222,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI, browser, questions }: ApiAccess & { ctx: ExecutionContext },
+  { ctx, githubCI, browser, questions, creatorFor }: ApiAccess & { ctx: ExecutionContext },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -422,7 +423,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    return messageRoute(request, conversation, recordConversation, { browser })
+    return messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key) })
   }
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
     recordConversation()
@@ -469,7 +470,7 @@ async function handleApi(
   if (request.method === "DELETE" && suffix.length === 0) {
     recordConversation()
     const res = await conversation.fetch("https://conversation/delete", { method: "DELETE" })
-    if (res.ok) await settingsDo(env, "/conversations/delete", { key }).catch(() => undefined)
+    if (res.ok) return removeConversationIndexes(env, key, res)
     return res
   }
 

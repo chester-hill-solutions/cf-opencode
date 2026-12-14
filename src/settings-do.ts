@@ -1,4 +1,5 @@
 import { objectiveStore } from "./objective-store"
+import { recentIndexPrefix, recentIndexRoute, updateCandidates } from "./recent-request-index"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
@@ -62,14 +63,11 @@ import {
   type OperatorReconciliationReceipt, type OperatorReconciliationSource,
 } from "./operator-reconciliation"
 
-/** How long a GitHub OAuth state value stays usable. */
-const OAUTH_STATE_TTL_MS = 10 * 60_000
-/** How long a conversation's container lease lasts without a heartbeat. */
-const LEASE_TTL_MS = 10 * 60_000
+const OAUTH_STATE_TTL_MS = 10 * 60_000 // Lifetime of a GitHub OAuth state value.
+const LEASE_TTL_MS = 10 * 60_000 // Container lease duration without a heartbeat.
 const LEASE_PREFIX = "lease:"
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore]])
-/** Days of per-day counters, alerts and usage ledger entries to keep. */
-const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
+const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"] // Pruned by retention day.
 
 export class Settings extends DurableObject<Env> {
   async readSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string) {
@@ -90,6 +88,7 @@ export class Settings extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    if (this.ctx.id.name?.startsWith(recentIndexPrefix)) return recentIndexRoute(request, this.ctx)
     if (this.ctx.id.name?.startsWith(githubBrokerPrefix)) return githubBroker(request, this.ctx, this.env)
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
     const run = this.tail.then(() => new URL(request.url).pathname === "/credentials/use" && request.method === "POST"
@@ -100,6 +99,7 @@ export class Settings extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    if (this.ctx.id.name?.startsWith(recentIndexPrefix)) return updateCandidates(this.ctx.storage)
     if (!await providerAlarm(this.ctx.storage, this.env)) await drainSlackIntake(this.ctx.storage, this.env)
   }
 

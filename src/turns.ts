@@ -38,6 +38,8 @@ export interface TurnRecord {
   delivery: "queue" | "steer" | "interrupt"
   /** Content digest binding an idempotency key to one request. */
   digest: string
+  /** Private browser principal, scoped to this tenant and agent at first admission. */
+  browserCreator?: string
   /** Private lookup after the bounded key index rolls over. */
   replayKey?: { fingerprint: string; at: number }
   /** Structured details live separately for exact-turn reads. */
