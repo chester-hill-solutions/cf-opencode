@@ -24,13 +24,52 @@ on:
         required: false
         type: boolean
         default: false
+      dry_run_only:
+        description: Only run cf deploy --dry-run on this runner; never deploy
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  dry-run:
+    if: inputs.dry_run_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install cf
+        run: |
+          npm install --global cf@1.1.0
+          cf --version
+      - name: Install fixture build dev-server
+        run: |
+          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification
+          node -e "const p=(m)=>require('./scripts/provider-egress-qualification/node_modules/'+m+'/package.json').version; console.log('fixture cf', p('cf'), 'wrangler', p('wrangler'))"
+      - name: Install harness dependencies
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd runtime/opencode --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      - name: Generate the qualification probe bundle
+        run: bun scripts/provider-egress-qualification/build-probe.ts
+      - name: Dry-run the disposable qualification fixture
+        run: |
+          set -euo pipefail
+          cd scripts/provider-egress-qualification
+          cf deploy --dry-run 2>&1 | tee "$RUNNER_TEMP/cf-dry-run.log"
+
   native-outbound-proof:
-    if: inputs.confirm == 'run-disposable-cloudflare-container'
+    if: inputs.confirm == 'run-disposable-cloudflare-container' && !inputs.dry_run_only
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -45,12 +84,20 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: Install cf
+        run: npm install --global cf@1.1.0
+      - name: Install the fixture build dev-server
+        run: |
+          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification
+          node -e "const p=(m)=>require('./scripts/provider-egress-qualification/node_modules/'+m+'/package.json').version; console.log('fixture cf', p('cf'), 'wrangler', p('wrangler'))"
       - name: Install harness dependencies
         run: |
           bun install --frozen-lockfile
           bun install --cwd runtime/opencode --frozen-lockfile
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      - name: Generate the qualification probe bundle
+        run: bun scripts/provider-egress-qualification/build-probe.ts
 
       - name: Render disposable qualification config
         run: |
@@ -68,29 +115,33 @@ jobs:
           config["main"] = "./worker.ts"
           config["workers_dev"] = True
           config["containers"][0]["images"]["evented"]["image"] = os.environ["IMAGE"]
-          out = Path("scripts/provider-egress-qualification/wrangler.native-proof.generated.json")
+          out = Path("scripts/provider-egress-qualification/wrangler.jsonc")
           out.write_text(json.dumps(config, indent=2) + "\n")
           print("generated", out, config["name"])
           PY
-          echo "CONFIG=scripts/provider-egress-qualification/wrangler.native-proof.generated.json" >> "$GITHUB_ENV"
+          echo "CONFIG=scripts/provider-egress-qualification/wrangler.jsonc" >> "$GITHUB_ENV"
 
       - name: Deploy disposable fixture
         id: deploy
         run: |
           set -euo pipefail
-          OUT=$(npx wrangler deploy --config "$CONFIG" 2>&1)
-          echo "$OUT"
+          : "${CLOUDFLARE_ACCOUNT_ID:?account id variable is required}"
+          : "${CLOUDFLARE_API_TOKEN:?api token is required}"
+          API_TOKEN="r1-7a-native-$(openssl rand -hex 24)"
+          UPSTREAM_SECRET="R1_7A_UPSTREAM_$(openssl rand -hex 24)"
+          NAME="aboiteau-provider-egress-r1-7a-qualification"
+          printf '{"API_TOKEN":"%s","PROVIDER_PROXY_API_KEY":"%s"}\n' "$API_TOKEN" "$UPSTREAM_SECRET" > scripts/provider-egress-qualification/.native-secrets.json
+          OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
+            printf '%s\n' "$OUT"
+            exit 1
+          }
+          printf '%s\n' "$OUT"
           URL=$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | tail -1)
           test -n "$URL"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
-          printf 'API_TOKEN=%s\n' "r1-7a-native-$(openssl rand -hex 24)" >> "$GITHUB_ENV"
-          printf 'UPSTREAM_SECRET=R1_7A_UPSTREAM_%s\n' "$(openssl rand -hex 24)" >> "$GITHUB_ENV"
-
-      - name: Set synthetic fixture secrets
-        run: |
-          set -euo pipefail
-          printf '%s' "$API_TOKEN" | npx wrangler secret put API_TOKEN --config "$CONFIG"
-          printf '%s' "$UPSTREAM_SECRET" | npx wrangler secret put PROVIDER_PROXY_API_KEY --config "$CONFIG"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          printf 'API_TOKEN=%s\n' "$API_TOKEN" >> "$GITHUB_ENV"
+          printf 'UPSTREAM_SECRET=%s\n' "$UPSTREAM_SECRET" >> "$GITHUB_ENV"
 
       - name: Run prepare, verify and cleanup
         run: |
@@ -123,5 +174,5 @@ jobs:
           set +e
           curl --silent --show-error --max-time 60 -X POST "${{ steps.deploy.outputs.url }}/cleanup" \
             -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" -d '{}' >/dev/null
-          npx wrangler delete --name "$(python3 -c 'import json,os;print(json.load(open(os.environ["CONFIG"]))["name"])')" --force
-          rm -f "$CONFIG"
+          cf workers delete "${{ steps.deploy.outputs.name }}" || true
+          rm -f scripts/provider-egress-qualification/wrangler.jsonc scripts/provider-egress-qualification/.native-secrets.json
