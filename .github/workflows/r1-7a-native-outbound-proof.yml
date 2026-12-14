@@ -47,6 +47,8 @@ jobs:
           bun-version: latest
       - name: Install cf
         run: npm install --global cf@1.0.0-beta.10
+      - name: Install the fixture build dev-server
+        run: npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification wrangler@latest
       - name: Install harness dependencies
         run: |
           bun install --frozen-lockfile
