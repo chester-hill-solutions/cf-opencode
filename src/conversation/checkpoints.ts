@@ -95,21 +95,12 @@ export class ConversationCheckpoints {
       }
       return { workspace, state: stateObject, split: true }
     }
-    const objects = await this.objects()
     if (state.checkpointKey) {
       const recorded = await this.options.bucket.get(state.checkpointKey)
       if (!recorded) throw new Error(`recorded checkpoint is missing: ${state.checkpointKey}`)
       return { workspace: recorded, state: null, split: false }
     }
-    const newest = objects
-      .map((object) => object.key)
-      .filter((key) => /^\d+\.tar\.gz$/.test(key.slice(this.prefix().length)))
-      .sort()
-      .at(-1)
-    const legacy = newest
-      ? await this.options.bucket.get(newest)
-      : await this.options.bucket.get(`workspaces/${this.options.conversationID}.tar.gz`)
-    return legacy ? { workspace: legacy, state: null, split: false } : null
+    return null
   }
 
   /** Validate both portable archives without buffering their plaintext in memory. */
