@@ -18,6 +18,12 @@ Measured locally at `052fce4` with the coverage scripts in this change, 1,210 co
 | `src/conversation/checkpoints.ts` | 215 | 246 |
 | `src/conversation/runtime.ts` | 141 | 150 |
 
+## Static scan scope
+
+`check:file-size`, `check:dry` and the advisory vendor telemetry census share `productionRoots` from [`scripts/lib/quality-files.mjs`](../scripts/lib/quality-files.mjs): `src`, `web`, `runtime/opencode` and `packages/ui/src`. Root-level production modules — including `control-server.ts`, `control-lifecycle.ts`, `stow-workspace.ts` and the `workspace-*.ts` files copied into the container image — are outside those roots and therefore outside these three scans. `check:file-size` also scans `scripts`, `tests`, `test` and `bench`; the duplication and telemetry scans use only `productionRoots`.
+
+This is a known gap, not evidence that those files meet the 800-line ceiling, duplication ceilings or telemetry rules. The roots were left unchanged because adding root-level files would immediately add existing debt to the ratchets, including `control-server.ts` at 2,012 lines, and require broad baseline updates. Extending coverage should be its own change that accounts for that existing debt instead of combining it with unrelated work. The explicit Worker telemetry contract in [`scripts/lib/worker-telemetry.mjs`](../scripts/lib/worker-telemetry.mjs) still checks its named `src/` modules regardless of scan roots.
+
 ## Telemetry
 
 For a local review of new Worker telemetry or authorization gaps on commit, see [Abby — Code Review](abby.md). The hook is opt-in. Sending a review to Work requires a separate command.
