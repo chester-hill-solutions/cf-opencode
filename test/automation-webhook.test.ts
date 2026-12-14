@@ -634,7 +634,14 @@ it("rolls back all delivery batches on interrupted discard and resumes the froze
   expect((await send(issued)).status).toBe(403)
   const refused = await bindRepository()
   expect(refused.status).toBe(409)
-  expect(await refused.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
+  expect(refused.headers.get("cache-control")).toBe("no-store")
+  expect(await refused.json()).toEqual({
+    code: "WORKSPACE_DISCARD_PENDING",
+    error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+  })
+  const unbound = await workspace("repository")
+  expect(unbound.status).toBe(200)
+  expect(await unbound.json()).toEqual({ workspaceRepository: null })
   expect((await workspace("discard", "POST", body)).status).toBe(200)
   expect((await hookRecords()).size).toBe(0)
   expect((await bindRepository()).status).toBe(201)

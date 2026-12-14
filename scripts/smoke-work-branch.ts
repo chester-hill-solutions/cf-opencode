@@ -30,7 +30,7 @@ const base = (page: Page) => page.getByLabel("Base branch", { exact: true })
 const sha = (page: Page) => page.getByLabel("Starting commit (optional)", { exact: true })
 const pending = (page: Page) => page.getByText("Checkout pending", { exact: true })
 
-type Result = "saved" | "lost" | "offline" | "mismatch" | "conflict"
+type Result = "saved" | "lost" | "offline" | "mismatch" | "conflict" | "discard-pending"
 
 function asset(path: string) {
   return resolve(publicDir, "." + path + (path.endsWith("/") ? "index.html" : ""))
@@ -79,6 +79,9 @@ function fixture() {
     const selection = request.postDataJSON() as WorkspaceRepositorySelection
     requests.push({ key, selection })
     await state.hold
+    if (state.result === "discard-pending") return route.fulfill({ status: 409, json: {
+      code: "WORKSPACE_DISCARD_PENDING", error: "Fixture discard error",
+    } })
     if (state.result === "conflict") return route.fulfill({ status: 409, json: { error: "already accepted" } })
     if (state.result === "offline") return route.abort()
     const value: WorkspaceRepositoryBinding = {
@@ -380,6 +383,48 @@ async function conflict(page: Page, set: Fixture) {
   assert.equal(set.requests.length, 8)
 }
 
+async function discardPending(page: Page, set: Fixture) {
+  set.state.result = "discard-pending"
+  set.state.registered = true
+  const start = set.requests.length
+  const selection = { ...selected, workingBranch: selected.workingBranch + "-retry" }
+  await page.goto(work + "?new=1")
+  await prompt(page).fill(draft)
+  await setup(page)
+  await branch(page).fill(selection.workingBranch)
+  await sha(page).fill(pin)
+  await button(page, "Save branch").press("Enter")
+  const alert = page.getByRole("alert").filter({ hasText: "Workspace discard is pending." })
+  await alert.waitFor()
+  assert.match(await alert.innerText(), /operator.*original discard request.*this conversation/i)
+  assert(await alert.evaluate(node => node.parentElement === document.activeElement))
+  const panel = alert.locator("..")
+  const details = await panel.locator("dl").innerText()
+  for (const value of Object.values(selection)) assert(details.includes(value))
+  assert(await panel.getByRole("link").isHidden())
+  assert(await send(page).isDisabled())
+  assert(await automations(page).isHidden())
+  assert.equal(await prompt(page).inputValue(), draft)
+  assert(await page.evaluate(name => JSON.stringify(sessionStorage).includes(name), selection.workingBranch))
+  await page.keyboard.press("Tab")
+  assert(await button(page, "Retry saving branch").evaluate(node => node === document.activeElement))
+  await inspect(page, "discard-pending")
+  const attempt = set.requests[start]
+  assert(attempt && !set.rows.has(attempt.key))
+  assert.deepEqual(attempt.selection, selection)
+  assert.equal(set.requests.length, start + 1)
+
+  set.state.result = "saved"
+  await page.keyboard.press("Enter")
+  await pending(page).waitFor()
+  assert.deepEqual(set.requests.slice(start), [attempt, attempt])
+  assert(await alert.isHidden())
+  assert(await send(page).isEnabled())
+  assert.equal(await prompt(page).inputValue(), draft)
+  assert(!(await page.evaluate(name => JSON.stringify(sessionStorage).includes(name), selection.workingBranch)))
+  await inspect(page, "discard-restored")
+}
+
 async function walkthrough(browser: Browser, width: number) {
   const set = fixture()
   const page = await open(browser, set, width)
@@ -393,6 +438,7 @@ async function walkthrough(browser: Browser, width: number) {
     await recoverAcrossReload(page, set)
     await isolate(page, set)
     await conflict(page, set)
+    await discardPending(page, set)
     assert.deepEqual(set.errors, [])
     console.log("PASS Work branch setup and recovery at " + width + "px")
   } finally { await page.context().close() }

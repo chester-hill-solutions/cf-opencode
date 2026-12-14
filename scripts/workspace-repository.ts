@@ -30,6 +30,14 @@ function failure(message: string, exitCode = 1): CliResult {
   return { exitCode, stdout: "", stderr: message }
 }
 
+const DISCARD_PENDING = "WORKSPACE_DISCARD_PENDING"
+
+function bindingConflict(code?: string): CliResult {
+  return failure(code === DISCARD_PENDING
+    ? "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation."
+    : "Workspace binding conflicts with existing state or accepted work. Inspect the binding or use a new conversation.", 2)
+}
+
 function render(binding: WorkspaceRepositoryBinding | null): string {
   if (!binding) return "Workspace repository: not selected. No runtime was started."
   return [
@@ -66,9 +74,13 @@ export async function runWorkspaceRepository(args: string[], options: CliOptions
     } catch { return failure("Select requires a supported GitHub repository, base branch and distinct working branch.") }
   }
   try {
-    const response = await workspaceAPIRequest(target, "repository", { method: action === "get" ? "GET" : "PUT", ...(selection ? { body: selection } : {}), fetcher: options.fetcher, timeoutMs: options.timeoutMs })
+    const response = await workspaceAPIRequest(target, "repository", {
+      method: action === "get" ? "GET" : "PUT",
+      ...(selection ? { body: selection, conflictCode: DISCARD_PENDING } : {}),
+      fetcher: options.fetcher, timeoutMs: options.timeoutMs,
+    })
     if (response.status === 401 || response.status === 403) return failure("API authentication was refused. Check ABOITEAU_API_TOKEN and workspace access.")
-    if (response.status === 409) return failure("Workspace binding conflicts with existing state or accepted work. Inspect the binding or use a new conversation.", 2)
+    if (response.status === 409) return bindingConflict(response.conflictCode)
     if (response.status !== 200 && !(action === "select" && response.status === 201)) return failure(`Workspace repository request failed (HTTP ${response.status}).`)
     const value = response.value
     if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, "workspaceRepository")) throw new Error()

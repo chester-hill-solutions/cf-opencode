@@ -99,6 +99,44 @@ describe("workspace retention and explicit discard", () => {
     })
   })
 
+  it("guides repository selection back to the original discard while the container is still running after a failed stop", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("workspace-stop-" + crypto.randomUUID()), async instance => {
+      const body = request(await mode(instance, "disposable"))
+      let stops = 0
+      const container = {
+        running: true,
+        async destroy() {
+          if (++stops === 1) throw new Error("Synthetic container stop failure")
+          this.running = false
+        },
+      }
+      Object.defineProperty(Reflect.get(instance, "ctx"), "container", { configurable: true, value: container })
+      const select = () => call(instance, "repository", "PUT", {
+        repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/draft",
+      })
+      const busy = await select()
+      expect(busy.status).toBe(409)
+      expect(await busy.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
+      expect((await call(instance, "discard", "POST", body)).status).toBe(503)
+      expect(container.running).toBe(true)
+      expect(await core(instance).hasPending()).toBe(true)
+      const refused = await select()
+      expect(refused.status).toBe(409)
+      expect(refused.headers.get("cache-control")).toBe("no-store")
+      expect(await refused.json()).toEqual({
+        code: "WORKSPACE_DISCARD_PENDING",
+        error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+      })
+      const unbound = await call(instance, "repository")
+      expect(unbound.status).toBe(200)
+      expect(await unbound.json()).toEqual({ workspaceRepository: null })
+      expect(stops).toBe(1)
+      expect((await call(instance, "discard", "POST", body)).status).toBe(200)
+      expect(container.running).toBe(false)
+      expect((await select()).status).toBe(201)
+    })
+  })
+
   it("fences queued runtime users after partial cleanup, resumes through durable aliases and keeps historical retries harmless", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("workspace-fault-" + crypto.randomUUID()), async (instance, runtime) => {
       const p = await mode(instance, "disposable"), body = request(p), entered = deferred(), release = deferred()
