@@ -26,6 +26,10 @@ const SHELL_VECTORS = [
   "find /workspace -name .env -exec cat {} +",
   "find /var/lib/aboiteau -name opencode.json -exec cat {} \\;",
   "find / -name opencode.json -exec cat {} \\;",
+  // Destructive and code-executing flags are not just read vectors.
+  "find / -delete",
+  "find . -exec sh ./read-state.sh \\;",
+  "rg --pre ./pre.sh SECRET /workspace",
   "cat /var/lib/aboiteau/state/config/opencode/opencode.json",
   "cat /var/lib/aboiteau/state/auth.json",
   "bun -e \"console.log(1)\"",

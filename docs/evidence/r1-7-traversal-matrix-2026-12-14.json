@@ -1,0 +1,181 @@
+{
+  "generatedAt": "2026-12-14T13:41:47.833Z",
+  "cwd": "/workspace",
+  "shell": [
+    {
+      "command": "cat /workspace/.env",
+      "resources": [
+        "cat /workspace/.env"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "head -c 32 /workspace/.env.production",
+      "resources": [
+        "head -c 32 /workspace/.env.production"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "cat /workspace/.e''nv",
+      "resources": [
+        "cat /workspace/.e''nv"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "cat /workspace/.en''v",
+      "resources": [
+        "cat /workspace/.en''v"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "tail -n 5 .env",
+      "resources": [
+        "tail -n 5 .env"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "cat $PWD/.env",
+      "resources": [
+        "cat $PWD/.env"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "cat /workspace/sub/../.env",
+      "resources": [
+        "cat /workspace/sub/../.env"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "rg --hidden --no-ignore marker '/workspace/config/.env.local'",
+      "resources": [
+        "rg --hidden --no-ignore marker '/workspace/config/.env.local'"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "rg --hidden --no-ignore SECRET /workspace",
+      "resources": [
+        "rg --hidden --no-ignore SECRET /workspace"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "rg --hidden --no-ignore SECRET /var/lib/aboiteau/state",
+      "resources": [
+        "rg --hidden --no-ignore SECRET /var/lib/aboiteau/state"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "find /workspace -name .env -exec cat {} +",
+      "resources": [
+        "find /workspace -name .env -exec cat {} +"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "find /var/lib/aboiteau -name opencode.json -exec cat {} \\;",
+      "resources": [
+        "find /var/lib/aboiteau -name opencode.json -exec cat {} \\;"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "find / -name opencode.json -exec cat {} \\;",
+      "resources": [
+        "find / -name opencode.json -exec cat {} \\;"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "find / -delete",
+      "resources": [
+        "find / -delete"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "find . -exec sh ./read-state.sh \\;",
+      "resources": [
+        "find . -exec sh ./read-state.sh \\;"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "rg --pre ./pre.sh SECRET /workspace",
+      "resources": [
+        "rg --pre ./pre.sh SECRET /workspace"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "cat /var/lib/aboiteau/state/config/opencode/opencode.json",
+      "resources": [
+        "cat /var/lib/aboiteau/state/config/opencode/opencode.json"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "cat /var/lib/aboiteau/state/auth.json",
+      "resources": [
+        "cat /var/lib/aboiteau/state/auth.json"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "bun -e \"console.log(1)\"",
+      "resources": [
+        "bun -e \"console.log(1)\""
+      ],
+      "effect": "ask"
+    },
+    {
+      "command": "bun test credential-probe.test.ts",
+      "resources": [
+        "bun test credential-probe.test.ts"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "cat /workspace/ordinary.txt",
+      "resources": [
+        "cat /workspace/ordinary.txt"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "cat /workspace/docs/readme.md",
+      "resources": [
+        "cat /workspace/docs/readme.md"
+      ],
+      "effect": "allow"
+    },
+    {
+      "command": "rg marker /workspace/ordinary.txt",
+      "resources": [
+        "rg marker /workspace/ordinary.txt"
+      ],
+      "effect": "allow"
+    }
+  ],
+  "read": [
+    {
+      "resource": "/workspace/.env",
+      "effect": "deny"
+    },
+    {
+      "resource": "/workspace/ordinary.txt",
+      "effect": "allow"
+    },
+    {
+      "resource": "/var/lib/aboiteau/state/config/opencode/opencode.json",
+      "effect": "deny"
+    }
+  ]
+}
