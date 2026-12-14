@@ -3,6 +3,7 @@ import type { RecoverySchedulerEvidence } from "../recovery"
 import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
 import { CONTROL_PREFIXES } from "./control-receipts"
+import { TURN_DEADLINE_CLOCK_KEY } from "./turn-deadline-clock"
 import { TURN_ARCHIVE_PREFIXES } from "../turn-receipts"
 import { ConversationStore, type ConversationState } from "../state"
 import { LEGACY_ALARM_MIGRATION_KEY, type LegacyAlarmMigration } from "./job-state"
@@ -11,6 +12,7 @@ import { withSpan } from "../telemetry"
 
 const POLL_MS = 2000
 const CHECKPOINT_RETRY_MS = 30_000
+const RESET_CLOCK_KEYS = new Set(["containerIdle", TURN_DEADLINE_CLOCK_KEY])
 const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES, ...CONTROL_PREFIXES]
 
 type DomainOutcome = { rescheduleAt: number } | undefined
@@ -351,7 +353,7 @@ export class ConversationScheduler {
       const stored = await this.options.storage.list()
       for (const key of stored.keys()) {
         if (key === "conversationJobEpoch") continue
-        if (key === "containerIdle" || key === "state" || key === "seq" || key === "events" || key === "controlToken" ||
+        if (RESET_CLOCK_KEYS.has(key) || key === "state" || key === "seq" || key === "events" || key === "controlToken" ||
           key === "snapshot" || key === "containerImageVariant" || key === "runtimeUpgradePending" ||
           key === "runtimeUpgradeCompletion" || key === "conversationJobClaims" || key === "lifecycleJobsSealed" ||
           RESET_KEY_PREFIXES.some(prefix => key.startsWith(prefix))) {

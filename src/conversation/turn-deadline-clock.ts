@@ -1,0 +1,168 @@
+import { z } from "zod"
+import type { ConversationState, KeyValueStorage } from "../state"
+import { previewTurnDeadline, resolveTurnDeadline, type TurnDeadlinePolicy } from "../turn-deadline"
+import type { ConversationTransactionStorage } from "./mutation"
+
+// One private record per conversation. Neither state nor replay receipts carry this evidence.
+export const TURN_DEADLINE_CLOCK_KEY = "turnDeadlineClock"
+export interface DispatchDeadlinePolicy { admin: unknown; agent?: unknown; workOrder?: unknown }
+
+const count = z.number().int().nonnegative()
+const maxDateMs = 8_640_000_000_000_000
+const time = count.max(maxDateMs)
+const duration = z.number().int().positive()
+const identity = z.strictObject({
+  reservationID: z.string().min(1), reservationDate: z.string().min(1),
+  runStartedAt: time, turnID: z.string().min(1).optional(),
+})
+const counts = { openQuestions: count, openApprovals: count }
+const sampleSchema = z.strictObject({ version: duration, atMs: time, complete: z.literal(true), ...counts })
+const clockSchema = z.strictObject({
+  ...identity.shape, ...counts, schemaVersion: z.literal(1), version: count,
+  policy: z.strictObject({
+    warnAfterMs: duration.nullable(), steerAfterMs: duration.nullable(), stopAfterMs: duration, wallAfterMs: duration,
+  }),
+  previousNowMs: time, completedWaitMs: count,
+  waiting: z.strictObject({ kind: z.enum(["question", "approval"]), sinceMs: time }).optional(),
+})
+
+export type TurnDeadlineBinding = z.infer<typeof identity>
+export type TurnDeadlineSample = z.infer<typeof sampleSchema>
+export type TurnDeadlineClock = z.infer<typeof clockSchema>
+
+export function resolveDispatchDeadline(input?: DispatchDeadlinePolicy) {
+  if (input === undefined) return null
+  if (!Object.hasOwn(input, "admin") || Object.keys(input).some(key => !["admin", "agent", "workOrder"].includes(key))) {
+    throw new RangeError("Invalid dispatch deadline settings")
+  }
+  return resolveTurnDeadline(input.admin, input.agent, input.workOrder)
+}
+
+function ownsTurn(state: ConversationState, binding: TurnDeadlineBinding) {
+  if (!binding.turnID) return true
+  const turn = state.turns?.find(item => item.id === binding.turnID)
+  return turn?.reservationID === binding.reservationID && (turn.state === "running" || turn.state === "dispatched")
+}
+
+function dispatchBinding(state: ConversationState, policy: TurnDeadlinePolicy) {
+  const hold = state.budgetReservation
+  if (!hold?.dispatched || state.phase !== "admitting") throw new RangeError("Invalid deadline dispatch")
+  const binding = identity.safeParse({
+    reservationID: hold.reservationID, reservationDate: hold.date, runStartedAt: state.runStartedAt,
+    ...(state.turnID !== undefined ? { turnID: state.turnID } : {}),
+  })
+  if (!binding.success || !ownsTurn(state, binding.data) ||
+      Math.max(policy.stopAfterMs, policy.wallAfterMs) > maxDateMs - binding.data.runStartedAt) {
+    throw new RangeError("Invalid deadline dispatch")
+  }
+  return binding.data
+}
+
+/** Called only inside the dispatch transaction, after the queue head and hold have been bound. */
+export async function bindTurnDeadlineClock(tx: KeyValueStorage, state: ConversationState, policy: TurnDeadlinePolicy | null) {
+  if (!policy) {
+    if (await tx.get(TURN_DEADLINE_CLOCK_KEY) !== undefined) await tx.delete(TURN_DEADLINE_CLOCK_KEY)
+    return
+  }
+  const binding = dispatchBinding(state, policy)
+  await tx.put(TURN_DEADLINE_CLOCK_KEY, {
+    schemaVersion: 1, ...binding, policy, previousNowMs: binding.runStartedAt,
+    version: 0, completedWaitMs: 0, openQuestions: 0, openApprovals: 0,
+  } satisfies TurnDeadlineClock)
+}
+
+function waitKind(snapshot: Pick<TurnDeadlineSample, "openQuestions" | "openApprovals">) {
+  if (snapshot.openQuestions) return "question"
+  if (snapshot.openApprovals) return "approval"
+  return undefined
+}
+
+function sameBinding(binding: TurnDeadlineBinding, clock: TurnDeadlineClock) {
+  return binding.reservationID === clock.reservationID && binding.reservationDate === clock.reservationDate &&
+    binding.runStartedAt === clock.runStartedAt && binding.turnID === clock.turnID
+}
+
+function ownsClock(state: ConversationState, clock: TurnDeadlineClock, binding: TurnDeadlineBinding) {
+  return sameBinding(binding, clock) && state.budgetReservation?.date === clock.reservationDate && ownsTurn(state, clock)
+}
+
+function possibleWaitHistory(clock: TurnDeadlineClock) {
+  const { version, completedWaitMs, previousNowMs, waiting, policy } = clock
+  // A credited interval needs an open and a close. A subsequent wait needs another open.
+  const completedSamples = completedWaitMs > 0 ? 2 : 0
+  if (waiting) return version >= completedSamples + (waiting.sinceMs === previousNowMs ? 1 : 2)
+  if (version < completedSamples) return false
+  if (version !== 2 || !completedWaitMs) return true
+  // With just two samples the last one closed the only wait, at or before the wall limit.
+  const end = Math.min(previousNowMs - clock.runStartedAt, policy.wallAfterMs)
+  return end - completedWaitMs < policy.stopAfterMs
+}
+
+function validHistory(clock: TurnDeadlineClock, expired: boolean) {
+  if (clock.version === 0 && (clock.previousNowMs !== clock.runStartedAt || waitKind(clock))) return false
+  if (clock.completedWaitMs > clock.policy.wallAfterMs || !possibleWaitHistory(clock)) return false
+  return clock.waiting?.kind === (expired ? undefined : waitKind(clock))
+}
+
+async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBinding) {
+  const [state, raw] = await Promise.all([tx.get<ConversationState>("state"), tx.get(TURN_DEADLINE_CLOCK_KEY)])
+  const parsed = clockSchema.safeParse(raw)
+  if (!state || !parsed.success || !ownsClock(state, parsed.data, binding)) return undefined
+  const clock = parsed.data
+  try {
+    // Validate the persisted effective thresholds without consulting current settings or adding defaults.
+    const { stopAfterMs: maxActiveMs, wallAfterMs: maxWallMs } = clock.policy
+    const policy = resolveTurnDeadline({ enabled: true, maxActiveMs, maxWallMs }, clock.policy)
+    if (!policy) return undefined
+    clock.policy = policy
+    const preview = previewTurnDeadline(state, clock.previousNowMs, clock)
+    if (preview && validHistory(clock, preview.due === "stop")) return { state, clock }
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+  }
+  return undefined
+}
+
+export function loadTurnDeadlineClock(storage: ConversationTransactionStorage, binding: TurnDeadlineBinding) {
+  return storage.transaction(async tx => (await currentClock(tx, binding))?.clock)
+}
+
+function replay(clock: TurnDeadlineClock, sample: TurnDeadlineSample) {
+  if (sample.version === clock.version + 1) return false
+  if (sample.version === clock.version && sample.atMs === clock.previousNowMs &&
+      sample.openQuestions === clock.openQuestions && sample.openApprovals === clock.openApprovals) return true
+  throw new RangeError("Conflicting or out-of-order deadline sample")
+}
+
+function nextClock(clock: TurnDeadlineClock, sample: TurnDeadlineSample, expired: boolean): TurnDeadlineClock {
+  const { waiting, ...prior } = clock
+  const { version, atMs, openQuestions, openApprovals } = sample
+  const next = { ...prior, version, previousNowMs: atMs, openQuestions, openApprovals }
+  // The union of all open human waits is one pause, even when its representative kind changes.
+  const kind = expired ? undefined : waitKind(sample)
+  if (kind) return { ...next, waiting: { kind, sinceMs: waiting?.sinceMs ?? atMs } }
+  if (waiting) {
+    const end = Math.min(atMs, clock.runStartedAt + clock.policy.wallAfterMs)
+    next.completedWaitMs += end - waiting.sinceMs
+  }
+  return next
+}
+
+/** Only a complete, sequential sample from the same dispatch may advance the durable clock. */
+export async function advanceTurnDeadlineClock(
+  storage: ConversationTransactionStorage, binding: TurnDeadlineBinding, sample: unknown,
+) {
+  const parsed = sampleSchema.safeParse(sample)
+  if (!parsed.success) throw new RangeError("Invalid deadline sample")
+  return storage.transaction(async tx => {
+    const current = await currentClock(tx, binding)
+    if (!current) return undefined
+    const { clock, state } = current
+    if (replay(clock, parsed.data)) return clock
+    const preview = previewTurnDeadline(state, parsed.data.atMs, clock)
+    if (!preview) return undefined
+    const next = nextClock(clock, parsed.data, preview.due === "stop")
+    await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
+    return next
+  })
+}
