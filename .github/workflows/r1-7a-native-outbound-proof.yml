@@ -52,8 +52,8 @@ jobs:
           cf --version
       - name: Install fixture build dev-server
         run: |
-          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification wrangler@latest
-          node -e "console.log('wrangler', require('./scripts/provider-egress-qualification/node_modules/wrangler/package.json').version)"
+          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification
+          node -e "const p=(m)=>require('./scripts/provider-egress-qualification/node_modules/'+m+'/package.json').version; console.log('fixture cf', p('cf'), 'wrangler', p('wrangler'))"
       - name: Install harness dependencies
         run: |
           bun install --frozen-lockfile
@@ -87,7 +87,9 @@ jobs:
       - name: Install cf
         run: npm install --global cf@1.1.0
       - name: Install the fixture build dev-server
-        run: npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification wrangler@latest
+        run: |
+          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification
+          node -e "const p=(m)=>require('./scripts/provider-egress-qualification/node_modules/'+m+'/package.json').version; console.log('fixture cf', p('cf'), 'wrangler', p('wrangler'))"
       - name: Install harness dependencies
         run: |
           bun install --frozen-lockfile
