@@ -7,23 +7,23 @@ material progress, every stop, handoff, block and closeout. The roadmap
 controls priorities and gates. A checkpoint reports only the scope actually
 verified. An open item grants no permission to spend, publish or deploy.
 
-## P0 · Active now · Authorize one private coding turn in rehearsal
+## P0 · Active now · Recover the result of one private coding turn
 
-Bind one attempt to the exact saved goal, current authority and a budget
-that covers the bounded task. A lost reply must lead back to the original
-attempt. Keep uncertain charges on hold. A lookup cannot start new work.
+Bind the actual change, independent check and settlement to the original
+approved turn. Recover that result after a lost reply and restart.
+Keep uncertain charges on hold. A lookup cannot start new work.
 Only the verified creator can browse recent requests. Recheck access on
 every read, even when the client has a cached receipt.
 
 | ID | Owner | Dated checkpoint and evidence | Limits or blocker | Next action | Done when | Plan |
 | --- | --- | --- | --- | --- | --- | --- |
-| WP-01-TURN | Control Plane EM | 2026-12-14 · [#532](https://github.com/chester-hill-solutions/cf-opencode/issues/532) local on 1529654. [Private admission](scripts/repository-runtime/README.md#before-a-coding-turn-starts) binds one reviewed revision, creator, owner, permissions, grant, target and budget before Work. Eight startup probes, five [OpenCode scenarios](test/repository-runtime.spec.ts) and five [cold recovery tests](test/repository-cold-recovery.test.ts) passed. | Trusted synthetic owner and scripted inference only. No public launch, real billing or durable coding verdict. | Verify PR CI. Link the same turn to the actual effect, independent review and settlement. | A single attempt survives text and coding races, revision changes and restart. Refuse stale scope and insufficient funds. Recover the original attempt or hold for reconciliation without resending. | [P0](docs/roadmap.md#product-work-order) |
+| WP-01-TURN | Control Plane EM | 2026-12-14 · [#532](https://github.com/chester-hill-solutions/cf-opencode/issues/532) [private admission](scripts/repository-runtime/README.md#before-a-coding-turn-starts) merged via [#533](https://github.com/chester-hill-solutions/cf-opencode/pull/533) at 3d5293c. [PR CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49214324238) and [main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49216383472) passed. Optional handoff skipped. [#534](https://github.com/chester-hill-solutions/cf-opencode/issues/534) local on 3d5293c. Five [OpenCode scenarios](scripts/repository-runtime/README.md#after-a-lost-reply) and 12 [result tests](test/repository-result.test.ts) passed. Integrated 1170db6. | Trusted synthetic owner and scripted inference only. No public launch, real billing or publication. | Verify integrated CI. Keep independent acceptance and publication gated. | The verified owner recovers the original result without resubmitting. Missing, stale or conflicting evidence blocks acceptance. An unknown cost stays visible even after hold release. | [P0](docs/roadmap.md#product-work-order) |
 | WP-01-RECOVERY | Work recovery + QA EM | 2026-12-14 · [#442](https://github.com/chester-hill-solutions/cf-opencode/issues/442) closed. [#527](https://github.com/chester-hill-solutions/cf-opencode/pull/527) covered [#449](https://github.com/chester-hill-solutions/cf-opencode/issues/449). [#529](https://github.com/chester-hill-solutions/cf-opencode/pull/529) merged at 1529654, [main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49208269674) passed. 98 Bun and 127 Worker tests passed. [Recovery](test/helpers/my-recent-requests.ts) and [browser](scripts/smoke-recent-requests.ts) checks covered lost replies and revocation. Two fresh sessions read the same receipt after restart with one simulated dispatch and settlement. | At most 60 keyed browser attempts in seven days. Creator HMAC follows existing turn retention. Auth secret rotation can hide prior results. No legacy backfill. Spend is synthetic. | Apply read-only recovery to the private turn. Keep uncertain costs on hold. | Recover one effect and charge or show the unresolved hold. No silent resend or disclosure after revocation. | [P0](docs/roadmap.md#product-work-order) |
 | WP-01-SLACK | Control Plane EM | 2026-12-14 · #489 via #528 merged at 2505307 with the same tree as a0c7b9b. [PR CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49201087985) and [main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49203348385) passed including container smoke. Full local CI passed 1,644 Bun, 51 runtime and 1,344 Worker tests. After merge, 52 Worker tests, 5 register tests and four portability profiles passed locally. | No production, timeout or gate changes. | Retain coverage for synthetic reactions, settlement notices and history reads. | All three serial loopback runs passed at default timeouts without Slack egress. | [P0](docs/roadmap.md#product-work-order) |
 
-### Next · Verify the effect, settlement and independent review
+### Next · Verify who authorized, executed and reviewed the change
 
-Trace the same turn from approval to the verified change and its cost.
+Trace each decision to its actor and current authority.
 Apply [privacy controls](docs/roadmap.md#customer-held-data) from approval
 through settlement and review. Keep public coding unavailable. Existing
 [release gates](docs/roadmap.md#current-gate-ledger) remain unchanged.

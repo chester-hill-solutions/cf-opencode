@@ -1,20 +1,28 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { independentChecker } from "./repository-runtime/check"
 import { launch, type Launch } from "./repository-runtime/session"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
+let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
 async function exchange(request: Request) {
-  const command = await request.json() as { start?: Launch; reply?: string; finish?: string }
-  if (command.start && !active) {
+  const command = await request.json() as { pin?: boolean; start?: Launch; reply?: string; finish?: string }
+  if (command.pin && !active && !reviewer) {
+    reviewer = await independentChecker()
+    return reviewer.pin
+  }
+  if (command.start && !active && reviewer) {
     const run = await mkdtemp(join(scratch, "case-"))
-    active = await launch(run, command.start)
+    active = await launch(run, command.start, reviewer)
+    reviewer = undefined
     return active.next()
   }
-  if (active && command.reply) return active.reply(command.reply)
-  if (active && command.finish !== undefined) {
+  if (!active) throw new Error("Missing runtime")
+  if (command.reply) return active.reply(command.reply)
+  if (command.finish !== undefined) {
     const value = await active.finish(command.finish)
     await active.close()
     active = undefined

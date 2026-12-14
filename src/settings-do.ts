@@ -1,3 +1,4 @@
+import { resultLedgerPath, resultLedgerRoute } from "./provider-channel/repository-result-ledger"
 import { objectiveStore } from "./objective-store"
 import { recentIndexPrefix, recentIndexRoute, updateCandidates } from "./recent-request-index"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
@@ -40,8 +41,7 @@ import {
   type UsageCutoverRow,
   type UsageHoldRecord as ReservationHold,
   type UsageOpeningBalance,
-  type UsageRow,
-  type UsageSource,
+  type UsageRow, type UsageSource,
 } from "./settings-usage-ledger"
 import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
@@ -66,7 +66,7 @@ import {
 const OAUTH_STATE_TTL_MS = 10 * 60_000 // Lifetime of a GitHub OAuth state value.
 const LEASE_TTL_MS = 10 * 60_000 // Container lease duration without a heartbeat.
 const LEASE_PREFIX = "lease:"
-const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore]])
+const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore], [resultLedgerPath, resultLedgerRoute]])
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"] // Pruned by retention day.
 
 export class Settings extends DurableObject<Env> {

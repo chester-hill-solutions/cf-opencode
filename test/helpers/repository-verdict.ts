@@ -12,11 +12,11 @@ import type { ConversationStore } from "../../src/state"
 import { turnDigest } from "../../src/turns"
 
 type Spend = Awaited<ReturnType<typeof repositorySpend>>
-interface Output { workspace: string; patch: string; checker: string }
+interface Output { tree: string; workspace: string; patch: string; checker: string }
 interface Inputs { assignment: string; criteria: string }
 export interface Proof extends Output {
   completed: boolean
-  check?: Output & Inputs & { pass: boolean }
+  check?: Output & Inputs & { pass: boolean; completed: boolean; signature: string }
 }
 
 export async function approvedTask(record: ObjectiveRecord) {

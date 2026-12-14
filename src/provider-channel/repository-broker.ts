@@ -7,6 +7,7 @@ import { infer, type ModelHold } from "./model"
 import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { denied, envelopeUSD, repositoryAuthority, type RepositoryHost } from "./repository-broker-authority"
 import { beginCall, brokerState, readSession, requireHold, settleCall, stopRepositoryBroker, update, type Session } from "./repository-broker-calls"
+import { requireCheckPin } from "./repository-result-proof"
 import { activeRepositorySession } from "./repository-turn"
 import { channelModel, type ProviderInput } from "./types"
 
@@ -80,6 +81,7 @@ export async function confirmRepositoryBroker(host: RepositoryHost, configured: 
 
 async function dispatch(host: RepositoryHost, session: Session, input: ProviderInput) {
   if (!input.upstream) return refuse()
+  await requireCheckPin(host, session)
   const digest = await sha256Hex(JSON.stringify(input.upstream))
   const hold = await beginCall(host, digest, session)
   if (typeof hold === "number") return refuse(hold === 429 ? 429 : 503)

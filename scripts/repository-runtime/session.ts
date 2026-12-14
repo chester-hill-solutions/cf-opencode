@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert"
-import { capture, freezeChecker, inspectPatch, requireCoverage, type ReviewPlan } from "./check"
+import { capture, freezeChecker, type independentChecker, requireCoverage, type ReviewPlan } from "./check"
 import { join } from "node:path"
 import { startRuntime } from "../../integrations/harness/objective-execution-runtime"
 import { z } from "zod"
@@ -55,14 +55,14 @@ function transport(token: string) {
   }
 }
 
-export async function launch(scratch: string, input: Launch) {
+export async function launch(scratch: string, input: Launch, reviewer: Awaited<ReturnType<typeof independentChecker>>) {
   requireCoverage(input)
   const root = join(scratch, "checkout")
   const source = join(scratch, "source")
   const home = join(scratch, "runtime")
   assert.equal(await seed(source), pilot.expectedBaseCommit)
   await checkout(root, source, input.branch)
-  const checker = await freezeChecker()
+  assert.equal(reviewer.pin.checker, await freezeChecker(), "Checker changed before launch")
   const wire = transport(input.token)
   const run = (signal?: AbortSignal) => startRuntime({ home, root, config: wire.config, signal })
   const killed = new AbortController()
@@ -88,7 +88,7 @@ export async function launch(scratch: string, input: Launch) {
         await runtime.close()
         const cold = await run()
         const completed = await verifyLog(cold.client, input, messageID).finally(cold.close)
-        const proof = await inspectPatch(scratch, input, initial, checker)
+        const proof = await reviewer.inspect(scratch, input, initial, completed)
         return { requests: wire.count(), edits: 1, restarted: true, completed, ...proof }
       },
     }

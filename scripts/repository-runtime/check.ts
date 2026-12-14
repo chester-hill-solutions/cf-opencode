@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign } from "node:crypto"
 import { strict as assert } from "node:assert"
 import { lstat, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -97,10 +98,31 @@ export async function inspectPatch(scratch: string, plan: ReviewPlan, initial: S
     const current = await capture(join(scratch, "checkout"), plan.branch)
     const observed = digest(await readFile(patch.file))
     return {
-      workspace: current.workspace, patch: observed, checker: await freezeChecker(),
-      check: { assignment: plan.assignment, criteria, checker, workspace: initial.workspace, patch: sha, pass },
+      tree: patch.tree, workspace: current.workspace, patch: observed, checker: await freezeChecker(),
+      check: { assignment: plan.assignment, criteria, checker, tree: review.tree, workspace: initial.workspace, patch: sha, pass },
     }
   } finally {
     await rm(review.root, { recursive: true, force: true })
+  }
+}
+
+// The key never enters OpenCode or the Worker. Only the independent inspection
+// of the captured checkout can produce a signed receipt for this launch.
+export async function independentChecker() {
+  const checker = await freezeChecker()
+  const pair = generateKeyPairSync("ed25519")
+  const { x } = pair.publicKey.export({ format: "jwk" })
+  assert(x)
+  const publicKey = Buffer.from(x, "base64url").toString("hex")
+  return {
+    pin: { checker, publicKey },
+    async inspect(scratch: string, plan: ReviewPlan, initial: Snapshot, completed: boolean) {
+      const proof = await inspectPatch(scratch, plan, initial, checker)
+      assert.equal(proof.checker, checker, "Checker changed")
+      const { assignment, criteria, tree, workspace, patch, pass } = proof.check
+      const message = JSON.stringify(["repository-check-v1", assignment, criteria, checker, tree, workspace, patch, pass, completed])
+      const signature = sign(null, Buffer.from(message), pair.privateKey).toString("hex")
+      return { ...proof, check: { ...proof.check, completed, signature } }
+    },
   }
 }
