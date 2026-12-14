@@ -166,7 +166,10 @@ describe("signed Slack intake", () => {
     const persisted = deferredResponse()
     const reaction = deferredResponse()
     const namespace = { getByName: () => ({ fetch: (url: string) => url === "https://settings/slack/intake"
-      ? persisted.promise : Promise.resolve(new Response(null, { status: 204 })) }) }
+      ? persisted.promise
+      : url.includes("/agent-access/team/slack-check")
+        ? Promise.resolve(Response.json({ policy: null }))
+        : Promise.resolve(new Response(null, { status: 204 })) }) }
     const env = { SLACK_SIGNING_SECRET: SECRET, SLACK_BOT_TOKEN: "synthetic", SETTINGS: namespace,
       TENANCY: { prepare: () => ({ bind: () => ({ first: async () => ({ tenant_id: "default", agent_id: "default" }) }) }) } } as unknown as Env
     const f = workerContext()
