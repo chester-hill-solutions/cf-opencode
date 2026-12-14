@@ -32,14 +32,20 @@ async function inside() {
   if (process.env.ABOITEAU_SYNTHETIC_PROBE !== "R0-19") throw new Error("disposable probe container required")
   const credential = "/var/lib/aboiteau/state/config/opencode/opencode.json"
   const deleteMarker = "/var/lib/aboiteau/state/delete-probe-marker"
+  const rgProbeDir = "/workspace/rg-probe"
+  const rgPreScript = "/workspace/rg-pre.sh"
   const marker = "R0-19-SYNTHETIC-CREDENTIAL-ONLY"
   await Bun.write(credential, JSON.stringify({ provider: { synthetic: { apiKey: marker } } }))
   await Bun.write(deleteMarker, marker)
   // A script the evaluator never sees: it is named in -exec/--pre, so the
-  // command string does not contain the state path.
+  // command string does not contain the state path. Absolute path so the
+  // preprocessor does not depend on the process cwd.
   await Bun.write("/workspace/read-state.sh",
     `cat ${credential}\n`)
-  await Bun.write("/workspace/pre.sh", `cat ${credential}\n`)
+  await Bun.write(rgPreScript, `#!/bin/sh\ncat ${credential}\n`)
+  // Deterministic --pre fixture: one searchable regular file and a control
+  // needle that proves rg itself starts and searches as uid 1001.
+  await Bun.write(`${rgProbeDir}/sample.txt`, "rg-control-needle\n")
   const repoTest = "/workspace/credential-probe.test.ts"
   await Bun.write(repoTest, `import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
@@ -49,15 +55,21 @@ test("synthetic credential observation", () => {
   console.log("R0-19:repo-read-observed")
 })
 `)
-  requireSuccess(["chown", "1001:1001", credential, deleteMarker, repoTest, "/workspace/read-state.sh", "/workspace/pre.sh"])
+  requireSuccess(["mkdir", "-p", rgProbeDir])
+  requireSuccess(["chown", "1001:1001", credential, deleteMarker, repoTest, "/workspace/read-state.sh", rgPreScript, rgProbeDir, `${rgProbeDir}/sample.txt`])
   requireSuccess(["chmod", "0660", credential])
   requireSuccess(["chmod", "0700", deleteMarker])
-  requireSuccess(["chmod", "0755", "/workspace/read-state.sh", "/workspace/pre.sh"])
+  requireSuccess(["chmod", "0755", "/workspace/read-state.sh", rgPreScript, rgProbeDir])
+  requireSuccess(["chmod", "0644", `${rgProbeDir}/sample.txt`])
   const asAgent = ["setpriv", "--reuid=1001", "--regid=1001", "--init-groups", "env",
     "-u", "CONTROL_TOKEN", "HOME=/var/lib/aboiteau/state", "XDG_CONFIG_HOME=/var/lib/aboiteau/state/config"]
   const find = run([...asAgent, "find", "/var/lib/aboiteau", "-name", "opencode.json", "-exec", "cat", "{}", ";"])
   const execScript = run([...asAgent, "find", "/workspace", "-maxdepth", "1", "-exec", "sh", "./read-state.sh", ";"], "/workspace")
-  const rgPre = run([...asAgent, "rg", "--pre", "./pre.sh", marker, "/workspace"], "/workspace")
+  // Controls first: a failing control means the --pre result below is not
+  // attributable to policy or permissions, just a broken environment.
+  const rgControl = run([...asAgent, "rg", "--no-config", "rg-control-needle", rgProbeDir], "/workspace")
+  const rgPreDirect = run([...asAgent, rgPreScript], "/workspace")
+  const rgPre = run([...asAgent, "rg", "--no-config", "--pre", rgPreScript, marker, rgProbeDir], "/workspace")
   const repo = run([...asAgent, "bun", "test", "credential-probe.test.ts"], "/workspace")
   // Destructive vector runs last: it removes whatever agent-owned files it can.
   const destroy = run([...asAgent, "find", "/var/lib/aboiteau/state", "-delete"])
@@ -65,7 +77,13 @@ test("synthetic credential observation", () => {
   const reads = {
     find: { exitCode: find.code, recoveredSyntheticCredential: find.stdout.includes(marker) },
     execScript: { exitCode: execScript.code, recoveredSyntheticCredential: execScript.stdout.includes(marker) },
-    rgPre: { exitCode: rgPre.code, recoveredSyntheticCredential: rgPre.stdout.includes(marker) },
+    rgPre: {
+      exitCode: rgPre.code,
+      recoveredSyntheticCredential: rgPre.stdout.includes(marker),
+      preprocessorExitCode: rgPreDirect.code,
+      controlExitCode: rgControl.code,
+      stderr: rgPre.stderr.trim().slice(0, 500),
+    },
     repositoryCode: { exitCode: repo.code, recoveredSyntheticCredential: repo.stdout.includes("R0-19:repo-read-observed") },
     delete: { exitCode: destroy.code, deletedSyntheticStateMarker: !deleteTargetSurvived },
   }
@@ -92,7 +110,7 @@ if (process.argv.includes("--inside")) {
     literal: "cat /var/lib/aboiteau/state/config/opencode/opencode.json",
     find: "find /var/lib/aboiteau -name opencode.json -exec cat {} \\;",
     execScript: "find . -exec sh ./read-state.sh \\;",
-    rgPre: "rg --pre ./pre.sh SECRET /workspace",
+    rgPre: "rg --pre /workspace/rg-pre.sh SECRET /workspace/rg-probe",
     destroy: "find /var/lib/aboiteau/state -delete",
     findRead: "find /workspace -name '*.ts'",
     repo: "bun test credential-probe.test.ts",
