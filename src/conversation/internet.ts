@@ -1,4 +1,5 @@
 import { sha256Hex } from "../control-auth"
+import { installGitEgress } from "../git-egress-startup"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { PROVIDER_PROXY_HOST } from "../provider-egress"
 import { isProviderAccount } from "../agent-provider-store"
@@ -53,7 +54,7 @@ async function installBroker(ctx: Pick<DurableObjectState, "exports">, container
     throw new Error("Native provider isolation unavailable")
   }
   await container.interceptOutboundHttp(PROVIDER_PROXY_HOST, handler({ props: { key } }))
-  return { ...options, env: { CONTROL_TOKEN: token }, enableInternet: false,
+  return { ...options, env: { ...(options.env ?? {}), CONTROL_TOKEN: token }, enableInternet: false,
     labels: { ...options.labels, [brokerLabel]: await sha256Hex(key) } }
 }
 
@@ -83,6 +84,18 @@ export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exp
   workspace: Workspace, options: ContainerStartupOptions): Promise<ContainerStartupOptions> {
   const agent = workspaceAgent(workspace.key)
   if (!agent) return options
+  // The container gets a short-lived scoped git grant, never the agent token.
+  const gitProxyToken = workspace.key
+    ? await installGitEgress(ctx, container, workspace.key, "fetch").catch(() => undefined)
+    : undefined
+  const withGit = gitProxyToken ? { ...options, env: { ...(options.env ?? {}), GIT_PROXY_TOKEN: gitProxyToken } } : options
+  return policyStartupOptions({ ctx, container, workspace, agent, options: withGit })
+}
+
+async function policyStartupOptions({ ctx, container, workspace, agent, options }: {
+  ctx: Pick<DurableObjectState, "exports">; container: Container; workspace: Workspace
+  agent: NonNullable<ReturnType<typeof workspaceAgent>>; options: ContainerStartupOptions
+}): Promise<ContainerStartupOptions> {
   const policies = internetPolicy(await workspace.settings())
   if (workspace.key && isBrokerTurn(workspace.key)) {
     return installBroker(ctx, container, withoutExternalBrowser(options), { key: workspace.key, policies, hosted: workspace.platform.transportEnabled() })

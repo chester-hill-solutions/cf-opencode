@@ -509,7 +509,19 @@ export function cloneArgs(repo: string, branch = workspaceBranch): string[] {
 
 /** GitHub-only credential injection for a clone of `repo`. */
 function cloneEnvironmentFor(repo: string): Record<string, string> {
-  return githubToken && /^https:\/\/github\.com\//.test(repo) ? cloneEnvironment(githubToken) : {}
+  if (!/^https:\/\/github\.com\//.test(repo)) return {}
+  const proxyToken = process.env.GIT_PROXY_TOKEN
+  if (proxyToken) {
+    const encoded = Buffer.from(`x-access-token:${proxyToken}`).toString("base64")
+    return {
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "url.http://git.aboiteau/.insteadOf",
+      GIT_CONFIG_VALUE_0: "https://github.com/",
+      GIT_CONFIG_KEY_1: "http.http://git.aboiteau/.extraheader",
+      GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${encoded}`,
+    }
+  }
+  return githubToken ? cloneEnvironment(githubToken) : {}
 }
 
 /**
