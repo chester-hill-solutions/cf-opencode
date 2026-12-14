@@ -143,6 +143,32 @@ jobs:
           printf 'API_TOKEN=%s\n' "$API_TOKEN" >> "$GITHUB_ENV"
           printf 'UPSTREAM_SECRET=%s\n' "$UPSTREAM_SECRET" >> "$GITHUB_ENV"
 
+      - name: Wait for disposable worker route
+        run: |
+          set -euo pipefail
+          URL="${{ steps.deploy.outputs.url }}"
+          BODY="$RUNNER_TEMP/r1-7a-native-ready.json"
+          for attempt in $(seq 1 45); do
+            CODE=$(curl --silent --show-error --max-time 10 -o "$BODY" -w '%{http_code}' "$URL/" || true)
+            if [ "$CODE" = "401" ] && grep -q '"error":"unauthorized"' "$BODY"; then
+              echo "worker route ready after $attempt attempt(s)"
+              exit 0
+            fi
+            if [ "$CODE" = "404" ] && grep -q 'error code: 1042' "$BODY"; then
+              sleep 2
+              continue
+            fi
+            if [ "$CODE" = "000" ]; then
+              sleep 2
+              continue
+            fi
+            echo "unexpected readiness response (HTTP $CODE):" >&2
+            cat "$BODY" >&2 || true
+            exit 1
+          done
+          echo "worker workers.dev route did not become ready within 90s" >&2
+          exit 1
+
       - name: Run prepare, verify and cleanup
         run: |
           set -euo pipefail
@@ -152,8 +178,7 @@ jobs:
             curl --fail-with-body --silent --show-error --max-time 180 \
               -X POST "$URL/$stage" \
               -H "authorization: Bearer $API_TOKEN" \
-              -H "content-type: application/json" \
-              -d '{}' | tee "r1-7a-native-$stage.json"
+              --data '' | tee "r1-7a-native-$stage.json"
             echo
           done
           cp r1-7a-native-verify.json "$RUNNER_TEMP/r1-7a-native-verify.json"
@@ -173,6 +198,6 @@ jobs:
         run: |
           set +e
           curl --silent --show-error --max-time 60 -X POST "${{ steps.deploy.outputs.url }}/cleanup" \
-            -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" -d '{}' >/dev/null
-          cf workers delete "${{ steps.deploy.outputs.name }}" || true
+            -H "authorization: Bearer $API_TOKEN" --data '' >/dev/null
+          cf workers delete "${{ steps.deploy.outputs.name }}" --force || true
           rm -f scripts/provider-egress-qualification/wrangler.jsonc scripts/provider-egress-qualification/.native-secrets.json
