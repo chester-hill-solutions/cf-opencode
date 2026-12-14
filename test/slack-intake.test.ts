@@ -8,7 +8,7 @@ import { drainSlackIntake } from "../src/slack-intake"
 import { clearAlarm } from "./helpers/alarms"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
-import { DEFAULT_AGENT } from "../src/vault"
+
 import { conversationKey } from "../src/tenancy"
 
 const SECRET = "slack-intake-test-secret"
@@ -17,7 +17,8 @@ const EVENT_TS = "1710000000.000001"
 const mention = { type: "app_mention", channel: CHANNEL, ts: EVENT_TS, user: "UOPERATOR", text: "Synthetic intake request" }
 const API = { authorization: "Bearer test-token" }
 
-await seedTenantBinding(bindings, { teamID: "TINTAKE", channelID: CHANNEL })
+const INTAKE_AGENT = { tenantID: "slackintake", agentID: "slackintake" }
+await seedTenantBinding(bindings, { teamID: "TINTAKE", channelID: CHANNEL, agent: INTAKE_AGENT })
 
 function signedEvent(event: Record<string, unknown> = mention, secret = SECRET, eventID = "Ev-synthetic-intake") {
   return signedSlackEvent(event, { secret, eventID, teamID: "TINTAKE", origin: "https://intake.test" })
@@ -210,7 +211,7 @@ describe("signed Slack intake", () => {
   })
 
   it("rehydrates a transient dispatch failure and admits one turn despite Slack redelivery", async () => {
-    const key = conversationKey(DEFAULT_AGENT, CHANNEL + ":" + EVENT_TS)
+    const key = conversationKey(INTAKE_AGENT, CHANNEL + ":" + EVENT_TS)
     const eventID = "Ev-retry"
     await readyBusyConversation(key, 503)
     expect(await sendToWorker(mention, eventID)).toBe(200)
