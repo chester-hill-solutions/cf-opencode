@@ -53,6 +53,8 @@ export interface WorkspacePublishDeps {
   reviewChecks?(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewCheck[]>
   evidenceFetcher?: typeof fetch
   token(): Promise<string | undefined>
+  /** Install a push-scope git interceptor and return its scoped gpx_ grant. */
+  preparePush?(): Promise<string | undefined>
   now(): number
 }
 
@@ -352,7 +354,8 @@ async function finishStale(storage: PublicationStorage, history: Entry[], intent
 
 async function pushAndFinish(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {
   await record(deps.storage, history, { ...intent, stage: "attempting" })
-  const result = await controlPush(deps, intent.input.revision, token)
+  const pushToken = deps.preparePush ? await deps.preparePush().catch(() => undefined) : undefined
+  const result = await controlPush(deps, intent.input.revision, pushToken ?? token)
   if (result === "stale") return finishStale(deps.storage, history, intent, intent.stage === "attempting" ? "possible" : undefined)
   if ((result === "unsupported" || result === "restore-unavailable") && intent.stage === "prepared") {
     await record(deps.storage, history, intent)
