@@ -473,7 +473,7 @@ describe("split checkpoints", () => {
     expect(legacy).toEqual([{ part: "workspace", body: new TextDecoder().decode(WORKSPACE) }])
   })
 
-  it("keeps unrecorded split names out of legacy restore and recognizes old legacy keys", async () => {
+  it("ignores unrecorded names and pre-manifest numeric or fixed-key archives", async () => {
     const unknownStub = env.CONVERSATION.getByName("C1:unrecorded-split-name")
     const unknownFake = fakeContainer()
     const unknown = await runInDurableObject(unknownStub, async (instance, state) => {
@@ -498,7 +498,7 @@ describe("split checkpoints", () => {
         await completeTurn(instance, state.storage, "hello")
         return fake.restores.map(({ part }) => part)
       })
-      expect(restored).toEqual(["workspace"])
+      expect(restored).toEqual([])
     }
   })
 
