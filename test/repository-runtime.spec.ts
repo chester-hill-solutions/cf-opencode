@@ -5,6 +5,7 @@ import migration from "../migrations/0002_auth_identity.sql?raw"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { boot, budget, db, grant, prepareTenant, secret } from "./helpers/repository-runtime"
 import { reviewPlan, verdict, type Proof } from "./helpers/repository-verdict"
+import { admitRepository } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
@@ -115,7 +116,7 @@ async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
     if (step === 3) {
       const proof = await exchange<Proof>({ finish: text })
       expect(proof).toMatchObject({ requests: 3, edits: 1, restarted: true, check: { pass: true } })
-      return { token, body: wire.body, proof }
+      return { token, body: wire.body, proof, approval: ready.approval }
     } else wire = await exchange<Wire>({ reply: text })
   }
   throw new Error("Missing result")
@@ -169,6 +170,11 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
       const result = verdict(plan, spend, replay.proof)
       if (mode === "complete") {
         expect(result).toBe("verified-local")
+        expect(await admitRepository(host, replay.approval)).toMatchObject({
+          created: false, turnID: granted.current.turnID, sessionID: replay.approval.sessionID,
+        })
+        expect((await store.get()).turns).toHaveLength(1)
+        expect(await repositorySpend(host)).toEqual(spend)
         await rejectInvalidEvidence({ host, store, granted }, spend, replay.proof)
       } else expect(result).toBe(mode === "unknown" ? "unsettled" : "interrupted")
       if (mode === "unknown") {

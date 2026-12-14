@@ -3,7 +3,9 @@ import { env, runInDurableObject } from "cloudflare:test"
 import type { AgentRef } from "../../src/tenancy"
 import { agentSettingsName } from "../../src/vault"
 import { ConversationStore } from "../../src/state"
-import { newTurn } from "../../src/turns"
+import { admitRepository, reviewRepository } from "../../src/provider-channel/repository-admission"
+import { saveRepositoryGoal } from "./repository-objective"
+import { approvedTask } from "./repository-verdict"
 import { ACCOUNTING_POLICY_ID } from "../../src/accounting-policy"
 import { AgentProviderStore } from "../../src/agent-provider-store"
 import { branchScope } from "../../src/branch-grant"
@@ -32,7 +34,8 @@ async function authority(actor: AgentRef) {
     actor, subjectID: owner.hash, policyRevision: "one", objectiveID: resource.runID, budgetUSD: 1,
     expiresAt, revoked: false, audience: "repository-broker",
   }
-  const intent = { objectiveID: grant.objectiveID, audience: grant.audience, slot: target.slot, taskID: "task", digest: "d".repeat(64) }
+  const goal = await saveRepositoryGoal(actor, owner, resource.runID, grant.budgetUSD)
+  const intent = { objectiveID: grant.objectiveID, audience: grant.audience, slot: target.slot, taskID: "task", digest: await approvedTask(goal.record) }
   const current: RepositoryTurn = {
     authorization: new Request("https://fixture.invalid", { headers: { authorization: "Bearer " + token } }),
     snapshot: {
@@ -44,13 +47,13 @@ async function authority(actor: AgentRef) {
     repository: { ...target.selection, bindingID: crypto.randomUUID(), status: "bound", schemaVersion: 1, baseCommit: resource.expectedBaseCommit },
     key: target.key, turnID: "turn_synthetic",
   }
-  return { current, bearer, token }
+  return { current, bearer, token, goal, owner }
 }
 
 export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
   const actor = { tenantID, agentID }
   const settings = env.SETTINGS.getByName(agentSettingsName(actor))
-  const { current, bearer, token } = await authority(actor)
+  const { current, bearer, token, goal, owner } = await authority(actor)
   const stub = () => env.CONVERSATION.getByName(current.key)
   const storage: RepositoryHost["storage"] = {
     get: <T>(key: string) => runInDurableObject(stub(), (_instance, ctx) => ctx.storage.get<T>(key)),
@@ -70,12 +73,8 @@ export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
     const { repository, baseBranch, workingBranch, expectedBaseCommit, bindingID } = current.repository
     await work.selectWorkspaceRepository({ repository, baseBranch, workingBranch, expectedBaseCommit }, bindingID)
     expect(await work.acknowledgeWorkspaceRepository(current.repository)).toBe(true)
-    const turn = newTurn({ delivery: "queue", state: "running", digest: current.intent.digest })
-    const sessionID = "ses_synthetic"
-    await work.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true })
-    await work.patch({ phase: "running", sessionID })
   })
-  const body = JSON.stringify({ model, workspaceRepo: current.repository.repository, dailyBudgetUSD: 0.3 })
+  const body = JSON.stringify({ model, workspaceRepo: current.repository.repository, dailyBudgetUSD: 1 })
   expect((await settings.fetch("https://settings/put", { method: "POST", body })).ok).toBe(true)
   const labels: Record<string, string> = {}
   const container = { running: false, inspect: async () => ({ image, labels }), interceptOutboundHttp: vi.fn(async () => {}) }
@@ -88,7 +87,12 @@ export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
     fetch: async request => repositoryBrokerRequest(host, new Request(request)),
     connect() { throw new Error("unexpected socket") },
   }
-  const prepare = (pin = image) => prepareRepositoryBroker(host, pin, intercept)
+  const review = { sessionID: "ses_synthetic", userID: owner.userID, expectedRevision: goal.record.current.revision }
+  const admit = async () => admitRepository(host, await reviewRepository(host, review))
+  const prepare = async (pin = image) => {
+    await admit()
+    return prepareRepositoryBroker(host, pin, intercept)
+  }
   const start = async () => {
     const { startup, configure } = await prepare()
     Object.assign(labels, startup.labels)
@@ -104,5 +108,5 @@ export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
     }))
     return { startup, configure, confirm, call }
   }
-  return { host, stub, container, current, labels, save, prepare, start, token, intercept }
+  return { host, stub, container, current, labels, save, prepare, start, token, intercept, goal, owner, review, admit }
 }

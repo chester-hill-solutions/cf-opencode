@@ -52,7 +52,7 @@ async function settings({ env, agent }: ObjectiveContext) {
 }
 
 export async function eligibility(ctx: ObjectiveContext, value: StoredObjective) {
-  if (value.link) return "already_started" as const
+  if (value.link || value.repositoryStarted) return "already_started" as const
   if (!ctx.owner) return "owner_required" as const
   if (!enabledModes(ctx.env).model) return "disabled" as const
   const current = await settings(ctx)

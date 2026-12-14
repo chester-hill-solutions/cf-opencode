@@ -9,7 +9,6 @@ import { readSession } from "../../src/provider-channel/repository-broker-calls"
 import type { repositorySpend } from "../../src/provider-channel/repository-spend"
 import { activeRepositorySession } from "../../src/provider-channel/repository-turn"
 import type { ConversationStore } from "../../src/state"
-import type { AgentRef } from "../../src/tenancy"
 import { turnDigest } from "../../src/turns"
 
 type Spend = Awaited<ReturnType<typeof repositorySpend>>
@@ -18,13 +17,6 @@ interface Inputs { assignment: string; criteria: string }
 export interface Proof extends Output {
   completed: boolean
   check?: Output & Inputs & { pass: boolean }
-}
-
-export function fixtureRecord(actor: AgentRef, objectiveID: string): ObjectiveRecord {
-  return {
-    schemaVersion: 1, ...actor, objectiveID, history: [],
-    current: { revision: 1, workOrder: orders.contract, recordedAt: Date.now(), spendCeilingUSD: 0.798, unresolvedDecisions: [] },
-  }
 }
 
 export async function approvedTask(record: ObjectiveRecord) {

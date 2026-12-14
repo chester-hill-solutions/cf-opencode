@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { admission, objectiveAdmission, objectiveBinding, issue as error } from "./objective-admission"
+import { repositoryAction, repositoryBinding, storeRepositoryApproval } from "./objective-repository"
 import type { HarnessSettings } from "./settings"
 import {
   objectiveID, objectiveRevision, objectiveRevisionLimit, objectiveWrite,
@@ -12,18 +13,19 @@ const conflict = () => error(409, "Objective changed. Reload and compare your ed
 const address = z.strictObject({
   objectiveID, tenantID: z.string(), agentID: z.string(), subject: z.string().regex(/^[a-f0-9]{64}$/),
 })
-const internal = address.extend({ writerHash: objectiveBinding.shape.ownerHash.optional(), write: objectiveWrite.optional(), action: admission.optional() })
+const internal = address.extend({ writerHash: objectiveBinding.shape.ownerHash.optional(), write: objectiveWrite.optional(), action: admission.optional(), repositoryAction: repositoryAction.optional() })
 type Input = z.infer<typeof internal>
 type Address = z.infer<typeof address>
 
 const head = address.extend({
+  creatorHash: objectiveBinding.shape.ownerHash.optional(), repository: repositoryBinding.optional(),
   link: objectiveBinding.optional(), schemaVersion: z.literal(1), revision: z.int().positive().max(objectiveRevisionLimit),
 })
 const maxObjectives = 128
 
 function readRecord(rows: Map<string, unknown>, key: string, owner: Address) {
   if (rows.size === 0) return null
-  const { schemaVersion, revision, link, ...identity } = head.parse(rows.get(key))
+  const { schemaVersion, revision, link, creatorHash, repository, ...identity } = head.parse(rows.get(key))
   if (JSON.stringify(identity) !== JSON.stringify(owner) || rows.size !== revision + 1) throw new Error("objective scope or revision mismatch")
   const versions = Array.from({ length: revision }, (_, index) => {
     const item = objectiveRevision.parse(rows.get(key + (index + 1)))
@@ -33,7 +35,7 @@ function readRecord(rows: Map<string, unknown>, key: string, owner: Address) {
   const current = versions.pop()
   if (!current) throw new Error("objective history missing")
   const { tenantID, agentID, objectiveID } = owner
-  return { record: { schemaVersion, objectiveID, tenantID, agentID, current, history: versions }, link: link ?? null }
+  return { creatorHash, repository, record: { schemaVersion, objectiveID, tenantID, agentID, current, history: versions }, link: link ?? null }
 }
 
 function unchanged(current: ObjectiveRevision, write: ObjectiveWrite) {
@@ -60,6 +62,16 @@ function reconcile(record: ObjectiveRecord | null, write: ObjectiveWrite) {
   return undefined
 }
 
+function revisionAuthority(saved: ReturnType<typeof readRecord>, writerHash?: string) {
+  const creatorHash = saved ? saved.creatorHash : writerHash
+  const repository = saved?.repository?.claimed ? saved.repository : undefined
+  return { creatorHash, repository, link: saved?.link ?? null }
+}
+
+function committedOwner(saved: ReturnType<typeof readRecord>) {
+  return saved?.link?.ownerHash ?? saved?.repository?.approval.ownerHash
+}
+
 // One append and head in the same transaction. Nothing here can create an
 // execution, spend reservation, decision answer, or durable delegation.
 async function change(txn: DurableObjectTransaction, key: string, owner: Address, input: Input) {
@@ -67,10 +79,11 @@ async function change(txn: DurableObjectTransaction, key: string, owner: Address
   const saved = readRecord(rows, key, owner)
   const { write, writerHash } = input
   if (!write) return saved ?? error(404, "Objective not found.")
-  if (saved?.link && saved.link.ownerHash !== writerHash) return error(403, "Workspace owner changed.")
+  const identity = committedOwner(saved)
+  if (identity && identity !== writerHash) return error(403, "Workspace owner changed.")
   const known = resolveEdit(saved, write)
   if (known) return known
-  return append({ txn, key, owner }, saved, write)
+  return append({ txn, key, owner }, saved, write, writerHash)
 }
 
 function resolveEdit(saved: ReturnType<typeof readRecord>, write: ObjectiveWrite) {
@@ -80,17 +93,17 @@ function resolveEdit(saved: ReturnType<typeof readRecord>, write: ObjectiveWrite
 }
 
 async function append({ txn, key, owner }: { txn: DurableObjectTransaction; key: string; owner: Address },
-  saved: ReturnType<typeof readRecord>, write: ObjectiveWrite) {
+  saved: ReturnType<typeof readRecord>, write: ObjectiveWrite, writerHash?: string) {
   const record = saved?.record ?? null
   const { schemaVersion, expectedRevision, ...intent } = write
   if (!record && !await reserveRecord(txn, owner)) return error(409, "This workspace account has reached its objective limit.")
   const revision = expectedRevision + 1
   const current = { ...intent, revision, recordedAt: Date.now() }
-  const link = saved?.link ?? null
-  await txn.put({ [key]: { schemaVersion, ...owner, revision, link: link ?? undefined }, [key + revision]: current })
+  const { link, creatorHash, repository } = revisionAuthority(saved, writerHash)
+  await txn.put({ [key]: { schemaVersion, ...owner, revision, creatorHash, repository, link: link ?? undefined }, [key + revision]: current })
   const { tenantID, agentID, objectiveID } = owner
   const history = record ? [...record.history, record.current] : []
-  return { record: { schemaVersion, objectiveID, tenantID, agentID, current, history }, link, created: !record }
+  return { creatorHash, repository, record: { schemaVersion, objectiveID, tenantID, agentID, current, history }, link, created: !record }
 }
 
 export async function objectiveStore(request: Request, ctx: DurableObjectState, settings: HarnessSettings) {
@@ -104,11 +117,12 @@ export async function objectiveStore(request: Request, ctx: DurableObjectState, 
 }
 
 async function apply(txn: DurableObjectTransaction, input: Input, settings: HarnessSettings) {
-  const { write, action, writerHash: _writer, ...owner } = input
-  if (write && action) return error(400, "Save and authorize separately.")
+  const { write, action, writerHash: _writer, repositoryAction, ...owner } = input
+  if ([write, action, repositoryAction].filter(Boolean).length > 1) return error(400, "Save and authorize separately.")
   const key = `objective-record:v1:${owner.subject}:${owner.objectiveID}:`
   const value = await change(txn, key, owner, input)
   if (value instanceof Response) return value
+  if (repositoryAction) return storeRepositoryApproval({ txn, key, ...value, settings }, repositoryAction)
   const status = "created" in value && value.created ? 201 : 200
-  return objectiveAdmission({ txn, key, ...value, settings }, action, status)
+  return objectiveAdmission({ txn, key, ...value, settings, repositoryStarted: value.repository?.claimed }, action, status)
 }

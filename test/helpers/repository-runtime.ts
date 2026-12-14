@@ -8,13 +8,14 @@ import { agentSettingsName } from "../../src/vault"
 import { ConversationStore } from "../../src/state"
 import { ConversationDeliveryControls } from "../../src/conversation/delivery-controls"
 import { cancelTurn } from "../../src/conversation/turn-replies"
-import { newTurn, turnDigest } from "../../src/turns"
+import { admitRepository, reviewRepository } from "../../src/provider-channel/repository-admission"
 import { ownerIdentity } from "../../src/workspace-owner-identity"
 import { confirmRepositoryBroker, prepareRepositoryBroker, repositoryBrokerRequest } from "../../src/provider-channel/repository-broker"
 import type { RepositoryHost, RepositoryTurn } from "../../src/provider-channel/repository-broker-authority"
 import { channelModel } from "../../src/provider-channel/types"
-import { approvedTask, fixtureRecord } from "./repository-verdict"
-import { orders, pilot } from "../../integrations/harness/objective-spec"
+import { saveRepositoryGoal } from "./repository-objective"
+import { approvedTask } from "./repository-verdict"
+import { pilot } from "../../integrations/harness/objective-spec"
 
 export const db = env.TENANCY as D1Database
 const actor = { tenantID: "runtime", agentID: "bound" }
@@ -49,7 +50,7 @@ export async function grant() {
   const bearer = { ...resource, ...actor, tokenSHA256: await sha256Hex(token), expiresAt: new Date(expiresAt).toISOString() }
   const target = (await branchScope(bearer)).branches[0]
   if (!target) throw new Error("Missing checkout")
-  const record = fixtureRecord(actor, runID)
+  const { record } = await saveRepositoryGoal(actor, owner, runID, 0.798)
   const intent = { objectiveID: runID, audience: "repository-broker", taskID: "edit", slot: target.slot, digest: await approvedTask(record) }
   const approved = { objectiveID: runID, actor, subjectID: owner.hash, operations: ["dispatch"] as ["dispatch"], audience: intent.audience,
     policyRevision: "one", expiresAt, budgetUSD: record.current.spendCeilingUSD, revoked: false }
@@ -68,7 +69,7 @@ export async function grant() {
     env: { ...env, TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
       PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
   })
-  return { host, current, container, labels, record }
+  return { host, current, container, labels, record, userID: owner.userID }
 }
 
 export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: DurableObjectStorage) {
@@ -79,10 +80,10 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
   await store.selectWorkspaceRepository({ repository, baseBranch, workingBranch, expectedBaseCommit }, bindingID)
   expect(await store.acknowledgeWorkspaceRepository(current.repository)).toBe(true)
   const sessionID = "ses_" + crypto.randomUUID().replaceAll("-", "")
-  const digest = await turnDigest({ delivery: "queue", text: orders.contract.goal, workOrder: orders.contract })
-  const turn = newTurn({ delivery: "queue", digest, state: "running" })
-  await store.beginTurn({ ...turn, id: current.turnID, sessionID }, { active: true, workOrder: orders.contract })
-  await store.patch({ phase: "running", sessionID })
+  const approval = await reviewRepository(host, { sessionID, userID: granted.userID, expectedRevision: granted.record.current.revision })
+  const admitted = await admitRepository(host, approval)
+  expect(admitted).toMatchObject({ created: true, turnID: current.turnID, sessionID })
+  expect(await store.getTurn(admitted.turnID)).toMatchObject({ state: "running", sessionID })
   const intercept: Fetcher = {
     fetch: request => repositoryBrokerRequest(host, new Request(request)),
     connect() { throw new Error("Unexpected socket") },
@@ -107,5 +108,5 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
     expect(reply.status).toBe(202)
     expect(await reply.json()).toMatchObject({ cancellation: { requested: true, settled: false, observedStop: false } })
   }
-  return { host, token: configure.brokerToken, current, sessionID, cancel, store, record: granted.record }
+  return { host, token: configure.brokerToken, current, sessionID, cancel, store, record: granted.record, approval }
 }

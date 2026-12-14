@@ -25,7 +25,7 @@ export const objectiveBinding = pin.extend({
 export const admission = z.union([z.strictObject({ confirmTurn: pin.shape.turnID }), claim, z.strictObject({ review: objectiveReview, ownerHash: hash })])
 export type ObjectiveBinding = z.infer<typeof objectiveBinding>
 type Action = z.infer<typeof admission>
-export type StoredObjective = { record: ObjectiveRecord; link: ObjectiveBinding | null; created?: boolean }
+export type StoredObjective = { record: ObjectiveRecord; link: ObjectiveBinding | null; created?: boolean; repositoryStarted?: boolean }
 
 export function objectiveHold(turnID: string, date: string): ModelHold {
   return { reservationID: turnID, conversationID: "provider-" + turnID, date }
@@ -42,7 +42,7 @@ export function dispatchBlock(record: ObjectiveRecord, settings: HarnessSettings
 
 const output = (value: StoredObjective, status = 200) => Response.json(value, { status })
 
-function budgetPort(txn: DurableObjectTransaction): SettingsReservationTransaction {
+export function budgetPort(txn: DurableObjectTransaction): SettingsReservationTransaction {
   return {
     get: key => txn.get(key), put: (key, value) => txn.put(key, value),
     list: options => txn.list(options), delete: async key => { await txn.delete(key) },
@@ -50,7 +50,7 @@ function budgetPort(txn: DurableObjectTransaction): SettingsReservationTransacti
 }
 
 type Scope = {
-  txn: DurableObjectTransaction; key: string; record: ObjectiveRecord; settings: HarnessSettings; link: ObjectiveBinding | null
+  txn: DurableObjectTransaction; key: string; record: ObjectiveRecord; settings: HarnessSettings; link: ObjectiveBinding | null; repositoryStarted?: boolean
 }
 
 async function save(txn: DurableObjectTransaction, key: string, link: ObjectiveBinding) {
@@ -90,6 +90,7 @@ async function review(txn: DurableObjectTransaction, key: string, value: StoredO
  * commitment. The revision fence, admission and Settings hold commit together. */
 export async function objectiveAdmission(scope: Scope, action?: Action, status = 200) {
   const { txn, key, record, link } = scope
+  if (scope.repositoryStarted) return action ? stale() : output({ record, link, repositoryStarted: true }, status)
   if (!action) return output({ record, link }, status)
   if ("confirmTurn" in action) return confirm(scope, action.confirmTurn)
   if ("review" in action) {
