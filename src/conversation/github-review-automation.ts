@@ -3,7 +3,7 @@ import type { Env } from "../env"
 import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
 import { readCredential } from "../credential-read"
-import { GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
+import { DEFAULT_AGENT, GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
 import { modelCredential } from "../provider-channel/keys"
 import { parseConversationKey } from "../tenancy"
 import { readGitHubReviewRepository } from "../github-review-source"
@@ -72,8 +72,8 @@ export class GitHubReviewAutomation {
 
   /** Per-agent provider credential from the vault; no deployment-wide fallback. */
   private async providerCredential(): Promise<string | undefined> {
-    const agent = parseConversationKey(this.options.key())
-    return agent ? (await modelCredential(this.options.env, agent))?.key : undefined
+    const agent = parseConversationKey(this.options.key()) ?? DEFAULT_AGENT
+    return (await modelCredential(this.options.env, agent))?.key
   }
 
   private settings() { return conversationSettings(this.options.env, this.options.key()) }

@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { ConversationJobKind, ConversationJobPayload } from "../src/conversation/jobs"
+import { AgentProviderStore } from "../src/agent-provider-store"
+import { DEFAULT_AGENT, agentSettingsName } from "../src/vault"
 
 const origin = "https://harness.test"
 const ownerHeaders = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -153,6 +155,14 @@ async function eventLog(key: string) {
   return runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, runtime) =>
     await runtime.storage.get<Array<{ event: { type?: string; text?: string } }>>("events") ?? [])
 }
+
+beforeEach(async () => {
+  const store = new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT)), DEFAULT_AGENT, env.VAULT_MASTER_KEY)
+  await store.save(await store.load(), "openai", {
+    id: "cred_github_review", integrationID: "openai", active: true, label: "Review provider",
+    value: { type: "key", key: "sk-fixture-review-provider" },
+  })
+})
 
 afterEach(() => vi.restoreAllMocks())
 
