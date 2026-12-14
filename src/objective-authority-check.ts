@@ -10,7 +10,7 @@ import { agentSettingsName } from "./vault"
 import { ownerIdentity } from "./workspace-owner-identity"
 
 type AuthorityEnv = Pick<Env,
-  "TENANCY" | "TENANCY_MODE" | "API_TOKEN" | "MCP_TOKEN" | "BRANCH_MCP_GRANTS" | "WORKSPACE_PINNED_STARTS" | "SETTINGS">
+  "TENANCY" | "API_TOKEN" | "MCP_TOKEN" | "BRANCH_MCP_GRANTS" | "WORKSPACE_PINNED_STARTS" | "SETTINGS">
 export type ObjectiveSnapshot = Pick<ObjectiveAuthorityInput, "policyRevision" | "parent" | "grant" | "budget">
 type LoadSnapshot = (query: { actor: AgentRef; subjectID: string; intent: ObjectiveIntent }) => Promise<ObjectiveSnapshot | undefined>
 

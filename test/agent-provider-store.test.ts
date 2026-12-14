@@ -36,7 +36,7 @@ describe("scoped provider custody", () => {
     expect(await store.load()).toEqual(renewed)
     const mixed = new AgentProviderStore(stub, { ...agent, agentID: "another" }, env.VAULT_MASTER_KEY)
     await expect(mixed.load()).rejects.toThrow()
-    const global = env.SETTINGS.getByName("global")
+    const global = env.SETTINGS.getByName("tenant:default:agent:default")
     expect((await global.fetch("https://settings/agent-providers")).status).toBe(403)
   })
 

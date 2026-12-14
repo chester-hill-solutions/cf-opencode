@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { newTurn } from "../src/turns"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function post(path: string, body: unknown): Promise<Response> {
   return settings().fetch(`https://settings${path}`, {

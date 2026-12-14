@@ -80,7 +80,7 @@ it("publishes once from a signed authorized Slack command without admitting a tu
   const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
   const github = mockWorkspacePublication({ ...selection, token })
   const ports = await runInDurableObject(conversation, (instance, state) => prepare(instance, state, github.remote))
-  const savedToken = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+  const savedToken = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
     method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
   })
   expect(savedToken.status).toBe(200)

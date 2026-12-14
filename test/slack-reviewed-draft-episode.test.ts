@@ -225,7 +225,7 @@ async function setup() {
 
     await attach(instance)
   })
-  const saved = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+  const saved = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
     method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
   })
   expect(saved.status).toBe(200)

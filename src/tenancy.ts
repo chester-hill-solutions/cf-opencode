@@ -46,7 +46,8 @@ export function changedRows(result: unknown): number {
 
 const TENANT_PREFIX = "tenant:"
 const AGENT_SEGMENT = ":agent:"
-export const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"
+/** Account seed for the default agent, including the pre-tenant onboarding conversation. */
+export const DEFAULT_ACCOUNT_STATE_KEY = "tenants/default/agents/default/account/state.tar.gz"
 
 /** Tenant/agent ids are used in DO names and R2 keys; keep them boring. */
 export function validTenantID(value: string | undefined): value is string {
@@ -91,40 +92,19 @@ export function parseConversationKey(key: string | undefined): AgentRef | undefi
   return validAgentRef(agent) ? agent : undefined
 }
 
-/**
- * Account seed (provider credentials) for an agent.
- *
- * A namespaced conversation never falls back to the legacy global seed: that
- * would let a newly bound agent inherit another tenant's credentials.
- */
-export function accountStateKey(agent: AgentRef | undefined): string {
-  return agent && validAgentRef(agent)
-    ? `tenants/${agent.tenantID}/agents/${agent.agentID}/account/state.tar.gz`
-    : LEGACY_ACCOUNT_STATE_KEY
+/** Account seed (provider credentials) for an agent; never a global seed. */
+export function accountStateKey(agent: AgentRef): string {
+  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
+  return `tenants/${agent.tenantID}/agents/${agent.agentID}/account/state.tar.gz`
 }
 
 /** The subset of the Worker environment the resolver needs. */
 export interface TenancyEnv {
   TENANCY?: TenancyDatabase
-  /** Explicit migration switch: "legacy" keeps unbound channels on legacy keys. */
-  TENANCY_MODE?: string
-}
-
-export type TenancyMode = "legacy" | "strict"
-
-/**
- * Presence of D1 means strict tenancy. The explicit "legacy" value is the
- * bounded backfill window: an operator setting, never an error fallback, and it
- * only affects channels with no binding. A D1 failure still fails closed.
- */
-export function tenancyMode(env: TenancyEnv): TenancyMode {
-  const { TENANCY_MODE = env.TENANCY ? "strict" : "legacy" } = env
-  return TENANCY_MODE === "legacy" ? "legacy" : "strict"
 }
 
 /** Explicit outcome of resolving one Slack channel; callers must handle each. */
 export type TenancyResolution =
-  | { state: "legacy" }
   | { state: "resolved"; agent: AgentRef }
   | { state: "unbound" }
   | { state: "invalid"; reason: string }
@@ -140,9 +120,7 @@ export async function resolveChannelAgent(
   teamId: string | undefined,
   channelId: string | undefined,
 ): Promise<TenancyResolution> {
-  if (!env.TENANCY) return tenancyMode(env) === "strict"
-    ? { state: "unavailable", cause: new Error("TENANCY binding is missing in strict mode") }
-    : { state: "legacy" }
+  if (!env.TENANCY) return { state: "unavailable", cause: new Error("TENANCY binding is missing") }
   if (!teamId || !channelId) return { state: "unbound" }
   try {
     const row = await env.TENANCY.prepare(
@@ -229,8 +207,7 @@ export function selectAgents(agents: Iterable<AgentRef>): AgentSelection {
  * list: "no agents" would silently turn the alert fan-out off.
  */
 export async function enumerateAgents(env: TenancyEnv): Promise<AgentSelection> {
-  if (!env.TENANCY && tenancyMode(env) === "strict") throw new Error("TENANCY binding is missing in strict mode")
-  if (!env.TENANCY) return { agents: [], rejected: 0 }
+  if (!env.TENANCY) throw new Error("TENANCY binding is missing")
   const { results } = await env.TENANCY.prepare(
     "SELECT id, tenant_id FROM agents ORDER BY created_at, id",
   ).bind().all<{ id: string; tenant_id: string }>()

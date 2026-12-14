@@ -8,7 +8,7 @@ import { env, runInDurableObject } from "cloudflare:test"
  * writes, so the object must serialize its read-modify-write routes.
  */
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 function put(body: unknown): Promise<Response> {
   return settings().fetch("https://settings/put", {

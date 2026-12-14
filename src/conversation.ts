@@ -55,7 +55,7 @@ import { staleAction } from "./lifecycle"
 import { recoveryRequest } from "./recovery"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
-import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
+import { DEFAULT_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
@@ -101,7 +101,7 @@ const CHECKPOINT_RETRY_MS = 30_000
 const ONBOARDING_KEY = "onboarding"
 
 /** R2 key holding the account's OpenCode state (config + provider credentials). */
-export const ACCOUNT_STATE_KEY = LEGACY_ACCOUNT_STATE_KEY
+export const ACCOUNT_STATE_KEY = DEFAULT_ACCOUNT_STATE_KEY
 
 export type { BudgetReservationResult } from "./conversation/budget-reservations"
 

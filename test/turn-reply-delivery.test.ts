@@ -84,7 +84,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
   } })
   await Reflect.get(instance, "controlPlane").token()
   runtimeCache(instance).markVerified(instance.transport(4000), accountingPolicyStart.opencodeGeneration, true)
-  const reservationID = crypto.randomUUID(), central = env.SETTINGS.getByName("global")
+  const reservationID = crypto.randomUUID(), central = env.SETTINGS.getByName("tenant:default:agent:default")
   const reserve = await central.fetch("https://settings/usage/reserve", { method: "POST", body: JSON.stringify({ conversationID: runtime.id.toString(), reservationID, costUSD: 0.1 }) })
   expect(reserve.status).toBe(200)
   const { date } = await reserve.json() as { date: string }
@@ -132,8 +132,8 @@ function refuseFirstRelease(instance: Conversation) {
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => runtime.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => runtime.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }) })
 })
 
 describe("final Slack response acknowledgement", () => {
@@ -373,7 +373,7 @@ describe("final Slack response acknowledgement", () => {
       const afterFailure = await f.store.get()
       expect(f.attempts()).toBe(1)
       expect(afterFailure.budgetReservation).toBeUndefined()
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { costUSD: number; reservedUSD: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { costUSD: number; reservedUSD: number }
       expect(usage.costUSD).toBeCloseTo(0.01)
       expect(usage.reservedUSD).toBe(0)
       // The independent job owns delivery after the old budget fence is gone.

@@ -71,7 +71,7 @@ describe("conversation reset", () => {
   })
 
   it("rejects reset and delete without changing an unresolved reservation", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, state) => { await state.storage.deleteAll() })
     await settings.fetch("https://settings/put", {
       method: "POST",
@@ -139,7 +139,7 @@ describe("conversation reset", () => {
   })
 
   it.each(["reset", "delete"] as const)("serializes %s cleanup against a new admission", async (action) => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, state) => { await state.storage.deleteAll() })
     await settings.fetch("https://settings/put", {
       method: "POST",

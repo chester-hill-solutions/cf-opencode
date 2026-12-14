@@ -147,8 +147,8 @@ function installRuntime(instance: Conversation, options: Options = {}) {
 }
 
 async function clearSettings(): Promise<void> {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }),
@@ -159,7 +159,7 @@ async function setup(key: string, options: Options = {}) {
   const stub = env.CONVERSATION.getByName(key)
   const runtime = await runInDurableObject(stub, async (instance, state) => {
     await state.storage.deleteAll()
-    const settingsResponse = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const settingsResponse = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
     const settings = await settingsResponse.json() as { version: number }
     await state.storage.put("state", {
       sessionID: SESSION,
@@ -314,7 +314,7 @@ describe("operator-controlled evented runtime upgrade", () => {
     const key = "C1:runtime-upgrade-permission-race"
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, storage) => {
       await storage.storage.deleteAll()
-      const settingsResponse = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+      const settingsResponse = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
       const settings = await settingsResponse.json() as { version: number }
       await storage.storage.put("state", {
         sessionID: SESSION, phase: "idle", settingsVersion: settings.version,

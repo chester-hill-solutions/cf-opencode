@@ -96,7 +96,7 @@ function loseFirstCommittedUsageAck(instance: object, evidence: { reports: numbe
 
 it("keeps long-turn activity, approval, queue and settlement distinct across reconnect", async () => {
   const originalNow = Date.now
-  const globalSettings = env.SETTINGS.getByName("global")
+  const globalSettings = env.SETTINGS.getByName("tenant:default:agent:default")
   const originalSettings = await (await globalSettings.fetch("https://settings/get")).json() as { streaming?: boolean }
   await globalSettings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
   let conversation = env.CONVERSATION.getByName(key)
@@ -379,7 +379,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     }, { timeout: 5_000 })
     expect(usageReceipt.reports).toBe(1)
     expect(usageReceipt.committedReceipt).toMatchObject({ ok: true })
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const conversationID = await runInDurableObject(conversation, async (_instance, state) => state.id.toString())
     const reservationID = await runInDurableObject(conversation, async (_instance, state) =>
       (await new ConversationStore(state.storage).get()).budgetReservation?.reservationID)

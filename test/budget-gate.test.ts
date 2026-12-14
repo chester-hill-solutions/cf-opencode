@@ -48,7 +48,7 @@ function fakeContainer() {
   return { transport, counters }
 }
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function spendOverBudget(): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => {

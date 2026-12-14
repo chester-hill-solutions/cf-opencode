@@ -78,7 +78,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe("passive workspace preflight", () => {
   it("uses API authentication/key validation and allows only GET without registering conversations", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const before = await (await settings.fetch("https://settings/conversations")).json()
     const url = "https://harness.test/api/conversations/preflight-passive/workspace/preflight"
     expect((await SELF.fetch(url)).status).toBe(401)
@@ -126,7 +126,7 @@ describe("passive workspace preflight", () => {
         "content-type": "application/json", "x-preflight-version": "1",
       } }))
     })
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const before = await (await settings.fetch("https://settings/conversations")).json()
     const response = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/preflight`, { headers: API })
     expect(response.status).toBe(422)

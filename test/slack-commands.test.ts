@@ -268,7 +268,7 @@ describe("Slack commands in the Conversation DO", () => {
   })
 
   it("uses the global model for an existing session unless a conversation override is set", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, runtime) => runtime.storage.deleteAll())
     const configured = await settings.fetch("https://settings/put", {
       method: "POST", body: JSON.stringify({ model: "p/chat-b" }),

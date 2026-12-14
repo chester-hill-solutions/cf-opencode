@@ -147,14 +147,14 @@ async function sendImage(stub: ReturnType<typeof env.CONVERSATION.getByName>, op
 describe("Slack image routing", () => {
   beforeEach(async () => {
     vi.unstubAllGlobals()
-    await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => runtime.storage.deleteAll())
+    await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => runtime.storage.deleteAll())
   })
 
   async function setDefaultModel(model: string) {
-    const response = await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+    const response = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...(await (await env.SETTINGS.getByName("global").fetch("https://settings/get")).json() as object), model }),
+      body: JSON.stringify({ ...(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")).json() as object), model }),
     })
     expect(response.ok).toBe(true)
   }

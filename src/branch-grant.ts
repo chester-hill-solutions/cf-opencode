@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { constantTimeEqual, sha256Hex } from "./control-auth"
-import { agentBelongsToTenant, conversationKey, tenancyMode, validTenantID, type TenancyEnv } from "./tenancy"
+import { agentBelongsToTenant, conversationKey, validTenantID, type TenancyEnv } from "./tenancy"
 import { parseWorkspaceRepositorySelection, validBaseCommit } from "./workspace-repository"
 
 export const branchSlot = z.string().regex(/^[a-z][a-z0-9-]{0,27}$/)
@@ -68,7 +68,7 @@ export async function resolveBranchScope(request: Request, env: GrantEnv): Promi
   try {
     const grant = await authorize(request, env, env.BRANCH_MCP_GRANTS)
     if (!grant) return new Response(null, { status: 401 })
-    if (!env.TENANCY || tenancyMode(env) !== "strict") return new Response(null, { status: 503 })
+    if (!env.TENANCY) return new Response(null, { status: 503 })
     if (!await agentBelongsToTenant(env.TENANCY, grant)) return new Response(null, { status: 403 })
     return await branchScope(grant)
   } catch {

@@ -153,7 +153,7 @@ function interceptSettings(instance: object, intercept: (url: URL) => Response |
 
 describe("turn settlement", () => {
   it("keeps a length step held through foreground compaction and continuation", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const originalSettings = await (await settings.fetch("https://settings/get")).json() as { streaming?: boolean }
     await settings.fetch("https://settings/put", {
       method: "POST",
@@ -255,7 +255,7 @@ describe("turn settlement", () => {
 
   it("settles once, even if a late alarm arrives", async () => {
     const stub = env.CONVERSATION.getByName("C1:settle-once")
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const conversationID = await runInDurableObject(stub, async (_instance, state) => state.id.toString())
     await runInDurableObject(settings, async (_instance, state) => {
       await state.storage.deleteAll()
@@ -297,7 +297,7 @@ describe("turn settlement", () => {
   })
 
   it("records usage at settle when streaming is off", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => {
       await storage.storage.deleteAll()
     })
@@ -351,7 +351,7 @@ describe("turn settlement", () => {
   })
 
   it("records a shadow memory decision after settlement and keeps the turn unaffected", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => {
       await storage.storage.deleteAll()
     })
@@ -422,7 +422,7 @@ describe("turn settlement", () => {
   }, 12000)
 
   it("keeps the hold and settling state when the terminal usage report is rejected", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => {
       await storage.storage.deleteAll()
     })
@@ -477,7 +477,7 @@ describe("turn settlement", () => {
   })
 
   it("retries a failed release after the actual report is acknowledged", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => {
       await storage.storage.deleteAll()
     })
@@ -546,7 +546,7 @@ describe("turn settlement", () => {
   })
 
   it("retains the hold when a current-day assistant has no readable cost", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => {
       await storage.storage.deleteAll()
     })
@@ -583,7 +583,7 @@ describe("turn settlement", () => {
   })
 
   it("reports an idle provider error but retains the hold without assistant usage", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
     await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
 
@@ -615,7 +615,7 @@ describe("turn settlement", () => {
   })
 
   it("does not use a prior-turn assistant cost as terminal usage proof", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
     await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
 
@@ -649,7 +649,7 @@ describe("turn settlement", () => {
   })
 
   it("reports a completed turn while its usage acknowledgment is missing", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
     await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
 
@@ -738,7 +738,7 @@ describe("turn settlement", () => {
   })
 
   it("marks an exhausted settlement as needing an operator after the stall ceiling", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
     await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
 

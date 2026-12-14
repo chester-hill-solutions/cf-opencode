@@ -5,7 +5,7 @@ import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function resetSettings(): Promise<number> {
   await runInDurableObject(settings(), async (_instance, runtime) => runtime.storage.deleteAll())

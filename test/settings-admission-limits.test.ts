@@ -138,7 +138,7 @@ describe("effective agent admission limits", () => {
     const view = await agent.read()
     expect(view.policyBounds).toMatchObject(limits)
     expect((await agent.save(view, 1, 2)).status).toBe(400)
-    const global = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const global = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
     expect(await global.json()).not.toHaveProperty("policyBounds")
   })
 

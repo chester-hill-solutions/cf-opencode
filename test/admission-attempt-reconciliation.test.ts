@@ -4,7 +4,7 @@ import { ConversationAdmissions } from "../src/conversation/admissions"
 import { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
 import { ConversationStore, type BudgetReservation } from "../src/state"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const runID = "11111111-1111-4111-8111-111111111111"
 
 async function clearSettings(): Promise<void> {

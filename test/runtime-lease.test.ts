@@ -13,7 +13,7 @@ function settingsPort(overrides: {
   beforeFetch?: (url: URL) => Promise<void>
   afterFetch?: (url: URL, response: Response) => Promise<Response>
 } = {}) {
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   return {
     async fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> {
       const request = input instanceof Request ? input : new Request(input, init)
@@ -49,7 +49,7 @@ function makeLease(
 }
 
 async function centralLease(id: string): Promise<number | undefined> {
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   return runInDurableObject(settings, async (_instance, runtime) =>
     runtime.storage.get<number>(`lease:${id}`),
   )

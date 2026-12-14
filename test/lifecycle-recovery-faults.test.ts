@@ -5,7 +5,7 @@ import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const stub = (key: string) => env.CONVERSATION.getByName(`C1:${key}`)
 
 function queueTransport(prompts: { count: number }) {

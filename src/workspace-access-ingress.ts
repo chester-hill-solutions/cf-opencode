@@ -6,7 +6,7 @@ import type { Env } from "./env"
 import { readBoundedResponseBytes } from "./http-json"
 import { logEvent } from "./log"
 import { slackAccess } from "./slack-access"
-import { agentKeyPrefix, parseConversationKey, resolveChannelAgent, tenancyMode } from "./tenancy"
+import { agentKeyPrefix, parseConversationKey, resolveChannelAgent } from "./tenancy"
 import { conversationStub, KEY_PATTERN, safeDecode } from "./worker-routes"
 import { privateSlackReply } from "./workspace-access-slack"
 
@@ -50,7 +50,7 @@ function signedActor(payload: SlackInteractionPayload) {
  * pre-tenancy projection, and a namespaced key never matches an unbound channel.
  */
 export async function channelOwnsConversation(
-  env: Pick<Env, "TENANCY" | "TENANCY_MODE">,
+  env: Pick<Env, "TENANCY">,
   team: string | undefined,
   channel: string | undefined,
   key: string | undefined,
@@ -61,9 +61,6 @@ export async function channelOwnsConversation(
     case "resolved":
       return Boolean(owner && agentKeyPrefix(owner) === agentKeyPrefix(resolution.agent))
     case "unbound":
-      return tenancyMode(env) === "legacy" && !owner
-    case "legacy":
-      return !owner
     case "invalid":
     case "unavailable":
       return false

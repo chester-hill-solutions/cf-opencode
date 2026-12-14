@@ -85,7 +85,7 @@ function fakeContainer() {
 }
 
 async function clearSettings() {
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   await settings.fetch("https://settings/put", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -329,7 +329,7 @@ describe("workspace automation durable admission", () => {
         expect(work.turns).toHaveLength(1)
         expect(work.turns[0]?.id).toBe(saved.runs[0]?.turnID)
       })
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
       expect(fake.counters.prompts).toBe(1)
       expect(fake.counters.bodies[0]).toMatchObject({ metadata: { aboiteau: { v: 1, source: "automation", branch: false, timeoutMinutes: 30 } } })
       expect(usage.reservedUSD).toBe(0.1)
@@ -352,7 +352,7 @@ describe("workspace automation durable admission", () => {
         instance.transport = fake.transport
         await driveConversationJobs(instance, runtime.storage, ["automation:run"])
       })
-      const budget = await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+      const budget = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0.01 }),
       })
@@ -369,7 +369,7 @@ describe("workspace automation durable admission", () => {
         expect(receipt.runs[0]).toMatchObject({ status: "blocked", reason: "budget_denied" })
         expect((await runtime.storage.get<{ queue?: unknown[] }>("state"))?.queue ?? []).toEqual([])
       })
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
       expect(fake.counters.prompts).toBe(0)
       expect(usage.reservedUSD ?? 0).toBe(0)
     } finally {

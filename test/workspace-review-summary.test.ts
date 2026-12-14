@@ -119,7 +119,7 @@ async function fixture(key: string) {
   return { ...seeded, get graph() { return seeded.getGraph() }, createReceipt }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
+beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll()) })
 afterEach(() => vi.restoreAllMocks())
 
 function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {

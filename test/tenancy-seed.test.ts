@@ -89,7 +89,7 @@ describe("tenancy account seeds", () => {
     await env.CHECKPOINTS.delete(agentSeed)
     // A decoy at the old key proves the agent reads the namespaced seed.
     await env.CHECKPOINTS.put(legacySeed, "legacy-decoy")
-    await env.SETTINGS.getByName("global").fetch("https://settings/onboarding", {
+    await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/onboarding", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ opencodeConnectedAt: Date.now() }),
     })

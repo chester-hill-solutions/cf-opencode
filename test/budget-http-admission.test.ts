@@ -48,7 +48,7 @@ function fakeContainer(promptFailure = false, contextMessages: unknown[] = []) {
   return { transport, counters }
 }
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function runLegacyBootstrap(instance: { fetch(request: Request): Promise<Response>; alarm(): Promise<void> }, storage: DurableObjectStorage) {
   await (await instance.fetch(new Request("https://conversation/health"))).text()

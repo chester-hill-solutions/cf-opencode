@@ -123,7 +123,7 @@ function reportFor(f: Awaited<ReturnType<typeof fixture>>) {
   return parseWorkspaceOfflineSetupReport(report)
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
+beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll()) })
 
 describe("host-only offline setup receipt intake", () => {
   it("retains exact setup evidence idempotently without creating check execution or global ownership", async () => {
@@ -193,7 +193,7 @@ describe("host-only offline setup receipt intake", () => {
     expect(retained.alarm).toBe(beforeAlarm)
     expect(retained.paths.some(path => String(path).startsWith("workspaceCheckExecution:"))).toBe(false)
     expect(f.runtimeCalls).toEqual(["/workspace/checks/snapshot", "/workspace/checks/head", "/workspace/checks/head"])
-    const globalOwner = await env.SETTINGS.getByName("global").fetch("https://settings/check-collector-owner")
+    const globalOwner = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/check-collector-owner")
     expect(await globalOwner.json()).toMatchObject({ owner: null })
   })
 

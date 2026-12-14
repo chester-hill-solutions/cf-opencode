@@ -6,7 +6,7 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 
 const API = { authorization: "Bearer test-token" }
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function clearSettings(): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => state.storage.deleteAll())

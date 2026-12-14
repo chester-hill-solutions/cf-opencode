@@ -16,7 +16,7 @@ const service = (instance: Conversation) => Reflect.get(instance, "providerRepai
 async function fixture(instance: Conversation, state: DurableObjectState) {
   Reflect.set(Reflect.get(instance, "env"), "SLACK_CANARY_CHANNEL", CHANNEL)
   const store = new ConversationStore(state.storage)
-  const settings = await (await env.SETTINGS.getByName("global").fetch("https://settings/get")).json() as { version: number }
+  const settings = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")).json() as { version: number }
   await store.patch({ phase: "idle", sessionID: "ses_history", lastReply: "retained history", settingsVersion: settings.version })
   let credentials: CredentialEntry[] = [credential(oldID, oldKey), { ...credential("cred_custom_other", "FAKE_CUSTOM"), integrationID: "other" }]
   let history = ["retained-user", "retained-assistant-error"]
@@ -95,8 +95,8 @@ async function preview(instance: Conversation) {
 }
 const apply = (instance: Conversation, body: unknown) => instance.fetch(new Request("https://conversation/providers/repair", { method: "POST", body: JSON.stringify(body) }))
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
 
 describe("scoped provider credential repair", () => {

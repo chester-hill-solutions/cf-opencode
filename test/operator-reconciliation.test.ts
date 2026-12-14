@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { operatorQuiescenceDigest, type OperatorReconciliationProposal } from "../src/operator-reconciliation"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const today = () => new Date().toISOString().slice(0, 10)
 
 async function post(path: string, body: unknown): Promise<Response> {

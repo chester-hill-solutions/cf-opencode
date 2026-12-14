@@ -15,7 +15,7 @@ type UsageLedgerClientPort = {
 }
 
 async function todayUsage(): Promise<{ costUSD: number; input: number; output: number }> {
-  const response = await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")
+  const response = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")
   return (await response.json()) as { costUSD: number; input: number; output: number }
 }
 
@@ -141,7 +141,7 @@ describe("durable usage ledger", () => {
   })
 
   it("replays step and auxiliary actuals once and proves the terminal step", async () => {
-    await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => {
+    await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => {
       await state.storage.deleteAll()
     })
 
@@ -406,7 +406,7 @@ describe("durable usage ledger", () => {
         withClient: UsageLedgerClientPort["withClient"]
         usage: { recordContext(messages: unknown[]): Promise<void>; refresh(sessionID: string): Promise<void> }
       }
-      const seed = await env.SETTINGS.getByName("global").fetch("https://settings/usage", {
+      const seed = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage", {
         method: "POST",
         body: JSON.stringify({
           conversationID: target.ctx.id.toString(),
@@ -610,7 +610,7 @@ describe("durable usage ledger", () => {
       expect(await state.storage.get("usageCursor")).toBeUndefined()
     })
 
-    const dateRows = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => ({
+    const dateRows = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => ({
       yesterday: await state.storage.get<{ costUSD: number; input: number; output: number }>(
         `usage:${yesterday}:${first.conversationID}`,
       ),

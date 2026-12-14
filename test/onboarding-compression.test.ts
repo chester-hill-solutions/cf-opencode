@@ -8,7 +8,7 @@ const BASE = "https://harness.test"
 const API = { authorization: "Bearer test-token" }
 
 async function resetOnboarding(): Promise<void> {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => {
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => {
     await runtime.storage.deleteAll()
   })
   await env.CHECKPOINTS.delete(ACCOUNT_STATE_KEY)

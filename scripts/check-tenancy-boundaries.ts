@@ -115,12 +115,6 @@ const BOUNDARY_RULES: BoundaryRule[] = [
     requirement: "settingsVaultWorkspace(this.ctx.id.name)",
     summary: "A Settings DO scopes its vault by its own identity, never another DO or WORKSPACE_ID.",
   },
-  {
-    id: "account-state-literal",
-    legacy: "legacyAccountSeed",
-    pattern: /account\/state\.tar\.gz/g,
-    summary: "The legacy account seed path lives in tenancy.ts only.",
-  },
 ]
 
 /** Sanctioned legacy sites. Every entry names why the fallback is still correct. */
@@ -163,38 +157,6 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "legacy credential namespace for un-namespaced conversations" },
       { file: "src/conversation/workspace-access.ts", line: 'return `workspace-access/${agent ? agentVaultWorkspace(agent) : workspaceID(this.options.env)}`',
         reason: "legacy vault namespace for un-namespaced conversations" },
-    ],
-  },
-  {
-    legacy: "legacyModeBranch",
-    description: "The explicit TENANCY_MODE=legacy migration branches, never an error fallback.",
-    sites: [
-      { file: "src/slack-intake.ts", line: 'return tenancyMode(env) === "legacy" && !namespaced ? "allowed" : "denied"',
-        reason: "dispatch re-check keeps the documented backfill window" },
-      { file: "src/slack-ingress.ts", line: 'if (tenancyMode(env) === "legacy") {',
-        reason: "unbound channels stay on legacy keys only in the explicit backfill window" },
-      { file: "src/workspace-access-ingress.ts", line: 'return tenancyMode(env) === "legacy" && !owner',
-        reason: "workspace links keep the pre-tenancy projection only in the explicit window" },
-      { file: "src/vault.ts", line: 'if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME',
-        reason: "the explicit backfill window keeps un-namespaced conversations on the global DO" },
-    ],
-  },
-  {
-    legacy: "tenancyMode",
-    description: "The single read of TENANCY_MODE.",
-    sites: [
-      { file: "src/tenancy.ts", line: 'return TENANCY_MODE === "legacy" ? "legacy" : "strict"',
-        reason: "tenancyMode() is the one place the raw setting is interpreted" },
-    ],
-  },
-  {
-    legacy: "legacyAccountSeed",
-    description: "The legacy account seed path is defined once, in tenancy.ts.",
-    sites: [
-      { file: "src/tenancy.ts", line: 'export const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"',
-        reason: "the legacy key constant itself" },
-      { file: "src/tenancy.ts", line: '? `tenants/${agent.tenantID}/agents/${agent.agentID}/account/state.tar.gz`',
-        reason: "the agent-scoped key shares the archive suffix" },
     ],
   },
 ]

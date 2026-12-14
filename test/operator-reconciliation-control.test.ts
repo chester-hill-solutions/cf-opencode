@@ -5,7 +5,7 @@ import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
 const API = { authorization: "Bearer test-token" }
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const sessionID = "ses_operator_control"
 
 function json(value: unknown, status = 200): Response {
