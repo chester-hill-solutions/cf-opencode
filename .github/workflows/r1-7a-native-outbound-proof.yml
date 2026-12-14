@@ -55,6 +55,8 @@ jobs:
           bun install --cwd runtime/opencode --frozen-lockfile
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      - name: Generate the qualification probe bundle
+        run: bun scripts/provider-egress-qualification/build-probe.ts
 
       - name: Render disposable qualification config
         run: |
