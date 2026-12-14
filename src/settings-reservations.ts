@@ -158,7 +158,7 @@ async function priorReservation(
 type ReservationTotals = { kind: "totals"; actualUSD: number; reservedUSD: number }
 type TotalsResult = ReservationTotals | Exclude<ReserveUsageHoldResult, { kind: "granted" | "retired" | "owner_conflict" | "amount_conflict" | "denied" }>
 
-async function reservationTotals(
+export async function reservationTotals(
   transaction: SettingsReservationTransaction,
   conversationID: string,
   date: string,

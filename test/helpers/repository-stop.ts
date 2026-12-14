@@ -2,6 +2,7 @@ import { readStopObservation } from "../../src/conversation/turn-observation"
 import { runInDurableObject } from "cloudflare:test"
 import { expect, it, vi } from "vitest"
 import type { Env } from "../../src/env"
+import { objectiveDecisionPacket } from "../../src/objective-acceptance"
 import { readSession, recoverRepositoryCall } from "../../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../../src/provider-channel/repository-spend"
 import { ConversationStore } from "../../src/state"
@@ -25,6 +26,26 @@ async function prepare(env: Env, owner: Owner) {
 }
 
 export function registerBoundStops(environment: () => Env, login: () => Promise<Owner>) {
+  it("shows already_started without private coding details and refuses public text dispatch", async () => {
+    const owner = await login()
+    const client = browser({ ...environment(), PROVIDER_CHANNEL_MODES: "brokered-both" }, owner)
+    const view = await client.read()
+    try {
+      const { goal, admit } = await repositoryFixture(owner)
+      const path = "/api/objectives/" + goal.record.objectiveID
+      expect(await (await client.call(view, path)).json()).toMatchObject({ availability: "ready" })
+      expect((await admit()).created).toBe(true)
+      const response = await client.call(view, path)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ ...goal.record, availability: "already_started", execution: null,
+        decision: await objectiveDecisionPacket(goal.record) })
+      const body = { schemaVersion: 1, profile: "one-response-v1", expectedRevision: 1 }
+      expect((await client.call(view, path + "/dispatch", body)).status).toBe(409)
+      expect(await (await goal.settings().fetch("https://settings/usage/today")).json()).toMatchObject({ costUSD: 0, reservedUSD: 0 })
+      expect(fetch).not.toHaveBeenCalled()
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it("seals a cold private broker through the selected Work turn without inventing observed stop or settlement", async () => {
     const env = environment()
     const owner = await login()

@@ -107,11 +107,15 @@ export function exerciseSpend(run: Exercise, settings: Pick<Fetcher, "fetch">) {
       await confirm()
       vi.mocked(fetch).mockResolvedValueOnce(response(assistant, 300000, 10))
       expect((await call()).status).toBe(200)
+      // A different reservation consumes headroom after the first paid step.
+      const sibling = { reservationID: "sibling", conversationID: "other", costUSD: 0.7 }
+      const hold = await settings.fetch("https://settings/usage/reserve", { method: "POST", body: JSON.stringify(sibling) })
+      expect(hold.ok).toBe(true)
       expect((await call("next")).status).toBe(429)
       expect((await recoverRepositoryCall(host))?.phase).toBe("declined")
       expect((await call("again")).status).toBe(403)
       expect(await repositorySpend(host)).toMatchObject({ stop: "budget", costUSD: 0.0600075, ledgerConfirmed: true })
-      expect(await today()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.0600075 })
+      expect(await today()).toMatchObject({ reservedUSD: 0.7, admittedUSD: 0.7 + 0.0600075 })
       expect(fetch).toHaveBeenCalledTimes(1)
     }))
 

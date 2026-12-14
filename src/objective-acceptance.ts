@@ -11,7 +11,7 @@ import type { WorkspaceReviewHead } from "./workspace-review"
 
 const hash = (fields: unknown[]) => sha256Hex(JSON.stringify(fields))
 
-async function versions(record: ObjectiveRecord) {
+export async function objectiveVersions(record: ObjectiveRecord) {
   const { revision, recordedAt, workOrder, spendCeilingUSD, unresolvedDecisions } = record.current
   const { goal, constraints, context, acceptanceCriteria } = workOrder
   const [inputSHA256, criteriaSHA256] = await Promise.all([
@@ -22,7 +22,7 @@ async function versions(record: ObjectiveRecord) {
   return { objectiveRevision: revision, inputSHA256, criteriaSHA256 }
 }
 
-type Versions = Awaited<ReturnType<typeof versions>>
+type Versions = Awaited<ReturnType<typeof objectiveVersions>>
 type Pin = Versions & {
   subject: string
   treeOID: string
@@ -45,7 +45,7 @@ export async function pinObjectiveCheck(record: ObjectiveRecord, subject: string
     throw new Error("objective_ineligible_check")
   }
   return {
-    ...await versions(record), subject, treeOID: intent.source.treeOID, createdAt: intent.createdAt,
+    ...await objectiveVersions(record), subject, treeOID: intent.source.treeOID, createdAt: intent.createdAt,
     requestSHA256: await workspaceCheckRequestSHA256(intent), sourceSHA256: intent.source.sourceSHA256,
     bindingSHA256: await hash([intent.binding]),
   }
@@ -148,7 +148,7 @@ async function inspect(current: Versions, selection: ObjectiveCheckSelection): P
 /** Recompute from retained facts on every read. No caller may supply an
  * acceptance bit. A check alone cannot judge natural-language criteria. */
 export async function objectiveDecisionPacket(record: ObjectiveRecord, selection?: ObjectiveCheckSelection) {
-  const current = await versions(record)
+  const current = await objectiveVersions(record)
   const evidence = selection
     ? await inspect(current, selection).catch(() => unavailable("invalid_evidence"))
     : unavailable("result_unbound")

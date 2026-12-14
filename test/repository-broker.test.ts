@@ -1,4 +1,5 @@
-import { publicTurn } from "../src/turns"
+import { prepareRepositoryBroker } from "../src/provider-channel/repository-broker"
+import { newTurn, publicTurn, turnDigest } from "../src/turns"
 import { ConversationStore } from "../src/state"
 import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
 import { WORK_RUN_TRANSFER_SOURCE_PATH } from "../src/work-run-transfer"
@@ -236,10 +237,10 @@ it("aborts before admission on lost turn authority and before inference on daily
     expect((await readSession(host)).calls).toHaveLength(0)
     host.current = current
     expect((await settings.fetch("https://settings/usage/reserve", {
-      method: "POST", body: JSON.stringify({ reservationID: "sibling", conversationID: "other", costUSD: 0.1 }),
+      method: "POST", body: JSON.stringify({ reservationID: "sibling", conversationID: "other", costUSD: 0.8 }),
     })).ok).toBe(true)
     expect((await call()).status).toBe(429)
-    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0.1 })
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0.8 })
     expect(fetch).not.toHaveBeenCalled()
   }))
 
@@ -258,12 +259,13 @@ it("withholds a provider echo even when JSON escaping changes the synthetic cred
   }))
 
 it("refuses to allocate a broker after cancellation, even with a current grant", () =>
-  exercise(async ({ stub, current, prepare }) => {
+  exercise(async ({ stub, current, admit, host, intercept }) => {
+    await admit()
     await runInDurableObject(stub(), async (_instance, ctx) => {
       const store = new ConversationStore(ctx.storage)
       expect(await store.markTurnStopRequested(current.turnID)).toBe(true)
     })
-    await expect(prepare()).rejects.toThrow()
+    await expect(prepareRepositoryBroker(host, "fixture@sha256:" + "a".repeat(64), intercept)).rejects.toThrow()
     expect(fetch).not.toHaveBeenCalled()
   }))
 
@@ -333,4 +335,20 @@ it("keeps missing provider usage visible on an otherwise completed turn and refu
         store, { cancel: unused, questions: unused, answer: unused })
       expect(await result?.json()).toEqual({ error: "transfer_source_not_settled" })
     })
+  }))
+
+it("refuses a running Work turn with no persisted coding admission", () =>
+  exercise(async ({ host, current, review, goal, intercept }) => {
+    // A matching order and a synthetic running turn alone used to suffice.
+    const { workOrder } = goal.record.current
+    const digest = await turnDigest({ delivery: "queue", text: workOrder.goal, workOrder })
+    const turn = newTurn({ delivery: "queue", state: "running", digest })
+    await host.storage.transaction(async txn => {
+      const store = new ConversationStore(txn)
+      await store.beginTurn({ ...turn, id: current.turnID, sessionID: review.sessionID }, { active: true, workOrder })
+      await store.patch({ phase: "running", sessionID: review.sessionID })
+    })
+    const prepared = prepareRepositoryBroker(host, "fixture@sha256:" + "a".repeat(64), intercept)
+    await expect(prepared.then(() => true)).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
   }))

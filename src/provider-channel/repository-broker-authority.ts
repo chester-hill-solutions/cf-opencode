@@ -3,6 +3,8 @@ import { sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { internetPolicy } from "../internet-policy"
 import { decideObjectiveAuthority, exceedsObjectiveBudget, type ObjectiveIntent } from "../objective-authority"
+import { repositoryCallLimit, repositoryEnvelopeUSD } from "../objective-repository"
+import { verifyRepositoryWork } from "./repository-approval"
 import type { ObjectiveSnapshot } from "../objective-authority-check"
 import type { HarnessSettings } from "../settings"
 import { parseConversationKey, type AgentRef } from "../tenancy"
@@ -14,8 +16,8 @@ import { modelReservationUSD } from "./model"
 import { channelChargeBoundUSD } from "./pricing"
 import { channelModel } from "./types"
 
-export const callLimit = 3
-export const envelopeUSD = modelReservationUSD * callLimit
+export const callLimit = repositoryCallLimit
+export const envelopeUSD = repositoryEnvelopeUSD
 export const denied = () => new Error("Repository broker unavailable")
 
 // Host-only facts. Re-read the live turn, trusted checkout receipt, grant,
@@ -55,6 +57,11 @@ async function checkBinding(env: Env, turn: RepositoryTurn) {
   return { scope, receipt }
 }
 
+function validUsage(usage: { date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }, ceiling: number) {
+  return usage.historicalUsageUnreconciled === false && usage.date === new Date().toISOString().slice(0, 10) &&
+    Number.isFinite(ceiling) && ceiling > 0 && usage.admittedUSD >= 0 && !exceedsObjectiveBudget(usage.admittedUSD, ceiling)
+}
+
 async function settingsFor(env: Env, actor: AgentRef) {
   const service = env.SETTINGS.getByName(agentSettingsName(actor))
   const [config, today] = await Promise.all([service.fetch("https://settings/get"), service.fetch("https://settings/usage/today")])
@@ -62,8 +69,7 @@ async function settingsFor(env: Env, actor: AgentRef) {
   const [settings, usage] = await Promise.all([
     config.json<HarnessSettings>(), today.json<{ date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }>(),
   ])
-  if (usage.historicalUsageUnreconciled !== false || usage.date !== new Date().toISOString().slice(0, 10)) throw denied()
-  if (settings.dailyBudgetUSD > 0 && exceedsObjectiveBudget(usage.admittedUSD, settings.dailyBudgetUSD)) throw denied()
+  if (!validUsage(usage, settings.dailyBudgetUSD)) throw denied()
   if (settings.model !== "openai/" + channelModel || internetPolicy(settings).length) throw denied()
   return settings
 }
@@ -73,6 +79,7 @@ async function authorizeTurn(env: Env, turn: RepositoryTurn, actor: AgentRef) {
   const [{ scope, receipt }, owner, settings] = await Promise.all([checkBinding(env, turn), ownerIdentity(env, actor), settingsFor(env, actor)])
   const revision = settings.onboarding.providerRevision
   if (!owner || !revision || !await openAIKey(env, actor, revision)) throw denied()
+  if (settings.workspaceRepo !== receipt.repository) throw denied()
   if (!/^turn_[a-zA-Z0-9_-]{1,120}$/.test(turnID)) throw denied()
   // Conservative envelope for the bounded read/edit/finish loop across every
   // sibling. Settings still acquires one real hold for each actual attempt.
@@ -83,14 +90,25 @@ async function authorizeTurn(env: Env, turn: RepositoryTurn, actor: AgentRef) {
     ...snapshot, budget, scope, subjectID: owner.hash, actor, now: Date.now(), intent,
   })
   if (result.decision !== "allow" || !result.fingerprint) throw denied()
-  const identity = [key, turnID, receipt.bindingID, result.fingerprint, revision, settings.version, channelModel]
+  const identity = [key, turnID, receipt, result.fingerprint, revision, settings.version, channelModel,
+    settings.permissions, settings.dailyBudgetUSD]
   const allocation = { objectiveID: intent.objectiveID, slot: intent.slot, turnID, envelopeUSD }
-  return { actor, revision, key, receipt, allocation, generation: turn.generation, fingerprint: await sha256Hex(JSON.stringify(identity)), permissions: settings.permissions }
+  const authority = { actor, revision, key, receipt, allocation, generation: turn.generation,
+    fingerprint: await sha256Hex(JSON.stringify(identity)), permissions: settings.permissions }
+  return { authority, owner, settingsVersion: settings.version, digest: intent.digest, budgetUSD: snapshot.grant.budgetUSD }
 }
 
-export async function repositoryAuthority(host: RepositoryHost) {
+export async function repositoryGrant(host: RepositoryHost) {
   const turn = await host.current()
   const actor = parseConversationKey(turn?.key)
   if (!turn || !actor) throw denied()
   return authorizeTurn(host.env, turn, actor)
+}
+
+
+/** A live branch grant cannot substitute for a consumed coding approval. */
+export async function repositoryAuthority(host: RepositoryHost) {
+  const grant = await repositoryGrant(host)
+  await verifyRepositoryWork(host, grant)
+  return grant.authority
 }
