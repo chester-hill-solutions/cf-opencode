@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
-const workflow = readFileSync(new URL("../../.github/workflows/r1-7a-native-outbound-proof.yml", import.meta.url), "utf8")
+const workflow = readFileSync(`${import.meta.dir}/../../.github/workflows/r1-7a-native-outbound-proof.yml`, "utf8")
 
 describe("native outbound proof workflow", () => {
   test("waits for the workers.dev route to serve the worker before prepare", () => {
