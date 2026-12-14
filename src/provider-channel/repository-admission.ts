@@ -76,7 +76,7 @@ export async function admitRepository(host: RepositoryHost, reviewed: Repository
   return { turnID, sessionID, created: true }
 }
 
-type RecoveryHost = Pick<RepositoryHost, "env"> & {
+export type RecoveryHost = Pick<RepositoryHost, "env"> & {
   storageFor(key: string): Pick<RepositoryHost["storage"], "get">
 }
 
@@ -85,16 +85,29 @@ function inScope(approval: RepositoryApproval, agent: AgentRef, objectiveID: str
   return scope?.agentID === agent.agentID && scope.tenantID === agent.tenantID && approval.objectiveID === objectiveID
 }
 
-/** Read-only recovery via the original owner and goal. A receipt grants
- * neither provider access nor permission to reconstruct absent Work. */
-export async function recoverRepository(host: RecoveryHost,
-  { agent, userID, objectiveID }: { agent: AgentRef; userID: string; objectiveID: string }) {
+export type RecoveryRequest = { agent: AgentRef; userID: string; objectiveID: string }
+
+export async function recoveryContext(host: RecoveryHost, { agent, userID, objectiveID }: RecoveryRequest) {
   const owner = await ownerIdentity(host.env, agent)
   if (!owner || owner.userID !== userID) throw denied()
-  const { repository } = await readApproval(host, agent, userID, objectiveID)
+  const { repository, record } = await readApproval(host, agent, userID, objectiveID)
   if (!repository?.claimed || repository.approval.ownerHash !== owner.hash) throw denied()
   if (!inScope(repository.approval, agent, objectiveID)) throw denied()
-  const state = await repositoryStatus(host.storageFor(repository.approval.key), repository.approval)
-  if ((await ownerIdentity(host.env, agent))?.hash !== owner.hash) throw denied()
-  return { turnID: repository.approval.turnID, state }
+  const storage = host.storageFor(repository.approval.key)
+  const confirm = async () => {
+    const latest = await readApproval(host, agent, userID, objectiveID)
+    if (!latest.repository?.claimed || !sameApproval(latest.repository.approval, repository.approval)) throw denied()
+    if ((await ownerIdentity(host.env, agent))?.hash !== owner.hash) throw denied()
+    return latest.record.current.revision
+  }
+  return { approval: repository.approval, record, storage, confirm }
+}
+
+/** Read-only recovery via the original owner and goal. A receipt grants
+ * neither provider access nor permission to reconstruct absent Work. */
+export async function recoverRepository(host: RecoveryHost, request: RecoveryRequest) {
+  const { approval, storage, confirm } = await recoveryContext(host, request)
+  const state = await repositoryStatus(storage, approval)
+  await confirm()
+  return { turnID: approval.turnID, state }
 }

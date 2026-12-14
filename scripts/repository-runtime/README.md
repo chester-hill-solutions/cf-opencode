@@ -36,10 +36,9 @@ funds. Settings reserves each call separately. If another task consumes
 the allowance, the broker can still refuse a later call. It rechecks
 authority before sending.
 
-A separate local check compared eight startup cases. The fix blocked
-six cases that previously started. After restart, none of those six
-had a Work turn or broker.
-They covered a missing goal at daily limits of $1 and $0.01, a saved
+A local check blocked six cases that previously started and left
+no Work turn or broker on restart. These covered a missing goal at
+daily limits of $1 and $0.01, a saved
 goal at $0.01, $0.50 or $0.797999, and a $1 limit with $0.25 already
 held. With a saved goal and no outstanding hold, $0.798 and $1 both
 allowed startup. None of the eight cases sent a model request or
@@ -47,28 +46,48 @@ incurred a charge.
 
 ## After a lost reply
 
-Use [cold recovery](../../test/repository-cold-recovery.test.ts) with
-the trusted owner, agent and objective ID. Settings identifies the
-original conversation. The lookup returns only a turn ID and state.
+**Look up the original attempt. Do not submit again.** Supply the
+trusted owner, agent and objective ID. Settings identifies the original
+conversation. Neither lookup needs a branch credential or the old session.
 
-- `running` identifies an active Work record. Check the original turn.
-- `closed` includes failed attempts. Verify the effect, acceptance and
-  settlement separately.
-- `unresolved` means the claim lacks matching Work evidence. Have the
-  trusted operator reconcile it. Do not submit again. Keep unknown
-  charges on hold.
+- [Work status](../../test/repository-cold-recovery.test.ts) returns a
+  turn ID and state. A `running` record can outlive the process. A
+  `closed` turn can have failed. When Work is `unresolved`, reconcile
+  the original claim before taking further action.
+- [Result recovery](../../test/repository-result.test.ts) checks the original
+  revision, the signed independent check and the matching Settings usage.
+  If `historical` is true, the result and cost belong to a previous
+  revision. Never transfer the check to a changed goal.
+
+| Result | Next action |
+| --- | --- |
+| `unverified` | The broker stopped without recording a signed check. Locate the original check from the pinned checker. |
+| `pending` | No final receipt yet. Check whether the broker is still active. If it stopped after recording a signed check, preserve that check and the original observation. |
+| `failed` | Review the failed criterion against the recorded change. |
+| `interrupted` | Inspect the actual tree and settlement. Changed files can survive interruption. |
+| `unsettled` | Reconcile the original provider request. Keep the unknown total separate from the known charges and current hold. |
+| `verified-local` | Review the exact patch and criteria. Acceptance and publication still require separate authority. |
+
+`check: missing` means no independent check is bound to a **final**
+receipt. It can appear even after the checker signed and recorded its
+observation. A trusted host with current authority can finish recording
+only the matching original evidence. If the original evidence is
+unavailable, leave the result unresolved. Never resubmit.
+Unknown usage takes priority over both `unverified` and `pending`.
+
+A denied lookup, missing authoritative usage or conflicting receipt
+prevents verification. Check current access and recover the original
+evidence. Never infer zero cost or permission to retry. The
+[Settings ledger](../../src/settings-reservations.ts) has a 30-day
+usage retention window. [Cleanup](../../src/settings-do.ts) can remove
+the supporting usage rows.
 
 Run the focused Worker checks from the repository root.
 
 ```sh
 bun run test:workers test/repository-admission.test.ts test/repository-cold-recovery.test.ts
+bun run test:workers test/repository-result.test.ts test/repository-result-ledger.test.ts
 ```
-
-The [admission tests](../../test/repository-admission.test.ts) exercise
-stale grants, competing claims, interruption between the Settings claim
-and Work creation, and a changed revision after a hold is acquired.
-Cold reads run concurrently after both stores restart and check that
-neither store changes.
 
 ## Recovery after dispatch
 
@@ -78,21 +97,33 @@ repository broker at its expected host. The synthetic upstream model
 reports 100 input tokens and 20 output tokens per known response.
 The test observes the actual file and cold session log for one read and one
 patch. On interruption it kills OpenCode while the last request is outstanding.
-It reopens the same session without submitting another prompt, aborts the local
-Conversation Durable Object, then checks replay denial and repeated recovery
-against its stored slot and the local Settings ledger.
+It reopens the same session without another prompt, restarts Work
+and checks the original broker slot against the Settings ledger.
 
-All five local OpenCode scenarios passed twice. On normal completion,
-rechecking the approval after restart found one original Work turn,
-returned `created: false` and left the synthetic spend unchanged.
+At `3d5293c`, one successful edit settled three charges totaling
+$0.00006. Its local check passed in memory. After both stores restarted,
+the operator could only see a running Work turn without the result.
+
+All five local OpenCode scenarios now recover the same result twice
+after restarting both Work and Settings. Neither read changes stored
+data or adds a provider send. The normal case closes the original Work
+turn. A passed check alone cannot turn an interruption into completion.
 
 | Last step after patch | Model sends | Known USD | Final held USD | Expected result |
 | --- | ---: | ---: | ---: | --- |
-| Finish normally | 3 | 0.00006 | 0 | One successful execution |
-| Cancel before final send | 2 | 0.00004 | 0 | No third inference |
-| Cancel with final send in flight | 3 | 0.00006 | 0 | Charge settles, output withheld |
-| Drop usage acknowledgement | 3 | 0.00006 | 0 | Replay settles the known charge once |
-| Lose provider response | 3 | 0.00004 | 0.266 | Broker and failed Work receipt both show unknown cost |
+| Finish normally | 3 | 0.00006 | 0 | `verified-local`, one execution |
+| Cancel before final send | 2 | 0.00004 | 0 | `interrupted`, no third inference |
+| Cancel with final send in flight | 3 | 0.00006 | 0 | `interrupted`, charge settles and output is withheld |
+| Drop usage acknowledgement | 3 | 0.00006 | 0 | `interrupted`, replay settles once |
+| Lose provider response | 3 | 0.00004 | 0.266 | `unsettled`, Work failed with unknown cost |
+
+For example, a lost provider response leaves $0.00004 confirmed and
+$0.266 held. The final total is unknown (`costUSD: null`). A release
+can reduce the hold to zero without establishing the final charge.
+This also applies when an operator acknowledges the unknown amount.
+An operator-recorded actual charge and older reservations without the
+new attempt binding require the ordinary reconciliation path. This
+private check cannot certify them.
 
 The trusted fixture supplies the checkout, container labels and startup
 acknowledgements. It invokes the cancellation controller with
@@ -113,22 +144,18 @@ uses the [branch reviewer](../../integrations/harness/review.ts) to apply it
 again on the frozen base. It checks the tree, changed paths and file bytes
 without running code from the checkout. The original edit stays uncommitted.
 
-The [Worker verdict](../../test/helpers/repository-verdict.ts) rereads the
-owner-scoped grant, repository binding, turn, stored work order and broker
-session. It compares the assignment, criterion, checker, workspace and patch
-digests with the independent receipt. Missing checks remain unverified,
-changed inputs invalidate old checks and a failed criterion is distinct from
-an unbound result. Only normal completion with three confirmed, distinct
-charges and no outstanding hold qualifies as `verified-local`. Each
-interrupted case leaves the right bytes on disk.
+Before the first model call, the trusted local host pins the checker
+source digest and a fresh Ed25519 public key. The independent loopback
+checker signs the assignment, criterion, checker digest, Git tree,
+workspace and patch digests, pass decision and completion observation.
+Only the checker holds the private key. This tests a host-controlled
+checker without hosted attestation. The adversarial Worker tests use
+synthetic signatures and do not exercise Git.
 
 Run `bun test tests/repository-runtime-proof.test.ts` for altered, hidden and
 out-of-scope changes. The Worker scenarios also exercise absent or malformed
 digests, changed orders and bindings, interrupted execution and unsettled usage.
 
-This is local evidence for one scripted operation. Work still has a running
-turn when the successful case is inspected. Its objective decision packet
-stays unbound with `accepted: false` and no linked cost. A production path
-still needs a durable link from the authorized turn to its result,
-independent check and settled spend. The rehearsal grants no permission
-to accept or publish a result.
+The result is local evidence for one scripted operation. Every result
+retains `accepted: false`. The rehearsal grants no permission to accept
+a result, publish a change, or launch public coding.

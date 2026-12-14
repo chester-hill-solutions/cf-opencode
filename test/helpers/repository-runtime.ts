@@ -50,7 +50,8 @@ export async function grant() {
   const bearer = { ...resource, ...actor, tokenSHA256: await sha256Hex(token), expiresAt: new Date(expiresAt).toISOString() }
   const target = (await branchScope(bearer)).branches[0]
   if (!target) throw new Error("Missing checkout")
-  const { record } = await saveRepositoryGoal(actor, owner, runID, 0.798)
+  const goal = await saveRepositoryGoal(actor, owner, runID, 0.798)
+  const { record } = goal
   const intent = { objectiveID: runID, audience: "repository-broker", taskID: "edit", slot: target.slot, digest: await approvedTask(record) }
   const approved = { objectiveID: runID, actor, subjectID: owner.hash, operations: ["dispatch"] as ["dispatch"], audience: intent.audience,
     policyRevision: "one", expiresAt, budgetUSD: record.current.spendCeilingUSD, revoked: false }
@@ -69,7 +70,7 @@ export async function grant() {
     env: { ...env, TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
       PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
   })
-  return { host, current, container, labels, record, userID: owner.userID }
+  return { host, current, container, labels, goal, record, userID: owner.userID }
 }
 
 export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: DurableObjectStorage) {

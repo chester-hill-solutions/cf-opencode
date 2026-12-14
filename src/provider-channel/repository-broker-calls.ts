@@ -4,6 +4,7 @@ import type { AgentRef } from "../tenancy"
 import { agentSettingsName } from "../vault"
 import { modelReservation, modelReservationUSD, reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { callLimit, denied, envelopeUSD, type RepositoryHost } from "./repository-broker-authority"
+import { repositoryReservationID } from "./repository-result-ledger"
 import { brokerState, type Call, type Session, type Stop } from "./repository-turn"
 
 export { brokerState, type Call, type Session }
@@ -41,10 +42,10 @@ function transition(host: RepositoryHost, id: string, from: Call["phase"], patch
 // The exact request is admitted once. A timeout, duplicate or concurrent
 // attempt cannot obtain another hold or put a second request on the wire.
 export async function beginCall(host: RepositoryHost, digest: string, session: Session) {
-  const id = crypto.randomUUID()
+  const id = repositoryReservationID(session, digest)
   await update(host, current => {
     if (!current.generation || current.stop || current.scope.expiresAt <= Date.now()) throw denied()
-    if (current.fingerprint !== session.fingerprint || current.allocation?.envelopeUSD !== envelopeUSD) throw denied()
+    if (repositoryReservationID(current, digest) !== id || current.allocation?.envelopeUSD !== envelopeUSD) throw denied()
     if (current.calls.length >= callLimit) throw denied()
     if (current.calls.some(call => call.digest === digest || call.phase !== "settled")) throw denied()
     current.calls.push({ id, digest, phase: "reserving" })

@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -5,7 +6,7 @@ import { join } from "node:path"
 import { branchTargets } from "../src/branch-grant"
 import { orders, pilot } from "../integrations/harness/objective-spec"
 import { checkout, digest, git, seed } from "../integrations/harness/objective-git"
-import { capture, freezeChecker, inspectPatch } from "../scripts/repository-runtime/check"
+import { capture, freezeChecker, independentChecker, inspectPatch } from "../scripts/repository-runtime/check"
 
 async function fixture(run: (scratch: string, root: string, branch: string) => Promise<void>, scale = 1000) {
   const scratch = await mkdtemp(join(tmpdir(), "broker-check-"))
@@ -28,11 +29,21 @@ for (const scale of [999, 1000]) test("independently checks the exported patch f
   fixture(async (scratch, root, branch) => {
     const criteria = digest(JSON.stringify(["objective-criteria-v1", orders.contract.acceptanceCriteria]))
     const plan = { ...pilot, branch, criteria, goal: digest(orders.contract.goal), assignment: digest("task") }
+    const reviewer = await independentChecker()
+    const { checker, publicKey } = reviewer.pin
     const before = await capture(root, branch)
-    const checker = await freezeChecker()
-    const result = await inspectPatch(scratch, plan, before, checker)
+    const result = await reviewer.inspect(scratch, plan, before, true)
+    const { tree, workspace, patch } = result
+    const { signature } = result.check
+    expect(tree).toMatch(/^[0-9a-f]{40}$/)
+    const x = Buffer.from(publicKey, "hex").toString("base64url")
+    const key = createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "Ed25519", x } })
+    for (const pass of [false, true]) {
+      const message = ["repository-check-v1", plan.assignment, criteria, checker, tree, workspace, patch, pass, true]
+      expect(verify(null, Buffer.from(JSON.stringify(message)), key, Buffer.from(signature, "hex"))).toBe(pass === (scale === 1000))
+    }
     expect(result.check).toEqual({ assignment: plan.assignment, criteria, checker, workspace: before.workspace,
-      patch: result.patch, pass: scale === 1000 })
+      patch: result.patch, tree, signature, completed: true, pass: scale === 1000 })
     expect(result.workspace).toBe(before.workspace)
     expect(result.checker).toBe(checker)
     expect(await git(root, "rev-parse", "HEAD")).toBe(pilot.expectedBaseCommit)
