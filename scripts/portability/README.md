@@ -74,3 +74,52 @@ extension, and measured zero distance for identical vectors. Synthetic
 controls remove and corrupt a vector archive, change a shared pin and
 a sidecar digest, and exercise forbidden imports in both directions.
 Hosted CI and other architectures remain unverified.
+
+## Cold-start the existing storage adapter
+
+After the frozen installs above, run from the repository root on Linux with
+Bun, a C compiler, Linux headers, binutils and an executable private temporary
+directory under `/tmp`. No token, sudo or running service is needed.
+
+```sh
+bun --no-env-file --no-install scripts/portability/offline.ts
+bun test tests/portability-offline.test.ts
+```
+
+The first command fails if it cannot enforce an offline run. It compiles one
+native executable with the installed Bun, audits the compiler's input graph,
+and builds a small network guard. Each phase rechecks ELF target and SHA-256
+against the parent's build receipt. Each child gets fresh empty working,
+home, cache and temp directories and only those directory variables. The
+Linux guard sets no-new-privileges and a process-local seccomp filter before
+execution. It verifies a denied socket call and blocks connections, socket
+sends and new io_uring instances. This exercises trusted fixture code only.
+
+The **write** process uses standalone conversation storage and its real SQLite
+workspace ledger to commit a synthetic receipt and wake together. A new
+**reopen** process checks the same pair against the parent's random value.
+The fixture removes its stage and state on exit. A missing binary, target or
+digest mismatch stops execution. Rebuild from the frozen checkout, inspect
+storage on a timeout, and investigate transaction recovery if either value
+is missing. Each command or child has a 30-second deadline.
+
+Measured locally on Linux x64, Bun 1.4.5, SQLite 3.54.1 at base `b5af6fa`.
+Both processes returned the expected pair with socket denial active. This
+covers clean process restart only. Arm64, machine loss, portable HTTP,
+isolated runtime startup and hosted CI remain unverified here. The vector
+query in the package gate runs separately with its installed packages.
+Its assets receive inspection only in the network-denied storage check.
+
+### Distribution review for this fixture
+
+| Component | Evidence and remaining obligation |
+| --- | --- |
+| Storage executable and guard | Three first-party Bun inputs and the guard's C source use the repository [MIT license](../../LICENSE). Preserve copyright and license. The executable permits only the reviewed Bun SQLite and Node built-ins as external imports. |
+| Native runtime | Bun is embedded. Retain [Bun's license and third-party notices](https://github.com/oven-sh/bun/blob/main/LICENSE.md), including applicable WebKit obligations. SQLite is [public domain](https://sqlite.org/copyright.html). ELF inspection on x64 found the host glibc loader, libc, libpthread, libdl and libm. These are supplied by the OS. Review glibc LGPL terms before packaging any of them. |
+| PGlite and Drizzle | The two portable lockfiles contain only PGlite 0.6.3, pgvector wrapper 0.1.3 and Drizzle 0.45.4. All declare Apache-2.0. The PGlite packages include LICENSE, Drizzle lacked it at the package root, and none shipped a root NOTICE. Supply the Apache text and verify upstream notices. An added transitive package fails inventory review. |
+| Embedded assets | [Pinned hashes](matrix.json) cover initdb.wasm, pglite.wasm, pglite.data and vector.tar.gz. The vector archive includes the extension library and SQL. Preserve [PostgreSQL](https://www.postgresql.org/about/licence/) and [pgvector](https://github.com/pgvector/pgvector/blob/master/LICENSE) copyright, permission and disclaimer text. Check the exact upstream builds and bundled libraries separately. |
+
+The command prints component hashes, inspected package notices and native
+dependencies. Distribution remains subject to review of the precise runtime
+build, bundled third-party licenses and missing notices. The smoke creates no
+release artifact or new storage authority.

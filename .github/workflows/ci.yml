@@ -44,9 +44,11 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
+      - name: Cold-start standalone SQLite storage without network access
+        run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
-          bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts
+          bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts
           python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
       - name: Run the local CI gate
         env:
