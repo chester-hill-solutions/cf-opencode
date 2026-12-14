@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import ts from "typescript"
@@ -100,6 +100,14 @@ test("standalone host ledger and direct database drivers cannot enter either dep
     expect(scan(root, profile, ["main.ts"]).errors).toHaveLength(3)
   }
   expect(scan(root, "portable", ["main.ts"]).errors).toEqual([])
+})
+
+test("a symlinked fixture root does not reject its own files", () => {
+  const root = fixture({ "main.ts": "export * from './api'\n", "api.ts": "export const name = 'fixture'" })
+  const link = root + "-link"
+  symlinkSync(root, link)
+  roots.push(link)
+  expect(scan(link, "portable", ["main.ts"])).toEqual({ errors: [], count: 2 })
 })
 
 test("empty coverage, unresolvable files and computed loaders fail closed", () => {

@@ -82,19 +82,22 @@ function skipEdge(profile: Profile, file: string, edge: { typeOnly: boolean; spe
 }
 
 export function scan(root: string, profile: Profile, files = entries[profile]) {
+  // Compare against the real root so checkouts under symlinks such as macOS /tmp
+  // still resolve their own files as contained.
+  const base = existsSync(root) ? realpathSync(root) : resolve(root)
   const errors: string[] = files.length ? [] : [profile + " has no configured source roots"]
   const visited = new Set<string>()
   const pending = new Set(files)
   for (const file of pending) {
-    const absolute = resolve(root, file)
-    if (!checkoutFile(root, absolute)) {
+    const absolute = resolve(base, file)
+    if (!checkoutFile(base, absolute)) {
       errors.push(profile + " missing or outside checkout: " + file)
       continue
     }
     visited.add(file)
     for (const edge of sourceEdges(absolute)) {
       if (skipEdge(profile, file, edge)) continue
-      const target = resolveEdge(root, file, edge.specifier)
+      const target = resolveEdge(base, file, edge.specifier)
       const location = profile + " " + file + ":" + edge.line + " -> " + safeSpecifier(edge.specifier)
       const next = dependency(target, profile, edge.specifier)
       if (next.error) errors.push(location + " — " + next.error)
