@@ -335,7 +335,7 @@ describe("admission queue", () => {
       await state.storage.setAlarm(Date.now() + 60_000)
       await state.storage.put("state", {
         phase: "queued",
-        queued: { text: "original queued prompt", attempts: 0, nextAttemptAt: Date.now() + 60_000 },
+        queue: [{ id: "original-queued", enqueuedAt: 1, source: "http", text: "original queued prompt", attempts: 0, nextAttemptAt: Date.now() + 60_000 }],
         seen: [],
         pending: {},
       })
