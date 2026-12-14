@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { ApiError, api } from "../web/shared/api"
 import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
 import { createQuestionRetrySchedule, readWorkspacePreflight, sendAnswer, submitWork } from "../web/workspace/work-data"
-import { readWorkSubmissions, replaceWorkSubmission, submissionCanReplay, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
+import { type PendingSubmission, type WorkSubmission, readWorkSubmissions, replaceWorkSubmission, submissionCanReplay, temporaryRecovery, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
 import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
@@ -397,7 +397,7 @@ test("per-agent recovery migrates a shared record once and never replays cleared
   const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
     fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work-1" }
   const sibling = { ...attempt, conversation: "tenant:team:agent:ops2:work-1" }
-  const receipt = { ...attempt, kind: "receipt" as const, turnID: "turn_recovered" }
+  const receipt = { conversation: attempt.conversation, key: attempt.key, startedAt: attempt.startedAt, kind: "receipt" as const, turnID: "turn_recovered" }
   withWorkStorage(storage => {
     storage.set(owner, JSON.stringify([sibling, attempt]))
     expect(readWorkSubmissions(owner, agent)).toEqual([attempt])
@@ -413,20 +413,129 @@ test("per-agent recovery migrates a shared record once and never replays cleared
   })
 })
 
-test("one agent cannot fill another agent’s recovery capacity", () => {
+test("a full recovery cache retains all pending requests and allows a page-only submission", () => {
   const agent = { tenantID: "team", agentID: "ops" }
   const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
     fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work" }
-  withWorkStorage(() => {
+  withWorkStorage(storage => {
     for (let index = 0; index < 20; index++) {
       const conversation = attempt.conversation + index
       replaceWorkSubmission("owner", conversation, undefined, { ...attempt, conversation })
     }
-    expect(() => replaceWorkSubmission("owner", attempt.conversation, undefined, attempt)).toThrow("Too many requests")
+    const before = [...storage.entries()]
+    expect(replaceWorkSubmission("owner", attempt.conversation, undefined, attempt)).toHaveLength(21)
+    expect(temporaryRecovery("owner", attempt.conversation)).toBe(true)
+    expect([...storage.entries()]).toEqual(before)
     const sibling = { ...attempt, conversation: "tenant:team:agent:support:work" }
     expect(replaceWorkSubmission("owner", sibling.conversation, undefined, sibling)).toEqual([sibling])
-    expect(readWorkSubmissions("owner", agent)).toHaveLength(20)
+    expect(readWorkSubmissions("owner", agent)).toHaveLength(21)
     expect(readWorkSubmissions("different-owner", agent)).toEqual([])
+  })
+})
+
+const recoveryAgent = { tenantID: "team", agentID: "ops" }
+const recoveryConversation = "tenant:team:agent:ops:work-1"
+const pendingRequest = () => ({
+  conversation: recoveryConversation, key: crypto.randomUUID(), startedAt: Date.now(),
+  kind: "pending" as const, fingerprint: "b".repeat(64),
+})
+const receiptFor = ({ conversation, key, startedAt }: ReturnType<typeof pendingRequest>) => ({
+  conversation, key, startedAt, kind: "receipt" as const, turnID: "turn_original",
+})
+
+test("malformed Work records cannot block sending or erase valid siblings", () => {
+  withWorkStorage(storage => {
+    for (const broken of ["{", "[{}]", "null"]) {
+      const owner = crypto.randomUUID()
+      const bucket = owner + ".requests.tenant:team:agent:ops:"
+      storage.set(bucket, broken)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([])
+      const attempt = pendingRequest()
+      replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+      expect(JSON.parse(storage.get(bucket) ?? "")).toEqual([attempt])
+    }
+    const owner = crypto.randomUUID()
+    const bucket = owner + ".requests.tenant:team:agent:ops:"
+    const valid = pendingRequest()
+    const foreign = { ...pendingRequest(), conversation: "tenant:team:agent:ops2:work-2" }
+    storage.set(bucket, JSON.stringify([null, {}, { ...valid, text: "must not persist" }, foreign]))
+    storage.set("unrelated", "untouched")
+    const second = { ...pendingRequest(), conversation: "tenant:team:agent:ops:work-2" }
+    expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([valid])
+    replaceWorkSubmission(owner, second.conversation, undefined, second)
+    expect(JSON.parse(storage.get(bucket) ?? "")).toEqual([second, valid])
+    expect(storage.get("unrelated")).toBe("untouched")
+  })
+})
+
+for (const blocked of ["getItem", "setItem"] as const) {
+  test(`${blocked} failure permits exact recovery without exposing or blindly overwriting another request`, () => {
+    withWorkStorage(storage => {
+      const owner = crypto.randomUUID()
+      const bucket = owner + ".requests.tenant:team:agent:ops:"
+      const attempt = pendingRequest()
+      const receipt = receiptFor(attempt)
+      const original = sessionStorage[blocked]
+      sessionStorage[blocked] = () => { throw new Error("storage denied") }
+      replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+      expect(temporaryRecovery(owner, recoveryConversation)).toBe(true)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([attempt])
+      expect(readWorkSubmissions(owner, { ...recoveryAgent, agentID: "ops2" })).toEqual([])
+      expect(readWorkSubmissions("another-account", recoveryAgent)).toEqual([])
+      expect(storage.size).toBe(0)
+      // Reads resume after a denial, revealing a receipt older than the active request.
+      storage.set(bucket, JSON.stringify([{ ...receipt, key: crypto.randomUUID(), startedAt: attempt.startedAt - 1 }]))
+      Reflect.set(sessionStorage, blocked, original)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([attempt])
+      expect(replaceWorkSubmission(owner, recoveryConversation, attempt, receipt)).toEqual([receipt])
+      expect(temporaryRecovery(owner, recoveryConversation)).toBe(false)
+      storage.set(bucket, JSON.stringify([attempt]))
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([receipt])
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, attempt, undefined)).toThrow("This request changed")
+    })
+  })
+}
+
+test("a rejected new request restores the unresolved original for lookup only", async () => {
+  const { refusal } = await import("../web/workspace/work-composer" as string) as {
+    refusal(cause: unknown, attempt: PendingSubmission, retry: boolean, previous?: WorkSubmission): WorkSubmission | undefined
+  }
+  for (const status of [400, 401, 429]) {
+    withWorkStorage(storage => {
+      const owner = crypto.randomUUID()
+      const previous = pendingRequest()
+      const next = pendingRequest()
+      replaceWorkSubmission(owner, recoveryConversation, undefined, previous)
+      replaceWorkSubmission(owner, recoveryConversation, previous, next)
+      const cause = new ApiError(status, "refused")
+      const restored = refusal(cause, next, false, previous)
+      expect(restored).toEqual(previous)
+      replaceWorkSubmission(owner, recoveryConversation, next, restored)
+      expect(JSON.parse(storage.get(owner + ".requests.tenant:team:agent:ops:") ?? "")).toEqual([previous])
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([previous])
+      expect(refusal(cause, next, false)).toBeUndefined()
+      expect(refusal(cause, previous, true, previous)).toEqual(previous)
+      expect(refusal(new Error("offline"), next, false, previous)).toEqual(next)
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, next, undefined)).toThrow("This request changed")
+    })
+  }
+})
+
+test("a late result cannot replace a superseding request or changed fingerprint", () => {
+  withWorkStorage(storage => {
+    const owner = crypto.randomUUID()
+    const bucket = owner + ".requests.tenant:team:agent:ops:"
+    const attempt = pendingRequest()
+    replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+    for (const newer of [
+      { ...attempt, fingerprint: "f".repeat(64) },
+      { ...pendingRequest(), startedAt: attempt.startedAt },
+      { ...pendingRequest(), startedAt: attempt.startedAt + 1 },
+    ]) {
+      storage.set(bucket, JSON.stringify([newer]))
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, attempt, receiptFor(attempt))).toThrow("This request changed")
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([newer])
+    }
   })
 })
 

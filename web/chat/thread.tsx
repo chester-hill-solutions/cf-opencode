@@ -171,8 +171,48 @@ function canCompose(props: ThreadProps, context: TurnControlContext | null, erro
   return !!props.scope && !error && (props.fresh || !!context)
 }
 
+function ActivityRows({ turns }: { turns: ListedTurn[] }) {
+  if (!turns.length) return <p>No recent turns are visible. Your request may already be running.</p>
+  return (
+    <ul className="grid gap-2">
+      {turns.map(turn => <li key={turn.id}>
+        <Status>{turn.state}</Status> {dateTime(turn.acceptedAt)} · {turn.id}
+      </li>)}
+    </ul>
+  )
+}
+
+function RecentActivity({ conversation, back }: { conversation: string; back(): void }) {
+  const { snapshot, error, denied, refresh } = useWork("", conversation)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const ready = Boolean(snapshot || error)
+  /**
+   * @effect Focus the read-only activity heading on lookup and access changes.
+   * @effect-deps ready, denied
+   * @effect-side-effects Move focus within the selected conversation.
+   * @effect-why-not-loader The user requested this view from the composer.
+   */
+  useEffect(() => { if (ready) heading.current?.focus() }, [ready, denied])
+  const turns = snapshot?.work.turns
+  return (
+    <section className="chat-start" aria-labelledby="chat-recent-turns">
+      <div className="grid gap-3 p-4">
+        <h2 ref={heading} id="chat-recent-turns" tabIndex={-1}>Recent turns</h2>
+        {!ready && <Loading text="Reading recent activity…" />}
+        {error && <p role="alert">{denied ? "Access to this conversation changed. Recheck access before returning."
+          : "Recent activity is unavailable. Check your connection."}</p>}
+        {turns && <ActivityRows turns={turns} />}
+        {ready && <Button type="button" variant="outline" onPress={denied ? refresh : back}>
+          {denied ? "Recheck access" : "Back to message"}
+        </Button>}
+      </div>
+    </section>
+  )
+}
+
 export function ChatThread(props: ThreadProps) {
   const { conversation, name, fresh, locked, scope } = props
+  const [viewing, setViewing] = useState(false)
   const { snapshot, error, refresh } = useWork("", conversation, !fresh)
   const prompt = useRef<HTMLTextAreaElement>(null)
   const [sent, setSent] = useState<Record<string, string>>({})
@@ -180,6 +220,10 @@ export function ChatThread(props: ThreadProps) {
   const work = snapshot?.work
   const context = turnContext(snapshot, props, refresh, prompt)
   const questions = useChatQuestions(context, Boolean(error))
+  function back() {
+    setViewing(false)
+    requestAnimationFrame(() => prompt.current?.focus())
+  }
   function accepted(turnID: string, text: string) {
     viewport.current?.scrollToLatest()
     if (!hasMessages(work)) props.remember(text)
@@ -190,15 +234,15 @@ export function ChatThread(props: ThreadProps) {
   }
   return (
     <div className="chat-thread" inert={locked}>
-      {context && hasMessages(context.work) ? <ThreadBody context={context} name={name} sent={sent}
+      {viewing ? <RecentActivity conversation={conversation} back={back} /> : context && hasMessages(context.work) ? <ThreadBody context={context} name={name} sent={sent}
         remember={props.remember} viewport={viewport} questions={questions.inline} />
         : <div className="chat-start"><ThreadStart name={name} ready={fresh || !!work} error={error} /></div>}
-      <div className="chat-dock">
+      <div className="chat-dock" hidden={viewing}>
         {error && <Alert variant="destructive" role="alert"><AlertDescription className="chat-attention">Conversation status unavailable. {error}{" "}
           <Button type="button" size="sm" variant="outline" onPress={refresh}>Reconnect</Button></AlertDescription></Alert>}
         {questions.attention}
         {work?.slackConnected ? <p>Continue this conversation in Slack.</p> : (
-          <WorkComposer token="" conversation={conversation} scope={scope} promptRef={prompt} submission={props.submission}
+          <WorkComposer onActivity={() => setViewing(true)} token="" conversation={conversation} scope={scope} promptRef={prompt} submission={props.submission}
             onSubmissions={props.onSubmissions} onAccepted={accepted} bindingSaving={!canCompose(props, context, error)}
             chat={{ queued: !!work?.activeTurnID, onDirty: props.onDirty, controls: <ActiveControls context={context} /> }} />
         )}
