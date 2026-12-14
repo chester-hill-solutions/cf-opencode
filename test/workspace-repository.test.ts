@@ -221,8 +221,37 @@ describe("opt-in workspace repository API", () => {
       if (item.state) await new ConversationStore(state.storage).patch(item.state)
       if (item.key) await state.storage.put(item.key, "prior-runtime-history")
       if (item.running) Object.defineProperty(internal(instance).ctx, "container", { configurable: true, value: { running: true } })
-      expect((await put(instance)).status).toBe(409)
+      const response = await put(instance)
+      expect(response.status).toBe(409)
+      expect(await response.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
       expect((await new ConversationStore(state.storage).get()).workspaceRepository).toBeUndefined()
+    })
+  })
+
+  it("never recommends resuming an unverified discard or legacy cleanup", async () => {
+    const profileID = crypto.randomUUID(), requestID = crypto.randomUUID()
+    const profile = { schemaVersion: 1, profileID, revision: 2, retention: "disposable", name: null, status: "active" }
+    const record = { schemaVersion: 1, requestID, expectedProfileID: profileID, expectedRevision: 2, status: "pending", createdAt: 1, completedAt: null }
+    const pointer = "workspaceLifecycle:pendingDiscard", key = "workspaceLifecycle:discard:" + requestID
+    const cases: Record<string, unknown>[] = [
+      { [pointer]: "invalid" },
+      { [pointer]: requestID },
+      { [key]: record },
+      { [pointer]: requestID, [key]: { ...record, requestID: crypto.randomUUID() } },
+      { [pointer]: requestID, [key]: { ...record, expectedRevision: 1 } },
+      { [pointer]: requestID, [key]: { ...record, expectedProfileID: crypto.randomUUID() } },
+      { [pointer]: requestID, [key]: { ...record, status: "complete", completedAt: 2 } },
+      { "workspaceLifecycle:legacyCleanup": { schemaVersion: 1, operation: "reset", profileID, revision: 2 } },
+    ]
+    for (const [index, metadata] of cases.entries()) await runInDurableObject(env.CONVERSATION.getByName("repository-cleanup-" + index), async (instance, state) => {
+      await state.storage.put({ "workspaceLifecycle:profile": profile, ...metadata })
+      const response = await put(instance)
+      expect(response.status).toBe(409)
+      expect(response.headers.get("cache-control")).toBe("no-store")
+      expect(await response.json()).toEqual({
+        code: "WORKSPACE_REPOSITORY_CONFLICT", error: "workspace is already bound or has accepted work; use a new conversation",
+      })
+      expect((await internal(instance).store.get()).workspaceRepository).toBeUndefined()
     })
   })
 

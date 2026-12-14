@@ -11,13 +11,22 @@ import {
   type WorkspaceRepositorySelection,
 } from "../workspace-repository"
 import { LEGACY_ALARM_MIGRATION_KEY, isFreshLegacyAlarmMigration } from "./job-state"
-import { isWorkspaceLifecycleMetadata } from "../workspace-profile"
+import {
+  isWorkspaceLifecycleMetadata,
+  parseWorkspaceDiscardRecord,
+  parseWorkspaceProfile,
+  WORKSPACE_DISCARD_ALIAS_PREFIX,
+  WORKSPACE_DISCARD_PREFIX,
+  WORKSPACE_LEGACY_CLEANUP_KEY,
+  WORKSPACE_PENDING_DISCARD_KEY,
+  WORKSPACE_PROFILE_KEY,
+} from "../workspace-profile"
 import { isRetainedPublicationMetadata } from "./workspace-publish"
 import { isEmbeddedSessionOwnerMetadata } from "./session-owner"
 
 type RepositoryDefaults = Pick<HarnessSettings, "workspaceRepo" | "workspaceBranch">
 type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepository">
-interface RepositoryStorage { list(): Promise<Map<string, unknown>> }
+interface RepositoryStorage { list(options?: { prefix?: string }): Promise<Map<string, unknown>> }
 
 export interface WorkspaceRepositoryRouteOptions {
   rollout?: FeatureRollout
@@ -79,8 +88,21 @@ async function selectionDefaults(options: WorkspaceRepositoryRouteOptions, body:
   return body.repository === undefined || body.baseBranch === undefined ? options.settings() : undefined
 }
 
-async function hasUnrelatedStorage(options: WorkspaceRepositoryRouteOptions): Promise<boolean> {
-  const stored = await options.storage.list()
+function hasPendingDiscard(stored: ReadonlyMap<string, unknown>): boolean {
+  const id = stored.get(WORKSPACE_PENDING_DISCARD_KEY)
+  if (typeof id !== "string" || stored.has(WORKSPACE_LEGACY_CLEANUP_KEY) || stored.has(WORKSPACE_DISCARD_ALIAS_PREFIX + id)) return false
+  try {
+    const record = parseWorkspaceDiscardRecord(stored.get(WORKSPACE_DISCARD_PREFIX + id))
+    const profile = parseWorkspaceProfile(stored.get(WORKSPACE_PROFILE_KEY))
+    return record.requestID === id && record.status === "pending" &&
+      profile.status === "active" && profile.retention === "disposable" &&
+      profile.profileID === record.expectedProfileID && profile.revision === record.expectedRevision
+  } catch {
+    return false
+  }
+}
+
+async function hasUnrelatedStorage(options: WorkspaceRepositoryRouteOptions, stored: ReadonlyMap<string, unknown>): Promise<boolean> {
   const hasTombstone = [...stored.keys()].some(isTombstoneKey)
   const snapshot = hasTombstone ? await options.store.get() : undefined
   for (const [key, value] of stored) {
@@ -105,7 +127,16 @@ async function selectFreshRepository(
   selection: WorkspaceRepositorySelection,
 ): Promise<Response> {
   return options.exclusive(async () => {
-    if (await options.runtimeBusy() || await hasUnrelatedStorage(options)) return conflict()
+    const busy = await options.runtimeBusy()
+    const stored = await options.storage.list(busy ? { prefix: "workspaceLifecycle:" } : undefined)
+    // Discard records its intent before stopping the runtime or clearing other storage.
+    if (hasPendingDiscard(stored)) {
+      return reply({
+        code: "WORKSPACE_DISCARD_PENDING",
+        error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+      }, 409)
+    }
+    if (busy || await hasUnrelatedStorage(options, stored)) return conflict()
     const result = await options.store.selectWorkspaceRepository(selection, crypto.randomUUID())
     if (result.kind === "selected") return reply({ workspaceRepository: result.binding }, 201)
     if (result.kind === "existing") return reply({ workspaceRepository: result.binding })

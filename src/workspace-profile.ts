@@ -18,6 +18,8 @@ export interface WorkspaceDiscardRecord {
 export const WORKSPACE_DISCARD_ALIAS_PREFIX = "workspaceLifecycle:discardAlias:"
 export interface WorkspaceDiscardAliasRecord extends WorkspaceDiscardRecord { canonicalRequestID: string }
 export const WORKSPACE_PROFILE_KEY = "workspaceLifecycle:profile"
+export const WORKSPACE_PENDING_DISCARD_KEY = "workspaceLifecycle:pendingDiscard"
+export const WORKSPACE_LEGACY_CLEANUP_KEY = "workspaceLifecycle:legacyCleanup"
 export const WORKSPACE_DISCARD_PREFIX = "workspaceLifecycle:discard:"
 export const WORKSPACE_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 function object(value: unknown, keys: string[]): Record<string, unknown> {

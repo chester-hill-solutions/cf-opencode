@@ -19,7 +19,7 @@ type State =
   | { phase: "editing"; defaults: Defaults | null; error?: string }
   | { phase: "ready"; binding: Binding | null }
   | { phase: "mismatch"; binding: Binding | null }
-  | { phase: "retry"; selection: Selection; binding: Binding | null }
+  | { phase: "retry"; selection: Selection; binding: Binding | null; discardPending?: true }
 
 const initialState: State = { phase: "checking" }
 
@@ -28,7 +28,7 @@ const allowed: Record<State["phase"], readonly State["phase"][]> = {
   ready: ["loading", "checking"],
   loading: ["editing"],
   editing: ["editing", "saving", "ready"],
-  saving: ["unknown", "ready", "conflict", "unsupported"],
+  saving: ["unknown", "ready", "retry", "conflict", "unsupported"],
   conflict: [],
   unsupported: [],
   unknown: ["checking"],
@@ -75,9 +75,15 @@ async function reconcile(source: BranchSource, attempted: Selection | undefined,
   return { phase: "ready", binding }
 }
 
-function rejectedSave(cause: unknown): State | null {
+function rejectedSave(cause: unknown, selection: Selection): State | null {
   if (!(cause instanceof ApiError)) return null
-  if (cause.status === 409) return { phase: "conflict" }
+  if (cause.status === 409) {
+    const { details } = cause
+    if (details && typeof details === "object" && "code" in details && details.code === "WORKSPACE_DISCARD_PENDING") {
+      return { phase: "retry", selection, binding: null, discardPending: true }
+    }
+    return { phase: "conflict" }
+  }
   if (cause.status === 422) return { phase: "unsupported" }
   return null
 }
@@ -160,9 +166,9 @@ export function useBranchSetup(source: BranchSource) {
       const binding = await bindWorkspaceRepository(source.token, source.conversation, selection)
       if (active.current) confirmed(binding)
     } catch (cause) {
-      const refusal = rejectedSave(cause)
+      const refusal = rejectedSave(cause, selection)
       if (refusal) {
-        clearAttempt(source, attempted.current)
+        if (refusal.phase !== "retry") clearAttempt(source, attempted.current)
         set(refusal)
       } else if (active.current) set({ phase: "unknown" })
     } finally { busy.current = false }
@@ -187,6 +193,14 @@ function FreshConversation() {
   return <a href="/workspace/?new=1" target="_blank" rel="noopener noreferrer">Open a new conversation in another tab</a>
 }
 
+function retryMessage(state: Extract<State, { phase: "retry" }>) {
+  if (state.discardPending) {
+    return "Workspace discard is pending. Your draft is still here. Ask the operator to check the status and finish the original discard request. Then retry saving this branch in this conversation."
+  }
+  const reason = state.binding ? "Branch saved, but missing from Work." : "No branch save found."
+  return reason + " Retry the same selection to confirm it."
+}
+
 function Recovery({ state, recheck, save, focusNext }: Setup) {
   if (state.phase === "unsupported") return <div tabIndex={-1} ref={focusNext}>
     <p role="alert">This deployment cannot start at the requested commit. Keep your draft here and contact the operator.</p>
@@ -196,7 +210,7 @@ function Recovery({ state, recheck, save, focusNext }: Setup) {
     <FreshConversation />
   </div>
   if (state.phase === "retry") return <div tabIndex={-1} ref={focusNext}>
-    <p role="alert">{state.binding ? "Branch saved, but missing from Work." : "No branch save found."} Retry the same selection to confirm it.</p>
+    <p role="alert">{retryMessage(state)}</p>
     <dl className="review-facts">
       <div><dt>Repository</dt><dd>{state.selection.repository}</dd></div>
       <div><dt>Branches</dt><dd>{state.selection.baseBranch} → {state.selection.workingBranch}</dd></div>
