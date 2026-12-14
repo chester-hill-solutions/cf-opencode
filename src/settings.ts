@@ -1,7 +1,7 @@
 import type { InternetPolicy } from "./internet-policy"
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
-import { DENY_COMMANDS, SAFE_COMMANDS } from "./permissions"
+import { DENY_COMMANDS, EXEC_FLAG_DENIES, SAFE_COMMANDS } from "./permissions"
 import { isTurnModel } from "./turn-model"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
@@ -85,6 +85,9 @@ export const DEFAULT_ASK = [
 
 export const DEFAULT_DENY = [
   ...DENY_COMMANDS,
+  // Flags that turn an allowlisted search into deletion or execution. Listed
+  // for operator visibility; `buildPermissionRules` re-adds them regardless.
+  ...EXEC_FLAG_DENIES,
   "dd *",
   "mkfs*",
   "shutdown *",

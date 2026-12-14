@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildPermissionRules, DENY_COMMANDS } from "../src/permissions"
+import { buildPermissionRules, DENY_COMMANDS, EXEC_FLAG_DENIES } from "../src/permissions"
 import { defaultSettings } from "../src/settings"
 import { Effect } from "../runtime/opencode/node_modules/effect/dist/index.js"
 // @ts-expect-error The pinned OpenCode runtime ships JS for these internal modules.
@@ -21,6 +21,15 @@ test("installed OpenCode shell policy denies dotenv reads under default settings
     ["cat /workspace/.e''nv", "deny"],
     ["cat /workspace/.en''v", "deny"],
     ["tail -n 5 .env", "deny"],
+    // Flags that turn an allowed read command into deletion or execution.
+    ["find / -delete", "deny"],
+    ["find . -exec sh ./read-state.sh \\;", "deny"],
+    ["find . -execdir sh ./read-state.sh \\;", "deny"],
+    ["rg --pre ./pre.sh SECRET /workspace", "deny"],
+    ["rg --pre=./pre.sh SECRET /workspace", "deny"],
+    // Read-only find/rg stay allowed: the 2026-12-07 decision retains searches.
+    ["find /workspace -name '*.ts'", "allow"],
+    ["rg marker /workspace/ordinary.txt", "allow"],
   ] as const
 
   for (const [command, expected] of cases) {
@@ -84,6 +93,17 @@ describe("buildPermissionRules", () => {
     const rules = buildPermissionRules({ deny: [] })
     for (const command of DENY_COMMANDS) {
       expect(rules).toContainEqual({ action: "shell", resource: command, effect: "deny" })
+    }
+  })
+
+  test("exec-capable find and rg flags are denied even when settings allow them", () => {
+    // Guardrail only: a deny list over command strings is not OS isolation, but
+    // an operator save must not be able to re-open these flags.
+    const rules = buildPermissionRules({ allow: ["find *", "rg *"], deny: [] })
+    for (const pattern of EXEC_FLAG_DENIES) {
+      expect(rules).toContainEqual({ action: "shell", resource: pattern, effect: "deny" })
+      const allowIndex = rules.findIndex((rule) => rule.action === "shell" && rule.resource === "find *")
+      expect(rules.findIndex((rule) => rule.action === "shell" && rule.resource === pattern)).toBeGreaterThan(allowIndex)
     }
   })
 

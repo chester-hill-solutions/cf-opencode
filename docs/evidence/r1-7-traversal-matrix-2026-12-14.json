@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-14T13:41:47.833Z",
+  "generatedAt": "2026-12-14T14:13:44.585Z",
   "cwd": "/workspace",
   "shell": [
     {
@@ -84,35 +84,63 @@
       "resources": [
         "find /var/lib/aboiteau -name opencode.json -exec cat {} \\;"
       ],
-      "effect": "allow"
+      "effect": "deny"
     },
     {
       "command": "find / -name opencode.json -exec cat {} \\;",
       "resources": [
         "find / -name opencode.json -exec cat {} \\;"
       ],
-      "effect": "allow"
+      "effect": "deny"
     },
     {
       "command": "find / -delete",
       "resources": [
         "find / -delete"
       ],
-      "effect": "allow"
+      "effect": "deny"
+    },
+    {
+      "command": "find /workspace -name .tmp -delete",
+      "resources": [
+        "find /workspace -name .tmp -delete"
+      ],
+      "effect": "deny"
     },
     {
       "command": "find . -exec sh ./read-state.sh \\;",
       "resources": [
         "find . -exec sh ./read-state.sh \\;"
       ],
-      "effect": "allow"
+      "effect": "deny"
+    },
+    {
+      "command": "find . -execdir sh ./read-state.sh \\;",
+      "resources": [
+        "find . -execdir sh ./read-state.sh \\;"
+      ],
+      "effect": "deny"
+    },
+    {
+      "command": "find /workspace -name x -ok rm {} \\;",
+      "resources": [
+        "find /workspace -name x -ok rm {} \\;"
+      ],
+      "effect": "deny"
     },
     {
       "command": "rg --pre ./pre.sh SECRET /workspace",
       "resources": [
         "rg --pre ./pre.sh SECRET /workspace"
       ],
-      "effect": "allow"
+      "effect": "deny"
+    },
+    {
+      "command": "rg --pre=./pre.sh SECRET /workspace",
+      "resources": [
+        "rg --pre=./pre.sh SECRET /workspace"
+      ],
+      "effect": "deny"
     },
     {
       "command": "cat /var/lib/aboiteau/state/config/opencode/opencode.json",
