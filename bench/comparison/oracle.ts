@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { tasks } from "./protocol"
+import { observePublication } from "./publication-events"
 
 interface Entry { id: string; currency: string; cents: number }
 interface Ledger { parseLines(text: string): unknown[]; parseAmount(value: string): number; summarize(rows: Entry[]): Record<string, number>; mergeLedgers(left: Entry[], right: Entry[]): Entry[] }
@@ -60,9 +61,63 @@ async function checkAbort(queue: Queue) {
   assert.deepEqual(seen, ["finished", "next"], "never-run-canceled")
 }
 
-export async function checkTask(taskID: string, repository: string): Promise<void> {
+async function reportBytes(output: string) {
+  try { return await readFile(output, "utf8") }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    return undefined
+  }
+}
+
+async function checkPublication(repository: string, portable: boolean) {
+  const scratch = await mkdtemp(join(tmpdir(), "r0-23-cli-oracle-"))
+  const input = join(scratch, "input.jsonl"), output = join(scratch, "output.json")
+  const retained = "retain existing report\n"
+  const invoke = (path: string, preload?: string) => Bun.spawn([
+    process.execPath, ...(preload ? ["--preload", preload] : []), resolve(repository, "src/cli.ts"), path, output,
+  ], {
+    cwd: repository, stdout: "ignore", stderr: "ignore",
+  }).exited
+  const clean = async () => {
+    assert.deepEqual((await readdir(scratch)).sort(), ["input.jsonl", "output.json"], "cleanup-output")
+  }
+  const reject = async (path: string, reason: string) => {
+    assert.notEqual(await invoke(path), 0, reason)
+    assert.equal(await reportBytes(output), retained, reason)
+    await clean()
+  }
+  try {
+    await writeFile(output, retained)
+    await writeFile(input, "INVALID\n")
+    await reject(input, "preserve-output")
+    await reject(join(scratch, "missing"), "preserve-output")
+    await writeFile(input, '{"id":"a","currency":"","cents":25}\n')
+    await reject(input, "invalid-summary")
+
+    // Keep the old inode visible to distinguish in-place writes from replacement.
+    const previous = join(scratch, "previous")
+    await link(output, previous)
+    await writeFile(input, '{"id":"a","currency":"USD","cents":25}\n')
+    const result = await observePublication(output, preload => invoke(input, preload), portable)
+    assert.equal(result.code, 0)
+    assert.equal(await readFile(previous, "utf8"), retained, "replace-output")
+    const report = await reportBytes(output)
+    assert.notEqual(report, undefined, "continuous-output")
+    if (result.continuous === undefined) {
+      assert.notEqual(report, retained, "summary-output")
+      throw new Error("Publication method was not observed")
+    }
+    assert.ok(result.continuous, "continuous-output")
+    assert.equal(report, '{"USD":25}\n')
+    await rm(previous)
+    await clean()
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+}
+
+export async function checkTask(taskID: string, repository: string, portable?: boolean): Promise<void> {
   const task = tasks.find((candidate) => candidate.id === taskID)
   assert(task, "unknown task")
+  if (taskID === "L5") return checkPublication(repository, portable === true)
   const imported = await import(pathToFileURL(resolve(repository, "src/index.ts")).href)
   if (task.repo === "ledger") {
     const ledger: Ledger = imported
@@ -93,26 +148,6 @@ export async function checkTask(taskID: string, repository: string): Promise<voi
       assert.deepEqual(merged,[a,b,c],"merge-deduplication"); merged[0]!.cents=9; assert.equal(a.cents,1,"no-alias")
       assert.throws(() => ledger.mergeLedgers([a],[{...a,cents:2}]))
       assert.throws(() => ledger.mergeLedgers([],[{...a,id:""}]))
-    } else if (taskID === "L5") {
-      const scratch = await mkdtemp(join(tmpdir(),"r0-23-cli-oracle-"))
-      const input = join(scratch,"input.jsonl"), output = join(scratch,"output.json")
-      const invoke = async (path: string) => {
-        const child = Bun.spawn([process.execPath,resolve(repository,"src/cli.ts"),path,output],{cwd:repository,stdout:"ignore",stderr:"ignore"})
-        return child.exited
-      }
-      try {
-        await writeFile(output,"retain existing report\n"); await writeFile(input,"INVALID\n")
-        assert.notEqual(await invoke(input),0); assert.equal(await readFile(output,"utf8"),"retain existing report\n","preserve-output")
-        assert.notEqual(await invoke(join(scratch,"missing")),0); assert.equal(await readFile(output,"utf8"),"retain existing report\n","preserve-output")
-        // A hard link keeps the previous inode observable even after a successful rename.
-        const previous = join(scratch, "previous")
-        await link(output, previous)
-        await writeFile(input,'{"id":"a","currency":"USD","cents":25}\n')
-        assert.equal(await invoke(input),0); assert.equal(await readFile(output,"utf8"),'{"USD":25}\n')
-        assert.equal(await readFile(previous, "utf8"), "retain existing report\n", "replace-output")
-        await rm(previous)
-        assert.deepEqual((await readdir(scratch)).sort(),["input.jsonl","output.json"])
-      } finally { await rm(scratch,{recursive:true,force:true}) }
     }
     return
   }
@@ -155,10 +190,10 @@ export async function checkTask(taskID: string, repository: string): Promise<voi
 }
 
 if (import.meta.main) {
-  const [taskID,repository]=process.argv.slice(2)
+  const [taskID,repository,mode]=process.argv.slice(2)
   if (!taskID || !repository) throw new Error("usage: oracle.ts TASK REPOSITORY")
   const timer=setTimeout(()=>{console.error("oracle deadline exceeded");process.exit(124)},4000)
-  try { await checkTask(taskID,repository); console.log(JSON.stringify({taskID,passed:true})) }
+  try { await checkTask(taskID,repository,mode === "--portable-check"); console.log(JSON.stringify({taskID,passed:true})) }
   catch (error) {
     if (!(error instanceof assert.AssertionError)) throw error
     const reason = error.message.split("\n")[0].replace(/^(?:Missing expected exception(?: \(Error\))?|Got unwanted exception): /, "")

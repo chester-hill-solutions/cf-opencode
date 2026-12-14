@@ -69,8 +69,12 @@ export async function checkPublicTests(dir: string, name: string) {
 
 export async function qualifyTask(task: CodingTask, root: string, base: string, reference: string) {
   const check = async (dir: string, expected: string) => {
-    const result = await run([join(root, "oracle.js"), task.id, dir], root)
-    verifyResult(task.id, expected, result)
+    const args = [join(root, "oracle.js"), task.id, dir]
+    verifyResult(task.id, expected, await run(args, root))
+    // Also qualify the local Darwin fallback against these same trusted controls.
+    if (task.id === "L5" && process.platform === "linux") {
+      verifyResult(task.id, expected, await run([...args, "--portable-check"], root))
+    }
   }
   await check(base, "base")
   await check(reference, "reference")
