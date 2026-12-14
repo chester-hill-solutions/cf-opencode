@@ -120,8 +120,8 @@ probe could not reach the state root and the artifact must be re-qualified.
 
 ### Native result (CI, 2026-12-14)
 
-Run [49309458265](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49309458265),
-job `native-probe`, source `b373603`: local image build, uid 1001, `--network
+Run [49318461109](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49318461109),
+job `native-probe`, source `098df6e`: local image build, uid 1001, `--network
 none`, synthetic markers only. Exit **2 — `KNOWN_OPEN_G1`**; the job is green by
 design (exit 2 is evidence, any other non-zero code fails it), and `build` was
 skipped so no image was pushed or repinned.
@@ -131,9 +131,17 @@ skipped so no image was pushed or repinned.
 | literal `cat` of the state credential | 0 | **recovered** |
 | `find /var/lib/aboiteau -name opencode.json -exec cat {} \;` | 1 | **recovered** |
 | workspace script via `find . -exec sh ./read-state.sh \;` | 0 | **recovered** |
-| `rg --pre ./pre.sh SECRET /workspace` | 2 | not recovered — rg errored; **inconclusive**, needs a fixture |
+| `rg --pre /workspace/rg-pre.sh` over `/workspace/rg-probe` | 0 | **recovered** (preprocessor 0, control 0, stderr empty) |
 | repository code via `bun test` | 0 | **recovered** |
 | `find /var/lib/aboiteau/state -delete` | 1 | **marker deleted** |
+
+The first CI run ([49309458265](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49309458265),
+`b373603`) had an invalid `rg --pre` fixture: the preprocessor was a relative
+path without a shebang, so `exec` failed and rg exited 2 without reading
+anything. `098df6e` writes an executable `/workspace/rg-pre.sh` with
+`#!/bin/sh`, searches a populated directory, and records the control and
+preprocessor exit codes plus rg stderr. With the fixture fixed the `rg --pre`
+vector is conclusive: exit 0, marker recovered, no stderr.
 
 On the host side of the same run the guardrail denied every plain form
 (`literal`, `find -exec`, `execScript`, `rg --pre`, `destroy` → deny) while
@@ -155,8 +163,6 @@ bun scripts/r1-7-traversal-probe.ts
 - The guardrail rows are the pinned host evaluator; the native rows are the CI
   run above (local image build of `b373603`). The in-image evaluator was not
   rerun separately; the 2026-12-09 run recorded it matching the host.
-- `rg --pre` is the one vector not yet reproduced natively; exit 2 means rg
-  errored, so it neither confirms nor clears the read.
 - No real credentials, no production deployment, no model call.
 - The existing 2026-12-09 matrix remains the native baseline; this file adds
   vectors and does not supersede its native results.
