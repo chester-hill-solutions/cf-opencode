@@ -3,6 +3,7 @@ import { constants, chmodSync, closeSync, createWriteStream, existsSync, fstatSy
 import { chmod, lstat, mkdir, mkdtemp, open, readlink, readdir, realpath, rm } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { randomUUID } from "node:crypto"
+import { gitProxyBaseURL } from "./src/git-clone-env"
 import { pipeline } from "node:stream/promises"
 import {
   parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection,
@@ -104,11 +105,12 @@ function syncGit(token?: string): RepositoryGitRunner {
 /** A scoped gpx_ token routes through the Worker proxy; a GitHub token keeps the old header. */
 function gitAuthorizationEnvironment(token: string): RepositoryCloneEnvironment {
   if (!/^gpx_[0-9a-f]{64}$/.test(token)) throw conflict()
+  const origin = gitProxyBaseURL()
   return {
     GIT_CONFIG_COUNT: "2",
-    GIT_CONFIG_KEY_0: "url.http://git.aboiteau/.insteadOf",
+    GIT_CONFIG_KEY_0: `url.${origin}/.insteadOf`,
     GIT_CONFIG_VALUE_0: "https://github.com/",
-    GIT_CONFIG_KEY_1: "http.http://git.aboiteau/.extraheader",
+    GIT_CONFIG_KEY_1: `http.${origin}/.extraheader`,
     GIT_CONFIG_VALUE_1: githubAuthorization(token),
   }
 }

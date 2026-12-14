@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { lstatSync, mkdirSync, realpathSync } from "node:fs"
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { ownedDirectory, parseImportScope, parseManagedImportScope, parseManagedStowConfig, privateJSON, privateText, stowReadiness } from "./importer-scope"
 import { provisionImportScope, provisionManagedImportScope } from "./provision-import-scope"
@@ -9,6 +9,8 @@ import { managedWorkspaceRoute } from "./managed-workspace-routes"
 import { MAX_WORKSPACE_REQUEST_BYTES } from "../src/workspace-file-limits"
 import { createWorkspaceRepositoryImportHandler } from "../workspace-repository-import-service"
 import { stowWorkspaceObjectAPI } from "../workspace-repository-import-stow"
+import { createGitProxyGrant, proxyGitRequest, type GitProxyScope } from "../src/git-egress"
+import { configureGitProxyBase } from "../src/git-clone-env"
 import type { WorkspaceReadiness } from "../stow-workspace"
 
 function settings(directory: string, port: number) {
@@ -47,6 +49,39 @@ function ownScope({ root, scope, managed }: Settings) {
   } catch (error) { db.close(); throw error }
 }
 
+
+/** Loopback proxy that accepts only a host-issued gpx_ grant and injects the
+ * operator credential at the boundary. Credentials are read once and scrubbed. */
+export function localGitProxy(root: string) {
+  const credential = (() => {
+    const value = process.env.ABOITEAU_GIT_CREDENTIAL
+    delete process.env.ABOITEAU_GIT_CREDENTIAL
+    if (value) return value
+    const path = process.env.ABOITEAU_GIT_CREDENTIAL_FILE
+    delete process.env.ABOITEAU_GIT_CREDENTIAL_FILE
+    if (!path) return undefined
+    const real = realpathSync(path), scopeRoot = realpathSync(root)
+    if (real === scopeRoot || real.startsWith(scopeRoot + "/")) throw new Error("Git credential file must live outside the checkout")
+    const stat = lstatSync(real)
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("Git credential file must be a private file")
+    return readFileSync(real, "utf8").trim()
+  })()
+  if (!credential) throw new Error("Private workspace import requires ABOITEAU_GIT_CREDENTIAL or _FILE")
+  let scope: GitProxyScope | undefined
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 120,
+    fetch(request) {
+      if (!scope) return new Response(null, { status: 503 })
+      const url = new URL(request.url)
+      const rewritten = new Request("http://git.aboiteau" + url.pathname + url.search, request)
+      return proxyGitRequest(rewritten, scope, { credential: async () => credential, fetch })
+    },
+  })
+  const base = configureGitProxyBase(`http://127.0.0.1:${server.port}`)
+  delete process.env.GIT_PROXY_BASE_URL
+  return { base, use: (next: GitProxyScope) => { scope = next }, async close() { scope = undefined; await server.stop(true); configureGitProxyBase(undefined) } }
+}
+
 function listen(input: Settings, ready: () => WorkspaceReadiness) {
   const { root, scope, peerToken, port } = input
   const workspace = join(root, "checkout"), stateRoot = join(root, "state"), runDir = join(root, "run")
@@ -55,11 +90,14 @@ function listen(input: Settings, ready: () => WorkspaceReadiness) {
     // Git may preserve the checkout's read/execute bits inside the private root.
     ownedDirectory(directory, directory === workspace ? 0o022 : 0o077)
   }
+  const proxy = localGitProxy(root)
   const handle = createWorkspaceRepositoryImportHandler({ peerToken, scopes: { async resolve(identity) {
     if (identity.tenantID !== scope.tenantID || identity.conversationID !== scope.conversationID) return undefined
-    return { workspace, stateRoot, runDir, binding: scope.binding, readiness: ready() }
+    const grant = await createGitProxyGrant(`${identity.tenantID}:${identity.conversationID}`, "fetch")
+    proxy.use(grant.scope)
+    return { workspace, stateRoot, runDir, binding: scope.binding, readiness: ready(), authorization: () => grant.token }
   } } })
-  return Bun.serve({ hostname: "127.0.0.1", port,
+  const server = Bun.serve({ hostname: "127.0.0.1", port,
     maxRequestBodySize: input.managed ? MAX_WORKSPACE_REQUEST_BYTES : 8192, idleTimeout: 180,
     fetch(request) {
       const url = new URL(request.url)
@@ -67,13 +105,14 @@ function listen(input: Settings, ready: () => WorkspaceReadiness) {
       if (url.pathname === "/workspace/repository/import") return handle(request)
       return input.managed ? managedWorkspaceRoute(request, url.pathname, peerToken, () => stowWorkspaceObjectAPI(ready())) : new Response(null, { status: 404 })
     } })
+  return Object.assign(server, { gitProxyClose: proxy.close })
 }
 
 function externalHost(input: Settings) {
   const db = ownScope(input)
   try {
     const server = listen(input, () => stowReadiness(input.root, input.scope, privateJSON(join(input.root, "stow-ready.json"))))
-    return { url: server.url, async stop() { await server.stop(); db.close() } }
+    return { url: server.url, async stop() { await server.stop(true); await (server as typeof server & { gitProxyClose(): Promise<void> }).gitProxyClose(); db.close() } }
   } catch (error) { db.close(); throw error }
 }
 
