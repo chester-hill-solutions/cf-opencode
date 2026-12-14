@@ -4,6 +4,8 @@
   { "task": "L3", "id": "special-keys", "from": "totals[row.currency] = next", "to": "if (row.currency !== '__proto__') totals[row.currency] = next" },
   { "task": "L4", "id": "no-alias", "from": "const copy = { ...row }", "to": "const copy = row" },
   { "task": "L5", "id": "replace-output", "file": "src/cli.ts", "from": "await Bun.write(temporary, text); await rename(temporary, output)", "to": "await Bun.write(output, text)" },
+  { "task": "L5", "id": "invalid-summary", "from": "!row.currency || ", "to": "" },
+  { "task": "L5", "id": "continuous-output", "file": "src/cli.ts", "from": "await rename(temporary, output)", "to": "await unlink(output); await rename(temporary, output)" },
   { "task": "Q1", "id": "concurrency", "from": "this.running < this.concurrency", "to": "this.running <= this.concurrency" },
   { "task": "Q2", "id": "priority-order", "from": "b.priority - a.priority", "to": "a.priority - b.priority" },
   { "task": "Q3", "id": "queued-abort", "from": "options.signal?.addEventListener", "to": "if (false) options.signal?.addEventListener" },
