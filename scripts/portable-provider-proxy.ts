@@ -36,7 +36,9 @@ export async function localProviderProxy(root: string, alias = "portable") {
         return Response.json({ object: "list", data: [{ id: alias, object: "model" }] }, { headers: { "cache-control": "no-store" } })
       }
       if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") return new Response(null, { status: 404 })
-      const rewritten = new Request("http://provider.aboiteau/v1/chat/completions", request)
+      const headers = new Headers(request.headers)
+      headers.delete("host"); headers.delete("content-length")
+      const rewritten = new Request("http://provider.aboiteau/v1/chat/completions", { method: "POST", headers, body: request.body })
       return proxyProviderRequest(rewritten, scope, {
         credential: async () => secret,
         fetch,
