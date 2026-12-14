@@ -46,6 +46,7 @@ type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
 type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder }
 
 export interface ConversationMessagePipelineOptions {
+  rememberBrowserRequest?(creator: string, key: string): Promise<void>
   nativeUsage?: Pick<NativeExecutionUsage, "get" | "getMany">
   store: ConversationStore
   admissions: ConversationAdmissions
@@ -176,6 +177,15 @@ export class ConversationMessagePipeline {
   private async queueMessage(message: TurnMessage): Promise<Response> {
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
+    if (message.input.browserCreator && message.idempotencyKey) {
+      // The caller can lose the response after admission. Make the candidate discoverable first.
+      try {
+        if (!this.options.rememberBrowserRequest) throw new Error("Missing request index")
+        await this.options.rememberBrowserRequest(message.input.browserCreator, message.idempotencyKey)
+      } catch {
+        return Response.json({ error: "request_index_unavailable" }, { status: 503 })
+      }
+    }
     // Structured orders and explicit model preparation use a durable queue receipt first.
     if (message.input.replaceQueue || message.model || message.workOrder) return this.queuedReceipt(message)
     return this.admitImmediately(message)
@@ -214,6 +224,7 @@ export class ConversationMessagePipeline {
 
   private messageTurn(message: TurnMessage, state: "accepted" | "queued"): TurnRecord {
     const turn = newTurn({ delivery: "queue", digest: message.digest, state, model: message.model })
+    if (message.input.browserCreator && message.idempotencyKey) turn.browserCreator = message.input.browserCreator
     if (this.options.nativeUsage && !message.input.nativeCheckGrant) turn.nativeExecutionExcluded = true
     return turn
   }

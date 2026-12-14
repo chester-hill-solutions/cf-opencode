@@ -163,7 +163,7 @@ export const flows: Flow[] = [
     "inspect progress, retained reply or approval", "Look up the original turn with current authorization", "Never show a sibling turn on expiry",
     { ...read, current: "restart", timeout: "MCP wait capped at 45 s. CLI wait defaults to 45 s", parent: "original turn", gaps: [439, 449] }),
   flow("observe", "Track multiple conversations and reconnect", "work", "state",
-    "GET:/api/conversations boundary:GET:/api/conversations GET:@ GET:@/events GET:@/context GET:@/turns GET:@/turns/:id GET:@/turns/:id/reply cli:turns browser:GET:state browser:GET:events browser:GET:context browser:GET:turns browser:GET:turns/:id browser:GET:turns/:id/reply",
+    "GET:/api/conversations boundary:GET:/api/conversations entry:/api/recent-requests boundary:GET:/api/recent-requests GET:@ GET:@/events GET:@/context GET:@/turns GET:@/turns/:id GET:@/turns/:id/reply cli:turns browser:GET:state browser:GET:events browser:GET:context browser:GET:turns browser:GET:turns/:id browser:GET:turns/:id/reply",
     "stream or inspect state and potentially refresh registry", "Refresh the exact conversation", "Concurrent conversation must not substitute its reply", { ...read, gaps: [442] }),
   flow("steer", "Direct an active turn without replacing its owner", "work", "scoped",
     "delivery:http:steer delivery:mcp:steer slack:steer", "change active direction", "Inspect the original acknowledgement", "Ambiguous delivery must not repeat after restart",

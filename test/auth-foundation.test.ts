@@ -1,6 +1,7 @@
 import { registerBoundStops } from "./helpers/repository-stop"
 import { registerPortabilityTest } from "./helpers/objective-portability"
 import { registerDispatchRecovery } from "./helpers/dispatch-recovery"
+import { registerRecentRequests } from "./helpers/my-recent-requests"
 import { registerObjectiveTests } from "./helpers/objective-record"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
@@ -165,6 +166,7 @@ registerMiddlewareTests(authEnv, boundSession)
 registerGithubTests(authEnv, boundSession, signIn)
 registerObjectiveTests(authEnv, boundSession, signIn)
 registerDispatchRecovery(authEnv, boundSession, signIn)
+registerRecentRequests(authEnv, boundSession, signIn)
 registerPortabilityTest(authEnv, boundSession, signIn)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {

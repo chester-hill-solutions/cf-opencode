@@ -1,5 +1,6 @@
 import { githubStartPath } from "./agent-github-contract"
 import { objectiveRoute } from "./objective-route"
+import { recentRequestRoute } from "./recent-request-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
 import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
@@ -21,6 +22,7 @@ import { branchReference, parseWorkspaceRepositoryBinding } from "./workspace-re
 import { settingsDo } from "./worker-routes"
 
 type BrowserActor = Extract<AuthActor, { kind: "session" }>
+const recentOperation = "GET /api/recent-requests"
 const noStore = { "cache-control": "private, no-store" }
 const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
   GET: [
@@ -111,7 +113,7 @@ async function scopedPreferences(request: Request, env: Env, { agent, features }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | BrowserQuestionAccess | undefined> {
-  if (actor.kind === "bearer") return undefined
+  if (actor.kind === "bearer") return request.method + " " + url.pathname === recentOperation ? denied() : undefined
   try {
     const workspace = await authorizeWorkspace(request, env, actor)
     if (workspace instanceof Response) return workspace
@@ -164,6 +166,10 @@ function scopedAction({ request, env, url, actor, workspace, operation }: {
 
 function workAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: AuthorizedWorkspace }) {
   const { agent, agentScope } = workspace
+  if (request.method + " " + url.pathname === recentOperation) {
+    if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
+    return recentRequestRoute(request, env, { actor, workspace })
+  }
   if (url.pathname.startsWith("/api/objectives/")) {
     if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
     return objectiveRoute(request, env, agent, { userID: actor.userID, owner: workspace.role === "owner" })

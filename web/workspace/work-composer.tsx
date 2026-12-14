@@ -7,6 +7,7 @@ import { ApiError } from "../shared/api"
 import { sameBinding, scopeKey, trackWrite } from "../shared/agent-scope"
 import { sessionSnapshot } from "../shared/session"
 import { errorMessage, submitWork } from "./work-data"
+import { LocalRequestReference } from "./recent-requests"
 import { normalizeWorkRequest, WorkRequestFields, type WorkRequestDraft } from "./work-order-fields"
 import {
   replaceWorkSubmission, submissionCanReplay, temporaryRecovery, workPromptFingerprint, type PendingSubmission, type WorkSubmission,
@@ -58,6 +59,15 @@ function recoveryInstructions(submission: WorkSubmission): string {
 
 type SubmitRefusal = Exclude<WorkSubmission, { kind: "receipt" }> | undefined
 
+// Only this specific 503 is guaranteed to occur before admission.
+function indexUnavailable(cause: unknown) {
+  return cause instanceof ApiError && cause.status === 503 && cause.message === "request_index_unavailable"
+}
+
+function declinedBeforeAdmission(cause: ApiError) {
+  return [400, 401, 429].includes(cause.status) || indexUnavailable(cause)
+}
+
 export function refusal(cause: unknown, attempt: PendingSubmission, retry: boolean, previous?: WorkSubmission): SubmitRefusal {
   if (!(cause instanceof ApiError)) return attempt
   const { conversation, key, startedAt } = attempt
@@ -68,15 +78,22 @@ export function refusal(cause: unknown, attempt: PendingSubmission, retry: boole
     const kind = cause.message === "submission_key_missing" ? "missing" : "expired"
     return { kind, conversation, key, startedAt }
   }
-  if (!retry && [400, 401, 429].includes(cause.status)) {
+  if (!retry && declinedBeforeAdmission(cause)) {
     return previous?.kind === "receipt" ? undefined : previous
   }
   return attempt
 }
 
+function admissionError(cause: unknown, replacing: boolean) {
+  if (indexUnavailable(cause)) return replacing
+    ? "New request not sent. Check the earlier request before sending again."
+    : "Request not sent. Recent requests are unavailable. Try again later."
+  return replacing ? "The new request was refused. Check the previous request before sending again." : errorMessage(cause)
+}
+
 function submitError(cause: unknown, next: SubmitRefusal, lookup: boolean, previous?: WorkSubmission): string {
-  if (!next) return errorMessage(cause)
-  if (next === previous && !lookup) return "The new request was refused. Check the previous request before sending again."
+  if (!next) return admissionError(cause, false)
+  if (next === previous && !lookup) return admissionError(cause, true)
   if (next.kind !== "pending") {
     document.getElementById("workspace-prompt")?.focus()
     return ""
@@ -214,16 +231,19 @@ export function WorkComposer(props: ComposerProps) {
   const redirect = otherComposer(recovering, Boolean(chat))
   if (redirect) return <>{redirect}{chat?.controls}</>
   const warning = limited ? "Keep this page open. This tab can’t save recovery details for reload." : undefined
+  const recovery = recovering && <>{recoveryInstructions(recovering)}
+    <LocalRequestReference scope={props.scope} item={recovering} />
+  </>
   if (chat) return (
     <ChatInput draft={draft} change={value => { setDraft(value); setError(""); chat.onDirty(!!value) }}
       locked={bindingSaving} pending={pending} controls={chat.controls} queued={chat.queued} error={error} notice={notice}
-      prompt={promptRef} submit={submit} recovering={recovering && recoveryInstructions(recovering)} onActivity={onActivity} warning={warning}
+      prompt={promptRef} submit={submit} recovering={recovery} onActivity={onActivity} warning={warning}
       canRetry={!!recovering && submissionCanReplay(recovering)} sendNew={() => void send(true)} />
   )
   return (
     <form className="work-composer" onSubmit={submit}>
       {warning && <p className="connection-note" role="status">{warning}</p>}
-      {recovering && <p id="work-submit-recovery" className="connection-note" role="status">{recoveryInstructions(recovering)}{" "}
+      {recovering && <p id="work-submit-recovery" className="connection-note" role="status">{recovery}{" "}
         <a href="#work-recent-turns" onClick={onActivity}>View recent activity</a></p>}
       <WorkRequestFields request={draft} details={details} pending={pending} recovering={Boolean(recovering)} promptRef={promptRef}
         onRequest={(value) => { setDraft(value); setError("") }}

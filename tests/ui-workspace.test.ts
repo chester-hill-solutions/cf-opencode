@@ -500,14 +500,14 @@ test("a rejected new request restores the unresolved original for lookup only", 
   const { refusal } = await import("../web/workspace/work-composer" as string) as {
     refusal(cause: unknown, attempt: PendingSubmission, retry: boolean, previous?: WorkSubmission): WorkSubmission | undefined
   }
-  for (const status of [400, 401, 429]) {
+  const unavailable = new ApiError(503, "request_index_unavailable")
+  for (const cause of [...[400, 401, 429].map(status => new ApiError(status, "refused")), unavailable]) {
     withWorkStorage(storage => {
       const owner = crypto.randomUUID()
       const previous = pendingRequest()
       const next = pendingRequest()
       replaceWorkSubmission(owner, recoveryConversation, undefined, previous)
       replaceWorkSubmission(owner, recoveryConversation, previous, next)
-      const cause = new ApiError(status, "refused")
       const restored = refusal(cause, next, false, previous)
       expect(restored).toEqual(previous)
       replaceWorkSubmission(owner, recoveryConversation, next, restored)
@@ -516,6 +516,9 @@ test("a rejected new request restores the unresolved original for lookup only", 
       expect(refusal(cause, next, false)).toBeUndefined()
       expect(refusal(cause, previous, true, previous)).toEqual(previous)
       expect(refusal(new Error("offline"), next, false, previous)).toEqual(next)
+      expect(refusal(new ApiError(503, "unavailable"), next, false, previous)).toEqual(next)
+      expect(refusal(new ApiError(503, "request_index_unavailable"), next, true, previous)).toEqual(next)
+      expect(refusal(new ApiError(502, "request_index_unavailable"), next, false)).toEqual(next)
       expect(() => replaceWorkSubmission(owner, recoveryConversation, next, undefined)).toThrow("This request changed")
     })
   }

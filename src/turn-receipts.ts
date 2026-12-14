@@ -23,16 +23,21 @@ export function protectedKey(turn: TurnRecord | undefined, at: number, now: numb
 }
 
 type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
-type Receipt = Pick<TurnRecord, "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt">
+type Receipt = Pick<TurnRecord, "browserCreator" | "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt">
 type Replay = Exclude<TurnBeginResult, { kind: "created" }>
 
 // Only pruned identities live here. The conversation's own storage is the scope.
 export async function archivedTurn(storage: KeyValueStorage, key: string, digest: string, now: number): Promise<Replay | undefined> {
-  const turn = await storage.get<Receipt>(RECEIPT + keyFingerprint(key))
+  const turn = await archivedReceipt(storage, keyFingerprint(key))
+  if (!turn || !protectedKey(turn, turn.acceptedAt, now)) return undefined
+  return turn.digest === digest ? { kind: "replayed", turn } : { kind: "conflict", turnID: turn.id }
+}
+
+export async function archivedReceipt(storage: KeyValueStorage, fingerprint: string) {
+  const turn = await storage.get<Receipt>(RECEIPT + fingerprint)
   if (turn === undefined) return undefined
   if (!turn.id || !turn.digest || !Number.isSafeInteger(turn.acceptedAt)) throw new Error("Invalid submission receipt")
-  if (!protectedKey(turn, turn.acceptedAt, now)) return undefined
-  return turn.digest === digest ? { kind: "replayed", turn } : { kind: "conflict", turnID: turn.id }
+  return turn
 }
 
 const timestamp = (at: number) => String(at).padStart(16, "0")
@@ -47,6 +52,7 @@ function saveReceipt(storage: KeyValueStorage, turn: TurnRecord, fingerprint: st
   const { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure } = turn
   if (!protectedKey(turn, acceptedAt, now)) return []
   const receipt: Receipt = { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure, cancellation: cancellationReceipt(turn) }
+  if (turn.browserCreator) receipt.browserCreator = turn.browserCreator
   const writes = [storage.put(RECEIPT + fingerprint, receipt)]
   if (isTerminalTurn(state)) {
     writes.push(storage.put(EXPIRY + timestamp(acceptedAt + TURN_KEY_WINDOW_MS) + ":" + fingerprint, id))

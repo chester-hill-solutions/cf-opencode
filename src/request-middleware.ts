@@ -2,6 +2,7 @@ import { authenticateRequest, withSessionCookies, type AuthActor } from "./auth-
 import { browserSessionContext, homeTenantConstraint, selectBrowserAgent } from "./browser-agent-access"
 import { browserWorkBoundary } from "./browser-work-scope"
 import type { Env } from "./env"
+import { browserCreator } from "./recent-request-route"
 import type { BrowserQuestionAccess } from "./questions"
 import { isConversationInteractionRequest } from "./worker-routes"
 import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
@@ -11,6 +12,7 @@ export interface ApiAccess {
   githubCI: boolean
   browser: boolean
   questions?: BrowserQuestionAccess
+  creatorFor?: (conversation: string) => string
 }
 type Next = (access: ApiAccess) => Promise<Response>
 
@@ -42,12 +44,14 @@ async function dispatch(request: Request, env: Env, url: URL, { actor, next }: {
   if (url.pathname === "/api/session/agent") return selectBrowserAgent(request, env, actor)
   const questions = await browserWorkBoundary(request, env, url, actor)
   if (questions instanceof Response) return questions
-  return next({ githubCI: actor.kind === "session" || actor.token === "api", browser: actor.kind === "session", questions })
+  const creatorFor = actor.kind === "session" ? (key: string) => browserCreator(env, actor, key) : undefined
+  return next({ githubCI: actor.kind === "session" || actor.token === "api", browser: actor.kind === "session", questions, creatorFor })
 }
 
 /** Only the main API enters here. Signed ingress and account bootstrap retain their own authentication. */
 export async function withApiAccess(request: Request, env: Env, url: URL, next: Next): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
-  if (!auth.ok) return auth.response
-  return withSessionCookies(await dispatch(request, env, url, { actor: auth.actor, next }), auth.actor)
+  const response = auth.ok ? withSessionCookies(await dispatch(request, env, url, { actor: auth.actor, next }), auth.actor) : auth.response
+  if (url.pathname === "/api/recent-requests") response.headers.set("cache-control", "private, no-store")
+  return response
 }
