@@ -21,12 +21,15 @@ function transportEnvironment(
     GIT_CONFIG_COUNT: "0",
   }
   if (!isClone || !cloneEnvironment) return environment
-  if (cloneEnvironment.GIT_CONFIG_KEY_0 !== "http.https://github.com/.extraheader") {
+  const proxy = cloneEnvironment.GIT_CONFIG_KEY_0 === "url.http://git.aboiteau/.insteadOf"
+  const headerKey = proxy ? cloneEnvironment.GIT_CONFIG_KEY_1 : cloneEnvironment.GIT_CONFIG_KEY_0
+  const headerValue = proxy ? cloneEnvironment.GIT_CONFIG_VALUE_1 : cloneEnvironment.GIT_CONFIG_VALUE_0
+  if (headerKey !== "http.http://git.aboiteau/.extraheader" && headerKey !== "http.https://github.com/.extraheader") {
     throw new Error("Unexpected clone credential scope")
   }
   environment.GIT_CONFIG_COUNT = "1"
   environment.GIT_CONFIG_KEY_0 = `http.${git.origin}/.extraheader`
-  environment.GIT_CONFIG_VALUE_0 = cloneEnvironment.GIT_CONFIG_VALUE_0
+  environment.GIT_CONFIG_VALUE_0 = headerValue
   return environment
 }
 

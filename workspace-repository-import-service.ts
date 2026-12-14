@@ -16,7 +16,6 @@ export interface WorkspaceRepositoryImportScope {
   runDir: string
   readiness: WorkspaceReadiness
   binding: WorkspaceRepositoryBinding
-  githubToken: () => string
   perform?: (action: Parameters<typeof executeRepositoryAction>[0]) => ReturnType<typeof executeRepositoryAction>
 }
 
@@ -138,7 +137,6 @@ async function importForScope(input: ImportRequest, scope: WorkspaceRepositoryIm
     workspace: scope.workspace,
     stateRoot: scope.stateRoot,
     runDir: scope.runDir,
-    authorization: scope.githubToken,
     perform: action => scope.perform ? scope.perform(action) : executeRepositoryAction(action),
   })
   host.configure(scope.binding)

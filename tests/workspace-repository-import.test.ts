@@ -246,7 +246,7 @@ describe("authenticated private Git import into Stow", () => {
     }
   })
 
-  test("rejects the wrong credential before materialization or Stow head publication", async () => {
+  test("rejects a non-gpx credential before any Git request or Stow head publication", async () => {
     const root = mkdtempSync(join(tmpdir(), "aboiteau-private-import-denied-")), fixture = await makeGitFixture(root)
     const shared = new Map<string, Uint8Array>()
     let writes = 0
@@ -258,7 +258,8 @@ describe("authenticated private Git import into Stow", () => {
         ...store.store,
         create: async (files, candidateRevisionID) => { writes++; return store.store.create(files, candidateRevisionID) },
       } })).rejects.toThrow()
-      expect(fixture.counts().rejected).toBeGreaterThan(0)
+      // Fail closed before transport: only a Worker-issued gpx_ grant is accepted.
+      expect(fixture.counts().rejected).toBe(0)
       expect(writes).toBe(0)
       expect(await import("node:fs/promises").then(fs => fs.readdir(host.workspace))).toEqual([".stow"])
       expect(shared.size).toBe(0)
