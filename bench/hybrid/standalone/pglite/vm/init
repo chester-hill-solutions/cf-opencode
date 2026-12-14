@@ -10,6 +10,26 @@ mount -t sysfs none /sys
 exec </dev/console >/dev/console 2>&1
 insmod /virtio_blk.ko
 sleep 0.2
+if grep -q 'oracle=transfer,' /proc/cmdline; then
+  umask 077
+  for file in /sys/class/block/vd*/serial; do
+    serial=$(cat "$file")
+    case "$serial" in
+      journal|archive|key|receipts|reference)
+        disk=${file%/serial}
+        ln -s "/dev/${disk##*/}" "/run/$serial" ;;
+      *) exit 2 ;;
+    esac
+  done
+  mount -t ext4 /run/journal /tmp
+  # Check before Bun can create a transpiler cache or other scratch files.
+  [ "$(ls -A /tmp)" = lost+found ] && [ -z "$(ls -A /tmp/lost+found)" ] || exec poweroff -f
+  cd /work
+  bun --no-env-file --no-install /bench/hybrid/standalone/pglite/vm/transfer.ts 2>/dev/null || poweroff -f
+  umount /tmp
+  echo TRANSFER-END
+  exec poweroff -f
+fi
 if grep -Eq 'oracle=journal-(dir|owner),' /proc/cmdline; then
   if grep -q 'oracle=journal-owner,read,' /proc/cmdline; then
     # Receive the killed owner's generation over serial, off the test disk.
