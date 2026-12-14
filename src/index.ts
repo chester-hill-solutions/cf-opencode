@@ -52,6 +52,7 @@ import { accountStateKey } from "./tenancy"
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
 export { BrokerEgress } from "./provider-channel/broker-egress"
+export { GitEgress } from "./git-egress-entrypoint"
 export { ProviderEgress } from "./provider-egress-entrypoint"
 export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 

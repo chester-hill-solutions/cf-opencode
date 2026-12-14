@@ -1,0 +1,127 @@
+name: R1-7a Native Outbound Proof
+
+# MANUAL, OPT-IN, DISPOSABLE. Authored but NOT executed. A run deploys a
+# disposable staging Worker + Container (billing applies) and deletes it after
+# the probe. Requires explicit human approval for deploy/cost before dispatch.
+#
+# Uses scripts/provider-egress-qualification (pinned evented image, 1 vCPU /
+# 2 GiB, enableInternet:false, fixed host provider.aboiteau) with a synthetic
+# upstream secret only. Never point this at production resources.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type run-disposable-cloudflare-container to approve a disposable deploy
+        required: true
+        type: string
+      image:
+        description: Pinned evented image digest to qualify
+        required: true
+        type: string
+      keep_on_failure:
+        description: Keep the disposable Worker when verify fails (manual cleanup required)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native-outbound-proof:
+    if: inputs.confirm == 'run-disposable-cloudflare-container'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      IMAGE: ${{ inputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install harness dependencies
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd runtime/opencode --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+
+      - name: Render disposable qualification config
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_ACCOUNT_ID:?account id variable is required}"
+          : "${IMAGE:?image digest input is required}"
+          python3 - <<'PY'
+          import json, os, re, uuid
+          from pathlib import Path
+          src = Path("scripts/provider-egress-qualification/wrangler.template.jsonc")
+          text = re.sub(r"^\s*//.*$", "", src.read_text(), flags=re.M)
+          config = json.loads(text)
+          config["name"] = "aboiteau-r1-7a-native-" + uuid.uuid4().hex[:8]
+          config["account_id"] = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          config["main"] = "./worker.ts"
+          config["workers_dev"] = True
+          config["containers"][0]["images"]["evented"]["image"] = os.environ["IMAGE"]
+          out = Path("scripts/provider-egress-qualification/wrangler.native-proof.generated.json")
+          out.write_text(json.dumps(config, indent=2) + "\n")
+          print("generated", out, config["name"])
+          PY
+          echo "CONFIG=scripts/provider-egress-qualification/wrangler.native-proof.generated.json" >> "$GITHUB_ENV"
+
+      - name: Deploy disposable fixture
+        id: deploy
+        run: |
+          set -euo pipefail
+          OUT=$(npx wrangler deploy --config "$CONFIG" 2>&1)
+          echo "$OUT"
+          URL=$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | tail -1)
+          test -n "$URL"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          printf 'API_TOKEN=%s\n' "r1-7a-native-$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          printf 'UPSTREAM_SECRET=R1_7A_UPSTREAM_%s\n' "$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+
+      - name: Set synthetic fixture secrets
+        run: |
+          set -euo pipefail
+          printf '%s' "$API_TOKEN" | npx wrangler secret put API_TOKEN --config "$CONFIG"
+          printf '%s' "$UPSTREAM_SECRET" | npx wrangler secret put PROVIDER_PROXY_API_KEY --config "$CONFIG"
+
+      - name: Run prepare, verify and cleanup
+        run: |
+          set -euo pipefail
+          URL="${{ steps.deploy.outputs.url }}"
+          for stage in prepare verify cleanup; do
+            echo "== $stage =="
+            curl --fail-with-body --silent --show-error --max-time 180 \
+              -X POST "$URL/$stage" \
+              -H "authorization: Bearer $API_TOKEN" \
+              -H "content-type: application/json" \
+              -d '{}' | tee "r1-7a-native-$stage.json"
+            echo
+          done
+          cp r1-7a-native-verify.json "$RUNNER_TEMP/r1-7a-native-verify.json"
+
+      - name: Upload allowlisted receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-7a-native-receipt
+          path: |
+            ${{ runner.temp }}/r1-7a-native-verify.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Delete disposable fixture
+        if: ${{ always() && !(inputs.keep_on_failure && failure()) }}
+        run: |
+          set +e
+          curl --silent --show-error --max-time 60 -X POST "${{ steps.deploy.outputs.url }}/cleanup" \
+            -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" -d '{}' >/dev/null
+          npx wrangler delete --name "$(python3 -c 'import json,os;print(json.load(open(os.environ["CONFIG"]))["name"])')" --force
+          rm -f "$CONFIG"
