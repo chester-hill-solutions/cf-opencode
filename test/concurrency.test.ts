@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
@@ -22,8 +22,7 @@ async function setTestBudget(dailyBudgetUSD: number): Promise<void> {
  * Concurrency regression: two deliveries of the same Slack event reach the same
  * Durable Object at once. The claim must admit exactly one prompt.
  *
- * The container is replaced with an injected transport inside the DO; no
- * network and no global fetch stubbing (the DO runs in its own isolate).
+ * Inject the container transport and intercept Slack at the HTTP boundary.
  */
 
 function fakeContainer(prompts: { count: number }) {
@@ -545,13 +544,19 @@ describe("conversation concurrency", () => {
     })
   })
 
-  it("admits a duplicate Slack event exactly once", async () => {
+  it("admits a duplicate Slack event exactly once", async ({ onTestFinished }) => {
     await setTestBudget(0)
+    const endpoint = "https://slack.com/api/conversations.history"
+    const history = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== endpoint || init?.method !== "POST") throw new Error("Unexpected Slack request")
+      return Response.json({ ok: true, messages: [] })
+    })
+    vi.stubGlobal("fetch", history)
+    onTestFinished(() => { vi.unstubAllGlobals() })
     const stub = env.CONVERSATION.getByName("C1:dup")
     const result = await runInDurableObject(stub, async (instance) => {
       const prompts = { count: 0 }
       instance.transport = fakeContainer(prompts)
-      ;(instance as unknown as { slack: unknown }).slack = async () => ({ ok: true, messages: [] })
 
       const body = JSON.stringify({
         eventID: "evt_dup",
@@ -564,11 +569,16 @@ describe("conversation concurrency", () => {
         instance.fetch(new Request("https://conversation/slack", { method: "POST", body })),
       ])
 
-      const bodies = await Promise.all([first.text(), second.text()])
+      const bodies = await Promise.all([first.json(), second.json()])
       return { statuses: [first.status, second.status], bodies, prompts: prompts.count }
     })
 
     expect(result.statuses).toEqual([200, 200])
+    expect(result.bodies).toEqual(expect.arrayContaining([{ ok: true, sessionID: "ses_1" }, { ok: true, duplicate: true }]))
+    // Context failures are swallowed, so verify every attempted request after dispatch.
+    expect(history.mock.calls.map(([url, init]) => ({
+      url, method: init?.method, body: JSON.parse(String(init?.body ?? "null")),
+    }))).toEqual([{ url: endpoint, method: "POST", body: { channel: "C1", latest: "1", inclusive: false, limit: 20 } }])
     expect(result.prompts).toBe(1)
   })
 })

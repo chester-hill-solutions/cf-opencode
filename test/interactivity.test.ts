@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { captureSlackIntake, signedSlackEvent } from "./helpers/slack-events"
+import { captureSlackReactions, eyes } from "./helpers/slack-requests"
 
 /**
  * Route-level coverage for the Slack adapters: the signature gate, the
@@ -191,10 +192,12 @@ describe("Slack interactivity", () => {
 })
 
 describe("Slack event routing", () => {
-  async function dispatch(event: Record<string, unknown>, eventID: string) {
+  async function dispatch(event: Record<string, unknown>, eventID: string, reaction: ReturnType<typeof eyes>) {
     const { env, ctx, calls, settle } = harness()
+    const assertReactions = captureSlackReactions()
     const response = await worker.fetch(await signedSlackEvent(event, { eventID }), env, ctx)
     await settle()
+    assertReactions(reaction)
     return { status: response.status, calls }
   }
 
@@ -202,6 +205,7 @@ describe("Slack event routing", () => {
     const { status, calls } = await dispatch(
       { type: "message", channel: "D1", channel_type: "im", ts: "10", text: "hello" },
       "evt_dm",
+      eyes("D1", "10"),
     )
     expect(status).toBe(200)
     expect(calls).toHaveLength(1)
@@ -213,6 +217,7 @@ describe("Slack event routing", () => {
     const { calls } = await dispatch(
       { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", text: "<@UBOT> hello" },
       "evt_thread",
+      eyes("C1", "11"),
     )
     expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "C1:10", dispatch: { replyTs: "10" } } })
   })
@@ -221,6 +226,7 @@ describe("Slack event routing", () => {
     const { calls } = await dispatch(
       { type: "app_mention", channel: "C1", ts: "12", text: "<@UBOT> hello" },
       "evt_top",
+      eyes("C1", "12"),
     )
     expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "C1:12", dispatch: { replyTs: "12" } } })
   })
