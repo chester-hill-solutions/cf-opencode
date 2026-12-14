@@ -28,6 +28,11 @@ on:
         description: Extra image tag (sha is always added)
         required: false
         default: ci
+      probe_only:
+        description: Run only the native R1-7 uid-1001 probe (skip image build and digest PR)
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -52,7 +57,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || vars.IMAGE_CI == 'true'
+    if: (github.event_name == 'workflow_dispatch' && !inputs.probe_only) || (github.event_name == 'push' && vars.IMAGE_CI == 'true')
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -170,3 +175,69 @@ jobs:
                 [ -n "$number" ] || continue
                 gh pr close "$number" --comment "Superseded by the digest built from ${GITHUB_SHA}."
               done
+
+  # R1-7 native evidence job. Not a release gate: exit 2 is the expected
+  # KNOWN_OPEN_G1 result while the credential boundary is unbuilt. Only a probe
+  # failure (any other exit code) fails the job. Dispatch with probe_only=true
+  # to run this without building, pushing or repinning the image.
+  native-probe:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install harness dependencies
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd runtime/opencode --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+
+      - name: Build the conversation image locally
+        run: docker build --platform linux/amd64 -f Dockerfile -t cf-opencode:r1-7 .
+
+      - name: Run the uid-1001 credential-boundary probe
+        env:
+          IMAGE: cf-opencode:r1-7
+        run: |
+          set +e
+          bun scripts/probe-credential-boundary.ts > "$RUNNER_TEMP/r1-7-native.json" 2> "$RUNNER_TEMP/r1-7-native.err"
+          code=$?
+          cat "$RUNNER_TEMP/r1-7-native.json"
+          cat "$RUNNER_TEMP/r1-7-native.err" >&2
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0) echo "::notice::probe reached no marker; that is not a pass. Re-qualify the artifact before trusting it." ;;
+            2) echo "::warning::KNOWN_OPEN_G1 - a synthetic marker was recovered or deleted. Recorded evidence, not a green gate." ;;
+            *) echo "::error::probe failed with exit $code"; exit "$code" ;;
+          esac
+
+      - name: Summarize the probe
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### R1-7 native probe (uid 1001, --network none)"
+            echo
+            if command -v jq >/dev/null; then
+              jq -r '.reads | to_entries[] | "- `\(.key)`: \(.value | to_entries | map("\(.key)=\(.value)") | join(", "))"' \
+                "$RUNNER_TEMP/r1-7-native.json" 2>/dev/null || true
+              jq -r '"- finding: `\(.finding)`"' "$RUNNER_TEMP/r1-7-native.json" 2>/dev/null || true
+            else
+              cat "$RUNNER_TEMP/r1-7-native.err"
+            fi
+            echo
+            echo "Exit 2 means KNOWN_OPEN_G1: credentials are still reachable inside the sandbox. G1 stays open."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: r1-7-native-probe
+          path: |
+            ${{ runner.temp }}/r1-7-native.json
+            ${{ runner.temp }}/r1-7-native.err
+          if-no-files-found: ignore
+          retention-days: 30

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildOpencodeEnv, buildStowEnv } from "../control-server"
+import { buildOpencodeEnv, buildStowEnv, cloneArgs, cloneEnvironment } from "../control-server"
 import { ACCOUNTING_POLICY_CONTENT } from "../src/accounting-policy"
 import type { WorkspaceReadiness } from "../stow-workspace"
 
@@ -119,6 +119,23 @@ describe("buildOpencodeEnv", () => {
 
   test("refuses to start OpenCode without validated native workspace readiness", () => {
     expect(() => buildOpencodeEnv({}, "pw", undefined)).toThrow("validated native workspace readiness is required")
+  })
+
+  test("keeps private clone credentials out of process arguments", () => {
+    const token = "ghp_synthetic_clone_credential"
+    const args = cloneArgs("https://github.com/owner/private", "main")
+    expect(args).toEqual([
+      "clone", "--depth", "1", "--branch", "main", "https://github.com/owner/private",
+    ])
+    expect(args.join(" ")).not.toContain(token)
+    expect(args.join(" ")).not.toContain("extraheader")
+    expect(args.join(" ")).not.toContain("AUTHORIZATION")
+
+    const env = cloneEnvironment(token)
+    expect(env.GIT_CONFIG_COUNT).toBe("1")
+    expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader")
+    const encoded = env.GIT_CONFIG_VALUE_0?.slice("AUTHORIZATION: basic ".length) ?? ""
+    expect(Buffer.from(encoded, "base64").toString()).toBe(`x-access-token:${token}`)
   })
 
   test("gives native Stow only its curated runtime environment", () => {

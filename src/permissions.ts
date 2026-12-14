@@ -88,15 +88,45 @@ export const DENY_COMMANDS = [
 ] as const
 
 /**
+ * Flags that turn the allowlisted read commands `find` and `rg` into
+ * deletion or execution. `find *` and `rg *` stay allowed for searching
+ * (recorded user decision 2026-12-07); these flags are denied outright.
+ *
+ * This is a UX guardrail over command strings, **not** OS isolation. The same
+ * deny list is reachable by quote-splitting a flag, by an allowed command that
+ * runs repository code (`bun test`), and by any path that bypasses the
+ * evaluator. G1's credential boundary is the egress proxy and the native uid
+ * proof in R1-7/R1-7a, not these patterns.
+ */
+export const EXEC_FLAG_DENIES = [
+  // Destructive: delete matched entries on the agent's filesystem.
+  "find*-delete",
+  "find*-delete *",
+  // Process execution: the named script runs without naming the state root.
+  "find*-exec *",
+  "find*-execdir *",
+  "find*-ok *",
+  "find*-okdir *",
+  // File writes to an arbitrary path, including harness state.
+  "find*-fprint *",
+  "find*-fprint0 *",
+  "find*-fprintf *",
+  "find*-fls *",
+  // `rg --pre` runs a command per searched file.
+  "rg*--pre*",
+] as const
+
+/**
  * Build the complete rule list for the container config. Order matters because
  * OpenCode uses the last matching rule: broad catch-all asks come first so
  * the specific allow/ask exceptions below them win, and hard denials come
  * last. Putting a catch-all after the allow list would have made every shell
  * command ask (and every edit ask) regardless of the list.
  *
- * `DENY_COMMANDS` and the credential/SSRF denials are appended regardless of
- * settings. An operator may add denials but cannot remove these: a settings
- * save must not be able to turn the safety policy off.
+ * `DENY_COMMANDS`, the exec-capable flag denials and the credential/SSRF
+ * denials are appended regardless of settings. An operator may add denials but
+ * cannot remove these: a settings save must not be able to turn the safety
+ * policy off.
  */
 export function buildPermissionRules(
   lists: PermissionLists = {},
@@ -104,7 +134,7 @@ export function buildPermissionRules(
   stateRoot = "/var/lib/aboiteau/state",
 ): PermissionRule[] {
   const shellDenies = [...(lists.deny ?? [])]
-  for (const command of DENY_COMMANDS) {
+  for (const command of [...DENY_COMMANDS, ...EXEC_FLAG_DENIES]) {
     if (!shellDenies.includes(command)) shellDenies.push(command)
   }
   // The live state root holds OpenCode's config and provider credentials. It
