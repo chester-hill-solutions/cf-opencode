@@ -12,6 +12,7 @@ import { AgentSwitcher } from "../shared/agent-switcher"
 import { usePendingWorkRequests, useSession } from "../shared/session"
 import { conversationLink } from "../shared/work-link"
 import type { Conversation, Overview } from "../workspace/data"
+import { RecentRequestsButton } from "../workspace/recent-requests"
 import type { WorkSubmission } from "../workspace/work-submissions"
 import { ChatThread } from "./thread"
 
@@ -146,6 +147,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
                 <RefreshCw size={16} aria-hidden="true" />
               </Button>
             </div>
+            <RecentRequestsButton recovery={props.recovery} conversation={choice.key} />
             <Typography as="h2" variant="caption" className="mt-4 font-semibold">Recent conversations</Typography>
           </SidebarHeader>
           <SidebarContent>

@@ -26,6 +26,7 @@ import { ConversationReconciliation } from "./conversation/reconciliation"
 import { ConversationAccountingCutover } from "./conversation/accounting-cutover"
 import { ConversationDeliveryControls, scheduleDeliveryJobs } from "./conversation/delivery-controls"
 import { ConversationMessagePipeline } from "./conversation/message-pipeline"
+import { recordCandidate, recentProjection, withoutCreators } from "./conversation/recent-requests"
 import { conversationTracing } from "./telemetry"
 import { createOperatorNativeCheckGrants, connectOperatorNativeChecks, nativeCheckMaintenance,
   nativeCheckPassiveRoute, operatorNativeCheckGrants, revokeOperatorNativeCheckGrant } from "./conversation/native-check-registration"
@@ -669,7 +670,8 @@ export class Conversation extends DurableObject<Env> {
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, ...this.controlPlane.questionHandlers(request), cancel: (id) => cancelTurn(this.deliveryControls, id) })
+    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, ...this.controlPlane.questionHandlers(request),
+      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id) => cancelTurn(this.deliveryControls, id) })
     if (passive) return passive
     await this.scheduler.captureLegacyAlarmMigration(false)
     return this.lifecycle.fetch(request)
@@ -795,7 +797,7 @@ export class Conversation extends DurableObject<Env> {
       if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
       return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
     }
-    if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
+    if (url.pathname === "/state") return Response.json({ ...withoutCreators(await this.store.get()), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
     if (url.pathname === "/health") return Response.json({ ok: true })
     if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
     if (url.pathname === "/provider-status") return this.providerOnboarding.providerStatus(request)
@@ -936,10 +938,8 @@ export class Conversation extends DurableObject<Env> {
   /** Built on first use: the constructor only wires collaborators. */
   private get messagePipeline(): ConversationMessagePipeline {
     return this.messages ??= new ConversationMessagePipeline({
-      store: this.store,
-      admissions: this.admissions,
-      deliveryControls: this.deliveryControls,
-      sessions: this.sessions,
+      store: this.store, admissions: this.admissions, deliveryControls: this.deliveryControls, sessions: this.sessions,
+      rememberBrowserRequest: (creator, key) => recordCandidate(this.env, this.key, creator, key),
       recovery: {
         providerRepairPending: () => this.providerRepair.hasPending(),
         workspacePending: () => this.workspaceLifecycle.hasPending(),

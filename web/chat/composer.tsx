@@ -14,7 +14,7 @@ interface InputProps {
   queued: boolean
   prompt: Ref<HTMLTextAreaElement>
   submit(event: FormEvent<HTMLFormElement>): void
-  recovering?: string
+  recovering?: ReactNode
   warning?: string
   onActivity?(): void
   canRetry: boolean

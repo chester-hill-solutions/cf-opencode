@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
 const origin = "https://chat.invalid"
 const screenshots = Bun.env.CHAT_SCREENSHOTS
@@ -34,6 +35,7 @@ function requests(step: number) {
 function fixture() {
   const state = {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
+    admission: undefined as Awaited<ReturnType<typeof admittedRequest>> | undefined,
     emptyActivity: false, denyActivity: false, turnReads: 0,
     unexpected: [] as string[], answers: 0, stream: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
@@ -62,7 +64,7 @@ function fixture() {
       slackConnected: false, turns: ids.map(turn),
     } })
   }
-  function send(route: Route) {
+  async function send(route: Route) {
     const body = route.request().postDataJSON()
     assert.deepEqual(body.workOrder, { retainGoal: true })
     assert.equal(body.delivery, "queue")
@@ -74,6 +76,7 @@ function fixture() {
     }
     assert.equal(body.text, prompt)
     state.receipt = body.idempotencyKey
+    state.admission = await admittedRequest(state.receipt, state.key, body.text)
     return route.abort()
   }
   const conversation: Record<string, (route: Route) => Promise<void>> = {
@@ -159,7 +162,7 @@ function fixture() {
     const { tenantID, agentID } = state.team ? agents[1] : agents[0]
     const agentScope = "scope-" + tenantID
     if (path === "/api/session") return route.fulfill({ json: {
-      user: { id: "one", email: "one@example.invalid" }, session: { id: "browser-one" },
+      user: recentCreator, session: { id: "browser-one" },
       csrfToken: "csrf-test", agents, agentScope, binding: { tenantID, agentID },
     } })
     const headers = request.headers()
@@ -263,6 +266,10 @@ async function recover(page: Page, state: State) {
   assert(await page.getByRole("alert").isHidden())
   assert.equal(await button(page, "Check receipt").locator("svg").count(), 0)
   await check(page, "recovery")
+  assert(state.admission)
+  await verifyRecentRequests(page, {
+    agent: agents[0], user: recentCreator, sessionID: "browser-one", scope: "scope-mine",
+  }, state.admission, message)
   await inspectActivity(page, state)
   assert.equal(await message.inputValue(), prompt)
   await message.fill("Changed request")

@@ -74,13 +74,13 @@ async function resume(env: Env, owner: Bound, signIn: (email: string) => Promise
   expect(await cold.keys()).toEqual(after)
 }
 
-async function join(env: Env, owner: Bound, guest: Bound) {
+export async function join(env: Env, owner: Bound, guest: Bound, role: "member" | "admin" = "member") {
   const host = browser(env, owner), peer = browser(env, guest)
   const [home, initial] = await Promise.all([host.read(), peer.read()])
   const team = "/api/workspace/members"
   const revision = async () => (await (await host.call(home, team)).json<{ revision: string }>()).revision
   const issue = await host.call(home, "/api/workspace/invitations", {
-    email: guest.email, role: "member", expectedRevision: await revision(),
+    email: guest.email, role, expectedRevision: await revision(),
   })
   const { workspaceID, invitationID, token } = await issue.json<{ workspaceID: string; invitationID: string; token: string }>()
   expect((await peer.call(initial, "/api/workspace/accept", { workspaceID, invitationID, token })).ok).toBe(true)
