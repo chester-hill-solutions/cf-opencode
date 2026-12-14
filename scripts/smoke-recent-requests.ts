@@ -132,7 +132,13 @@ async function browse(page: Page, fixture: Fixture, accepted: Admission) {
   await dialog(page).getByText(/Some older requests may be missing/).waitFor()
   assert.equal(await dialog(page).getByRole("listitem").count(), 5)
   if (page.viewportSize()?.width === 320) await captureRecent(page, "middle")
-  assert(await dialog(page).locator(".objective-footer").evaluate(el => parseFloat(getComputedStyle(el).borderTopWidth) > 0))
+  const separator = dialog(page).locator('[data-slot="separator"]:has(+ .objective-footer)')
+  assert(await separator.isVisible(), "The request footer needs a visible separator")
+  assert(await separator.evaluate(el => {
+    const line = el.getBoundingClientRect()
+    const footer = el.nextElementSibling?.getBoundingClientRect()
+    return footer && line.height > 0 && line.width === footer.width && line.bottom === footer.top
+  }), "The separator must span the top of the request footer")
   for (const name of ["Refresh", "Newer requests", "Older requests"]) {
     const control = dialog(page).getByRole("button", { name, exact: true })
     assert(await control.evaluate(button => {

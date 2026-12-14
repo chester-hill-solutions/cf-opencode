@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { History } from "lucide-react"
 import {
-  Button, Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, ScrollArea, Status,
+  Button, Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, ScrollArea, Separator, Status,
 } from "@aboiteau/ui"
 import { localReference, readRequestPage, type PageCursor, type RequestPage } from "./recent-request-data"
 import type { WorkSubmission } from "./work-submissions"
@@ -65,7 +65,7 @@ export function LocalRequestReference({ scope, item }: { scope: string | null; i
 
 function RequestButtons({ view, load }: { view: View; load(cursor?: PageCursor): Promise<void> }) {
   const page = view?.kind === "ready" ? view : undefined
-  return <div className="objective-footer border-t border-border">
+  return <div className="objective-footer">
     <Button type="button" className="min-h-11 px-2" variant="outline" isDisabled={!view} onPress={() => void load()}>Refresh</Button>
     {page?.newer && <Button type="button" className="min-h-11 px-2" variant="outline"
       aria-label="Newer requests" onPress={() => void load(page.newer)}>Newer</Button>}
@@ -125,7 +125,10 @@ export function RecentRequestsButton({ recovery, conversation }: Props) {
         )}
         <RequestResults view={view} local={local} />
       </ScrollArea>
-      <RequestButtons view={view} load={load} />
+      <div>
+        <Separator />
+        <RequestButtons view={view} load={load} />
+      </div>
     </Dialog>
   </DialogTrigger>
 }
