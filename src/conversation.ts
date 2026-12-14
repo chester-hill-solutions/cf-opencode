@@ -330,7 +330,7 @@ export class Conversation extends DurableObject<Env> {
       env: () => this.env,
       configuration: {
         settings: () => this.settings(),
-        githubToken: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), gitProxyAvailable: () => typeof Reflect.get(this.ctx.exports, "GitEgress") === "function",
+        gitProxyAvailable: () => typeof Reflect.get(this.ctx.exports, "GitEgress") === "function",
       },
       activity: {
         pumping: () => this.turnExecution.isPumping,

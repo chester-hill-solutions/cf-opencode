@@ -68,7 +68,6 @@ export interface ConversationReadinessOptions {
   env(): ReadinessEnv
   configuration: {
     settings(): Promise<HarnessSettings>
-    githubToken(): Promise<string | undefined>
     /** True when the runtime installs GitEgress, so /configure carries no real token. */
     gitProxyAvailable?(): boolean
   }
@@ -410,7 +409,6 @@ export class ConversationReadiness {
       // control server's Git runner, and the general default clone does the same.
       // It is never written into the checkout or handed to the agent's shell, so
       // repository-controlled code cannot read it.
-      const githubToken = configureGithubToken(skipCredentials, this.options.configuration.gitProxyAvailable?.() === true, await this.options.configuration.githubToken())
 
       const { workspaceRepo: _defaultRepo, workspaceBranch: _defaultBranch, ...boundSettings } = settings
       // Restore/re-observation can need the trusted binding even while accepted
@@ -418,7 +416,7 @@ export class ConversationReadiness {
       const bindingOnly = repository && (busy || upgradePending)
       const configured = await control.fetch("http://container/configure", {
         method: "POST",
-        body: JSON.stringify({ brokerToken, ...(bindingOnly ? {} : repository ? boundSettings : settings), ...(githubToken ? { githubToken } : {}),
+        body: JSON.stringify({ brokerToken, ...(bindingOnly ? {} : repository ? boundSettings : settings), 
           ...(repository ? { workspaceRepository: repository } : {}) }),
         signal: AbortSignal.timeout(10_000),
       })

@@ -34,6 +34,7 @@
 
 import { spawn } from "bun"
 import { brokerConfig } from "./src/provider-proxy-config"
+import { gitCloneEnvironment } from "./src/git-clone-env"
 import { createHash, randomBytes } from "node:crypto"
 import {
   constants,
@@ -112,7 +113,6 @@ const CONTROL_TOKEN = process.env.CONTROL_TOKEN ?? ""
 let workspaceRepo = process.env.WORKSPACE_REPO ?? ""
 let workspaceBranch = process.env.WORKSPACE_BRANCH ?? "main"
 /** GitHub token for cloning private repositories; memory only, never persisted. */
-let githubToken = ""
 const MARKER = `${STATE_ROOT}/initialized`
 /** The unprivileged user that owns the workspace and runs OpenCode. */
 const AGENT_UID = Number(process.env.AGENT_UID ?? 1001)
@@ -135,7 +135,7 @@ const repositoryHost = new WorkspaceRepositoryHost({
   // Read at clone time: /configure may set the token after this host is built.
   // A scoped proxy grant is preferred for the bound clone too; the real token
   // remains only for runtimes without GitEgress (explicit fallback).
-  authorization: () => process.env.GIT_PROXY_TOKEN || githubToken,
+  authorization: () => process.env.GIT_PROXY_TOKEN ?? "",
 })
 
 /** The binding-conflict response, with the container's bounded reason. */
@@ -488,45 +488,15 @@ async function opencodeFetch(path: string, init?: { method?: string; body?: unkn
   })
 }
 
-/**
- * Credential header for one private clone.
- *
- * Git accepts the same config through GIT_CONFIG_COUNT/KEY/VALUE. The token is
- * deliberately not an argument: the clone runs as root, and argv is visible to
- * every UID. A root-only environment is not readable by the agent.
- */
-export function cloneEnvironment(token: string): Record<string, string> {
-  const encoded = Buffer.from(`x-access-token:${token}`).toString("base64")
-  return {
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${encoded}`,
-  }
-}
-
 /** Clone arguments; credentials travel in {@link cloneEnvironment}, never argv. */
 export function cloneArgs(repo: string, branch = workspaceBranch): string[] {
   return ["clone", "--depth", "1", "--branch", branch, repo]
 }
 
 /** GitHub-only credential injection for a clone of `repo`. */
-export function gitCloneEnvironment(repo: string, proxyToken: string | undefined, fallbackToken: string): Record<string, string> {
-  if (!/^https:\/\/github\.com\//.test(repo)) return {}
-  if (proxyToken) {
-    const encoded = Buffer.from(`x-access-token:${proxyToken}`).toString("base64")
-    return {
-      GIT_CONFIG_COUNT: "2",
-      GIT_CONFIG_KEY_0: "url.http://git.aboiteau/.insteadOf",
-      GIT_CONFIG_VALUE_0: "https://github.com/",
-      GIT_CONFIG_KEY_1: "http.http://git.aboiteau/.extraheader",
-      GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${encoded}`,
-    }
-  }
-  return fallbackToken ? cloneEnvironment(fallbackToken) : {}
-}
-
 function cloneEnvironmentFor(repo: string): Record<string, string> {
-  return gitCloneEnvironment(repo, process.env.GIT_PROXY_TOKEN, githubToken)
+  if (!/^https:\/\/github\.com\//.test(repo)) return {}
+  return gitCloneEnvironment(repo, process.env.GIT_PROXY_TOKEN)
 }
 
 /**
@@ -1020,7 +990,6 @@ type ContainerConfiguration = {
   model?: string
   brokerToken?: string
   permissions?: PermissionLists
-  githubToken?: string
   workspaceRepository?: unknown
 }
 
@@ -1739,6 +1708,7 @@ if (import.meta.main) Bun.serve({
     if (url.pathname === "/configure" && request.method === "POST") {
       return enqueueLifecycle(async () => {
       const settings = (await request.json()) as ContainerConfiguration
+      if (Object.hasOwn(settings, "githubToken")) return Response.json({ error: "githubToken is not accepted" }, { status: 400 })
       let broker: string | undefined
       try {
         const binding = settings.workspaceRepository === undefined ? repositoryHost.selection() : parseWorkspaceRepositoryBinding(settings.workspaceRepository)
@@ -1750,7 +1720,6 @@ if (import.meta.main) Bun.serve({
         }
         // Both paths need it: a binding clones through the bounded Git runner, and
         // a general workspace clones the default repository. Neither persists it.
-        if (typeof settings.githubToken === "string") githubToken = settings.githubToken
         // Reattaching trusted binding metadata while observing busy work must
         // not rewrite its effective model or permissions.
         if (settings.workspaceRepository === undefined || Object.hasOwn(settings, "model") || Object.hasOwn(settings, "permissions")) broker = writeOpencodeConfig(settings.model, settings.permissions, settings.brokerToken)
