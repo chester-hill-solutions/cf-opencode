@@ -1,0 +1,58 @@
+import { expect, test } from "bun:test"
+import { inventory } from "../bench/hybrid/workflows/check"
+import { coverage } from "../bench/hybrid/conformance/run"
+import { challenge, corpus, expected, fresh, marker, validate } from "../bench/hybrid/conformance/contract"
+
+test("the smoke consumes the registered #482 scoped edit pair and rejects gaps or disabled paths", () => {
+  const matrix = inventory()
+  expect(coverage(matrix).registrations).toEqual([corpus.edit, corpus.inspect])
+  expect(() => coverage({ ...matrix, workflows: [] })).toThrow("files workflow")
+  for (const id of [corpus.edit, corpus.inspect]) {
+    const registrations = matrix.registrations.filter(row => row.id !== id)
+    expect(() => coverage({ ...matrix, registrations })).toThrow("registration")
+    const entry = matrix.registrations.find(row => row.id === id)
+    if (!entry) throw Error("Missing #482 registration")
+    expect(() => coverage({ ...matrix, registrations: [...registrations, { ...entry, status: "disabled" }] })).toThrow("registration")
+  }
+})
+
+test("a host cannot substitute stale, malformed, missing, duplicate or wrong-transport evidence", async () => {
+  const run = fresh()
+  const worker = await expected(run, "worker")
+  const evidence = marker + JSON.stringify(worker)
+  expect(await validate(run, "worker", evidence)).toEqual(worker)
+  await expect(validate(run, "bun", evidence)).rejects.toThrow("host receipt")
+  await expect(validate(fresh(), "worker", evidence)).rejects.toThrow("host receipt")
+  for (const output of ["", marker + "{", evidence + "\n" + evidence, "prefix" + evidence]) {
+    await expect(validate(run, "worker", output)).rejects.toThrow("host receipt")
+  }
+  expect(() => challenge(JSON.stringify({ ...run, base: run.operation }))).toThrow("identity")
+})
+
+test("correct input still fails when the effect, durable bytes or access checks differ", async () => {
+  const run = fresh()
+  const receipt = await expected(run, "bun")
+  for (const mutation of [
+    { edits: 2 }, { headPublications: 0 }, { receipts: 2 }, { recoveryWrites: 1 },
+    { content: "wrong" }, { terminal: "unknown" }, { replay: false }, { changedRejected: false },
+    { foreignSessionRejected: false }, { foreignOperationRejected: false }, { extra: true },
+  ]) {
+    await expect(validate(run, "bun", marker + JSON.stringify({ ...receipt, ...mutation }))).rejects.toThrow("host receipt")
+  }
+})
+
+test("qualification stays blocked and unsupported CLI modes never run the default profile", () => {
+  const invoke = (arg: string) => Bun.spawnSync({
+    cmd: [process.execPath, "--no-env-file", "--no-install", "bench/hybrid/conformance/run.ts", arg],
+    stdout: "pipe", stderr: "pipe", timeout: 10_000,
+  })
+  const full = invoke("--qualify")
+  expect(full.exitCode).toBe(1)
+  expect(JSON.parse(full.stdout.toString())).toMatchObject({
+    profile: "full", status: "blocked", fullQualification: false, prerequisites: [475, 469],
+    command: "bun --no-env-file --no-install bench/hybrid/conformance/run.ts --qualify",
+  })
+  const typo = invoke("--qualfy")
+  expect(typo.exitCode).toBe(2)
+  expect(typo.stderr.toString()).toContain("Usage:")
+})

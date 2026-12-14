@@ -138,7 +138,7 @@ do not establish host power-loss durability or authorize a cutover.
 ## Opt-in controller recovery
 
 Run `python3 -B boot.py --sysroot "$stage/sys" --engine journal-owner`.
-Only this profile adds the [controller](../journal/controller.ts) and the
+Among the reset profiles, only this one adds the [controller](../journal/controller.ts) and the
 host’s trusted `/usr/bin/flock` from Debian util-linux (2.41.5-0+deb13u1)
 with its `ldd` dependencies to the guest. Use the same staging steps above.
 
@@ -160,3 +160,79 @@ boot found the one acknowledged receipt and wake before retry, returned the
 identical hold on replay and refused a changed intent. All three reported
 `freshGeneration: true` and `staleRejected: true` with no second hold.
 Guest resets leave the host page cache intact. Keep live authority unchanged.
+
+## Encrypted restore between guests
+
+**Keep dispatch disabled. Never resubmit to repair a gap.** Use the trusted
+Debian sysroot above, Bun 1.4.5 and `/usr/bin/flock`. This separate drill
+uses no PGlite package or customer data. Run from this directory.
+
+```sh
+python3 -B -m unittest discover
+python3 -B transfer.py --sysroot "$stage/sys"
+```
+
+The fast tests run without booting a guest. The opt-in [observer](transfer.py)
+boots two source guests and nine fresh target guests sequentially under
+QEMU TCG. Allow several minutes. The serial deadline is 120 seconds per
+boot. Stdout carries JSON lines and stderr gives operator guidance. Exit
+zero requires both recoveries and all seven expected refusals. A partial run
+establishes no pass. Check the trusted boot inputs and the indicated stage.
+
+1. The observer requests a separate run for each backup. The [writer](transfer.ts)
+   uses the fenced controller and reports each acknowledged operation over
+   serial. It closes the journal after op-2, reads the image, encrypts it
+   with a fresh AES-256-GCM key and flushes separate bounded archive and
+   key devices. Only the stale trial acknowledges op-3 after that cutoff.
+2. The observer waits for shutdown, reads the two frames, then discards the
+   source disk and all of its devices. It checks exact receipt and wake IDs,
+   archive length and digest. It builds receipts from the observed replies,
+   adds a synthetic external resolution for op-2 in the stale trial and
+   creates a detached reference with the run ID and receipt digest.
+3. Each target boots a new kernel instance with a fresh empty ext4 disk
+   and read-only copies of the archive, key, receipts and reference on
+   separate virtio devices. Device labels keep missing inputs distinct.
+   There is no network, shared mount or attached source disk. The observer
+   supplies the desired run ID independently of those inputs. The guest
+   checks it before [verification and inspection](../restore/README.md).
+   It never retries, settles, releases a hold or dispatches. Every target
+   disk is removed after the trial.
+
+| Trial | Required result and safe next step |
+| --- | --- |
+| Complete | Both pairs present. Hold both until independent outcomes are known. |
+| Stale | Keep op-1 held, verify the reported external resolution of op-2 and find a newer backup for missing op-3. |
+| Missing or wrong key | Refuse recovery. Obtain the matching key separately. |
+| Modified archive | Obtain a verified encrypted copy. |
+| Missing or swapped receipts, wrong reference pin | Verify the independent observer records for this run. |
+| Entire earlier valid set substituted | Refuse the wrong run even when the archive, key, reference and receipts agree with each other. |
+
+The host measures `startupMs` from the start of target staging through the
+guest ready event before reading inputs. `targetMs` includes startup,
+verification, shutdown and removal of the disposable disk. Guest
+`recoveryMs` covers plaintext verification, copying, two controller
+inspections and the final digest check. It excludes decryption and cleanup.
+`laterAckAfterCloseMs` measures the observer's interval from the sealed
+backup event **after** both device flushes to receipt of the later ACK.
+It cannot date the original snapshot precisely. Guest wall clocks are
+independent, so no cross-guest backup age is reported.
+
+One physical machine and one trusted orchestrator control both the observer
+and the key transfer. This demonstrates neither independent custody nor
+physical host loss, a recovery time or point objective, or authority to
+migrate spending decisions. The separate controller reset regression on
+2026-12-14 recovered the original pair after an acknowledged write and
+SIGKILL, then refused the stale owner.
+
+### Transfer observations on 2026-12-14
+
+One independent run on the working tree based on `7964ac0` completed
+all 11 boots and exited zero. All seven negative trials refused recovery,
+including the substitution of the entire valid earlier set. The host
+observed the third ACK 58.151 ms after the stale backup's sealed event.
+The stale copy lacked that acknowledged pair. Dispatch remained disabled.
+
+| Trial | Restored / acknowledged pairs | startupMs | recoveryMs | targetMs |
+| --- | --- | ---: | ---: | ---: |
+| Complete | 2 / 2 | 7070.798 | 473.968 | 7858.366 |
+| Stale | 2 / 3 | 7676.441 | 364.867 | 8294.459 |
