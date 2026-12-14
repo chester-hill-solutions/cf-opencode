@@ -96,7 +96,7 @@ describe("Conversation Lifecycle job cutover", () => {
       const dueAt = Date.now() + 60_000
       await runtime.storage.put("state", {
         phase: "queued",
-        queued: { id: "queue-1", text: "must wait", attempts: 0, nextAttemptAt: dueAt },
+        queue: [{ id: "queue-1", enqueuedAt: 1, source: "http", text: "must wait", attempts: 0, nextAttemptAt: dueAt }],
         seen: [],
         pending: {},
       } satisfies ConversationState)

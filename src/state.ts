@@ -169,16 +169,9 @@ export class ConversationStore {
    */
   private async read(): Promise<ConversationState> {
     const state = await this.storage.get<ConversationState>("state")
-    const legacy = state?.queued
-    const queue = Array.isArray(state?.queue) ? state.queue : legacy ? [{
-      ...legacy,
-      id: legacy.id ?? "legacy-queued",
-      enqueuedAt: legacy.enqueuedAt ?? 0,
-      source: legacy.source ?? (legacy.slack ? "slack" : "http"),
-    }] : []
-    const { queued: _legacyQueued, ...normalized } = state ?? {}
+    const queue = Array.isArray(state?.queue) ? state.queue : []
     return {
-      ...normalized,
+      ...state,
       queue,
       seen: Array.isArray(state?.seen) ? state.seen : [],
       pending: state?.pending && typeof state.pending === "object" ? state.pending : {},
