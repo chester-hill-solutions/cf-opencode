@@ -262,15 +262,13 @@ describe("ConversationStore", () => {
     expect((await store.get()).queue?.map(({ id }) => id)).toEqual(["q3"])
   })
 
-  test("normalizes legacy singleton deterministically and persists it on mutation", async () => {
+  test("ignores a pre-queue legacy singleton record", async () => {
     const storage = fakeStorage()
     storage.map.set("state", { queued: { text: "old", attempts: 2, slack: { channel: "C1" } }, seen: [], pending: {} })
     const store = new ConversationStore(storage)
-    expect((await store.get()).queue).toEqual([{ id: "legacy-queued", enqueuedAt: 0, source: "slack", text: "old", attempts: 2, slack: { channel: "C1" } }])
-    expect((await store.get()).queued).toBeUndefined()
+    expect((await store.get()).queue).toEqual([])
     await store.patch({ lastReply: "mutation" })
-    expect(storage.map.get("state")).toMatchObject({ queue: [{ id: "legacy-queued", enqueuedAt: 0, source: "slack" }], lastReply: "mutation" })
-    expect(storage.map.get("state")).not.toHaveProperty("queued")
+    expect(storage.map.get("state")).toMatchObject({ queue: [], lastReply: "mutation" })
   })
 
   test("dispatch marker consumes only a matching queue head and preserves the tail", async () => {

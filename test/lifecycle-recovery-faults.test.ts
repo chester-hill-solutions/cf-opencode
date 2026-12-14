@@ -66,7 +66,7 @@ describe("Conversation recovery fault regressions", () => {
         phase: "admitting",
         admissionID: "admission-stale-1",
         admissionStartedAt: admissionAt,
-        queued: { id: "queue-stale-1", text: "queued after recovery", attempts: 0, nextAttemptAt: queueDueAt },
+        queue: [{ id: "queue-stale-1", enqueuedAt: 1, source: "http", text: "queued after recovery", attempts: 0, nextAttemptAt: queueDueAt }],
         seen: [],
         pending: {},
       } satisfies ConversationState)

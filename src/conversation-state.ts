@@ -80,16 +80,6 @@ export interface QueuedMessage {
   lastError?: string
 }
 
-/** Legacy singleton queue shape accepted only while normalizing stored records. */
-export interface LegacyQueuedMessage extends Partial<Pick<QueuedMessage, "id" | "enqueuedAt" | "source">> {
-  text: string
-  idempotencyKey?: string
-  slack?: SlackTarget
-  attempts: number
-  nextAttemptAt?: number
-  lastError?: string
-}
-
 export type QueueEnqueueResult =
   | { kind: "enqueued"; id: string; position: number; depth: number; limit: number }
   | { kind: "queue_full" | "admission_in_progress"; depth: number; limit: number }
@@ -184,8 +174,6 @@ export interface ConversationState {
   settingsVersion?: number
   /** Authoritative FIFO of pending admissions. */
   queue?: QueuedMessage[]
-  /** @deprecated Legacy persisted singleton; normalized away on read. */
-  queued?: LegacyQueuedMessage
   /** Stable fence for a pre-dispatch admission recovery wake. */
   admissionID?: string
   /** When the current admission claimed the phase, for stale recovery. */

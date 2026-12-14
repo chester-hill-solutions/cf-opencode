@@ -57,7 +57,7 @@ async function expired(storage: Pick<KeyValueStorage, "get">, row: ControlReceip
 }
 
 function followUpPending(state: ConversationState, queueID: string) {
-  if (state.queue?.some(entry => entry.id === queueID) || state.queued?.id === queueID) return true
+  if (state.queue?.some(entry => entry.id === queueID)) return true
   const followUp = state.turns?.find(turn => turn.queueID === queueID)
   return followUp && !isTerminalTurn(reconcileLostQueueTurn(state, followUp).state)
 }
