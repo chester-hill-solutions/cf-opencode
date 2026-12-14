@@ -66,29 +66,29 @@ function deferred() {
 }
 
 describe("admission queue", () => {
-  it("returns the existing queued receipt for a repeated idempotency key", async () => {
+  it("rejects any reuse of a turnless queue key without disturbing either entry", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-idempotent-receipt")
-    const result = await runInDurableObject(stub, async (instance, runtime) => {
-      await runtime.storage.put("state", {
-        phase: "queued",
-        queue: [
-          { id: "q-head", enqueuedAt: 1, source: "http", text: "first", attempts: 0 },
-          { id: "q-same", enqueuedAt: 2, source: "http", text: "same request", idempotencyKey: "request-1", attempts: 0 },
-        ],
-        seen: [],
-        pending: {},
-      })
-      const response = await instance.fetch(new Request("https://conversation/message", {
-        method: "POST",
-        body: JSON.stringify({ text: "same request", idempotencyKey: "request-1", replaceQueue: true }),
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const input = { text: "same request", idempotencyKey: "request-1" }
+      const queue = [
+        { id: "q-head", enqueuedAt: 1, source: "http", text: "first", attempts: 0 },
+        { id: "q-same", enqueuedAt: 2, source: "http", ...input, attempts: 0 },
+      ]
+      await runtime.storage.put("state", { phase: "queued", queue, seen: [], pending: {} })
+      const post = (body: object, suffix = "") => instance.fetch(new Request("https://conversation/message" + suffix, {
+        method: "POST", body: JSON.stringify(body),
       }))
-      const receipt = await response.json() as { queue?: { id?: string; position?: number; depth?: number; duplicate?: boolean } }
-      const state = await runtime.storage.get<{ queue?: { id: string; text: string }[] }>("state")
-      return { status: response.status, receipt, queue: state?.queue }
+      for (const suffix of ["", "/replay"]) {
+        for (const change of [{}, { replaceQueue: false }, { replaceQueue: true }, { text: "changed" }]) {
+          const response = await post({ ...input, ...change }, suffix)
+          expect(response.status).toBe(409)
+          expect(await response.json()).toEqual({ ok: false, error: "idempotency_conflict" })
+        }
+      }
+      const state = await runtime.storage.get<ConversationState>("state")
+      expect(state?.queue).toEqual(queue)
+      expect(state?.turns ?? []).toEqual([])
     })
-    expect(result.status).toBe(202)
-    expect(result.receipt.queue).toMatchObject({ id: "q-same", position: 2, depth: 2, duplicate: true })
-    expect(result.queue?.map(({ id }) => id)).toEqual(["q-head", "q-same"])
   })
 
   it("drops only a terminally failed head and schedules the next FIFO item", async () => {

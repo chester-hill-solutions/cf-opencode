@@ -7,8 +7,8 @@ import type { ConversationSessions } from "./sessions"
 import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
-import { ConversationStore, type BudgetReservation } from "../state"
-import { newTurn, publicTurn, turnDigest, type TurnBeginResult, type TurnRecord } from "../turns"
+import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
+import { newTurn, publicTurn, turnDigest, waitingKey, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
@@ -19,6 +19,7 @@ import {
   queueAcceptedReceipt,
   queueRefusalReceipt,
   refusedTurnReceipt,
+  turnConflictReceipt,
 } from "./turn-replies"
 
 type MessageDelivery = NonNullable<MessageRequest["delivery"]>
@@ -134,7 +135,15 @@ export class ConversationMessagePipeline {
     if (marked || state.seen.includes(eventID)) {
       return Response.json({ ok: false, error: "idempotency_conflict" }, { status: 409 })
     }
-    return message.revision && waitingRevisionReceipt(this.options.store, state, message.revision)
+    if (message.revision) return waitingRevisionReceipt(this.options.store, state, message.revision)
+    return this.waitingQueueReceipt(state, key, message)
+  }
+
+  /** A waiting key alone cannot prove which content or queue operation was accepted. */
+  private waitingQueueReceipt(state: ConversationState, key: string, message: TurnMessage) {
+    const prior = waitingKey(state, key, state.queue?.length ?? 0, message.digest)
+    if (!prior) return undefined
+    return prior.kind === "enqueued" ? turnConflictReceipt("") : this.replayMessage(message, key, prior)
   }
 
   private async deliveryMessage(message: TurnMessage): Promise<Response> {
@@ -222,6 +231,8 @@ export class ConversationMessagePipeline {
       return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage)
     }
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
+    // The admission lock may have found a legacy entry after the initial lookup.
+    if (result.duplicate && !result.turn) return turnConflictReceipt("")
     return queueAcceptedReceipt(result, queuedTurn, message.workOrder)
   }
 
@@ -369,8 +380,10 @@ async function describeMessage(input: MessageRequest, body: ParsedMessage, key?:
     if (revision instanceof Response) return { ok: false, response: revision }
     return { ok: true, value: { input, text, delivery, idempotencyKey: revision.key, prompt, digest: revision.digest, revision } }
   }
+  // Keep append receipts byte-compatible. Historical queue digests cannot prove replacement.
+  const queueDelivery = key && input.replaceQueue ? "queue-replace" : "queue"
   const digest = delivery === "queue"
-    ? await turnDigest({ text: prompt, delivery, model, nativeCheckGrant, workOrder })
+    ? await turnDigest({ text: prompt, delivery: queueDelivery, model, nativeCheckGrant, workOrder })
     : createHash("sha256").update(JSON.stringify([prompt.trim(), delivery, input.replaceQueue === true])).digest("hex")
   return { ok: true, value: { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
     prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt } }
