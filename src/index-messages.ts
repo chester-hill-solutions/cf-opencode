@@ -72,7 +72,7 @@ function messageIdentityError(
   if (body.user !== undefined && typeof body.user !== "string") return "invalid user"
   if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== "string") return "invalid idempotencyKey"
   if (!grant.valid) return "invalid nativeCheckGrant"
-  if (typeof body.idempotencyKey === "string" && body.idempotencyKey && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
+  if (typeof body.idempotencyKey === "string" && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
     return "invalid idempotencyKey"
   }
   return undefined

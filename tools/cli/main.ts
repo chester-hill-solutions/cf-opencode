@@ -75,7 +75,7 @@ export async function run(argv: string[], options: RunOptions = { env: {} }): Pr
   const api = client({ baseUrl: url, token })
   const conversation = required(flags, "conversation")
   if (command === "link") return linkCommand(api, url, conversation, required(flags, "turn"))
-  return dispatch(api, command, conversation, flags)
+  return dispatch(api, command, conversation, { flags, argv })
 }
 
 async function linkCommand(api: CliClient, baseURL: string, conversation: string, turnID: string) {
@@ -87,8 +87,14 @@ async function linkCommand(api: CliClient, baseURL: string, conversation: string
   return { conversation, turnID, url }
 }
 
-async function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
-  const key = optional(flags, "key")
+function submitKey(flags: Options, argv: string[]) {
+  if (argv.some(arg => arg.startsWith("--key="))) throw new Error("Use --key <value> with a space.")
+  if (argv.indexOf("--key") !== argv.lastIndexOf("--key")) throw new Error("Use --key <value> only once.")
+  return flags.key === undefined ? undefined : required(flags, "key")
+}
+
+async function submitCommand(api: CliClient, conversation: string, flags: Options, argv: string[]): Promise<unknown> {
+  const key = submitKey(flags, argv)
   const delivery = optional(flags, "delivery") as Delivery | undefined
   const model = flags.model === undefined ? undefined : required(flags, "model")
   const text = await submitText(flags)
@@ -202,9 +208,9 @@ async function waitCommand(api: CliClient, conversation: string, flags: Options)
   }
 }
 
-function dispatch(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
+function dispatch(api: CliClient, command: string, conversation: string, { flags, argv }: { flags: Options; argv: string[] }): Promise<unknown> {
   switch (command) {
-    case "submit": return submitCommand(api, conversation, flags)
+    case "submit": return submitCommand(api, conversation, flags, argv)
     case "turns": return api.turns(conversation)
     case "status": return api.status(conversation, required(flags, "turn"))
     case "read": return api.reply(conversation, required(flags, "turn"))
