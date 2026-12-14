@@ -51,6 +51,11 @@ export function queuedEntryReceipt(entry: QueuedEntry | undefined): Record<strin
   return entry ? { queued: true, delivery: "queue", queue: entry } : {}
 }
 
+/** A queued revision's private session pin is not proof of dispatch to today's session. */
+function replaySessionFallback(state: ConversationState, current?: TurnRecord) {
+  return current && !current.revision ? state.sessionID : undefined
+}
+
 /** A repeated key answers with the turn it already started. */
 export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader): Promise<Response> {
   const state = await store.get()
@@ -66,7 +71,7 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
     ok: true,
     replayed: true,
     duplicate: true,
-    sessionID: observed.sessionID ?? (current ? state.sessionID : undefined),
+    sessionID: observed.sessionID ?? replaySessionFallback(state, current),
     ...queuedEntryReceipt(entry),
     turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
   })

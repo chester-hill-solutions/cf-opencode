@@ -13,7 +13,7 @@ import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
-import { submitWorkspaceRevision } from "./workspace-revision"
+import { describeRevision, submitWorkspaceRevision, waitingRevisionReceipt, type RevisionSubmission } from "./workspace-revision"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
 import {
   queueAcceptedReceipt,
@@ -33,6 +33,7 @@ interface TurnMessage {
   digest: string
   model?: string
   workOrder?: WorkOrder
+  revision?: RevisionSubmission
 }
 
 interface Session {
@@ -42,7 +43,6 @@ interface Session {
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
 type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder }
-type MessageIdentity = { body: ParsedMessage; key: string | undefined }
 
 export interface ConversationMessagePipelineOptions {
   nativeUsage?: Pick<NativeExecutionUsage, "get" | "getMany">
@@ -76,42 +76,35 @@ export class ConversationMessagePipeline {
   constructor(private readonly options: ConversationMessagePipelineOptions) {}
 
   async handle(input: MessageRequest): Promise<Response> {
-    const identity = this.parseIdentity(input)
+    const identity = await this.parseIdentity(input)
     if (!identity.ok) return identity.response
-    const { body, key } = identity.value
-    const message = await describeMessage(input, body, key)
+    const message = identity.value
     const prior = await this.priorMessage(message)
     if (prior) return prior
-    if (input.revision !== undefined) return (await this.maintenance(body.delivery)) ?? submitWorkspaceRevision(this.options, input, body.text, key)
-    if (body.delivery !== "queue") return (await this.maintenance(body.delivery)) ?? this.deliveryMessage(message)
+    if (message.revision) return (await this.maintenance("queue")) ?? submitWorkspaceRevision(this.options, message.revision)
+    if (message.delivery !== "queue") return (await this.maintenance(message.delivery)) ?? this.deliveryMessage(message)
     return this.queueMessage(message)
   }
 
   /** Lookup an existing submission key only. This path cannot admit or wake work. */
   async replay(input: MessageRequest): Promise<Response> {
-    const identity = this.parseIdentity(input)
+    const identity = await this.parseIdentity(input)
     if (!identity.ok) return identity.response
-    const { body, key } = identity.value
-    if (!key) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
-    const message = await describeMessage(input, body, key)
-    return (await this.priorMessage(message, true)) ??
+    const message = identity.value
+    if (!message.idempotencyKey) return Response.json({ ok: false, error: "idempotencyKey is required" }, { status: 400 })
+    return (await this.priorMessage(message)) ??
       Response.json({ ok: false, error: "submission_key_missing", disposition: "missing" }, { status: 410 })
   }
 
-  private parseIdentity(input: MessageRequest): Parsed<MessageIdentity> {
+  private async parseIdentity(input: MessageRequest): Promise<Parsed<TurnMessage>> {
     const body = messageBody(input)
     if (!body.ok) return body
-    if (input.revision !== undefined && body.value.delivery !== "queue") {
-      return { ok: false, response: Response.json({
-        ok: false, error: "A revision requires an idempotency key and ordinary queue delivery.", code: "INVALID_WORKSPACE_REVISION",
-      }, { status: 400, headers: { "cache-control": "no-store" } }) }
-    }
     const key = messageKey(input.idempotencyKey)
     if (!key.ok) return key
     const grantError = nativeCheckGrantError(input, body.value, key.value, {
       grants: Boolean(this.options.nativeCheckGrants), writer: Boolean(this.options.nativeCheckGrants?.writeAvailable),
     })
-    return grantError ? { ok: false, response: grantError } : { ok: true, value: { body: body.value, key: key.value } }
+    return grantError ? { ok: false, response: grantError } : describeMessage(input, body.value, key.value)
   }
 
   /** Gate new work and runtime controls. An accepted queue receipt remains readable. */
@@ -128,21 +121,20 @@ export class ConversationMessagePipeline {
     return undefined
   }
 
-  private async priorMessage(message: TurnMessage, replayOnly = false): Promise<Response | undefined> {
+  private async priorMessage(message: TurnMessage): Promise<Response | undefined> {
     const key = message.idempotencyKey
     if (!key) return undefined
     const control = await this.options.deliveryControls.lookupControl({ key, digest: message.digest }, message.delivery)
     if (control) return this.controlResponse(control, true)
     if (message.delivery !== "queue") return undefined
     const prior = await this.options.store.lookupTurnKey(key, message.digest)
-    // A real queue receipt outranks legacy msg: evidence. Revisions have their own digest.
-    if (prior) return replayOnly || message.input.revision === undefined ? this.replayMessage(message, key, prior) : undefined
+    if (prior) return this.replayMessage(message, key, prior)
     const eventID = "msg:" + key
     const [state, marked] = await Promise.all([this.options.store.get(), this.options.store.isTombstoned(eventID, true)])
     if (marked || state.seen.includes(eventID)) {
       return Response.json({ ok: false, error: "idempotency_conflict" }, { status: 409 })
     }
-    return undefined
+    return message.revision && waitingRevisionReceipt(this.options.store, state, message.revision)
   }
 
   private async deliveryMessage(message: TurnMessage): Promise<Response> {
@@ -368,15 +360,20 @@ export class ConversationMessagePipeline {
 }
 
 /** Body shape is not guaranteed by the route; reject anything non-string early. */
-async function describeMessage(input: MessageRequest, body: ParsedMessage, key?: string): Promise<TurnMessage> {
+async function describeMessage(input: MessageRequest, body: ParsedMessage, key?: string): Promise<Parsed<TurnMessage>> {
   const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
   const prompt = input.user ? `${input.user}: ${body.text}` : body.text
   const { workOrder, text, delivery, model } = body
+  if (input.revision !== undefined) {
+    const revision = await describeRevision(input, prompt, key)
+    if (revision instanceof Response) return { ok: false, response: revision }
+    return { ok: true, value: { input, text, delivery, idempotencyKey: revision.key, prompt, digest: revision.digest, revision } }
+  }
   const digest = delivery === "queue"
     ? await turnDigest({ text: prompt, delivery, model, nativeCheckGrant, workOrder })
     : createHash("sha256").update(JSON.stringify([prompt.trim(), delivery, input.replaceQueue === true])).digest("hex")
-  return { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
-    prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt }
+  return { ok: true, value: { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
+    prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt } }
 }
 
 function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
@@ -403,7 +400,7 @@ function messageModel(input: MessageRequest, body: ParsedMessage): Parsed<Parsed
 
 function messageKey(value: string | undefined): Parsed<string | undefined> {
   if (value === undefined) return { ok: true, value: undefined }
-  if (!/^[A-Za-z0-9:_-]{1,128}$/.test(value)) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9:_-]{1,128}$/.test(value)) {
     return { ok: false, response: Response.json({ ok: false, error: "invalid idempotencyKey" }, { status: 400 }) }
   }
   return { ok: true, value }
