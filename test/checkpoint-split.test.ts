@@ -3,8 +3,10 @@ import { env, runInDurableObject } from "cloudflare:test"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { decryptBytes } from "../src/archive-crypto"
-import type { CheckpointManifest, ConversationState } from "../src/state"
-import { usageLogResponse } from "./helpers/usage-log"
+import type { Conversation } from "../src/conversation"
+import type { ConversationCheckpoints } from "../src/conversation/checkpoints"
+import type { ConversationState } from "../src/state"
+import type { MessageInfo } from "../src/messages"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 
@@ -17,117 +19,139 @@ import { runtimeCache } from "./helpers/runtime-cache"
 const WORKSPACE = new TextEncoder().encode("workspace-archive-v1")
 const STATE = new TextEncoder().encode("state-archive-v1")
 
+// Each completed prompt appends an execution. Restore must not renumber earlier
+// events because the session retains its usage cursor across checkpoints.
+function sessionLog(history: MessageInfo[], url: URL) {
+  const sessionID = "ses_1"
+  const events = history.filter(message => message.type === "assistant").flatMap((message, index) => {
+    const event = (offset: number, type: string, data = {}) => ({
+      id: `evt_${message.id}_${offset}`, type, created: message.time?.completed,
+      durable: { aggregateID: sessionID, seq: 3 * index + offset, version: 1 },
+      data: { sessionID, ...data },
+    })
+    return [
+      event(1, "session.execution.started"),
+      event(2, "session.step.ended", {
+        assistantMessageID: message.id, cost: message.cost, finish: message.finish, tokens: { input: 0, output: 0 },
+      }),
+      event(3, "session.execution.succeeded"),
+    ]
+  })
+  const after = Number(url.searchParams.get("after") ?? 0)
+  const rows = [...events.slice(after), { type: "log.synced", aggregateID: sessionID, seq: events.length }]
+  return new Response(rows.map(row => `data: ${JSON.stringify(row)}\n\n`).join(""), {
+    headers: { "content-type": "text/event-stream" },
+  })
+}
+
 function fakeContainer(options: { changingWorkspace?: boolean; changingState?: boolean } = {}) {
   let initialized = true
-  let prompted = false
+  const history: MessageInfo[] = []
   const restores: Array<{ part: string; body: string }> = []
   const controls: string[] = []
   let workspaceRevision = 0
   let stateRevision = 0
 
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    })
+
+  function stateArchive(since: string | null) {
+    if (options.changingState) stateRevision++
+    if (since === "state-fp-1" && !options.changingState) {
+      return new Response(null, {
+        status: 204,
+        headers: { "x-state-fingerprint": "state-fp-1" },
+      })
+    }
+    return new Response(STATE.slice(), {
+      headers: {
+        "content-type": "application/gzip",
+        "content-length": String(STATE.byteLength),
+        "x-state-fingerprint": options.changingState
+          ? `state-fp-${stateRevision}`
+          : "state-fp-1",
+      },
+    })
+  }
+
+  function workspaceArchive(since: string | null) {
+    if (options.changingWorkspace) workspaceRevision++
+    if (since === "workspace-fp-1") {
+      if (!options.changingWorkspace) {
+        return new Response(null, { status: 204, headers: { "x-aboiteau-checkpoint": "split" } })
+      }
+    }
+    return new Response(WORKSPACE.slice(), {
+      headers: {
+        "content-type": "application/gzip",
+        "content-length": String(WORKSPACE.byteLength),
+        "x-workspace-fingerprint": options.changingWorkspace
+          ? `workspace-fp-${workspaceRevision}`
+          : "workspace-fp-1",
+        "x-aboiteau-checkpoint": "split",
+      },
+    })
+  }
+
+  async function control(request: Request, url: URL) {
+    controls.push(`${request.method} ${url.pathname}${url.search}`)
+    if (url.pathname === "/status") return json({ initialized })
+    if (url.pathname === "/configure") return json({ ok: true })
+
+    if (url.pathname === "/start") return json(accountingPolicyStart)
+    if (url.pathname === "/restore" && request.method === "POST") {
+      restores.push({
+        part: url.searchParams.get("part") ?? "workspace",
+        body: await request.text(),
+      })
+      initialized = true
+      return json({ ok: true })
+    }
+    if (url.pathname === "/checkpoint") {
+      const part = url.searchParams.get("part")
+      const since = url.searchParams.get("since")
+      return part === "state" ? stateArchive(since) : workspaceArchive(since)
+    }
+    return json({ error: "not found" }, 404)
+  }
+
+  async function session(request: Request, url: URL) {
+    if (url.pathname === "/api/session/ses_1") return json({ data: { id: "ses_1" } })
+    if (url.pathname === "/api/session" && request.method === "POST") {
+      return json({ data: { id: "ses_1" } })
+    }
+    if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
+    if (url.pathname === "/api/session/ses_1/prompt") {
+      // A restored session must answer beyond the previous turn's assistant baseline.
+      const turn = history.length / 2 + 1
+      const now = Date.now()
+      const { text } = await request.json<{ text: string }>()
+      history.push(
+        { id: `u${turn}`, type: "user", content: [{ type: "text", text }] },
+        {
+          id: `a${turn}`, type: "assistant", time: { created: now - 1, completed: now },
+          finish: "stop", cost: 0, content: [{ type: "text", text: `done ${turn}` }],
+        },
+      )
+      return json({ data: {} })
+    }
+    if (url.pathname === "/api/session/ses_1/context") return json({ data: history })
+    if (url.pathname === "/api/experimental/session/ses_1/log") return sessionLog(history, url)
+    if (url.pathname === "/api/session/ses_1/permission") return json({ data: [] })
+    return json({ error: "not found" }, 404)
+  }
+
   const transport = (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
       const request = input instanceof Request ? input : new Request(input)
       const url = new URL(request.url)
-      const json = (body: unknown, status = 200) =>
-        new Response(JSON.stringify(body), {
-          status,
-          headers: { "content-type": "application/json" },
-        })
-
-      if (port === 4001) {
-        controls.push(`${request.method} ${url.pathname}${url.search}`)
-        if (url.pathname === "/status") return json({ initialized })
-        if (url.pathname === "/configure") return json({ ok: true })
-
-        if (url.pathname === "/start") return json(accountingPolicyStart)
-        if (url.pathname === "/restore" && request.method === "POST") {
-          restores.push({
-            part: url.searchParams.get("part") ?? "workspace",
-            body: await request.text(),
-          })
-          initialized = true
-          return json({ ok: true })
-        }
-        if (url.pathname === "/checkpoint") {
-          const part = url.searchParams.get("part")
-          const since = url.searchParams.get("since")
-          if (part === "state") {
-            if (options.changingState) stateRevision++
-            if (since === "state-fp-1" && !options.changingState) {
-              return new Response(null, {
-                status: 204,
-                headers: { "x-state-fingerprint": "state-fp-1" },
-              })
-            }
-            return new Response(STATE.slice(), {
-              headers: {
-                "content-type": "application/gzip",
-                "content-length": String(STATE.byteLength),
-                "x-state-fingerprint": options.changingState
-                  ? `state-fp-${stateRevision}`
-                  : "state-fp-1",
-              },
-            })
-          }
-          if (options.changingWorkspace) workspaceRevision++
-          if (since === "workspace-fp-1") {
-            if (!options.changingWorkspace) {
-              return new Response(null, { status: 204, headers: { "x-aboiteau-checkpoint": "split" } })
-            }
-          }
-          return new Response(WORKSPACE.slice(), {
-            headers: {
-              "content-type": "application/gzip",
-              "content-length": String(WORKSPACE.byteLength),
-              "x-workspace-fingerprint": options.changingWorkspace
-                ? `workspace-fp-${workspaceRevision}`
-                : "workspace-fp-1",
-              "x-aboiteau-checkpoint": "split",
-            },
-          })
-        }
-        return json({ error: "not found" }, 404)
-      }
-
+      if (port === 4001) return control(request, url)
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-
-      if (url.pathname === "/api/session/ses_1") return json({ data: { id: "ses_1" } })
-      if (url.pathname === "/api/session" && request.method === "POST") {
-        return json({ data: { id: "ses_1" } })
-      }
-      if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
-      if (url.pathname === "/api/session/ses_1/prompt") {
-        prompted = true
-        return json({ data: {} })
-      }
-      if (url.pathname === "/api/session/ses_1/context") {
-        const now = Date.now()
-        return json({
-          data: prompted
-            ? [
-                { id: "u1", type: "user", content: [{ type: "text", text: "hello" }] },
-                {
-                  id: "a1",
-                  type: "assistant",
-                  time: { created: now - 1, completed: now },
-                  finish: "stop",
-                  cost: 0,
-                  content: [{ type: "text", text: "done" }],
-                },
-              ]
-            : [],
-        })
-      }
-      if (url.pathname === "/api/experimental/session/ses_1/log") {
-        const now = Date.now()
-        return usageLogResponse(input, "ses_1", prompted
-          ? [{ id: "a1", type: "assistant", cost: 0, time: { created: now - 1, completed: now } }]
-          : [])
-      }
-      if (url.pathname === "/api/session/ses_1/permission") return json({ data: [] })
       if (url.pathname === "/api/event") return new Response("", { status: 200 })
-      return json({ error: "not found" }, 404)
+      return session(request, url)
     },
   })
 
@@ -141,14 +165,45 @@ function fakeContainer(options: { changingWorkspace?: boolean; changingState?: b
   }
 }
 
-async function send(instance: any, text: string) {
+type TestConversation = Pick<Conversation, "fetch" | "alarm">
+
+async function send(instance: TestConversation, text: string, status = 200) {
   const response = await instance.fetch(
     new Request("https://conversation/message", {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
   )
-  await response.text()
+  expect(response.status).toBe(status)
+  const receipt = await response.json<{ turn: { id: string } }>()
+  expect(receipt).toMatchObject({ ok: true, turn: { id: expect.any(String) } })
+  if (status === 202) expect(receipt).toMatchObject({ queued: true, turn: { state: "queued" } })
+  return receipt.turn.id
+}
+
+async function expectSettled(storage: DurableObjectStorage, id: string, outcome: "completed" | "cancelled") {
+  const state = await storage.get<ConversationState>("state")
+  expect(state?.turns?.find(turn => turn.id === id)?.state).toBe(outcome)
+  expect(state?.phase).toBe("idle")
+  expect(state?.queue ?? []).toEqual([])
+  expect(state?.lifecycleJobError).toBeUndefined()
+  expect(storage.sql.exec(
+    "SELECT id FROM cf_agents_jobs WHERE capability = 'conversation-jobs' AND id IN ('turn:observe', 'admission:retry', 'recovery:wake', 'checkpoint:retry')",
+  ).toArray()).toEqual([])
+}
+
+async function completeTurn(instance: TestConversation, storage: DurableObjectStorage, text: "hello" | "again") {
+  const id = await send(instance, text)
+  await driveConversationJobs(instance, storage, ["turn:observe"])
+  const state = await storage.get<ConversationState>("state")
+  expect(state?.settlementError).toBeUndefined()
+  expect(state?.lastReply).toBe(text === "again" ? "done 2" : "done 1")
+  expect(state?.turnCompletion).toMatchObject({
+    turnID: id, outcome: "completed", assistantMessageID: text === "again" ? "a2" : "a1",
+  })
+  // Flush the now-stale recovery and observation wakes only after the turn has finished.
+  await driveConversationJobs(instance, storage, ["turn:observe", "recovery:wake"])
+  await expectSettled(storage, id, "completed")
 }
 
 describe("split checkpoints", () => {
@@ -363,7 +418,21 @@ describe("split checkpoints", () => {
         })
         instance.transport = fake.transport
         fake.stop()
-        await send(instance, "hello")
+        // The queue receipt omits the reason. Check the real preflight rejection.
+        const { checkpoints } = instance as unknown as { checkpoints: ConversationCheckpoints }
+        const latest = vi.spyOn(checkpoints, "latest")
+        try {
+          const id = await send(instance, "hello", 202)
+          const key = missing === "workspace" ? workspace : stateKey
+          await expect(latest.mock.results[0]?.value).rejects.toThrow(`checkpoint manifest ${missing} is missing: ${key}`)
+          const cancelled = await instance.fetch(new Request(`https://conversation/turns/${id}/cancel`, { method: "POST" }))
+          expect(cancelled.status).toBe(202)
+          expect(await cancelled.json()).toMatchObject({ ok: true, cancellation: { queuedCleared: true, settled: true } })
+          await driveConversationJobs(instance, state.storage, ["admission:retry", "recovery:wake"])
+          await expectSettled(state.storage, id, "cancelled")
+        } finally {
+          latest.mockRestore()
+        }
         return fake.controls
       })
       expect(result.some((call) => /\/(restore|configure|start)(\?|$)/.test(call))).toBe(false)
@@ -385,7 +454,7 @@ describe("split checkpoints", () => {
       })
       instance.transport = statelessFake.transport
       statelessFake.stop()
-      await send(instance, "hello")
+      await completeTurn(instance, state.storage, "hello")
       return statelessFake.restores.map(({ part }) => part)
     })
     expect(stateless).toEqual(["workspace"])
@@ -398,7 +467,7 @@ describe("split checkpoints", () => {
       await state.storage.put("state", { phase: "idle", checkpointKey: key })
       instance.transport = legacyFake.transport
       legacyFake.stop()
-      await send(instance, "hello")
+      await completeTurn(instance, state.storage, "hello")
       return legacyFake.restores.map(({ part, body }) => ({ part, body }))
     })
     expect(legacy).toEqual([{ part: "workspace", body: new TextDecoder().decode(WORKSPACE) }])
@@ -411,7 +480,7 @@ describe("split checkpoints", () => {
       await env.CHECKPOINTS.put(`workspaces/${state.id.toString()}/workspace-400.tar.gz`, WORKSPACE)
       instance.transport = unknownFake.transport
       unknownFake.stop()
-      await send(instance, "hello")
+      await completeTurn(instance, state.storage, "hello")
       return unknownFake.restores
     })
     expect(unknown).toEqual([])
@@ -426,7 +495,7 @@ describe("split checkpoints", () => {
         await env.CHECKPOINTS.put(key(state.id.toString()), WORKSPACE)
         instance.transport = fake.transport
         fake.stop()
-        await send(instance, "hello")
+        await completeTurn(instance, state.storage, "hello")
         return fake.restores.map(({ part }) => part)
       })
       expect(restored).toEqual(["workspace"])
@@ -439,8 +508,7 @@ describe("split checkpoints", () => {
 
     const checkpointed = await runInDurableObject(stub, async (instance, state) => {
       instance.transport = fake.transport
-      await send(instance, "hello")
-      await driveConversationJobs(instance, state.storage, ["turn:observe"])
+      await completeTurn(instance, state.storage, "hello")
       return {
         stored: await state.storage.get<ConversationState>("state"),
         prefix: `workspaces/${state.id.toString()}/`,
@@ -470,11 +538,11 @@ describe("split checkpoints", () => {
     ).toEqual(STATE)
 
     // Force the next start to take the restore path.
-    await runInDurableObject(stub, async (instance) => {
+    await runInDurableObject(stub, async (instance, state) => {
       instance.transport = fake.transport
       fake.stop()
       runtimeCache(instance).pauseServer()
-      await send(instance, "again")
+      await completeTurn(instance, state.storage, "again")
     })
 
     expect(fake.restores.map((entry) => entry.part)).toEqual(["workspace", "state"])
@@ -488,8 +556,7 @@ describe("split checkpoints", () => {
 
     const first = await runInDurableObject(stub, async (instance, state) => {
       instance.transport = fake.transport
-      await send(instance, "hello")
-      await driveConversationJobs(instance, state.storage, ["turn:observe"])
+      await completeTurn(instance, state.storage, "hello")
       return (await state.storage.get<ConversationState>("state"))?.checkpointManifest
     })
     expect(first?.state).toBeTruthy()
