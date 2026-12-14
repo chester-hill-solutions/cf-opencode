@@ -1,0 +1,307 @@
+import { env, runInDurableObject } from "cloudflare:test"
+import { afterEach, expect, it } from "vitest"
+import type { Conversation } from "../src/conversation"
+import { ConversationBudgetReservations, type ConversationBudgetReservationsOptions } from "../src/conversation/budget-reservations"
+import type { ConversationScheduler } from "../src/conversation/scheduler"
+import {
+  advanceTurnDeadlineClock as advance, loadTurnDeadlineClock as load, TURN_DEADLINE_CLOCK_KEY as key,
+  type TurnDeadlineBinding, type TurnDeadlineSample,
+} from "../src/conversation/turn-deadline-clock"
+import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
+import { clearAlarm } from "./helpers/alarms"
+
+const reservation = { reservationID: "hold-a", date: "2026-12-14", dispatched: false }
+const deadlinePolicy = {
+  admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200, warnAfterMs: 30, steerAfterMs: 60, stopAfterMs: 90 },
+  agent: { warnAfterMs: 20, stopAfterMs: 80 }, workOrder: { warnAfterMs: null, wallAfterMs: 150 },
+}
+const expectedPolicy = { warnAfterMs: null, steerAfterMs: 60, stopAfterMs: 80, wallAfterMs: 150 }
+const fresh = () => env.CONVERSATION.getByName(name)
+const scheduler = (instance: Conversation) => Reflect.get(instance, "scheduler") as ConversationScheduler
+const reservations = (instance: Conversation) => Reflect.get(instance, "budgetReservations") as ConversationBudgetReservations
+let name: string
+
+afterEach(async () => {
+  await clearAlarm(fresh(), { beforeClear: instance => scheduler(instance).reset() })
+})
+
+function fixture() {
+  name = "deadline-" + crypto.randomUUID()
+  return fresh()
+}
+
+async function setup(instance: Conversation, storage: DurableObjectStorage) {
+  expect((await instance.fetch(new Request("https://conversation/health"))).status).toBe(200)
+  const store = new ConversationStore(storage)
+  await store.patch({ phase: "admitting", budgetReservation: reservation })
+  return store
+}
+
+async function start(instance: Conversation, storage: DurableObjectStorage, tracked = true) {
+  const store = await setup(instance, storage)
+  const turn = tracked ? newTurn({ state: "accepted", delivery: "queue", digest: "tracked" }) : undefined
+  const budget = reservations(instance)
+  expect(await budget.markDispatched(reservation, "initial", { turn }, deadlinePolicy)).toBe(true)
+  const { runStartedAt } = await store.get()
+  if (runStartedAt === undefined) throw new Error("Dispatch was not recorded")
+  const binding: TurnDeadlineBinding = {
+    runStartedAt, reservationID: reservation.reservationID, reservationDate: reservation.date,
+    ...(turn ? { turnID: turn.id } : {}),
+  }
+  await store.patch({ phase: "running" })
+  const sample = (version: number, offset: number, openQuestions = 0, openApprovals = 0): TurnDeadlineSample =>
+    ({ version, atMs: runStartedAt + offset, complete: true, openQuestions, openApprovals })
+  return { budget, store, binding, sample }
+}
+
+function jobs(storage: DurableObjectStorage) {
+  return storage.sql.exec<{ id: string; payload: string }>(
+    "SELECT id, payload FROM cf_agents_jobs WHERE capability = 'conversation-jobs' AND id IN ('admission:retry', 'turn:observe')",
+  ).toArray()
+}
+
+// Faults bracket the real transaction. Keep the fixture's scheduler and storage intact.
+function interrupted(instance: Conversation, fault: "rollback" | "lost-ack") {
+  const options = Reflect.get(reservations(instance), "options") as ConversationBudgetReservationsOptions
+  const original = options.storage
+  let staged: unknown
+  const budget = new ConversationBudgetReservations({
+    ...options,
+    storage: {
+      get: k => original.get(k), put: (k, v) => original.put(k, v), delete: k => original.delete(k),
+      async transaction(run) {
+        await original.transaction(async txn => {
+          await run(txn)
+          staged = await txn.get(key)
+          if (fault === "rollback") throw new Error("synthetic rollback")
+        })
+        throw new Error("synthetic lost acknowledgement")
+      },
+    },
+  })
+  return { budget, staged: () => staged }
+}
+
+it("commits the frozen policy with the FIFO head, dispatched hold and observation job exactly once", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const store = await setup(instance, storage)
+    const turn = newTurn({ delivery: "queue", state: "queued", digest: "first" })
+    const tail = { id: "tail", enqueuedAt: 2, source: "http" as const, attempts: 0, text: "second" }
+    await store.patch({ turns: [turn], queue: [{ ...tail, id: "head", text: "first", turnID: turn.id }, tail] })
+    await scheduler(instance).schedule("admission:retry", Date.now() + 60_000, { queueID: "head" })
+    const before = await store.get(), retry = jobs(storage)
+    expect(retry.map(row => row.id)).toEqual(["admission:retry"])
+    const budget = reservations(instance)
+    const dispatch = { queueID: "head" }
+    expect(await budget.markDispatched(reservation, undefined, { queueID: "tail" }, deadlinePolicy)).toBe(false)
+    expect(await budget.markDispatched(reservation, undefined, dispatch, {
+      ...deadlinePolicy, workOrder: { maxWallMs: 10_000 },
+    })).toBe(false)
+    const rollback = interrupted(instance, "rollback")
+    expect(await rollback.budget.markDispatched(reservation, undefined, dispatch, deadlinePolicy)).toBe(false)
+    expect(rollback.staged()).toMatchObject({ turnID: turn.id, policy: expectedPolicy })
+    expect(await storage.get(key)).toBeUndefined()
+    expect(await store.get()).toEqual(before)
+    expect(jobs(storage)).toEqual(retry)
+
+    const lost = interrupted(instance, "lost-ack")
+    expect(await lost.budget.markDispatched(reservation, undefined, dispatch, deadlinePolicy)).toBe(false)
+    const committed = await store.get(), observed = jobs(storage)
+    expect(committed).toMatchObject({
+      queue: [tail], turnID: turn.id, budgetReservation: { ...reservation, dispatched: true },
+      turns: [{ id: turn.id, state: "dispatched", startedAt: committed.runStartedAt }],
+    })
+    expect(observed.map(row => row.id)).toEqual(["turn:observe"])
+    expect(JSON.parse(observed[0]?.payload ?? "{}")).toMatchObject({ reservationID: reservation.reservationID })
+    expect(lost.staged()).toMatchObject({ runStartedAt: committed.runStartedAt, turnID: turn.id, policy: expectedPolicy })
+    expect(await budget.markDispatched(reservation, "changed", {}, { admin: { enabled: false } })).toBe(false)
+    expect(await storage.get(key)).toEqual(lost.staged())
+    expect(await store.get()).toEqual(committed)
+    expect(jobs(storage)).toEqual(observed)
+  })
+})
+
+it("refuses to bind a tracked FIFO head whose turn record is missing", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const store = await setup(instance, storage)
+    await store.patch({ queue: [{ id: "head", enqueuedAt: 1, source: "http", attempts: 0, text: "first", turnID: "missing" }] })
+    await scheduler(instance).schedule("admission:retry", Date.now() + 60_000, { queueID: "head" })
+    const before = await store.get(), retry = jobs(storage)
+    expect(await reservations(instance).markDispatched(reservation, undefined, { queueID: "head" }, deadlinePolicy)).toBe(false)
+    expect(await storage.get(key)).toBeUndefined()
+    expect(await store.get()).toEqual(before)
+    expect(jobs(storage)).toEqual(retry)
+  })
+})
+
+it.each([true, false])("keeps the clock private across eviction and passive reads (tracked=%s)", async tracked => {
+  const first = await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage, tracked)
+    expect(await load(storage, binding)).toMatchObject({
+      ...binding, schemaVersion: 1, version: 0, previousNowMs: binding.runStartedAt,
+      policy: expectedPolicy, completedWaitMs: 0, openQuestions: 0, openApprovals: 0,
+    })
+    const opening = sample(1, 5, 1)
+    const clock = await advance(storage, binding, opening)
+    expect(clock?.waiting).toEqual({ kind: "question", sinceMs: opening.atMs })
+    return { binding, clock, opening }
+  })
+  await expect(runInDurableObject(fresh(), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const { binding, clock, opening } = first
+    expect(await load(storage, binding)).toEqual(clock)
+    expect(await advance(storage, binding, opening)).toEqual(clock)
+    const paths = ["state", "debug", "turns"]
+    if (binding.turnID) paths.push("turns/" + binding.turnID, "turns/" + binding.turnID + "/reply")
+    for (const path of paths) {
+      const response = await instance.fetch(new Request("https://conversation/" + path))
+      expect(response.status).toBe(200)
+      const body = await response.text()
+      expect(/turnDeadlineClock|deadlinePreview|warnAfterMs|wallAfterMs|completedWaitMs|openQuestions|previousNowMs/.test(body)).toBe(false)
+    }
+    expect(await storage.get(key)).toEqual(clock)
+  })
+})
+
+it("credits the union of explicit question and approval waits once and resumes on the final close", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const sinceMs = binding.runStartedAt + 10
+    for (const entry of [sample(1, 10, 2), sample(2, 20, 1, 2), sample(3, 30, 0, 1)]) {
+      expect(await advance(storage, binding, entry)).toMatchObject({
+        version: entry.version, previousNowMs: entry.atMs, completedWaitMs: 0,
+        openQuestions: entry.openQuestions, openApprovals: entry.openApprovals, waiting: { sinceMs },
+      })
+    }
+    const close = sample(4, 40)
+    const resumed = await advance(storage, binding, close)
+    expect(resumed?.waiting).toBeUndefined()
+    expect(resumed?.completedWaitMs).toBe(30)
+    expect(await advance(storage, binding, close)).toEqual(resumed)
+    await advance(storage, binding, sample(5, 50, 0, 1))
+    expect(await advance(storage, binding, sample(6, 60))).toMatchObject({ completedWaitMs: 40 })
+  })
+})
+
+it("rejects incomplete, conflicting, skipped and reversed samples without saving content or changing the clock", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const clock = await advance(storage, binding, sample(1, 20, 1))
+    const invalid = [
+      sample(0, 20), sample(1, 20), sample(3, 30), sample(2, 19), sample(2, 21, -1), sample(2, 21, 0, 0.5),
+      { version: 2, atMs: binding.runStartedAt + 21, openQuestions: 0, openApprovals: 0 },
+      { ...sample(2, 21), complete: false }, { ...sample(2, 21), answer: "private-answer" },
+    ]
+    for (const entry of invalid) {
+      await expect(advance(storage, binding, entry)).rejects.toThrow(RangeError)
+    }
+    expect(await storage.get(key)).toEqual(clock)
+    expect(JSON.stringify([...(await storage.list())]).includes("private-answer")).toBe(false)
+  })
+})
+
+it("never starts a pause at active expiry or credits a wait beyond wall expiry", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const expired = await advance(storage, binding, sample(1, 80, 1))
+    expect(expired).toMatchObject({ version: 1, completedWaitMs: 0 })
+    expect(expired?.waiting).toBeUndefined()
+    expect(await advance(storage, binding, sample(2, 120))).toMatchObject({ completedWaitMs: 0 })
+  })
+})
+
+it("closes an outstanding approval at wall expiry even if the next sample arrives much later", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    await advance(storage, binding, sample(1, 10, 0, 1))
+    const late = await advance(storage, binding, sample(2, 190, 0, 1))
+    expect(late).toMatchObject({ version: 2, completedWaitMs: 140 })
+    expect(late?.waiting).toBeUndefined()
+  })
+})
+
+it("rejects stale identities and terminal dispatches, and ignores policy injected through ordinary options", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { store, binding, sample } = await start(instance, storage)
+    if (!binding.turnID) throw new Error("Missing tracked dispatch")
+    const original = await load(storage, binding)
+    expect(original).toBeDefined()
+    for (const stale of [
+      { ...binding, reservationID: "other" }, { ...binding, reservationDate: "2026-12-15" },
+      { ...binding, runStartedAt: binding.runStartedAt + 1 }, { ...binding, turnID: "other" }, { ...binding, turnID: undefined },
+    ]) {
+      expect(await load(storage, stale)).toBeUndefined()
+      expect(await advance(storage, stale, sample(1, 1))).toBeUndefined()
+    }
+    await store.transitionTurn(binding.turnID, { state: "failed", finishedAt: binding.runStartedAt + 1 })
+    expect((await store.get()).turnID).toBeUndefined()
+    expect(await load(storage, binding)).toBeUndefined()
+    expect(await advance(storage, binding, sample(1, 1))).toBeUndefined()
+    expect(await storage.get(key)).toEqual(original)
+
+    const successor = { ...reservation, reservationID: "hold-b" }
+    await store.patch({ phase: "admitting", budgetReservation: successor })
+    const injected = { turn: newTurn({ state: "accepted", delivery: "queue", digest: "next" }), deadlinePolicy }
+    expect(await instance.markBudgetReservationDispatched(successor, "later", injected)).toBe(true)
+    expect(await storage.get(key)).toBeUndefined()
+    expect(await advance(storage, binding, sample(1, 1))).toBeUndefined()
+    expect(await storage.get(key)).toBeUndefined()
+  })
+})
+
+it("does not repair missing or malformed private history from a later sample", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const initial = await load(storage, binding)
+    const first = { ...initial, version: 1, previousNowMs: binding.runStartedAt + 80 }
+    for (const invalid of [
+      { ...initial, version: -1 },
+      { ...first, completedWaitMs: 20 },
+      { ...first, openQuestions: 1, waiting: { kind: "question", sinceMs: binding.runStartedAt + 20 } },
+    ]) {
+      await storage.put(key, invalid)
+      expect(await load(storage, binding)).toBeUndefined()
+      expect(await advance(storage, binding, sample(2, 85))).toBeUndefined()
+      expect(await storage.get(key)).toEqual(invalid)
+    }
+    await storage.delete(key)
+    expect(await advance(storage, binding, sample(1, 5))).toBeUndefined()
+    expect(await storage.get(key)).toBeUndefined()
+  })
+})
+
+async function cleanupRequest(instance: Conversation, action: string) {
+  if (action !== "discard") {
+    const method = action === "reset" ? "POST" : "DELETE"
+    return () => instance.fetch(new Request("https://conversation/" + action, { method }))
+  }
+  const url = "https://conversation/workspace/profile"
+  type Profile = { workspace: { profileID: string; revision: number } }
+  const profile = async () => (await (await instance.fetch(new Request(url))).json<Profile>()).workspace
+  const initial = await profile()
+  const response = await instance.fetch(new Request(url, {
+    method: "PUT", body: JSON.stringify({ expectedProfileID: initial.profileID, expectedRevision: initial.revision, retention: "disposable" }),
+  }))
+  expect(response.status).toBe(200)
+  const current = await profile()
+  const body = JSON.stringify({ expectedProfileID: current.profileID, expectedRevision: current.revision, requestID: crypto.randomUUID() })
+  return () => instance.fetch(new Request("https://conversation/workspace/discard", { method: "POST", body }))
+}
+
+it.each(["reset", "delete", "discard"])("%s keeps unresolved evidence and clears only the exact key once settled", async action => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const cleanup = await cleanupRequest(instance, action)
+    const { store, binding } = await start(instance, storage, false)
+    const original = await load(storage, binding)
+    expect(original).toBeDefined()
+    await storage.put(key + ":other", "unrelated")
+    await store.patch({ phase: "idle", runStartedAt: undefined })
+    expect((await cleanup()).status).toBe(409)
+    expect(await storage.get(key)).toEqual(original)
+    expect(await store.clearBudgetReservation(reservation.reservationID, reservation.date)).toBe(true)
+    expect((await cleanup()).status).toBe(200)
+    expect(await storage.get(key)).toBeUndefined()
+    expect(await storage.get(key + ":other")).toBe("unrelated")
+  })
+})

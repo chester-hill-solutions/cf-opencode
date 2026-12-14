@@ -2,6 +2,7 @@ import { ConversationStore, type BudgetReservation, type KeyValueStorage } from 
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 import type { DispatchTurnOptions } from "../turns"
+import { bindTurnDeadlineClock, resolveDispatchDeadline, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
 
 const POLL_MS = 2000
 
@@ -143,12 +144,15 @@ export class ConversationBudgetReservations {
     reservation: BudgetReservation,
     turnBaseline: string | undefined,
     options: DispatchTurnOptions & { verify?: () => Promise<void> } = {},
+    deadlinePolicy?: DispatchDeadlinePolicy,
   ): Promise<boolean> {
     if (!reservation.date) return false
     try {
+      // Resolve trusted settings separately from the options forwarded by existing callers.
+      const policy = resolveDispatchDeadline(deadlinePolicy)
       await this.options.beforeDispatch()
       await options.verify?.()
-      return await mutateConversation(this.options, async ({ store, jobs }) => {
+      return await mutateConversation(this.options, async ({ storage, store, jobs }) => {
         const marked = await store.markBudgetReservationDispatched(
           reservation.reservationID,
           reservation.date!,
@@ -157,6 +161,7 @@ export class ConversationBudgetReservations {
         )
         if (!marked) return false
         const state = await store.get()
+        await bindTurnDeadlineClock(storage, state, policy)
         await jobs.cancelQueuedAdmission()
         await jobs.observe(Date.now() + POLL_MS, {
           reservationID: reservation.reservationID,
