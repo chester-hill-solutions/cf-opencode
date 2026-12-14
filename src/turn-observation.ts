@@ -1,5 +1,6 @@
 import type { ConversationState } from "./state"
 import { TURN_TIMEOUT_MS } from "./lifecycle"
+import { previewTurnDeadline, type TurnDeadlineContext, type TurnDeadlinePreview } from "./turn-deadline"
 
 export interface PersistedTurnTimeout {
   sessionID?: string
@@ -17,6 +18,7 @@ export interface TurnObservation {
   timeoutObserved: boolean
   timeoutObservedAt: number | null
   settlement: "active" | "paused" | "settled" | "unknown"
+  deadlinePreview?: TurnDeadlinePreview
 }
 
 /**
@@ -27,6 +29,7 @@ export function projectTurnObservation(
   state: ConversationState,
   now: number,
   timeout?: PersistedTurnTimeout | null,
+  context?: TurnDeadlineContext,
 ): TurnObservation {
   const runStartedAt = validTime(state.runStartedAt) ? state.runStartedAt : null
   const elapsedMs = runStartedAt === null ? null : Math.max(0, now - runStartedAt)
@@ -53,7 +56,13 @@ export function projectTurnObservation(
     timeoutObserved,
     timeoutObservedAt: timeoutObserved && validTime(timeout?.observedAt) ? timeout.observedAt : null,
     settlement,
+    ...deadlineFields(state, now, context),
   }
+}
+
+function deadlineFields(state: ConversationState, now: number, context?: TurnDeadlineContext) {
+  const deadlinePreview = previewTurnDeadline(state, now, context)
+  return deadlinePreview ? { deadlinePreview } : {}
 }
 
 function validTime(value: unknown): value is number {
