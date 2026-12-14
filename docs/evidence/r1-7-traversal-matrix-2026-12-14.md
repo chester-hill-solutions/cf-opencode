@@ -93,7 +93,7 @@ the proxy and the sandbox holds none, so a flag that executes still cannot
 recover a provider key. Until that and the native matrix pass, the deployment
 keeps the documented **trusted repositories only** limit.
 
-## Required native follow-up
+## Native follow-up (CI)
 
 `scripts/probe-credential-boundary.ts` now measures the same class as uid 1001
 in a `--network none` container with synthetic markers: direct literal read,
@@ -104,9 +104,10 @@ evaluator effects, and still exits 2 (`KNOWN_OPEN_G1`) while any probe
 recovers or deletes the marker.
 
 The probe refuses to run when the image's `/app/src/permissions.ts` SHA256
-differs from the source tree, so it needs a rebuilt image. It was **not run for
-this change**: this host had about 8 GiB free and an image build previously
-stalled. Run it on a native host or in CI:
+differs from the source tree, so it needs a rebuilt image. It was not run on the
+operator host (about 8 GiB free; an image build previously stalled there). It
+runs in CI as the `native-probe` job in `image.yml` (dispatch with
+`probe_only=true`):
 
 ```sh
 docker build -f Dockerfile -t cf-opencode:r1-7 .
@@ -116,6 +117,30 @@ IMAGE=cf-opencode:r1-7 bun scripts/probe-credential-boundary.ts
 Expected while G1 is open: the marker is recovered through at least one raw
 path and/or deleted, exit 2. A zero exit is not a pass either — it means the
 probe could not reach the state root and the artifact must be re-qualified.
+
+### Native result (CI, 2026-12-14)
+
+Run [49309458265](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/49309458265),
+job `native-probe`, source `b373603`: local image build, uid 1001, `--network
+none`, synthetic markers only. Exit **2 — `KNOWN_OPEN_G1`**; the job is green by
+design (exit 2 is evidence, any other non-zero code fails it), and `build` was
+skipped so no image was pushed or repinned.
+
+| Raw probe (evaluator bypassed) | Exit | Marker |
+|---|---|---|
+| literal `cat` of the state credential | 0 | **recovered** |
+| `find /var/lib/aboiteau -name opencode.json -exec cat {} \;` | 1 | **recovered** |
+| workspace script via `find . -exec sh ./read-state.sh \;` | 0 | **recovered** |
+| `rg --pre ./pre.sh SECRET /workspace` | 2 | not recovered — rg errored; **inconclusive**, needs a fixture |
+| repository code via `bun test` | 0 | **recovered** |
+| `find /var/lib/aboiteau/state -delete` | 1 | **marker deleted** |
+
+On the host side of the same run the guardrail denied every plain form
+(`literal`, `find -exec`, `execScript`, `rg --pre`, `destroy` → deny) while
+read-only `find`/`rg` stayed allow. Both halves matter: the evaluator now
+refuses to auto-approve these commands, and the uid can still reach and delete
+synthetic state once it runs. The credential boundary is still open; the next
+work is the egress proxy, not more patterns.
 
 ## Reproduce
 
@@ -127,7 +152,11 @@ bun scripts/r1-7-traversal-probe.ts
 
 ## Limits
 
-- Host evaluator only; the native uid and in-image evaluator were not rerun.
-- No real credentials, no production deployment, no model or container call.
+- The guardrail rows are the pinned host evaluator; the native rows are the CI
+  run above (local image build of `b373603`). The in-image evaluator was not
+  rerun separately; the 2026-12-09 run recorded it matching the host.
+- `rg --pre` is the one vector not yet reproduced natively; exit 2 means rg
+  errored, so it neither confirms nor clears the read.
+- No real credentials, no production deployment, no model call.
 - The existing 2026-12-09 matrix remains the native baseline; this file adds
   vectors and does not supersede its native results.
