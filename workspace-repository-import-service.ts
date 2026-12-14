@@ -16,6 +16,7 @@ export interface WorkspaceRepositoryImportScope {
   runDir: string
   readiness: WorkspaceReadiness
   binding: WorkspaceRepositoryBinding
+  authorization?: () => string
   perform?: (action: Parameters<typeof executeRepositoryAction>[0]) => ReturnType<typeof executeRepositoryAction>
 }
 
@@ -137,6 +138,7 @@ async function importForScope(input: ImportRequest, scope: WorkspaceRepositoryIm
     workspace: scope.workspace,
     stateRoot: scope.stateRoot,
     runDir: scope.runDir,
+    ...(scope.authorization ? { authorization: scope.authorization } : {}),
     perform: action => scope.perform ? scope.perform(action) : executeRepositoryAction(action),
   })
   host.configure(scope.binding)
