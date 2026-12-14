@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { captureSlackIntake, signedSlackEvent } from "./helpers/slack-events"
+import { captureSlackReactions, eyes } from "./helpers/slack-requests"
 
 const SECRET = "test-secret"
 
@@ -12,7 +13,7 @@ async function signature(body: string, timestamp = String(Math.floor(Date.now() 
 }
 
 function harness(options: { binding?: { tenant_id: string; agent_id: string } | null; strict?: "legacy" } = {}) {
-  const calls: Array<{ key: string; path: string; body: Record<string, unknown> }> = []
+  const calls: Array<{ key: string; path: string; body: Record<string, unknown>; method?: string }> = []
   const pending: Promise<unknown>[] = []
   const env = {
     SLACK_SIGNING_SECRET: SECRET,
@@ -30,9 +31,15 @@ function harness(options: { binding?: { tenant_id: string; agent_id: string } | 
         return {
           async fetch(input: string | URL | Request, init?: RequestInit) {
             const request = input instanceof Request ? input : new Request(input, init)
+            const key = request.headers.get("x-conversation-key") ?? name
+            const path = new URL(request.url).pathname
+            if (request.method === "GET") {
+              calls.push({ key, path, method: request.method, body: {} })
+              if (request.url !== "https://conversation/slack/engagement") throw new Error("Unexpected conversation lookup")
+              return new Response(null, { status: 204 })
+            }
             calls.push({
-              key: request.headers.get("x-conversation-key") ?? name,
-              path: new URL(request.url).pathname,
+              key, path,
               body: await request.clone().json() as Record<string, unknown>,
             })
             return new Response("ok")
@@ -48,10 +55,20 @@ function harness(options: { binding?: { tenant_id: string; agent_id: string } | 
   return { env, ctx, calls, settle: () => Promise.all(pending) }
 }
 
-async function sendEvent(event: Record<string, unknown>, eventID: string) {
-  const state = harness()
+function eventHarness(options?: Parameters<typeof harness>[0]) {
+  const state = harness(options)
+  const assertReactions = captureSlackReactions()
+  async function settle(reaction?: ReturnType<typeof eyes>) {
+    await state.settle()
+    assertReactions(reaction)
+  }
+  return { ...state, settle }
+}
+
+async function sendEvent(event: Record<string, unknown>, eventID: string, reaction?: ReturnType<typeof eyes>) {
+  const state = eventHarness()
   const response = await worker.fetch(await signedSlackEvent(event, { eventID, teamID: "T1" }), state.env, state.ctx)
-  await state.settle()
+  await state.settle(reaction)
   return { response, calls: state.calls }
 }
 
@@ -127,23 +144,32 @@ describe("signed Slack event routing", () => {
   })
 
   it("accepts app mentions, DMs, and threaded followups", async () => {
-    const mentioned = await sendEvent({ type: "app_mention", channel: "C1", ts: "10", text: "<@UBOT> hi" }, "mention")
+    const mentioned = await sendEvent(
+      { type: "app_mention", channel: "C1", ts: "10", text: "<@UBOT> hi" }, "mention", eyes("C1", "10"),
+    )
     expect(mentioned.calls).toMatchObject([{ key: "slack-intake:C1:10", path: "/slack/intake" }])
 
-    const dm = await sendEvent({ type: "message", channel: "D1", channel_type: "im", ts: "11", text: "hello" }, "dm")
+    const dm = await sendEvent(
+      { type: "message", channel: "D1", channel_type: "im", ts: "11", text: "hello" }, "dm", eyes("D1", "11"),
+    )
     expect(dm.calls).toMatchObject([{ key: "slack-intake:D1:dm", path: "/slack/intake" }])
 
-    const followup = await sendEvent({ type: "message", channel: "C1", ts: "12", thread_ts: "10", text: "follow up" }, "thread")
-    expect(followup.calls).toMatchObject([{ key: "slack-intake:C1:10", path: "/slack/intake" }])
+    const followup = await sendEvent(
+      { type: "message", channel: "C1", ts: "12", thread_ts: "10", text: "follow up" }, "thread", eyes("C1", "12"),
+    )
+    expect(followup.calls).toMatchObject([
+      { key: "slack-intake:C1:10", path: "/slack/intake" },
+      { key: "C1:10", path: "/slack/engagement", method: "GET" },
+    ])
   })
 
   it("namespaces the conversation when the channel is bound", async () => {
-    const state = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
+    const state = eventHarness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
     const response = await worker.fetch(
       await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", user: "U1", text: "bound" }, { eventID: "bound" }),
       state.env, state.ctx,
     )
-    await state.settle()
+    await state.settle(eyes("C1", "20"))
     expect(response.status).toBe(200)
     expect(state.calls).toMatchObject([{
       key: "slack-intake:C1:20",
@@ -153,7 +179,7 @@ describe("signed Slack event routing", () => {
   })
 
   it("does not enqueue a bound Slack mention without a user identity", async () => {
-    const state = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
+    const state = eventHarness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
     const request = await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "20", text: "missing identity" })
     expect((await worker.fetch(request, state.env, state.ctx)).status).toBe(200)
     await state.settle()
@@ -161,7 +187,7 @@ describe("signed Slack event routing", () => {
   })
 
   it("refuses an unbound channel in strict mode without creating a legacy conversation", async () => {
-    const state = harness({ binding: null })
+    const state = eventHarness({ binding: null })
     const response = await worker.fetch(
       await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "21", text: "unbound" }, { eventID: "unbound" }),
       state.env, state.ctx,
@@ -172,12 +198,12 @@ describe("signed Slack event routing", () => {
   })
 
   it("keeps an unbound channel on the legacy key only in the explicit backfill mode", async () => {
-    const state = harness({ binding: null, strict: "legacy" })
+    const state = eventHarness({ binding: null, strict: "legacy" })
     const response = await worker.fetch(
       await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "22", text: "legacy" }, { eventID: "legacy" }),
       state.env, state.ctx,
     )
-    await state.settle()
+    await state.settle(eyes("C1", "22"))
     expect(response.status).toBe(200)
     expect(state.calls).toMatchObject([{
       key: "slack-intake:C1:22",
@@ -187,7 +213,7 @@ describe("signed Slack event routing", () => {
   })
 
   it("refuses an invalid binding row instead of routing it", async () => {
-    const state = harness({ binding: { tenant_id: "../evil", agent_id: "agent-a" } })
+    const state = eventHarness({ binding: { tenant_id: "../evil", agent_id: "agent-a" } })
     const response = await worker.fetch(
       await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "23", text: "invalid" }, { eventID: "invalid" }),
       state.env, state.ctx,
@@ -198,7 +224,7 @@ describe("signed Slack event routing", () => {
   })
 
   it("keeps tenant lookup failures retryable without writing a legacy receipt", async () => {
-    const f = harness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
+    const f = eventHarness({ binding: { tenant_id: "tenant-a", agent_id: "agent-a" } })
     const request = await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "10", user: "U1", text: "read this" })
     const retry = request.clone()
     retry.headers.set("x-slack-retry-num", "1")
@@ -211,7 +237,7 @@ describe("signed Slack event routing", () => {
     expect(f.calls).toEqual([])
 
     expect((await worker.fetch(retry, f.env, f.ctx)).status).toBe(200)
-    await f.settle()
+    await f.settle(eyes("C1", "10"))
     expect(f.calls).toMatchObject([{
       key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:10" },
     }])
