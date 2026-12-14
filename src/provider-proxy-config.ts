@@ -1,8 +1,6 @@
 import { channelModel } from "./provider-channel/types"
-import {
-  PROVIDER_PROXY_HOST,
-  PROVIDER_PROXY_ID,
-} from "./provider-egress"
+import { PROVIDER_PROXY_ID } from "./provider-egress"
+import { providerProxyBaseURL } from "./provider-proxy-base"
 
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const PROXY_TOKEN = /^prx_[0-9a-f]{64}$/
@@ -32,7 +30,7 @@ export function providerProxyConfig(model: string, token: string): ProviderProxy
         name: "Scoped provider proxy",
         package: "@opencode/ai/providers/openai-compatible",
         settings: {
-          baseURL: `http://${PROVIDER_PROXY_HOST}/v1`,
+          baseURL: `${providerProxyBaseURL()}/v1`,
           apiKey: token,
         },
         models: {
