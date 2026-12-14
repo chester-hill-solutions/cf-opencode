@@ -4,19 +4,16 @@ name: R1-7a Native Outbound Proof
 # disposable staging Worker + Container (billing applies) and deletes it after
 # the probe. Requires explicit human approval for deploy/cost before dispatch.
 #
-# Uses scripts/provider-egress-qualification (pinned evented image, 1 vCPU /
-# 2 GiB, enableInternet:false, fixed host provider.aboiteau) with a synthetic
-# upstream secret only. Never point this at production resources.
+# Uses scripts/provider-egress-qualification (frozen qualification artifact
+# from scripts/native-storage-qualification/artifact.ts, 1 vCPU / 2 GiB,
+# enableInternet:false, fixed host provider.aboiteau) with a synthetic upstream
+# secret only. Never point this at production resources.
 
 on:
   workflow_dispatch:
     inputs:
       confirm:
         description: Type run-disposable-cloudflare-container to approve a disposable deploy
-        required: true
-        type: string
-      image:
-        description: Pinned evented image digest to qualify
         required: true
         type: string
       keep_on_failure:
@@ -75,7 +72,6 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      IMAGE: ${{ inputs.image }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -99,28 +95,6 @@ jobs:
       - name: Generate the qualification probe bundle
         run: bun scripts/provider-egress-qualification/build-probe.ts
 
-      - name: Render disposable qualification config
-        run: |
-          set -euo pipefail
-          : "${CLOUDFLARE_ACCOUNT_ID:?account id variable is required}"
-          : "${IMAGE:?image digest input is required}"
-          python3 - <<'PY'
-          import json, os, re, uuid
-          from pathlib import Path
-          src = Path("scripts/provider-egress-qualification/wrangler.template.jsonc")
-          text = re.sub(r"^\s*//.*$", "", src.read_text(), flags=re.M)
-          config = json.loads(text)
-          config["name"] = "aboiteau-r1-7a-native-" + uuid.uuid4().hex[:8]
-          config["account_id"] = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-          config["main"] = "./worker.ts"
-          config["workers_dev"] = True
-          config["containers"][0]["images"]["evented"]["image"] = os.environ["IMAGE"]
-          out = Path("scripts/provider-egress-qualification/wrangler.jsonc")
-          out.write_text(json.dumps(config, indent=2) + "\n")
-          print("generated", out, config["name"])
-          PY
-          echo "CONFIG=scripts/provider-egress-qualification/wrangler.jsonc" >> "$GITHUB_ENV"
-
       - name: Deploy disposable fixture
         id: deploy
         run: |
@@ -129,7 +103,8 @@ jobs:
           : "${CLOUDFLARE_API_TOKEN:?api token is required}"
           API_TOKEN="r1-7a-native-$(openssl rand -hex 24)"
           UPSTREAM_SECRET="R1_7A_UPSTREAM_$(openssl rand -hex 24)"
-          NAME="aboiteau-provider-egress-r1-7a-qualification"
+          NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME)')
+          test -n "$NAME"
           printf '{"API_TOKEN":"%s","PROVIDER_PROXY_API_KEY":"%s"}\n' "$API_TOKEN" "$UPSTREAM_SECRET" > scripts/provider-egress-qualification/.native-secrets.json
           OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
             printf '%s\n' "$OUT"
@@ -200,4 +175,4 @@ jobs:
           curl --silent --show-error --max-time 60 -X POST "${{ steps.deploy.outputs.url }}/cleanup" \
             -H "authorization: Bearer $API_TOKEN" --data '' >/dev/null
           cf workers delete "${{ steps.deploy.outputs.name }}" --force || true
-          rm -f scripts/provider-egress-qualification/wrangler.jsonc scripts/provider-egress-qualification/.native-secrets.json
+          rm -f scripts/provider-egress-qualification/.native-secrets.json

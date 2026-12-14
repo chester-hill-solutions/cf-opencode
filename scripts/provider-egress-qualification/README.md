@@ -1,9 +1,11 @@
 # R1-7a provider-egress qualification
 
 This is a bounded staging fixture for the native outbound-traffic boundary. It
-uses the pinned evented image and explicit 1 vCPU / 2 GiB / 8 GB instance, starts
-the container with `enableInternet: false`, and intercepts only HTTP for the
-fixed host `provider.aboiteau`. A fixed WorkerEntrypoint returns synthetic
+uses the frozen qualification image and profile in
+`scripts/native-storage-qualification/artifact.ts` with the explicit
+1 vCPU / 2 GiB / 8 GB instance, starts the container with
+`enableInternet: false`, and intercepts only HTTP for the fixed host
+`provider.aboiteau`. A fixed WorkerEntrypoint returns synthetic
 OpenAI-compatible JSON and SSE responses. It never fetches a real provider.
 
 ## Credentials and isolation
@@ -30,7 +32,8 @@ retry.
 ## Rehearsal
 
 1. Copy this JSONC template to a private staging config, set its
-   approved Cloudflare account id and pinned image digest, and bind a fresh
+   approved Cloudflare account id, set the image to the frozen digest in
+   `scripts/native-storage-qualification/artifact.ts`, and bind a fresh
    namespace.
 2. Set the two synthetic secrets above. Keep the Worker and its namespace
    isolated from production resources.
