@@ -33,6 +33,11 @@ import { checkpointFailureDisplay, sourceCheckpointErrorLabel, sourceRestoreFail
 
 type Options = Record<string, string | true>
 
+function validateSubmitKeyFlag(name: string, options: Options) {
+  if (name.startsWith("key=")) throw new Error("Use --key <value> with a space.")
+  if (name === "key" && Object.hasOwn(options, "key")) throw new Error("Use --key <value> only once.")
+}
+
 function parse(argv: string[]): { command: string; options: Options } {
   const [command, ...rest] = argv
   if (!command) throw new Error("a command is required")
@@ -41,6 +46,7 @@ function parse(argv: string[]): { command: string; options: Options } {
     const argument = rest[index] ?? ""
     if (!argument.startsWith("--")) throw new Error(`unexpected argument: ${argument}`)
     const name = argument.slice(2)
+    if (command === "submit") validateSubmitKeyFlag(name, options)
     const next = rest[index + 1]
     if (next === undefined || next.startsWith("--")) options[name] = true
     else {
@@ -88,7 +94,7 @@ async function linkCommand(api: CliClient, baseURL: string, conversation: string
 }
 
 async function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
-  const key = optional(flags, "key")
+  const key = flags.key === undefined ? undefined : required(flags, "key")
   const delivery = optional(flags, "delivery") as Delivery | undefined
   const model = flags.model === undefined ? undefined : required(flags, "model")
   const text = await submitText(flags)
