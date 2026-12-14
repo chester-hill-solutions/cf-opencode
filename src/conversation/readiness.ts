@@ -69,6 +69,8 @@ export interface ConversationReadinessOptions {
   configuration: {
     settings(): Promise<HarnessSettings>
     githubToken(): Promise<string | undefined>
+    /** True when the runtime installs GitEgress, so /configure carries no real token. */
+    gitProxyAvailable?(): boolean
   }
   activity: {
     pumping(): boolean
@@ -93,6 +95,11 @@ function workspaceRestoreQuery(checkpoint: { split?: boolean; state?: unknown },
   if (requiresSource) return "?part=workspace"
   if (!checkpoint.split) return ""
   return "?part=workspace" + (checkpoint.state ? "" : "&final=1")
+}
+
+/** Only an explicit no-proxy runtime keeps the real token in /configure. */
+export function configureGithubToken(skipCredentials: boolean, proxyAvailable: boolean, token: string | undefined): string | undefined {
+  return skipCredentials || proxyAvailable ? undefined : token
 }
 
 function sourceRestoreTransportCode(error: unknown): "timeout" | "network" {
@@ -403,7 +410,8 @@ export class ConversationReadiness {
       // control server's Git runner, and the general default clone does the same.
       // It is never written into the checkout or handed to the agent's shell, so
       // repository-controlled code cannot read it.
-      const githubToken = skipCredentials ? undefined : await this.options.configuration.githubToken()
+      const githubToken = configureGithubToken(skipCredentials, this.options.configuration.gitProxyAvailable?.() === true, await this.options.configuration.githubToken())
+
       const { workspaceRepo: _defaultRepo, workspaceBranch: _defaultBranch, ...boundSettings } = settings
       // Restore/re-observation can need the trusted binding even while accepted
       // work is unresolved. Do not change its live model/permission configuration.

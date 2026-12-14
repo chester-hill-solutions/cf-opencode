@@ -133,7 +133,9 @@ const repositoryHost = new WorkspaceRepositoryHost({
   workspace: WORKSPACE, stateRoot: STATE_ROOT, runDir: RUN_DIR,
   perform: input => invokeRepositoryAction(input, asAgentCommand),
   // Read at clone time: /configure may set the token after this host is built.
-  authorization: () => githubToken,
+  // A scoped proxy grant is preferred for the bound clone too; the real token
+  // remains only for runtimes without GitEgress (explicit fallback).
+  authorization: () => process.env.GIT_PROXY_TOKEN || githubToken,
 })
 
 /** The binding-conflict response, with the container's bounded reason. */
@@ -508,9 +510,8 @@ export function cloneArgs(repo: string, branch = workspaceBranch): string[] {
 }
 
 /** GitHub-only credential injection for a clone of `repo`. */
-function cloneEnvironmentFor(repo: string): Record<string, string> {
+export function gitCloneEnvironment(repo: string, proxyToken: string | undefined, fallbackToken: string): Record<string, string> {
   if (!/^https:\/\/github\.com\//.test(repo)) return {}
-  const proxyToken = process.env.GIT_PROXY_TOKEN
   if (proxyToken) {
     const encoded = Buffer.from(`x-access-token:${proxyToken}`).toString("base64")
     return {
@@ -521,7 +522,11 @@ function cloneEnvironmentFor(repo: string): Record<string, string> {
       GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${encoded}`,
     }
   }
-  return githubToken ? cloneEnvironment(githubToken) : {}
+  return fallbackToken ? cloneEnvironment(fallbackToken) : {}
+}
+
+function cloneEnvironmentFor(repo: string): Record<string, string> {
+  return gitCloneEnvironment(repo, process.env.GIT_PROXY_TOKEN, githubToken)
 }
 
 /**
