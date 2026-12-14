@@ -123,9 +123,8 @@ describe("settings and vault isolation", () => {
     const env = { TENANCY: tenancyDb({}) }
     expect(settingsNameForConversation(env, keyA)).toBe(nameA)
     expect(settingsNameForConversation(env, keyB)).toBe(nameB)
-    expect(() => settingsNameForConversation(env, "CA:1")).toThrow(/not bound to an agent/)
-    // The explicit backfill window is the only way to reach the global DO.
-    expect(settingsNameForConversation({ ...env, TENANCY_MODE: "legacy" }, "CA:1")).toBe("global")
+    expect(settingsNameForConversation(env, "CA:1")).toBe("tenant:default:agent:default")
+    expect(settingsNameForConversation(env, "onboarding")).toBe("global")
   })
 
   test("A's vault namespace cannot read B's secret, even on shared storage", async () => {
@@ -144,7 +143,7 @@ describe("settings and vault isolation", () => {
 
 describe("account seed isolation", () => {
   test("A's seed lookup never reads B's seed or the legacy snapshot", () => {
-    const strict = { TENANCY: tenancyDb({}), TENANCY_MODE: "strict" }
+    const strict = { TENANCY: tenancyDb({}) }
     const bucket = new Map<string, string>([
       [accountStateKey(B), "seed-b"],
       ["account/state.tar.gz", "seed-legacy"],

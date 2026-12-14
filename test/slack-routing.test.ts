@@ -12,7 +12,7 @@ async function signature(body: string, timestamp = String(Math.floor(Date.now() 
   return `v0=${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("")}`
 }
 
-function harness(options: { binding?: { tenant_id: string; agent_id: string } | null; strict?: "legacy" } = {}) {
+function harness(options: { binding?: { tenant_id: string; agent_id: string } | null } = {}) {
   const calls: Array<{ key: string; path: string; body: Record<string, unknown>; method?: string }> = []
   const pending: Promise<unknown>[] = []
   const env = {
@@ -20,12 +20,9 @@ function harness(options: { binding?: { tenant_id: string; agent_id: string } | 
     SLACK_BOT_TOKEN: "xoxb-test",
     SLACK_BOT_USER_ID: "UBOT",
     SETTINGS: captureSlackIntake(calls),
-    ...(options.strict ? { TENANCY_MODE: options.strict } : {}),
-    ...(options.binding !== undefined ? {
-      TENANCY: {
-        prepare: () => ({ bind: () => ({ first: async () => options.binding }) }),
-      },
-    } : {}),
+    TENANCY: {
+      prepare: () => ({ bind: () => ({ first: async () => options.binding === undefined ? { tenant_id: "tenant-a", agent_id: "agent-a" } : options.binding }) }),
+    },
     CONVERSATION: {
       getByName(name: string) {
         return {
@@ -103,7 +100,7 @@ function formPayload(actionID: "form_answer" | "form_cancel", opts: {
     actions: [{
       action_id: actionID,
       value: JSON.stringify({
-        key: opts.key ?? "C1:10.0",
+        key: opts.key ?? "tenant:tenant-a:agent:agent-a:C1:10.0",
         requestID: "form_123",
         channel: opts.buttonChannel ?? "C1",
         sessionID: "ses_456",
@@ -145,21 +142,21 @@ describe("signed Slack event routing", () => {
 
   it("accepts app mentions, DMs, and threaded followups", async () => {
     const mentioned = await sendEvent(
-      { type: "app_mention", channel: "C1", ts: "10", text: "<@UBOT> hi" }, "mention", eyes("C1", "10"),
+      { type: "app_mention", channel: "C1", ts: "10", user: "U1", text: "<@UBOT> hi" }, "mention", eyes("C1", "10"),
     )
-    expect(mentioned.calls).toMatchObject([{ key: "slack-intake:C1:10", path: "/slack/intake" }])
+    expect(mentioned.calls).toMatchObject([{ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:10" } }])
 
     const dm = await sendEvent(
-      { type: "message", channel: "D1", channel_type: "im", ts: "11", text: "hello" }, "dm", eyes("D1", "11"),
+      { type: "message", channel: "D1", channel_type: "im", ts: "11", user: "U1", text: "hello" }, "dm", eyes("D1", "11"),
     )
-    expect(dm.calls).toMatchObject([{ key: "slack-intake:D1:dm", path: "/slack/intake" }])
+    expect(dm.calls).toMatchObject([{ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:D1:dm" } }])
 
     const followup = await sendEvent(
-      { type: "message", channel: "C1", ts: "12", thread_ts: "10", text: "follow up" }, "thread", eyes("C1", "12"),
+      { type: "message", channel: "C1", ts: "12", thread_ts: "10", user: "U1", text: "follow up" }, "thread", eyes("C1", "12"),
     )
     expect(followup.calls).toMatchObject([
-      { key: "slack-intake:C1:10", path: "/slack/intake" },
-      { key: "C1:10", path: "/slack/engagement", method: "GET" },
+      { key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:10" } },
+      { key: "tenant:tenant-a:agent:agent-a:C1:10", path: "/slack/engagement", method: "GET" },
     ])
   })
 
@@ -197,20 +194,7 @@ describe("signed Slack event routing", () => {
     expect(state.calls).toEqual([])
   })
 
-  it("keeps an unbound channel on the legacy key only in the explicit backfill mode", async () => {
-    const state = eventHarness({ binding: null, strict: "legacy" })
-    const response = await worker.fetch(
-      await signedSlackEvent({ type: "app_mention", channel: "C1", ts: "22", text: "legacy" }, { eventID: "legacy" }),
-      state.env, state.ctx,
-    )
-    await state.settle(eyes("C1", "22"))
-    expect(response.status).toBe(200)
-    expect(state.calls).toMatchObject([{
-      key: "slack-intake:C1:22",
-      path: "/slack/intake",
-      body: { key: "C1:22" },
-    }])
-  })
+
 
   it("refuses an invalid binding row instead of routing it", async () => {
     const state = eventHarness({ binding: { tenant_id: "../evil", agent_id: "agent-a" } })
@@ -250,7 +234,7 @@ describe("Slack form action routing", () => {
     const { response, calls } = await sendAction(formPayload("form_answer", { user: "U1" }))
     expect(response.status).toBe(200)
     expect(calls).toEqual([{
-      key: "C1:10.0",
+      key: "tenant:tenant-a:agent:agent-a:C1:10.0",
       path: "/form",
       body: { sessionID: "ses_456", formID: "form_123", channel: "C1", field: "choice", value: "fast" },
     }])
@@ -260,7 +244,7 @@ describe("Slack form action routing", () => {
     membersResponse({ ok: true, members: ["U1"] })
     const { calls } = await sendAction(formPayload("form_cancel", { user: "U1" }))
     expect(calls).toEqual([{
-      key: "C1:10.0",
+      key: "tenant:tenant-a:agent:agent-a:C1:10.0",
       path: "/form",
       body: { sessionID: "ses_456", formID: "form_123", channel: "C1", cancel: true },
     }])

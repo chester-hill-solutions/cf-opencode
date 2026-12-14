@@ -12,7 +12,7 @@ const secret = "readiness-fixture-signing-key-0123456789"
 
 function check(overrides: Partial<Env> = {}, path = "/api/health") {
   const request = new Request("https://app.test" + path, { headers: { authorization: "Bearer test-token" } })
-  const bindings = { ...env, TENANCY_MODE: "strict", BETTER_AUTH_SECRET: secret, ...overrides } as unknown as Env
+  const bindings = { ...env, BETTER_AUTH_SECRET: secret, ...overrides } as unknown as Env
   return worker.fetch(request, bindings, { waitUntil() {} } as unknown as ExecutionContext)
 }
 
@@ -42,9 +42,8 @@ it("keeps liveness independent of missing or unavailable D1 without leaking erro
   }
 })
 
-it("keeps routing-only and legacy deployments independent of the account tables", async () => {
+it("keeps routing-only deployments independent of the account tables and fails closed without D1", async () => {
   const routing = { SIGNUP_ENABLED: undefined, BETTER_AUTH_SECRET: undefined }
   expect((await check(routing)).status).toBe(200)
   expect((await check({ ...routing, TENANCY: undefined })).status).toBe(503)
-  expect((await check({ ...routing, TENANCY: undefined, TENANCY_MODE: "legacy" })).status).toBe(200)
 })

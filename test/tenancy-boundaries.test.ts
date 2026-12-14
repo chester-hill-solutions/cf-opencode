@@ -23,7 +23,7 @@ function rules(sources: TenancySource[]): string[] {
 
 /** Normalized pinned lines from the real allowlist, exercised as fixtures. */
 const allowlisted = {
-  globalAccess: source("src/vault.ts", 'export function legacySettings(env) {\n  return env.SETTINGS.getByName("tenant:default:agent:default")\n}'),
+  globalAccess: source("src/vault.ts", 'export function legacySettings(env) {\n  return env.SETTINGS.getByName("global")\n}'),
   legacyCaller: source("src/index.ts", "const settings = legacySettings(env)"),
 }
 
@@ -80,7 +80,7 @@ function channelBoundTo(agent: AgentRef): TenancyDatabase {
 
 describe("channel ownership ingress", () => {
   it("refuses legacy keys if the strict deployment loses its D1 binding", async () => {
-    expect(await channelOwnsConversation({ TENANCY_MODE: "strict" }, "T1", "C1", "CA:1")).toBe(false)
+    expect(await channelOwnsConversation({}, "T1", "C1", "CA:1")).toBe(false)
   })
 
   it("denies A's conversation from B's channel, and a legacy key from any strict channel", async () => {
@@ -106,7 +106,7 @@ describe("tenancy boundary guard", () => {
 
   it("fails when a strict path addresses the global Settings DO directly", () => {
     const violations = scanTenancyBoundaries([
-      source("src/rogue.ts", 'export const stub = env.SETTINGS.getByName("tenant:default:agent:default")'),
+      source("src/rogue.ts", 'export const stub = env.SETTINGS.getByName("global")'),
     ]).violations
     expect(violations).toMatchObject([{
       rule: "global-settings", legacy: "legacySettings", file: "src/rogue.ts", line: 1,
@@ -171,7 +171,7 @@ describe("tenancy boundary guard", () => {
   })
 
   it("formats the scan for an operator", () => {
-    const text = formatTenancyScan(scanTenancyBoundaries([source("src/rogue.ts", 'env.SETTINGS.getByName("tenant:default:agent:default")')]))
+    const text = formatTenancyScan(scanTenancyBoundaries([source("src/rogue.ts", 'env.SETTINGS.getByName("global")')]))
     expect(text).toContain("tenancy boundaries: 1 file(s)")
     expect(text).toContain("src/rogue.ts:1 [global-settings]")
   })

@@ -122,7 +122,7 @@ async function signedBaseRequest(thread: string, eventID: string, argv: string[]
   } finally { posted.mockRestore() }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll()) })
+beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
 
 describe("trusted workspace check dispatch", () => {
   it("records only pinned QEMU evidence on completion and replays it idempotently", async () => {
@@ -275,7 +275,7 @@ describe("trusted workspace check dispatch", () => {
     const apiHeaders = { authorization: "Bearer test-token" }
     expect((await SELF.fetch(url, { headers })).status).toBe(401)
     expect((await SELF.fetch(url, { method: "POST", headers: apiHeaders })).status).toBe(405)
-    const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
+    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
     const result = await SELF.fetch(url, { headers: apiHeaders })
     expect(result.headers.get("cache-control")).toBe("no-store")
     expect(await result.json()).toMatchObject({ repository: null, head: null, checks: [] })
@@ -283,7 +283,7 @@ describe("trusted workspace check dispatch", () => {
       expect((await state.storage.list()).size).toBe(0)
       expect(await state.storage.getAlarm()).toBeNull()
     })
-    expect(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()).toEqual(before)
+    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
   })
 
   it("retains the offline setup source export without counting it as review evidence", async () => {
@@ -574,7 +574,7 @@ describe("trusted workspace check dispatch", () => {
     expect((await api("pending", "GET", undefined, headers, { API_TOKEN: token })).status).toBe(503)
     const result = await api("pending")
     expect(result.status).toBe(200); expect(await result.json()).toEqual({ pending: [], owner: null, nextCursor: null })
-    await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => expect((await state.storage.list()).size).toBe(0))
+    await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => expect((await state.storage.list()).size).toBe(0))
   })
 
   it("queues warm source once, freezes Slack target and exposes passive status", async () => {
@@ -763,7 +763,7 @@ describe("trusted workspace check dispatch", () => {
 
   it("retains a global owner before actor acknowledgement and releases it only on definitive same-nonce no-claim", async () => {
     const owner = { conversationKey: "dispatch-no-actor-ack", collectorID, claimRequestID: crypto.randomUUID(), imageID, claimedAt: Date.now() }
-    expect((await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/check-collector-owner/acquire", { method: "POST", body: JSON.stringify(owner) })).status).toBe(200)
+    expect((await env.SETTINGS.getByName("global").fetch("https://settings/check-collector-owner/acquire", { method: "POST", body: JSON.stringify(owner) })).status).toBe(200)
     expect((await (await api("pending")).json() as { owner: unknown }).owner).toEqual(owner)
     const retry = await api(`conversations/${owner.conversationKey}/claim`, "POST", { collectorID, claimRequestID: owner.claimRequestID, imageID })
     expect(await retry.json()).toEqual({ claim: null })

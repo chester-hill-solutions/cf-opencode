@@ -30,6 +30,7 @@ function harness() {
   const env = {
     SLACK_SIGNING_SECRET: SECRET,
     SLACK_BOT_TOKEN: "xoxb-test",
+    TENANCY: { prepare: () => ({ bind: () => ({ first: async () => ({ tenant_id: "tenant-a", agent_id: "agent-a" }) }) }) },
     SETTINGS: captureSlackIntake(calls),
     CONVERSATION: {
       getByName(name: string) {
@@ -110,7 +111,7 @@ function permissionPayload(options: {
       {
         action_id: "oc_perm_always",
         value: JSON.stringify({
-          key: "C1:dm",
+          key: "tenant:tenant-a:agent:agent-a:C1:dm",
           requestID: "req_1",
           ...(options.buttonChannel ? { channel: options.buttonChannel } : {}),
         }),
@@ -132,7 +133,7 @@ describe("Slack interactivity", () => {
 
     expect(response.status).toBe(200)
     expect(calls).toEqual([
-      { key: "C1:dm", path: "/permission", body: { requestID: "req_1", decision: "always" } },
+      { key: "tenant:tenant-a:agent:agent-a:C1:dm", path: "/permission", body: { requestID: "req_1", decision: "always" } },
     ])
   })
 
@@ -209,7 +210,7 @@ describe("Slack event routing", () => {
     )
     expect(status).toBe(200)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "D1:dm" } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:D1:dm" } })
     expect(calls[0]?.body.dispatch).not.toHaveProperty("replyTs")
   })
 
@@ -219,7 +220,7 @@ describe("Slack event routing", () => {
       "evt_thread",
       eyes("C1", "11"),
     )
-    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "C1:10", dispatch: { replyTs: "10" } } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:10", dispatch: { replyTs: "10" } } })
   })
 
   it("roots a top-level mention at its own timestamp", async () => {
@@ -228,6 +229,6 @@ describe("Slack event routing", () => {
       "evt_top",
       eyes("C1", "12"),
     )
-    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "C1:12", dispatch: { replyTs: "12" } } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:12", dispatch: { replyTs: "12" } } })
   })
 })
