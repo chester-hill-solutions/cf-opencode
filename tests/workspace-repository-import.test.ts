@@ -13,7 +13,7 @@ import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import type { WorkspaceRepositoryBinding } from "../src/workspace-repository"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 
-const credential = "privateimportfixturetoken2026"
+const credential = "gpx_" + "a".repeat(64)
 const selection = { repository: "https://github.com/fixture/private", baseBranch: "main", workingBranch: "aboiteau/import" }
 const uuid = () => randomUUID()
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_ALLOW_PROTOCOL: "file:https" }

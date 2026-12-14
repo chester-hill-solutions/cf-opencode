@@ -87,7 +87,7 @@ test("the packaged installer races safely, preserves its peer on retry and rejec
     await Promise.all([
       writeFile(selection, JSON.stringify({ workspaceRepository: binding }), { mode: 0o600 }),
       writeFile(ready, JSON.stringify(settings), { mode: 0o600 }),
-      writeFile(git, "test_only_fixture_git_credential", { mode: 0o600 }),
+      writeFile(git, "gpx_" + "a".repeat(64), { mode: 0o600 }),
     ])
     const installs = await Promise.all([init(), init()])
     expect(installs.map(run => run.code)).toEqual([0, 0])
@@ -95,7 +95,7 @@ test("the packaged installer races safely, preserves its peer on retry and rejec
     const initialPeer = await readFile(join(root, "peer-token"), "utf8")
     expect(initialPeer.trim()).toMatch(/^[a-zA-Z0-9_-]{43}$/)
     expect((await stat(root)).mode & 0o777).toBe(0o700)
-    for (const name of ["stow-ready.json", "scope.json", "peer-token", "github-token"]) {
+    for (const name of ["stow-ready.json", "scope.json", "peer-token"]) {
       expect((await stat(join(root, name))).mode & 0o777).toBe(0o600)
     }
     expect(JSON.parse(await readFile(join(root, "scope.json"), "utf8"))).toEqual(scope)

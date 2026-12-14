@@ -98,8 +98,7 @@ function verifyExisting(root: string, input: InstallInput): void {
       ? "Existing importer configuration differs from the requested installation"
       : "Existing managed importer configuration differs from the requested installation")
   }
-  if (!privateText(join(root, "peer-token")) ||
-    (input.token !== undefined && privateText(join(root, "github-token")) !== input.token)) {
+  if (!privateText(join(root, "peer-token"))) {
     throw new Error(input.authority.kind === "external"
       ? "Existing importer configuration differs from the requested installation"
       : "Existing managed importer configuration differs from the requested installation")
@@ -136,7 +135,6 @@ function installAtomically(root: string, parent: string, input: InstallInput): "
     writePrivate(stage, "scope.json", JSON.stringify({ schemaVersion: 1, ...input.scope }))
     stageAuthority(stage, input)
     writePrivate(stage, "peer-token", randomBytes(32).toString("base64url"))
-    if (input.token !== undefined) writePrivate(stage, "github-token", input.token)
     flush(stage)
     try { renameSync(stage, root) }
     catch (error) {

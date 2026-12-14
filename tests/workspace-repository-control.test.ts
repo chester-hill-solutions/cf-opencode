@@ -191,7 +191,7 @@ describe("trusted workspace repository materialization", () => {
   test("clones a private repository with a one-shot header and leaves no credential behind", async () => {
     const f = fixture()
     try {
-      const token = `gho_${"a".repeat(36)}`
+      const token = `gpx_${"a".repeat(64)}`
       const seen: Array<{ args: string[]; environment?: RepositoryCloneEnvironment }> = []
       const host = new WorkspaceRepositoryHost({
         workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir,
@@ -209,9 +209,11 @@ describe("trusted workspace repository materialization", () => {
       expect(clone.some(argument => argument.includes(token) || argument.includes(header) || argument.toLowerCase().includes("extraheader"))).toBe(false)
       expect(clone).toContain("clone")
       expect(cloneCall?.environment).toEqual({
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-        GIT_CONFIG_VALUE_0: header,
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: "url.http://git.aboiteau/.insteadOf",
+        GIT_CONFIG_VALUE_0: "https://github.com/",
+        GIT_CONFIG_KEY_1: "http.http://git.aboiteau/.extraheader",
+        GIT_CONFIG_VALUE_1: header,
       })
       expect(seen.filter(call => !call.args.includes("clone")).every(call => call.environment === undefined)).toBe(true)
       const config = readFileSync(join(f.workspace, ".git", "config"), "utf8")
@@ -224,7 +226,7 @@ describe("trusted workspace repository materialization", () => {
   test("publishes the reviewed object with an exact lease outside the agent checkout", async () => {
     const f = fixture()
     try {
-      const token = `gho_${"a".repeat(36)}`
+      const token = `gpx_${"a".repeat(64)}`
       const pushes: string[][] = []
       const host = new WorkspaceRepositoryHost({
         workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir,
@@ -288,7 +290,7 @@ describe("trusted workspace repository materialization", () => {
   test("preserves a remote branch that appeared after the reviewed absent-head expectation", async () => {
     const f = fixture()
     try {
-      const ref = "refs/heads/aboiteau/task", token = `gho_${"a".repeat(36)}`
+      const ref = "refs/heads/aboiteau/task", token = `gpx_${"a".repeat(64)}`
       const host = new WorkspaceRepositoryHost({
         workspace: f.workspace, stateRoot: f.stateRoot, runDir: f.runDir, perform: f.perform,
         publishGit: async (args, cwd) => {
