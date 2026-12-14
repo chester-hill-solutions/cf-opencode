@@ -22,6 +22,9 @@ function settings(directory: string, port: number) {
   const scope = parseScope(privateJSON(join(root, "scope.json")))
   const peerToken = privateText(join(root, "peer-token"))
   if (!peerToken) throw new Error("Importer peer credential is empty")
+  if (lstatSync(join(root, "github-token"), { throwIfNoEntry: false })) {
+    throw new Error("Private workspace import requires the Worker git proxy; a direct GitHub token file is not accepted.")
+  }
   return { root, scope, peerToken, port, managed }
 }
 
@@ -54,7 +57,7 @@ function listen(input: Settings, ready: () => WorkspaceReadiness) {
   }
   const handle = createWorkspaceRepositoryImportHandler({ peerToken, scopes: { async resolve(identity) {
     if (identity.tenantID !== scope.tenantID || identity.conversationID !== scope.conversationID) return undefined
-    return { workspace, stateRoot, runDir, binding: scope.binding, readiness: ready(), githubToken: () => privateText(join(root, "github-token")) }
+    return { workspace, stateRoot, runDir, binding: scope.binding, readiness: ready() }
   } } })
   return Bun.serve({ hostname: "127.0.0.1", port,
     maxRequestBodySize: input.managed ? MAX_WORKSPACE_REQUEST_BYTES : 8192, idleTimeout: 180,

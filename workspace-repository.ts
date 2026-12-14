@@ -103,16 +103,13 @@ function syncGit(token?: string): RepositoryGitRunner {
 
 /** A scoped gpx_ token routes through the Worker proxy; a GitHub token keeps the old header. */
 function gitAuthorizationEnvironment(token: string): RepositoryCloneEnvironment {
-  const header = githubAuthorization(token)
-  if (!token.startsWith("gpx_")) {
-    return { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: header }
-  }
+  if (!/^gpx_[0-9a-f]{64}$/.test(token)) throw conflict()
   return {
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "url.http://git.aboiteau/.insteadOf",
     GIT_CONFIG_VALUE_0: "https://github.com/",
     GIT_CONFIG_KEY_1: "http.http://git.aboiteau/.extraheader",
-    GIT_CONFIG_VALUE_1: header,
+    GIT_CONFIG_VALUE_1: githubAuthorization(token),
   }
 }
 
@@ -133,7 +130,7 @@ function gitSubcommand(args: string[]): string | undefined {
 }
 
 export function validRepositoryCloneCredential(value: unknown): value is string {
-  return typeof value === "string" && /^(?:gpx_[0-9a-f]{64}|[A-Za-z0-9_]{20,255})$/.test(value)
+  return typeof value === "string" && /^gpx_[0-9a-f]{64}$/.test(value)
 }
 
 /**

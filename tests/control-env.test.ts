@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { buildOpencodeEnv, buildStowEnv, cloneArgs, cloneEnvironment } from "../control-server"
+import { buildOpencodeEnv, buildStowEnv, cloneArgs } from "../control-server"
+import { gitCloneEnvironment } from "../src/git-clone-env"
 import { ACCOUNTING_POLICY_CONTENT } from "../src/accounting-policy"
 import type { WorkspaceReadiness } from "../stow-workspace"
 
@@ -131,11 +132,13 @@ describe("buildOpencodeEnv", () => {
     expect(args.join(" ")).not.toContain("extraheader")
     expect(args.join(" ")).not.toContain("AUTHORIZATION")
 
-    const env = cloneEnvironment(token)
-    expect(env.GIT_CONFIG_COUNT).toBe("1")
-    expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader")
-    const encoded = env.GIT_CONFIG_VALUE_0?.slice("AUTHORIZATION: basic ".length) ?? ""
-    expect(Buffer.from(encoded, "base64").toString()).toBe(`x-access-token:${token}`)
+    const grant = "gpx_" + "a".repeat(64)
+    const env = gitCloneEnvironment("https://github.com/owner/private", grant)
+    expect(env.GIT_CONFIG_COUNT).toBe("2")
+    expect(env.GIT_CONFIG_KEY_0).toBe("url.http://git.aboiteau/.insteadOf")
+    const encoded = env.GIT_CONFIG_VALUE_1?.slice("AUTHORIZATION: basic ".length) ?? ""
+    expect(Buffer.from(encoded, "base64").toString()).toBe(`x-access-token:${grant}`)
+    expect(JSON.stringify(env)).not.toContain(token)
   })
 
   test("gives native Stow only its curated runtime environment", () => {

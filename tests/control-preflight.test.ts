@@ -25,7 +25,7 @@ async function controlFixture(inspector?: string) {
     "control-server.ts", "control-lifecycle.ts", "stow-workspace.ts", "workspace-repository.ts", "workspace-check-snapshot.ts", "workspace-patch.ts", "workspace-sync.ts",
     "src/workspace-repository.ts", "src/workspace-commit.ts", "src/printable.ts", "src/workspace-check-snapshot.ts", "src/workspace-check-stream.ts", "src/workspace-patch.ts", "src/workspace-sync.ts", "src/permissions.ts", "src/accounting-policy.ts",
     "src/provider-proxy-config.ts", "src/provider-egress.ts", "src/provider-channel/types.ts",
-    "src/control-auth.ts", "src/log.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts", "src/browser-tunnel.ts",
+    "src/control-auth.ts", "src/log.ts", "src/git-clone-env.ts", "src/tar.ts", "src/workspace-preflight.ts", "src/workspace-revision.ts", "src/harness-feedback-contract.ts", "src/browser-mcp.ts", "src/browser-attachment.ts", "src/browser-tunnel.ts",
     "workspace-source-checkpoint.ts", "src/workspace-source-checkpoint.ts", "workspace-composite.ts",
     "src/repository-inspection.ts", "src/workspace-review-changes.ts",
   ]) {
@@ -72,7 +72,7 @@ async function controlFixture(inspector?: string) {
     },
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
   })
   let ready = false
   let sequence = 0
@@ -110,7 +110,7 @@ async function controlFixture(inspector?: string) {
   try {
     const deadline = performance.now() + 5_000
     for (;;) {
-      if (child.exitCode !== null) throw new Error("control fixture exited")
+      if (child.exitCode !== null) throw new Error("control fixture exited: " + await new Response(child.stderr).text())
       if (ready) break
       if (performance.now() > deadline) throw new Error("control fixture readiness timed out")
       await Bun.sleep(20)
@@ -157,7 +157,7 @@ describe("control workspace preflight", () => {
   test("requires the versioned reviewed publication endpoint and refuses unprepared checkouts", async () => {
     const fixture = await controlFixture()
     const revision = { bindingID: "12345678-1234-4123-8123-123456789abc", base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
-    const input = { revision, token: `gho_${"a".repeat(36)}` }
+    const input = { revision, token: `gpx_${"a".repeat(64)}` }
     const route = "/workspace/publish-reviewed"
     try {
       expect((await fixture.request(route, "POST", false, input)).status).toBe(401)
