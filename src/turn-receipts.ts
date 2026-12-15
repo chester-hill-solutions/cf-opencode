@@ -24,6 +24,7 @@ export function protectedKey(turn: TurnRecord | undefined, at: number, now: numb
 
 type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
 type Receipt = Pick<TurnRecord, "browserCreator" | "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt">
+  & { failureReason?: "operator_abandoned" }
 type Replay = Exclude<TurnBeginResult, { kind: "created" }>
 
 // Only pruned identities live here. The conversation's own storage is the scope.
@@ -52,6 +53,7 @@ function saveReceipt(storage: KeyValueStorage, turn: TurnRecord, fingerprint: st
   const { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure } = turn
   if (!protectedKey(turn, acceptedAt, now)) return []
   const receipt: Receipt = { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure, cancellation: cancellationReceipt(turn) }
+  if (turn.failureReason === "operator_abandoned") receipt.failureReason = turn.failureReason
   if (turn.browserCreator) receipt.browserCreator = turn.browserCreator
   const writes = [storage.put(RECEIPT + fingerprint, receipt)]
   if (isTerminalTurn(state)) {

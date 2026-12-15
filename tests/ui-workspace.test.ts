@@ -15,7 +15,7 @@ import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_CHECKPOINT_ERRORS
 // tsconfig.ui.json checks the card as TSX. The bun test project cannot include
 // TSX, so the component is loaded by its runtime path rather than a static import.
 const { WorkTurns } = await import("../web/workspace/work-turns" as string) as {
-  WorkTurns: (props: { token: string; conversation: string; work: unknown; readRevision: number; onRefresh(): number; selection: null }) => ReactNode
+  WorkTurns: (props: { token: string; conversation: string; work: unknown; readRevision: number; onRefresh(): number; onResume?(): void; selection: null }) => ReactNode
 }
 const { QuestionCard } = await import("../web/workspace/question-card" as string) as {
   QuestionCard: (props: {
@@ -619,4 +619,33 @@ test("Work distinguishes a retired reservation with unknown cost from a confirme
     if (!settled) expect(markup).not.toContain("Cost unknown")
     expect(markup).not.toContain("Usage settled")
   }
+})
+
+test("Work identifies explicit operator closure without inventing a stop or a final cost", () => {
+  function render(state: string, failureReason?: string, observedStop = false) {
+    const turn = {
+      id: "closed", state: observedStop ? "cancelled" : "failed", failureReason,
+      acceptedAt: "2026-12-09T00:00:00.000Z", startedAt: "2026-12-09T00:01:00.000Z",
+      accounting: { state }, queuePosition: null, cancellation: { requested: true, observedStop, settled: true },
+    }
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, onResume: () => {}, selection: null,
+      work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
+    }))
+  }
+  const closed = render("unknown", "operator_abandoned")
+  expect(closed).toMatch(/\boperator\b/i)
+  expect(closed).toContain("Reservation closed. Cost unknown.")
+  expect(closed).toContain("Interruption unconfirmed.")
+  expect(closed).not.toMatch(/operator_abandoned|interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|Usage hold active/i)
+  const measured = render("settled")
+  expect(measured).toContain("Usage settled.")
+  expect(measured).not.toMatch(/Cost unknown|Resume work|Stop confirmed|operator/i)
+  expect(render("held")).toContain("Usage hold active")
+  expect(render("unknown")).toContain("Interruption unconfirmed.")
+  expect(render("unknown")).not.toMatch(/\boperator\b/i)
+  const stopped = render("unknown", undefined, true)
+  expect(stopped).toContain("Stop confirmed.")
+  expect(stopped).toContain("Resume work")
+  expect(stopped).not.toMatch(/\boperator\b/i)
 })

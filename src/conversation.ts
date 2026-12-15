@@ -633,7 +633,7 @@ export class Conversation extends DurableObject<Env> {
       usage: this.usage,
       settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) },
       forceStop: async () => ({ stopped: await this.runtime.stop(), released: await this.leases.releaseAfterStop() }),
-      abandonReservation: (reservation) => this.budgetReservations.release(reservation),
+      abandonReservation: (reservation, owner) => this.budgetReservations.release(reservation, owner),
       withAdmissionLock: (task) => this.admissions.withLock(task),
       live: () => ({
         admitting: this.admissions.active,

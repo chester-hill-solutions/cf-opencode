@@ -1,6 +1,7 @@
-import { ConversationStore, type BudgetReservation, type KeyValueStorage } from "../state"
+import { ConversationStore, type BudgetReservation, type ConversationState, type KeyValueStorage } from "../state"
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
+import { recoveryOwner } from "../recovery"
 import type { DispatchTurnOptions } from "../turns"
 import { bindTurnDeadlineClock, resolveDispatchDeadline, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
 import { quotaRefusal, utcDayWindow, type QuotaRefusal } from "../tenancy-quota-contract"
@@ -152,9 +153,17 @@ function validRetirement(retirement: unknown, reservation: BudgetReservation, co
   return typeof retirement.date === "string" && (reservation.date === undefined || retirement.date === reservation.date)
 }
 
-function acknowledgedRelease(result: unknown, reservation: BudgetReservation, conversationID: string): boolean {
+function acknowledgedRelease(result: unknown, reservation: BudgetReservation, conversationID: string, abandoning: boolean): boolean {
   if (!isRecord(result) || result.ok !== true || typeof result.released !== "boolean") return false
+  if (abandoning && isRecord(result.retirement) && result.retirement.operatorReceiptID !== undefined) return false
   return validRetirement(result.retirement, reservation, conversationID)
+}
+
+function ownsReservation(state: ConversationState | undefined, reservation: BudgetReservation, owner?: string): boolean {
+  if (!state) return false
+  const current = state.budgetReservation
+  return !!current && current.reservationID === reservation.reservationID && current.date === reservation.date &&
+    (owner === undefined || recoveryOwner(state) === owner)
 }
 
 /** Durable Settings reservation and pre-prompt dispatch fences for one conversation. */
@@ -256,10 +265,11 @@ export class ConversationBudgetReservations {
   }
 
   /** Release only a matching acknowledged owner; local ownership remains on ambiguity. */
-  async release(reservation: BudgetReservation): Promise<boolean> {
+  async release(reservation: BudgetReservation, abandonOwner?: string): Promise<boolean> {
     if (!reservation.date) return false
-    const current = await this.options.store.get().then((state) => state.budgetReservation).catch(() => undefined)
-    if (!current || current.reservationID !== reservation.reservationID || current.date !== reservation.date) return false
+    const abandoning = abandonOwner !== undefined
+    const current = await (abandoning ? this.options.store.recoveryState() : this.options.store.get()).catch(() => undefined)
+    if (!ownsReservation(current, reservation, abandonOwner)) return false
     let response: Response
     try {
       response = await this.options.settings().fetch("https://settings/usage/release", {
@@ -281,8 +291,10 @@ export class ConversationBudgetReservations {
     } catch {
       return false
     }
-    if (!acknowledgedRelease(result, reservation, this.options.conversationID)) return false
-    const cleared = await this.options.store.clearBudgetReservation(reservation.reservationID, reservation.date).catch(() => false)
+    if (!acknowledgedRelease(result, reservation, this.options.conversationID, abandoning)) return false
+    const cleared = await (abandoning
+      ? this.options.store.commitAbandon(abandonOwner)
+      : this.options.store.clearBudgetReservation(reservation.reservationID, reservation.date)).catch(() => false)
     if (cleared) await releaseQuotaHold(this.options, reservation.reservationID)
     return cleared
   }

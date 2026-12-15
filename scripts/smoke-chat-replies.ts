@@ -44,27 +44,160 @@ function settlement() {
   return { state, routes }
 }
 
+async function observeReplies(page: Page, base: string, routes: Record<string, (route: Route) => Promise<void>>) {
+  const errors: string[] = []
+  page.setDefaultTimeout(8000)
+  page.on("pageerror", error => errors.push(error.message))
+  page.on("request", request => { if (request.method() !== "GET") errors.push(request.method()) })
+  await page.route(url => url.origin === "https://chat.invalid" && url.pathname.startsWith(base), route => {
+    assert.equal(route.request().method(), "GET")
+    const headers = route.request().headers()
+    assert(!headers.authorization)
+    assert.equal(headers["x-aboiteau-session-id"], "browser-one")
+    assert.equal(headers["x-aboiteau-agent-scope"], "scope-mine")
+    const action = routes[new URL(route.request().url()).pathname.slice(base.length)]
+    assert(action)
+    return action(route)
+  })
+  return errors
+}
+
+function abandonedTurns() {
+  const startedAt = "2026-11-24T00:00:00Z"
+  const sessionID = "started-session"
+  const held = { id: "started", sessionID, startedAt, acceptedAt: startedAt, state: "failed", queuePosition: null,
+    accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false } }
+  const closed = { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
+    cancellation: { requested: true, observedStop: false, settled: true } }
+  const partial = { ...closed, id: "partial" }
+  const next = { ...held, id: "next-b", state: "running" }
+  const state = { closed: false, successor: false, reads: [] as string[], text: "The first check started.",
+    streams: 0, release: Promise.withResolvers<void>() }
+  const status = () => {
+    if (state.successor) return { phase: "running", activeTurnID: next.id, turns: [next, closed, partial],
+      lastProgress: { turnID: next.id, kind: "running", observedAt: null } }
+    return { phase: state.closed ? "idle" : "settling", activeTurnID: state.closed ? null : held.id,
+      lastProgress: { turnID: held.id, kind: state.closed ? "failed" : "failed_unsettled", observedAt: null },
+      turns: [state.closed ? closed : held, partial] }
+  }
+  const routes: Record<string, (route: Route) => Promise<void>> = {
+    turns: route => route.fulfill({ json: {
+      sessionID, queueDepth: 0, settlementBlocked: false, pendingApprovals: 0, slackConnected: false, ...status(),
+    } }),
+    "turns/started": route => route.fulfill({ json: { turn: {
+      ...(state.closed ? closed : held), workOrder: { goal: "Check the current task." },
+    } } }),
+    "turns/partial": route => route.fulfill({ json: { turn: { ...partial, workOrder: { goal: "Check the first task." } } } }),
+    "turns/started/reply": route => {
+      state.reads.push(state.closed ? "closed" : "held")
+      return route.fulfill({ json: { available: false, replay: "expired", reply: "" } })
+    },
+    "turns/partial/reply": route => {
+      state.reads.push("partial")
+      return route.fulfill({ json: { available: true, replay: "retained", reply: state.text } })
+    },
+    "turns/next-b": route => route.fulfill({ json: { turn: { ...next, workOrder: { goal: "Check the next task." } } } }),
+    "turns/next-b/reply": route => {
+      assert(state.successor)
+      state.reads.push("running")
+      return route.fulfill({ json: { available: true, replay: "retained", reply: "Live reply for B" } })
+    },
+    events: async route => {
+      assert(state.successor)
+      state.streams++
+      await state.release.promise
+      return route.fulfill({ status: 204 })
+    },
+    questions: route => route.fulfill({ json: { questions: [] } }),
+  }
+  return { state, routes }
+}
+
+function expectClosure(body: string) {
+  assert.match(body, /An operator closed this turn\./)
+  assert.match(body, /Reservation closed\. Cost unknown\. Interruption unconfirmed\./)
+  assert.doesNotMatch(body, /interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|operator_abandoned|no longer retained|No reply was recorded|Live reply for B/i)
+}
+
+async function checkSuccessor(page: Page, conversation: string, state: ReturnType<typeof abandonedTurns>["state"],
+  check: (page: Page, label: string) => Promise<void>) {
+  const stream = "https://chat.invalid/api/conversations/" + encodeURIComponent(conversation) + "/events"
+  state.successor = true
+  for (const label of ["abandoned-successor", "abandoned-successor-reload"]) {
+    state.reads.length = 0
+    state.release = Promise.withResolvers<void>()
+    await Promise.all([page.waitForRequest(stream), page.reload()])
+    const closed = page.locator('[data-message-id="started"]')
+    const partial = page.locator('[data-message-id="partial"]')
+    const next = page.locator('[data-message-id="next-b"]')
+    const dock = page.locator(".chat-dock")
+    await closed.getByText("No reply is currently retained.").waitFor()
+    await partial.getByText(state.text, { exact: true }).waitFor()
+    await next.getByText("Live reply for B").waitFor()
+    await dock.getByRole("button", { name: "Stop turn" }).waitFor()
+    expectClosure(await closed.innerText())
+    expectClosure(await partial.innerText())
+    assert.doesNotMatch(await next.innerText() + " " + await dock.innerText(), /operator|Cost unknown|Interruption|Resume work|No reply|first check/i)
+    await check(page, label)
+    assert.deepEqual(state.reads.sort(), ["closed", "partial", "running"])
+    const finished = page.waitForResponse(stream)
+    state.release.resolve()
+    await finished
+  }
+  assert.equal(state.streams, 2)
+}
+
+export async function verifyAbandonedReply(source: Page, conversation: string, check: (page: Page, label: string) => Promise<void>) {
+  const page = await source.context().newPage()
+  const { state, routes } = abandonedTurns()
+  try {
+    const errors = await observeReplies(page, "/api/conversations/" + encodeURIComponent(conversation) + "/", routes)
+    await page.goto("https://chat.invalid/chat/?" + new URLSearchParams({ conversation }))
+    const latest = page.locator('[data-message-id="started"]')
+    const partial = page.locator('[data-message-id="partial"]')
+    const pending = latest.getByText("No reply is available while settlement is pending.", { exact: true })
+    await pending.waitFor()
+    await partial.getByText(state.text, { exact: true }).waitFor()
+    assert.doesNotMatch(await latest.innerText(), /operator|Cost unknown/i)
+    assert.deepEqual([...state.reads].sort(), ["held", "partial"])
+    state.closed = true
+    await pending.waitFor({ state: "detached" })
+    for (const label of ["abandoned", "abandoned-reload"]) {
+      if (label === "abandoned-reload") await page.reload()
+      await latest.getByText("Check the current task.").waitFor()
+      await partial.getByText(state.text, { exact: true }).waitFor()
+      await latest.locator(".chat-muted").waitFor()
+      await check(page, label)
+      const current = await latest.innerText()
+      const dock = await page.locator(".chat-dock").innerText()
+      assert.match(current, /An operator closed this turn\./)
+      assert.doesNotMatch(current, /Reservation closed|Cost unknown|Interruption unconfirmed/)
+      assert.match(dock, /Reservation closed\. Cost unknown\. Interruption unconfirmed\./)
+      assert.doesNotMatch(dock, /operator/i)
+      assert.match(current, /No reply is currently retained\./)
+      assert(!(current + " " + dock).includes(state.text))
+      expectClosure(current + " " + dock)
+      expectClosure(await partial.innerText())
+    }
+    assert.deepEqual(state.reads.sort(), ["closed", "closed", "held", "partial", "partial"])
+    await checkSuccessor(page, conversation, state, check)
+    assert.deepEqual(errors, [])
+  } finally {
+    state.release.resolve()
+    await page.unrouteAll({ behavior: "wait" })
+    await page.close()
+  }
+}
+
 export async function verifySettledReply(source: Page, conversation: string,
   check: (page: Page, label: string) => Promise<void>, atBottom: (page: Page) => Promise<void>) {
+  const detached = source.viewportSize()?.width === 375
+  if (detached) await verifyAbandonedReply(source, conversation, check)
   const page = await source.context().newPage()
   const { state, routes } = settlement()
-  const errors: string[] = []
   const base = "/api/conversations/" + encodeURIComponent(conversation) + "/"
-  const detached = source.viewportSize()?.width === 375
   try {
-    page.setDefaultTimeout(8000)
-    page.on("pageerror", error => errors.push(error.message))
-    page.on("request", request => { if (request.method() !== "GET") errors.push(request.method()) })
-    await page.route(url => url.origin === "https://chat.invalid" && url.pathname.startsWith(base), route => {
-      assert.equal(route.request().method(), "GET")
-      const headers = route.request().headers()
-      assert(!headers.authorization)
-      assert.equal(headers["x-aboiteau-session-id"], "browser-one")
-      assert.equal(headers["x-aboiteau-agent-scope"], "scope-mine")
-      const action = routes[new URL(route.request().url()).pathname.slice(base.length)]
-      assert(action)
-      return action(route)
-    })
+    const errors = await observeReplies(page, base, routes)
     await page.goto(source.url())
     const log = page.getByRole("log", { name: "Messages" })
     const a = log.locator('[data-message-id="failed-a"]')
