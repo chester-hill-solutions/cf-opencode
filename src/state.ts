@@ -22,7 +22,7 @@ import {
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import type { WorkOrder } from "./work-order"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, isTerminalTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
 import {
   benignSlackControlCommand,
@@ -597,14 +597,15 @@ export class ConversationStore {
     })
   }
 
-  async settleTurnRecord(id: string, failed: boolean): Promise<void> {
+  async settleTurnRecord(id: string, failed: boolean, failureReason?: TurnFailureReason): Promise<void> {
     await this.transact((state) => {
       const turn = turnByID(state, id)
       if (state.turnID !== id || !turn) return { result: undefined }
       const cancellation = turn.cancellation
-      const stopped = cancellation?.verified === true && cancellation.observedStop
+      const outcome = hasVerifiedStop(turn) ? "cancelled" : failed ? "failed" : "completed"
       const moved = transitionedTurn(state, id, {
-        state: stopped ? "cancelled" : failed ? "failed" : "completed",
+        state: outcome,
+        ...(outcome === "failed" && failureReason ? { failureReason } : {}),
         finishedAt: Date.now(),
         ...(cancellation?.requested ? { cancellation: { ...cancellation, settled: true } } : {}),
       })
@@ -702,9 +703,9 @@ export class ConversationStore {
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])
       const cursor = events.at(-1)?.seq ?? 0
       const latest = events.reverse().find(({ event }) => event.turnID === id && event.type === "assistant")?.event
-      const reply = latest?.type === "assistant" ? latest.text : await this.storage.get<string>(TURN_REPLY_PREFIX + id)
-      const hasOutput = reply !== undefined || events.some(({ event }) => event.turnID === id)
-      return { state, turn, reply, cursor, hasOutput, workOrder }
+      const text = latest?.type === "assistant" ? latest.text : await this.storage.get(TURN_REPLY_PREFIX + id)
+      const reply = typeof text === "string" ? text : undefined
+      return { state, turn, reply, cursor, output: turnOutput(turn, text), workOrder }
     })
   }
 

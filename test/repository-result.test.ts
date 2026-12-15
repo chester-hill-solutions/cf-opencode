@@ -240,7 +240,9 @@ it("closes Work as failed for a completed attempt that fails its signed check", 
   const state = await runInDurableObject(stub, (_, ctx) => new ConversationStore(ctx.storage).get())
   expect(state.phase).toBe("idle")
   expect(state.turnID).toBeUndefined()
-  expect(state.turns?.find(row => row.id === f.turnID)?.state).toBe("failed")
+  const turn = state.turns?.find(row => row.id === f.turnID)
+  expect(turn?.state).toBe("failed")
+  expect(turn).not.toHaveProperty("failureReason")
   await unchanged()
 })
 

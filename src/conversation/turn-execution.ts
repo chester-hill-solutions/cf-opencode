@@ -27,12 +27,16 @@ import type { HarnessSettings } from "../settings"
 import { answerHint, describeForm, formButtons, type Form } from "../slack-forms"
 import { logEvent } from "../log"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
-import { hasVerifiedStop } from "../turns"
+import { hasVerifiedStop, type TurnFailureReason } from "../turns"
 import { SETTLEMENT_BACKOFF_AFTER_MS } from "../settlement"
 import { ConversationTurnRetry } from "./turn-retry"
 import type { RepositoryPermissionSummary } from "../repository-inspection"
 
 export type PermissionSummary = RepositoryPermissionSummary
+
+type TurnEvidence =
+  | { messages: MessageInfo[]; reason?: never }
+  | { messages?: never; reason: "turn_timed_out" }
 
 interface StreamOwner {
   token: number
@@ -362,12 +366,12 @@ export class ConversationTurnExecution {
     messages: MessageInfo[],
   ): Promise<boolean> {
     if (!failure) {
-      await this.finishTurn(state, reply, undefined, messages)
+      await this.finishTurn(state, reply, undefined, { messages })
       return true
     }
     const outcome = await this.retry.retry(state, failure, messages)
     if (outcome === "scheduled") return false
-    await this.finishTurn(state, reply, outcome, messages)
+    await this.finishTurn(state, reply, outcome, { messages })
     return true
   }
 
@@ -407,7 +411,7 @@ export class ConversationTurnExecution {
   }
 
   async finishTimedOutTurn(state: ConversationState, reply: string, failure: TurnFailure): Promise<void> {
-    await this.finishTurn(state, reply, failure)
+    await this.finishTurn(state, reply, failure, { reason: "turn_timed_out" })
   }
 
   async pauseSettlement(message: string): Promise<void> {
@@ -496,8 +500,8 @@ export class ConversationTurnExecution {
     }).catch(() => {})
   }
 
-  private async finishTurn(state: ConversationState, reply: string, failure?: TurnFailure, messages?: MessageInfo[]): Promise<void> {
-    const run = () => this.settleTurn(state, reply, failure, messages)
+  private async finishTurn(state: ConversationState, reply: string, failure: TurnFailure | undefined, evidence: TurnEvidence): Promise<void> {
+    const run = () => this.settleTurn(state, reply, failure, evidence)
     if (!this.options.tracing) return run()
     return this.options.tracing.settle({
       "conversation.failed": Boolean(failure),
@@ -509,8 +513,8 @@ export class ConversationTurnExecution {
   private async settleTurn(
     state: ConversationState,
     reply: string,
-    failure?: TurnFailure,
-    messages?: MessageInfo[],
+    failure: TurnFailure | undefined,
+    { messages, reason }: TurnEvidence,
   ): Promise<void> {
     await this.options.store.advance("settling")
     const currentTurn = messages ? turnMessages(messages, state.turnBaseline) : []
@@ -559,7 +563,7 @@ export class ConversationTurnExecution {
         return
       }
     }
-    await this.recordTurnOutcome(state, failure, stopped)
+    await this.recordTurnOutcome(state, failure, stopped, reason)
     if (failure) await this.reportTurnFailure(state, failure, stopped)
     if (!this.options.finalReply && publicReply && publicReply !== state.lastSlackReply) {
       await this.options.delivery.toSlack({ type: "assistant", text: publicReply })
@@ -657,14 +661,15 @@ export class ConversationTurnExecution {
    * state. Terminal only after settlement succeeded, so a paused settlement
    * keeps the turn running and the hold held.
    */
-  private async recordTurnOutcome(state: ConversationState, failure: TurnFailure | undefined, stopped: boolean): Promise<void> {
+  private async recordTurnOutcome(state: ConversationState, failure: TurnFailure | undefined, stopped: boolean,
+    reason: TurnFailureReason = "execution_failed"): Promise<void> {
     await this.options.store.patch({
       settlementError: undefined,
       settlementProgress: undefined,
       turnRetry: undefined,
       ...(stopped ? { lastTurnError: undefined } : {}),
     })
-    if (state.turnID) await this.options.store.settleTurnRecord(state.turnID, Boolean(failure))
+    if (state.turnID) await this.options.store.settleTurnRecord(state.turnID, Boolean(failure), reason)
   }
 
   private async pollPermissions(sessionID: string, turnID: string | undefined, pending: PermissionSummary[]): Promise<void> {
