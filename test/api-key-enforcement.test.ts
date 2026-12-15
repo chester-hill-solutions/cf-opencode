@@ -148,6 +148,17 @@ describe("hashed bearer authentication", () => {
     const keyOnHealth = await callApi("/api/health", bearer(key.token))
     expect(keyOnHealth.status).toBe(403)
 
+    const legacyOperator = await callApi("/api/conversations/legacy%3Athread", bearer(OPERATOR), { CONVERSATION: fakeConversation(calls) })
+    expect(legacyOperator.status).toBe(403)
+    expect(await legacyOperator.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    const legacyOperatorWrite = await callApi("/api/conversations/legacy%3Athread/messages", bearer(OPERATOR, "POST", { text: "hi" }), { CONVERSATION: fakeConversation(calls) })
+    expect(legacyOperatorWrite.status).toBe(403)
+    expect(await legacyOperatorWrite.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    expect(calls).toEqual([])
+    const operatorLegacyDebug = await callApi("/api/conversations/legacy%3Athread/debug", bearer(OPERATOR), { CONVERSATION: fakeConversation(calls) })
+    expect(operatorLegacyDebug.status).toBe(200)
+    expect(calls).toHaveLength(1)
+
     const operatorOutcome = await bearerOutcome(`Bearer ${OPERATOR}`, { OPERATOR_TOKEN: OPERATOR, TENANCY: env.TENANCY })
     expect(operatorOutcome).toEqual({ ok: true, actor: { kind: "operator" } })
   })

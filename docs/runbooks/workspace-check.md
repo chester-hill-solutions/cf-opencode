@@ -31,9 +31,9 @@ Commit the changes to be checked and obtain the full 40- or 64-character commit 
 an explicit command, timeout and a new evidence directory:
 
 ```sh
-export ABOITEAU_API_KEY='your-api-token'
+export ABOITEAU_API_KEY='your-tenant-api-key'
 bun scripts/workspace-check.ts run \
-  --url https://your-worker.example --conversation task-123 \
+  --url https://your-worker.example --conversation tenant:default:agent:default:task-123 \
   --binding-id 11111111-1111-4111-8111-111111111111 \
   --commit FULL_COMMIT_SHA \
   --image sha256:LOCAL_CHECKER_IMAGE_ID \
@@ -44,8 +44,10 @@ bun scripts/workspace-check.ts run \
 `--binding-id` is optional: absent it, the CLI reads and freezes the server's
 current bound identity. Authentication is environment-only and remains in the
 outside collector. HTTPS is required except for HTTP loopback. Redirects are
-refused. The shared administrative bearer is still the API authorization
-boundary; this feature adds no per-user or per-repository access control.
+refused. A tenant API key with the required conversation capabilities is the
+authorization boundary for the tenant-namespaced conversation; the operator
+token is refused on these routes. This feature adds no per-user or
+per-repository access control.
 Use a service running this revision with its matching source-export agent image;
 the repository changes alone do not deploy that service.
 

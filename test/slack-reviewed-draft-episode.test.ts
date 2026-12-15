@@ -521,7 +521,7 @@ it("composes intake, preview, server-resolved publish and client recovery (PE-3)
   expect(pushedCommits).toEqual([snap.commit])
   expect(github.draft()).toMatchObject({ number: 12, draft: true, head: { sha: snap.commit } })
   expect(promptCount()).toBe(promptsBefore)
-  expect(threadText()).toContain(`${selection.repository}/pull/12`)
+  await vi.waitFor(() => expect(threadText()).toContain(`${selection.repository}/pull/12`), { timeout: 5_000 })
   const read = await SELF.fetch(`https://harness.test/api/conversations/${key}/turns/${turnID}`, {
     headers: { authorization: `Bearer ${apiToken}` },
   })

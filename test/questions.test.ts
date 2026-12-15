@@ -5,6 +5,7 @@ import { ConversationStore } from "../src/state"
 import { projectQuestions } from "../src/questions"
 import type { Form } from "../src/slack-forms"
 import type { makeClient } from "../src/opencode"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 type Client = ReturnType<typeof makeClient>
 
@@ -169,8 +170,8 @@ describe("GET /questions", () => {
   })
 
   it("serves the public route without a session", async () => {
-    const response = await SELF.fetch("https://harness.test/api/conversations/questions:none/questions", {
-      headers: { authorization: "Bearer test-token" },
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("questions:none"))}/questions`, {
+      headers: await defaultTenantAuth(env),
     })
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ questions: [] })
@@ -334,9 +335,9 @@ describe("POST /questions/:id", () => {
   })
 
   it("rejects an oversized denial note at the public route", async () => {
-    const response = await SELF.fetch("https://harness.test/api/conversations/questions:oversized/permissions/perm-1", {
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("questions:oversized"))}/permissions/perm-1`, {
       method: "POST",
-      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      headers: { ...await defaultTenantAuth(env), "content-type": "application/json" },
       body: JSON.stringify({ decision: "reject", message: "x".repeat(501) }),
     })
     expect(response.status).toBe(400)
@@ -404,7 +405,7 @@ describe("POST /questions/:id", () => {
   })
 
   it("requires a token on the public answer route", async () => {
-    const response = await SELF.fetch("https://harness.test/api/conversations/questions:none/questions/perm-1", {
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("questions:none"))}/questions/perm-1`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ decision: "once" }),
@@ -413,9 +414,9 @@ describe("POST /questions/:id", () => {
   })
 
   it("reports a conversation with no session as stale", async () => {
-    const response = await SELF.fetch("https://harness.test/api/conversations/questions:stale/questions/perm-1", {
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("questions:stale"))}/questions/perm-1`, {
       method: "POST",
-      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      headers: { ...await defaultTenantAuth(env), "content-type": "application/json" },
       body: JSON.stringify({ decision: "once" }),
     })
     expect(response.status).toBe(409)

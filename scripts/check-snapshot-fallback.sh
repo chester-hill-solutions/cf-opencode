@@ -3,17 +3,22 @@
 # the stored handle, then prove the next turn drops it and restarts from the
 # image (restoring the R2 archive). Assert on the start path, not the reply:
 # the model may fail for reasons unrelated to the fallback.
+#
+# Set ABOITEAU_API_KEY to a tenant API key with read/submit/control for the
+# tenant-namespaced KEY. The operator token is only for operator routes
+# (debug, metrics); it is refused on the tenant conversation routes.
 set -u
-TOKEN=$(grep '^OPERATOR_TOKEN=' .dev.vars | cut -d= -f2)
+OPERATOR_TOKEN=${OPERATOR_TOKEN:-$(grep '^OPERATOR_TOKEN=' .dev.vars 2>/dev/null | cut -d= -f2)}
 BASE=${BASE:-https://cf-opencode.chester-hill-solutions.workers.dev}
-KEY=${KEY:-snap-fb3}
-AUTH=(-H "authorization: Bearer $TOKEN")
+KEY=${KEY:-tenant:default:agent:default:snap-fb3}
+AUTH=(-H "authorization: Bearer ${ABOITEAU_API_KEY:?Set ABOITEAU_API_KEY to a tenant API key for the conversation}")
+OPERATOR_AUTH=(-H "authorization: Bearer $OPERATOR_TOKEN")
 J=(-H "content-type: application/json")
 
 state() { curl -s -m 15 "${AUTH[@]}" "$BASE/api/conversations/$KEY"; }
-debug() { curl -s -m 15 "${AUTH[@]}" "$BASE/api/conversations/$KEY/debug"; }
+debug() { curl -s -m 15 "${OPERATOR_AUTH[@]}" "$BASE/api/conversations/$KEY/debug"; }
 stale_count() {
-  curl -s -m 20 "${AUTH[@]}" "$BASE/api/metrics" | jq -r '.metrics["snapshot.stale"] // 0'
+  curl -s -m 20 "${OPERATOR_AUTH[@]}" "$BASE/api/metrics" | jq -r '.metrics["snapshot.stale"] // 0'
 }
 send() {
   curl -sS -m 240 -X POST "${AUTH[@]}" "${J[@]}" \
@@ -36,7 +41,7 @@ echo "recycle: $(curl -s -m 240 -X POST "${AUTH[@]}" "$BASE/api/conversations/$K
 echo "debug after recycle: $(debug | jq -c '{snapshot,startMode}')"
 BEFORE=$(stale_count)
 
-echo "invalidate: $(curl -s -m 30 -X POST "${AUTH[@]}" "$BASE/api/conversations/$KEY/debug/snapshot/invalidate")"
+echo "invalidate: $(curl -s -m 30 -X POST "${OPERATOR_AUTH[@]}" "$BASE/api/conversations/$KEY/debug/snapshot/invalidate")"
 echo "turn 2: $(send 'Reply with exactly: f2' 'fb3-2')"
 settle || { echo "turn 2 stuck: $(state | jq -c '{phase}')"; exit 1; }
 

@@ -5,8 +5,8 @@ import { ConversationStore, TURN_REPLY_PREFIX } from "../src/state"
 import { ConversationWorkspaceLifecycle, WorkspaceMaintenanceError } from "../src/conversation/workspace-lifecycle"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
 import type { WorkspaceProfile } from "../src/workspace-profile"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
-const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 function call(instance: Conversation, path: string, method = "GET", value?: unknown) {
   return instance.fetch(new Request("https://conversation/workspace/" + path, { method, ...(value === undefined ? {} : { body: JSON.stringify(value) }) }))
 }
@@ -23,7 +23,8 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 
 describe("workspace retention and explicit discard", () => {
   it("authenticates public routes, reads default passively and changes metadata without runtime preparation", async () => {
-    const key = "workspace-public-" + crypto.randomUUID(), base = "https://worker/api/conversations/" + key + "/workspace/"
+    const key = defaultConversationKey("workspace-public-" + crypto.randomUUID()), base = "https://worker/api/conversations/" + encodeURIComponent(key) + "/workspace/"
+    const API = { ...await defaultTenantAuth(env), "content-type": "application/json" }
     expect((await SELF.fetch(base + "profile")).status).toBe(401)
     const get = await SELF.fetch(base + "profile", { headers: API })
     expect(get.status).toBe(200); expect(get.headers.get("cache-control")).toBe("no-store")

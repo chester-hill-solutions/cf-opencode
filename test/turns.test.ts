@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationStore, TURN_REPLY_PREFIX, type ConversationState } from "../src/state"
 import {
   abandonedTurn, admitTurn, newTurn, transitionedTurn, turnDigest,
   TURN_KEY_LIMIT, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS,
 } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 /**
  * R1-4a D1: one turn reference per accepted request, replayable, conflict
@@ -13,8 +14,10 @@ import {
 
 const auth = { authorization: "Bearer test-token", "content-type": "application/json" }
 
+beforeAll(async () => { auth.authorization = (await defaultTenantAuth(env)).authorization })
+
 function send(key: string, body: Record<string, unknown>) {
-  return SELF.fetch(`https://harness.test/api/conversations/${key}/messages`, {
+  return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey(key))}/messages`, {
     method: "POST",
     headers: auth,
     body: JSON.stringify(body),
@@ -22,13 +25,13 @@ function send(key: string, body: Record<string, unknown>) {
 }
 
 function status(key: string, turnID: string) {
-  return SELF.fetch(`https://harness.test/api/conversations/${key}/turns/${turnID}`, {
-    headers: { authorization: "Bearer test-token" },
+  return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey(key))}/turns/${turnID}`, {
+    headers: auth,
   })
 }
 
 async function queuedConversation(key: string) {
-  const stub = env.CONVERSATION.getByName(key)
+  const stub = env.CONVERSATION.getByName(defaultConversationKey(key))
   await runInDurableObject(stub, async (_instance, runtime) => {
     await runtime.storage.put("state", {
       phase: "running",
@@ -95,7 +98,7 @@ describe("turn identity", () => {
     expect(conflict.status).toBe(409)
     expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict", turnID: body.turn.id })
 
-    const state = await runInDurableObject(env.CONVERSATION.getByName("turns:replay"), async (_instance, runtime) =>
+    const state = await runInDurableObject(env.CONVERSATION.getByName(defaultConversationKey("turns:replay")), async (_instance, runtime) =>
       runtime.storage.get<ConversationState>("state"))
     // The conflict and the replay never added a second queue entry.
     expect(state?.queue).toHaveLength(1)

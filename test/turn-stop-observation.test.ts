@@ -1,4 +1,4 @@
-import { assert, describe, expect, it } from "vitest"
+import { assert, beforeAll, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { createStandaloneNativeLifecycle } from "../scripts/standalone-native-lifecycle"
@@ -9,6 +9,7 @@ import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
 import { turnProgress } from "../src/work-progress"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const sessionID = "ses_stop"
 const reservationID = "hold_stop"
@@ -217,9 +218,10 @@ describe("durable turn stop observation", () => {
   })
 })
 
-const workKey = "progress:repository-restart"
-const workURL = `https://harness.test/api/conversations/${workKey}`
+const workKey = defaultConversationKey("progress:repository-restart")
+const workURL = `https://harness.test/api/conversations/${encodeURIComponent(workKey)}`
 const workAuth = { authorization: "Bearer test-token", "content-type": "application/json" }
+beforeAll(async () => { workAuth.authorization = (await defaultTenantAuth(env)).authorization })
 
 function workRequest(path: string, method = "GET", body?: unknown) {
   return SELF.fetch(workURL + path, { method, headers: workAuth, body: body === undefined ? undefined : JSON.stringify(body) })

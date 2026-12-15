@@ -21,7 +21,8 @@
  *   cf-opencode answer  --conversation <key> --question <id> [--turn <id>] [--decision <decision>] [--answer JSON]
  *
  * Environment: CF_OPENCODE_URL and ABOITEAU_API_KEY (a tenant API key, never the
- * operator token). Output is JSON on stdout.
+ * operator token). Conversation keys must be tenant-namespaced
+ * (`tenant:<tenantID>:agent:<agentID>:<suffix>`). Output is JSON on stdout.
  */
 import { readFile, writeFile } from "node:fs/promises"
 import { client, CliError, type AnswerBody, type CliClient, type Delivery } from "./client"

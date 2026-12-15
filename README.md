@@ -333,7 +333,7 @@ For an external coding client, see [OpenAI-compatible client access](docs/provid
 
 These examples use a tenant API key with the required capabilities. Mint a
 key under `/api/tenants/:tenantID/keys` as described in the [API key runbook](docs/runbooks/api-keys.md);
-`OPERATOR_TOKEN` is operator-only and is refused on tenant routes. Keep the key
+`OPERATOR_TOKEN` is operator-only and is refused on every tenant conversation route, including unprefixed legacy conversation keys. Keep the key
 private. Set `CF_OPENCODE_URL` to your deployment origin without a trailing
 slash. Use a tenant-namespaced conversation key for each independent task. The
 first request below can incur provider charges.
@@ -556,17 +556,18 @@ commands below are independent examples; use tenant-namespaced conversation
 keys. Substitute the turn ID from a submit response where shown.
 
 ```sh
-bun run cli -- submit --conversation demo --text "fix the failing test"
-bun run cli -- submit --conversation demo --text "fix the failing test" --context "Use the bound checkout" --acceptance-criteria "The test passes" --key fix-test-1
-bun run cli -- submit --conversation demo --file ./work-order.md --model opencode/deepseek-v4.1-flash --key review-1
-bun run cli -- submit --conversation demo --issue https://github.com/OWNER/REPO/issues/123 --key issue-123
-bun run cli -- turns  --conversation demo
-bun run cli -- wait   --conversation demo --turn turn_…
-bun run cli -- link   --conversation demo --turn turn_…
-bun run cli -- read   --conversation demo --turn turn_…
-bun run cli -- cancel --conversation demo --turn turn_…
-bun run cli -- questions --conversation demo
-bun run cli -- answer --conversation demo --question "${QUESTION_ID:?Set the question ID}" --decision once
+CONVERSATION="tenant:default:agent:default:demo"
+bun run cli -- submit --conversation "$CONVERSATION" --text "fix the failing test"
+bun run cli -- submit --conversation "$CONVERSATION" --text "fix the failing test" --context "Use the bound checkout" --acceptance-criteria "The test passes" --key fix-test-1
+bun run cli -- submit --conversation "$CONVERSATION" --file ./work-order.md --model opencode/deepseek-v4.1-flash --key review-1
+bun run cli -- submit --conversation "$CONVERSATION" --issue https://github.com/OWNER/REPO/issues/123 --key issue-123
+bun run cli -- turns  --conversation "$CONVERSATION"
+bun run cli -- wait   --conversation "$CONVERSATION" --turn turn_…
+bun run cli -- link   --conversation "$CONVERSATION" --turn turn_…
+bun run cli -- read   --conversation "$CONVERSATION" --turn turn_…
+bun run cli -- cancel --conversation "$CONVERSATION" --turn turn_…
+bun run cli -- questions --conversation "$CONVERSATION"
+bun run cli -- answer --conversation "$CONVERSATION" --question "${QUESTION_ID:?Set the question ID}" --decision once
 ```
 
 Output is JSON on stdout; a contract error exits non-zero with its status and code.

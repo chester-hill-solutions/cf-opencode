@@ -1,7 +1,6 @@
 import { expect, it } from "vitest"
-import { SELF } from "cloudflare:test"
-
-const API = { authorization: "Bearer test-token" }
+import { env, SELF } from "cloudflare:test"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 function stats(samples: number[]) {
   const sorted = [...samples].sort((a, b) => a - b)
@@ -22,7 +21,7 @@ async function measure(url: string, headers: Record<string, string> = {}, count 
 
 it("keeps Worker and DO overhead low", async () => {
   const health = stats(await measure("https://harness.test/health"))
-  const state = stats(await measure("https://harness.test/api/conversations/latency", API))
+  const state = stats(await measure("https://harness.test/api/conversations/" + encodeURIComponent(defaultConversationKey("latency")), await defaultTenantAuth(env)))
 
   console.log(
     `health p50=${health.p50.toFixed(1)}ms p95=${health.p95.toFixed(1)}ms · ` +

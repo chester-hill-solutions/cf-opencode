@@ -3,6 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { ConversationJobKind, ConversationJobPayload } from "../src/conversation/jobs"
 import { AgentProviderStore } from "../src/agent-provider-store"
 import { DEFAULT_AGENT, agentSettingsName } from "../src/vault"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const ownerHeaders = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -157,6 +158,7 @@ async function eventLog(key: string) {
 }
 
 beforeEach(async () => {
+  ownerHeaders.authorization = (await defaultTenantAuth(env)).authorization
   const store = new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT)), DEFAULT_AGENT, env.VAULT_MASTER_KEY)
   await store.save(await store.load(), "openai", {
     id: "cred_github_review", integrationID: "openai", active: true, label: "Review provider",
@@ -168,7 +170,7 @@ afterEach(() => vi.restoreAllMocks())
 
 describe("GitHub review automation Worker flow", () => {
   it("deduplicates delivery and same-head replay across a durable job restart", async () => {
-    const key = `github-review:auto:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:auto:${crypto.randomUUID()}`)
     const upstream = mockUpstream()
     const connection = await configureRule(key)
     const delivery = deliveryID()
@@ -220,7 +222,7 @@ describe("GitHub review automation Worker flow", () => {
   }, 20_000)
 
   it("skips a stale changed head before reservation or provider dispatch", async () => {
-    const key = `github-review:stale:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:stale:${crypto.randomUUID()}`)
     const upstream = mockUpstream(changedHeadSHA)
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -243,7 +245,7 @@ describe("GitHub review automation Worker flow", () => {
   })
 
   it("releases its granted hold when the head moves before final provider dispatch", async () => {
-    const key = `github-review:post-reserve-stale:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:post-reserve-stale:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { changeHeadOnPullRead: 3 })
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -272,7 +274,7 @@ describe("GitHub review automation Worker flow", () => {
   })
 
   it("keeps a provider-uncertain reservation across restart and same-head replay without another call", async () => {
-    const key = `github-review:provider-uncertain:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:provider-uncertain:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { providerThrows: true })
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -314,7 +316,7 @@ describe("GitHub review automation Worker flow", () => {
     ["revoked", "blocked", "source_unavailable"],
     ["budget", "blocked", "budget_denied"],
   ])("blocks a queued review when its %s gate changes", async (gate, status, reason) => {
-    const key = `github-review:${gate}:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:${gate}:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { pullUnavailable: gate === "revoked" })
     const connection = await configureRule(key)
     await deferReviewWake(key)

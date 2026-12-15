@@ -6,6 +6,7 @@ import { ConversationStore } from "../src/state"
 import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../src/workspace-check"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 import { readWorkspaceCheckBytes, type WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -106,6 +107,7 @@ function get(instance: Conversation, id: string, suffix = "") {
 }
 
 beforeEach(async () => {
+  API.authorization = (await defaultTenantAuth(env)).authorization
   await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
   await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
@@ -251,7 +253,7 @@ describe("immutable workspace check exports", () => {
     })
   })
   it("authenticates and keeps status/source/freshness and unsupported methods passive", async () => {
-    const id = crypto.randomUUID(), key = "checks-public-cold"
+    const id = crypto.randomUUID(), key = defaultConversationKey("checks-public-cold")
     const url = `https://harness.test/api/conversations/${key}${PATH}`
     expect((await SELF.fetch(`${url}/${id}`)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/checks", { method: "POST", headers: API, body: "{}" })).status).toBe(400)
@@ -269,7 +271,7 @@ describe("immutable workspace check exports", () => {
   })
 
   it("exports through the public API with encrypted storage, exact source identity and no session/provider", async () => {
-    const key = "checks-public-export"
+    const key = defaultConversationKey("checks-public-export")
     let request!: WorkspaceCheckRequest
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => { request = (await fixture(instance, state)).request })
     const url = `https://harness.test/api/conversations/${key}${PATH}`
@@ -341,7 +343,7 @@ describe("immutable workspace check exports", () => {
   })
 
   it("rejects an ordinary review if the binding changes during the head read", async () => {
-    const key = "review-binding-moved"
+    const key = defaultConversationKey("review-binding-moved")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const { snapshot, store, request } = await fixture(instance, state)
       expect((await create(instance, request)).status).toBe(201)
@@ -360,7 +362,7 @@ describe("immutable workspace check exports", () => {
   })
 
   it("keeps cold Review passive and restores the selected binding only on explicit action", async () => {
-    const key = "checks-review-restore"
+    const key = defaultConversationKey("checks-review-restore")
     const url = `https://harness.test/api/conversations/${key}/workspace/review/restore`
     expect((await SELF.fetch(url, { method: "POST", body: "{}" })).status).toBe(401)
     expect((await SELF.fetch(url, { headers: API })).status).toBe(405)

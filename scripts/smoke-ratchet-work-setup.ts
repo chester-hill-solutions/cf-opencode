@@ -19,9 +19,10 @@ import {
   prepareRatchetProjectCache, RATCHET_SETUP_EXPECTED_PACKAGE_COUNT, RATCHET_SETUP_REGISTRY, RATCHET_SETUP_SOURCE,
 } from "./prepare-ratchet-project-cache"
 
-const conversation = "ratchet-native-work-fixture"
-const workPath = `/api/conversations/${conversation}/workspace/`
-const reportPath = `/api/check-collector/conversations/${conversation}/${WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT}`
+const conversation = "tenant:default:agent:default:ratchet-native-work-fixture"
+const encodedConversation = encodeURIComponent(conversation)
+const workPath = `/api/conversations/${encodedConversation}/workspace/`
+const reportPath = `/api/check-collector/conversations/${encodedConversation}/${WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT}`
 const workingBranch = "work/ratchet-project-setup"
 const fixtureToken = () => randomBytes(24).toString("hex")
 
@@ -74,7 +75,7 @@ function expectProof(report: WorkspaceProjectSetupReport, expected: {
 }
 
 function serveFixture(approval: WorkspaceProjectSetupApproval, snapshot: VerifiedWorkspaceCheckSnapshot) {
-  const apiToken = fixtureToken(), collectorToken = fixtureToken(), collectorID = randomUUID()
+  const apiToken = fixtureToken(), operatorToken = fixtureToken(), collectorToken = fixtureToken(), collectorID = randomUUID()
   const seen: string[] = []
   const routes = new Map<string, (request: Request) => Response | Promise<Response>>()
   let intent: WorkspaceCheckIntent | undefined
@@ -113,11 +114,11 @@ function serveFixture(approval: WorkspaceProjectSetupApproval, snapshot: Verifie
   })
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const path = new URL(request.url).pathname
-    const token = path === reportPath ? collectorToken : apiToken
+    const token = path === reportPath ? collectorToken : path.endsWith(WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT) ? operatorToken : apiToken
     if (request.headers.get("authorization") !== `Bearer ${token}`) return new Response("Unauthorized", { status: 401 })
     return routes.get(`${request.method} ${path}`)?.(request) ?? new Response("Unexpected fixture request", { status: 404 })
   } })
-  return { server, seen, apiToken, collectorToken, collectorID, result: () => ack }
+  return { server, seen, apiToken, operatorToken, collectorToken, collectorID, result: () => ack }
 }
 
 async function workCLI(args: string[], auth: Record<string, string>) {
@@ -147,7 +148,7 @@ async function smoke(source: string, imageID: string, output: string, directory:
   try {
     const target = ["--url", fixture.server.url.origin, "--conversation", conversation, "--out", privateEvidence, "--json"]
     await workCLI(["run-work", ...target, "--binding-id", binding.bindingID, "--profile", approvalFile, "--cache", prepared.artifact],
-      { ABOITEAU_API_KEY: fixture.apiToken })
+      { ABOITEAU_API_KEY: fixture.apiToken, OPERATOR_TOKEN: fixture.operatorToken })
     const report = ["report-work", ...target]
     const credentials = { CHECK_COLLECTOR_TOKEN: fixture.collectorToken, CHECK_COLLECTOR_ID: fixture.collectorID }
     await workCLI(report, credentials)

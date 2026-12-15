@@ -12,18 +12,21 @@ that clone as a one-shot HTTP header; the checkout carries no credential.
 OpenCode remains the coding harness. Existing workspaces are not replaced or
 retargeted by this API; normal tool-managed repository work can continue in them.
 
-Load the existing API token through your usual secret-loading mechanism into
-`ABOITEAU_API_KEY`. The CLI accepts no token argument. Use an HTTPS service
-origin; HTTP loopback is allowed for local development. Redirects are refused.
+Load a tenant API key through your usual secret-loading mechanism into
+`ABOITEAU_API_KEY`. The CLI accepts no token argument. Use a tenant-namespaced
+conversation key; the operator token is refused on these tenant routes. Use an
+HTTPS service origin; HTTP loopback is allowed for local development. Redirects
+are refused.
 
 ```sh
+CONVERSATION="tenant:default:agent:default:task-123"
 bun scripts/workspace-repository.ts get \
   --url https://your-aboiteau-service.example \
-  --conversation task-123 --json
+  --conversation "$CONVERSATION" --json
 
 bun scripts/workspace-repository.ts select \
   --url https://your-aboiteau-service.example \
-  --conversation task-123 \
+  --conversation "$CONVERSATION" \
   --repository https://github.com/octocat/Hello-World \
   --base-branch master \
   --working-branch aboiteau/task-123 --json
@@ -393,14 +396,14 @@ criteria when reviewing the patch.
 Use a warm, idle, bound workspace whose observed HEAD contains the two exact
 [setup fixture files](../../src/workspace-offline-setup.ts). Build the owned
 offline checker from `runtime/check/Dockerfile` and supply its inspected local
-image ID. The existing `ABOITEAU_API_KEY` authenticates export of the
-committed source from Work. The setup runner uses a disposable checker with
+image ID. A tenant API key in `ABOITEAU_API_KEY` authenticates export of the
+committed source from Work for a tenant-namespaced conversation key. The setup runner uses a disposable checker with
 networking disabled and lifecycle hooks skipped. It verifies the pinned Bun
 fixture package inside that checker.
 
 ```sh
 bun scripts/workspace-check.ts setup \
-  --url https://your-aboiteau-service.example --conversation task-123 \
+  --url https://your-aboiteau-service.example --conversation tenant:default:agent:default:task-123 \
   --binding-id "$EXPECTED_BINDING_ID" --commit "$OBSERVED_COMMIT" \
   --image "$LOCAL_CHECKER_IMAGE_ID" --timeout-ms 30000 \
   --out ./offline-setup-evidence --json
@@ -426,7 +429,7 @@ Use the private output directory from the original setup run.
 
 ```sh
 bun scripts/workspace-check.ts report-setup \
-  --url https://your-aboiteau-service.example --conversation task-123 \
+  --url https://your-aboiteau-service.example --conversation tenant:default:agent:default:task-123 \
   --out ./offline-setup-evidence --json
 ```
 
@@ -573,8 +576,11 @@ jq --arg manifestOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:package.json
 ```
 
 The bound Work checkout must be warm and on the approved commit and tree.
-Use the operator's `ABOITEAU_API_KEY` to export the committed Work source
-and run the disposable checker against that export.
+Set `ABOITEAU_API_KEY` to a tenant API key with `conversations:read` and
+`conversations:submit` for the tenant-namespaced conversation and set
+`OPERATOR_TOKEN` for the operator-only project-setup intent export. The script
+uses the tenant key for repository/source/freshness and the operator token only
+for that intent route.
 
 ```sh
 bun --no-env-file scripts/workspace-project-setup-work.ts run-work \

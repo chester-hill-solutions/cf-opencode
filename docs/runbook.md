@@ -13,8 +13,8 @@ After an image change, recycle idle conversations that still run the old
 container before using new container routes.
 
 ```sh
-curl -X POST https://<worker>/api/conversations/<key>/recycle \
-  -H "authorization: Bearer $TOKEN"
+curl -X POST https://<worker>/api/conversations/<tenant-namespaced-key>/recycle \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 `wrangler.jsonc` sets `durable_objects.code_update_strategy` to `immediate`, so a
@@ -134,9 +134,12 @@ cf workers secrets update cf-opencode --name GITHUB_CLIENT_SECRET --text "$VALUE
 Secrets survive a Workers Builds deploy, so setting them once is enough.
 
 Keep the operator token in the gitignored `.dev.vars` at the repo root (0600).
-`OPERATOR_TOKEN` is only for operator-admin, health and global routes; tenant
-API/CLI/MCP callers use hashed per-tenant keys minted under
-`/api/tenants/:tenantID/keys` ([issuance and migration](runbooks/api-keys.md)).
+`OPERATOR_TOKEN` is only for operator-admin, health, global and explicit
+operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`,
+`/debug/*`). It is refused on every tenant conversation route, including
+unprefixed legacy keys. Tenant API/CLI/MCP callers use hashed per-tenant keys
+minted under `/api/tenants/:tenantID/keys` ([issuance and migration](runbooks/api-keys.md))
+with tenant-namespaced conversation keys.
 Browser sessions only authorize the [allowed Work operations](../src/browser-work-scope.ts).
 
 `VAULT_MASTER_KEY` is required for persistence: without it, workspace checkpoints and account seeds are
@@ -410,13 +413,16 @@ and independent acceptance open under G1-C.
 
 ## First turn (once the image exists)
 
+Use a tenant API key (`ABOITEAU_API_KEY`) and a tenant-namespaced
+conversation key; the operator token is refused on these routes.
+
 ```sh
-curl -s -X POST https://<worker>/api/conversations/demo/messages \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+curl -s -X POST https://<worker>/api/conversations/tenant%3Adefault%3Aagent%3Adefault%3Ademo/messages \
+  -H "authorization: Bearer $ABOITEAU_API_KEY" -H 'content-type: application/json' \
   -d '{"text":"what does this repo do?"}'
 
-curl -N https://<worker>/api/conversations/demo/events \
-  -H "authorization: Bearer $TOKEN"
+curl -N https://<worker>/api/conversations/tenant%3Adefault%3Aagent%3Adefault%3Ademo/events \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 Expected: `{"ok":true,"sessionID":"ses_..."}`, then `assistant` and `settled` frames. The conversation
@@ -756,14 +762,14 @@ record. If storage cannot accept another attempt, the form stops before PUT.
 
 ### Publishing a bound branch
 
-`GET /api/conversations/:key/workspace/publish` returns the observable revision,
+`GET /api/conversations/:tenant-namespaced-key/workspace/publish` returns the observable revision,
 any pending request and the latest publication receipt. Work displays the exact
 commit, tree and expected remote head in Review. Approve that selection before
 sending it to `POST /api/conversations/:key/workspace/publish` with a new UUID.
 Use JSON `null` for a verified absent remote branch.
 
 ```sh
-curl -X POST https://<worker>/api/conversations/<key>/workspace/publish \
+curl -X POST https://<worker>/api/conversations/<tenant-namespaced-key>/workspace/publish \
   -H "authorization: Bearer $ABOITEAU_API_KEY" -H "content-type: application/json" \
   -d '{"requestID":"<uuid>","revision":{"bindingID":"<binding-uuid>","base":"<base-sha>","commit":"<reviewed-commit>","tree":"<reviewed-tree>","remoteHead":null},"title":"Optional title"}'
 ```
@@ -919,7 +925,7 @@ billing reconciliation or a hard spend cap. The debug endpoint shows stream stat
 and event counts:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/debug
 ```
 
@@ -949,7 +955,7 @@ The authenticated preview endpoint reads balances, holds, local lifecycle, effec
 runtime policy and the provider log boundary:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/accounting/cutover
 ```
 
@@ -962,7 +968,7 @@ behind the recorded cursor blocks apply.
 After reviewing an applicable preview, submit its exact `planID`:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/accounting/cutover \
   -d '{"expectedPlanID":"<64-character planID from preview>"}'
 ```
@@ -1004,7 +1010,7 @@ The recovery API is for the existing trusted operator. Inspect a conversation be
 requesting an action:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/recovery
 ```
 
@@ -1018,7 +1024,7 @@ proof that no hold or charge exists.
 Use only an action listed in `actions`, with the exact snapshot just inspected:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/recovery \
   -d '{"action":"cancel_before_dispatch","expectedSnapshotID":"<snapshotID>"}'
 ```
@@ -1033,7 +1039,7 @@ acknowledgement or crash before local clearing can be retried after inspecting a
 For a dispatched turn, the permitted action is `retry`:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/recovery \
   -d '{"action":"retry","expectedSnapshotID":"<snapshotID>"}'
 ```
@@ -1174,8 +1180,8 @@ for another UTC day.
 ## Deleting a conversation
 
 ```sh
-curl -X DELETE https://<worker>/api/conversations/<key> \
-  -H "authorization: Bearer $TOKEN"
+curl -X DELETE https://<worker>/api/conversations/<tenant-namespaced-key> \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 Removes every checkpoint version, the legacy archive and the DO state, and stops
@@ -1237,8 +1243,8 @@ Each new value is reported once per UTC day (high-water marks in the Settings
 DO). Alerts are stored and exposed:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/alerts
-curl -X POST -H "authorization: Bearer $TOKEN" https://<worker>/api/alerts/check
+curl -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/alerts
+curl -X POST -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/alerts/check
 ```
 
 When `SLACK_BOT_TOKEN` and `ALERT_CHANNEL` are set, new alerts are also posted
@@ -1261,9 +1267,11 @@ Durable Objects cannot be listed, so the Worker records every key it touches in
 the Settings DO:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations
-# {"conversations":[{"key":"snap-recycle","lastSeenAt":1794020851333}]}
+curl -H "authorization: Bearer $ABOITEAU_API_KEY" https://<worker>/api/conversations
+# {"conversations":[{"key":"tenant:default:agent:default:snap-recycle","lastSeenAt":1794020851333}]}
 ```
+
+Requests are limited to the tenant-namespaced keys inside the API key's scope.
 
 Keys are ordered by last activity. Deleting a conversation also removes its
 registry entry.
@@ -1314,7 +1322,7 @@ cannot be exported over OTLP.
 | `{"ok":true,"queued":true,"error":"container port 4001 did not become ready"}` | No image has been built/rolled out | Connect Workers Builds, push to `main` |
 | `503 {"error":"OPERATOR_TOKEN is not configured","code":"operator_token_not_configured"}` | Operator secret missing | `cf workers secrets update cf-opencode --name OPERATOR_TOKEN --text "$VALUE" --type secret_text` |
 | `503 {"error":"tenant API keys are unavailable","code":"api_keys_unavailable"}` | `TENANCY` D1 binding missing/unavailable or 0004 migration absent | Repair D1 binding/migration; fail-closed by design |
-| `403 {"code":"operator_token_not_allowed"}` | Operator token used on a tenant Work route or `/mcp` | Use a tenant API key (`ABOITEAU_API_KEY`) for tenant routes |
+| `403 {"code":"operator_token_not_allowed"}` | Operator token used on a tenant Work/conversation route (including unprefixed legacy keys) or `/mcp` | Use a tenant API key (`ABOITEAU_API_KEY`) with a tenant-namespaced conversation key for tenant routes |
 | `401 unauthorized` / `invalid_api_key` | Wrong, revoked, expired or malformed bearer | Operator routes: `OPERATOR_TOKEN`; tenant routes: mint/rotate a tenant key |
 | Slack `401 invalid signature` | Wrong signing secret, or a proxy rewriting the body | Re-check the secret and request URL |
 | `202 queued` repeatedly, then an SSE `error` | Container capacity or a broken image | Check `queue.failed`, container logs |
@@ -1407,7 +1415,8 @@ so rotate only after the conversations have checkpointed once under this build.
 Start path: try the stored snapshot, and on any failure log `snapshot.stale`, delete the handle, start from the image, then restore the newest R2 archive. Counters: `snapshot.restored`, `snapshot.stale`, `snapshot.failed`. To exercise the fallback without an image change, poison the handle and take a turn:
 
 ```sh
-curl -X POST -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations/<key>/debug/snapshot/invalidate
+curl -X POST -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/conversations/<key>/debug/snapshot/invalidate
+# Requires ABOITEAU_API_KEY (tenant key) for the tenant-namespaced KEY and OPERATOR_TOKEN for debug/metrics.
 ./scripts/check-snapshot-fallback.sh    # turn -> recycle -> poison -> turn
 ```
 
@@ -1418,7 +1427,7 @@ is cleared, and `startMode` is `image`.
 For a turn that failed without an obvious cause, read the raw session context:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations/<key>/debug/messages
+curl -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/conversations/<key>/debug/messages
 ```
 - DO SQLite — conversation state, event log (last 200), pending permissions, checkpoint size and retry state.
 - Settings DO — per-day metrics, alert high-water marks and history, usage ledger entries, leases and the conversation registry. Per-day keys and registry entries older than 30 days are pruned by the alert check.

@@ -4,6 +4,7 @@ import { ConversationStore, type ConversationState } from "../src/state"
 import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 /** Exercise the real HTTP adapter and SDK serialization without provider inference. */
 describe("HTTP delivery modes", () => {
@@ -27,13 +28,14 @@ describe("HTTP delivery modes", () => {
   })
 
   it("forwards public delivery controls and returns the same pending entry on retry", async () => {
-    const key = "delivery-public-options"
+    const key = defaultConversationKey("delivery-public-options")
     const stub = env.CONVERSATION.getByName(key)
+    const auth = await defaultTenantAuth(env)
     await runInDurableObject(stub, async (_instance, runtime) => {
       await runtime.storage.put("state", { phase: "running", sessionID: "ses_delivery", budgetReservation: { reservationID: "public-hold", date: "2026-11-14", dispatched: true } })
     })
-    const send = (body: unknown) => SELF.fetch(`https://harness.test/api/conversations/${key}/messages`, {
-      method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify(body),
+    const send = (body: unknown) => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/messages`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body),
     })
     expect((await send({ text: "bad", delivery: "invalid" })).status).toBe(400)
     expect((await send({ text: "bad", replaceQueue: "true" })).status).toBe(400)
@@ -46,10 +48,10 @@ describe("HTTP delivery modes", () => {
     await runInDurableObject(stub, async (_instance, runtime) => {
       expect((await new ConversationStore(runtime.storage).get()).queue?.map(entry => entry.text)).toEqual(["replacement"])
     })
-    const idleKey = "delivery-public-idle"
+    const idleKey = defaultConversationKey("delivery-public-idle")
     for (const delivery of ["steer", "interrupt"]) {
-      const response = await SELF.fetch(`https://harness.test/api/conversations/${idleKey}/messages`, {
-        method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify({ text: "guidance", delivery }),
+      const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(idleKey)}/messages`, {
+        method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ text: "guidance", delivery }),
       })
       expect(response.status).toBe(409)
       expect(await response.json()).toMatchObject({ error: "no_active_turn" })

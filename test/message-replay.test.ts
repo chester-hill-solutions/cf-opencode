@@ -2,10 +2,12 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { ConversationStore } from "../src/state"
 import { admitTurn, turnDigest, type TurnRecord } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 it("replays the original Work receipt after key rollover without admitting another turn", async () => {
-  const key = "work-replay-capacity"
+  const key = defaultConversationKey("work-replay-capacity")
   const stub = env.CONVERSATION.getByName(key)
+  const auth = await defaultTenantAuth(env)
   const input = { text: "update fixture", delivery: "queue", idempotencyKey: "original-key" }
   const now = Date.now() - 1_000
   const digest = await turnDigest({ text: input.text, delivery: "queue" })
@@ -30,9 +32,9 @@ it("replays the original Work receipt after key rollover without admitting anoth
     await seed(state.storage)
   })
 
-  const url = `https://harness.test/api/conversations/${key}/messages`
+  const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/messages`
   const request = (suffix: "" | "/replay", body = input) => SELF.fetch(url + suffix, {
-    method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body),
   })
   expect((await SELF.fetch(url + "/replay", { method: "POST" })).status).toBe(401)
   const missing = await request("/replay", { ...input, idempotencyKey: "never-accepted" })
@@ -79,14 +81,14 @@ it("replays the original Work receipt after key rollover without admitting anoth
 })
 
 it("retains one exact structured order, with normalized replay and legacy plain-message identity", async () => {
-  const key = "structured-exact-replay"
+  const key = defaultConversationKey("structured-exact-replay")
   const stub = env.CONVERSATION.getByName(key)
   let runtimeBorrows = 0
   await runInDurableObject(stub, (instance) => {
     instance.transport = () => { runtimeBorrows++; throw new Error("An order receipt must not borrow the runtime") }
   })
-  const url = `https://harness.test/api/conversations/${key}`
-  const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+  const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
+  const headers = { ...await defaultTenantAuth(env), "content-type": "application/json" }
   const request = (suffix: string, body?: unknown) => SELF.fetch(url + suffix, body === undefined
     ? { headers }
     : { method: "POST", headers, body: JSON.stringify(body) })
@@ -133,12 +135,13 @@ it("retains one exact structured order, with normalized replay and legacy plain-
 })
 
 it("keeps a chat goal on one turn without changing ordinary message retention", async () => {
-  const key = "chat-replay"
+  const key = defaultConversationKey("chat-replay")
+  const auth = await defaultTenantAuth(env)
   await runInDurableObject(env.CONVERSATION.getByName(key), instance => {
     instance.transport = () => { throw new Error("The chat receipt must not borrow a runtime") }
   })
-  const request = (path: string, body?: unknown) => SELF.fetch(`https://harness.test/api/conversations/${key}${path}`, {
-    method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+  const request = (path: string, body?: unknown) => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}${path}`, {
+    method: body === undefined ? "GET" : "POST", headers: { ...auth, "content-type": "application/json" },
     body: JSON.stringify(body),
   })
   const input = { text: "Chat goal", delivery: "queue", idempotencyKey: "chat-key", workOrder: { retainGoal: true } }

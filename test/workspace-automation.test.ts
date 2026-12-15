@@ -4,6 +4,7 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { usageLogResponse } from "./helpers/usage-log"
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -85,6 +86,7 @@ function fakeContainer() {
 }
 
 async function clearSettings() {
+  headers.authorization = (await defaultTenantAuth(env)).authorization
   const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   await settings.fetch("https://settings/put", {
@@ -97,7 +99,7 @@ beforeEach(clearSettings)
 
 describe("workspace automation Worker API", () => {
   it("previews a named-zone occurrence without saving a rule or arming an alarm", async () => {
-    const key = "automation:preview"
+    const key = defaultConversationKey("automation:preview")
     const now = Date.UTC(2026, 0, 15, 13)
     const clock = vi.spyOn(Date, "now").mockReturnValue(now)
     try {
@@ -114,7 +116,7 @@ describe("workspace automation Worker API", () => {
   })
 
   it("requires the owner bearer, saves with scope and revision fences, and keeps manual run replay idempotent while paused", async () => {
-    const key = "automation:owner-api"
+    const key = defaultConversationKey("automation:owner-api")
     expect((await api(key, "automation", { auth: { "content-type": "application/json" } })).status).toBe(401)
 
     const current = await profile(key)
@@ -173,7 +175,7 @@ describe("workspace automation Worker API", () => {
   })
 
   it("blocks an occurrence after scope changes and retires the rule on workspace discard", async () => {
-    const key = "automation:discard-scope"
+    const key = defaultConversationKey("automation:discard-scope")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     try {
@@ -242,7 +244,7 @@ describe("workspace automation Worker API", () => {
 
 describe("workspace automation durable admission", () => {
   it("retries an occurrence after a cold restart before the receipt transaction commits", async () => {
-    const key = "automation:restart-before-commit"
+    const key = defaultConversationKey("automation:restart-before-commit")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     try {
@@ -280,7 +282,7 @@ describe("workspace automation durable admission", () => {
   })
 
   it("consumes one due date across a cold object restart, then uses ordinary admission for one prompt and hold", async () => {
-    const key = "automation:daily-replay"
+    const key = defaultConversationKey("automation:daily-replay")
     const anchor = futureAnchor()
     const fixedNow = anchor.at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
@@ -339,7 +341,7 @@ describe("workspace automation durable admission", () => {
   })
 
   it("records budget denial on the scheduled receipt without prompting", async () => {
-    const key = "automation:budget-denied"
+    const key = defaultConversationKey("automation:budget-denied")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     const fake = fakeContainer()
@@ -380,7 +382,7 @@ describe("workspace automation durable admission", () => {
 
 describe("cron scheduling on the existing conversation alarm", () => {
   it("previews three local runs, migrates daily only when requested, and fences legacy rewrites", async () => {
-    const key = "automation:cron-preview"
+    const key = defaultConversationKey("automation:cron-preview")
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2030, 0, 4, 13))
     try {
       const current = await profile(key)
@@ -408,7 +410,7 @@ describe("cron scheduling on the existing conversation alarm", () => {
   })
 
   it("admits each minute once through duplicate wakes and persistent queue storage", async () => {
-    const key = "automation:cron-wakes"
+    const key = defaultConversationKey("automation:cron-wakes")
     const anchor = futureAnchor()
     const clock = vi.spyOn(Date, "now").mockReturnValue(anchor.at + 1)
     try {

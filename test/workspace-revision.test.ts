@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest"
+import { beforeAll, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { client } from "../tools/cli/client"
 import { ConversationStore, type BudgetReservation } from "../src/state"
@@ -7,12 +7,15 @@ import type { ConversationBudgetReservations } from "../src/conversation/budget-
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn, turnDigest, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const repository = "https://github.com/example/revision"
 const sessionID = "ses_reviewed"
 const base = "a".repeat(40), commit = "b".repeat(40), tree = "c".repeat(40), prior = "d".repeat(40), moved = "e".repeat(40)
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+let tenantToken = ""
+beforeAll(async () => { tenantToken = await defaultTenantKey(env); headers.authorization = "Bearer " + tenantToken })
 type Submitted = { turn: { id: string; state: string } }
 
 async function fixture(key: string) {
@@ -30,7 +33,7 @@ async function fixture(key: string) {
 
 // Each fixture uses one synthetic client for both endpoints under the normal per-client limit.
 const clients = new Map<string, string>()
-function messages(key: string, body: unknown, suffix: "" | "/replay", token = "test-token") {
+function messages(key: string, body: unknown, suffix: "" | "/replay", token = tenantToken) {
   const clientIP = clients.get(key) ?? "192.0.2." + (clients.size + 1)
   clients.set(key, clientIP)
   return SELF.fetch(`${origin}/api/conversations/${key}/messages${suffix}`, {
@@ -47,7 +50,7 @@ function lookup(key: string, body: unknown) {
 }
 
 it("exposes Manual Sync by default and saves Keep synced without starting a cold workspace", async () => {
-  const key = "revision:sync-mode"
+  const key = defaultConversationKey("revision:sync-mode")
   await fixture(key)
   const url = `${origin}/api/conversations/${key}/workspace/sync`
   expect((await SELF.fetch(url)).status).toBe(401)
@@ -124,12 +127,12 @@ async function runQueued(key: string, binding: WorkspaceRepositoryReceipt, obser
 }
 
 it("admits a revision once and dispatches it to the same session after verifying the remote ancestor and reviewed tree", async () => {
-  const key = "revision:accepted"
+  const key = defaultConversationKey("revision:accepted")
   const { binding, input } = await fixture(key)
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => SELF.fetch(url as string, init))
   let first: Submitted
   try {
-    const cli = client({ baseUrl: origin, token: "test-token" })
+    const cli = client({ baseUrl: origin, token: tenantToken })
     first = await cli.revise(key, input) as Submitted
     expect(first).toMatchObject({ turn: { state: "queued", revision: input.revision } })
     expect(await cli.revise(key, input)).toMatchObject({ replayed: true, turn: { id: first.turn.id } })
@@ -148,7 +151,7 @@ it.each([
   { reason: "REMOTE_UNVERIFIED", remote: null, tree, failRemote: true },
   { reason: "CHECKOUT_CHANGED", remote: prior, tree: moved },
 ])("blocks $reason durably before spending or dispatch, and leaves the next queued turn in place", async (observed) => {
-  const key = `revision:block:${observed.reason}`
+  const key = defaultConversationKey(`revision:block:${observed.reason}`)
   const { binding, input } = await fixture(key)
   const first = await send(key, input)
   expect(first.status).toBe(202)
@@ -167,7 +170,7 @@ it.each([
 })
 
 it("rechecks the branch after budget acquisition and returns the hold if it moved", async () => {
-  const key = "revision:remote-before-dispatch"
+  const key = defaultConversationKey("revision:remote-before-dispatch")
   const { binding, input } = await fixture(key)
   expect((await send(key, input)).status).toBe(202)
   const run = await runQueued(key, binding, { remote: prior, expectedAncestor: prior, tree, remoteAfterReserve: moved })
@@ -178,7 +181,7 @@ it("rechecks the branch after budget acquisition and returns the hold if it move
 })
 
 it("returns a retained undispatched hold when the next attempt discovers a stale revision", async () => {
-  const key = "revision:retry-hold"
+  const key = defaultConversationKey("revision:retry-hold")
   const { binding, input } = await fixture(key)
   expect((await send(key, input)).status).toBe(202)
   const failedMarker = await runQueued(key, binding, { remote: prior, expectedAncestor: prior, tree, failDispatchMarker: true })
@@ -191,7 +194,7 @@ it("returns a retained undispatched hold when the next attempt discovers a stale
 })
 
 it("rejects a key owned by an unguarded follow-up and reports displaced revisions as cancelled", async () => {
-  const key = "revision:replace"
+  const key = defaultConversationKey("revision:replace")
   const { input } = await fixture(key)
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
     await new ConversationStore(state.storage).enqueue({ id: "interrupt-queue", enqueuedAt: Date.now(), source: "http",
@@ -209,7 +212,7 @@ it("rejects a key owned by an unguarded follow-up and reports displaced revision
 })
 
 it("requires authorization, one stable idempotency key, and an explicit remote expectation", async () => {
-  const key = "revision:validation"
+  const key = defaultConversationKey("revision:validation")
   const { input } = await fixture(key)
   expect((await send(key, input, "invalid")).status).toBe(401)
   expect((await send(key, { ...input, idempotencyKey: undefined })).status).toBe(400)
@@ -236,7 +239,7 @@ async function expectRevisionReplay(response: Response, turn: object) {
 }
 
 it("looks up the historical revision digest without admitting work, borrowing runtime or scheduling a wake", async () => {
-  const key = "revision:identity"
+  const key = defaultConversationKey("revision:identity")
   const { input, binding } = await fixture(key)
   const revision = { bindingID: binding.bindingID, base, commit, tree, remoteHead: null }
   const original = { ...input, user: "Reviewer", revision }
@@ -273,7 +276,7 @@ it("looks up the historical revision digest without admitting work, borrowing ru
 })
 
 it("replays an accepted revision before session and maintenance checks while refusing fresh submissions", async () => {
-  const key = "revision:maintenance"
+  const key = defaultConversationKey("revision:maintenance")
   const { input } = await fixture(key)
   const { turn } = await (await send(key, input)).json<Submitted>()
   const fresh = { ...input, idempotencyKey: "different-key" }
@@ -295,7 +298,7 @@ it("replays an accepted revision before session and maintenance checks while ref
 })
 
 it("distinguishes revision changes and rejects invalid options on both public endpoints", async () => {
-  const key = "revision:conflicts"
+  const key = defaultConversationKey("revision:conflicts")
   const { input } = await fixture(key)
   const { revision } = input
   const { turn } = await (await send(key, input)).json<Submitted>()
@@ -317,7 +320,7 @@ it("distinguishes revision changes and rejects invalid options on both public en
 })
 
 it.each(["queue", "steer"])("keeps revision keys separate from %s keys in both directions", async delivery => {
-  const key = "revision:alias-" + delivery
+  const key = defaultConversationKey("revision:alias-" + delivery)
   const { input } = await fixture(key)
   const { text, idempotencyKey } = input
   const other = { text, delivery, idempotencyKey: "ordinary" }
@@ -340,7 +343,7 @@ it.each(["queue", "steer"])("keeps revision keys separate from %s keys in both d
 })
 
 it("recovers a blocked revision across restart and pruning until the seven-day boundary", async () => {
-  const key = "revision:archive"
+  const key = defaultConversationKey("revision:archive")
   const { input, binding } = await fixture(key)
   const start = Date.now()
   const clock = vi.spyOn(Date, "now").mockReturnValue(start)
