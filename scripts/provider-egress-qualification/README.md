@@ -46,6 +46,13 @@ retry.
    keep the disposable staging resource isolated and force-delete it through
    the provider control plane.
 
+The manual workflow accounts for observed workers.dev edge propagation: it
+requires three consecutive unauthenticated `POST /prepare` 401 responses before
+stage calls, and each stage retries only edge HTTP 404 `error code: 1042` or a
+pre-request connection failure (6 attempts, 30s total backoff). Worker HTTP
+statuses, timeouts and application errors are never retried, so one-shot
+prepare/verify semantics remain authoritative.
+
 `/verify` creates a fresh OpenCode session and sends a fixed marker prompt using
 the SDK with queue delivery. It requires a terminal assistant reply with that
 marker, exercises fixed JSON and SSE calls from the agent uid, checks invalid

@@ -4,19 +4,55 @@ import { readFileSync } from "node:fs"
 const workflow = readFileSync(`${import.meta.dir}/../../.github/workflows/r1-7a-native-outbound-proof.yml`, "utf8")
 
 describe("native outbound proof workflow", () => {
-  test("waits for the workers.dev route to serve the worker before prepare", () => {
+  test("waits for consecutive served POST prepare responses before prepare", () => {
     const waitAt = workflow.indexOf("Wait for disposable worker route")
     const prepareAt = workflow.indexOf("Run prepare, verify and cleanup")
     expect(waitAt).toBeGreaterThan(-1)
     expect(prepareAt).toBeGreaterThan(waitAt)
-    expect(workflow).toContain("error code: 1042")
-    expect(workflow).toContain('"error":"unauthorized"')
+    const wait = workflow.slice(waitAt, prepareAt)
+    expect(wait).toContain('-X POST "$URL/prepare"')
+    expect(wait).toContain('"error":"unauthorized"')
+    expect(wait).toContain("error code: 1042")
+    expect(wait).toContain("READY_STREAK")
+    expect(wait).toContain('[ "$READY_STREAK" -ge 3 ]')
   })
 
   test("posts empty bodies to the qualification handler", () => {
     expect(workflow).not.toContain("-d '{}'")
     expect(workflow).not.toContain('content-type: application/json')
     expect(workflow.match(/--data ''/g)?.length).toBe(2)
+  })
+
+  test("shares one bounded stage retry helper capped at 6 attempts", () => {
+    const runAt = workflow.indexOf("- name: Run prepare, verify and cleanup")
+    const uploadAt = workflow.indexOf("- name: Upload allowlisted receipt")
+    expect(runAt).toBeGreaterThan(-1)
+    expect(uploadAt).toBeGreaterThan(runAt)
+    const run = workflow.slice(runAt, uploadAt)
+    expect(run.match(/request_stage\(\)/g)?.length).toBe(1)
+    expect(run).toContain("for stage in prepare verify cleanup; do")
+    expect(run.match(/request_stage "\$stage"/g)?.length).toBe(1)
+    expect(run).toContain("local max_attempts=6")
+    expect(run).toContain('for attempt in $(seq 1 "$max_attempts"); do')
+    expect(run.match(/sleep \$\(\(attempt \* 2\)\)/g)?.length).toBe(2)
+  })
+
+  test("retries stage requests only for HTTP 404 error code 1042 or connection failure", () => {
+    const runAt = workflow.indexOf("- name: Run prepare, verify and cleanup")
+    const uploadAt = workflow.indexOf("- name: Upload allowlisted receipt")
+    const run = workflow.slice(runAt, uploadAt)
+    expect(run).toContain('if [ "$curl_exit" -eq 0 ] && [ "$code" = "404" ] && grep -Fq \'error code: 1042\' "$body"; then')
+    expect(run).toContain('if [ "$attempt" -lt "$max_attempts" ]; then')
+    expect(run).toContain('if { [ "$curl_exit" -eq 6 ] || [ "$curl_exit" -eq 7 ]; } && [ "$attempt" -lt "$max_attempts" ]; then')
+    expect(run).not.toContain('"$curl_exit" -eq 28')
+    expect(run).toContain('echo "$stage: curl failed with exit $curl_exit; not retrying" >&2')
+    expect(run).toContain('echo "$stage: HTTP $code; not retrying" >&2')
+    expect(run).toContain('echo "$stage: edge error 1042 persisted after $max_attempts attempts" >&2')
+    expect(run).toContain('return "$curl_exit"')
+    expect(run).toContain("return 1")
+    expect(run.match(/continue/g)?.length).toBe(2)
+    expect(run.match(/-lt "\$max_attempts"/g)?.length).toBe(2)
+    expect(run).not.toContain("--retry")
   })
 
   test("does not retry the partial container settings deploy failure", () => {

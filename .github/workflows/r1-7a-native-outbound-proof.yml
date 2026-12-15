@@ -143,12 +143,25 @@ jobs:
           set -euo pipefail
           URL="${{ steps.deploy.outputs.url }}"
           BODY="$RUNNER_TEMP/r1-7a-native-ready.json"
+          READY_STREAK=0
+          # Run 49444432867: GET / returned 401 "unauthorized" but POST /prepare
+          # 40 ms later still hit workers.dev edge 404 "error code: 1042". Probe the
+          # actual unauthenticated POST /prepare shape (auth runs before body/DO
+          # access, so this cannot consume the one-shot attempt) and require 3
+          # consecutive served responses before declaring the route ready.
           for attempt in $(seq 1 45); do
-            CODE=$(curl --silent --show-error --max-time 10 -o "$BODY" -w '%{http_code}' "$URL/" || true)
+            CODE=$(curl --silent --show-error --max-time 10 -o "$BODY" -w '%{http_code}' \
+              -X POST "$URL/prepare" || true)
             if [ "$CODE" = "401" ] && grep -q '"error":"unauthorized"' "$BODY"; then
-              echo "worker route ready after $attempt attempt(s)"
-              exit 0
+              READY_STREAK=$((READY_STREAK + 1))
+              if [ "$READY_STREAK" -ge 3 ]; then
+                echo "worker route ready after $attempt attempt(s) ($READY_STREAK consecutive probes)"
+                exit 0
+              fi
+              sleep 1
+              continue
             fi
+            READY_STREAK=0
             if [ "$CODE" = "404" ] && grep -q 'error code: 1042' "$BODY"; then
               sleep 2
               continue
@@ -168,12 +181,56 @@ jobs:
         run: |
           set -euo pipefail
           URL="${{ steps.deploy.outputs.url }}"
+          # Workers.dev can return edge 404 "error code: 1042" before the route
+          # serves a stage; 1042 never reaches the Worker, so retrying it (or a
+          # pre-request connection failure) preserves one-shot prepare/verify
+          # semantics. Retry only those two exact conditions, capped at 6
+          # attempts / 30s total backoff; other statuses, timeouts and
+          # application errors fail immediately.
+          request_stage() {
+            local stage="$1"
+            local body="r1-7a-native-$stage.json"
+            local max_attempts=6
+            local attempt code curl_exit
+            for attempt in $(seq 1 "$max_attempts"); do
+              rm -f "$body"
+              curl_exit=0
+              code=$(curl --silent --show-error --max-time 180 \
+                -X POST "$URL/$stage" \
+                -H "authorization: Bearer $API_TOKEN" \
+                --data '' \
+                -o "$body" -w '%{http_code}') || curl_exit=$?
+              if [ "$curl_exit" -eq 0 ] && [ "$code" = "404" ] && grep -Fq 'error code: 1042' "$body"; then
+                if [ "$attempt" -lt "$max_attempts" ]; then
+                  echo "$stage: edge error 1042 before Worker route; retry $attempt/$max_attempts after $((attempt * 2))s" >&2
+                  sleep $((attempt * 2))
+                  continue
+                fi
+                cat "$body"
+                echo "$stage: edge error 1042 persisted after $max_attempts attempts" >&2
+                return 1
+              fi
+              if { [ "$curl_exit" -eq 6 ] || [ "$curl_exit" -eq 7 ]; } && [ "$attempt" -lt "$max_attempts" ]; then
+                echo "$stage: connection failure (curl exit $curl_exit); retry $attempt/$max_attempts after $((attempt * 2))s" >&2
+                sleep $((attempt * 2))
+                continue
+              fi
+              if [ "$curl_exit" -ne 0 ]; then
+                [ -s "$body" ] && cat "$body"
+                echo "$stage: curl failed with exit $curl_exit; not retrying" >&2
+                return "$curl_exit"
+              fi
+              cat "$body"
+              case "$code" in
+                2*) return 0 ;;
+              esac
+              echo "$stage: HTTP $code; not retrying" >&2
+              return 1
+            done
+          }
           for stage in prepare verify cleanup; do
             echo "== $stage =="
-            curl --fail-with-body --silent --show-error --max-time 180 \
-              -X POST "$URL/$stage" \
-              -H "authorization: Bearer $API_TOKEN" \
-              --data '' | tee "r1-7a-native-$stage.json"
+            request_stage "$stage"
             echo
           done
           cp r1-7a-native-verify.json "$RUNNER_TEMP/r1-7a-native-verify.json"
