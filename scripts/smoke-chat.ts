@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
-import { chromium, type Browser, type Page, type Route } from "playwright"
+import { chromium, type Browser, type Locator, type Page, type Route } from "playwright"
 import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
@@ -349,6 +349,24 @@ async function atBottom(page: Page) {
   })
 }
 
+async function readingFocus(log: Locator) {
+  return log.evaluate(box => {
+    const anchor = box.querySelector('[data-message-id="old2"]')
+    if (!anchor) throw new Error("Missing first visible message")
+    const active = document.activeElement
+    const style = getComputedStyle(box)
+    return {
+      target: active?.getAttribute("role") ?? active?.tagName,
+      focused: active === box,
+      visible: box.matches(":focus-visible"),
+      outline: style.outline,
+      outlined: Number.parseFloat(style.outlineWidth) > 0 && !["none", "hidden"].includes(style.outlineStyle),
+      shadow: style.boxShadow,
+      top: anchor.getBoundingClientRect().top,
+    }
+  })
+}
+
 async function earlier(page: Page, state: State) {
   state.older = true
   await page.reload()
@@ -356,14 +374,56 @@ async function earlier(page: Page, state: State) {
   await log.getByText("Earlier result old2").waitFor()
   await log.getByText(/^Loading (reply|message)…$/).first().waitFor({ state: "detached" })
   assert.equal(await log.locator("[data-message-id]").count(), 4)
-  await log.press("Home")
+  await page.evaluate(() => document.fonts.ready.then(() => undefined))
+  await log.focus()
+  await page.keyboard.press("Home")
   const jump = button(page, "Jump to latest")
   await jump.waitFor()
   await page.waitForFunction(() => document.querySelector(".chat-viewport")?.scrollTop === 0)
-  await button(page, "Load earlier messages").press("Enter")
+  const before = await readingFocus(log)
+  assert(before.focused)
+  const load = button(page, "Load earlier messages")
+  await page.keyboard.press("Shift+Tab")
+  assert(await load.evaluate(node => node === document.activeElement))
+  await check(page, "earlier-button")
+  // Keep the new rows in their loading state until focus has been observed.
+  const gate = Promise.withResolvers<void>()
+  state.olderRead = async (route, _id, _reply, json) => {
+    await gate.promise
+    await route.fulfill({ json })
+  }
+  let loading: Awaited<ReturnType<typeof readingFocus>>
+  try {
+    await page.keyboard.press("Enter")
+    await load.waitFor({ state: "detached" })
+    loading = await readingFocus(log)
+    await log.getByText(/^Loading (reply|message)…$/).nth(7).waitFor()
+    await check(page, "earlier-loading")
+  } finally {
+    state.olderRead = undefined
+    gate.resolve()
+  }
   await log.getByText("Earlier result old6").waitFor()
   await log.getByText(/^Loading (reply|message)…$/).first().waitFor({ state: "detached" })
   assert.equal(await log.locator("[data-message-id]").count(), 8)
+  // Let the last reply's resize observer preserve the reading position before measuring it.
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+  const settled = await readingFocus(log)
+  await check(page, "earlier-settled")
+  await page.keyboard.press("Home")
+  const home = await log.evaluate(box => ({ top: box.scrollTop, focused: box === document.activeElement }))
+  await page.keyboard.press("Tab")
+  const copy = log.locator('[data-message-id="old6"]').getByRole("button", { name: "Copy reply" })
+  const next = await copy.evaluate(node => node === document.activeElement)
+  await check(page, "earlier-tab")
+  console.log("Load earlier focus", page.viewportSize()?.width, { before, loading, settled, home, next })
+  for (const sample of [loading, settled]) {
+    assert(sample.focused && sample.visible, "Messages must have visible keyboard focus after Load earlier")
+    assert(sample.outlined, "Messages must have a visible focus outline")
+    assert(Math.abs(sample.top - before.top) <= 2, "Load earlier moved the reading position")
+  }
+  assert.deepEqual(home, { top: 0, focused: true })
+  assert(next, "Tab from Messages must reach the earliest Copy reply")
   await jump.press("Enter")
   await jump.waitFor({ state: "hidden" })
   await atBottom(page)
