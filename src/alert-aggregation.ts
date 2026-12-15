@@ -16,6 +16,7 @@ import {
   type TenancyDatabase,
 } from "./tenancy"
 import { agentSettingsName, type SettingsEnv, type SettingsHandle } from "./vault"
+import { settingsDo } from "./worker-routes"
 
 /** Above this many agents the fan-out refuses to run instead of truncating. */
 export const ALERT_SOURCE_LIMIT = 100
@@ -205,7 +206,7 @@ export async function collectAlertSources(
 
 /** GET /api/metrics: global in legacy mode, per-agent aggregate when TENANCY is bound. */
 export async function metricsApiRoute(env: AlertSourceEnv, url: URL): Promise<Response> {
-  if (!env.TENANCY) return env.SETTINGS.getByName("global").fetch(`https://settings/metrics${url.search}`)
+  if (!env.TENANCY) return settingsDo(env, `/metrics${url.search}`)
   const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
   try {
     const sources = await collectAlertSources(env)
