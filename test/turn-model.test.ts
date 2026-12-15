@@ -1,4 +1,4 @@
-import { expect, it } from "vitest"
+import { beforeEach, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
@@ -6,8 +6,10 @@ import { ConversationStore } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import { usageLogResponse } from "./helpers/usage-log"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+beforeEach(async () => { headers.authorization = (await defaultTenantAuth(env)).authorization })
 const pinned = "fixture/pinned"
 const original = "fixture/original-default"
 const changed = "fixture/new-default"
@@ -81,7 +83,7 @@ async function accept(key: string, submission: string, model?: string): Promise<
 }
 
 it("keeps the same queued model and receipt after restart and uses the new default on the next unpinned turn", async () => {
-  const key = "model:restart"
+  const key = defaultConversationKey("model:restart")
   const stub = env.CONVERSATION.getByName(key)
   await setDefault(original)
   await runInDurableObject(stub, async (_instance, runtime) => new ConversationStore(runtime.storage).patch({ phase: "settling" }))
@@ -116,7 +118,7 @@ it("keeps the same queued model and receipt after restart and uses the new defau
 })
 
 it("rejects invalid overrides and terminalizes an unavailable model before creating a hold or sending a prompt", async () => {
-  const key = "model:unavailable"
+  const key = defaultConversationKey("model:unavailable")
   const stub = env.CONVERSATION.getByName(key)
   expect((await submit(key, "bad", { provider: "fixture" })).status).toBe(400)
   expect((await submit(key, "bad", "fixture/pinned\n")).status).toBe(400)
@@ -139,7 +141,7 @@ it("rejects invalid overrides and terminalizes an unavailable model before creat
 
 it("applies configured effort to the prompt and blocks an unavailable variant before dispatch", async () => {
   for (const variant of ["high", "obsolete"]) {
-    const key = "model:effort-" + variant
+    const key = defaultConversationKey("model:effort-" + variant)
     await setDefault(original + "#" + variant)
     await accept(key, "default")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, runtime) => {

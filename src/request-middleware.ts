@@ -9,7 +9,6 @@ import { safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { browserCreator } from "./recent-request-route"
 import type { BrowserQuestionAccess } from "./questions"
-import { parseConversationKey } from "./tenancy"
 import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
 
 /** Handlers receive only the verified decisions they can use. No session secrets or forwarded authority headers. */
@@ -100,8 +99,9 @@ function operatorRestriction(url: URL, parts: string[]): Response | undefined {
     return isTenantApiRoute(url) ? denialResponse(operatorTokenNotAllowed()) : undefined
   }
   if (operatorOnlyConversationSuffix(parts.slice(3))) return undefined
-  const key = safeDecode(parts[2] ?? "")
-  return key === undefined || !parseConversationKey(key) ? undefined : denialResponse(operatorTokenNotAllowed())
+  // Tenant/conversation routes never admit the operator credential, including
+  // unprefixed legacy keys; only explicit operator conversation suffixes do.
+  return denialResponse(operatorTokenNotAllowed())
 }
 
 function missingCapability(capability: "conversations:read" | "usage:read"): Response {

@@ -665,7 +665,7 @@ describe("AUTH-1 foundation", () => {
     expect(providerCalls).toBe(0)
   })
 
-  it("fences signed-in Work reads and writes to its verified default agent while preserving operator access", async () => {
+  it("fences signed-in Work reads and writes to its verified default agent and refuses the operator token on conversations", async () => {
     const bound = await boundSession()
     const owned = { tenantID: bound.tenantID, agentID: bound.agentID }
     const key = conversationKey(owned, "owned-work"), legacy = `legacy-${crypto.randomUUID()}`
@@ -712,7 +712,8 @@ describe("AUTH-1 foundation", () => {
     const work = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Ordinary owned Work" }) })
     expect(await work.json()).toEqual({ key })
     const operatorHeaders = { authorization: "Bearer test-token" }
-    expect(await (await send(conversation(legacy), { headers: operatorHeaders })).json()).toEqual({ key: legacy })
+    const deniedOperator = await send(conversation(legacy), { headers: operatorHeaders }); expect(deniedOperator.status).toBe(403)
+    expect(await deniedOperator.json()).toMatchObject({ code: "operator_token_not_allowed" })
     for (const path of ["/api/conversations", "/api/usage"]) {
       const refused = await send(path, { headers: operatorHeaders })
       expect(refused.status).toBe(403)

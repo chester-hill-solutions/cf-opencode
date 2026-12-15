@@ -1,16 +1,18 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { expect, it } from "vitest"
+import { beforeAll, expect, it } from "vitest"
 import type { Conversation } from "../src/conversation"
 import type { makeClient } from "../src/opencode"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
 import { REPOSITORY_INSPECTION, type RepositoryPermissionSummary } from "../src/repository-inspection"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const sessionID = "ses_repository_inspection"
-const key = "repo:inspection-fixture"
+const key = defaultConversationKey("repo:inspection-fixture")
 const stub = () => env.CONVERSATION.getByName(key)
 const api = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+beforeAll(async () => { headers.authorization = (await defaultTenantAuth(env)).authorization })
 const inspect = (id: string, path: string, operation = "read"): RepositoryPermissionSummary => ({ id, sessionID, action: REPOSITORY_INSPECTION, resources: [path], metadata: { operation } })
 const shell = { id: "per_shell", sessionID, action: "shell", resources: ["grep -rn marker docs"], metadata: { operation: "read" } }
 

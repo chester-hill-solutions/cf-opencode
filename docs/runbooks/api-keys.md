@@ -10,7 +10,7 @@ management routes in `src/api-key-routes.ts`.
 
 | Credential | Routes | Notes |
 |---|---|---|
-| `OPERATOR_TOKEN` | `/api/tenants*`, `/api/agents*`, `/api/health`, `/api/metrics`, `/api/leases`, `/api/limits?tenantID=...`, `/api/alerts*`, global `/api/settings`, operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`, `/debug/*`) and key management | Replaces `API_TOKEN`. Not accepted on tenant Work routes or `/mcp`. |
+| `OPERATOR_TOKEN` | `/api/tenants*`, `/api/agents*`, `/api/health`, `/api/metrics`, `/api/leases`, `/api/limits?tenantID=...`, `/api/alerts*`, global `/api/settings`, explicit operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`, `/debug/*`, operator project-setup intent export) and key management | Replaces `API_TOKEN`. Not accepted on any tenant Work/conversation route (`/api/conversations/:key/*`), including unprefixed legacy keys, or `/mcp`. |
 | Tenant API key | `/api/conversations/:key/*`, `/api/usage`, `/api/limits`, `/api/models`, `/api/conversations`, `/api/tenants/:tenantID/keys` (tenant-scoped keys with `keys:manage`), and `/mcp` | Format `ska_v1_<kid>_<secret>`. Only the token SHA-256 digest is stored; the plaintext is returned once. `/api/usage` and `/api/limits` require `usage:read`; see [tenant quotas](tenancy-quota.md). |
 | Browser session | Work, settings, onboarding as signed-in owner/member | Unchanged; tenant-bound cookie and CSRF. |
 | Branch MCP grants | `/mcp/branches` via `BRANCH_MCP_GRANTS` | Separate expiring scoped delegation; not a tenant API key. |
@@ -97,11 +97,18 @@ Update every caller from the shared bearer to its tenant key:
 - Harness: branch clients keep `ABOITEAU_BRANCH_TOKEN` and `/mcp/branches`;
   the general `/mcp` endpoint and branch grants are separate credentials.
 - Scripts / integrations: replace `API_TOKEN`/`MCP_TOKEN` with a tenant key
-  (or `OPERATOR_TOKEN` only for operator-admin routes).
+  (or `OPERATOR_TOKEN` only for operator-admin routes). The Work project-setup
+  CLI (`scripts/workspace-project-setup-work.ts run-work`) uses
+  `ABOITEAU_API_KEY` for its tenant routes and `OPERATOR_TOKEN` only for the
+  operator-only project-setup intent export.
 
 Every tenant Work conversation key must be tenant-namespaced
 (`tenant:<tenantID>:agent:<agentID>:<suffix>`). Unprefixed legacy keys are
-refused for tenant API keys and `/mcp`. Existing running work is not killed by
+refused for tenant API keys, for `/mcp`, and for the operator token on tenant
+conversation routes; there is no operator-token compatibility path for them.
+The operator token is accepted only on explicit operator conversation suffixes
+(`/recovery`, `/accounting/*`, `/runtime/upgrade`, `/debug/*`) and the
+operator project-setup intent route. Existing running work is not killed by
 revocation; revocation blocks new reads/steers/answers/cancels immediately and
 closes open event streams on the next bounded revalidation (about 1 second;
 maximum stream lifetime 15 minutes). A running turn still settles normally.

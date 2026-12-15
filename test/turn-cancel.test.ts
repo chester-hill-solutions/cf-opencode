@@ -4,6 +4,7 @@ import { ConversationStore, type ConversationState } from "../src/state"
 import { cancelTurn } from "../src/conversation/turn-replies"
 import { newTurn, publicTurn } from "../src/turns"
 import { ConversationDeliveryControls, type ConversationDeliveryControlsOptions } from "../src/conversation/delivery-controls"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 /**
  * R1-4b cancellation targets exactly one turn. A cancel must never clear a
@@ -222,7 +223,8 @@ describe("turn cancellation", () => {
   })
 
   it("serves the public cancel route without starting a turn", async () => {
-    const stub = env.CONVERSATION.getByName("cancel:route")
+    const key = defaultConversationKey("cancel:route")
+    const stub = env.CONVERSATION.getByName(key)
     const turn = await runInDurableObject(stub, async (_instance, runtime) => {
       const turns = store(runtime)
       const record = newTurn({ delivery: "queue", digest: "d", state: "queued" })
@@ -234,9 +236,9 @@ describe("turn cancellation", () => {
       })
       return record.id
     })
-    const response = await SELF.fetch(`https://harness.test/api/conversations/cancel:route/turns/${turn}/cancel`, {
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/turns/${turn}/cancel`, {
       method: "POST",
-      headers: { authorization: "Bearer test-token" },
+      headers: await defaultTenantAuth(env),
     })
     expect(response.status).toBe(202)
     expect(await response.json()).toMatchObject({ ok: true, cancellation: { queuedCleared: true, settled: true } })

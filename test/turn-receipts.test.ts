@@ -1,15 +1,19 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { expect, it, vi } from "vitest"
+import { beforeAll, expect, it, vi } from "vitest"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
 import { admitTurn, newTurn, turnDigest, TURN_KEY_LIMIT, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const week = 7 * 24 * 60 * 60 * 1000
 const key = "lost-acknowledgement"
 const order = { goal: "private fixture goal", context: "private fixture context" }
 
-function request(conversation: string, suffix: "" | "/replay", text = order.goal, token = "test-token") {
-  return SELF.fetch(`https://harness.test/api/conversations/${conversation}/messages${suffix}`, {
+let tenantToken = ""
+beforeAll(async () => { tenantToken = await defaultTenantKey(env) })
+
+function request(conversation: string, suffix: "" | "/replay", text = order.goal, token = tenantToken) {
+  return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey(conversation))}/messages${suffix}`, {
     method: "POST",
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     body: JSON.stringify({ text, idempotencyKey: key, workOrder: { context: order.context } }),
@@ -30,7 +34,7 @@ async function fillHistory(store: ConversationStore, count: number, keyed: boole
 
 it("replays a lost acknowledgement through detail pruning and restart until exactly seven days", async () => {
   const conversation = "retained-submission"
-  const stub = () => env.CONVERSATION.getByName(conversation)
+  const stub = () => env.CONVERSATION.getByName(defaultConversationKey(conversation))
   const acceptedAt = Date.now()
   const digest = await turnDigest({ text: order.goal, delivery: "queue", workOrder: order })
   const fresh = () => newTurn({ state: "accepted", delivery: "queue", digest })
@@ -158,7 +162,7 @@ it("preserves verified stop flags without private runtime details after pruning"
   const flags = { requested: true, observedStop: true, settled: true, verified: true } as const
   const clock = vi.spyOn(Date, "now").mockReturnValue(original.acceptedAt)
   try {
-    await runInDurableObject(env.CONVERSATION.getByName(conversation), async (_instance, runtime) => {
+    await runInDurableObject(env.CONVERSATION.getByName(defaultConversationKey(conversation)), async (_instance, runtime) => {
       const store = new ConversationStore(runtime.storage)
       await store.beginTurn(original, { key, workOrder: order })
       await store.transitionTurn(original.id, {

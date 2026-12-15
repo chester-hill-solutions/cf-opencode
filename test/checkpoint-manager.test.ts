@@ -8,6 +8,7 @@ import { workspacePatchHeader } from "../src/workspace-patch"
 import { workspaceID } from "../src/vault"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -53,10 +54,10 @@ function managerOptions(
 
 describe("ConversationCheckpoints publication fence", () => {
   it("publishes encrypted source before the full archive settles and recovers it with a cold runtime", async () => {
-    const key = "C1:checkpoint-source-recovery"
+    const key = defaultConversationKey("C1:checkpoint-source-recovery")
     const stub = env.CONVERSATION.getByName(key)
     const path = `https://harness.test/api/conversations/${encodeURIComponent(key)}${WORKSPACE_SOURCE_CHECKPOINT}`
-    const headers = { authorization: "Bearer test-token" }
+    const headers = await defaultTenantAuth(env)
     const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
     const repository = "https://github.com/example/checkpoint-fixture"
     const bytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(repository, revision)))

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
@@ -9,7 +9,9 @@ import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
-import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { browserEnv, browserLogin, ensureMatrixSchema } from "./helpers/isolation-matrix"
+import { DEFAULT_AGENT } from "../src/vault"
 
 const token = "test-summary-collector-capability-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
@@ -120,14 +122,25 @@ async function fixture(key: string) {
   return { ...seeded, get graph() { return seeded.getGraph() }, createReceipt }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll()) })
+beforeAll(async () => { await ensureMatrixSchema() })
+
+beforeEach(async () => {
+  auth.authorization = (await defaultTenantAuth(env)).authorization
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+})
 afterEach(() => vi.restoreAllMocks())
 
-function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
+async function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
+  await ensureMatrixSchema()
+  const session = await browserLogin(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID)
+  const env = browserEnv()
+  const ctx = { waitUntil() {} } as unknown as ExecutionContext
+  const headers = () => session.headers()
+  const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`https://harness.test${path}`, init), env, ctx)
   const revision = () => ({ bindingID: work.binding.bindingID, base: work.binding.baseCommit, commit: work.graph.commit, tree: work.graph.tree })
-  const refresh = () => SELF.fetch(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${new URLSearchParams(revision())}`, { method: "POST", headers: auth })
-  const review = () => SELF.fetch(`${baseURL(key)}/workspace/review`, { headers: auth }).then(response => response.json())
-  const summary = () => SELF.fetch(summaryURL(key, revision()), { headers: auth }).then(response => response.text())
+  const refresh = async () => call(`${baseURL(key).slice("https://harness.test".length)}${WORKSPACE_GITHUB_CI_PATH}?${new URLSearchParams(revision())}`, { method: "POST", headers: await headers() })
+  const review = async () => call(`${baseURL(key).slice("https://harness.test".length)}/workspace/review`, { headers: await headers() }).then(response => response.json())
+  const summary = async () => call(`${summaryURL(key, revision()).slice("https://harness.test".length)}`, { headers: await headers() }).then(response => response.text())
   return { refresh, review, summary }
 }
 
@@ -158,7 +171,7 @@ function githubRuns(...runs: ReturnType<typeof runFor>[]) {
 
 describe("exact retained GitHub Actions evidence", () => {
   it("moves the failing result to history, checks the corrected revision, and exports only its provider observation", async () => {
-    const key = `github-ci:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const key = defaultConversationKey(`github-ci:${crypto.randomUUID()}`), f = await fixture(key), ci = await ciReviewFixture(key, f)
     const priorCommit = f.graph.commit, priorTree = f.graph.tree
     let outcome: "failure" | "success" = "failure", id = 420, attempt = 1
     let denied = false
@@ -194,7 +207,7 @@ describe("exact retained GitHub Actions evidence", () => {
   })
 
   it("refuses unrelated and raced evidence, then retains an honest empty observation", async () => {
-    const key = `github-ci-race:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const key = defaultConversationKey(`github-ci-race:${crypto.randomUUID()}`), f = await fixture(key), ci = await ciReviewFixture(key, f)
     const upstream = mockGitHub(commit => githubRuns({ ...runFor(commit, 420, "success"), event: "pull_request" },
       { ...runFor(commit, 421, "success"), repository: { ...githubRepo, id: 9000 } }))
     expect((await ci.refresh()).status).toBe(503)
@@ -239,7 +252,7 @@ describe("exact retained GitHub Actions evidence", () => {
 
 describe("workspace review plaintext summary", () => {
   it("exports only the exact current receipt and selected Work order without mutating state", async () => {
-    const key = `review-summary:${crypto.randomUUID()}`, f = await fixture(key)
+    const key = defaultConversationKey(`review-summary:${crypto.randomUUID()}`), f = await fixture(key)
     const olderRequestID = await f.createReceipt("older-summary-check", "test/older.test.ts")
     await f.changeHead("new exact current source\n")
     const currentRequestID = await f.createReceipt("current-summary-check", "test/current.test.ts")
@@ -284,7 +297,7 @@ describe("workspace review plaintext summary", () => {
   })
 
   it("refuses a moved-during-read, stale and cold revision without an attachment", async () => {
-    const key = `review-summary-stale:${crypto.randomUUID()}`, f = await fixture(key)
+    const key = defaultConversationKey(`review-summary-stale:${crypto.randomUUID()}`), f = await fixture(key)
     await f.createReceipt("summary-stale-check", "test/stale.test.ts")
     const revision = { bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.graph.commit, tree: f.graph.tree }
     const url = summaryURL(key, revision)

@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { env, runInDurableObject } from "cloudflare:test"
-import { expect, it } from "vitest"
+import { beforeAll, expect, it } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
@@ -13,11 +13,14 @@ import { parseWorkspaceProjectSetupReport, workspaceProjectSetupApprovalSHA256, 
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import type { WorkspaceReview } from "../src/workspace-review"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const collector = "22222222-2222-4222-8222-222222222222"
-const apiToken = "project-work-api-token-fixture"
+let apiToken = ""
+beforeAll(async () => { apiToken = await defaultTenantKey(env) })
 const hostToken = "project-work-host-token-fixture-123456"
-const config = { CHECK_COLLECTOR_ID: collector, CHECK_COLLECTOR_TOKEN: hostToken, CHECK_RUNNER_PLATFORM: "linux/amd64", OPERATOR_TOKEN: apiToken }
+const operatorToken = "project-work-operator-token-fixture"
+const config = { CHECK_COLLECTOR_ID: collector, CHECK_COLLECTOR_TOKEN: hostToken, CHECK_RUNNER_PLATFORM: "linux/amd64", OPERATOR_TOKEN: operatorToken }
 const manifest = '{"name":"work-setup","dependencies":{"example":"1.2.3"}}\n'
 const lockfile = '{"lockfileVersion":2,"configVersion":1,"workspaces":{"":{"name":"work-setup","dependencies":{"example":"1.2.3"}}},"packages":{"example":["example@1.2.3","",{},"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]}}\n'
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
@@ -97,14 +100,14 @@ async function exportWork(key: string, f: Awaited<ReturnType<typeof fixture>>) {
     imageID: f.approval.profile.checker.imageID, timeoutMs: 120_000 }
   expect((await api(key, "checks", raw)).status).toBe(409)
   expect((await api(key, "checks/project-setup/", body, "retired-mcp-token")).status).toBe(401)
-  expect((await api(key, "checks/project-setup", { ...body, approvalSHA256: "d".repeat(64) })).status).toBe(409)
+  expect((await api(key, "checks/project-setup", { ...body, approvalSHA256: "d".repeat(64) }, operatorToken)).status).toBe(409)
   expect(f.runtimeCalls).toEqual([])
-  const response = await api(key, "checks/project-setup", body)
+  const response = await api(key, "checks/project-setup", body, operatorToken)
   const exported = await response.json() as { workspaceCheck: unknown }
   expect(response.status, JSON.stringify(exported)).toBe(201)
   const intent = parseWorkspaceCheckIntent(exported.workspaceCheck)
   expect(intent).toMatchObject(raw)
-  expect((await api(key, "checks/project-setup", body)).status).toBe(200)
+  expect((await api(key, "checks/project-setup", body, operatorToken)).status).toBe(200)
   const source = await api(key, `checks/${requestID}/source`)
   expect((await verifyWorkspaceCheckSnapshot(await source.json())).snapshotSHA256).toBe(f.snapshot.snapshotSHA256)
   expect(await (await api(key, `checks/${requestID}/freshness`)).json()).toMatchObject({ status: "current", observedTreeOID: f.snapshot.tree })
@@ -112,7 +115,7 @@ async function exportWork(key: string, f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 it("retains one exact host-reported project setup from a Work export, separate from ordinary checks", async () => {
-  const key = `project-setup:${crypto.randomUUID()}`, f = await fixture(key), intent = await exportWork(key, f)
+  const key = defaultConversationKey(`project-setup:${crypto.randomUUID()}`), f = await fixture(key), intent = await exportWork(key, f)
   const report = reportFor(intent, f.approval)
   expect((await postReport(key, f.approval, { profile: f.approval.profile, outcome: "passed" })).status).toBe(400)
   expect((await postReport(key, f.approval, report, apiToken)).status).toBe(401)
@@ -149,20 +152,20 @@ it("retains one exact host-reported project setup from a Work export, separate f
 })
 
 it("refuses to export when the verified root blob bytes differ from their approved digest", async () => {
-  const key = `project-setup-wrong-input:${crypto.randomUUID()}`, f = await fixture(key)
+  const key = defaultConversationKey(`project-setup-wrong-input:${crypto.randomUUID()}`), f = await fixture(key)
   const approval = { ...f.approval, profile: { ...f.approval.profile, source: { ...f.approval.profile.source, lockfileSHA256: "f".repeat(64) } } }
   await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
     Object.assign(Reflect.get(instance, "env"), { CHECK_PROJECT_SETUP_APPROVAL: JSON.stringify(approval) })
   })
   const requestID = crypto.randomUUID()
-  const response = await api(key, "checks/project-setup", { requestID, expectedBindingID: f.binding.bindingID, approvalSHA256: workspaceProjectSetupApprovalSHA256(approval) })
+  const response = await api(key, "checks/project-setup", { requestID, expectedBindingID: f.binding.bindingID, approvalSHA256: workspaceProjectSetupApprovalSHA256(approval) }, operatorToken)
   expect(response.status).toBe(503)
   expect((await api(key, `checks/${requestID}/source`)).status).toBe(409)
   expect(await (await api(key, "review")).json()).toMatchObject({ checks: [] })
 })
 
 it("refuses a report from a recorded-base intent even when base and working head coincide", async () => {
-  const key = `project-setup-base-intent:${crypto.randomUUID()}`, f = await fixture(key, true)
+  const key = defaultConversationKey(`project-setup-base-intent:${crypto.randomUUID()}`), f = await fixture(key, true)
   const intent = await exportWork(key, f), report = reportFor(intent, f.approval)
   expect(intent.binding.baseCommit).toBe(intent.commitOID)
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {

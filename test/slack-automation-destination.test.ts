@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
-const apiToken = "test-token"
+let apiToken = ""
+beforeEach(async () => { apiToken = await defaultTenantKey(env) })
 const botToken = env.SLACK_BOT_TOKEN
 const botUserID = "UBOT"
 const configuredThread = {
@@ -138,7 +140,7 @@ afterEach(() => vi.restoreAllMocks())
 
 describe("Work Slack automation destination verification", () => {
   it("returns only the configured thread and changes no Work state, alarm, or run", async () => {
-    const key = "automation:slack-destination-exact"
+    const key = defaultConversationKey("automation:slack-destination-exact")
     const { input } = await configure(key)
     const slack = mockSlack()
     const destination = { workspaceHost: configuredThread.workspaceHost, channelID: configuredThread.channelID,
@@ -157,8 +159,8 @@ describe("Work Slack automation destination verification", () => {
   })
 
   it("rejects unauthorized, unconfigured, and stale Work requests before reading Slack", async () => {
-    const key = "automation:slack-destination-fenced"
-    const otherKey = "automation:slack-destination-other"
+    const key = defaultConversationKey("automation:slack-destination-fenced")
+    const otherKey = defaultConversationKey("automation:slack-destination-other")
     const { input, registry } = await configure(key)
     await installRegistry(otherKey, registry)
     const slack = mockSlack()
@@ -185,7 +187,7 @@ describe("Work Slack automation destination verification", () => {
   })
 
   it("honors the configured server team and channel allowlists before reading Slack", async () => {
-    const key = "automation:slack-destination-server-scope"
+    const key = defaultConversationKey("automation:slack-destination-server-scope")
     const { input } = await configure(key)
     const slack = mockSlack()
     const previous = await restrictSlack(key, "TOTHERTEAM", configuredThread.channelID)
@@ -202,7 +204,7 @@ describe("Work Slack automation destination verification", () => {
   })
 
   it.each(providerFailures)("fails closed for $label without leaking provider data", async ({ identity, permalink, redirect, calls }) => {
-    const key = `automation:slack-destination-${crypto.randomUUID()}`
+    const key = defaultConversationKey(`automation:slack-destination-${crypto.randomUUID()}`)
     const { input } = await configure(key)
     const slack = mockSlack({ identity, permalink, redirect })
 
@@ -213,7 +215,7 @@ describe("Work Slack automation destination verification", () => {
   })
 
   it.each([true, false])("rejects a stale request during lookup, provider success: %s", async (ok) => {
-    const key = `automation:slack-destination-concurrent-${ok}`
+    const key = defaultConversationKey(`automation:slack-destination-concurrent-${ok}`)
     const { input } = await configure(key)
     const reachedPermalink = vi.fn()
     let release = () => {}

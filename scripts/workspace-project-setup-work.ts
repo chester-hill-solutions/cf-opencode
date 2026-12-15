@@ -30,7 +30,7 @@ Run and report are explicit. Reporting reuses existing private evidence and neve
 
 interface CLIResult { exitCode: number; stdout: string; stderr: string }
 export interface WorkCLIOptions {
-  apiToken?: string; collectorToken?: string; collectorID?: string; fetcher?: WorkspaceFetcher; docker?: DockerRunner; timeoutMs?: number
+  apiToken?: string; operatorToken?: string; collectorToken?: string; collectorID?: string; fetcher?: WorkspaceFetcher; docker?: DockerRunner; timeoutMs?: number
 }
 const failure = (message = FAILURE): CLIResult => ({ exitCode: 1, stdout: "", stderr: message })
 function record(value: unknown): Record<string, unknown> {
@@ -215,32 +215,36 @@ function makeReceipt(input: {
 
 async function runWithApproval(options: RunWorkArgs, cli: WorkCLIOptions): Promise<CLIResult> {
   let target: WorkspaceAPITarget
+  let intentApi: ReturnType<typeof apiFor>
   let approval: WorkspaceProjectSetupApproval
   try {
     target = workspaceAPITarget(options.origin, options.conversation, cli.apiToken ?? process.env.ABOITEAU_API_KEY)
+    const operatorTarget = workspaceAPITarget(options.origin, options.conversation, cli.operatorToken ?? process.env.OPERATOR_TOKEN)
+    intentApi = apiFor(operatorTarget, cli)
     approval = await readApproval(options.profile)
     if (approval.profile.source.commit.length !== approval.inputs.manifestOID.length || !/^[0-9a-f-]{36}$/.test(options.bindingID)) throw new Error("Invalid approval")
-  } catch { return failure("Use a valid API token, bound workspace, approval, cache and new private output directory.") }
+  } catch { return failure("Use a valid tenant API token, operator token, bound workspace, approval, cache and new private output directory.") }
   try {
     await mkdir(options.out, { mode: 0o700 })
-    return await runWithProjectCache(options, cli, target, approval)
+    return await runWithProjectCache({ options, cli, target, intentApi, approval })
   }
   catch { return failure() }
 }
 
-async function runWithProjectCache(options: RunWorkArgs, cli: WorkCLIOptions, target: WorkspaceAPITarget, approval: WorkspaceProjectSetupApproval): Promise<CLIResult> {
-  return withProjectSetupCache(options.cache, approval.profile.cache, cacheHandle => executeWorkSetup({ options, cli, target, approval, cacheHandle }))
+async function runWithProjectCache(input: { options: RunWorkArgs; cli: WorkCLIOptions; target: WorkspaceAPITarget; intentApi: ReturnType<typeof apiFor>; approval: WorkspaceProjectSetupApproval }): Promise<CLIResult> {
+  const { options, cli, target, intentApi, approval } = input
+  return withProjectSetupCache(options.cache, approval.profile.cache, cacheHandle => executeWorkSetup({ options, cli, target, intentApi, approval, cacheHandle }))
 }
 
-async function executeWorkSetup(input: { options: RunWorkArgs; cli: WorkCLIOptions; target: WorkspaceAPITarget; approval: WorkspaceProjectSetupApproval; cacheHandle: FileHandle }): Promise<CLIResult> {
-  const { options, cli, target, approval, cacheHandle } = input
+async function executeWorkSetup(input: { options: RunWorkArgs; cli: WorkCLIOptions; target: WorkspaceAPITarget; intentApi: ReturnType<typeof apiFor>; approval: WorkspaceProjectSetupApproval; cacheHandle: FileHandle }): Promise<CLIResult> {
+  const { options, cli, target, intentApi, approval, cacheHandle } = input
   const api = apiFor(target, cli), directory = options.out
   const binding = await loadRequestedBinding(api, options.bindingID, approval)
   const requestID = crypto.randomUUID(), approvalSHA256 = workspaceProjectSetupApprovalSHA256(approval), startedAt = Date.now()
   const request = requestFor(approval, binding.bindingID, requestID)
   await writePrivate(directory + "/approval.json", approval)
   await writePrivate(directory + "/request.json", { request, approvalSHA256, binding })
-  const { snapshot, checked } = await requestAndVerifySnapshot(api, request, binding, approval)
+  const { snapshot, checked } = await requestAndVerifySnapshot({ api, intentApi, request, binding, approval })
   await writePrivate(join(directory, "snapshot.json"), JSON.parse(snapshot.canonicalJSON))
   const run = await runSetupWhenCurrent({ api, request, snapshot, approval, checked, cacheHandle, docker: cli.docker ?? runDocker, directory })
   const receipt = makeReceipt({ requestID, approvalSHA256, binding, snapshot, before: run.before, after: run.after, startedAt, evidence: run.evidence, inventory: run.inventory })
@@ -256,10 +260,11 @@ async function loadRequestedBinding(api: ReturnType<typeof apiFor>, bindingID: s
   return binding
 }
 
-async function requestAndVerifySnapshot(api: ReturnType<typeof apiFor>, request: WorkspaceCheckRequest,
-  binding: WorkspaceRepositoryReceipt, approval: WorkspaceProjectSetupApproval) {
+async function requestAndVerifySnapshot(input: { api: ReturnType<typeof apiFor>; intentApi: ReturnType<typeof apiFor>; request: WorkspaceCheckRequest;
+  binding: WorkspaceRepositoryReceipt; approval: WorkspaceProjectSetupApproval }) {
+  const { api, intentApi, request, binding, approval } = input
   const approvalSHA256 = workspaceProjectSetupApprovalSHA256(approval)
-  const response = await api(WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT, { method: "POST",
+  const response = await intentApi(WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT, { method: "POST",
     body: { requestID: request.requestID, expectedBindingID: binding.bindingID, approvalSHA256 }, timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS })
   if (response.status !== 200 && response.status !== 201) throw new Error("Intent unavailable")
   const intent = parseIntent(response.value, request, binding)

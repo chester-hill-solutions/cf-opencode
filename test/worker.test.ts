@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
-import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const BASE = "https://harness.test"
 const API = { authorization: "Bearer test-token" }
+const TENANT = { authorization: "" }
+
+beforeAll(async () => { TENANT.authorization = (await defaultTenantAuth(env)).authorization })
 
 async function sign(secret: string, timestamp: string, body: string): Promise<string> {
   const encoder = new TextEncoder()
@@ -42,8 +45,8 @@ describe("worker surface", () => {
     expect(res.status).toBe(401)
   })
 
-  it("returns conversation state with a token", async () => {
-    const res = await SELF.fetch(`${BASE}/api/conversations/demo`, { headers: API })
+  it("returns conversation state with a tenant token", async () => {
+    const res = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(defaultConversationKey("demo"))}`, { headers: TENANT })
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({ seen: [], pending: {} })
   })
@@ -91,7 +94,7 @@ describe("worker surface", () => {
   })
 
   it("rejects invalid conversation keys", async () => {
-    const res = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent("bad key!")}`, { headers: API })
+    const res = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent("bad key!")}`, { headers: TENANT })
     expect(res.status).toBe(400)
   })
 
@@ -128,7 +131,7 @@ describe("worker surface", () => {
   })
 
   it("forwards the public SSE cursor, resets expired cursors, and exposes legacy state inspection", async () => {
-    const key = "public-events-replay"
+    const key = defaultConversationKey("public-events-replay")
     const stub = env.CONVERSATION.getByName(key)
     const completed = newTurn({ delivery: "queue", digest: "reply-cursor", state: "running" })
     await runInDurableObject(stub, async (_instance, state) => {
@@ -150,8 +153,8 @@ describe("worker surface", () => {
     })
 
     async function readStream(headers: Record<string, string> = {}): Promise<string> {
-      const response = await SELF.fetch(`${BASE}/api/conversations/${key}/events`, {
-        headers: { ...API, ...headers },
+      const response = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(key)}/events`, {
+        headers: { ...TENANT, ...headers },
       })
       expect(response.status).toBe(200)
       expect(response.headers.get("content-type")).toContain("text/event-stream")
@@ -186,18 +189,18 @@ describe("worker surface", () => {
     expect(expired.indexOf("event: reset")).toBeLessThan(expired.indexOf("id: 7\n"))
     expect(expired).toContain(": connected\n\n")
 
-    const replyResponse = await SELF.fetch(`${BASE}/api/conversations/${key}/turns/${completed.id}/reply`, { headers: API })
+    const replyResponse = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(key)}/turns/${completed.id}/reply`, { headers: TENANT })
     expect(replyResponse.status).toBe(200)
     expect(replyResponse.headers.get("x-aboiteau-reply-cursor")).toBe("9")
     expect(await replyResponse.json()).toEqual({ available: true, reply: "final reply", replay: "retained" })
 
-    const stateResponse = await SELF.fetch(`${BASE}/api/conversations/${key}`, { headers: API })
+    const stateResponse = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(key)}`, { headers: TENANT })
     expect(stateResponse.status).toBe(200)
     expect(await stateResponse.json()).toMatchObject({ sessionID: "ses_current", phase: "idle" })
   })
 
   it("evicts beyond the 200-event retention window while keeping the exact-turn reply and global cursor", async () => {
-    const key = "public-events-retention-eviction"
+    const key = defaultConversationKey("public-events-retention-eviction")
     const stub = env.CONVERSATION.getByName(key)
     const completed = newTurn({ delivery: "queue", digest: "reply-retention", state: "running" })
     await runInDurableObject(stub, async (_instance, state) => {
@@ -216,8 +219,8 @@ describe("worker surface", () => {
       }
     })
 
-    const turnURL = `${BASE}/api/conversations/${key}/turns/${completed.id}`
-    const beforeEviction = await SELF.fetch(`${turnURL}/reply`, { headers: API })
+    const turnURL = `${BASE}/api/conversations/${encodeURIComponent(key)}/turns/${completed.id}`
+    const beforeEviction = await SELF.fetch(`${turnURL}/reply`, { headers: TENANT })
     expect(beforeEviction.headers.get("x-aboiteau-reply-cursor")).toBe("202")
     expect(await beforeEviction.json()).toEqual({ available: true, reply: "newest reply snapshot", replay: "retained" })
     await runInDurableObject(stub, async (_instance, state) => {
@@ -226,8 +229,8 @@ describe("worker surface", () => {
       await store.appendEvent({ type: "assistant", text: "unrelated 200", turnID: "turn_other" })
     })
 
-    const response = await SELF.fetch(`${BASE}/api/conversations/${key}/events`, {
-      headers: { ...API, "last-event-id": "1" },
+    const response = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(key)}/events`, {
+      headers: { ...TENANT, "last-event-id": "1" },
     })
     expect(response.status).toBe(200)
     if (!response.body) throw new Error("event stream has no body")
@@ -250,19 +253,19 @@ describe("worker surface", () => {
     expect(stream).not.toContain("newest reply snapshot")
     expect(stream).not.toContain("legacy assistant without turnID")
 
-    const replyResponse = await SELF.fetch(`${turnURL}/reply`, { headers: API })
+    const replyResponse = await SELF.fetch(`${turnURL}/reply`, { headers: TENANT })
     expect(replyResponse.status).toBe(200)
     expect(replyResponse.headers.get("x-aboiteau-reply-cursor")).toBe("204")
     expect(await replyResponse.json()).toEqual({ available: true, reply: "newest reply snapshot", replay: "retained" })
 
-    const turnResponse = await SELF.fetch(turnURL, { headers: API })
+    const turnResponse = await SELF.fetch(turnURL, { headers: TENANT })
     expect(turnResponse.status).toBe(200)
     expect(await turnResponse.json()).toMatchObject({
       turn: { id: completed.id, state: "completed", output: { available: true, replay: "retained" } },
     })
 
-    const currentStream = await SELF.fetch(`${BASE}/api/conversations/${key}/events`, {
-      headers: { ...API, "last-event-id": "203" },
+    const currentStream = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(key)}/events`, {
+      headers: { ...TENANT, "last-event-id": "203" },
     })
     expect(currentStream.status).toBe(200)
     if (!currentStream.body) throw new Error("event stream has no body")
@@ -299,15 +302,15 @@ describe("worker surface", () => {
   })
 
   it("returns 400 for a malformed conversation key instead of throwing", async () => {
-    const res = await SELF.fetch(`${BASE}/api/conversations/%E0%A4%A`, { headers: API })
+    const res = await SELF.fetch(`${BASE}/api/conversations/%E0%A4%A`, { headers: TENANT })
     expect(res.status).toBe(400)
     expect(await res.json()).toMatchObject({ error: "invalid conversation key" })
   })
 
   it("returns 400 for a malformed permission id instead of throwing", async () => {
-    const res = await SELF.fetch(`${BASE}/api/conversations/demo/permissions/%E0%A4%A`, {
+    const res = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(defaultConversationKey("demo"))}/permissions/%E0%A4%A`, {
       method: "POST",
-      headers: { ...API, "content-type": "application/json" },
+      headers: { ...TENANT, "content-type": "application/json" },
       body: JSON.stringify({ decision: "once" }),
     })
     expect(res.status).toBe(400)
@@ -315,9 +318,9 @@ describe("worker surface", () => {
   })
 
   it("rejects a non-string message body", async () => {
-    const res = await SELF.fetch(`${BASE}/api/conversations/demo/messages`, {
+    const res = await SELF.fetch(`${BASE}/api/conversations/${encodeURIComponent(defaultConversationKey("demo"))}/messages`, {
       method: "POST",
-      headers: { ...API, "content-type": "application/json" },
+      headers: { ...TENANT, "content-type": "application/json" },
       body: JSON.stringify({ text: 123 }),
     })
     expect(res.status).toBe(400)
@@ -325,14 +328,14 @@ describe("worker surface", () => {
   })
 
   it("accepts native write grant syntax only after API authentication and path validation", async () => {
-    const url = `${BASE}/api/conversations/native-write-grant-parse/messages`
+    const url = `${BASE}/api/conversations/${encodeURIComponent(defaultConversationKey("native-write-grant-parse"))}/messages`
     const body = { text: "run the granted writer", idempotencyKey: "native-write:parse:1",
       nativeCheckGrant: { scope: "workspace-write-v1", paths: [".git/config"] } }
     const unauthorized = await SELF.fetch(url, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     })
     const forbiddenPath = await SELF.fetch(url, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify(body),
     })
     expect(unauthorized.status).toBe(401)
     expect(forbiddenPath.status).toBe(400)
@@ -340,30 +343,31 @@ describe("worker surface", () => {
   })
 
   it("rejects consumed invalid JSON before recording conversations or changing settings", async () => {
-    const key = `invalid-json-${crypto.randomUUID()}`
-    const malformed = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: "{",
+    const key = defaultConversationKey(`invalid-json-${crypto.randomUUID()}`)
+    const conversationPath = `${BASE}/api/conversations/${encodeURIComponent(key)}`
+    const malformed = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: "{",
     })
-    const nullBody = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: "null",
+    const nullBody = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: "null",
     })
-    const arrayBody = await SELF.fetch(`${BASE}/api/conversations/${key}/permissions/req-1`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: "[]",
+    const arrayBody = await SELF.fetch(`${conversationPath}/permissions/req-1`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: "[]",
     })
-    const badField = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify({ text: "hi", user: 7 }),
+    const badField = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify({ text: "hi", user: 7 }),
     })
-    const badIdempotencyKey = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify({ text: "hi", idempotencyKey: "bad key" }),
+    const badIdempotencyKey = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify({ text: "hi", idempotencyKey: "bad key" }),
     })
-    const numberText = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify({ text: 123 }),
+    const numberText = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify({ text: 123 }),
     })
-    const blankText = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify({ text: "  " }),
+    const blankText = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify({ text: "  " }),
     })
-    const missingText = await SELF.fetch(`${BASE}/api/conversations/${key}/messages`, {
-      method: "POST", headers: { ...API, "content-type": "application/json" }, body: JSON.stringify({}),
+    const missingText = await SELF.fetch(`${conversationPath}/messages`, {
+      method: "POST", headers: { ...TENANT, "content-type": "application/json" }, body: JSON.stringify({}),
     })
     expect([malformed.status, nullBody.status, arrayBody.status, badField.status, badIdempotencyKey.status, numberText.status, blankText.status, missingText.status]).toEqual([400, 400, 400, 400, 400, 400, 400, 400])
     expect(await numberText.json()).toMatchObject({ error: "empty message" })

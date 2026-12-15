@@ -6,6 +6,7 @@ import { ConversationStore } from "../src/state"
 import { keyFingerprint } from "../src/turn-receipts"
 import { newTurn, publicTurn, TURN_RETENTION_COUNT } from "../src/turns"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 type Control = "steer" | "interrupt"
 type Receipt = { status: string; generation: string; target: { turnID?: string }; queue?: { id: string } }
@@ -147,8 +148,9 @@ async function pruneDetails(store: ConversationStore, turnID: string, state: "co
 it.each(commands)("replays an acknowledged %s against the original target after pruning and restart", async delivery => {
   const start = Date.now()
   const clock = vi.spyOn(Date, "now").mockReturnValue(start)
-  const conversation = "control-" + crypto.randomUUID()
+  const conversation = defaultConversationKey("control-" + crypto.randomUUID())
   const object = () => env.CONVERSATION.getByName(conversation)
+  const auth = await defaultTenantAuth(env)
   const input = request(delivery)
   try {
     const original = await runInDurableObject(object(), async (instance, { storage }) => {
@@ -183,8 +185,8 @@ it.each(commands)("replays an acknowledged %s against the original target after 
     await expect(runInDurableObject(object(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
     clock.mockReturnValue(start + week - 1)
     for (const suffix of ["/replay", ""]) {
-      const response = await SELF.fetch("https://harness.test/api/conversations/" + conversation + "/messages" + suffix, {
-        method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      const response = await SELF.fetch("https://harness.test/api/conversations/" + encodeURIComponent(conversation) + "/messages" + suffix, {
+        method: "POST", headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify(input),
       })
       expect(response.status).toBe(200)

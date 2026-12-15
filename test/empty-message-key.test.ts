@@ -1,14 +1,18 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { expect, it, vi } from "vitest"
+import { beforeAll, expect, it, vi } from "vitest"
 import { messageRoute } from "../src/index-messages"
 import { ConversationStore } from "../src/state"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const text = "synthetic follow-up"
 const longest = "Drift:_-" + "A".repeat(120)
 const invalid = { error: "invalid idempotencyKey" }
 
-function request(client: number, body: object, replay = false, token = "test-token") {
-  const url = "https://harness.test/api/conversations/message-key-" + client + "/messages"
+let tenantToken = ""
+beforeAll(async () => { tenantToken = await defaultTenantKey(env) })
+
+function request(client: number, body: object, replay = false, token = tenantToken) {
+  const url = "https://harness.test/api/conversations/" + encodeURIComponent(defaultConversationKey("message-key-" + client)) + "/messages"
   return new Request(url + (replay ? "/replay" : ""), {
     method: "POST", body: JSON.stringify(body),
     headers: { authorization: "Bearer " + token, "content-type": "application/json", "cf-connecting-ip": "192.0.2." + client },
@@ -46,7 +50,7 @@ it("forwards boundary keys unchanged and leaves omitted keys absent", async () =
 })
 
 async function fixture(client: number) {
-  const stub = env.CONVERSATION.getByName("message-key-" + client)
+  const stub = env.CONVERSATION.getByName(defaultConversationKey("message-key-" + client))
   const controls: string[] = []
   await runInDurableObject(stub, async (instance, { storage }) => {
     await new ConversationStore(storage).patch({ phase: "running", sessionID: "ses_existing",

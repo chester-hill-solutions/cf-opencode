@@ -14,6 +14,7 @@ import { mockWorkspacePublication } from "./helpers/workspace-publication"
 import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, sourceRestoreFailureDetail, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 const PATH = "/workspace/repository"
@@ -143,13 +144,14 @@ async function seedBoundArchives(instance: Conversation, state: DurableObjectSta
 }
 
 beforeEach(async () => {
+  API.authorization = (await defaultTenantAuth(env)).authorization
   await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
   await settings({ workspaceRepo: "https://github.com/example/default", workspaceBranch: "default-base", streaming: false, dailyBudgetUSD: 0, maxContainers: 10 })
 })
 
 describe("opt-in workspace repository API", () => {
   it("authenticates, validates methods/keys and keeps GET/PUT intent-only without registry/startup/accounting", async () => {
-    const key = "repository-public"
+    const key = defaultConversationKey("repository-public")
     const url = `https://harness.test/api/conversations/${key}${PATH}`
     const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
     expect((await SELF.fetch(url)).status).toBe(401)

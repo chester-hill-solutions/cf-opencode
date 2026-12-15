@@ -14,6 +14,8 @@ import {
 } from "../../src/api-keys"
 import { sha256Hex } from "../../src/control-auth"
 import type { Env } from "../../src/env"
+import { conversationKey } from "../../src/tenancy"
+import { DEFAULT_AGENT } from "../../src/vault"
 import { applyMigration } from "./tenancy-schema"
 
 const applied = new WeakSet<object>()
@@ -71,4 +73,27 @@ export function tenantKeyScope(tenantID: string, agentID: string | null = null):
   return agentID
     ? { kind: "agent", tenantID, agentID, slackTeamID: null, channelID: null }
     : { kind: "tenant", tenantID, agentID: null, slackTeamID: null, channelID: null }
+}
+
+/** Issue a key for the seeded default tenant/agent used by legacy Worker fixtures. */
+export async function defaultTenantKey(
+  env: Pick<Env, "TENANCY">,
+  capabilities: readonly ApiKeyCapability[] = API_KEY_CAPABILITIES,
+  name = "default tenant fixture key",
+): Promise<string> {
+  return issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), capabilities, name)
+}
+
+/** Ready-to-spread bearer header for the seeded default tenant/agent. */
+export async function defaultTenantAuth(
+  env: Pick<Env, "TENANCY">,
+  capabilities: readonly ApiKeyCapability[] = API_KEY_CAPABILITIES,
+  name = "default tenant fixture key",
+): Promise<{ authorization: string }> {
+  return { authorization: "Bearer " + await defaultTenantKey(env, capabilities, name) }
+}
+
+/** Tenant-namespaced conversation key for the seeded default tenant/agent. */
+export function defaultConversationKey(suffix: string): string {
+  return conversationKey(DEFAULT_AGENT, suffix)
 }

@@ -1,6 +1,7 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const repository = "https://github.com/example/review-fixture"
@@ -13,15 +14,18 @@ const response = {
   title: "PR text stays on GitHub",
 }
 
-function preview(key: string, body: unknown, bearer = "test-token") {
-  return SELF.fetch(`${origin}/api/conversations/${key}/workspace/automation/github/preview`, {
+let tenantKey = ""
+beforeEach(async () => { tenantKey = await defaultTenantKey(env) })
+
+function preview(key: string, body: unknown, bearer = tenantKey) {
+  return SELF.fetch(`${origin}/api/conversations/${encodeURIComponent(key)}/workspace/automation/github/preview`, {
     method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" }, body: JSON.stringify(body),
   })
 }
 
 async function selectRepository(key: string) {
-  const result = await SELF.fetch(`${origin}/api/conversations/${key}/workspace/repository`, {
-    method: "PUT", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+  const result = await SELF.fetch(`${origin}/api/conversations/${encodeURIComponent(key)}/workspace/repository`, {
+    method: "PUT", headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
     body: JSON.stringify({ repository, baseBranch: "main", workingBranch: "review/preview" }),
   })
   expect(result.status).toBe(201)
@@ -30,7 +34,7 @@ async function selectRepository(key: string) {
 afterEach(() => vi.restoreAllMocks())
 
 it("previews the bound PR head and matching filters without arming a wake or creating a turn", async () => {
-  const key = "github-review:preview"
+  const key = defaultConversationKey("github-review:preview")
   await selectRepository(key)
   const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
     expect(String(url)).toBe("https://api.github.com/repos/example/review-fixture/pulls/57")
@@ -54,7 +58,7 @@ it("previews the bound PR head and matching filters without arming a wake or cre
 })
 
 it("requires owner authorization and a selected repository before contacting GitHub", async () => {
-  const key = "github-review:unbound"
+  const key = defaultConversationKey("github-review:unbound")
   const upstream = vi.spyOn(globalThis, "fetch")
   expect((await preview(key, draft, "wrong-token")).status).toBe(401)
   expect((await preview(key, { ...draft, repository: "other/repo" })).status).toBe(400)
@@ -63,7 +67,7 @@ it("requires owner authorization and a selected repository before contacting Git
 })
 
 it("returns a generic unavailable result for private or unavailable GitHub resources", async () => {
-  const key = "github-review:unavailable"
+  const key = defaultConversationKey("github-review:unavailable")
   await selectRepository(key)
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: "upstream details" }, { status: 404 }))
   const result = await preview(key, draft)

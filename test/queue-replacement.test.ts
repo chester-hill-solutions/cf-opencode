@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest"
 import type { ConversationAdmissions, ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationStore } from "../src/state"
 import { newTurn, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 type Accepted = { queue: { id: string }; turn: { id: string } }
 const original = { text: "B", idempotencyKey: "request-B" }
@@ -10,7 +11,8 @@ const replace = { ...original, replaceQueue: true }
 const week = 7 * 86_400_000
 
 async function fixture(client: number) {
-  const name = "queue-replacement-" + client
+  const name = defaultConversationKey("queue-replacement-" + client)
+  const auth = await defaultTenantAuth(env)
   const stub = () => env.CONVERSATION.getByName(name)
   const effects = { runtime: 0, wakes: 0 }
   const hold = { reservationID: "running-hold", date: "2026-12-14", dispatched: true }
@@ -25,8 +27,8 @@ async function fixture(client: number) {
     }
   })
   function request(body: object, replay = false) {
-    return SELF.fetch("https://harness.test/api/conversations/" + name + "/messages" + (replay ? "/replay" : ""), {
-      method: "POST", body: JSON.stringify(body), headers: { authorization: "Bearer test-token",
+    return SELF.fetch("https://harness.test/api/conversations/" + encodeURIComponent(name) + "/messages" + (replay ? "/replay" : ""), {
+      method: "POST", body: JSON.stringify(body), headers: { ...auth,
         "content-type": "application/json", "cf-connecting-ip": "192.0.2." + client },
     })
   }

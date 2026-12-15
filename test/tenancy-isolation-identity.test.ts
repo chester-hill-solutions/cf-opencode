@@ -105,6 +105,8 @@ describe("R1-9 identity and resolver matrix", () => {
     await expectDenied(calls, path, bearer(expired), { status: 401, code: "expired" })
 
     await expectDenied(calls, path, bearer("test-token"), { status: 403, code: "operator_token_not_allowed" })
+    await expectDenied(calls, conversationPath("CISOA1:legacy"), bearer("test-token"), { status: 403, code: "operator_token_not_allowed" })
+    await expectDenied(calls, conversationPath("CISOA1:legacy", "messages"), bearer("test-token", "POST", { text: "hi" }), { status: 403, code: "operator_token_not_allowed" })
     await expectDenied(calls, path, bearer("legacy-api-token"), {
       status: 401, code: "invalid_api_key",
     }, { OPERATOR_TOKEN: undefined, API_TOKEN: "legacy-api-token" } as unknown as Partial<Env>)

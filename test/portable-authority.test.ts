@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, expect, it, vi } from "vitest"
 import { inspectRetained } from "../bench/hybrid/authority/reader"
 import type { Conversation } from "../src/conversation"
 import type { ControlReceipt } from "../src/conversation/control-receipts"
 import { ConversationStore } from "../src/state"
 import { newTurn, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
-const conversation = "causal-work"
+const conversation = defaultConversationKey("causal-work")
+let authHeader = ""
+beforeAll(async () => { authHeader = (await defaultTenantAuth(env)).authorization })
 const first = { text: "synthetic request", delivery: "queue", idempotencyKey: "initial" }
 const later = { text: "synthetic guidance", delivery: "steer", idempotencyKey: "revision" }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -17,9 +20,9 @@ const submitKey = "submissionReceipt:" + hash(first.idempotencyKey)
 const object = () => env.CONVERSATION.getByName(conversation)
 
 function send(body: typeof first, replay = false, authorized = true) {
-  return SELF.fetch("https://harness.test/api/conversations/" + conversation + "/messages" + (replay ? "/replay" : ""), {
+  return SELF.fetch("https://harness.test/api/conversations/" + encodeURIComponent(conversation) + "/messages" + (replay ? "/replay" : ""), {
     method: "POST", body: JSON.stringify(body),
-    headers: { "content-type": "application/json", ...(authorized ? { authorization: "Bearer " + env.OPERATOR_TOKEN } : {}) },
+    headers: { "content-type": "application/json", ...(authorized ? { authorization: authHeader } : {}) },
   })
 }
 

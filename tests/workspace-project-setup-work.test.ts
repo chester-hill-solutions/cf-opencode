@@ -17,7 +17,7 @@ import { checkBinding } from "./fixtures/workspace-check"
 import type { DockerRunner } from "../scripts/workspace-check-docker"
 
 const roots: string[] = []
-const apiToken = "work-fixture-api-token", collectorToken = "work-fixture-collector-token", collectorID = "33333333-3333-4333-8333-333333333333"
+const apiToken = "work-fixture-api-token", operatorToken = "work-fixture-operator-token", collectorToken = "work-fixture-collector-token", collectorID = "33333333-3333-4333-8333-333333333333"
 const cacheBytes = Buffer.from("sealed-cache-fixture")
 const imageID = "sha256:" + "c".repeat(64)
 const manifest = JSON.stringify({ name: "setup-work-fixture", dependencies: { alpha: "1.0.0" } })
@@ -52,8 +52,12 @@ function apiHarness(input: Awaited<ReturnType<typeof fixture>>, opts: { stale?: 
   const fetcher = async (request: Request) => {
     const path = new URL(request.url).pathname
     calls.push(`${request.method} ${path}`)
-    if (path.endsWith("/repository")) return Response.json({ workspaceRepository: input.snapshot.workspaceRepository })
+    if (path.endsWith("/repository")) {
+      expect(request.headers.get("authorization")).toBe(`Bearer ${apiToken}`)
+      return Response.json({ workspaceRepository: input.snapshot.workspaceRepository })
+    }
     if (path.endsWith("/" + WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT)) {
+      expect(request.headers.get("authorization")).toBe(`Bearer ${operatorToken}`)
       const body = await request.json() as Record<string, unknown>
       const requestID = String(body.requestID); requestIDs.push(requestID)
       expect(body).toEqual({ requestID, expectedBindingID: input.snapshot.workspaceRepository.bindingID,
@@ -66,11 +70,17 @@ function apiHarness(input: Awaited<ReturnType<typeof fixture>>, opts: { stale?: 
       return Response.json({ workspaceCheck: intent }, { status: 201 })
     }
     const requestID = requestIDs[0]
-    if (path.endsWith(`/checks/${requestID}/source`)) return Response.json(JSON.parse(input.snapshot.canonicalJSON))
-    if (path.endsWith(`/checks/${requestID}/freshness`)) return Response.json({ requestID, expectedBindingID: input.snapshot.workspaceRepository.bindingID,
+    if (path.endsWith(`/checks/${requestID}/source`)) {
+      expect(request.headers.get("authorization")).toBe(`Bearer ${apiToken}`)
+      return Response.json(JSON.parse(input.snapshot.canonicalJSON))
+    }
+    if (path.endsWith(`/checks/${requestID}/freshness`)) {
+      expect(request.headers.get("authorization")).toBe(`Bearer ${apiToken}`)
+      return Response.json({ requestID, expectedBindingID: input.snapshot.workspaceRepository.bindingID,
       commitOID: input.snapshot.commit, observedCommitOID: input.snapshot.commit, observedTreeOID: input.snapshot.tree,
       status: opts.stale ? "stale" : "current", mode: "committed_only", checksNotRun: true, worktreeChanges: "unverified",
       ...(opts.baseFreshness ? { target: "bound_base" } : {}) })
+    }
     if (path.endsWith("/" + WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT)) {
       expect(request.headers.get("authorization")).toBe(`Bearer ${collectorToken}`)
       const report = parseWorkspaceProjectSetupReport(await request.json())
@@ -127,21 +137,23 @@ function setupDocker(snapshotApproval: WorkspaceProjectSetupApproval, options: {
   }
 }
 
+const conversation = "tenant:default:agent:default:task:setup"
+const conversationPath = encodeURIComponent(conversation)
 function argsFor(fixtureValue: Awaited<ReturnType<typeof fixture>>) {
-  return ["--url", "https://api.example.test", "--conversation", "task:setup", "--out", fixtureValue.output]
+  return ["--url", "https://api.example.test", "--conversation", conversation, "--out", fixtureValue.output]
 }
 
 test("run-work verifies the pinned snapshot, performs the isolated checker, then report-work replays exact receipt", async () => {
   const value = await fixture(), events: string[] = [], api = apiHarness(value, { calls: events }), docker = setupDocker(value.approval, { calls: events })
   const run = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
-    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, fetcher: api.fetcher, docker })
+    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, operatorToken, fetcher: api.fetcher, docker })
   expect(run.exitCode, JSON.stringify(run)).toBe(0)
-  expect(events).toEqual(["GET /api/conversations/task%3Asetup/workspace/repository",
-    `POST /api/conversations/task%3Asetup/workspace/${WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT}`,
-    `GET /api/conversations/task%3Asetup/workspace/checks/${api.requestIDs[0]}/source`,
-    `GET /api/conversations/task%3Asetup/workspace/checks/${api.requestIDs[0]}/freshness`,
+  expect(events).toEqual([`GET /api/conversations/${conversationPath}/workspace/repository`,
+    `POST /api/conversations/${conversationPath}/workspace/${WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT}`,
+    `GET /api/conversations/${conversationPath}/workspace/checks/${api.requestIDs[0]}/source`,
+    `GET /api/conversations/${conversationPath}/workspace/checks/${api.requestIDs[0]}/freshness`,
     "docker image", "docker create", "docker inspect", "docker start", "docker inspect", "docker container", "docker inspect", "docker rm", "docker container",
-    `GET /api/conversations/task%3Asetup/workspace/checks/${api.requestIDs[0]}/freshness`])
+    `GET /api/conversations/${conversationPath}/workspace/checks/${api.requestIDs[0]}/freshness`])
   const before = await readdir(value.output)
   const reportArgs = ["report-work", ...argsFor(value), "--json"]
   const report = await runWorkspaceProjectSetupWork(reportArgs, { collectorToken, collectorID, fetcher: api.fetcher })
@@ -156,7 +168,7 @@ test("missing or mismatched sealed cache refuses before any server or Docker act
   const value = await fixture(), events: string[] = [], api = apiHarness(value, { calls: events })
   await rm(value.cachePath)
   const result = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
-    "--profile", value.approvalPath, "--cache", value.cachePath], { apiToken, fetcher: api.fetcher, docker: async () => { throw new Error("unexpected Docker") } })
+    "--profile", value.approvalPath, "--cache", value.cachePath], { apiToken, operatorToken, fetcher: api.fetcher, docker: async () => { throw new Error("unexpected Docker") } })
   expect(result.exitCode).toBe(1)
   expect(events).toEqual([])
 })
@@ -164,7 +176,7 @@ test("missing or mismatched sealed cache refuses before any server or Docker act
 test("stale preflight freshness records not_run and never invokes Docker", async () => {
   const value = await fixture(), events: string[] = [], api = apiHarness(value, { stale: true, calls: events })
   const result = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
-    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, fetcher: api.fetcher, docker: async () => { throw new Error("stale setup must not run") } })
+    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, operatorToken, fetcher: api.fetcher, docker: async () => { throw new Error("stale setup must not run") } })
   expect(result.exitCode).toBe(2)
   expect(JSON.parse(result.stdout).receipt).toMatchObject({ outcome: "not_run", freshness: { before: "stale", after: "stale" }, cleanupConfirmed: true })
 })
@@ -172,7 +184,7 @@ test("stale preflight freshness records not_run and never invokes Docker", async
 test("recorded-base metadata cannot verify freshness for a Work project setup", async () => {
   const value = await fixture(), api = apiHarness(value, { baseFreshness: true })
   const result = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
-    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, fetcher: api.fetcher, docker: async () => { throw new Error("base setup must not run") } })
+    "--profile", value.approvalPath, "--cache", value.cachePath, "--json"], { apiToken, operatorToken, fetcher: api.fetcher, docker: async () => { throw new Error("base setup must not run") } })
   expect(result.exitCode).toBe(2)
   expect(JSON.parse(result.stdout).receipt).toMatchObject({ outcome: "not_run", freshness: { before: "unknown", after: "unknown" }, cleanupConfirmed: true })
 })
@@ -180,7 +192,7 @@ test("recorded-base metadata cannot verify freshness for a Work project setup", 
 test("report-work refuses a bad ack and never accepts standalone setup evidence", async () => {
   const value = await fixture(), api = apiHarness(value)
   const run = await runWorkspaceProjectSetupWork(["run-work", ...argsFor(value), "--binding-id", checkBinding.bindingID,
-    "--profile", value.approvalPath, "--cache", value.cachePath], { apiToken, fetcher: api.fetcher, docker: setupDocker(value.approval) })
+    "--profile", value.approvalPath, "--cache", value.cachePath], { apiToken, operatorToken, fetcher: api.fetcher, docker: setupDocker(value.approval) })
   expect(run.exitCode, JSON.stringify(run)).toBe(0)
   const badAck = apiHarness(value, { badAck: true })
   const reportArgs = ["report-work", ...argsFor(value)]
@@ -190,7 +202,7 @@ test("report-work refuses a bad ack and never accepts standalone setup evidence"
   await mkdir(standalone, { mode: 0o700 })
   await writeFile(join(standalone, "receipt.json"), JSON.stringify({ schemaVersion: 1, provenance: "local_operator" }), { mode: 0o600 })
   const noSend: Request[] = []
-  const refused = await runWorkspaceProjectSetupWork(["report-work", "--url", "https://api.example.test", "--conversation", "task:setup", "--out", standalone],
+  const refused = await runWorkspaceProjectSetupWork(["report-work", "--url", "https://api.example.test", "--conversation", conversation, "--out", standalone],
     { collectorToken, collectorID, fetcher: async request => { noSend.push(request); return Response.json({}) } })
   expect(refused.exitCode).toBe(1)
   expect(noSend).toHaveLength(0)

@@ -5,20 +5,27 @@
  */
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
+import { builtinModules } from "node:module"
 import { appendFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { boundedDockerRunner, type DockerRunner } from "./workspace-check-docker"
 import { runWorkspaceCheckRunner } from "./workspace-check-runner"
+import type { Env } from "../src/env"
 import { SLACK_CANARY_CHANNEL } from "../src/slack-canary"
+import { conversationKey } from "../src/tenancy"
+import { applyMigration } from "../test/helpers/tenancy-schema"
+import { issueTestTenantKey, tenantKeyScope } from "../test/helpers/tenant-api-key"
 
 const probeOnly = process.argv.includes("--probe-only")
 const directory = await mkdtemp(join(tmpdir(), "aboiteau-slack-check-bridge-"))
 const runID = randomUUID(), sourceName = "aboiteau-slack-check-" + runID
 const controlToken = "synthetic-control-" + randomUUID(), signingSecret = "synthetic-signing-" + randomUUID()
-const apiToken = "synthetic-api-" + randomUUID(), collectorToken = "synthetic-collector-" + randomUUID(), collectorID = randomUUID()
-const rootTS = Math.floor(Date.now() / 1000) + ".123456", conversation = SLACK_CANARY_CHANNEL + ":" + rootTS
+const operatorToken = "synthetic-operator-" + randomUUID(), collectorToken = "synthetic-collector-" + randomUUID(), collectorID = randomUUID()
+const smokeAgent = { tenantID: "slack-smoke", agentID: "default" }
+const rootTS = Math.floor(Date.now() / 1000) + ".123456", conversation = conversationKey(smokeAgent, SLACK_CANARY_CHANNEL + ":" + rootTS)
+let tenantKey = ""
 const docker = boundedDockerRunner(), calls: string[] = [], posts: Record<string, unknown>[] = []
 const summary: Record<string, unknown> = { schemaVersion: 1, runID, evidenceDirectory: directory,
   worker: "Production bundled Worker, Conversation, Settings, local SQLite Durable Objects and local R2",
@@ -42,7 +49,7 @@ async function waitFor<T>(description: string, work: () => Promise<T | undefined
   }
   throw new Error(description + " deadline exceeded")
 }
-async function api(path: string, init: RequestInit = {}, token = apiToken) {
+async function api(path: string, init: RequestInit = {}, token = tenantKey) {
   return fetch(workerBase + path, { ...init, redirect: "error", signal: AbortSignal.timeout(30000), headers: { authorization: "Bearer " + token, ...Object.fromEntries(new Headers(init.headers)) } })
 }
 async function signed(path: string, body: string) {
@@ -82,7 +89,7 @@ try {
   const { build } = await import(pathToFileURL(Bun.resolveSync("esbuild", wranglerDirectory)).href)
   const { Miniflare, convertV4MiniflareOptions, Response: MFResponse } = await import(pathToFileURL(Bun.resolveSync("miniflare", wranglerDirectory)).href)
   const bundle = join(directory, "worker.mjs")
-  await build({ entryPoints: [join(import.meta.dir, "../src/index.ts")], outfile: bundle, bundle: true, format: "esm", platform: "neutral", target: "es2022", external: ["cloudflare:*", "node:*"], conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
+  await build({ entryPoints: [join(import.meta.dir, "../src/index.ts")], outfile: bundle, bundle: true, format: "esm", platform: "neutral", target: "es2022", external: ["cloudflare:*", "node:*", ...builtinModules], mainFields: ["browser", "module", "main"], conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
   let imageID = "sha256:" + "b".repeat(64), platform = "linux/arm64"
   if (!probeOnly) {
     assert(process.env.AGENT_IMAGE && process.env.CHECK_IMAGE, "Set existing AGENT_IMAGE and CHECK_IMAGE; no build/pull occurs")
@@ -101,8 +108,8 @@ try {
   mf = new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port: 0, resourcePersistencePath: join(directory, "storage"), workers: [{ name: "aboiteau-slack-check-smoke",
     rootPath: directory, scriptPath: bundle, modules: true,
     compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
-    durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } }, r2Buckets: ["CHECKPOINTS"],
-    bindings: { OPERATOR_TOKEN: apiToken, VAULT_MASTER_KEY: "ab".repeat(32), WORKSPACE_REPO: "", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false",
+    durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } }, r2Buckets: ["CHECKPOINTS"], d1Databases: ["TENANCY"],
+    bindings: { OPERATOR_TOKEN: operatorToken, VAULT_MASTER_KEY: "ab".repeat(32), WORKSPACE_REPO: "", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false",
       CONTAINER_URL: "http://control.fixture", SLACK_SIGNING_SECRET: signingSecret, SLACK_BOT_TOKEN: "synthetic-slack-token", SLACK_BOT_USER_ID: "UBOT",
       SLACK_CANARY_CHANNEL: SLACK_CANARY_CHANNEL, SLACK_CANARY_NEW_THREADS: "true", SLACK_CANARY_START_TS: Math.floor(Date.now() / 1000 - 60) + ".000000",
       CHECK_SLACK_CHANNEL_ID: SLACK_CANARY_CHANNEL, CHECK_COLLECTOR_TOKEN: collectorToken, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: platform, CHECK_RUNNER_TIMEOUT_MS: "20000" },
@@ -132,6 +139,19 @@ try {
     },
   }] }))
   workerBase = (await mf.ready).origin
+  const db = await mf.getD1Database("TENANCY")
+  const migrationDb = db as unknown as Parameters<typeof applyMigration>[0]
+  for (const file of ["0001_tenancy.sql", "0005_tenancy_quota.sql", "0006_quota_integration.sql"]) {
+    await applyMigration(migrationDb, await Bun.file(join(import.meta.dir, "..", "migrations", file)).text())
+  }
+  const tenancy = { TENANCY: db } as unknown as Pick<Env, "TENANCY">
+  tenantKey = await issueTestTenantKey(tenancy, tenantKeyScope(smokeAgent.tenantID, smokeAgent.agentID), undefined, "slack smoke fixture")
+  const now = Date.now()
+  await db.prepare("UPDATE tenants SET slack_team_id = ?1 WHERE id = ?2").bind("TSMOKE", smokeAgent.tenantID).run()
+  await db.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+    .bind(smokeAgent.agentID, smokeAgent.tenantID, smokeAgent.agentID, now).run()
+  await db.prepare("INSERT OR REPLACE INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
+    .bind("TSMOKE", SLACK_CANARY_CHANNEL, smokeAgent.agentID, now).run()
   assert.equal((await fetch(workerBase + "/health")).status, 200)
   summary.bundleSHA256 = createHash("sha256").update(await readFile(bundle)).digest("hex")
   if (probeOnly) {
@@ -178,7 +198,7 @@ try {
     assert.equal(replay.execution.status, "completed")
     summary.completionReplayAccepted = true
     await writeFile(join(directory, "completion-replay.json"), JSON.stringify(replay, null, 2), { mode: 0o600 })
-    const wrong = await api(new URL(completion.url).pathname, { method: "POST", headers: { "content-type": "application/json" }, body: completion.body }, apiToken)
+    const wrong = await api(new URL(completion.url).pathname, { method: "POST", headers: { "content-type": "application/json" }, body: completion.body }, operatorToken)
     assert.equal(wrong.status, 401)
     summary.wrongTokenRejected = true
     const second = await runWorkspaceCheckRunner(runnerOptions)

@@ -8,6 +8,7 @@ import type { Env } from "../src/env"
 import type { Conversation } from "../src/conversation"
 import type { CredentialEntry } from "@opencode/client"
 import type { ConversationProviderRepair } from "../src/conversation/provider-repair"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const CHANNEL = "C0A5YNXLP6C", sourceID = "cred_new", oldID = "cred_old", oldKey = "FAKE_EXPIRED_KEY", newKey = "FAKE_REPLACEMENT_KEY"
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -101,10 +102,11 @@ beforeEach(async () => {
 
 describe("scoped provider credential repair", () => {
   it("authenticates public repair, restricts the canary thread and preserves method handling", async () => {
-    const path = "https://harness.test/api/conversations/other-thread/providers/repair?sourceCredentialID=" + sourceID
+    const path = `https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("other-thread"))}/providers/repair?sourceCredentialID=${sourceID}`
+    const auth = await defaultTenantAuth(env)
     expect((await SELF.fetch(path)).status).toBe(401)
-    expect((await SELF.fetch(path, { headers: API })).status).toBe(404)
-    expect((await SELF.fetch(path, { method: "PUT", headers: API, body: "{}" })).status).toBe(405)
+    expect((await SELF.fetch(path, { headers: auth })).status).toBe(404)
+    expect((await SELF.fetch(path, { method: "PUT", headers: auth, body: "{}" })).status).toBe(405)
   })
 
   it("validates OpenCode keys at the issuer before the authenticated onboarding proxy mutates a runtime", async () => {

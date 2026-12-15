@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
 import type { WorkspacePreflight } from "../src/workspace-preflight"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const API = { authorization: "Bearer test-token" }
 const PATH = "/workspace/preflight"
@@ -74,13 +75,14 @@ async function installWarm(instance: Conversation, inspect: (request: Request) =
   return { calls, container, starts: () => starts }
 }
 
+beforeEach(async () => { API.authorization = (await defaultTenantAuth(env)).authorization })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe("passive workspace preflight", () => {
   it("uses API authentication/key validation and allows only GET without registering conversations", async () => {
     const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const before = await (await settings.fetch("https://settings/conversations")).json()
-    const url = "https://harness.test/api/conversations/preflight-passive/workspace/preflight"
+    const url = `https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("preflight-passive"))}/workspace/preflight`
     expect((await SELF.fetch(url)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/preflight", { headers: API })).status).toBe(400)
     for (const method of ["POST", "PUT", "DELETE", "HEAD"]) {
@@ -118,7 +120,7 @@ describe("passive workspace preflight", () => {
   })
 
   it("preserves a warm report through the authenticated public route without registry mutation", async () => {
-    const key = "C1:preflight-public-warm"
+    const key = defaultConversationKey("C1:preflight-public-warm")
     const stub = env.CONVERSATION.getByName(key)
     const body = JSON.stringify({ version: 1, readiness: "blocked", checks: [] })
     await runInDurableObject(stub, async (instance) => {

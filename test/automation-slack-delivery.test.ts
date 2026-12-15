@@ -2,9 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
 import type { AutomationRun, AutomationStatus } from "../src/workspace-automation"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
-const apiToken = "test-token"
+let apiToken = ""
 const botToken = env.SLACK_BOT_TOKEN
 const thread = {
   teamID: "TDESTINATIONTEST", workspaceHost: "destination-fixture.slack.com",
@@ -92,6 +93,7 @@ async function statusOf(key: string) {
 }
 
 async function clearSettings() {
+  apiToken = await defaultTenantKey(env)
   const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   await settings.fetch("https://settings/put", { method: "POST", headers: { "content-type": "application/json" },
@@ -102,7 +104,7 @@ beforeEach(clearSettings)
 afterEach(() => vi.restoreAllMocks())
 
 it("persists Slack opt-in at save and posts one notice across redelivery and restart", async () => {
-  const key = "automation:slack-delivery-complete"
+  const key = defaultConversationKey("automation:slack-delivery-complete")
   const profileID = await configure(key)
   mockSlack(true)
   const posts = capturePosts()
@@ -132,7 +134,7 @@ it("persists Slack opt-in at save and posts one notice across redelivery and res
 })
 
 it("posts the blocked reason and next step without a turn result", async () => {
-  const key = "automation:slack-delivery-blocked"
+  const key = defaultConversationKey("automation:slack-delivery-blocked")
   const profileID = await configure(key)
   mockSlack(true)
   const posts = capturePosts()
@@ -151,7 +153,7 @@ it("posts the blocked reason and next step without a turn result", async () => {
 })
 
 it("blocks delivery without posting when Slack re-verification fails", async () => {
-  const key = "automation:slack-delivery-unverified"
+  const key = defaultConversationKey("automation:slack-delivery-unverified")
   const profileID = await configure(key)
   mockSlack(false)
   const posts = capturePosts()
@@ -166,7 +168,7 @@ it("blocks delivery without posting when Slack re-verification fails", async () 
 })
 
 it("refuses Slack opt-in when no destination is configured for the workspace", async () => {
-  const key = "automation:slack-delivery-unconfigured"
+  const key = defaultConversationKey("automation:slack-delivery-unconfigured")
   const profileID = await configure(key)
   await runInDurableObject(env.CONVERSATION.getByName(key), (instance) => {
     Reflect.set(Reflect.get(instance, "env"), "SLACK_AUTOMATION_DESTINATION", undefined)
@@ -194,7 +196,7 @@ async function seedPending(key: string, options: { stranded?: boolean; history?:
 }
 
 it.each(["disable", "replace"])("blocks old Slack notices on destination %s and permits removal", async change => {
-  const key = "automation:slack-transition-" + change
+  const key = defaultConversationKey("automation:slack-transition-" + change)
   const { profileID, fence } = await seedPending(key)
   const posts = capturePosts()
   const outbound = mockSlack(true)
@@ -212,7 +214,7 @@ it.each(["disable", "replace"])("blocks old Slack notices on destination %s and 
 })
 
 it.each(["wake", "delete"])("recovers a legacy notice missing its destination on %s", async action => {
-  const key = "automation:slack-stranded-" + action
+  const key = defaultConversationKey("automation:slack-stranded-" + action)
   const { fence } = await seedPending(key, { stranded: true })
   if (action === "wake") {
     await withAutomations(key, async automation => {
@@ -225,7 +227,7 @@ it.each(["wake", "delete"])("recovers a legacy notice missing its destination on
 })
 
 it("keeps pending receipts beyond the history limit and refuses deletion until delivery", async () => {
-  const key = "automation:slack-retained"
+  const key = defaultConversationKey("automation:slack-retained")
   const { profileID, fence, receipt } = await seedPending(key, { history: 201 })
   expect((await saveOptIn(key, profileID, rootLink, 1)).status).toBe(200)
   const { runs } = await statusOf(key)

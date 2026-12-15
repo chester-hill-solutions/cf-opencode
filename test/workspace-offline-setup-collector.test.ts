@@ -12,6 +12,7 @@ import {
 } from "../src/workspace-offline-setup-report"
 import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, WORKSPACE_OFFLINE_SETUP_ARGV, workspaceOfflineSetupInputs } from "../src/workspace-offline-setup"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const collectorToken = "host-only-offline-setup-token-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
@@ -127,7 +128,7 @@ beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant
 
 describe("host-only offline setup receipt intake", () => {
   it("retains exact setup evidence idempotently without creating check execution or global ownership", async () => {
-    const key = `offline-setup-report:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`offline-setup-report:${crypto.randomUUID()}`)
     const f = await fixture(key), report = reportFor(f)
     const beforeAlarm = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => state.storage.getAlarm())
     const first = await api(key, report)
@@ -162,7 +163,8 @@ describe("host-only offline setup receipt intake", () => {
     const pinBefore = await runInDurableObject(env.CONVERSATION.getByName(key), async instance => Reflect.get(instance, "checkDispatcher").offlineSetupPin())
     expect(pinBefore).toEqual({ imageID: setupImage, platform: "linux/amd64" })
     const reviewURL = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review`
-    const readReview = () => worker.fetch(new Request(reviewURL, { headers: { authorization: `Bearer ${collectorConfig.OPERATOR_TOKEN}` } }),
+    const reviewAuth = await defaultTenantAuth(env)
+    const readReview = () => worker.fetch(new Request(reviewURL, { headers: reviewAuth }),
       { ...env, ...collectorConfig } as Env, { waitUntil() {} } as unknown as ExecutionContext)
     const reviewResponse = await readReview()
     expect(reviewResponse.status).toBe(200)
@@ -198,7 +200,7 @@ describe("host-only offline setup receipt intake", () => {
   })
 
   it("validates raw acknowledgement identity and keeps MCP alias rules local to setup reports", async () => {
-    const report = reportFor(await fixture(`offline-setup-proxy:${crypto.randomUUID()}`))
+    const report = reportFor(await fixture(defaultConversationKey(`offline-setup-proxy:${crypto.randomUUID()}`)))
     const ack = { requestID: report.receipt.request.requestID, reportSHA256: workspaceOfflineSetupReportSHA256(report), reportedAt: Date.now() }
     let actorAck = ack
     const seen: string[] = []
