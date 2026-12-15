@@ -81,7 +81,9 @@ describe("HTTP client retry and bounded timeouts", () => {
     expect(isPreRequestConnectionError(refused)).toBe(true)
     expect(isPreRequestConnectionError(new TypeError("fetch failed"))).toBe(false)
     expect(isEdgeNotReady(404, "error code: 1042")).toBe(true)
+    expect(isEdgeNotReady(404, '<title>Page not found</title><link rel="icon" href="https://workers.cloudflare.com/favicon.ico">')).toBe(true)
     expect(isEdgeNotReady(404, "not found")).toBe(false)
+    expect(isEdgeNotReady(500, '<title>Page not found</title>workers.cloudflare.com/favicon.ico')).toBe(false)
 
     let calls = 0
     const flakyFetch = (async () => {

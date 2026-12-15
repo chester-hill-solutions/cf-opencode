@@ -15,9 +15,10 @@ import {
   cleanLocalStagingArtifacts, createCfCleanupAdapter, listContainerAppIDs, listD1Entries,
   listR2BucketNames, listR2Objects, listWorkerNames, runStagingTeardown,
 } from "./staging-cleanup"
+import { isEdgeNotReady } from "./http"
 import {
   GENERATED_STAGING_CONFIG_PATH, renderStagingCloudflareConfig, renderStagingSecretsFile,
-  stagingSecretsRelativePath,
+  stagingDeployDir, stagingSecretsRelativePath,
 } from "./staging-render"
 import {
   BunStagingFileSystem, CfCliRunner, FetchStagingHttpClient, extractD1Rows, findCreatedDatabaseID,
@@ -70,10 +71,6 @@ class HealthProbeError extends StagingDeployError {
   }
 }
 
-function isEdgePropagation(result: { status: number; body: string }): boolean {
-  return result.status === 404 && result.body.includes("error code: 1042")
-}
-
 async function probeHealthEndpoint(
   http: StagingHttpClient,
   url: string,
@@ -89,11 +86,11 @@ async function probeHealthEndpoint(
 async function probeHealthOnce(http: StagingHttpClient, baseURL: string, operatorToken: string): Promise<void> {
   const healthURL = `${baseURL.replace(/\/$/, "")}/health`
   const health = await probeHealthEndpoint(http, healthURL, {})
-  if (isEdgePropagation(health)) throw new HealthProbeError(true)
+  if (isEdgeNotReady(health.status, health.body)) throw new HealthProbeError(true)
   if (health.status !== 200 || health.body.trim() !== "ok") throw new HealthProbeError(false)
   const apiURL = `${baseURL.replace(/\/$/, "")}/api/health`
   const api = await probeHealthEndpoint(http, apiURL, { authorization: `Bearer ${operatorToken}` })
-  if (isEdgePropagation(api)) throw new HealthProbeError(true)
+  if (isEdgeNotReady(api.status, api.body)) throw new HealthProbeError(true)
   if (api.status !== 200) throw new HealthProbeError(false)
   let parsed: unknown
   try {
@@ -191,25 +188,50 @@ async function createMigratedD1(
   return { id, name: config.d1Name }
 }
 
+async function sanitizedDeployPackage(files: StagingFileSystem, root: string): Promise<string> {
+  const sourcePath = resolve(root, "package.json")
+  if (!(await files.exists(sourcePath))) return `${JSON.stringify({ private: true }, null, 2)}\n`
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await files.read(sourcePath))
+  } catch {
+    throw new StagingDeployError("invalid_package_json")
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new StagingDeployError("invalid_package_json")
+  }
+  const copy = { ...(parsed as Record<string, unknown>) }
+  // cf deploy refuses to run in a workspace root; the deploy copy drops workspaces only.
+  delete copy.workspaces
+  return `${JSON.stringify(copy, null, 2)}\n`
+}
+
 async function deployStagingWorker(
   deps: StagingDeployDeps,
   config: StagingDeployConfig,
   d1: StagingD1Identity,
   repo: StagingRepoState,
 ): Promise<void> {
-  const configPath = resolve(deps.root, GENERATED_STAGING_CONFIG_PATH)
-  if (await deps.files.exists(configPath)) throw new StagingDeployError("generated_config_exists")
-  const secretsRelative = stagingSecretsRelativePath(config.runID)
-  const secretsPath = resolve(deps.root, secretsRelative)
+  const deployDir = resolve(deps.root, stagingDeployDir(config.runID))
+  const configPath = resolve(deployDir, GENERATED_STAGING_CONFIG_PATH)
+  const packagePath = resolve(deployDir, "package.json")
+  if ((await deps.files.exists(configPath)) || (await deps.files.exists(packagePath))) {
+    throw new StagingDeployError("generated_config_exists")
+  }
+  const secretsRelative = stagingSecretsRelativePath()
+  const secretsPath = resolve(deployDir, secretsRelative)
   const content = renderStagingCloudflareConfig(config, d1, repo.candidate.images, repo.candidate.config)
+  const packageJson = await sanitizedDeployPackage(deps.files, deps.root)
   const secrets = renderStagingSecretsFile(config)
   await deps.files.write(configPath, content, { mode: 0o644 })
+  await deps.files.write(packagePath, packageJson, { mode: 0o644 })
+  await deps.files.link(resolve(deps.root, "node_modules"), resolve(deployDir, "node_modules"))
   try {
     await deps.files.write(secretsPath, secrets, { mode: 0o600 })
     await runCf(deps.runner, [
       "deploy", "--secrets-file", secretsRelative, "--tag", config.runID,
       "--message", `G1 disposable staging ${config.candidateCommit}`,
-    ], "deploy_failed", deps.root)
+    ], "deploy_failed", deployDir)
   } finally {
     await cleanLocalStagingArtifacts(deps.files, deps.root, config.runID)
   }

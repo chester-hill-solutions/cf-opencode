@@ -3,7 +3,10 @@ import { cleanupResourcesFromTarget, runCleanup, type CleanupAdapter } from "./c
 import type { CleanupReceipt } from "./receipt"
 import { assertStagingDeployGuard, type StagingTeardownConfig } from "./staging-config"
 import { assertStagingGuard, type ProductionSurface, type StagingTarget } from "./preflight"
-import { GENERATED_STAGING_CONFIG_MARKER, GENERATED_STAGING_CONFIG_PATH, STAGING_ARTIFACT_DIR } from "./staging-render"
+import {
+  GENERATED_STAGING_CONFIG_MARKER, GENERATED_STAGING_CONFIG_PATH, STAGING_ARTIFACT_DIR,
+  stagingDeployDir,
+} from "./staging-render"
 import {
   extractContainerApps, extractD1Entries, extractItems, extractNames, parseJsonOutput, runCf,
   type CommandResult, type StagingCommandRunner, type StagingFileSystem,
@@ -59,6 +62,15 @@ export async function listR2Objects(runner: StagingCommandRunner, bucketName: st
   return extractItems(parsed)
 }
 
+const DELETABLE_STAGING_OBJECT_PREFIXES = ["workspaces/", "tenants/"] as const
+
+function r2ObjectKey(item: unknown): string | undefined {
+  if (typeof item === "string") return item
+  if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined
+  const record = item as { key?: unknown; name?: unknown }
+  return typeof record.key === "string" ? record.key : typeof record.name === "string" ? record.name : undefined
+}
+
 async function deleteAll(runner: StagingCommandRunner, argsPrefix: string[], ids: string[], errorCode: string): Promise<void> {
   let failed = false
   for (const id of ids) {
@@ -71,21 +83,40 @@ async function deleteAll(runner: StagingCommandRunner, argsPrefix: string[], ids
   if (failed) throw new StagingDeployError(errorCode)
 }
 
+async function removeLegacyRootConfig(files: StagingFileSystem, root: string): Promise<void> {
+  const configPath = resolve(root, GENERATED_STAGING_CONFIG_PATH)
+  if (!(await files.exists(configPath))) return
+  const content = await files.read(configPath)
+  if (content.startsWith(GENERATED_STAGING_CONFIG_MARKER)) await files.remove(configPath)
+}
+
+async function removeDeployDirArtifacts(files: StagingFileSystem, root: string, runID: string): Promise<void> {
+  const runDir = resolve(root, STAGING_ARTIFACT_DIR, runID)
+  const deployDir = resolve(root, stagingDeployDir(runID))
+  const configPath = resolve(deployDir, GENERATED_STAGING_CONFIG_PATH)
+  const packagePath = resolve(deployDir, "package.json")
+  const hasConfig = await files.exists(configPath)
+  const hasPackage = await files.exists(packagePath)
+  if (!hasConfig && !hasPackage) {
+    await files.removeDir(runDir)
+    return
+  }
+  if (!hasConfig) return
+  const content = await files.read(configPath)
+  if (!content.startsWith(GENERATED_STAGING_CONFIG_MARKER)) return
+  await files.remove(configPath)
+  if (hasPackage) await files.remove(packagePath)
+  await files.removeDir(runDir)
+}
+
 export async function cleanLocalStagingArtifacts(
   files: StagingFileSystem,
   root: string,
   runID: string,
 ): Promise<void> {
-  const configPath = resolve(root, GENERATED_STAGING_CONFIG_PATH)
-  try {
-    if (await files.exists(configPath)) {
-      const content = await files.read(configPath)
-      if (content.startsWith(GENERATED_STAGING_CONFIG_MARKER)) await files.remove(configPath)
-    }
-  } catch {
-    // Local artifact cleanup is best-effort; remote absence is still verified separately.
-  }
-  await files.removeDir(resolve(root, STAGING_ARTIFACT_DIR, runID))
+  // Best-effort local cleanup; preserve unrecognized files and verify remote absence separately.
+  await removeLegacyRootConfig(files, root).catch(() => undefined)
+  await removeDeployDirArtifacts(files, root, runID).catch(() => undefined)
 }
 
 /** cf-backed cleanup adapter that invokes the existing cleanup module's deletion/absence contract. */
@@ -113,7 +144,13 @@ export function createCfCleanupAdapter(
     },
     async deleteR2Bucket(bucketName: string): Promise<void> {
       const objects = await listR2Objects(runner, bucketName)
-      if (objects.length > 0) throw new StagingDeployError("r2_not_empty")
+      const keys = objects.map(r2ObjectKey)
+      const allOwned = keys.every(key => key !== undefined &&
+        DELETABLE_STAGING_OBJECT_PREFIXES.some(prefix => key.startsWith(prefix)))
+      if (!allOwned) throw new StagingDeployError("r2_not_empty")
+      for (const key of keys) {
+        await runCf(runner, ["r2", "objects", "delete", key ?? "", "--bucket-name", bucketName, "--force"], "r2_delete_failed")
+      }
       await runCf(runner, ["r2", "buckets", "delete", bucketName, "--force"], "r2_delete_failed")
     },
     async workerExists(workerName: string): Promise<boolean> {

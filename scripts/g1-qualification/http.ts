@@ -70,7 +70,10 @@ export function isPreRequestConnectionError(error: unknown): boolean {
 }
 
 export function isEdgeNotReady(status: number, bodyText: string): boolean {
-  return status === 404 && bodyText.includes("error code: 1042")
+  if (status !== 404) return false
+  if (bodyText.includes("error code: 1042")) return true
+  return bodyText.includes("<title>Page not found</title>") &&
+    bodyText.includes("workers.cloudflare.com/favicon.ico")
 }
 
 function retryPolicy(override: Partial<RetryPolicy> | undefined, base: RetryPolicy): RetryPolicy {
