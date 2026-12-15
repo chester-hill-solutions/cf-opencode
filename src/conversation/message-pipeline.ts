@@ -15,7 +15,7 @@ import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
 import { describeRevision, submitWorkspaceRevision, waitingRevisionReceipt, type RevisionSubmission } from "./workspace-revision"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
-import { LeaseQuotaRefusedError } from "./lease"
+import { LeaseQuotaRefusedError } from "./lease-state"
 import { quotaRefusalResponse, quotaUnavailableResponse } from "../tenancy-quota"
 import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"
 import {

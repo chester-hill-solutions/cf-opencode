@@ -1,20 +1,13 @@
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
-import { isConversationLeaseRecord, type ConversationLeaseRecord } from "./lease-state"
+import { isConversationLeaseRecord, LeaseQuotaRefusedError, type ConversationLeaseRecord } from "./lease-state"
 import { QUOTA_LIMITS, QUOTA_SCOPES, type QuotaRefusal } from "../tenancy-quota-contract"
+export { LeaseQuotaRefusedError } from "./lease-state"
 export type { ConversationLeaseRecord } from "./lease-state"
 
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_RENEW_MS = LEASE_TTL_MS / 2
 const LEASE_RETRY_MS = 30_000
-
-/** A typed quota/capacity refusal from the central lease authority. */
-export class LeaseQuotaRefusedError extends Error {
-  constructor(readonly refusal: QuotaRefusal) {
-    super(refusal.error)
-    this.name = "LeaseQuotaRefusedError"
-  }
-}
 
 const QUOTA_LIMIT_SET: readonly unknown[] = QUOTA_LIMITS
 const QUOTA_SCOPE_SET: readonly unknown[] = QUOTA_SCOPES
