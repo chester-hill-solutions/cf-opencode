@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react"
 import { Button } from "@aboiteau/ui"
+import { isTerminalTurn, type TurnState } from "../../src/turn-policy"
+import type { TurnFailureReason } from "../../src/turns"
 import { ApiError } from "../shared/api"
 import { errorMessage } from "./work-data"
 import { readWorkReply, streamWorkReply, type WorkReply, type WorkReplySource } from "./work-reply-stream"
@@ -11,12 +13,13 @@ function canRetry(cause: unknown): boolean {
   return !(cause instanceof ApiError && [401, 403, 404].includes(cause.status))
 }
 
-export function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: boolean, revision: number) {
+export function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: boolean, revision: number,
+  failureReason?: TurnFailureReason) {
   const [view, setView] = useState(initial)
 
   /**
-   * @effect Follow a disclosed Work reply and recover from a lost stream.
-   * @effect-deps token, conversation, turnID, live, revision
+   * @effect Follow an open reply and reread it when settlement confirms a failure reason.
+   * @effect-deps token, conversation, turnID, live, revision, failureReason
    * @effect-side-effects Read a snapshot, reconnect by cursor and cancel the stream and retry on cleanup.
    * @effect-why-not-loader The stream belongs to the open turn disclosure.
    */
@@ -83,26 +86,31 @@ export function useWorkReply({ token, conversation, turnID }: WorkReplySource, l
 
     void follow()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [token, conversation, turnID, live, revision])
+  }, [token, conversation, turnID, live, revision, failureReason])
 
   return view
 }
 
-export function WorkTurnReply({ source, live }: { source: WorkReplySource; live: boolean }) {
+const liveStates: readonly TurnState[] = ["accepted", "dispatched", "running"]
+
+export function WorkTurnReply({ source, state, failureReason }: {
+  source: WorkReplySource; state: TurnState; failureReason?: TurnFailureReason
+}) {
   const [revision, setRevision] = useState(0)
-  const view = useWorkReply(source, live, revision)
+  const view = useWorkReply(source, liveStates.includes(state), revision, failureReason)
   return (
     <div className="work-reply">
       <p role="alert" className="field-error">{view.error}</p>
       {view.reconnecting && <p role="status">Reconnecting to the reply…</p>}
-      <ReplyBody view={view} live={live} />
+      <ReplyBody view={view} state={state} />
       <Button size="sm" variant="outline" onPress={() => setRevision(current => current + 1)}>Refresh reply</Button>
     </div>
   )
 }
 
-function ReplyBody({ view: { reply, error, reconnecting }, live }: { view: ReplyView; live: boolean }) {
+function ReplyBody({ view: { reply, error, reconnecting }, state }: { view: ReplyView; state: TurnState }) {
   if (reply?.available) return <pre>{reply.reply}</pre>
-  if (reply) return <p>{reply.replay === "expired" && !live ? "No reply is currently retained." : "No reply recorded yet."}</p>
+  if (reply && liveStates.includes(state)) return <p>No reply recorded yet.</p>
+  if (reply) return <p>{isTerminalTurn(state) && reply.replay === "none" ? "No reply was recorded." : "No reply is currently retained."}</p>
   return error || reconnecting ? null : <p>Reading reply…</p>
 }

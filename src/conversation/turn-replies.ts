@@ -144,9 +144,9 @@ export async function cancelTurn(
 export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
   const snapshot = await store.readTurnOutput(turnID)
   if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const { cursor, turn, reply = "" } = snapshot
+  const { cursor, output, reply = "" } = snapshot
   return Response.json({
-    reply, ...turnOutput(turn, reply.length > 0),
+    reply, ...output,
   }, { headers: { [WORK_REPLY_CURSOR_HEADER]: String(cursor), "cache-control": "no-store" } })
 }
 
@@ -230,11 +230,6 @@ async function transferSource(store: ConversationStore, turnID: string): Promise
     { headers: { "cache-control": "no-store" } })
 }
 
-function turnOutput(turn: TurnRecord, retained: boolean) {
-  if (retained) return { available: true, replay: "retained" as const }
-  return { available: false, replay: turn.startedAt ? "expired" as const : "none" as const }
-}
-
 export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader): Promise<Response> {
   let id: string
   try {
@@ -245,7 +240,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
   const snapshot = await store.readTurnOutput(id, true)
   if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const { state, turn: stored, hasOutput, workOrder } = snapshot
+  const { state, turn: stored, output, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
   return Response.json({
     turn: {
@@ -259,7 +254,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
       retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
-      output: turnOutput(turn, hasOutput),
+      output,
     },
   })
 }

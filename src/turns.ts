@@ -17,6 +17,7 @@ export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDiges
  */
 
 export type AdmissionFailure = "session_start_retry_limit" | "queue_entry_lost" | "model_unavailable"
+export type TurnFailureReason = "execution_failed" | "turn_timed_out"
 
 export interface TurnConfiguration {
   settingsVersion?: number
@@ -77,6 +78,7 @@ export interface TurnRecord {
   revision?: WorkspaceRevisionTurn
   githubReview?: { held: boolean }
   admissionFailure?: AdmissionFailure
+  failureReason?: TurnFailureReason
   requestedModel?: string
   appliedModel?: string
   repositoryInspection?: RepositoryInspectionGrant
@@ -206,6 +208,7 @@ export interface PublicTurn {
   cancellation: { requested: boolean; observedStop: boolean; settled: boolean }
   revision?: WorkspaceRevisionStatus
   admissionFailure?: AdmissionFailure
+  failureReason?: TurnFailureReason
   nextAction?: "resolve_startup_then_submit_with_new_key" | "choose_available_model_then_submit_with_new_key"
   model?: { requested: string; applied: string | null }
   repositoryInspection?: { expiresAt: string; authorized: number; acknowledged: number }
@@ -313,6 +316,7 @@ export function publicTurn(
     ...turnIdentity(turn),
     ...turnRevision(turn),
     ...turnAdmission(turn),
+    ...executionFailure(turn),
     ...turnModel(turn),
     ...inspectionReceipt(turn.repositoryInspection),
     configuration: turnConfiguration(turn),
@@ -321,6 +325,20 @@ export function publicTurn(
     recovery: turnRecovery(turn),
     ...(turn.blocked ? { blocked: turn.blocked } : {}),
   }
+}
+
+function executionFailure(turn: TurnRecord): Pick<PublicTurn, "failureReason"> {
+  if (turn.state !== "failed" || turn.admissionFailure || hasVerifiedStop(turn)) return {}
+  const { failureReason } = turn
+  return failureReason === "execution_failed" || failureReason === "turn_timed_out" ? { failureReason } : {}
+}
+
+/** A missing historical reply is not proof that the turn never produced one. */
+export function turnOutput(turn: TurnRecord, reply: unknown) {
+  if (reply !== undefined && typeof reply !== "string") return { available: false, replay: "expired" as const }
+  if (reply?.length) return { available: true, replay: "retained" as const }
+  const emptyFailure = turn.state === "failed" && (reply === "" || executionFailure(turn).failureReason)
+  return { available: false, replay: turn.startedAt && !emptyFailure ? "expired" as const : "none" as const }
 }
 
 function inspectionReceipt(grant: RepositoryInspectionGrant | undefined): Pick<PublicTurn, "repositoryInspection"> {

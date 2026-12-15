@@ -4,6 +4,7 @@ import { resolve } from "node:path"
 import { chromium, type Browser, type Locator, type Page, type Route } from "playwright"
 import { verifyJump } from "./smoke-chat-jump"
 import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
+import { verifySettledReply } from "./smoke-chat-replies"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
 const origin = "https://chat.invalid"
@@ -702,6 +703,7 @@ async function follow(page: Page, state: State) {
   }
   await verifyPrepend(page, state, check, atBottom)
   await verifyJump(page, state.key, check, atBottom)
+  if (page.viewportSize()?.width !== 320) await verifySettledReply(page, state.key, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })

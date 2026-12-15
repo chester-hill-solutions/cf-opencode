@@ -581,6 +581,29 @@ test("failed turns render admission next-step guidance in Work", () => {
   expect(clean).not.toContain("Choose an available model")
 })
 
+test("Work shows only known failure reasons on the failed turn and prefers admission guidance", () => {
+  function render(failureReason: string, state = "failed", admissionFailure?: string) {
+    const turn = {
+      id: "turn_failed", state, failureReason, admissionFailure, acceptedAt: "2026-12-09T00:00:00.000Z",
+      queuePosition: null, accounting: { state: "settled" },
+      cancellation: { requested: false, observedStop: false, settled: false },
+    }
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+      work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
+    }))
+  }
+  const failed = "The run ended with an error."
+  expect(render("execution_failed")).toContain(failed)
+  expect(render("turn_timed_out")).toContain("The run timed out.")
+  expect(render("execution_failed", "running")).not.toContain(failed)
+  expect(render("private provider detail")).not.toContain("private provider detail")
+  expect(render("__proto__")).not.toContain("connection-note")
+  const admission = render("execution_failed", "failed", "model_unavailable")
+  expect(admission).toContain("The selected model is unavailable.")
+  expect(admission).not.toContain(failed)
+})
+
 test("Work distinguishes a retired reservation with unknown cost from a confirmed interruption", () => {
   for (const { observedStop, settled } of [{ observedStop: true, settled: true }, { observedStop: false, settled: true }, { observedStop: false, settled: false }]) {
     const turn = {

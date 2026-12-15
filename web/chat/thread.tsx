@@ -64,7 +64,8 @@ function Loading({ text }: { text: string }) {
   return <Status tone="busy" role="status"><Spinner aria-hidden="true" />{text}</Status>
 }
 
-function EmptyReply({ replay }: { replay: string }) {
+function EmptyReply({ replay, settling }: { replay: string; settling: boolean }) {
+  if (settling) return <p className="chat-muted">No reply is available while settlement is pending.</p>
   return <p className="chat-muted">{replay === "expired" ? "This reply is no longer retained." : "No reply was recorded."}</p>
 }
 
@@ -74,17 +75,22 @@ function waitingForReply(reply: ReturnType<typeof useWorkReply>["reply"], live: 
   return !error && !reconnecting && (!reply || live && !reply.available)
 }
 
-function Reply({ turn, conversation }: { turn: ListedTurn; conversation: string }) {
+function confirmedFailure({ state, admissionFailure, failureReason }: ListedTurn) {
+  if (state !== "failed" || admissionFailure) return
+  return failureReason === "execution_failed" || failureReason === "turn_timed_out" ? failureReason : undefined
+}
+
+function Reply({ turn, conversation, settling }: { turn: ListedTurn; conversation: string; settling: boolean }) {
   const [revision, reload] = useState(0)
   const live = ["running", "accepted", "dispatched"].includes(turn.state)
-  const { reply, error, reconnecting } = useWorkReply({ token: "", conversation, turnID: turn.id }, live, revision)
+  const { reply, error, reconnecting } = useWorkReply({ token: "", conversation, turnID: turn.id }, live, revision, confirmedFailure(turn))
   return <>
     {reply?.available && <ChatMessage text={reply.reply} live={live} />}
     {reconnecting && <Loading text="Reconnecting to the reply…" />}
     {error && <Alert variant="destructive" role="alert"><AlertDescription>Couldn’t refresh this reply. <Button variant="outline" size="xs"
       onPress={() => reload(current => current + 1)}>Retry reply</Button></AlertDescription></Alert>}
     {waitingForReply(reply, live, error, reconnecting) && <Loading text={live ? "Waiting for reply…" : "Loading reply…"} />}
-    {reply && !reply.available && !live && <EmptyReply replay={reply.replay} />}
+    {reply && !reply.available && !live && <EmptyReply replay={reply.replay} settling={settling} />}
   </>
 }
 
@@ -102,7 +108,7 @@ function Exchange({ turn, context, name, title, sent, questions }: {
         {label !== "completed" && <Status className="chat-progress" role="status">
           {workProgressLabel[label]}{turn.queuePosition !== null && " · Position " + turn.queuePosition}
         </Status>}
-        {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} />}
+        {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} settling={label === "failed_unsettled"} />}
       </Message>
       {questions}
     </div>

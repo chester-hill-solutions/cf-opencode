@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import type { ConversationState } from "../src/state"
+import { ConversationStore, type ConversationState } from "../src/state"
+import { newTurn } from "../src/turns"
+import type { ConversationScheduler } from "../src/conversation/scheduler"
+import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
@@ -120,6 +123,121 @@ async function admit(instance: { fetch(request: Request): Promise<Response> }) {
   await response.text()
   expect(response.status).toBe(200)
 }
+
+async function readOutput(instance: { fetch(request: Request): Promise<Response> }, id: string) {
+  const url = "https://conversation/turns/" + id
+  const [status, reply] = await Promise.all([instance.fetch(new Request(url)), instance.fetch(new Request(url + "/reply"))])
+  expect(status.status).toBe(200)
+  expect(reply.status).toBe(200)
+  expect(reply.headers.get("cache-control")).toBe("no-store")
+  expect(reply.headers.get("x-aboiteau-reply-cursor")).toMatch(/^\d+$/)
+  const body = await status.json<{ turn: { id: string; state: string; output: unknown } }>()
+  expect(body.turn.id).toBe(id)
+  const result = await reply.json<{ reply: string; available: boolean; replay: string }>()
+  expect(JSON.stringify([body, result])).not.toContain("private-provider-detail")
+  return { turn: body.turn, result }
+}
+
+function expectFailure(original: Awaited<ReturnType<typeof readOutput>>, text: string, failureReason = "execution_failed") {
+  const output = text ? { available: true, replay: "retained" } : { available: false, replay: "none" }
+  expect(original.turn).toMatchObject({ state: "failed", failureReason })
+  expect({ output: original.turn.output, reply: original.result }).toEqual({ output, reply: { ...output, reply: text } })
+}
+
+it.each([
+  { kind: "absent", text: "" },
+  { kind: "partial", text: "partial answer" },
+])("keeps a failed turn's $kind answer distinct from its queued successor's reply", async ({ kind, text }) => {
+  const name = "C1:failed-before-successor-" + kind
+  const stub = await prepare(name)
+  const firstID = await runInDurableObject(stub, async (instance, runtime) => {
+    const counters = { prompts: 0 }
+    const messages = [user("u0", "start")]
+    instance.transport = fakeContainer({ beforePrompt: messages.slice(), afterPrompt: () => messages, counters })
+    await admit(instance)
+    const first = (await state(instance)).turns?.[0]
+    if (!first) throw new Error("missing original turn")
+    const queued = await instance.fetch(new Request("https://conversation/message", {
+      method: "POST", body: JSON.stringify({ text: "successor" }),
+    }))
+    expect(queued.status).toBe(202)
+    const { turn: second } = await queued.json<{ turn: { id: string } }>()
+    expect(second.id).not.toBe(first.id)
+    const failure = failed("a1", "Insufficient balance. private-provider-detail")
+    failure.content = [{ type: "tool", text: "private-provider-detail" }, { type: "text", text }]
+    messages.push(user("u1", "do the work"), failure)
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    expectFailure(await readOutput(instance, first.id), text)
+    await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+    expect(counters.prompts).toBe(2)
+    messages.push(user("u2", "successor"), assistant("a2", "successor answer", "tool-calls"))
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    const successor = await readOutput(instance, second.id)
+    expect(successor.turn).toMatchObject({ state: "running", output: { available: true, replay: "retained" } })
+    expect(successor.turn).not.toHaveProperty("failureReason")
+    expect(successor.result).toEqual({ available: true, replay: "retained", reply: "successor answer" })
+    expectFailure(await readOutput(instance, first.id), text)
+    const store = new ConversationStore(runtime.storage)
+    for (let i = 0; i < 200; i++) await store.appendEvent({ type: "settled", turnID: "turn_other" })
+    expect((await store.eventsAfter(0)).some(({ event }) => event.turnID === first.id)).toBe(false)
+    return first.id
+  })
+  await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(env.CONVERSATION.getByName(name), async instance => {
+    expectFailure(await readOutput(instance, firstID), text)
+  })
+})
+
+it("reports a terminal timeout when the observer closes an overdue turn without a hold", async () => {
+  const stub = await prepare("C1:failed-timeout")
+  await runInDurableObject(stub, async (instance, runtime) => {
+    instance.transport = fakeContainer({ beforePrompt: [], afterPrompt: () => [], counters: { prompts: 0 } })
+    const store = new ConversationStore(runtime.storage)
+    const runStartedAt = Date.now() - TURN_TIMEOUT_MS - 1000
+    const sessionID = "ses_retry"
+    const turn = newTurn({ delivery: "queue", digest: "timeout", state: "running", acceptedAt: runStartedAt })
+    await store.beginTurn({ ...turn, startedAt: runStartedAt, sessionID }, { active: true })
+    await store.patch({ phase: "running", sessionID, runStartedAt })
+    const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+    await scheduler.schedule("turn:observe", Date.now(), { sessionID, reason: "timeout-regression" })
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    expect(await runtime.storage.get("turnTimeout")).toMatchObject({ sessionID, runStartedAt })
+    expectFailure(await readOutput(instance, turn.id), "", "turn_timed_out")
+  })
+})
+
+it.each(["failed", "completed"])("waits for settlement of an overdue held turn that later %s", async outcome => {
+  const stub = await prepare("C1:held-timeout-" + outcome)
+  await runInDurableObject(stub, async (instance, runtime) => {
+    const messages = [user("u0", "start")]
+    instance.transport = fakeContainer({ beforePrompt: messages.slice(), afterPrompt: () => messages, counters: { prompts: 0 } })
+    await admit(instance)
+    messages.push(user("u1", "do the work"))
+    const store = new ConversationStore(runtime.storage)
+    const runStartedAt = Date.now() - TURN_TIMEOUT_MS - 1000
+    const { turnID, budgetReservation, sessionID } = await store.patch({ runStartedAt })
+    if (!turnID || !budgetReservation?.dispatched) throw new Error("expected a dispatched turn")
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    expect(await runtime.storage.get("turnTimeout")).toMatchObject({ sessionID, runStartedAt })
+    expect(await store.get()).toMatchObject({ budgetReservation, settlementProgress: { attempts: 1 } })
+    const paused = await readOutput(instance, turnID)
+    expect(paused.turn.state).toBe("running")
+    expect(paused.turn).not.toHaveProperty("failureReason")
+
+    messages.push(outcome === "failed"
+      ? failed("a1", "Insufficient balance. private-provider-detail")
+      : { ...assistant("a1", "late answer"), time: { created: Date.now() + 1, completed: Date.now() + 2 }, cost: 0.01 })
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    expect((await store.get()).budgetReservation).toBeUndefined()
+    const settled = await readOutput(instance, turnID)
+    if (outcome === "failed") expectFailure(settled, "")
+    else {
+      expect(settled.turn.state).toBe("completed")
+      expect(settled.turn).not.toHaveProperty("failureReason")
+      expect(settled.result).toEqual({ available: true, replay: "retained", reply: "late answer" })
+    }
+  })
+})
 
 describe("turn retries", () => {
   it("resumes the same turn after a retryable failure and settles once", async () => {

@@ -17,10 +17,23 @@ const turnLabels: Record<ListedTurn["state"], string> = {
   unknown: "Outcome unknown",
 }
 
+const failureLabels: Record<NonNullable<ListedTurn["failureReason"]>, string> = {
+  execution_failed: "The run ended with an error.",
+  turn_timed_out: "The run timed out.",
+}
+
+function turnNotice({ state, admissionFailure, failureReason }: ListedTurn) {
+  if (admissionFailure) return { notice: admissionFailureGuidance[admissionFailure] }
+  if (state === "failed" && typeof failureReason === "string" && Object.hasOwn(failureLabels, failureReason))
+    return { notice: failureLabels[failureReason], failureReason }
+  return {}
+}
+
 function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: TurnControlContext; selection?: WorkTurnSelection }) {
   const [open, setOpen] = useState(selection?.openReply ?? false)
   const row = useRef<HTMLLIElement>(null)
   const focusRequest = selection?.request
+  const { notice, failureReason } = turnNotice(turn)
 
   /**
    * @effect Bring the selected run's existing Work turn into view.
@@ -39,13 +52,13 @@ function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: Tur
         {turn.accounting.state === "held" && <span>Usage hold active</span>}
       </div>
       <div className="conversation-key">{turn.id}</div>
-      {turn.admissionFailure && <p className="connection-note" role="status">{admissionFailureGuidance[turn.admissionFailure]}</p>}
+      {notice && <p className="connection-note" role="status">{notice}</p>}
       <WorkTurnControls turn={turn} context={context} />
       {turn.state !== "queued" && (
         <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
           <summary>Read reply</summary>
           {open && <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
-            live={["accepted", "dispatched", "running"].includes(turn.state)} />}
+            state={turn.state} failureReason={failureReason} />}
         </details>
       )}
     </li>

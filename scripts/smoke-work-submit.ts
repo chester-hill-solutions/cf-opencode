@@ -521,6 +521,130 @@ async function staleCache(page: Page, fixture: Fixture) {
   assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 0 })
 }
 
+async function observeReplies(page: Page, base: string, responses: Map<string, object>) {
+  const reads: string[] = []
+  await page.route(origin + "/api/**", route => {
+    const request = route.request()
+    assert.equal(request.method(), "GET", "Inspecting a failed turn must never submit work")
+    const path = new URL(request.url()).pathname
+    if (!path.startsWith(base + "/")) return route.fallback()
+    const suffix = path.slice(base.length)
+    if (suffix.endsWith("/reply") || suffix === "/events") reads.push(suffix)
+    const json = responses.get(suffix)
+    if (!json) return route.fallback()
+    const headers = request.headers()
+    assert(!headers.authorization)
+    assert.equal(headers["x-aboiteau-session-id"], session.session.id)
+    assert.equal(headers["x-aboiteau-agent-scope"], session.agentScope)
+    return route.fulfill({ json })
+  })
+  return reads
+}
+
+async function settlingReply(page: Page, fixture: Fixture) {
+  const conversation = "tenant:fixture:agent:primary:work-" + crypto.randomUUID()
+  const sessionID = "session-shared"
+  const failed = { ...turn("failed-a", "failed"), sessionID, queuePosition: null }
+  const next = { ...turn("next-b", "queued"), queuePosition: 1 }
+  const replyPath = "/turns/failed-a/reply"
+  const responses = new Map<string, object>([
+    ["/turns", { ...emptyWork, sessionID, phase: "settling", activeTurnID: failed.id, queueDepth: 1,
+      turns: [next, { ...failed, accounting: { state: "held" } }] }],
+    [replyPath, { available: false, replay: "expired", reply: "" }],
+    ["/questions", { questions: [] }],
+  ])
+  const reads = await observeReplies(page, "/api/conversations/" + encodeURIComponent(conversation), responses)
+  await page.goto(origin + workTurnPath(conversation, failed.id))
+  const row = page.getByRole("listitem", { name: "Selected run turn" })
+  await row.getByText("No reply is currently retained.", { exact: true }).waitFor()
+  assert(await row.getByText("Usage hold active").isVisible())
+  assert.equal(await row.locator(".connection-note").count(), 0)
+  await row.locator("summary").focus()
+  await page.keyboard.press("Tab")
+  const refresh = row.getByRole("button", { name: "Refresh reply" })
+  const focused = await refresh.evaluateHandle(node => {
+    const record = { node, blurred: false }
+    node.addEventListener("blur", () => { record.blurred = true }, { once: true })
+    return record
+  })
+  assert(await refresh.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  await capture(page, "reply-held")
+  assert.deepEqual(reads, [replyPath])
+
+  // Leave the disclosure open and let Work's regular status poll observe settlement.
+  responses.set("/turns", { ...emptyWork, sessionID, phase: "running", activeTurnID: next.id,
+    turns: [{ ...next, sessionID, state: "running", queuePosition: null }, { ...failed, failureReason: "execution_failed" }] })
+  responses.set(replyPath, { available: false, replay: "none", reply: "" })
+  await row.getByText("The run ended with an error.", { exact: true }).waitFor()
+  try {
+    await row.getByText("No reply was recorded.", { exact: true }).waitFor()
+  } finally {
+    console.log("Work reply after settlement", reads, await row.innerText())
+    await capture(page, "reply-settled")
+  }
+  assert(await focused.evaluate(({ node, blurred }) => !blurred && node === document.activeElement && node.matches(":focus-visible")))
+  await focused.dispose()
+  assert.deepEqual(reads, [replyPath, replyPath])
+  assert.deepEqual(fixture.counts, { dispatch: 0, lookup: 0 })
+}
+
+async function failedReplies(page: Page, fixture: Fixture) {
+  const conversation = "tenant:fixture:agent:primary:work-" + crypto.randomUUID()
+  const base = "/api/conversations/" + encodeURIComponent(conversation)
+  const sessionID = "session-shared"
+  const listed = (id: string, state: string) => ({ ...turn(id, state), sessionID, queuePosition: null })
+  const failed = { ...listed("failed-a", "failed"), failureReason: "execution_failed" }
+  const turns = [
+    listed("running-b", "running"), failed, { ...failed, id: "partial-c" },
+    { ...listed("timeout", "failed"), failureReason: "turn_timed_out" },
+    listed("expired", "completed"), listed("legacy", "failed"), listed("uncertain", "unknown"),
+  ]
+  const none = { available: false, replay: "none", reply: "" }
+  const partial = "The first check passed. The second check started."
+  const responses = new Map<string, object>([
+    ["/turns", { ...emptyWork, sessionID, phase: "running", activeTurnID: "running-b", turns }],
+    ["/questions", { questions: [] }],
+    ["/turns/failed-a/reply", none],
+    ["/turns/running-b/reply", none],
+    ["/turns/partial-c/reply", { available: true, replay: "retained", reply: partial }],
+    ["/turns/timeout/reply", none],
+    ["/turns/expired/reply", { ...none, replay: "expired" }],
+    ["/turns/legacy/reply", { available: false, reply: "" }],
+    ["/turns/uncertain/reply", none],
+  ])
+  const reads = await observeReplies(page, base, responses)
+  await page.goto(origin + workTurnPath(conversation, failed.id))
+  const row = (id: string) => page.locator(".work-turn").filter({ has: page.getByText(id, { exact: true }) })
+  const first = row(failed.id)
+  await selectedTurn(page, failed.id).waitFor()
+  await first.getByText("No reply was recorded.", { exact: true }).waitFor()
+  const reason = "The run ended with an error."
+  assert(await first.getByText("Failed", { exact: true }).isVisible())
+  assert.equal(await first.locator(".connection-note").innerText(), reason)
+  await first.locator("summary").focus()
+  await page.keyboard.press("Tab")
+  assert(await first.getByRole("button", { name: "Refresh reply" }).evaluate(node => node === document.activeElement))
+  const replyPath = "/turns/failed-a/reply"
+  await Promise.all([page.waitForResponse(origin + base + replyPath), page.keyboard.press("Enter")])
+  assert.deepEqual(reads, [replyPath, replyPath])
+  for (const [id, text] of [
+    ["partial-c", partial], ["timeout", "No reply was recorded."], ["expired", "No reply is currently retained."],
+    ["legacy", "No reply is currently retained."], ["uncertain", "No reply is currently retained."],
+    ["running-b", "No reply recorded yet."],
+  ] as const) {
+    await row(id).locator("summary").press("Enter")
+    await row(id).getByText(text, { exact: true }).waitFor()
+  }
+  assert(await row("partial-c").getByText("Failed", { exact: true }).isVisible())
+  assert.equal(await row("partial-c").locator("pre").innerText(), partial)
+  assert.equal(await row("timeout").locator(".connection-note").innerText(), "The run timed out.")
+  assert(await row("running-b").getByText("Running", { exact: true }).isVisible())
+  assert.equal(await row("running-b").getByText(reason).count(), 0)
+  assert(await first.getByText("No reply was recorded.", { exact: true }).isVisible())
+  await capture(page, "failed-replies")
+  assert.deepEqual(fixture.counts, { dispatch: 0, lookup: 0 })
+}
+
 async function linkedTurn(browser: Browser) {
   const context = await browser.newContext({ serviceWorkers: "block" })
   try {
@@ -573,6 +697,8 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
 })
 try {
+  await scenario("open reply follows settlement without moving focus", [], settlingReply, 320)
+  for (const width of [320, 1280]) await scenario("failed and live replies at " + width, [], failedReplies, width)
   await scenario("503 index refusal allows an explicit fresh send", ["index"], indexRefusal)
   await scenario("503 index refusal retains the earlier lookup", ["drop", "index"],
     (page, fixture) => refusedReplacement(page, fixture, /New request not sent. Check the earlier request/))
