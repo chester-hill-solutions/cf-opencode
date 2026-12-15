@@ -478,7 +478,9 @@ export class FakeQualificationBackend implements FakeExtension {
     const raw = await request.clone().json().catch(() => ({}))
     const input = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : {}
     const delivery = typeof input.delivery === "string" ? input.delivery : "queue"
+    const forceQueue = typeof input.model === "string" || input.workOrder !== undefined || input.replaceQueue === true
     if (conversation.activeTurnID && delivery === "queue") return undefined
+    if (forceQueue) return undefined
     return this.admissionRefusal(conversation.tenantID, conversation.agentID)
   }
 
