@@ -28,10 +28,10 @@ function retainedByFingerprint(state: ConversationState) {
   return retained
 }
 
-/** The legacy state endpoint returns detailed turns. Keep creator bindings private. */
+/** The legacy state endpoint returns detailed turns. Keep private source bindings out. */
 export function withoutCreators(state: ConversationState) {
   if (!state.turns) return state
-  const turns = state.turns.map(({ browserCreator: _private, ...visible }) => visible)
+  const turns = state.turns.map(({ browserCreator: _private, slackHistorySource: _source, ...visible }) => visible)
   return { ...state, turns }
 }
 
