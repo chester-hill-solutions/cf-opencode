@@ -16,6 +16,7 @@ import {
   type TenancyDatabase,
 } from "./tenancy"
 import { agentSettingsName, type SettingsEnv, type SettingsHandle } from "./vault"
+import { settingsDo } from "./worker-routes"
 
 /** Above this many agents the fan-out refuses to run instead of truncating. */
 export const ALERT_SOURCE_LIMIT = 100
@@ -104,7 +105,7 @@ function amount(value: unknown, field: string): number {
   return parsed
 }
 
-function metricsRecord(value: unknown): Record<string, number> {
+export function metricsRecord(value: unknown): Record<string, number> {
   if (value === undefined) return {}
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("metrics payload is not an object")
   const metrics: Record<string, number> = {}
@@ -139,7 +140,7 @@ async function readSource(handle: SettingsHandle): Promise<SourceValues> {
 }
 
 /** Run `work` over `items` with at most `limit` in flight, preserving order. */
-async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length)
   let next = 0
   const worker = async (): Promise<void> => {
@@ -200,4 +201,21 @@ export async function collectAlertSources(
   deps: AlertAggregationDeps = {},
 ): Promise<AlertSources> {
   return collectAgents(env, deps)
+}
+
+
+/** GET /api/metrics: global in legacy mode, per-agent aggregate when TENANCY is bound. */
+export async function metricsApiRoute(env: AlertSourceEnv, url: URL): Promise<Response> {
+  if (!env.TENANCY) return settingsDo(env, `/metrics${url.search}`)
+  const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
+  try {
+    const sources = await collectAlertSources(env)
+    return Response.json({ date, metrics: sources.metrics, sources: sources.sources.length,
+      rejectedAgents: sources.rejectedAgents, failures: sources.failures })
+  } catch (error) {
+    if (error instanceof AlertSourceLimitError) {
+      return Response.json({ error: "metrics fan-out limit exceeded", code: "metrics_source_limit" }, { status: 503 })
+    }
+    throw error
+  }
 }

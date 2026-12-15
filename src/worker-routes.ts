@@ -14,7 +14,7 @@ export { KEY_PATTERN, safeDecode } from "./conversation-key"
 export type SettingsFetch = (path: string, body?: unknown, method?: string) => Promise<Response>
 
 /** Settings DO is global and owns the conversation registry. */
-export async function settingsDo(env: Pick<Env, "SETTINGS">, path: string, body?: unknown, method?: string): Promise<Response> {
+export async function settingsDo(env: { SETTINGS: { getByName(name: string): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> } } }, path: string, body?: unknown, method?: string): Promise<Response> {
   return env.SETTINGS.getByName("global").fetch(`https://settings${path}`, {
     method: method ?? (body === undefined ? "GET" : "POST"),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),

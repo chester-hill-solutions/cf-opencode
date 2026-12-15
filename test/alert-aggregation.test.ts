@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import {
   ALERT_SOURCE_LIMIT,
   AlertSourceLimitError,
@@ -275,5 +275,26 @@ describe("fan-out limits", () => {
     expect(result.sources).toHaveLength(7)
     // Two agents at a time, each with at most three Settings requests.
     expect(peak).toBeLessThanOrEqual(6)
+  })
+})
+
+
+describe("strict-tenancy operator metrics route", () => {
+  it("aggregates counters across per-agent Settings DOs instead of only the global DO", async () => {
+    await register(A)
+    await register(B)
+    await seed(agentSettingsName(A), { metrics: { "quota.storage_rejected": 2 } })
+    await seed(agentSettingsName(B), { metrics: { "quota.storage_rejected": 3, "quota.unavailable": 1 } })
+    await seed(GLOBAL, { metrics: { "quota.storage_rejected": 99 } })
+    const response = await SELF.fetch("https://harness.test/api/metrics", {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json() as { date: string; metrics: Record<string, number>; sources: number; rejectedAgents: number; failures: unknown[] }
+    expect(body.date).toBe(new Date().toISOString().slice(0, 10))
+    expect(body.metrics).toEqual({ "quota.storage_rejected": 5, "quota.unavailable": 1 })
+    expect(body.sources).toBe(2)
+    expect(body.rejectedAgents).toBe(0)
+    expect(body.failures).toEqual([])
   })
 })
