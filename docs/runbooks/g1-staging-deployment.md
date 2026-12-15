@@ -96,13 +96,19 @@ registry or the shared-account approval flag must be set.
      `GET /api/health` (bounded retries only for connection failure or edge
      propagation `404` responses: `error code: 1042` or the workers.dev HTML
      `Page not found` page);
+   - default staging vars include `OPENCODE_MODEL`, `POLL_SECONDS`,
+     `IDLE_CLOSE_SECONDS=30` (staging divergence from production 300s, recorded
+     in receipts), `MCP_ENABLED=1`, `PROVIDER_CHANNEL_MODES=off` and
+     `CONTAINER_INSTANCE_PROFILE`; `G1_WORKER_VARS_JSON` is a complete override
+     and must include `TENANCY_MODE`, `APP_ORIGIN` and `EMAIL_FROM`;
    - export `G1_STAGING_D1_ID`, names/URL and `G1_APPLIED_MIGRATIONS` to
      `GITHUB_ENV` for later steps;
    - on any operational failure after resource creation, invoke existing
      `runCleanup` for exact resources and report the cleanup receipt.
-5. Full `preflight.ts` verification, then `run.ts` deployed suites.
-6. Upload allowlisted redacted receipts (`g1-*.json`, 7-day retention).
-7. `if: always()` cleanup: `preflight.ts --repo-only`, then
+5. Full `preflight.ts` verification, then `run.ts` deployed suites with
+   per-suite quota reset, 60s request timeout and a read-only `cf r2` probe
+   wired from `G1_STAGING_R2_BUCKET`.
+6. `if: always()` cleanup: `preflight.ts --repo-only`, then
    `staging-deploy.ts --teardown` which re-checks production guards, deletes
    Worker, container applications matching the exact name, D1 by name/ID, and
    the run-scoped R2 bucket after deleting only objects under the expected
@@ -110,8 +116,11 @@ registry or the shared-account approval flag must be set.
    quarantined), then verifies absence via list commands. Existence
    list errors are unconfirmed, not absent. Generated deploy artifacts are
    removed only if their config carries the generated marker; unrecognized
-   files are preserved. Unconfirmed cleanup exits non-zero and must be
+   files are preserved. `finalize-receipts.ts` writes this cleanup receipt into
+   each suite receipt; unconfirmed cleanup exits non-zero and must be
    quarantined/force-deleted manually.
+7. Upload allowlisted redacted receipts (`g1-*.json` and `g1-*.md`, 7-day
+   retention) after cleanup finalization.
 
 ## Cost and budget
 

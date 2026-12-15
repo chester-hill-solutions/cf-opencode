@@ -421,7 +421,10 @@ async function alertsCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<
     await resetPolicies(ctx)
     await applyQuotaPolicies(db, {
       account: { maxContainers: 4 },
-      tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 0 }],
+      tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 1 }],
+    })
+    await insertStagingLease(db, {
+      leaseID: `${ctx.runID}-alert-hold`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
     })
     const conv = uniqueConversation(ctx, fixture.agents.a1, fixture.channels.a1, "alert-reject")
     await client.post(conversationPath(fixture, conv, "messages"), {

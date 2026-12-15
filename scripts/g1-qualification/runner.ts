@@ -1,5 +1,5 @@
 import { redactionFindings, type ObservedValue, type ReceiptCheck } from "./receipt"
-import type { HttpClient } from "./http"
+import type { HttpClient, HttpResult } from "./http"
 import type { D1Like } from "./d1"
 import type { CoreFixture, SeedKey } from "./seed"
 import type { CandidateSnapshot } from "./receipt"
@@ -110,6 +110,12 @@ export class CheckRecorder {
         ...(observation.inputHashes ? { inputHashes: observation.inputHashes } : {}),
       })
     } catch (error) {
+      if (process.env.G1_DEBUG === "1") {
+        const message = error instanceof Error
+          ? error.message
+          : typeof error === "object" && error !== null ? JSON.stringify(error) : String(error)
+        console.error("G1_CHECK_ERROR", checkID, message.slice(0, 240))
+      }
       this.checks.push({
         checkID,
         expected,
@@ -125,6 +131,20 @@ export class CheckRecorder {
   }
 }
 
+
+export const MCP_ACCEPT_HEADERS = { accept: "application/json, text/event-stream" } as const
+
+/** MCP streamable HTTP may answer JSON directly or as SSE data frames. */
+export function mcpPayload(result: HttpResult): unknown {
+  if (result.json !== undefined) return result.json
+  const line = (result.text ?? "").split(/\r?\n/).find(item => item.startsWith("data:"))
+  if (!line) return undefined
+  try {
+    return JSON.parse(line.slice(5).trim()) as unknown
+  } catch {
+    return undefined
+  }
+}
 
 /** Small branch-free helpers keep qualification check callbacks readable and lint-complexity low. */
 export function all(...values: boolean[]): boolean { return values.every(Boolean) }

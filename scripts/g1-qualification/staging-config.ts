@@ -123,6 +123,11 @@ function defaultWorkerVars(env: Record<string, string | undefined>, origin: stri
     EMAIL_FROM: DEFAULT_EMAIL_FROM,
     PROVIDER_CHANNEL_MODES: "off",
     CONTAINER_INSTANCE_PROFILE: imageProfile,
+    OPENCODE_MODEL: "opencode/deepseek-v4.1-flash",
+    POLL_SECONDS: "2",
+    // Staging may use a shorter inactivity window; production keeps 300 seconds.
+    IDLE_CLOSE_SECONDS: "30",
+    MCP_ENABLED: "1",
   }
 }
 
