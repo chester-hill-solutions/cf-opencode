@@ -139,7 +139,7 @@ export const flows: Flow[] = [
     "GET:/api/models boundary:GET:/api/models tool:aboiteau_capabilities",
     "capability discovery", "Check the credential and available models", "No private models outside the grant"),
   flow("operate", "Inspect host health and limits", "operator", "state",
-    "GET:/api/health GET:/api/usage GET:/api/metrics GET:/api/leases boundary:GET:/api/usage",
+    "GET:/api/health GET:/api/usage GET:/api/metrics GET:/api/leases forward:/api/limits boundary:GET:/api/usage boundary:GET:/api/limits",
     "inspect usage", "Review last confirmed observation", "Never report missing usage as zero", read),
   flow("diagnose", "Diagnose the active runtime", "operator", "mixed",
     "GET:/api/alerts DELETE:/api/alerts POST:/api/alerts/check GET:@/debug GET:@/debug/messages GET:@/debug/providers POST:@/debug/snapshot/invalidate",

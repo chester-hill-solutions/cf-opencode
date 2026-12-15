@@ -36,6 +36,12 @@ const COUNTERS: Array<[string, string, Alert["severity"]]> = [
   ["slack.form.failed", "Failed Slack question deliveries (check bot scopes and channel access)", "escalation"],
   ["checkpoint.failed", "Failed checkpoints", "escalation"],
   ["snapshot.failed", "Failed snapshots", "escalation"],
+  ["quota.rejected", "Quota/capacity refusals", "notice"],
+  ["quota.blocked", "Queued work blocked by quota", "notice"],
+  ["quota.stopped", "Containers stopped by quota", "escalation"],
+  ["quota.storage_rejected", "Storage quota refusals", "escalation"],
+  ["quota.unavailable", "Quota authority unavailable", "escalation"],
+  ["quota.lease.stop_failed", "Quota stop could not be confirmed", "escalation"],
 ]
 
 export function evaluateAlerts(input: AlertInput): Alert[] {

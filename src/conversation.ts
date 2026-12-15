@@ -16,9 +16,10 @@ import { NativeExecutionUsage } from "./conversation/native-execution-usage"
 import { ConversationRecoveryActions } from "./conversation/recovery-actions"
 import { ConversationControlPlane, type PermissionRequest, type SlackFormRequest } from "./conversation/control-plane"
 import { ConversationImages, imageSettings } from "./conversation/images"
-import { ConversationLease } from "./conversation/lease"
+import { ConversationLease, LeaseQuotaRefusedError } from "./conversation/lease"
+import { ConversationQuota } from "./conversation/quota"
 import { renewConversationLease } from "./conversation/lease-renewal"
-import { ConversationBudgetReservations, type BudgetReservationResult } from "./conversation/budget-reservations"
+import { ConversationBudgetReservations, slackBudgetAcquireResult, type BudgetReservationResult } from "./conversation/budget-reservations"
 import { ConversationTurnExecution } from "./conversation/turn-execution"
 import { ConversationTurnObservation, readStopObservation } from "./conversation/turn-observation"
 import { ConversationReadiness } from "./conversation/readiness"
@@ -122,6 +123,7 @@ export class Conversation extends DurableObject<Env> {
   private readonly controlPlane: ConversationControlPlane
   private readonly images: ConversationImages
   private readonly leases: ConversationLease
+  private quotaPort?: ConversationQuota
   private readonly budgetReservations: ConversationBudgetReservations
   private readonly turnExecution: ConversationTurnExecution
   private readonly turnObserver: ConversationTurnObservation
@@ -148,12 +150,9 @@ export class Conversation extends DurableObject<Env> {
   private readonly githubReviews: GitHubReviewAutomation
   private consecutiveFailures = 0
   private key?: string
-
   constructor(ctx: DurableObjectState, env: Env, embedded?: EmbeddedSessionHost & { harness: import("agents/harness/opencode").OpenCodeHarness }) {
-    super(ctx, env)
-    ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
-    this.key = ctx.id.name
-    this.store = new ConversationStore(ctx.storage)
+    super(ctx, env); ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
+    this.key = ctx.id.name; this.store = new ConversationStore(ctx.storage)
     if (embedded) this.nativeUsage = new NativeExecutionUsage(ctx.storage)
     const platform = { container: () => this.ctx.container, transportEnabled: () => Boolean(this.transport || this.env.CONTAINER_URL || embedded) }
     const workspace = () => ({ key: this.key, settings: () => this.settings(), platform })
@@ -221,8 +220,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.lifecycle = new Lifecycle(this)
     if (embedded) this.lifecycle.use(embedded.harness)
-    this.eventStream = new ConversationEventStream(this.store)
-    this.lifecycle.use(this.eventStream)
+    this.eventStream = new ConversationEventStream(this.store); this.lifecycle.use(this.eventStream)
     this.scheduler = this.createScheduler()
     this.lifecycle.use(this.scheduler.capability)
     this.recoveryActions = this.createRecoveryActions()
@@ -264,6 +262,7 @@ export class Conversation extends DurableObject<Env> {
       storage: ctx.storage,
       store: this.store,
       settings: () => this.settingsDO,
+      quota: this.quota.budget,
       jobs: () => ({
         cancelQueuedAdmission: () => this.scheduler.cancel("admission:retry"),
         observe: (at, payload) => this.scheduler.schedule("turn:observe", at, payload),
@@ -276,6 +275,7 @@ export class Conversation extends DurableObject<Env> {
       store: this.store,
       storage: ctx.storage,
       bucket: env.CHECKPOINTS,
+      quota: this.quota.storage,
       archiveEnv: env,
       getControl: () => this.runtime.port(CONTROL_PORT),
       retry: {
@@ -378,6 +378,7 @@ export class Conversation extends DurableObject<Env> {
       storage: ctx.storage,
       store: this.store,
       budgetReservations: this.budgetReservations,
+      quota: this.quota,
       session: this.sessions,
       verifyRevision: (revision) => verifyWorkspaceRevision(revision, this.store, this.workspaceChecks,
         () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY)),
@@ -466,7 +467,6 @@ export class Conversation extends DurableObject<Env> {
         cancel: () => this.scheduler.cancel("container:idle"), has: () => this.scheduler.has("container:idle"),
       },
     })
-
     this.deliveryControls = new ConversationDeliveryControls({
       storage: ctx.storage,
       store: this.store,
@@ -516,7 +516,7 @@ export class Conversation extends DurableObject<Env> {
       sessions: this.sessions,
       admissions: this.admissions,
       budget: {
-        acquire: () => this.acquireBudgetReservation(),
+        acquire: async () => slackBudgetAcquireResult(await this.acquireBudgetReservation()),
         markDispatched: (reservation, baseline, turn) => this.markBudgetReservationDispatched(reservation, baseline, { turn }),
       },
       controlPlane: this.controlPlane,
@@ -541,7 +541,6 @@ export class Conversation extends DurableObject<Env> {
       conversationKey: () => this.key ?? this.ctx.id.name ?? this.ctx.id.toString(),
       env: () => slackWorkspaceEnvironment(this.env),
     })
-
     this.reconciliation = new ConversationReconciliation({
       storage: ctx.storage,
       store: this.store,
@@ -617,6 +616,14 @@ export class Conversation extends DurableObject<Env> {
       send: (target, text, format) => this.slackAdapter.postFinalReply(target, text, format), noteAutomationSettled: (turnID, text) => this.automations.noteTurnSettled(turnID, text),
     })
   }
+  private get quota(): ConversationQuota {
+    return this.quotaPort ??= new ConversationQuota({
+      env: this.env, key: () => this.key, store: this.store, count: name => this.count(name),
+      stopRuntime: () => this.runtimeAccess.exclusive(() => this.runtime.stop()),
+      releaseLease: () => this.leases.releaseAfterStop(),
+      event: message => this.deliver({ type: "error", message }),
+    })
+  }
 
   private createRecoveryActions(): ConversationRecoveryActions {
     return new ConversationRecoveryActions({
@@ -641,11 +648,9 @@ export class Conversation extends DurableObject<Env> {
       },
     })
   }
-
   private nativeLeaseEnabled(): boolean {
     return Boolean(this.ctx.container && !this.transport && !this.env.CONTAINER_URL && (this.key ?? this.ctx.id.name) !== ONBOARDING_KEY)
   }
-
   /** Old native containers may predate the durable lease intent and renewal job. */
   private async scheduleLeaseAdoptionIfNeeded(): Promise<void> {
     if (!this.nativeLeaseEnabled() || !this.ctx.container?.running || await this.leases.status()) return
@@ -653,7 +658,6 @@ export class Conversation extends DurableObject<Env> {
       await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
     }
   }
-
   async fetch(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
@@ -673,7 +677,6 @@ export class Conversation extends DurableObject<Env> {
     await this.scheduler.captureLegacyAlarmMigration(false)
     return this.lifecycle.fetch(request)
   }
-
   /** Passive reads and workspace-specific control routes do not start the runtime. */
   private passiveWorkspaceRoute(request: Request, path: string): Promise<Response> | undefined {
     if (path === WORKSPACE_ACCESS_MIGRATE_PATH) return this.workspaceAccess.route(request)
@@ -689,7 +692,6 @@ export class Conversation extends DurableObject<Env> {
     if (path === "/providers/repair") return this.providerRepair.fetch(request)
     return undefined
   }
-
   async onRequest(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
     if (identityError) return identityError
@@ -705,7 +707,6 @@ export class Conversation extends DurableObject<Env> {
       throw error
     }
   }
-
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
     if (isIssueWorkPath(url.pathname)) return handleIssueWork(request, this.feedbackPorts())
@@ -835,7 +836,6 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/delete" && request.method === "DELETE") return this.onDelete()
     return new Response("not found", { status: 404 })
   }
-
   private acceptForwardedIdentity(request: Request): Response | undefined {
     const forwardedKey = request.headers.get("x-conversation-key") ?? undefined
     const canonicalKey = this.ctx.id.name
@@ -846,7 +846,6 @@ export class Conversation extends DurableObject<Env> {
     if (!this.key && forwardedKey) this.key = forwardedKey
     return undefined
   }
-
   private workspaceRepository(request: Request): Promise<Response> {
     return workspaceRepositoryRoute(request, {
       store: this.store, storage: this.ctx.storage, settings: () => this.settings(), rollout: { env: this.env, key: this.key },
@@ -855,12 +854,10 @@ export class Conversation extends DurableObject<Env> {
         this.runtime.ready || this.runtime.generation || this.ctx.container?.running || await this.runtimeUpgrades.hasPending()),
     })
   }
-
   /** Push the bound branch and open a draft pull request; never during a turn. */
   private async workspacePublish(request: Request): Promise<Response> {
     return workspacePublishRoute(request, this.publishDeps(request.headers.get("x-aboiteau-agent-publish") === "1"))
   }
-
   private publishDeps(agentPublish: boolean): WorkspacePublishDeps {
     return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
       preparePush: () => installPushGitEgress(this.ctx, this.ctx.container, this.key || this.ctx.id.name || this.ctx.id.toString()),
@@ -868,7 +865,6 @@ export class Conversation extends DurableObject<Env> {
   }
   /** Server-resolved reviewed publish for Slack `!publish now` (R2-9.8a). */
   private async workspacePublishReviewed(requestID: string): Promise<Response> { return workspacePublishReviewedSelection(this.publishDeps(false), requestID) }
-
   private createGitHubReviewAutomation(): GitHubReviewAutomation {
     return new GitHubReviewAutomation({
       env: this.env, id: this.ctx.id.toString(), storage: this.ctx.storage, store: this.store,
@@ -876,7 +872,6 @@ export class Conversation extends DurableObject<Env> {
       schedule: at => this.scheduler.schedule("github-review:run", at),
     })
   }
-
   private createScheduler(): ConversationScheduler {
     return new ConversationScheduler({
       storage: this.ctx.storage,
@@ -902,18 +897,15 @@ export class Conversation extends DurableObject<Env> {
       githubReviewWake: () => this.githubReviews.nextWake(),
     })
   }
-
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
       agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
-
   private automationScope(): Promise<AutomationScope | null> {
     return Promise.all([this.workspaceLifecycle.profile(), this.store.get()]).then(([profile, state]) => workAutomationScope(profile, state, this.key === ONBOARDING_KEY))
   }
-
   private async workspaceSyncBlocked(): Promise<boolean> {
     const state = await this.store.get()
     if ((state.phase ?? "idle") !== "idle" || state.queue?.length || state.budgetReservation || state.settlementError) return true
@@ -921,7 +913,6 @@ export class Conversation extends DurableObject<Env> {
     return (await Promise.all([this.runtimeUpgrades.hasPending(), this.providerRepair.hasPending(),
       this.workspaceLifecycle.hasPending()])).some(Boolean)
   }
-
   private workspacePreflight(request: Request): Promise<Response> {
     return workspacePreflightRoute(request, {
       warm: () => Boolean(this.runtime.ready && this.runtime.generation),
@@ -948,6 +939,7 @@ export class Conversation extends DurableObject<Env> {
         acquire: () => this.acquireBudgetReservation(),
         dispatch: (reservation, baseline) => this.markBudgetReservationDispatched(reservation, baseline),
       },
+      quota: this.quota,
       prompt: this.host.submit,
       nativeCheckGrants: operatorNativeCheckGrants(this.store),
       nativeUsage: this.nativeUsage,
@@ -1261,13 +1253,21 @@ export class Conversation extends DurableObject<Env> {
     return undefined
   }
 
-  private processLeaseRenew(payload: ConversationJobPayload): Promise<undefined> {
-    return renewConversationLease({
-      status: () => this.leases.status(), ensureHeld: () => this.leases.ensureHeld(),
-      releaseUnused: () => this.leases.releaseUnused(), maintain: () => this.leases.maintain(),
-      nativeEnabled: () => this.nativeLeaseEnabled(), containerRunning: this.ctx.container?.running,
-      beforeRenew: () => this.idleClose.ensureScheduled().then(() => undefined).catch(() => undefined),
-    }, payload.reason)
+  private async processLeaseRenew(payload: ConversationJobPayload): Promise<undefined> {
+    try {
+      return await renewConversationLease({
+        status: () => this.leases.status(), ensureHeld: () => this.leases.ensureHeld(),
+        releaseUnused: () => this.leases.releaseUnused(), maintain: () => this.leases.maintain(),
+        nativeEnabled: () => this.nativeLeaseEnabled(), containerRunning: this.ctx.container?.running,
+        beforeRenew: () => this.idleClose.ensureScheduled().then(() => undefined).catch(() => undefined),
+      }, payload.reason)
+    } catch (error) {
+      if (error instanceof LeaseQuotaRefusedError) {
+        await this.quota.stopLeaseForQuota(error.refusal)
+        return undefined
+      }
+      throw error
+    }
   }
 
   // ---------------------------------------------------------------- container

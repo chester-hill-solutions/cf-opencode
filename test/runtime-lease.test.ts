@@ -1,7 +1,14 @@
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { ConversationLease } from "../src/conversation/lease"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaMigration from "../migrations/0005_tenancy_quota.sql?raw"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaIntegrationMigration from "../migrations/0006_quota_integration.sql?raw"
+import { applyMigration } from "./helpers/tenancy-schema"
+import { setAccountQuotaPolicy, setTenantQuotaPolicy } from "../src/tenancy-quota"
+import type { QuotaDatabase } from "../src/tenancy-quota-integration"
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -49,11 +56,23 @@ function makeLease(
 }
 
 async function centralLease(id: string): Promise<number | undefined> {
-  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
-  return runInDurableObject(settings, async (_instance, runtime) =>
-    runtime.storage.get<number>(`lease:${id}`),
-  )
+  const row = await (env.TENANCY as unknown as D1Database)
+    .prepare("SELECT expires_at FROM quota_leases WHERE lease_id = ?1 AND tenant_id = 'default' AND agent_id = 'default'")
+    .bind(id).first<{ expires_at: number }>()
+  return row?.expires_at
 }
+
+beforeAll(async () => {
+  const d1 = env.TENANCY as unknown as D1Database
+  await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaMigration)
+  await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaIntegrationMigration)
+  const now = Date.now()
+  await d1.prepare("INSERT OR IGNORE INTO tenants (id, slack_team_id, name, created_at) VALUES ('default', 'TDEFAULT', 'Default', ?1)").bind(now).run()
+  await d1.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES ('default', 'default', 'Default', ?1)").bind(now).run()
+  const db = env.TENANCY as unknown as QuotaDatabase
+  await setAccountQuotaPolicy(db, { maxContainers: 100 }, { now })
+  await setTenantQuotaPolicy(db, "default", { maxContainers: 100 }, { now })
+})
 
 describe("ConversationLease", () => {
   it("acquires and renews the Settings lease with a durable acknowledgement deadline", async () => {

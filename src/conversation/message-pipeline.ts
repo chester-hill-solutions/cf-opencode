@@ -15,6 +15,9 @@ import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
 import { describeRevision, submitWorkspaceRevision, waitingRevisionReceipt, type RevisionSubmission } from "./workspace-revision"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
+import { LeaseQuotaRefusedError } from "./lease-state"
+import { quotaRefusalResponse, quotaUnavailableResponse } from "../tenancy-quota"
+import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"
 import {
   queueAcceptedReceipt,
   queueRefusalReceipt,
@@ -60,6 +63,9 @@ export interface ConversationMessagePipelineOptions {
   budget: {
     acquire(): Promise<BudgetReservationResult>
     dispatch(reservation: BudgetReservation, baseline: string | undefined): Promise<boolean>
+  }
+  quota?: {
+    preflight(): Promise<QuotaAdmissionCheck | { kind: "skipped" }>
   }
   prompt(sessionID: string, text: string, operationID: string): Promise<void>
   deliver(event: ConversationEvent): Promise<void>
@@ -192,6 +198,9 @@ export class ConversationMessagePipeline {
   }
 
   private async admitImmediately(message: TurnMessage): Promise<Response> {
+    const quota = await this.options.quota?.preflight()
+    if (quota?.kind === "refused") return quotaRefusalResponse(quota.refusal)
+    if (quota?.kind === "unavailable") return quotaUnavailableResponse()
     const key = message.idempotencyKey
     const turn = this.messageTurn(message, "accepted")
     const decision: { refused?: Exclude<TurnBeginResult, { kind: "created" }> } = {}
@@ -293,6 +302,7 @@ export class ConversationMessagePipeline {
       if (error instanceof WorkspaceRepositoryImportUnavailableError) {
         return Response.json({ ok: false, error: error.message, code: error.code }, { status: 503 })
       }
+      if (error instanceof LeaseQuotaRefusedError) return quotaRefusalResponse(error.refusal)
       return this.queuedReceipt(message)
     }
   }
@@ -313,16 +323,20 @@ export class ConversationMessagePipeline {
     this.options.admissions.finishLocal()
     await this.options.store.advance("idle")
     await this.abandon(message, turn)
+    if (result.kind === "quota_refused") return quotaRefusalResponse(result.refusal)
+    if (result.kind === "quota_unavailable") return quotaUnavailableResponse()
     if (result.kind === "denied") {
+      const refusal = quotaRefusalResponse(result.refusal)
+      const body = await refusal.json() as Record<string, unknown>
       return Response.json(
         {
-          ok: false,
+          ...body,
           error: result.message,
           spentUSD: result.spentUSD,
           reservedUSD: result.reservedUSD,
           budgetUSD: result.budgetUSD,
         },
-        { status: 429 },
+        { status: 429, headers: refusal.headers },
       )
     }
     return Response.json({ ok: false, error: result.message, reservation: result.kind }, { status: 503 })

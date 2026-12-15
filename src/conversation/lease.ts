@@ -1,11 +1,55 @@
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
-import { isConversationLeaseRecord, type ConversationLeaseRecord } from "./lease-state"
+import { isConversationLeaseRecord, LeaseQuotaRefusedError, type ConversationLeaseRecord } from "./lease-state"
+import { QUOTA_LIMITS, QUOTA_SCOPES, type QuotaRefusal } from "../tenancy-quota-contract"
+export { LeaseQuotaRefusedError } from "./lease-state"
 export type { ConversationLeaseRecord } from "./lease-state"
 
 const LEASE_TTL_MS = 10 * 60_000
 const LEASE_RENEW_MS = LEASE_TTL_MS / 2
 const LEASE_RETRY_MS = 30_000
+
+const QUOTA_LIMIT_SET: readonly unknown[] = QUOTA_LIMITS
+const QUOTA_SCOPE_SET: readonly unknown[] = QUOTA_SCOPES
+
+function parseQuotaScope(quota: Record<string, unknown>): Pick<QuotaRefusal["quota"], "limit" | "scope"> | undefined {
+  if (!QUOTA_LIMIT_SET.includes(quota.limit)) return undefined
+  if (!QUOTA_SCOPE_SET.includes(quota.scope)) return undefined
+  return {
+    limit: quota.limit as QuotaRefusal["quota"]["limit"],
+    scope: quota.scope as QuotaRefusal["quota"]["scope"],
+  }
+}
+
+function parseQuotaExtras(quota: Record<string, unknown>): Partial<Pick<QuotaRefusal["quota"], "retryAt" | "metric">> {
+  const retryAt = typeof quota.retryAt === "string" ? { retryAt: quota.retryAt } : {}
+  const metric: { metric?: "bytes" | "objects" } = quota.metric === "bytes" || quota.metric === "objects"
+    ? { metric: quota.metric } : {}
+  return { ...retryAt, ...metric }
+}
+
+function parseQuotaDetail(value: unknown): QuotaRefusal["quota"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const quota = value as Record<string, unknown>
+  const identity = parseQuotaScope(quota)
+  const { used, max } = quota
+  if (!identity || typeof used !== "number" || !Number.isFinite(used) || typeof max !== "number" || !Number.isFinite(max)) return undefined
+  return { ...identity, used, max, ...parseQuotaExtras(quota) }
+}
+
+function parseQuotaRefusal(value: unknown): QuotaRefusal | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const body = value as Record<string, unknown>
+  if (body.code !== "quota_exceeded") return undefined
+  const quota = parseQuotaDetail(body.quota)
+  if (!quota) return undefined
+  return {
+    ok: false,
+    code: "quota_exceeded",
+    error: typeof body.error === "string" ? body.error : `quota exceeded: ${quota.limit}`,
+    quota,
+  }
+}
 
 export interface LeaseSettingsPort {
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>
@@ -174,6 +218,12 @@ export class ConversationLease {
       throw new Error("container lease authority unavailable")
     }
     if (response.status === 429) {
+      let parsed: unknown
+      try { parsed = await response.json() } catch { parsed = undefined }
+      const refusal = parseQuotaRefusal(parsed) ?? {
+        ok: false as const, code: "quota_exceeded" as const, error: "container capacity reached",
+        quota: { limit: "containers" as const, scope: "agent" as const, used: 0, max: 0 },
+      }
       await this.persistIntent({ ...pending, errorCode: "capacity" }, "lease-renew-retry")
       try {
         void this.options.count?.("capacity.rejected").catch(() => {})
@@ -181,7 +231,7 @@ export class ConversationLease {
         // Advisory counters cannot change the authority's rejection.
       }
       this.emitTelemetry("lease.failed", "failed", "capacity")
-      throw new Error("container capacity reached")
+      throw new LeaseQuotaRefusedError(refusal)
     }
     if (!response.ok || !(await acknowledges(response))) {
       await this.persistIntent({ ...pending, errorCode: "authority_unavailable" }, "lease-renew-retry")

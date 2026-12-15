@@ -62,5 +62,11 @@ export async function applyMigration(database: TenancyTestDatabase, migration: u
     .split("\n")
     .filter(line => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA"))
     .join("\n")
+  if (/CREATE TABLE tenants_auth_rebuild/.test(sql)) {
+    for (const table of ["quota_storage_objects", "quota_usage_holds", "quota_usage_daily", "container_minute_intervals",
+      "quota_leases", "agent_quota_policies", "tenant_quota_policies", "account_quota_policies"]) {
+      await database.prepare(`DROP TABLE IF EXISTS ${table}`).run()
+    }
+  }
   for (const statement of splitMigrationStatements(sql)) await database.prepare(statement).run()
 }

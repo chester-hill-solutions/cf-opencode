@@ -49,6 +49,8 @@ import { tenancyAdminRoute } from "./tenancy-admin"
 import { tenantKeysRoute } from "./api-key-routes"
 import { conversationListRoute, usageRoute } from "./api-key-http"
 import { accountStateKey } from "./tenancy"
+import { limitsApiRoute, operatorLeasesRoute } from "./quota-limits-route"
+import { reserveOnboardingSeed } from "./quota-seed"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
@@ -222,6 +224,11 @@ async function permissionRoute(
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
+async function limitManualAdmission(env: Env, request: Request, parts: string[]): Promise<Response | undefined> {
+  if (request.method !== "POST" || !isManualAdmission(parts)) return undefined
+  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
+}
+
 async function handleApi(
   request: Request,
   env: Env,
@@ -232,10 +239,8 @@ async function handleApi(
 
   // Message creation is the cost-driving endpoint; keep it behind the
   // per-client rate limit before any container work is scheduled.
-  if (request.method === "POST" && isManualAdmission(parts)) {
-    const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
-    if (limited) return limited
-  }
+  const limited = await limitManualAdmission(env, request, parts)
+  if (limited) return limited
 
   if (parts[1] === "health" && request.method === "GET") {
     return healthCheck(env)
@@ -243,13 +248,13 @@ async function handleApi(
 
   if (parts[1] === "usage" && request.method === "GET") return usageRoute(env, url, actor)
 
+  if (parts[1] === "limits") return limitsApiRoute(request, env, url, actor)
+
   if (parts[1] === "metrics" && request.method === "GET") {
     return settingsDo(env, `/metrics${url.search}`)
   }
 
-  if (parts[1] === "leases" && request.method === "GET") {
-    return settingsDo(env, "/leases")
-  }
+  if (parts[1] === "leases" && request.method === "GET") return operatorLeasesRoute(env)
 
   if (parts[1] === "alerts" && parts[2] === "check" && request.method === "POST") {
     return checkAlerts(env)
@@ -494,6 +499,59 @@ const GITHUB_USER_URL = "https://api.github.com/user"
 /** The conversation DO whose container performs provider onboarding. */
 const ONBOARDING_KEY = "onboarding"
 
+async function providerConnectedForFinish(env: Env): Promise<Response | undefined> {
+  const current = (await (await settingsDo(env, "/get")).json()) as {
+    onboarding?: { opencodeConnectedAt?: number }
+  }
+  if (current.onboarding?.opencodeConnectedAt) return undefined
+  const status = await conversationStub(env, ONBOARDING_KEY).fetch("https://conversation/provider-status")
+  if (!status.ok) {
+    return Response.json({ error: "provider status unavailable", retryable: true }, { status: 503 })
+  }
+  const body = (await status.json()) as { connected?: boolean }
+  return body.connected === true ? undefined : Response.json({ error: "connect a provider before finishing" }, { status: 400 })
+}
+
+async function storeOnboardingSnapshot(env: Env, bytes: Uint8Array<ArrayBuffer>): Promise<{ snapshot: boolean; response?: Response }> {
+  const master = env.VAULT_MASTER_KEY
+  const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
+  const stored = key ? await encryptBytes(bytes, key) : bytes
+  const seedKey = accountStateKey(seedAgent(env, ONBOARDING_KEY))
+  const reservation = await reserveOnboardingSeed(env, seedKey, stored.byteLength)
+  if (reservation.response) return { snapshot: false, response: reservation.response }
+  try {
+    await env.CHECKPOINTS.put(seedKey, stored, {
+      httpMetadata: { contentType: "application/gzip" },
+      ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
+    })
+  } catch (error) { await reservation.revert?.(); throw error }
+  return { snapshot: true }
+}
+
+async function finishOnboarding(env: Env): Promise<Response> {
+  const unconnected = await providerConnectedForFinish(env)
+  if (unconnected) return unconnected
+  let outcome: { snapshot: boolean; response?: Response } = { snapshot: false }
+  if (encryptionRequired(env)) {
+    logEvent("onboarding.snapshot.skipped", { reason: "vault_key_missing" })
+  } else {
+    try {
+      const res = await conversationStub(env, ONBOARDING_KEY).fetch("https://conversation/onboarding/state-checkpoint")
+      const bytes = res.ok ? new Uint8Array(await res.arrayBuffer()) : new Uint8Array()
+      if (bytes.byteLength > 0) outcome = await storeOnboardingSnapshot(env, bytes)
+    } catch {
+      // A missing state only means the next conversation reconnects.
+    }
+  }
+  if (outcome.response) return outcome.response
+  const now = Date.now()
+  await settingsDo(env, "/onboarding", {
+    completedAt: now,
+    ...(outcome.snapshot ? { opencodeConnectedAt: now } : {}),
+  })
+  return Response.json({ ok: true, snapshot: outcome.snapshot })
+}
+
 export async function handleOnboarding(
   request: Request,
   env: Env,
@@ -590,67 +648,7 @@ export async function handleOnboarding(
     return Response.json({ ok: true })
   }
 
-  // Persist the account state (OpenCode config + credentials) so every new
-  // conversation starts already connected.
-  if (section === "finish" && request.method === "POST") {
-    // The wizard disables Finish without a provider; enforce it on the server
-    // too, since the API is reachable directly.
-    const current = (await (await settingsDo(env, "/get")).json()) as {
-      onboarding?: { opencodeConnectedAt?: number }
-    }
-    if (!current.onboarding?.opencodeConnectedAt) {
-      const conversation = conversationStub(env, ONBOARDING_KEY)
-      // Ask the owning runtime for a small serialized status, rather than
-      // parsing a forwarded (possibly compressed) provider response across DOs.
-      const status = await conversation.fetch("https://conversation/provider-status")
-      if (!status.ok) {
-        return Response.json(
-          { error: "provider status unavailable", retryable: true },
-          { status: 503 },
-        )
-      }
-      const body = (await status.json()) as { connected?: boolean }
-      if (body.connected !== true) {
-        return Response.json({ error: "connect a provider before finishing" }, { status: 400 })
-      }
-    }
-
-    let snapshot = false
-    // The account snapshot carries provider credentials. Without a vault key it
-    // is skipped rather than written to R2 in plaintext; the next conversation
-    // simply reconnects the provider.
-    if (encryptionRequired(env)) {
-      logEvent("onboarding.snapshot.skipped", { reason: "vault_key_missing" })
-    } else {
-      try {
-        const conversation = conversationStub(env, ONBOARDING_KEY)
-        const res = await conversation.fetch("https://conversation/onboarding/state-checkpoint")
-        if (res.ok) {
-          const bytes = await res.arrayBuffer()
-          if (bytes.byteLength > 0) {
-            const master = env.VAULT_MASTER_KEY
-            const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
-            const stored = key
-              ? await encryptBytes(new Uint8Array(bytes), key)
-              : new Uint8Array(bytes)
-            await env.CHECKPOINTS.put(accountStateKey(seedAgent(env, ONBOARDING_KEY)), stored, {
-              httpMetadata: { contentType: "application/gzip" },
-              ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
-            })
-            snapshot = true
-          }
-        }
-      } catch {
-        // A missing state only means the next conversation reconnects.
-      }
-    }
-    const now = Date.now()
-    await settingsDo(env, "/onboarding", {
-      completedAt: now,
-      ...(snapshot ? { opencodeConnectedAt: now } : {}),
-    })
-    return Response.json({ ok: true, snapshot })
-  }
+  if (section === "finish" && request.method === "POST") return finishOnboarding(env)
 
   return Response.json({ error: "not found" }, { status: 404 })
 }

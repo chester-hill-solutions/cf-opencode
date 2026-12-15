@@ -14,6 +14,9 @@ import { postAlert } from "./alert-delivery"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import { settingsDo } from "./worker-routes"
+import { sweepExpiredQuotaLeases } from "./tenancy-quota"
+import { asQuotaDatabase } from "./tenancy-quota-integration"
+import { getQuotaLeaseOverview } from "./tenancy-quota-leases"
 
 /**
  * Daily high-water counter for unreadable alert sources. Alert marks are
@@ -63,10 +66,19 @@ async function escalateSourceFailures(env: Env, sources: AlertSources): Promise<
  * and the tenant-level budget stay in the Settings DO, so a retry of the same
  * aggregate posts nothing new.
  */
+async function quotaLeaseCounts(env: Env): Promise<{ cap: number; active: number }> {
+  const db = asQuotaDatabase(env.TENANCY)
+  if (!db) return { cap: 0, active: 0 }
+  await sweepExpiredQuotaLeases(db).catch(() => undefined)
+  const result = await getQuotaLeaseOverview(db).catch(() => undefined)
+  if (!result || result.kind !== "ok") return { cap: 0, active: 0 }
+  return { cap: result.overview.cap, active: result.overview.active.length }
+}
+
 export async function checkAlerts(env: Env): Promise<Response> {
-  const [sources, leasesRes] = await Promise.all([
+  const [sources, leases] = await Promise.all([
     collectAlertSources(env),
-    settingsDo(env, "/leases"),
+    quotaLeaseCounts(env),
   ])
   for (const failure of sources.failures) {
     logEvent("alert.source.failed", {
@@ -83,19 +95,11 @@ export async function checkAlerts(env: Env): Promise<Response> {
       residual: sources.residual.length,
     })
   }
-  const leasesBody = (await leasesRes.json().catch(() => ({}))) as {
-    cap?: number
-    active?: unknown[]
-  }
-
   const checked = await settingsDo(env, "/alerts/check", {
     metrics: sources.metrics,
     spendUSD: sources.spendUSD,
     budgetUSD: sources.budgetUSD,
-    leases: {
-      cap: leasesBody.cap ?? 0,
-      active: Array.isArray(leasesBody.active) ? leasesBody.active.length : 0,
-    },
+    leases,
   })
   const body = (await checked.json()) as { date: string; alerts: Alert[] }
   // Independent posts: no alert waits on another, so dispatch together.

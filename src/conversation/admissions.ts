@@ -14,6 +14,8 @@ import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AutomationBlock, AutomationQueueOwner } from "./automations"
 import type { WorkOrder } from "../work-order"
 import { queuedSource, type StartupSource } from "./startup-context"
+import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"
+import { blockQueuedQuota, retryQueuedQuotaUnavailable, type QueuedQuotaHost } from "./admission-quota"
 
 const POLL_MS = 2000
 
@@ -93,6 +95,9 @@ export interface ConversationAdmissionsOptions {
   storage: ConversationTransactionStorage
   store: ConversationStore
   budgetReservations: ConversationBudgetReservations
+  quota?: {
+    preflight(): Promise<QuotaAdmissionCheck | { kind: "skipped" }>
+  }
   session: {
     ensure(text: string, transport: "http" | "slack", slack?: SlackTarget, requestedModel?: string): Promise<string>
     baseline(sessionID: string): Promise<string | undefined>
@@ -126,36 +131,33 @@ export interface ConversationAdmissionsOptions {
 export class ConversationAdmissions {
   private admissionTail: Promise<unknown> = Promise.resolve()
   private admitting = false
-
   private readonly host: AdmissionMutation
-
+  private readonly quotaHost: QueuedQuotaHost
   constructor(private readonly options: ConversationAdmissionsOptions) {
     this.host = { store: options.store, storage: options.storage, jobs: options.jobs(options.storage) }
+    this.quotaHost = {
+      reschedule: (item, at, updates, reason) => this.scheduleQueuedRetry(item, at, updates, reason),
+      clearAdmitting: () => { this.admitting = false },
+    }
   }
-
   private emitLifecycle(input: Parameters<typeof emitConversationTelemetry>[0]): void {
     emitConversationTelemetry({ ...input, conversationID: this.options.conversationID }, this.options.telemetry)
   }
-
   get active(): boolean {
     return this.admitting
   }
-
   finishLocal(): void {
     this.admitting = false
   }
-
   withLock<T>(task: () => Promise<T>): Promise<T> {
     const run = this.admissionTail.then(task, task)
     this.admissionTail = run.then(() => undefined, () => undefined)
     return run
   }
-
   private async claimBlocked(state: ConversationState): Promise<boolean> {
     return this.options.recovery.active() || await this.options.recovery.pendingUpgrade() || Boolean(await this.options.recovery.pendingMaintenance?.()) ||
       (state.queue?.length ?? 0) > 0 || isBusyPhase(state.phase)
   }
-
   claim(accept?: (scope: AdmissionMutation) => Promise<boolean>): Promise<boolean> {
     return this.withLock(async () => {
       let claimed = false
@@ -183,7 +185,6 @@ export class ConversationAdmissions {
       return claimed
     })
   }
-
   async enqueue(text: string, slack?: SlackTarget, options: EnqueueOptions = {}): Promise<QueueAdmissionOutcome> {
     let outcome: QueueAdmissionOutcome
     try {
@@ -195,7 +196,6 @@ export class ConversationAdmissions {
     }
     return this.accepted(outcome, slack)
   }
-
   /** Caller holds the admission lock and transaction through its own receipt write. */
   async enqueueOwned(text: string, slack: SlackTarget | undefined, options: EnqueueOptions, scope = this.host): Promise<QueueAdmissionOutcome> {
     if (this.options.recovery.active()) return { kind: "unavailable", message: "conversation recovery is active" }
@@ -386,6 +386,15 @@ export class ConversationAdmissions {
   private async drainClaimedQueueHead(queued: QueuedMessage): Promise<boolean> {
     const blocked = queued.automation && await this.verifyAutomationOwner(queued.automation)
     if (blocked) return this.blockQueuedAutomation(queued, blocked)
+    const quota = await this.options.quota?.preflight()
+    if (quota?.kind === "refused") {
+      await blockQueuedQuota(this.options, queued, quota.refusal, this.quotaHost)
+      return false
+    }
+    if (quota?.kind === "unavailable") {
+      await retryQueuedQuotaUnavailable(this.options, queued, quota.reason, this.quotaHost)
+      return false
+    }
     let session: QueuedSession
     try { session = await this.prepareQueuedSession(queued) }
     catch (error) { return this.queuedSessionFailed(queued, error) }
@@ -578,6 +587,14 @@ export class ConversationAdmissions {
 
   private async reserveQueued(queued: QueuedMessage): Promise<BudgetReservation | undefined> {
     const reservation = await this.options.budgetReservations.acquire()
+    if (reservation.kind === "quota_refused") {
+      await blockQueuedQuota(this.options, queued, reservation.refusal, this.quotaHost)
+      return undefined
+    }
+    if (reservation.kind === "quota_unavailable") {
+      await retryQueuedQuotaUnavailable(this.options, queued, reservation.message, this.quotaHost)
+      return undefined
+    }
     if (reservation.kind === "denied") {
       await this.queuedBudgetDenied(queued, reservation.message)
       return undefined
@@ -669,7 +686,6 @@ export class ConversationAdmissions {
       }
       return false
     }
-
     // The dispatch marker already consumed this queued item atomically. A new
     // follow-up may have been queued while the provider request was pending.
     void this.options.delivery.count("queue.drained")
@@ -746,6 +762,7 @@ export class ConversationAdmissions {
         closedTurn: undefined,
         turnCompletion: undefined,
         turnRetry: undefined,
+        blocked: undefined,
       })
       if (!(await store.advance("running"))) {
         await store.patch({ phase: "running" })

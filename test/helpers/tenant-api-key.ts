@@ -39,6 +39,11 @@ async function ensureTenantAndAgent(
       "INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
     ).bind(within(scope.agentID), scope.tenantID, scope.agentID, now).run()
   }
+  const raw = db as unknown as D1Database
+  await raw.prepare("INSERT OR IGNORE INTO account_quota_policies (id, max_containers, updated_at) SELECT 'account', 1000, ?1 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_quota_policies')")
+    .bind(now).run().catch(() => undefined)
+  await raw.prepare("INSERT OR IGNORE INTO tenant_quota_policies (tenant_id, max_containers, updated_at) SELECT ?1, 100, ?2 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_quota_policies')")
+    .bind(within(scope.tenantID), now).run().catch(() => undefined)
 }
 
 export async function issueTestTenantKey(

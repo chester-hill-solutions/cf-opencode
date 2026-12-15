@@ -53,6 +53,10 @@ function isModelsPath(parts: string[]): boolean {
   return parts[0] === "api" && parts[1] === "models" && parts.length === 2
 }
 
+function isLimitsPath(parts: string[]): boolean {
+  return parts[0] === "api" && parts[1] === "limits" && parts.length === 2
+}
+
 function operatorOnlyConversationSuffix(suffix: string[]): boolean {
   const first = suffix[0]
   return first === "recovery" || first === "accounting" || first === "debug" ||
@@ -71,7 +75,7 @@ function operatorGlobalRoute(url: URL): boolean {
 function isTenantApiRoute(url: URL): boolean {
   const parts = partsOf(url)
   if (parts[0] !== "api") return false
-  return isModelsPath(parts) || isUsagePath(parts) || isConversationCollection(parts)
+  return isModelsPath(parts) || isUsagePath(parts) || isLimitsPath(parts) || isConversationCollection(parts)
 }
 
 async function conversationApiKeyGuard(
@@ -91,6 +95,7 @@ async function conversationApiKeyGuard(
 }
 
 function operatorRestriction(url: URL, parts: string[]): Response | undefined {
+  if (isLimitsPath(parts)) return undefined
   if (!isConversationPath(parts)) {
     return isTenantApiRoute(url) ? denialResponse(operatorTokenNotAllowed()) : undefined
   }
@@ -108,11 +113,12 @@ function missingCapability(capability: "conversations:read" | "usage:read"): Res
   })
 }
 
-type TenantRouteKind = "collection" | "usage" | "models" | "session"
+type TenantRouteKind = "collection" | "usage" | "limits" | "models" | "session"
 
 function tenantRouteKind(parts: string[]): TenantRouteKind | undefined {
   if (isConversationCollection(parts)) return "collection"
   if (isUsagePath(parts)) return "usage"
+  if (isLimitsPath(parts)) return "limits"
   if (isModelsPath(parts)) return "models"
   if (parts[0] === "api" && parts[1] === "session") return "session"
   return undefined
@@ -122,7 +128,7 @@ function tenantRouteCapability(kind: TenantRouteKind, actor: Extract<AuthActor, 
   if (kind === "collection") {
     return actor.principal.capabilities.includes("conversations:read") ? undefined : missingCapability("conversations:read")
   }
-  if (kind === "usage") {
+  if (kind === "usage" || kind === "limits") {
     return actor.principal.capabilities.includes("usage:read") ? undefined : missingCapability("usage:read")
   }
   return undefined

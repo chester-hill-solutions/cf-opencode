@@ -10,8 +10,8 @@ management routes in `src/api-key-routes.ts`.
 
 | Credential | Routes | Notes |
 |---|---|---|
-| `OPERATOR_TOKEN` | `/api/tenants*`, `/api/agents*`, `/api/health`, `/api/metrics`, `/api/leases`, `/api/alerts*`, global `/api/settings`, operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`, `/debug/*`) and key management | Replaces `API_TOKEN`. Not accepted on tenant Work routes or `/mcp`. |
-| Tenant API key | `/api/conversations/:key/*`, `/api/usage`, `/api/models`, `/api/conversations`, `/api/tenants/:tenantID/keys` (tenant-scoped keys with `keys:manage`), and `/mcp` | Format `ska_v1_<kid>_<secret>`. Only the token SHA-256 digest is stored; the plaintext is returned once. |
+| `OPERATOR_TOKEN` | `/api/tenants*`, `/api/agents*`, `/api/health`, `/api/metrics`, `/api/leases`, `/api/limits?tenantID=...`, `/api/alerts*`, global `/api/settings`, operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`, `/debug/*`) and key management | Replaces `API_TOKEN`. Not accepted on tenant Work routes or `/mcp`. |
+| Tenant API key | `/api/conversations/:key/*`, `/api/usage`, `/api/limits`, `/api/models`, `/api/conversations`, `/api/tenants/:tenantID/keys` (tenant-scoped keys with `keys:manage`), and `/mcp` | Format `ska_v1_<kid>_<secret>`. Only the token SHA-256 digest is stored; the plaintext is returned once. `/api/usage` and `/api/limits` require `usage:read`; see [tenant quotas](tenancy-quota.md). |
 | Browser session | Work, settings, onboarding as signed-in owner/member | Unchanged; tenant-bound cookie and CSRF. |
 | Branch MCP grants | `/mcp/branches` via `BRANCH_MCP_GRANTS` | Separate expiring scoped delegation; not a tenant API key. |
 
@@ -126,7 +126,7 @@ there is no dual-credential adapter in the new code.
 
 ## What this does not do
 
-- It does not issue quotas/limits (R1-8) or close cross-tenant G1 evidence
-  (R1-9/R1-7).
+- It does not issue quotas/limits; see the [tenant quotas runbook](tenancy-quota.md).
+- It does not close cross-tenant G1 evidence (R1-9/R1-7).
 - It does not migrate legacy conversation DO history or checkpoints; a
   namespaced key addresses namespaced DOs.

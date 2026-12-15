@@ -11,7 +11,7 @@ import type { TurnObservation } from "../turn-observation"
 import { admissionFailureGuidance, conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import type { ConversationAdmissions } from "./admissions"
-import type { ConversationBudgetReservations } from "./budget-reservations"
+import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationControlPlane, SlackFormRequest } from "./control-plane"
 import type { ConversationRuntimeUpgrades } from "./runtime-upgrades"
 import type { ConversationTurnExecution } from "./turn-execution"
@@ -56,7 +56,7 @@ export interface ConversationSlackAdapterOptions {
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   admissions: Pick<ConversationAdmissions,
     "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active">
-  budget: Pick<ConversationBudgetReservations, "acquire"> & {
+  budget: { acquire(): Promise<Exclude<BudgetReservationResult, { kind: "quota_refused" | "quota_unavailable" }>> } & {
     markDispatched(reservation: BudgetReservation, baseline: string | undefined, turn: TurnRecord): Promise<boolean>
   }
   controlPlane: Pick<ConversationControlPlane, "pendingForms" | "replyToForm">

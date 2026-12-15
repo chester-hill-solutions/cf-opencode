@@ -25,12 +25,16 @@ export async function seedTenantBinding(
   const db = env.TENANCY
   if (!db) throw new Error("TENANCY binding is required for a tenant fixture")
   const at = Date.now()
-  await db.prepare("INSERT OR IGNORE INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+  await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET slack_team_id = excluded.slack_team_id")
     .bind(agent.tenantID, teamID, tenantName, at).run()
   await db.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(agent.agentID, agent.tenantID, agent.agentID, at).run()
   await db.prepare("INSERT OR REPLACE INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(teamID, channelID, agent.agentID, at).run()
+  await db.prepare("INSERT OR IGNORE INTO account_quota_policies (id, max_containers, updated_at) SELECT 'account', 1000, ?1 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_quota_policies')")
+    .bind(at).run().catch(() => undefined)
+  await db.prepare("INSERT OR IGNORE INTO tenant_quota_policies (tenant_id, max_containers, updated_at) SELECT ?1, 100, ?2 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_quota_policies')")
+    .bind(agent.tenantID, at).run().catch(() => undefined)
   return agent
 }
 

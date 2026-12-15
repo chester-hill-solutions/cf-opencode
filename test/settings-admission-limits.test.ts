@@ -5,6 +5,13 @@ import { liveModelHeader, providerRevisionHeader } from "../src/agent-provider-r
 import { buildPermissionRules, DENY_COMMANDS } from "../src/permissions"
 import { MAX_PERMISSION_PATTERNS } from "../src/settings"
 import { agentSettingsName } from "../src/vault"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaMigration from "../migrations/0005_tenancy_quota.sql?raw"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaIntegrationMigration from "../migrations/0006_quota_integration.sql?raw"
+import { applyMigration } from "./helpers/tenancy-schema"
+import { setAccountQuotaPolicy, setTenantQuotaPolicy } from "../src/tenancy-quota"
+import type { QuotaDatabase } from "../src/tenancy-quota-integration"
 
 function authority() {
   const agent = { tenantID: "limit-tests", agentID: crypto.randomUUID() }
@@ -40,6 +47,21 @@ function authority() {
   }
 }
 
+async function seedLeaseAuthority(agent: { tenantID: string; agentID: string }, maxContainers: number) {
+  const d1 = env.TENANCY as unknown as D1Database
+  await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaMigration)
+  await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaIntegrationMigration)
+  const now = Date.now()
+  await d1.prepare("INSERT OR IGNORE INTO tenants (id, slack_team_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+    .bind(agent.tenantID, "TLIMITS", "Limits", now).run()
+  await d1.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+    .bind(agent.agentID, agent.tenantID, "Agent", now).run()
+  const db = env.TENANCY as unknown as QuotaDatabase
+  await d1.prepare("DELETE FROM quota_leases WHERE tenant_id = ?1").bind(agent.tenantID).run()
+  await setAccountQuotaPolicy(db, { maxContainers: 10 }, { now })
+  await setTenantQuotaPolicy(db, agent.tenantID, { maxContainers }, { now })
+}
+
 describe("effective agent admission limits", () => {
   it("reserves only the remaining owner budget and keeps sibling agents independent", async () => {
     const agent = authority()
@@ -68,18 +90,21 @@ describe("effective agent admission limits", () => {
     expect((await agent.reserve("third")).status).toBe(200)
   })
 
-  it("renews existing leases above the new cap, waiting for an actual free slot", async () => {
+  it("re-checks lowered authority caps on renewal and waits for a free slot", async () => {
     const agent = authority()
+    await seedLeaseAuthority(agent.agent, 2)
     expect((await agent.acquire("a")).ok).toBe(true)
     expect((await agent.acquire("b")).ok).toBe(true)
     await agent.owner(0, 1)
+    await setTenantQuotaPolicy(env.TENANCY as unknown as QuotaDatabase, agent.agent.tenantID, { maxContainers: 1 }, { now: Date.now() })
     expect(await (await agent.get("leases")).json()).toMatchObject({ cap: 1, active: [{ id: "a" }, { id: "b" }] })
-    expect((await agent.acquire("a")).status).toBe(200)
+    expect((await agent.acquire("a")).status).toBe(429)
     expect((await agent.acquire("c")).status).toBe(429)
     expect((await agent.release("a")).ok).toBe(true)
     expect((await agent.acquire("c")).status).toBe(429)
     expect((await agent.release("b")).ok).toBe(true)
     expect((await agent.acquire("c")).status).toBe(200)
+    expect((await agent.release("c")).ok).toBe(true)
   })
 
   it("rejects a stale owner save and keeps tighter operator limits across unrelated edits", async () => {
@@ -87,6 +112,7 @@ describe("effective agent admission limits", () => {
     await agent.owner(0.5, 3)
     const stale = await agent.read()
     await agent.operator({ dailyBudgetUSD: 0.05, maxContainers: 1 })
+    await seedLeaseAuthority(agent.agent, 1)
     expect((await agent.save(stale, 0, 2)).status).toBe(409)
     expect((await agent.reserve("new")).status).toBe(429)
     expect((await agent.acquire("a")).status).toBe(200)
@@ -101,7 +127,10 @@ describe("effective agent admission limits", () => {
       dailyBudgetUSD: 0.5, maxContainers: 3, policyBounds: { dailyBudgetUSD: 0, maxContainers: 4 },
     })
     expect((await agent.reserve("new")).status).toBe(200)
+    await setTenantQuotaPolicy(env.TENANCY as unknown as QuotaDatabase, agent.agent.tenantID, { maxContainers: 2 }, { now: Date.now() })
     expect((await agent.acquire("b")).status).toBe(200)
+    expect((await agent.release("a")).ok).toBe(true)
+    expect((await agent.release("b")).ok).toBe(true)
   })
 
   it("rejects zero and higher limits when the operator imposes a cap", async () => {

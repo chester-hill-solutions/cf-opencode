@@ -37,6 +37,13 @@ describe("alert rules", () => {
       ? alert.severity === "notice" : true)).toBe(true)
   })
 
+  it("notices quota refusals, blocked queues and quota stops", () => {
+    expect(names({ metrics: {
+      "quota.rejected": 1, "quota.blocked": 1,
+      "quota.stopped": 1, "quota.storage_rejected": 1,
+    } })).toEqual(expect.arrayContaining(["quota.rejected", "quota.blocked", "quota.stopped", "quota.storage_rejected"]))
+  })
+
   it("alerts once per new high-water mark, not once per observation", () => {
     expect(names({ metrics: { "settlement.expired": 2 }, marks: { "settlement.expired": 2 } })).not.toContain("settlement.expired")
     expect(names({ metrics: { "settlement.expired": 3 }, marks: { "settlement.expired": 2 } })).toContain("settlement.expired")
