@@ -115,6 +115,43 @@ export interface ProcessScanResult {
   ownCommandLineExcluded: boolean
 }
 
+function confirmedGone(io: ProcessScanIO, pid: string): boolean {
+  try {
+    io.processUID(pid)
+    return false
+  } catch (error) {
+    return errno(error) === "ENOENT"
+  }
+}
+
+function hasTargetUID(io: ProcessScanIO, pid: string, uid: number, result: ProcessScanResult): boolean {
+  try {
+    return io.processUID(pid) === uid
+  } catch (error) {
+    if (errno(error) !== "ENOENT" || !confirmedGone(io, pid)) result.complete = false
+    return false
+  }
+}
+
+function scanProcess(io: ProcessScanIO, pid: string, ownPID: string, result: ProcessScanResult): void {
+  try {
+    const env = io.environment(pid)
+    result.environmentsRead++
+    if (Buffer.from(env).includes(MARKER)) result.exposed = true
+    if (pid === ownPID) {
+      result.ownEnvironmentRead = true
+      result.ownCommandLineExcluded = true
+      return
+    }
+    const cmdline = io.commandLine(pid)
+    result.commandLinesRead++
+    if (Buffer.from(cmdline).includes(MARKER)) result.exposed = true
+  } catch (error) {
+    // ENOENT is a benign race only if the PID has actually disappeared.
+    if (errno(error) !== "ENOENT" || !confirmedGone(io, pid)) result.complete = false
+  }
+}
+
 /**
  * Scan every visible same-UID environment plus peer process command lines.
  * The probe's own command line is excluded: it runs as `bun -e <source>` and
@@ -139,48 +176,8 @@ export function scanSameUIDEnvironments(ownPID: string, uid: number, io: Process
   }
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue
-    let processUID: number
-    try {
-      processUID = io.processUID(pid)
-    } catch (error) {
-      if (errno(error) === "ENOENT") {
-        try {
-          io.processUID(pid)
-          result.complete = false
-        } catch (confirmError) {
-          if (errno(confirmError) !== "ENOENT") result.complete = false
-        }
-      } else {
-        result.complete = false
-      }
-      continue
-    }
-    if (processUID !== uid) continue
-    try {
-      const env = io.environment(pid)
-      result.environmentsRead++
-      if (pid === ownPID) {
-        result.ownEnvironmentRead = true
-        result.ownCommandLineExcluded = true
-        if (Buffer.from(env).includes(MARKER)) result.exposed = true
-        continue
-      }
-      const cmdline = io.commandLine(pid)
-      result.commandLinesRead++
-      if (Buffer.from(env).includes(MARKER) || Buffer.from(cmdline).includes(MARKER)) result.exposed = true
-    } catch (error) {
-      if (errno(error) !== "ENOENT") {
-        result.complete = false
-        continue
-      }
-      // ENOENT is a benign race only if the PID has actually disappeared.
-      try {
-        io.processUID(pid)
-        result.complete = false
-      } catch (confirmError) {
-        if (errno(confirmError) !== "ENOENT") result.complete = false
-      }
-    }
+    if (!hasTargetUID(io, pid, uid, result)) continue
+    scanProcess(io, pid, ownPID, result)
   }
   if (!result.ownEnvironmentRead || !result.ownCommandLineExcluded || result.environmentsRead === 0) result.complete = false
   return result

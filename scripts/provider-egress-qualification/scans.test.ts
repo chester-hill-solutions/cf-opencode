@@ -47,19 +47,25 @@ function procIO(options: {
   return {
     processIDs: () => options.pids ?? Object.keys(uids),
     processUID(pid) {
-      if (options.inspectErrors?.[pid]) throw codedError(options.inspectErrors[pid]!)
-      if (!(pid in uids)) throw codedError("ENOENT")
-      return uids[pid]!
+      const error = options.inspectErrors?.[pid]
+      if (error) throw codedError(error)
+      const uid = uids[pid]
+      if (uid === undefined) throw codedError("ENOENT")
+      return uid
     },
     environment(pid) {
-      if (options.envErrors?.[pid]) throw codedError(options.envErrors[pid]!)
-      if (!(pid in envs)) throw codedError("ENOENT")
-      return bytes(envs[pid]!)
+      const error = options.envErrors?.[pid]
+      if (error) throw codedError(error)
+      const env = envs[pid]
+      if (env === undefined) throw codedError("ENOENT")
+      return bytes(env)
     },
     commandLine(pid) {
-      if (options.cmdlineErrors?.[pid]) throw codedError(options.cmdlineErrors[pid]!)
-      if (!(pid in cmdlines)) throw codedError("ENOENT")
-      return bytes(cmdlines[pid]!)
+      const error = options.cmdlineErrors?.[pid]
+      if (error) throw codedError(error)
+      const cmdline = cmdlines[pid]
+      if (cmdline === undefined) throw codedError("ENOENT")
+      return bytes(cmdline)
     },
   }
 }
