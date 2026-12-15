@@ -97,6 +97,24 @@ jobs:
       - name: Generate the qualification probe bundle
         run: bun scripts/provider-egress-qualification/build-probe.ts
 
+      - name: Preflight disposable resources are absent
+        run: |
+          set -euo pipefail
+          WORKER_NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME)')
+          CONTAINER_NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME)')
+          test -n "$WORKER_NAME"
+          test -n "$CONTAINER_NAME"
+          if cf workers get "$WORKER_NAME" >/dev/null 2>&1; then
+            echo "stale disposable Worker $WORKER_NAME exists; cleanup must remove it before a fresh proof" >&2
+            exit 1
+          fi
+          export CONTAINER_NAME
+          APP_IDS=$(cf containers applications list --name "$CONTAINER_NAME" | node -e 'const input = require("node:fs").readFileSync(0, "utf8"); let apps = []; try { const parsed = JSON.parse(input); apps = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.result) ? parsed.result : []); } catch {} for (const app of apps) if (app && app.name === process.env.CONTAINER_NAME && typeof app.id === "string" && app.id) console.log(app.id)')
+          if [ -n "$APP_IDS" ]; then
+            echo "stale disposable container application(s) for $CONTAINER_NAME exist: $APP_IDS" >&2
+            exit 1
+          fi
+
       - name: Deploy disposable fixture
         id: deploy
         run: |
@@ -110,14 +128,7 @@ jobs:
           printf '{"API_TOKEN":"%s","PROVIDER_PROXY_API_KEY":"%s"}\n' "$API_TOKEN" "$UPSTREAM_SECRET" > scripts/provider-egress-qualification/.native-secrets.json
           OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
             printf '%s\n' "$OUT"
-            if ! printf '%s\n' "$OUT" | grep -Fq 'application settings were not fully applied'; then
-              exit 1
-            fi
-            echo "container application settings were not fully applied; retrying the same cf deploy once" >&2
-            OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
-              printf '%s\n' "$OUT"
-              exit 1
-            }
+            exit 1
           }
           printf '%s\n' "$OUT"
           URL=$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | tail -1)
@@ -182,15 +193,24 @@ jobs:
         run: |
           set +e
           URL="${{ steps.deploy.outputs.url }}"
-          NAME="${{ steps.deploy.outputs.name }}"
-          if [ -z "$NAME" ]; then
-            NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME)')
+          WORKER_NAME="${{ steps.deploy.outputs.name }}"
+          if [ -z "$WORKER_NAME" ]; then
+            WORKER_NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME)')
           fi
+          CONTAINER_NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME)')
           if [ -n "$URL" ] && [ -n "${API_TOKEN:-}" ]; then
             curl --silent --show-error --max-time 60 -X POST "$URL/cleanup" \
               -H "authorization: Bearer $API_TOKEN" --data '' >/dev/null
           fi
-          if [ -n "$NAME" ]; then
-            cf workers delete "$NAME" --force || true
+          if [ -n "$WORKER_NAME" ]; then
+            cf workers delete "$WORKER_NAME" --force || true
+          fi
+          export CONTAINER_NAME
+          if [ -n "$CONTAINER_NAME" ]; then
+            APP_IDS=$(cf containers applications list --name "$CONTAINER_NAME" | node -e 'const input = require("node:fs").readFileSync(0, "utf8"); let apps = []; try { const parsed = JSON.parse(input); apps = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.result) ? parsed.result : []); } catch {} for (const app of apps) if (app && app.name === process.env.CONTAINER_NAME && typeof app.id === "string" && app.id) console.log(app.id)')
+            for APP_ID in $APP_IDS; do
+              [ -n "$APP_ID" ] || continue
+              cf containers applications delete "$APP_ID" --force || true
+            done
           fi
           rm -f scripts/provider-egress-qualification/.native-secrets.json

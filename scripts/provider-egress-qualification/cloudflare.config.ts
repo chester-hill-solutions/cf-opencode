@@ -1,12 +1,13 @@
 import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 import {
+  PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME,
   PROVIDER_EGRESS_QUALIFICATION_IMAGE,
   PROVIDER_EGRESS_QUALIFICATION_PROFILE,
   PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME,
 } from "./fixture-identity.ts";
 
 const qualification = defineContainer({
-  name: "provider-egress-qualification",
+  name: PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME,
   schedulingPolicy: "durable-object",
   images: {
     evented: {
