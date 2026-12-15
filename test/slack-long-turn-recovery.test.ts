@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import { Conversation } from "../src/conversation"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
@@ -8,13 +8,20 @@ import { runtimeCache } from "./helpers/runtime-cache"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { DEFAULT_AGENT } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { usageLogResponse } from "./helpers/usage-log"
 
 const secret = "long-turn-synthetic-signing-secret"
 const user = "U_LONG_TURN"
 const channel = `CLONG${crypto.randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`
 const thread = "1710000000.000148"
-const key = `${channel}:${thread}`
+const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
+
+beforeEach(async () => {
+  await seedTenantBinding(env, { teamID: "T_LONG_TURN", channelID: channel, agent: DEFAULT_AGENT })
+})
 const api = { authorization: "Bearer test-token" }
 const slackToken = "xoxb-synthetic-long-turn"
 const finalReply = "**Tool finished after approval**"
@@ -49,7 +56,7 @@ async function sendMention(eventID: string, text: string) {
 }
 
 async function deliverSlackEvent(eventID: string) {
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   await runInDurableObject(mailbox, async (instance, state) => {
     const pendingKey = `slack-intake:pending:${eventID}`
     const firstDue = await state.storage.transaction(async txn => {
@@ -75,7 +82,7 @@ function loseFirstCommittedUsageAck(instance: object, evidence: { reports: numbe
   const wrapped: SettingsNamespace = {
     getByName(name) {
       const stub = original.getByName(name)
-      if (name !== "global") return stub
+      if (name !== "tenant:default:agent:default") return stub
       return { async fetch(input, init) {
         const url = new URL(input instanceof Request ? input.url : input instanceof URL ? input.toString() : input)
         if (url.pathname !== "/usage" || (input instanceof Request ? input.method : init?.method ?? "GET") !== "POST") {

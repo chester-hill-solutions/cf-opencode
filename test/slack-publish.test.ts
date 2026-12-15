@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
@@ -6,15 +6,21 @@ import { readPublication } from "../src/conversation/workspace-publish"
 import worker from "../src/index"
 import { slackWorkspacePublishRequestID } from "../src/slack-workspace-commands"
 import { ConversationStore } from "../src/state"
-import { GITHUB_TOKEN_KEY } from "../src/vault"
+import { DEFAULT_AGENT, GITHUB_TOKEN_KEY } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
 
 const channel = "CPUBLISHFIXTURE"
 const thread = "1700000000.000001"
-const key = `${channel}:${thread}`
+const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
+
+beforeEach(async () => {
+  await seedTenantBinding(env, { teamID: "T1", channelID: channel, agent: DEFAULT_AGENT })
+})
 const user = "UPUBLISHFIXTURE"
 const token = `gho_${"a".repeat(36)}`
 const revision = {
@@ -77,7 +83,7 @@ afterEach(() => vi.restoreAllMocks())
 
 it("publishes once from a signed authorized Slack command without admitting a turn", async () => {
   const conversation = env.CONVERSATION.getByName(key)
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   const github = mockWorkspacePublication({ ...selection, token })
   const ports = await runInDurableObject(conversation, (instance, state) => prepare(instance, state, github.remote))
   const savedToken = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {

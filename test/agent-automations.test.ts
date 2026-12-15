@@ -9,7 +9,7 @@ const origin = "https://harness.test"
 const agent = { tenantID: "one", agentID: "agent-one" }
 let source: string
 const sibling = conversationKey({ ...agent, agentID: "agent-one-sibling" }, "work-a")
-const settings = env.SETTINGS.getByName("tenant:one:agent:agent-one")
+const settings = env.SETTINGS.getByName("global")
 const stored = (key = source) => env.CONVERSATION.getByName(key)
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
 const request = (method: string, body?: object, key = source, suffix = "") =>

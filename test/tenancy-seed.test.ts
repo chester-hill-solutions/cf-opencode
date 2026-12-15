@@ -89,7 +89,7 @@ describe("tenancy account seeds", () => {
     await env.CHECKPOINTS.delete(agentSeed)
     // A decoy at the old key proves the agent reads the namespaced seed.
     await env.CHECKPOINTS.put(legacySeed, "legacy-decoy")
-    await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/onboarding", {
+    await env.SETTINGS.getByName("global").fetch("https://settings/onboarding", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ opencodeConnectedAt: Date.now() }),
     })
@@ -98,7 +98,7 @@ describe("tenancy account seeds", () => {
         fetch: async () => new Response(new Uint8Array([7, 8, 9]), { headers: { "content-type": "application/gzip" } }),
       }),
     }
-    const strictEnv = { ...env, TENANCY_MODE: "strict", CONVERSATION: conversation } as unknown as Env
+    const strictEnv = { ...env, CONVERSATION: conversation } as unknown as Env
     const url = new URL("https://harness.test/api/onboarding/finish")
     const response = await handleOnboarding(new Request(url, { method: "POST" }), strictEnv, url,
       ["api", "onboarding", "finish"])

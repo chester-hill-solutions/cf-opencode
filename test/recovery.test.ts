@@ -41,7 +41,7 @@ function releaseBeforeCancellation(instance: object, conversationID: string, res
   const wrapped: Namespace = {
     getByName(name) {
       const stub = original.getByName(name)
-      if (name !== "global") return stub
+      if (name !== "tenant:default:agent:default") return stub
       return {
         async fetch(input, init) {
           const url = new URL(input instanceof Request ? input.url : input instanceof URL ? input.toString() : input)

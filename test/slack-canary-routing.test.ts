@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
+import { fakeTenancy } from "./helpers/tenancy-fixtures"
 
 const channel = "C0A5YNXLP6C", threadTs = "1794770000.000001", secret = "delegated-test-key"
 function fixture() {
@@ -8,8 +9,10 @@ function fixture() {
   const env = {
     SLACK_SIGNING_SECRET: secret, SLACK_CANARY_CHANNEL: channel,
     SLACK_CANARY_NEW_THREADS: "true", SLACK_CANARY_START_TS: "1794769999.000000",
+    TENANCY: fakeTenancy({ tenant_id: "tenant-a", agent_id: "agent-a" }),
     SETTINGS: { getByName() { return { async fetch(input: string, init?: RequestInit) {
       const path = new URL(input).pathname
+      if (path === "/agent-access/team/slack-check") return Response.json({ policy: null })
       if (path === "/slack/intake") { effects.push("intake"); return Response.json({ key: JSON.parse(String(init?.body)).key }, { status: 202 }) }
       if (path !== "/slack/canary-thread") { effects.push("registry"); return Response.json({}) }
       const value = JSON.parse(String(init?.body)), key = `${value.channel}:${value.threadTs}`
@@ -23,7 +26,7 @@ function fixture() {
   return { env, ctx, markers, effects, async settle() { await Promise.all(pending) } }
 }
 async function request(path: string, event: Record<string, unknown>, valid = true) {
-  const body = JSON.stringify({ type: "event_callback", event_id: "operator-test", event })
+  const body = JSON.stringify({ type: "event_callback", team_id: "T1", event_id: "operator-test", event })
   const timestamp = String(Math.floor(Date.now() / 1000))
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
   const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v0:${timestamp}:${body}`))

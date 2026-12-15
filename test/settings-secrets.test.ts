@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 
-const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
+const settings = () => env.SETTINGS.getByName("global")
 /** The published vault key: a JSON tuple, not the pre-swap `vault:<ws>:<key>` string. */
 const recordKey = (key: string) => JSON.stringify(["vault:", "default", key])
 

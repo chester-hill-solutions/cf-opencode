@@ -16,9 +16,11 @@ import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check
 import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { DEFAULT_AGENT } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { runAlarmToRest } from "./helpers/alarms"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
-
 const token = "test-collector-capability-distinct-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
 const imageID = `sha256:${"1".repeat(64)}`
@@ -122,8 +124,10 @@ async function signedBaseRequest(thread: string, eventID: string, argv: string[]
   } finally { posted.mockRestore() }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
-
+beforeEach(async () => {
+  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
+  await seedTenantBinding(env, { teamID: "T1", channelID: channel, agent: DEFAULT_AGENT })
+})
 describe("trusted workspace check dispatch", () => {
   it("records only pinned QEMU evidence on completion and replays it idempotently", async () => {
     const key = "check-dispatch-native-usage"
@@ -355,7 +359,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("exports the bound base on a diverged checkout and settles only the exact target across replay", async () => {
-    const thread = "1760000000.004000", eventID = "Ev-check-bound-base", key = `${channel}:${thread}`
+    const thread = "1760000000.004000", eventID = "Ev-check-bound-base", key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
     const stub = env.CONVERSATION.getByName(key), target = { channel, replyTs: thread }
     const argv = ["bun", "--no-env-file", "--no-install", "test"]
     const { graph, calls, messages } = await runInDurableObject(stub, async (instance, state) => {

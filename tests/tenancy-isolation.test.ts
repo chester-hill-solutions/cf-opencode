@@ -108,7 +108,7 @@ function memoryStorage(): VaultKeyValueStorage {
 describe("settings and vault isolation", () => {
   test("A's conversation reads A's Settings DO, never B's or the global one", async () => {
     const registry = settingsRegistry()
-    const env = { ...registry.env, TENANCY: tenancyDb({}), TENANCY_MODE: "strict" }
+    const env = { ...registry.env, TENANCY: tenancyDb({}) }
     const handleA = conversationSettings(env, keyA)
     const handleB = conversationSettings(env, keyB)
     await putSecret(handleB, "github.token", "token-b")

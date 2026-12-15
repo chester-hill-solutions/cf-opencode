@@ -50,12 +50,12 @@ describe("tenancy boundary guard on the integrated tree", () => {
   it("fails a seeded violation added to the same tree", async () => {
     const sources = await treeSources()
     const seeded = [...sources, source("src/seeded-violation.ts", [
-      "export function seed(env: { CHECKPOINTS: { get(key: string): unknown } }) {",
-      '  return env.CHECKPOINTS.get("account/state.tar.gz")',
+      "export function seed(env: { SETTINGS: { getByName(name: string): unknown } }) {",
+      '  return env.SETTINGS.getByName("global")',
       "}",
     ].join("\n"))]
     expect(scanTenancyBoundaries(seeded).violations).toMatchObject([{
-      rule: "account-state-literal", file: "src/seeded-violation.ts", line: 2,
+      rule: "global-settings", file: "src/seeded-violation.ts", line: 2,
     }])
   })
 })

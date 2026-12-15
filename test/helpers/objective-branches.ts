@@ -20,7 +20,7 @@ type Grant = Awaited<ReturnType<typeof grant>>
 
 function localWorker(grants: Grant[]) {
   const runtime = {
-    TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
+    WORKSPACE_PINNED_STARTS: "true",
     BRANCH_MCP_GRANTS: JSON.stringify(grants.map(item => item.scope)),
     CONVERSATION: env.CONVERSATION, SETTINGS: env.SETTINGS, TENANCY: env.TENANCY,
   } as Env

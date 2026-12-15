@@ -30,7 +30,7 @@ export async function seedTenantBinding(
   await db.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(agent.agentID, agent.tenantID, agent.agentID, at).run()
   await db.prepare("INSERT OR REPLACE INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
-    .bind(teamID, agent.tenantID, agent.agentID, at).run()
+    .bind(teamID, channelID, agent.agentID, at).run()
   return agent
 }
 

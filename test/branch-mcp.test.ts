@@ -23,7 +23,7 @@ const order = { slot: "tests", goal: "Add tests", acceptanceCriteria: "All tests
 
 function runtime(grants: unknown[] = [grant], overrides: Partial<Env> = {}): Env {
   return {
-    TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify(grants),
+    WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify(grants),
     CONVERSATION: env.CONVERSATION, SETTINGS: env.SETTINGS, TENANCY: env.TENANCY, ...overrides,
   } as unknown as Env
 }
@@ -73,7 +73,7 @@ describe("scoped branch delegation", () => {
     expect((await rpc(runtime([{ ...grant, expiresAt: new Date(0).toISOString() }]))).status).toBe(401)
     expect((await rpc(runtime([grant], { API_TOKEN: token }))).status).toBe(401)
     expect((await rpc(runtime([grant], { MCP_TOKEN: token }))).status).toBe(401)
-    expect((await rpc(runtime([grant], { TENANCY_MODE: "legacy" }))).status).toBe(503)
+    expect((await rpc(runtime([grant], { TENANCY: undefined }))).status).toBe(503)
     expect((await rpc(runtime([{ ...grant, tenantID: "other" }]))).status).toBe(403)
     expect((await rpc(runtime([{ ...grant, baseBranch: "../bad" }]))).status).toBe(503)
   })

@@ -118,7 +118,6 @@ function permissionPayload(key: string): SlackInteractionPayload {
 async function interact(options: {
   key: string
   tenancy?: Env["TENANCY"]
-  mode?: string
 }): Promise<{ dispatched: string[]; feedback: string[] }> {
   const dispatched: string[] = []
   const feedback: string[] = []
@@ -132,8 +131,7 @@ async function interact(options: {
     env: {
       SLACK_BOT_TOKEN: "xoxb-test",
       ...(options.tenancy ? { TENANCY: options.tenancy } : {}),
-      ...(options.mode ? { TENANCY_MODE: options.mode } : {}),
-    } as unknown as Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY" | "TENANCY_MODE">,
+    } as unknown as Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY">,
     dispatch: async (key: string) => {
       dispatched.push(key)
       return Response.json({ ok: true })

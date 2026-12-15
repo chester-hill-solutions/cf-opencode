@@ -41,7 +41,7 @@ async function fixture() {
   if (!owner) throw new Error("Expected verified owner")
   const bearer = { ...resource, ...actor, expiresAt: new Date(expiresAt).toISOString(), tokenSHA256 }
   const runtime = {
-    TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true", SETTINGS: env.SETTINGS,
+    TENANCY: db, WORKSPACE_PINNED_STARTS: "true", SETTINGS: env.SETTINGS,
     BRANCH_MCP_GRANTS: JSON.stringify([bearer]),
   }
   const common = {
@@ -91,7 +91,7 @@ it("S4 authority unavailable never reuses a prior decision or discloses errors",
   const closed = { decision: "deny", reason: "authority_unavailable", fingerprint: null, policyRevision: null }
   expect(await check(request, runtime, intent, async () => { throw new Error(token) })).toEqual(closed)
   expect(await check(request, runtime, intent, async () => undefined)).toEqual(closed)
-  expect(await check(request, { ...runtime, TENANCY_MODE: "legacy" }, intent, load)).toEqual(closed)
+  expect(await check(request, { ...runtime, TENANCY: undefined }, intent, load)).toEqual(closed)
 })
 
 it("S8 owner verification and agent incarnation must both survive recovery", async () => {

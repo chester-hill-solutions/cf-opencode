@@ -26,10 +26,7 @@ function tenancy(): TenancyDatabase {
 
 /** Strict: D1 bound, no explicit legacy window (the test config sets one). */
 const strictEnv = (extra: Partial<Env> = {}): Env =>
-  ({ ...env, TENANCY_MODE: undefined, ALERT_CHANNEL: "C_ALERTS", ESCALATION_CHANNEL: "C_ESCALATION", ...extra }) as unknown as Env
-/** Legacy: the global DO is the only source, exactly as the pre-tenancy cron. */
-const legacyEnv = (): Env => strictEnv({ TENANCY_MODE: "legacy" })
-
+  ({ ...env, ALERT_CHANNEL: "C_ALERTS", ESCALATION_CHANNEL: "C_ESCALATION", ...extra }) as unknown as Env
 async function reset(): Promise<void> {
   const db = tenancy()
   await db.prepare("DELETE FROM channel_bindings").bind().run()
@@ -176,17 +173,17 @@ describe("scheduled alert check", () => {
     expect(await storedMetrics()).toMatchObject({ "alert.source.failed": 2 })
   })
 
-  it("keeps the legacy global-DO result unchanged", async () => {
+  it("never falls back to the legacy global DO", async () => {
     await register(A)
     await seed(agentSettingsName(A), { metrics: { "turn.failed": 100 }, spendUSD: 99, budgetUSD: 1000 })
     await seed(GLOBAL, { metrics: { "turn.failed": 2 }, spendUSD: 3, budgetUSD: 10 })
     const posts = slackSpy()
 
-    const result = await runCheck(legacyEnv())
-    expect(result.body.alerts).toEqual([{ name: "turn.failed", message: "Failed turns: 2 today", value: 2, severity: "notice" }])
+    const result = await runCheck(strictEnv())
+    expect(result.body.alerts).toEqual([{ name: "turn.failed", message: "Failed turns: 100 today", value: 100, severity: "notice" }])
     expect(posts).toHaveLength(1)
-    expect(posts[0]?.text).toContain("Failed turns: 2 today")
-    expect(await marks()).toEqual({ "turn.failed": 2 })
+    expect(posts[0]?.text).toContain("Failed turns: 100 today")
+    expect(await marks()).toEqual({ "turn.failed": 100 })
     expect(await storedMetrics()).toEqual({ "turn.failed": 2 })
   })
 

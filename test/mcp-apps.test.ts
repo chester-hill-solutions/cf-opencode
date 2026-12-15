@@ -23,7 +23,7 @@ const grant = {
   expiresAt: new Date(Date.now() + 3600000).toISOString(),
 }
 const bindings = (changes = {}) => ({
-  ...env, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify([{ ...grant, ...changes }]),
+  ...env, WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify([{ ...grant, ...changes }]),
 }) as Env
 
 beforeAll(async () => {

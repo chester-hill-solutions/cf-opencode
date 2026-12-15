@@ -135,7 +135,7 @@ function interceptSettings(instance: object, intercept: (url: URL) => Response |
   const wrapped: Namespace = {
     getByName(name: string): Stub {
       const stub = original.getByName(name)
-      if (name !== "global") return stub
+      if (name !== "tenant:default:agent:default") return stub
       return {
         fetch(input, init) {
           const url = new URL(

@@ -67,7 +67,7 @@ export async function grant() {
   const container = { running: false, inspect: async () => ({ image, labels }), interceptOutboundHttp: async () => {} }
   const host = (storage: DurableObjectStorage): RepositoryHost => ({
     storage, current: async () => current, container,
-    env: { ...env, TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
+    env: { ...env, TENANCY: db, WORKSPACE_PINNED_STARTS: "true",
       PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
   })
   return { host, current, container, labels, goal, record, userID: owner.userID }

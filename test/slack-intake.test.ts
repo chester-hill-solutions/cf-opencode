@@ -1,10 +1,10 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createExecutionContext, env as bindings, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import worker from "../src/index"
 import type { Conversation, SlackEventRequest } from "../src/conversation"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
-import { drainSlackIntake } from "../src/slack-intake"
+import { drainSlackIntake, slackIntakeStub } from "../src/slack-intake"
 import { clearAlarm } from "./helpers/alarms"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
@@ -18,7 +18,9 @@ const mention = { type: "app_mention", channel: CHANNEL, ts: EVENT_TS, user: "UO
 const API = { authorization: "Bearer test-token" }
 
 const INTAKE_AGENT = { tenantID: "slackintake", agentID: "slackintake" }
-await seedTenantBinding(bindings, { teamID: "TINTAKE", channelID: CHANNEL, agent: INTAKE_AGENT })
+beforeEach(async () => {
+  await seedTenantBinding(bindings, { teamID: "TINTAKE", channelID: CHANNEL, agent: INTAKE_AGENT })
+})
 
 function signedEvent(event: Record<string, unknown> = mention, secret = SECRET, eventID = "Ev-synthetic-intake") {
   return signedSlackEvent(event, { secret, eventID, teamID: "TINTAKE", origin: "https://intake.test" })
@@ -59,7 +61,7 @@ interface PendingIntake {
 }
 
 function mailbox(key: string) {
-  return bindings.SETTINGS.getByName("slack-intake:" + key)
+  return slackIntakeStub(bindings as unknown as Env, key)
 }
 
 function statusRequest(key: string) {
@@ -235,7 +237,7 @@ describe("signed Slack intake", () => {
 
   it("preserves one turn and records uncertainty when the dispatch acknowledgement is lost", async () => {
     const event = { ...mention, ts: "1710000000.000003" }
-    const key = CHANNEL + ":" + event.ts
+    const key = conversationKey(INTAKE_AGENT, CHANNEL + ":" + event.ts)
     const eventID = "Ev-ack-lost"
     await readyBusyConversation(key, 503, true)
     expect(await sendToWorker(event, eventID)).toBe(200)
@@ -253,7 +255,7 @@ describe("signed Slack intake", () => {
 
   it("keeps a terminal dispatch failure visible after eviction and redelivery", async () => {
     const event = { ...mention, ts: "1710000000.000002" }
-    const key = CHANNEL + ":" + event.ts
+    const key = conversationKey(INTAKE_AGENT, CHANNEL + ":" + event.ts)
     const eventID = "Ev-terminal"
     await readyBusyConversation(key, 422)
     expect(await sendToWorker(event, eventID)).toBe(200)
