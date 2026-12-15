@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
 const origin = "https://chat.invalid"
@@ -37,6 +38,7 @@ function fixture() {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
     admission: undefined as Awaited<ReturnType<typeof admittedRequest>> | undefined,
     emptyActivity: false, denyActivity: false, turnReads: 0,
+    olderRead: undefined as OlderRead | undefined,
     unexpected: [] as string[], answers: 0, stream: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
   function turn(id: string) {
@@ -130,6 +132,12 @@ function fixture() {
       return route.fulfill({ json: { cancellation: turn("second").cancellation } })
     },
   }
+  function olderRead(route: Route, id: string, reply: boolean) {
+    const json = reply ? { available: true, replay: "retained", reply: "Earlier result " + id }
+      : { turn: { ...turn(id), workOrder: { goal: "Earlier goal " + id } } }
+    if (state.olderRead) return state.olderRead(route, id, reply, json)
+    return route.fulfill({ json })
+  }
   function handleConversation(route: Route, path: string) {
     const [, key, suffix] = /^\/api\/conversations\/([^/]+)\/(.*)$/.exec(path) ?? []
     assert(key && suffix && !state.team)
@@ -139,10 +147,7 @@ function fixture() {
     assert.equal(state.key, decoded)
     const older = /^turns\/(old[1-6])(\/reply)?$/.exec(suffix)
     if (older?.[1] && state.older && route.request().method() === "GET") {
-      const id = older[1]
-      const json = older[2] ? { available: true, replay: "retained", reply: "Earlier result " + id }
-        : { turn: { ...turn(id), workOrder: { goal: "Earlier goal " + id } } }
-      return route.fulfill({ json })
+      return olderRead(route, older[1], Boolean(older[2]))
     }
     const action = conversation[route.request().method() + " " + suffix]
     assert(action, "Unexpected conversation route " + path)
@@ -547,6 +552,7 @@ async function follow(page: Page, state: State) {
   await history(page)
   await earlier(page, state)
   if (page.viewportSize()?.width === 375) await homeBeforeReply(page)
+  await verifyPrepend(page, state, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })
