@@ -97,8 +97,14 @@ jobs:
         with:
           node-version: 24
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install cf
-        run: npm install --global cf@1.0.0-beta.10
+        run: |
+          bun install --global cf@1.1.0
+          cf --version
 
       - name: Build and push
         id: build

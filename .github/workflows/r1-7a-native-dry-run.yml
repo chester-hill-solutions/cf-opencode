@@ -23,11 +23,11 @@ jobs:
           bun-version: latest
       - name: Install cf
         run: |
-          npm install --global cf@1.1.0
+          bun install --global cf@1.1.0
           cf --version
       - name: Install fixture build dev-server
         run: |
-          npm install --no-save --no-package-lock --prefix scripts/provider-egress-qualification
+          bun install --cwd scripts/provider-egress-qualification --no-save
           node -e "const p=(m)=>require('./scripts/provider-egress-qualification/node_modules/'+m+'/package.json').version; console.log('fixture cf', p('cf'), 'wrangler', p('wrangler'))"
       - name: Install harness dependencies
         run: |
