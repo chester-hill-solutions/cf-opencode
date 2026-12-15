@@ -66,20 +66,30 @@ function sameUIDProcessExposure(): {
   exposed: boolean
   completed: boolean
   environmentsRead: number
+  commandLinesRead: number
   ownEnvironmentRead: boolean
+  ownCommandLineExcluded: boolean
 } {
   const uid = process.getuid?.()
-  if (uid === undefined) return { exposed: false, completed: false, environmentsRead: 0, ownEnvironmentRead: false }
+  if (uid === undefined) {
+    return {
+      exposed: false, completed: false, environmentsRead: 0, commandLinesRead: 0,
+      ownEnvironmentRead: false, ownCommandLineExcluded: false,
+    }
+  }
   const scan = scanSameUIDEnvironments(String(process.pid), uid, {
     processIDs: () => readdirSync("/proc"),
     processUID: (pid) => statSync(`/proc/${pid}`).uid,
-    environment: (pid) => Buffer.concat([readFileSync(`/proc/${pid}/environ`), readFileSync(`/proc/${pid}/cmdline`)]),
+    environment: (pid) => readFileSync(`/proc/${pid}/environ`),
+    commandLine: (pid) => readFileSync(`/proc/${pid}/cmdline`),
   })
   return {
     exposed: scan.exposed,
     completed: scan.complete,
     environmentsRead: scan.environmentsRead,
+    commandLinesRead: scan.commandLinesRead,
     ownEnvironmentRead: scan.ownEnvironmentRead,
+    ownCommandLineExcluded: scan.ownCommandLineExcluded,
   }
 }
 
@@ -220,7 +230,9 @@ async function main(): Promise<void> {
     sameUIDProcHasUpstreamSecret: sameUID.exposed,
     sameUIDProcScanCompleted: sameUID.completed,
     sameUIDEnvironmentsRead: sameUID.environmentsRead,
+    sameUIDCmdlinesRead: sameUID.commandLinesRead,
     ownEnvironmentRead: sameUID.ownEnvironmentRead,
+    ownCmdlineExcluded: sameUID.ownCommandLineExcluded,
     repoBunTestCanReadUpstreamSecret: repoTest.leaked,
     repoBunTestCompleted: repoTest.completed,
     httpJson: false,

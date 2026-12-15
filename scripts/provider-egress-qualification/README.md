@@ -85,8 +85,10 @@ scoped token enters the guest's provider config.
 
 The native control service must accept broker version v1, then the pinned
 SDK must return one terminal answer from the synthetic provider. The UID 1001
-probe checks readable state including large cache files, environment and
-same-UID process arguments, a repository Bun test, JSON and streamed calls,
+probe checks readable state including large cache files, its own environment
+and other same-UID process environments and command lines (excluding its own
+`bun -e` source argument, which necessarily embeds the marker-prefix
+constant), a repository Bun test, JSON and streamed calls,
 invalid request rejection, direct HTTP/HTTPS/TCP denial and refusal of the
 scoped token at control routes. A fourth authenticated request simulates a
 provider outage. It must return only a generic error. An account checkpoint
