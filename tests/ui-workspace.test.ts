@@ -582,10 +582,10 @@ test("failed turns render admission next-step guidance in Work", () => {
 })
 
 test("Work shows only known failure reasons on the failed turn and prefers admission guidance", () => {
-  function render(failureReason: string, state = "failed", admissionFailure?: string) {
+  function render(failureReason: string, state = "failed", admissionFailure?: string, accounting = "settled") {
     const turn = {
       id: "turn_failed", state, failureReason, admissionFailure, acceptedAt: "2026-12-09T00:00:00.000Z",
-      queuePosition: null, accounting: { state: "settled" },
+      queuePosition: null, accounting: { state: accounting },
       cancellation: { requested: false, observedStop: false, settled: false },
     }
     return renderToStaticMarkup(createElement(WorkTurns, {
@@ -596,6 +596,16 @@ test("Work shows only known failure reasons on the failed turn and prefers admis
   const failed = "The run ended with an error."
   expect(render("execution_failed")).toContain(failed)
   expect(render("turn_timed_out")).toContain("The run timed out.")
+  const lost = "The runtime lost this session."
+  for (const accounting of ["held", "unknown", "settled"]) {
+    const missing = render("session_missing", "failed", undefined, accounting)
+    expect(missing).toContain(lost)
+    expect(missing.includes("Usage hold active")).toBe(accounting === "held")
+    expect(missing.includes("Final usage unavailable.")).toBe(accounting === "unknown")
+    expect(missing).not.toMatch(/session_missing|stop confirmed|reservation closed|operator closed|resume work|retry|lease released/i)
+  }
+  expect(render("session_missing", "running")).not.toContain(lost)
+  expect(render("session_missing", "failed", "model_unavailable")).not.toContain(lost)
   expect(render("execution_failed", "running")).not.toContain(failed)
   expect(render("private provider detail")).not.toContain("private provider detail")
   expect(render("__proto__")).not.toContain("connection-note")

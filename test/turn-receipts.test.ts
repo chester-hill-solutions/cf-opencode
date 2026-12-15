@@ -1,9 +1,12 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { beforeAll, expect, it, vi } from "vitest"
+import type { ConversationScheduler } from "../src/conversation/scheduler"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
 import { admitTurn, newTurn, turnDigest, TURN_KEY_LIMIT, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
+import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const week = 7 * 24 * 60 * 60 * 1000
@@ -111,27 +114,31 @@ it("replays a lost acknowledgement through detail pruning and restart until exac
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
-async function abandonKeyedTurn(name: string, verified: boolean) {
+async function beginKeyedDispatch(runtime: DurableObjectState, verified: boolean, sessionID: string, startedAt: number) {
   const digest = await turnDigest({ text: order.goal, delivery: "queue", workOrder: order })
   const acceptedAt = Date.now() - TURN_RETENTION_MS - 60_000
   const turn = newTurn({ state: "running", delivery: "queue", digest, acceptedAt })
+  const conversationID = runtime.id.toString(), reservationID = "hold-" + turn.id
+  const hold = await settings().fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD: 0.1 }),
+  })
+  expect(hold.ok).toBe(true)
+  const { date } = await hold.json<{ date: string }>()
+  const store = new ConversationStore(runtime.storage)
+  const active = { ...turn, startedAt, sessionID, reservationID, executionBaseline: 0 }
+  expect((await store.beginTurn(active, { active: true, key, workOrder: order })).kind).toBe("created")
+  await store.patch({ phase: "running", sessionID, runStartedAt: startedAt, budgetReservation: { reservationID, date, dispatched: true } })
+  if (verified) {
+    await store.markTurnStopRequested(turn.id)
+    await store.patch({ usageExecution: { sessionID, startedSeq: 1, latestStepSeq: 2, terminalSeq: 3, terminalOutcome: "interrupted" } })
+    await store.observeTurnStop(turn.id)
+  }
+  return { id: turn.id, reservationID, conversationID, date }
+}
+
+async function abandonKeyedTurn(name: string, verified: boolean) {
   return runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
-    const conversationID = runtime.id.toString(), reservationID = "hold-" + turn.id
-    const hold = await settings().fetch("https://settings/usage/reserve", {
-      method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD: 0.1 }),
-    })
-    expect(hold.ok).toBe(true)
-    const { date } = await hold.json<{ date: string }>()
-    const store = new ConversationStore(runtime.storage)
-    const startedAt = Date.now() - TURN_TIMEOUT_MS - 60_000, sessionID = "private-session"
-    const active = { ...turn, startedAt, sessionID, reservationID, executionBaseline: 0 }
-    expect((await store.beginTurn(active, { active: true, key, workOrder: order })).kind).toBe("created")
-    await store.patch({ phase: "running", sessionID, runStartedAt: startedAt, budgetReservation: { reservationID, date, dispatched: true } })
-    if (verified) {
-      await store.markTurnStopRequested(turn.id)
-      await store.patch({ usageExecution: { sessionID, startedSeq: 1, latestStepSeq: 2, terminalSeq: 3, terminalOutcome: "interrupted" } })
-      await store.observeTurnStop(turn.id)
-    }
+    const dispatch = await beginKeyedDispatch(runtime, verified, "private-session", Date.now() - TURN_TIMEOUT_MS - 60_000)
     // Exercise the stop without acquiring a native lease for the synthetic container.
     instance.transport = () => { throw new Error("Recovery and replay must not borrow a runtime") }
     const container = { running: true, async destroy() { this.running = false }, async setInactivityTimeout() {} }
@@ -144,7 +151,7 @@ async function abandonKeyedTurn(name: string, verified: boolean) {
     expect(result.status).toBe(200)
     expect(await result.json()).toMatchObject({ abandoned: true })
     expect(container.running).toBe(false)
-    return { id: turn.id, reservationID, conversationID }
+    return dispatch
   })
 }
 
@@ -198,6 +205,111 @@ it.each([false, true])("keeps usage unknown on pruned operator abandonment (veri
     const state = await new ConversationStore(runtime.storage).get()
     expect(state.queue).toEqual([])
     expect(state.budgetReservation).toBeUndefined()
+    expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
+  })
+})
+
+async function loseKeyedSession(name: string, verified: boolean) {
+  return runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
+    const sessionID = "ses_private_lost"
+    const dispatch = await beginKeyedDispatch(runtime, verified, sessionID, Date.now() - 5_000)
+    const store = new ConversationStore(runtime.storage)
+    await store.appendEvent({ type: "assistant", turnID: dispatch.id, text: "private partial" })
+    let polls = 0
+    instance.transport = port => ({
+      async fetch(input: Request | string | URL) {
+        const path = new URL(input instanceof Request ? input.url : input.toString()).pathname
+        if (port === 4001) {
+          if (path === "/status") return Response.json({ initialized: true })
+          if (path === "/start") return Response.json(accountingPolicyStart)
+          if (path === "/configure") return Response.json({ ok: true })
+        }
+        if (path === "/api/config") return Response.json(accountingPolicyConfig)
+        if (path === "/api/session/" + sessionID + "/context") {
+          polls++
+          return Response.json({ data: { message: "Session not found: private diagnostic" } }, { status: 404 })
+        }
+        if (path === "/api/session/" + sessionID + "/permission") return Response.json({ data: [] })
+        throw new Error("Unexpected runtime request")
+      },
+    })
+    const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+    await scheduler.schedule("turn:observe", Date.now(), {
+      sessionID, reservationID: dispatch.reservationID, reservationDate: dispatch.date, reason: "lost-session",
+    })
+    await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+    expect(polls).toBeGreaterThan(0)
+    expect(await store.get()).toMatchObject({ phase: "idle", closedTurn: { reason: "session_missing" } })
+    return dispatch
+  })
+}
+
+it("does not infer a final answer from an empty snapshot when the session was lost", async () => {
+  const name = defaultConversationKey("missing-empty-snapshot")
+  const turn = newTurn({ state: "failed", delivery: "queue", digest: "lost" })
+  await runInDurableObject(env.CONVERSATION.getByName(name), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await store.beginTurn({ ...turn, startedAt: turn.acceptedAt, finishedAt: Date.now(), failureReason: "session_missing" })
+    await store.appendEvent({ type: "assistant", turnID: turn.id, text: "" })
+  })
+  const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(name)}/turns/${turn.id}/reply`, {
+    headers: { authorization: "Bearer " + tenantToken },
+  })
+  expect(await response.json()).toEqual({ available: false, replay: "expired", reply: "" })
+})
+
+it.each([false, true])("replays a missing session through pruning without inferring spend (verified stop=%s)", async verified => {
+  const conversation = "missing-replay-" + verified
+  const name = defaultConversationKey(conversation)
+  const { id, reservationID, conversationID, date } = await loseKeyedSession(name, verified)
+  const read = (suffix: "" | "/reply") => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(name)}/turns/${id}${suffix}`, {
+    headers: { authorization: "Bearer " + tenantToken },
+  })
+  const checkReplay = async (accounting: "held" | "unknown") => {
+    for (const suffix of ["/replay", ""] as const) {
+      const response = await request(conversation, suffix)
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      expect(body).toMatchObject({ replayed: true, duplicate: true, turn: {
+        id, state: verified ? "cancelled" : "failed", accounting: { state: accounting },
+        cancellation: { requested: verified, observedStop: verified, settled: false },
+      } })
+      if (verified) expect(body).not.toHaveProperty("turn.failureReason")
+      else expect(body).toHaveProperty("turn.failureReason", "session_missing")
+      expect(JSON.stringify(body)).not.toContain(reservationID)
+      expect(JSON.stringify(body)).not.toMatch(/private (partial|diagnostic)/)
+      if (accounting === "unknown") {
+        expect(body).not.toHaveProperty("sessionID")
+        expect(body).not.toHaveProperty("turn.sessionID")
+        expect(body).not.toHaveProperty("turn.workOrder")
+      }
+    }
+  }
+  expect(await (await read("")).json()).toMatchObject({ turn: {
+    id, progress: { kind: verified ? "stop_confirmed" : "failed" }, attention: "settlement", accounting: { state: "held" },
+  } })
+  expect(await (await read("/reply")).json()).toEqual({ available: true, replay: "retained", reply: "private partial" })
+  await checkReplay("held")
+  const stub = () => env.CONVERSATION.getByName(name)
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await fillHistory(store, TURN_RETENTION_COUNT - 1, false)
+    await store.beginTurn(newTurn({ state: "completed", delivery: "queue", digest: "sweep" }))
+    expect(await store.getTurn(id)).toBeUndefined()
+    const receipts = await runtime.storage.list({ prefix: "submissionReceipt:" })
+    expect([...receipts.values()]).toMatchObject([{ id, failureReason: "session_missing" }])
+    expect(JSON.stringify([...receipts])).not.toMatch(/private|reservationID|sessionID/)
+    expect(JSON.stringify([...receipts])).not.toContain(reservationID)
+  })
+  await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+  expect((await read("/reply")).status).toBe(404)
+  await checkReplay("unknown")
+  const ledger = await settings().fetch("https://settings/usage/cutover?" + new URLSearchParams({ conversationID, reservationID }))
+  expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID, costUSD: 0.1 }] })
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    expect(state).toMatchObject({ phase: "idle", budgetReservation: { reservationID, date, dispatched: true }, queue: [] })
+    expect(state.turnID).toBeUndefined()
     expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
   })
 })

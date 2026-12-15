@@ -4,7 +4,7 @@ import { chunkText, mrkdwnEscape } from "../adapters/slack"
 import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
 import { slackHistorySource } from "../slack-history-source"
 import type { BudgetReservation, SlackTarget } from "../state"
-import type { ConversationStore } from "../state"
+import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
@@ -432,13 +432,13 @@ export class ConversationSlackAdapter {
     await this.options.store.transitionTurn(turnID, { slackStopNotice: undefined })
   }
 
-  async deliverToSlack(event: ConversationEvent): Promise<void> {
+  async deliverToSlack(event: ConversationEvent, owns?: (state: ConversationState) => boolean): Promise<void> {
     if (event.type === "settled" && event.turnID && this.options.env().SLACK_BOT_TOKEN) {
       this.refreshStopNotice(event.turnID)
       return
     }
     const state = await this.options.store.get()
-    if (!state.slack || !this.options.env().SLACK_BOT_TOKEN) return
+    if (!state.slack || !this.options.env().SLACK_BOT_TOKEN || !ownsDestination(state, owns)) return
     if (event.type === "assistant") await this.postChunked(state.slack.channel, event.text, state.slack.replyTs)
     if (event.type === "permission") await this.postPermission(state.slack, event)
     if (event.type === "error") await this.postChunked(state.slack.channel, this.errorText(state, event), state.slack.replyTs)
@@ -664,6 +664,10 @@ export class ConversationSlackAdapter {
     if (error instanceof Error) return error.message
     try { return JSON.stringify(error) } catch { return String(error) }
   }
+}
+
+function ownsDestination(state: ConversationState, owns?: (state: ConversationState) => boolean) {
+  return !owns || owns(state)
 }
 
 /**
