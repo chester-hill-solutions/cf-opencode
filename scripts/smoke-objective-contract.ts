@@ -156,11 +156,15 @@ async function reviewAfterRestart(browser: Browser, app: LocalWork, link: string
   await page.getByText("Accepted by owner · Revision 3").waitFor()
   const revoked = await page.request.post(app.origin + "/api/auth/sign-out", { headers: { origin: app.origin }, data: {} })
   assert.equal(revoked.status(), 200)
-  const read = objective(page, "GET")
-  await button(page, "View response").click()
-  const denied = await read
+  // Read the unauthorized answer before the browser drops its objective query on sign-out.
+  const id = new URL(link).searchParams.get("objective")
+  assert(id)
+  const denied = await page.request.get(app.origin + "/api/objectives/" + id + "/result")
   assert([401, 403].includes(denied.status()))
   assert(!(await denied.text()).includes(syntheticReply))
+  await button(page, "View response").click()
+  await page.getByRole("heading", { name: "Sign in" }).waitFor()
+  assert(!(await page.content()).includes(syntheticReply))
   assert.equal(app.requests(), 1)
   await page.close()
 }
