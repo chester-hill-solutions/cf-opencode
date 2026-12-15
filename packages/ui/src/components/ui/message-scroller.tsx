@@ -77,16 +77,23 @@ export function MessageScroller<T>({
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
+  const followedTop = useRef<number | null>(null)
   const anchor = useRef<ReadingPosition | null>(null)
   const initialized = useRef(false)
   const [following, setFollowing] = useState(true)
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
 
+  function followEnd(element: HTMLElement) {
+    element.scrollTop = element.scrollHeight
+    // A later resize can move the end before this write's scroll event arrives.
+    followedTop.current = element.scrollTop
+  }
+
   function scrollToLatest() {
     const element = viewport.current
     if (!element) return
-    element.scrollTop = element.scrollHeight
+    followEnd(element)
     anchor.current = null
     follow.current = true
     setFollowing(true)
@@ -97,6 +104,7 @@ export function MessageScroller<T>({
     if (!element || !(message instanceof HTMLElement)) return false
     element.scrollTop +=
       message.getBoundingClientRect().top - element.getBoundingClientRect().top
+    followedTop.current = null
     follow.current = false
     setFollowing(false)
     anchor.current = visibleMessage(element, content.current)
@@ -106,8 +114,11 @@ export function MessageScroller<T>({
 
   function syncPosition(element: HTMLElement, body: HTMLElement) {
     if (follow.current) {
-      element.scrollTop = element.scrollHeight
-      return
+      // Don't overwrite a user scroll whose event hasn't arrived yet.
+      if (followedTop.current !== null && followedTop.current !== element.scrollTop &&
+        element.scrollHeight > element.clientHeight && !atBottom(element))
+        return rememberPosition()
+      return followEnd(element)
     }
     if (element.scrollHeight <= element.clientHeight) return scrollToLatest()
     const position = anchor.current
@@ -148,6 +159,8 @@ export function MessageScroller<T>({
   function rememberPosition(beforePrepend = false) {
     const element = viewport.current
     if (!element) return
+    if (follow.current && followedTop.current === element.scrollTop) return
+    followedTop.current = null
     const anchored = anchor.current?.scrollTop === element.scrollTop
     if (anchored && !beforePrepend) return
     const remaining =
@@ -231,6 +244,7 @@ export function MessageScroller<T>({
           ) return
           event.preventDefault()
           // Detach before a resize can follow the end during native Home scrolling.
+          followedTop.current = null
           follow.current = false
           setFollowing(false)
           anchor.current = null

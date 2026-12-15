@@ -417,6 +417,54 @@ async function homeBeforeReply(page: Page) {
   await atBottom(page)
 }
 
+async function stagedFollow(page: Page) {
+  const log = page.getByRole("log", { name: "Messages" })
+  const jump = button(page, "Jump to latest")
+  await atBottom(page)
+  assert(await jump.isHidden())
+  const probe = await log.evaluateHandle(box => {
+    const first = box.querySelector<HTMLElement>('[data-message-id="old2"]')
+    const second = box.querySelector<HTMLElement>('[data-message-id="old1"]')
+    if (!first || !second) throw new Error("Missing older rows")
+    const sample = { before: box.scrollTop, top: -1, firstGap: -1, secondGap: -1, trusted: false }
+    const gap = () => box.scrollHeight - box.clientHeight - box.scrollTop
+    // Grow a second row after the browser posts the first follow scroll, before React reads it.
+    const expand = (event: Event) => {
+      if (event.target !== box || box.scrollTop <= sample.before) return
+      document.removeEventListener("scroll", expand, true)
+      sample.trusted = event.isTrusted
+      sample.top = box.scrollTop
+      sample.firstGap = gap()
+      second.style.paddingBottom = "64px"
+      sample.secondGap = gap()
+    }
+    document.addEventListener("scroll", expand, true)
+    first.style.paddingBottom = "64px"
+    return {
+      sample,
+      clear() {
+        document.removeEventListener("scroll", expand, true)
+        first.style.removeProperty("padding-bottom")
+        second.style.removeProperty("padding-bottom")
+      },
+    }
+  })
+  try {
+    await page.waitForFunction(test => test.sample.top > 0, probe)
+    const sample = await probe.evaluate(test => test.sample)
+    assert(sample.trusted)
+    assert(sample.top - sample.before > 32)
+    assert(Math.abs(sample.firstGap) <= 2)
+    assert(sample.secondGap > 32)
+    await atBottom(page)
+    assert(await log.evaluate(box => box.scrollTop) - sample.top > 32)
+    assert(await jump.isHidden())
+  } finally {
+    await probe.evaluate(test => test.clear())
+    await probe.dispose()
+  }
+}
+
 async function settled(page: Page, selector: string) {
   await page.waitForFunction(slot => {
     const overlay = document.querySelector(slot)
@@ -551,7 +599,10 @@ async function follow(page: Page, state: State) {
   }
   await history(page)
   await earlier(page, state)
-  if (page.viewportSize()?.width === 375) await homeBeforeReply(page)
+  if (page.viewportSize()?.width === 375) {
+    await homeBeforeReply(page)
+    await stagedFollow(page)
+  }
   await verifyPrepend(page, state, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
