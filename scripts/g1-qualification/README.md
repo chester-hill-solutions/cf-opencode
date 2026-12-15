@@ -1,4 +1,4 @@
-# G1 deployed qualification harness (offline-testable core)
+# G1 deployed qualification harness (offline-testable suites)
 
 This directory holds the offline-testable core of the approved G1 deployed
 qualification harness. It creates no Cloudflare resources, makes no live or
@@ -14,14 +14,20 @@ requires user-approved, disposable staging resources.
 | `http.ts` | Bounded HTTP and SSE client. Retries only pre-request edge failures (404 Cloudflare edge `error code: 1042` or connection-refused/DNS before request), never timeouts, 4xx/5xx responses or mid-stream failures. |
 | `seed.ts` / `d1.ts` | Operator API seeding for tenants, agents, channel bindings and all three key scopes; D1 policy/lease/seed helpers through an injected D1 abstraction. |
 | `r1-9.ts` | Core R1-9 identity, state, interactions, revocation (immediate + SSE close) and quota containment checks. |
+| `r1-9-extended.ts` | R1-9 storage/preferences/vault/provider-ciphertext/seed prefixes, checkpoint/workspace isolation, browser-session boundary, MCP principal isolation and D1-fault/missing-TENANCY variants through injectable seams. |
 | `r1-8.ts` | R1-8 caps (agent/tenant/account), limits/usage projection, typed 429/503 fail-closed, queued blocked state, and lease renewal stop through an injectable timing seam. |
+| `r1-8-extended.ts` | R1-8 storage bytes/objects refusal before R2 commit, container-minute ceiling, USD admission ceiling and unknown-cost blocker, queue retry metadata, unconfirmed lease-stop retention, legacy lease cutover, quota alert evaluation (delivery gap recorded). |
 | `r1-3.ts` | Passive R1-3 lifecycle inspection reads (turns, turn status, recovery, debug, runtime isolation, operator leases/limits) with secret/marker leak scan. |
+| `r1-3-mutations.ts` | Mutating R1-3 lifecycle via injectable action/timing seams: start/active inspection, recycle/restart, snapshot invalidation cold restore, visible missing-checkpoint failure, idle close, lease renewal and concurrent tenant states. |
+| `r1-7.ts` | Broader R1-7 egress/credential coverage with explicit expected/residual fields: production image/profile identity, isolated vs trusted provider placement, git egress, webhook signatures/SSRF, browser attachment, MCP/agent-tool auth and the non-passing self-approval residual. Reuses `scripts/provider-egress-qualification` fixture/result/scan rules. |
+| `g1-c.ts` / `neutral-client.ts` | G1-C client parity against fake backends: neutral HTTP/SSE (no server imports), CLI subprocess and MCP tool calls for submit/idempotency, status/runtime, questions/answers, cancel/hold/settlement, SSE resume/reset and restart identity. Work/browser and Slack phases remain gated manual follow-ups. |
+| `seams.ts` / `fake-egress.ts` / `fake-extensions.ts` | Injectable platform/R2/egress/lifecycle probes and offline loopback fake HTTP/SSE provider, git, browser, webhook, MCP, quota and storage backends (split across `fake-admin.ts`, `fake-browser.ts`, `fake-g1c.ts`, `fake-lifecycle.ts`, `fake-webhooks.ts`). |
 | `cleanup.ts` | Cleanup/absence-verification abstraction and `runWithGuaranteedCleanup` so cleanup runs when the qualification operation throws. Existence-check errors are treated as present so absence is never falsely confirmed. |
 | `staging-config.ts` | Parse/validate fresh staging deploy env, production guards for account/Worker/container/D1/R2/URL, approval/budget checks, pinned candidate image and migration/quota-wiring guard. |
 | `staging-render.ts` | Render disposable `cloudflare.config.ts` (staging names, pinned images, bindings, no secret values) and private `--secrets-file` content. |
 | `staging-cleanup.ts` | `cf` cleanup adapter over the existing `cleanup.ts` contract; guarded teardown that refuses production and non-empty R2 buckets and verifies absence. |
 | `staging-deploy.ts` | Config-driven provision/deploy/verify CLI and module: absent-resource precheck, create empty R2, create D1, apply/verify migrations through `0006`, seed config/secrets, `cf deploy`, health verification, guarded failure cleanup and `--teardown`. |
-| `run.ts` | Suite registry, core suite runner, receipt builder and a staging CLI using `cf d1 query` for deployed D1. |
+| `run.ts` | Suite registry (`CONFIGURED_SUITES`), core and all-suite runners, receipt builder and a staging CLI using `cf d1 query` for deployed D1. |
 
 ## Offline verification
 
@@ -32,9 +38,9 @@ bun scripts/g1-qualification/preflight.ts --repo-only
 bun run qualification:g1
 ```
 
-Tests use a fake HTTP/SSE deployment, an in-memory D1 fake, R2/cleanup fakes and
-a signed webhook fake. They never invoke the workflow, deploy anything, or call
-production.
+Tests use a fake HTTP/SSE deployment, an in-memory D1 fake, R2/cleanup fakes, a
+synthetic loopback egress fixture and a signed webhook fake. They never invoke
+the workflow, deploy anything, make live/paid calls, or touch production.
 
 ## Disposable staging provisioning/deploy (manual, not dispatched)
 
@@ -83,17 +89,31 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
   tests only prove the core logic and fake-server behavior.
 - R1-8 USD checks are an admission ceiling over reported usage plus holds, not
   a provider hard spend cap; reported spend may lag and an estimate is not a
-  spend ceiling. Storage byte/object refusal, container-minute metering, alert
-  delivery and unconfirmed lease-stop retry paths remain follow-ups.
-- R1-9 storage seed/checkpoint/operator-browser/MCP rows and D1 fault/missing
-  binding deployment variants remain configured follow-ups.
-- R1-3 mutating lifecycle scenarios (container start/recycle, idle close,
-  image+R2 cold restore, checkpoint restore) remain follow-ups; this slice is
-  read-only inspection.
-- G1-C, broader R1-7, browser and Slack suites are registered as follow-ups in
-  `CONFIGURED_SUITES`. R1-7 must reuse/extend
-  `scripts/provider-egress-qualification` and its allowlist/probe contract
-  instead of duplicating it.
+  spend ceiling. Unknown usage cost is a blocker and never free headroom.
+  Container-minute metering is exercised with durable interval rows offline;
+  real renewal-job timing and external alert delivery remain staging gaps
+  (alert evaluation records `alertDeliveryGap: true`).
+- R1-9 extended offline cases use injectable R2/browser/fault seams; deployed
+  staging wiring for R2 object listing, synthetic browser-owner accounts, raw
+  D1 promise timeout observation and the separate missing-`TENANCY` deployment
+  variant remain operator/EM follow-ups.
+- R1-3 mutating actions and idle-close/lease-renewal triggers are injectable
+  seams offline; production `IDLE_CLOSE_SECONDS=300`, real renewal job timing
+  and real container image+R2 cold restore remain staging measurements.
+- R1-7 offline coverage uses synthetic loopback provider/git/browser fixtures
+  and reusable `scripts/provider-egress-qualification` scan/result rules. The
+  self-approval check intentionally reports `pass: false` with
+  `selfApprovalResidualObserved: true`; no receipt may claim a secure approval
+  boundary. Trusted provider placement with `enableInternet=true` and Chromium
+  outside the workspace interceptor are explicit residuals, not R1-7 passes.
+- G1-C parity covers CLI, neutral HTTP/SSE and MCP against fake backends.
+  Work/browser (E20/E26 Playwright) and Slack (E27 private workspace/app) phases
+  remain gated manual follow-ups in `CONFIGURED_SUITES`; no paid inference or
+  real Slack/GitHub connector is used.
+- `run.ts` now invokes all implemented suites. Wiring deployed seams/fixtures
+  for the new suites (R2/egress/lifecycle probes, browser session fixture,
+  manual browser/Slack phases) in the owner workflow is noted for EM/CoS
+  follow-up; the workflow file was not modified by this slice.
 - Cleanup now uses the `staging-cleanup.ts` `cf` adapter over the existing
   `cleanup.ts` contract and refuses to delete non-empty R2 buckets. Unconfirmed
   cleanup must still be quarantined and force-deleted manually; receipt

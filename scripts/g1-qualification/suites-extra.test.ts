@@ -1,0 +1,222 @@
+import { describe, expect, test } from "bun:test"
+import { FakeDeployment } from "./fake-deployment"
+import { FakeQualificationBackend } from "./fake-extensions"
+import { FakeEgressFixture } from "./fake-egress"
+import { HttpClient } from "./http"
+import { runR13Mutations } from "./r1-3-mutations"
+import { runR18Extended } from "./r1-8-extended"
+import { runR19Extended } from "./r1-9-extended"
+import { runR17 } from "./r1-7"
+import { runG1C } from "./g1-c"
+import { serializeReceipt, validateReceipt } from "./receipt"
+import { buildReceipt, CLEANUP_PENDING, CONFIGURED_SUITES, runAllSuites } from "./run"
+import { seedCoreFixture, type CoreFixture } from "./seed"
+import type { R2Probe } from "./seams"
+import type { SuiteContext, SuiteOutput } from "./runner"
+
+const RUN_ID = "g1q-testrun-extra"
+const candidate = {
+  commit: "a".repeat(40),
+  workerVersion: null,
+  images: {
+    base: "registry.example.test/base@sha256:" + "b".repeat(64),
+    evented: "registry.example.test/evented@sha256:" + "c".repeat(64),
+  },
+  profile: "custom-1cpu-2gib",
+}
+
+interface Harness {
+  deployment: FakeDeployment
+  backend: FakeQualificationBackend
+  egress: FakeEgressFixture
+  client: HttpClient
+  fixture: CoreFixture
+  ctx: SuiteContext
+  stop: () => void
+}
+
+async function setup(): Promise<Harness> {
+  const deployment = new FakeDeployment()
+  const backend = new FakeQualificationBackend(deployment)
+  deployment.use(backend)
+  const baseUrl = deployment.start()
+  const client = new HttpClient({ baseUrl, sseIdleTimeoutMs: 500, sseMaxDurationMs: 5_000 })
+  const fixture = await seedCoreFixture({
+    client, operatorToken: deployment.operatorToken, db: deployment.db, runID: RUN_ID,
+  })
+  const egress = new FakeEgressFixture(candidate).start()
+  const r2: R2Probe = {
+    list: async prefix => [...backend.r2.keys()].filter(key => key.startsWith(prefix)).sort(),
+    getText: async key => backend.r2.get(key) ?? null,
+  }
+  const ctx: SuiteContext = {
+    client, operatorToken: deployment.operatorToken, fixture, db: deployment.db, runID: RUN_ID,
+    candidate, egress, r2,
+    lifecycle: {
+      idleClose: async key => backend.idleClose(key),
+      renewLease: async key => backend.renewLease(key),
+    },
+    seams: {
+      leaseRenewalMaxWaitMs: 500,
+      leaseRenewalPollMs: 1,
+      turnWaitMaxMs: 500,
+      turnWaitPollMs: 1,
+      queueBlockedMaxWaitMs: 500,
+      queueBlockedPollMs: 1,
+      sseRevokeMaxWaitMs: 2_000,
+      platformFault: async mode => backend.setFaultMode(mode),
+      sleep: async () => new Promise(resolve => setTimeout(resolve, 1)),
+    },
+  }
+  return {
+    deployment, backend, egress, client, fixture, ctx,
+    stop: () => { egress.stop(); deployment.stop() },
+  }
+}
+
+function expectAllPass(output: SuiteOutput): void {
+  for (const check of output.checks) {
+    expect(check.pass, `${check.checkID}: ${JSON.stringify(check.observed)}`).toBe(true)
+  }
+}
+
+function expectReceipt(output: SuiteOutput, harness: Harness): void {
+  const scan = {
+    secrets: [
+      harness.deployment.operatorToken, ...harness.fixture.secretScan.secrets,
+      harness.egress.upstreamSecret, harness.egress.scopedToken, harness.egress.wrongToken,
+      harness.egress.gitUpstreamToken, harness.egress.gitScopedGrant, harness.egress.browserToken,
+      harness.egress.browserAccessSecret, harness.egress.opencodePassword,
+    ],
+    markers: harness.fixture.secretScan.markers,
+  }
+  const receipt = buildReceipt({
+    suite: output.suite, runID: RUN_ID, snapshot: { candidate, environment: {
+      label: RUN_ID, host: "g1q-testrun-extra.workers.dev", tenancyMode: "strict",
+      migrations: ["0001_tenancy.sql", "0006_quota_integration.sql"],
+    } },
+    output, cleanup: { ...CLEANUP_PENDING, attempted: true, confirmed: true, workerAbsent: true, containerAppsAbsent: true, d1Absent: true, r2Absent: true },
+    generatedAt: "2026-12-15T12:00:00.000Z",
+  })
+  const validation = validateReceipt(receipt)
+  expect(validation.errors).toEqual([])
+  const serialized = serializeReceipt(receipt, scan)
+  expect(serialized).not.toContain("R1_7A_UPSTREAM_")
+  for (const secret of scan.secrets) expect(serialized).not.toContain(secret)
+  for (const marker of scan.markers) expect(serialized).not.toContain(marker)
+}
+
+describe("remaining G1 offline qualification suites", () => {
+  test("R1-9 extended storage/checkpoint/workspace/browser/MCP/D1-fault checks pass and redact", async () => {
+    const harness = await setup()
+    try {
+      const output = await runR19Extended(harness.ctx)
+      expectAllPass(output)
+      expect(output.checks.length).toBeGreaterThanOrEqual(9)
+      expectReceipt(output, harness)
+      expect(CONFIGURED_SUITES["r1-9-extended"].status).toBe("implemented")
+    } finally { harness.stop() }
+  })
+
+  test("R1-9 extended fails affected checks when R2 probe is unavailable", async () => {
+    const harness = await setup()
+    try {
+      const ctx = { ...harness.ctx, r2: undefined }
+      const output = await runR19Extended(ctx)
+      expect(output.checks.find(c => c.checkID === "r1-9.seeds.prefix_isolated")?.pass).toBe(false)
+      expect(output.checks.find(c => c.checkID === "r1-9.checkpoints.prefix_ownership")?.pass).toBe(false)
+      expect(output.checks.find(c => c.checkID === "r1-9.workspace.repository_scoped")?.pass).toBe(true)
+    } finally { harness.stop() }
+  })
+
+  test("R1-8 extended storage/minutes/USD/queue/lease-stop/alerts checks pass with USD caveat", async () => {
+    const harness = await setup()
+    try {
+      const output = await runR18Extended(harness.ctx)
+      expectAllPass(output)
+      const usd = output.checks.find(c => c.checkID === "r1-8.usd.admission_ceiling")
+      expect(usd?.observed.admissionCeilingCaveat).toBe(true)
+      const unknown = output.checks.find(c => c.checkID === "r1-8.usd.unknown_blocker")
+      expect(unknown?.observed.unknownUsageBlocker).toBe(true)
+      const alerts = output.checks.find(c => c.checkID === "r1-8.alerts.evaluation")
+      expect(alerts?.observed.alertDeliveryGap).toBe(true)
+      expect(output.limitations.join(" ")).toContain("not a provider hard spend cap")
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("R1-3 mutation lifecycle suite exercises recycle/restore/idle-close/lease-renewal", async () => {
+    const harness = await setup()
+    try {
+      const output = await runR13Mutations(harness.ctx)
+      expectAllPass(output)
+      expect(output.checks.map(c => c.checkID)).toContain("r1-3.mutation.recycle_restart")
+      expect(output.checks.map(c => c.checkID)).toContain("r1-3.mutation.idle_close")
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("R1-3 mutations fail idle/renewal checks without injectable lifecycle seam", async () => {
+    const harness = await setup()
+    try {
+      const ctx = { ...harness.ctx, lifecycle: undefined }
+      const output = await runR13Mutations(ctx)
+      expect(output.checks.find(c => c.checkID === "r1-3.mutation.idle_close")?.pass).toBe(false)
+      expect(output.checks.find(c => c.checkID === "r1-3.mutation.lease_renewal")?.pass).toBe(false)
+      expect(output.checks.find(c => c.checkID === "r1-3.mutation.recycle_restart")?.pass).toBe(true)
+    } finally { harness.stop() }
+  })
+
+  test("R1-7 broader egress suite records explicit residuals and self-approval non-pass", async () => {
+    const harness = await setup()
+    try {
+      const output = await runR17(harness.ctx)
+      for (const check of output.checks) {
+        if (check.checkID === "r1-7.self_approval.residual") {
+          expect(check.pass).toBe(false)
+          expect(check.observed.selfApprovalResidualObserved).toBe(true)
+          expect(check.observed.approvalBoundaryClaimed).toBe(false)
+        } else {
+          expect(check.pass, `${check.checkID}: ${JSON.stringify(check.observed)}`).toBe(true)
+        }
+        expect(check.observed.expected).toBeString()
+        expect(check.observed.residual).toBeString()
+      }
+      expect(output.residuals.join(" ")).toContain("not an R1-7 isolated pass")
+      expect(output.residuals.join(" ")).toContain("Self-approval residual")
+      expectReceipt(output, harness)
+      expect(CONFIGURED_SUITES["r1-7"].reason).toContain("provider-egress-qualification")
+    } finally { harness.stop() }
+  })
+
+  test("G1-C CLI/neutral/MCP parity suite passes against fake backend", async () => {
+    const harness = await setup()
+    try {
+      const output = await runG1C(harness.ctx)
+      expectAllPass(output)
+      expect(output.checks.map(c => c.checkID)).toContain("g1-c.cancel.reconnect_parity")
+      expect(CONFIGURED_SUITES.browser.status).toBe("follow-up")
+      expect(CONFIGURED_SUITES.slack.status).toBe("follow-up")
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("runAllSuites registers and runs every implemented suite", async () => {
+    const harness = await setup()
+    try {
+      const outputs = await runAllSuites(harness.ctx)
+      expect(outputs.map(output => output.suite)).toEqual([
+        "r1-9-core", "r1-8-quota", "r1-3-lifecycle", "r1-9-extended", "r1-8-extended",
+        "r1-3-lifecycle-mutations", "r1-7-egress", "g1-c-parity",
+      ])
+      for (const output of outputs) {
+        if (output.suite === "r1-7-egress") {
+          const self = output.checks.find(c => c.checkID === "r1-7.self_approval.residual")
+          expect(self?.pass).toBe(false)
+          continue
+        }
+        expectAllPass(output)
+      }
+    } finally { harness.stop() }
+  })
+})
