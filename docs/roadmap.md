@@ -2096,8 +2096,9 @@ Hosted collector qualification remains a separate rollout step.
 manual stop; R0-3/I4 remains admission accounting with measured active-turn
 exposure. Finish deployed observation/stop checks and quantify concurrent holds,
 actual overshoot and reporting delay. A hard execution deadline or hard provider
-spend cap would be a new product decision, not an implied fix. The shared bearer
-remains an internal-use limit until R1-5/6. The historical permissions/transcripts
+spend cap would be a new product decision, not an implied fix. The operator
+token remains internal-use; tenant routes require per-tenant API keys (R1-6
+implemented locally; deployed qualification still owed). The historical permissions/transcripts
 proposal does not reopen missing routes already supplied by R1-4, or schedule a
 parallel transcript export beside owned traces.
 
@@ -4780,7 +4781,8 @@ availability; a handoff is not a guarantee of uninterrupted execution.
 - **R1-4e is in use for the one-operator pilot.** Its seven core MCP tools use
   the existing turn, question and cancellation routes. The connector also
   exposes PR review preview and accepts per-turn model selection on submit.
-  Each host configures its connection and instance credential.
+  Each host configures its connection and a per-tenant API key; the operator
+  token is rejected on `/mcp` and tenant routes.
 - **R1-4a/b/c own turn identity, event replay, questions, permissions, stop and
   read semantics.** Do not add another FIFO, chat database, retry runner or
   independent message settlement flow. A durable project/workspace reference
