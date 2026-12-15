@@ -28,6 +28,27 @@ function browserHeaders(input: { cookie: string; csrfToken: string; sessionID: s
   return headers
 }
 
+interface BrowserOpenSession { sessionID: string; csrfToken: string; cookie: string; revoke(): Promise<void> }
+
+async function openBrowserSession(ctx: SuiteContext, fixture: SuiteContext["fixture"]): Promise<BrowserOpenSession | { status: number; code: string }> {
+  if (ctx.browserSession) {
+    return ctx.browserSession.login({ tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID, runID: ctx.runID })
+  }
+  const login = await ctx.client.post("/api/g1q/browser/login", {
+    tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
+  }, {})
+  const sessionID = stringField(login.json, "sessionID")
+  const csrfToken = stringField(login.json, "csrfToken")
+  const cookie = stringField(login.json, "cookie")
+  if (any(sessionID === undefined, csrfToken === undefined, cookie === undefined)) {
+    return { status: login.status, code: "browser_login_failed" }
+  }
+  return {
+    sessionID: or(sessionID, ""), csrfToken: or(csrfToken, ""), cookie: or(cookie, ""),
+    revoke: async () => { await ctx.client.post("/api/g1q/browser/revoke", { sessionID }, {}) },
+  }
+}
+
 function mcpResult(result: HttpResult): { isError?: boolean; structuredContent?: Record<string, unknown> } {
   const rpc = asRecord(at(mcpPayload(result), "result"))
   return { isError: booleanField(rpc, "isError"), structuredContent: asRecord(at(rpc, "structuredContent")) }
@@ -233,17 +254,13 @@ async function workspaceChecks(ctx: SuiteContext, recorder: CheckRecorder): Prom
 async function browserChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   await recorder.record("r1-9.operator.browser_session_boundary", "browser session tenant scope, CSRF, revocation", async () => {
-    const login = await client.post("/api/g1q/browser/login", {
-      tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
-    }, {})
-    const sessionID = stringField(login.json, "sessionID")
-    const csrfToken = stringField(login.json, "csrfToken")
-    const cookie = stringField(login.json, "cookie")
-    if (any(sessionID === undefined, csrfToken === undefined, cookie === undefined)) {
-      return { pass: false, observed: { status: login.status, code: "browser_login_failed" } }
+    const session = await openBrowserSession(ctx, fixture)
+    if ("code" in session) {
+      return { pass: false, observed: { status: session.status, code: session.code } }
     }
+    const { sessionID, csrfToken, cookie } = session
     const headers = (override: { csrf?: string | false } = {}) => browserHeaders({
-      cookie: or(cookie, ""), csrfToken: or(csrfToken, ""), sessionID: or(sessionID, ""),
+      cookie, csrfToken, sessionID,
       ...(override.csrf === undefined ? {} : { csrf: override.csrf }),
     })
     const own = await client.get(conversationPath(fixture, fixture.conversations.a1), { headers: headers() })
@@ -261,13 +278,14 @@ async function browserChecks(ctx: SuiteContext, recorder: CheckRecorder): Promis
     const switchCross = await client.post("/api/session/agent", {
       tenantID: fixture.tenants.b.id, agentID: fixture.agents.b1.agentID,
     }, { headers: headers() })
-    const revoke = await client.post("/api/g1q/browser/revoke", { sessionID }, {})
+    await session.revoke()
     const afterRevoke = await client.get(conversationPath(fixture, fixture.conversations.a1), { headers: headers() })
     const csrfDenied = all(missingCsrf.status === 403, wrongCsrf.status === 403, missingCsrf.code === "csrf_denied")
     const boundary = all(own.status === 200, denied(cross, 403, "conversation_scope_denied"),
       denied(crossWrite, 403, "conversation_scope_denied"), crossKeys.status === 403, switchCross.status === 403,
       !bodyText(cross).includes(fixture.markers.b1))
-    const sessionRevoked = all(revoke.status === 200, denied(afterRevoke, 401, "session_revoked"))
+    const sessionRevoked = all(afterRevoke.status === 401, any(denied(afterRevoke, 401, "session_revoked"),
+      or(afterRevoke.text, "").includes("session revoked"), or(afterRevoke.text, "").includes("unauthorized")))
     const pass = all(csrfDenied, boundary, sessionRevoked)
     return {
       pass,

@@ -37,12 +37,6 @@ function turnIDsFromTurns(result: HttpResult): string[] {
   return turns.map(item => stringField(item, "id")).filter((id): id is string => typeof id === "string")
 }
 
-function leaseFor(leases: HttpResult, key: string): boolean {
-  const active = at(leases.json, "active")
-  if (!Array.isArray(active)) return false
-  return active.some(item => stringField(item, "id") === "fake-" + key)
-}
-
 function leaseForAgent(leases: HttpResult, fixture: SuiteContext["fixture"], agentID: string): boolean {
   const active = at(leases.json, "active")
   if (!Array.isArray(active)) return false
@@ -226,10 +220,12 @@ async function idleChecks(ctx: SuiteContext, recorder: CheckRecorder, key: strin
     const turnsBefore = await client.get(conversationPath(fixture, key, "turns"), { token: fixture.keys.tenantA.token })
     const checkpointBefore = numberField(asRecord(turnsBefore.json), "checkpointAt")
     const sessionBefore = stringField(before.body, "sessionID")
+    const leasesBefore = await client.get("/api/leases", { token: operatorToken })
+    const leaseBefore = leaseForAgent(leasesBefore, fixture, fixture.agents.a1.agentID)
     await ctx.lifecycle.idleClose(key)
     const after = await debugView(ctx, key)
     const leases = await client.get("/api/leases", { token: operatorToken })
-    const leaseHeld = leaseFor(leases, key)
+    const leaseHeld = leaseForAgent(leases, fixture, fixture.agents.a1.agentID)
     const turns = await client.get(conversationPath(fixture, key, "turns"), { token: fixture.keys.tenantA.token })
     const checkpointAfter = numberField(asRecord(turns.json), "checkpointAt")
     const closed = all(booleanField(after.body, "containerRunning") === false, !leaseHeld)
@@ -241,14 +237,14 @@ async function idleChecks(ctx: SuiteContext, recorder: CheckRecorder, key: strin
     const resumedDebug = await debugView(ctx, key)
     const resumedSame = all(resumed.status === 200, booleanField(resumedDebug.body, "containerRunning") === true,
       stringField(resumedDebug.body, "sessionID") === sessionBefore)
-    const pass = all(closed, advanced, sameSession, resumedSame)
+    const pass = all(leaseBefore, closed, advanced, sameSession, resumedSame)
     await ctx.client.post(conversationPath(fixture, key, "recycle?restart=0"), {}, { token: fixture.keys.tenantA.token })
     return {
       pass,
       observed: {
         status: after.result.status, code: or(after.result.code, ""), idleClosed: closed, leaseReleasedAfterStop: !leaseHeld,
         leaseReleased: !leaseHeld, checkpointAdvanced: advanced, checkpointBefore: or(checkpointBefore, -1),
-        checkpointAfter: or(checkpointAfter, -1), sameSession, restoredSameSession: resumedSame,
+        checkpointAfter: or(checkpointAfter, -1), sameSession, restoredSameSession: resumedSame, leaseBefore,
         startModeAfter: or(stringField(after.body, "startMode"), ""), stopConfirmed: closed,
       },
     }
