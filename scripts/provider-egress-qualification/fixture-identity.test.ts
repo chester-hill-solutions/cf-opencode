@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { QUALIFICATION_ARTIFACT } from "../native-storage-qualification/artifact"
 import {
+  PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME,
   PROVIDER_EGRESS_QUALIFICATION_IMAGE,
   PROVIDER_EGRESS_QUALIFICATION_PROFILE,
   PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME,
@@ -15,13 +16,16 @@ describe("provider egress qualification identity", () => {
     expect(PROVIDER_EGRESS_QUALIFICATION_PROFILE).toBe(QUALIFICATION_ARTIFACT.profile)
   })
 
-  test("cloudflare config derives image, profile and worker name from the shared identity", () => {
+  test("cloudflare config derives image, profile, worker name and container name from the shared identity", () => {
+    expect(PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME).toBe("provider-egress-qualification")
     const config = read("scripts/provider-egress-qualification/cloudflare.config.ts")
     expect(config).toContain("PROVIDER_EGRESS_QUALIFICATION_IMAGE")
     expect(config).toContain("PROVIDER_EGRESS_QUALIFICATION_PROFILE")
     expect(config).toContain("PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME")
+    expect(config).toContain("PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME")
     expect(config).not.toMatch(/sha256:[0-9a-f]{64}/)
     expect(config).not.toContain("aboiteau-provider-egress-r1-7a-qualification")
+    expect(config).not.toContain('"provider-egress-qualification"')
   })
 
   test("native proof workflow uses the shared identity instead of an independent image input", () => {
@@ -30,6 +34,7 @@ describe("provider egress qualification identity", () => {
     expect(workflow).not.toContain("Render disposable qualification config")
     expect(workflow).not.toContain("wrangler.jsonc")
     expect(workflow).toContain("PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME")
+    expect(workflow).toContain("PROVIDER_EGRESS_QUALIFICATION_CONTAINER_NAME")
     expect(workflow).not.toMatch(/sha256:[0-9a-f]{64}/)
   })
 
