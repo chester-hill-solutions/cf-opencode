@@ -11,6 +11,7 @@ import {
 import { cn } from "../../lib/utils"
 import { Button } from "./button"
 import { useUiI18n } from "./i18n"
+import { Spinner } from "./spinner"
 
 export type MessageScrollerHandle = {
   scrollToLatest: () => void
@@ -80,9 +81,11 @@ export function MessageScroller<T>({
   const followedTop = useRef<number | null>(null)
   const anchor = useRef<ReadingPosition | null>(null)
   const initialized = useRef(false)
+  const loadFocus = useRef<Element | null>(null)
   const [following, setFollowing] = useState(true)
-  const [loading, setLoading] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [load, setLoad] = useState({ loading: false, failed: false })
+  const { loading, failed } = load
+  const canLoad = Boolean(hasOlder && onLoadOlder)
 
   function followEnd(element: HTMLElement) {
     element.scrollTop = element.scrollHeight
@@ -176,17 +179,26 @@ export function MessageScroller<T>({
       : visibleMessage(element, content.current)
   }
 
-  async function loadOlder() {
+  useLayoutEffect(() => {
+    // Consume focus ownership once, even if removal precedes load completion.
+    const trigger = loadFocus.current
+    if (!trigger || (canLoad && load.loading)) return
+    loadFocus.current = null
+    const doc = trigger.ownerDocument
+    if (!canLoad && !trigger.isConnected && doc.activeElement === doc.body)
+      viewport.current?.focus({ preventScroll: true })
+  }, [canLoad, load])
+
+  async function loadOlder(trigger: Element) {
     if (!onLoadOlder || loading) return
+    loadFocus.current = trigger.ownerDocument.activeElement === trigger ? trigger : null
     rememberPosition(true)
-    setLoading(true)
-    setFailed(false)
+    setLoad({ loading: true, failed: false })
     try {
       await onLoadOlder()
+      setLoad({ loading: false, failed: false })
     } catch {
-      setFailed(true)
-    } finally {
-      setLoading(false)
+      setLoad({ loading: false, failed: true })
     }
   }
 
@@ -199,14 +211,16 @@ export function MessageScroller<T>({
       )}
       {...props}
     >
-      {hasOlder && onLoadOlder && (
+      {canLoad && (
         <div className="border-b border-border p-2 text-center">
           <Button
             variant="outline"
             size="sm"
-            pending={loading}
-            onPress={() => void loadOlder()}
+            isPending={loading}
+            onPress={(event) => void loadOlder(event.target)}
+            onBlur={() => { loadFocus.current = null }}
           >
+            {loading && <Spinner aria-hidden />}
             {t("loadOlderMessages")}
           </Button>
           {failed && (
