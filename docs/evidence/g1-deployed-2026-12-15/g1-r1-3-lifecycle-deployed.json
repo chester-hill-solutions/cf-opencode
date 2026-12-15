@@ -1,0 +1,133 @@
+{
+  "schema": "g1-qualification/v1",
+  "suite": "r1-3-lifecycle",
+  "runID": "g1q-1215aq",
+  "generatedAt": "2026-12-15T22:38:04.824Z",
+  "candidate": {
+    "commit": "356b344b1ca01f20e4250476c4ff2f00260b78e1",
+    "workerVersion": null,
+    "images": {
+      "base": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:3d0e849d2d4549ef232dcd8f6ea8c5071f4e377628efa1d71e8ed5f83008096d",
+      "evented": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:3d0e849d2d4549ef232dcd8f6ea8c5071f4e377628efa1d71e8ed5f83008096d"
+    },
+    "profile": "custom-1cpu-2gib"
+  },
+  "environment": {
+    "label": "g1q-1215aq",
+    "host": "g1q-1215aq-worker.chester-hill-solutions.workers.dev",
+    "tenancyMode": "strict",
+    "migrations": [
+      "0001_tenancy.sql",
+      "0002_auth_identity.sql",
+      "0003_work_run_transfers.sql",
+      "0004_api_keys.sql",
+      "0005_tenancy_quota.sql",
+      "0006_quota_integration.sql"
+    ]
+  },
+  "checks": [
+    {
+      "checkID": "r1-3.conversation.turns_list",
+      "expected": "200 turns list with lifecycle fields, no secrets",
+      "observed": {
+        "status": 200,
+        "phase": "running",
+        "queueDepth": 0,
+        "activeTurnID": "turn_295eba5c-c13d-4205-9f9d-dcb0c1593825",
+        "checkpointAt": "absent",
+        "secretsAbsent": true,
+        "turnCount": 1
+      },
+      "pass": true,
+      "latencyMs": 157
+    },
+    {
+      "checkID": "r1-3.turn.status_readable",
+      "expected": "200 status with generation/recovery/accounting/cancellation",
+      "observed": {
+        "status": 200,
+        "runtimeGenerationPresent": true,
+        "available": false,
+        "restored": false,
+        "accountingState": "held",
+        "cancellationRequested": false,
+        "cancellationObservedStop": false,
+        "cancellationSettled": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 151
+    },
+    {
+      "checkID": "r1-3.recovery.passive_read",
+      "expected": "operator recovery snapshot stable and passive",
+      "observed": {
+        "status": 200,
+        "snapshotID": "b49fd2b6c872d5c97edbfb19655fe53eab99cd9e31a158bc9f60fb5b524e8982",
+        "actionsPresent": true,
+        "recoveryStable": true,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 794
+    },
+    {
+      "checkID": "r1-3.debug.readable",
+      "expected": "operator debug inspection fields, no secrets",
+      "observed": {
+        "status": 200,
+        "runtimeGenerationPresent": true,
+        "startMode": "image",
+        "snapshot": false,
+        "containerRunning": true,
+        "streamState": "opened",
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 54
+    },
+    {
+      "checkID": "r1-3.runtime.inspection_isolated",
+      "expected": "A1/B1 debug readable with distinct generations",
+      "observed": {
+        "status": 200,
+        "runtimeGenerationPresent": true,
+        "secretsAbsent": true,
+        "present": true,
+        "count": 2
+      },
+      "pass": true,
+      "latencyMs": 111
+    },
+    {
+      "checkID": "r1-3.inspection.operator_views",
+      "expected": "operator leases/limits readable and scoped to fixture",
+      "observed": {
+        "status": 200,
+        "leaseCount": 1,
+        "leasesExpectedOnly": true,
+        "limitsPresent": true,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 456
+    }
+  ],
+  "limitations": [
+    "R1-3 slice starts a dedicated fixture conversation, then performs public/operator lifecycle inspection reads only.",
+    "Container start/recycle, idle close, image+R2 cold restore and lease renewal lifecycle mutations remain follow-up scenarios.",
+    "Inspection reads assert absence of generated secrets/markers but are not a full content audit of arbitrary runtime state."
+  ],
+  "residuals": [
+    "Deployed receipts still require user-approved staging; offline tests do not create a deployed receipt.",
+    "Active-turn and restore timestamps require the staged single-conversation lifecycle scenario."
+  ],
+  "cleanup": {
+    "attempted": true,
+    "confirmed": true,
+    "workerAbsent": true,
+    "containerAppsAbsent": true,
+    "d1Absent": true,
+    "r2Absent": true
+  }
+}

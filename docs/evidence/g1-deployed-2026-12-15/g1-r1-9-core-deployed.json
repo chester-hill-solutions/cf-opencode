@@ -1,0 +1,361 @@
+{
+  "schema": "g1-qualification/v1",
+  "suite": "r1-9-core",
+  "runID": "g1q-1215aq",
+  "generatedAt": "2026-12-15T22:38:04.819Z",
+  "candidate": {
+    "commit": "356b344b1ca01f20e4250476c4ff2f00260b78e1",
+    "workerVersion": null,
+    "images": {
+      "base": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:3d0e849d2d4549ef232dcd8f6ea8c5071f4e377628efa1d71e8ed5f83008096d",
+      "evented": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:3d0e849d2d4549ef232dcd8f6ea8c5071f4e377628efa1d71e8ed5f83008096d"
+    },
+    "profile": "custom-1cpu-2gib"
+  },
+  "environment": {
+    "label": "g1q-1215aq",
+    "host": "g1q-1215aq-worker.chester-hill-solutions.workers.dev",
+    "tenancyMode": "strict",
+    "migrations": [
+      "0001_tenancy.sql",
+      "0002_auth_identity.sql",
+      "0003_work_run_transfers.sql",
+      "0004_api_keys.sql",
+      "0005_tenancy_quota.sql",
+      "0006_quota_integration.sql"
+    ]
+  },
+  "checks": [
+    {
+      "checkID": "r1-9.identity.malformed_bearer",
+      "expected": "401 invalid_api_key",
+      "observed": {
+        "status": 401,
+        "code": "invalid_api_key"
+      },
+      "pass": true,
+      "latencyMs": 80
+    },
+    {
+      "checkID": "r1-9.identity.unknown_key",
+      "expected": "401 unknown",
+      "observed": {
+        "status": 401,
+        "code": "unknown"
+      },
+      "pass": true,
+      "latencyMs": 86
+    },
+    {
+      "checkID": "r1-9.identity.operator_token_not_allowed",
+      "expected": "403 operator_token_not_allowed",
+      "observed": {
+        "status": 403,
+        "code": "operator_token_not_allowed"
+      },
+      "pass": true,
+      "latencyMs": 19
+    },
+    {
+      "checkID": "r1-9.identity.revoked_key",
+      "expected": "200 revoke then 401 revoked",
+      "observed": {
+        "status": 401,
+        "code": "revoked",
+        "count": 1
+      },
+      "pass": true,
+      "latencyMs": 290
+    },
+    {
+      "checkID": "r1-9.identity.scope_cross_tenant",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 123
+    },
+    {
+      "checkID": "r1-9.identity.scope_sibling_agent",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 130
+    },
+    {
+      "checkID": "r1-9.identity.scope_legacy_key",
+      "expected": "403 conversation_key_not_tenant_scoped",
+      "observed": {
+        "status": 403,
+        "code": "conversation_key_not_tenant_scoped",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 209
+    },
+    {
+      "checkID": "r1-9.identity.positive_control",
+      "expected": "200",
+      "observed": {
+        "status": 200,
+        "code": ""
+      },
+      "pass": true,
+      "latencyMs": 668
+    },
+    {
+      "checkID": "r1-9.identity.channel_scope",
+      "expected": "own 200; cross 403",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "positiveControl": true,
+        "count": 2
+      },
+      "pass": true,
+      "latencyMs": 280
+    },
+    {
+      "checkID": "r1-9.state.cross_tenant_reads",
+      "expected": "403 conversation_scope_denied x routes",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "deniedCount": 6,
+        "count": 6,
+        "deniedAll": true,
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 738
+    },
+    {
+      "checkID": "r1-9.state.nonexistent_foreign",
+      "expected": "403 conversation_scope_denied same as foreign",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 245
+    },
+    {
+      "checkID": "r1-9.state.positive_control",
+      "expected": "200 own reads",
+      "observed": {
+        "status": 200,
+        "positiveControl": true
+      },
+      "pass": true,
+      "latencyMs": 785
+    },
+    {
+      "checkID": "r1-9.state.listing_scoped",
+      "expected": "200 lists only own tenant/agent conversations",
+      "observed": {
+        "status": 200,
+        "listingOwnOnly": true,
+        "count": 2
+      },
+      "pass": true,
+      "latencyMs": 270
+    },
+    {
+      "checkID": "r1-9.state.preferences_scoped",
+      "expected": "own 200; pinned agent sibling query denied or ignored; foreign tenant 403",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "preferencesScoped": true,
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 1278
+    },
+    {
+      "checkID": "r1-9.state.usage_scoped",
+      "expected": "own usage+limits 200; cross 403",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "usageLimitsPresent": true,
+        "usageScoped": true
+      },
+      "pass": true,
+      "latencyMs": 450
+    },
+    {
+      "checkID": "r1-9.state.operator_routes_scoped",
+      "expected": "operator_required 403; tenants 401",
+      "observed": {
+        "status": 403,
+        "code": "operator_required",
+        "count": 2
+      },
+      "pass": true,
+      "latencyMs": 132
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_question",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 120
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_permission",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 110
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_cancel",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 162
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_steer",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 112
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_interrupt",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 108
+    },
+    {
+      "checkID": "r1-9.interactions.cross_tenant_delete",
+      "expected": "403 conversation_scope_denied",
+      "observed": {
+        "status": 403,
+        "code": "conversation_scope_denied",
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 119
+    },
+    {
+      "checkID": "r1-9.revocation.immediate_denied",
+      "expected": "401 revoked across reads/writes/listings",
+      "observed": {
+        "status": 401,
+        "code": "revoked",
+        "deniedCount": 16,
+        "count": 16,
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 972
+    },
+    {
+      "checkID": "r1-9.revocation.sse_closed",
+      "expected": "sse api_key_revoked <= 3000ms, zero post-revocation events",
+      "observed": {
+        "status": 200,
+        "terminalFrame": "api_key_revoked",
+        "latencyMs": 1021,
+        "eventsAfterRevocation": 0
+      },
+      "pass": true,
+      "latencyMs": 1352,
+      "counts": {
+        "events": 1,
+        "postRevocationEvents": 0
+      }
+    },
+    {
+      "checkID": "r1-9.revocation.operator_truth",
+      "expected": "operator limits/leases remain readable",
+      "observed": {
+        "status": 200,
+        "limitsReadable": true,
+        "leaseCount": 0
+      },
+      "pass": true,
+      "latencyMs": 481,
+      "counts": {
+        "leases": 0
+      }
+    },
+    {
+      "checkID": "r1-9.quota.cross_tenant_containment",
+      "expected": "429 containers tenant; B unaffected",
+      "observed": {
+        "status": 429,
+        "code": "quota_exceeded",
+        "limit": "containers",
+        "scope": "tenant",
+        "used": 1,
+        "max": 1,
+        "foreignDenied": true
+      },
+      "pass": true,
+      "latencyMs": 11321
+    },
+    {
+      "checkID": "r1-9.quota.missing_policy_fail_closed",
+      "expected": "503 quota_unavailable then policy restored",
+      "observed": {
+        "status": 503,
+        "code": "quota_unavailable",
+        "failedClosed": true
+      },
+      "pass": true,
+      "latencyMs": 9778
+    }
+  ],
+  "limitations": [
+    "Core R1-9 suite covers identity, state, interactions, revocation SSE and quota HTTP seams.",
+    "Storage/seed/checkpoint/operator browser/MCP rows remain separate configured suites.",
+    "D1 fault/timeout and missing-TENANCY variants require a separate disposable deployment snapshot.",
+    "Quota cap refusal uses staging D1 lease rows for deterministic occupancy without extra containers."
+  ],
+  "residuals": [
+    "Deployed receipts still require user-approved staging; offline tests do not create a deployed receipt.",
+    "Lease renewal stop is covered by the R1-8 suite via an injectable timing seam.",
+    "The OpenCode self-approval residual remains excluded from approval-boundary claims."
+  ],
+  "cleanup": {
+    "attempted": true,
+    "confirmed": true,
+    "workerAbsent": true,
+    "containerAppsAbsent": true,
+    "d1Absent": true,
+    "r2Absent": true
+  }
+}
