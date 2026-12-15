@@ -288,7 +288,7 @@ function projectedOwnIntervalMs(row: QuotaLeaseRow | null, identity: LeaseIdenti
   return Math.max(0, Math.min(now, row.expires_at) - row.metered_until)
 }
 
-function containerRefusal(
+export function containerRefusal(
   scope: QuotaScope,
   used: number,
   max: number,

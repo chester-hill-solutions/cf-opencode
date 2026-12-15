@@ -20,9 +20,11 @@ import { agentKeyPrefix, parseConversationKey, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { branchReference, parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { settingsDo } from "./worker-routes"
+import { limitsRoute } from "./quota-limits-route"
 
 type BrowserActor = Extract<AuthActor, { kind: "session" }>
 const recentOperation = "GET /api/recent-requests"
+const limitsOperation = "GET /api/limits"
 const noStore = { "cache-control": "private, no-store" }
 const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
   GET: [
@@ -121,20 +123,37 @@ export async function browserWorkBoundary(request: Request, env: Env, url: URL, 
   } catch { return unavailable() }
 }
 
-function browserWorkspaceAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: WorkspaceRequest }) {
+type BrowserScope = { actor: BrowserActor; workspace: WorkspaceRequest }
+
+function slackAccessAction(request: Request, env: Env, url: URL, { actor, workspace }: BrowserScope): Promise<Response> | Response | undefined {
+  if (url.pathname !== "/api/agent/slack-access") return undefined
+  if (!can(workspace, "slack.manage")) return request.method === "GET"
+    ? Response.json({ role: "restricted" }, { headers: noStore }) : denied()
+  return slackRoute(request, env, actor.userID, workspace.agent)
+}
+
+function quotaReadAction(request: Request, env: Env, url: URL, scope: BrowserScope): Promise<Response> | undefined {
   const operation = request.method + " " + url.pathname
+  if (operation !== "GET /api/usage" && operation !== limitsOperation) return undefined
+  if (!can(scope.workspace, "usage.read")) return Promise.resolve(denied())
+  return operation === limitsOperation
+    ? limitsRoute(env, url, scope.actor)
+    : scope.workspace.pricing.usage(url)
+}
+
+function browserWorkspaceAction(request: Request, env: Env, url: URL, scope: BrowserScope) {
+  const { actor, workspace } = scope
   const { agent } = workspace
+  const operation = request.method + " " + url.pathname
   if (operation === "GET /api/models") return undefined
-  if (url.pathname === "/api/agent/slack-access") {
-    if (!can(workspace, "slack.manage")) return request.method === "GET"
-      ? Response.json({ role: "restricted" }, { headers: noStore }) : denied()
-    return slackRoute(request, env, actor.userID, agent)
-  }
+  const slack = slackAccessAction(request, env, url, scope)
+  if (slack) return slack
   // Invitations and team edits are authorized in the serialized directory.
   // A recipient can preview and join without already being a member.
   if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent)
   if (operation === "GET /api/conversations") return can(workspace, "work.use") ? scopedRegistry(env, agent) : denied()
-  if (operation === "GET /api/usage") return can(workspace, "usage.read") ? workspace.pricing.usage(url) : denied()
+  const quota = quotaReadAction(request, env, url, scope)
+  if (quota) return quota
   return scopedAction({ request, env, url, actor, workspace, operation })
 }
 

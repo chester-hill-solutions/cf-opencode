@@ -1,7 +1,7 @@
 /**
- * Container lease arithmetic, distinct from a credential lease, kept pure so
- * the cap can be tested without a Durable Object. The Settings DO owns the
- * storage; this decides the outcome.
+ * Published pure container-lease arithmetic, distinct from a credential lease.
+ * The tenant/account quota authority (tenancy-quota.ts) now owns the atomic
+ * lease store and caps; this decision helper remains for pure policy checks.
  */
 
 export interface ContainerLease {

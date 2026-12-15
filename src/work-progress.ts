@@ -17,7 +17,7 @@ export interface WorkProgress {
   observedAt: number | null
 }
 
-export type WorkAttention = "approval" | "settlement" | "outcome_unknown"
+export type WorkAttention = "approval" | "settlement" | "outcome_unknown" | "quota"
 
 export const workProgressLabel: Record<ProgressKind, string> = {
   queued: "Request queued",
@@ -50,6 +50,7 @@ export const workAttentionLabel: Record<WorkAttention, string> = {
   approval: "Waiting for approval",
   settlement: "Usage settlement is unresolved. The usage hold remains active.",
   outcome_unknown: "Turn outcome needs review",
+  quota: "Blocked or stopped by a named quota limit",
 }
 
 type Milestone = Omit<WorkProgress, "turnID">
@@ -133,6 +134,7 @@ function acceptanceTime(turn: TurnRecord): number | null {
 }
 
 function workAttention(state: ConversationState, pendingApprovals: number, turn?: TurnRecord): WorkAttention | null {
+  if (state.blocked) return "quota"
   if (state.settlementError && state.budgetReservation) return "settlement"
   if (pendingApprovals > 0) return "approval"
   return turn?.state === "unknown" ? "outcome_unknown" : null
@@ -155,6 +157,7 @@ export function turnAttention(state: ConversationState, turn: TurnRecord): WorkA
   // A turn can be terminal and still own the active reservation: its output
   // finished while settlement is paused. Keep that attention visible on the
   // exact turn instead of only on the conversation.
+  if (turn.blocked) return "quota"
   const holdsSettlement = Boolean(state.settlementError && state.budgetReservation &&
     turn.reservationID === state.budgetReservation.reservationID)
   if (isTerminalTurn(turn.state)) return holdsSettlement ? "settlement" : null

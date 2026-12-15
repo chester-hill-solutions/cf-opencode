@@ -48,7 +48,11 @@ import { canaryThreadRoute } from "./slack-thread-ownership"
 import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
 import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
-import { decideContainerLease } from "./leases"
+import {
+  mirrorSettingsQuotaUsage,
+  settingsMutatesUsage,
+  settingsQuotaLeaseRoute,
+} from "./settings-quota-routes"
 import type { Env } from "./env"
 import { parseCheckCollectorOwner, sameCheckCollectorOwner, type CheckCollectorOwner } from "./workspace-check-collector"
 import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
@@ -64,8 +68,6 @@ import {
 } from "./operator-reconciliation"
 
 const OAUTH_STATE_TTL_MS = 10 * 60_000 // Lifetime of a GitHub OAuth state value.
-const LEASE_TTL_MS = 10 * 60_000 // Container lease duration without a heartbeat.
-const LEASE_PREFIX = "lease:"
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore], [resultLedgerPath, resultLedgerRoute]])
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"] // Pruned by retention day.
 
@@ -91,9 +93,14 @@ export class Settings extends DurableObject<Env> {
     if (this.ctx.id.name?.startsWith(recentIndexPrefix)) return recentIndexRoute(request, this.ctx)
     if (this.ctx.id.name?.startsWith(githubBrokerPrefix)) return githubBroker(request, this.ctx, this.env)
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
-    const run = this.tail.then(() => new URL(request.url).pathname === "/credentials/use" && request.method === "POST"
-      ? credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
-      : providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
+    const run = this.tail.then(async () => {
+      const pathname = new URL(request.url).pathname
+      const response = pathname === "/credentials/use" && request.method === "POST"
+        ? await credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
+        : await (providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
+      if (settingsMutatesUsage(pathname, request.method)) await this.syncQuotaUsage().catch(() => undefined)
+      return response
+    })
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }
@@ -278,25 +285,12 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ date, metrics })
     }
 
-    // Container leases: a small, TTL-based cap on concurrent conversation
-    // containers, replacing the per-application max_instances the
-    // durable_object scheduling policy does not support.
-    if (url.pathname === "/leases/acquire" && request.method === "POST") {
-      const body = (await request.json()) as { id?: string; ttlMs?: number }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
-      return this.acquireLease(body.id, body.ttlMs)
-    }
-
-    if (url.pathname === "/leases/release" && request.method === "POST") {
-      const body = (await request.json()) as { id?: string }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
-      await this.ctx.storage.delete(`${LEASE_PREFIX}${body.id}`)
-      return Response.json({ ok: true })
-    }
-
-    if (url.pathname === "/leases" && request.method === "GET") {
-      const [cap, active] = await Promise.all([this.current(), this.activeLeases()])
-      return Response.json({ cap: cap.maxContainers, active })
+    // Container leases are owned by the tenant/account quota authority (D1).
+    // This Settings DO is only an agent-scoped adapter; it never stores leases.
+    if (url.pathname.startsWith("/leases/") || url.pathname === "/leases") {
+      return settingsQuotaLeaseRoute({
+        request, url, env: this.env, settingsName: this.ctx.id.name, storage: this.ctx.storage,
+      })
     }
 
     // Alert evaluation: the cron passes today's counters and spend; the DO
@@ -432,16 +426,17 @@ export class Settings extends DurableObject<Env> {
     return Response.json(next)
   }
 
-  /** Active, unexpired leases; expired entries are removed as they are seen. */
-  private async activeLeases(): Promise<Array<{ id: string; expiresAt: number }>> {
-    const now = Date.now()
-    const entries = await this.ctx.storage.list<number>({ prefix: LEASE_PREFIX })
-    const active: Array<{ id: string; expiresAt: number }> = []
-    for (const [key, expiresAt] of entries) {
-      if (expiresAt > now) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
-      else await this.ctx.storage.delete(key)
-    }
-    return active
+  /** Mirror settled spend into D1 without making accounting depend on the quota store. */
+  private async syncQuotaUsage(): Promise<void> {
+    const [basis, receipts, overlaps] = await Promise.all([
+      this.currentBudgetBasis(),
+      this.ctx.storage.list<{ kind?: string }>({ prefix: "operator-reconciliation:receipt:" }),
+      this.ctx.storage.list<boolean>({ prefix: "operator-reconciliation:overlap:" }),
+    ])
+    await mirrorSettingsQuotaUsage({
+      env: this.env, settingsName: this.ctx.id.name, basis,
+      receipts: [...receipts.values()], overlapCount: overlaps.size,
+    })
   }
 
   /** Shared, read-only current UTC-day budget basis used by usage and review views. */
@@ -483,28 +478,7 @@ export class Settings extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Grant or refresh a container lease. Returns 429 with the earliest expiry
-   * when the cap is full, so the caller can queue and retry.
-   */
-  private async acquireLease(id: string, ttlMs?: number): Promise<Response> {
-    const settings = await this.current()
-    const cap = Math.max(1, settings.maxContainers ?? 2)
-    const ttl = Math.min(
-      Math.max(Number(ttlMs ?? LEASE_TTL_MS) || LEASE_TTL_MS, 60_000),
-      6 * 60 * 60_000,
-    )
-    const active = await this.activeLeases()
-    const decision = decideContainerLease({ leases: active, id, now: Date.now(), ttlMs: ttl, cap })
-    if (!decision.grant) {
-      return Response.json(
-        { ok: false, cap, active: decision.active, retryAt: decision.retryAt },
-        { status: 429 },
-      )
-    }
-    await this.ctx.storage.put(`${LEASE_PREFIX}${id}`, decision.expiresAt)
-    return Response.json({ ok: true, cap, active: decision.active })
-  }
+
 
   /** Read-only central authority snapshot for one held reservation and session. */
   /** Session-scoped usage sources, with malformed inventory recorded as blockers. */

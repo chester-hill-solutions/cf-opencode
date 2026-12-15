@@ -472,8 +472,10 @@ defaults, effective policy, immutable operator bounds and a version. Send a same
 Omitting `policy` preserves the current limits and rules. Daily admission
 checks UTC spend plus outstanding holds and the next estimate. Zero disables
 the owner limit only when there is no operator budget. A lower limit leaves
-accepted work intact. A lower concurrency limit allows existing leases to
-renew and waits for capacity before admitting new containers. Changes to
+accepted work intact. Concurrency ceilings are enforced by the tenant/account
+quota authority (see [tenant quotas](runbooks/tenancy-quota.md)); a lowered cap
+is re-checked on renewal and existing leases may be stopped through the
+confirmed-stop path rather than renewed above it. Changes to
 shell rules take effect between runs, after a successful checkpoint. Keep
 each of `allow`, `ask` and `deny` within 200 single-line patterns of up to
 200 characters each, including any operator rules. Deny takes precedence
@@ -1183,17 +1185,28 @@ from scratch (seeded from the account state).
 
 ## Concurrency and warmth
 
-`maxContainers` (default 2, 1–10) caps how many conversation containers run at
-once; the `durable_object` policy has no `max_instances`. The Settings Durable
-Object issues a 10-minute lease per conversation container; a conversation that
-cannot get one returns `202 queued` with `container capacity reached` and the
-queue retries with backoff. `GET /api/leases` shows the cap and active leases,
-and `capacity.rejected` counts refusals.
+Container concurrency is governed by the tenant/account quota authority in
+D1 (`migrations/0005_tenancy_quota.sql` and `0006_quota_integration.sql`),
+not by a Settings object-local lease map: agent ceiling, tenant total, and the
+account safety cap are enforced atomically in one conditional statement. The
+agent `maxContainers` preference remains a Settings value, but the authoritative
+ceilings are the `tenant_quota_policies` and optional `agent_quota_policies`
+rows; missing policy rows fail closed with `503 quota_unavailable`. A
+conversation that cannot get a 10-minute lease receives a typed `429`
+(`code: "quota_exceeded"`, named `quota.limit`/`quota.scope` and
+`Retry-After`) or queues and re-evaluates at dequeue with visible blocked state.
+`GET /api/leases` shows the account cap and active leases across tenants;
+`GET /api/limits` and `GET /api/usage` expose named limits. See
+[tenant quotas runbook](runbooks/tenancy-quota.md) for the cutover, policy rows,
+refusal contract, storage accounting, and note that the USD ceiling is an
+admission gate rather than a hard provider spend cap.
 
 Leases are refreshed on every request and on every turn poll, released on
 recycle/reset/delete and when a container fails to start, or they expire after
-10 minutes. The operator onboarding container is exempt from the lease cap.
-Browser setup uses the agent’s Settings object and needs no container.
+10 minutes; renewal re-checks live caps and stops through the confirmed-stop
+path when headroom is lost. The operator onboarding container is exempt from
+the lease cap. Browser setup uses the agent’s Settings object and needs no
+container.
 
 Containers stay warm for `IDLE_CLOSE_SECONDS` after a conversation goes quiet
 (production: 300 s; code default: 30 s), so quick follow-up turns skip the cold

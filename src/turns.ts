@@ -3,6 +3,7 @@ import { canTransition, type BudgetReservation, type ConversationState, type Sla
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
 import type { SlackAccessRequester } from "./conversation/requests"
+import type { QuotaBlock } from "./tenancy-quota-contract"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
 import { isTerminalTurn, type TurnState } from "./turn-policy"
 
@@ -67,6 +68,8 @@ export interface TurnRecord {
   repositoryInspection?: RepositoryInspectionGrant
   /** The embedded host admitted this HTTP turn without a native capability. */
   nativeExecutionExcluded?: true
+  /** Named quota/capacity state that blocked or stopped this turn. */
+  blocked?: QuotaBlock
 }
 
 /** Idempotency key → turn, bounded by `TURN_KEY_LIMIT` with overflow on retained turns. */
@@ -198,6 +201,8 @@ export interface PublicTurn {
     verifiedAt?: string
     restored: boolean
   }
+  /** Present when queued/running work is blocked or stopped by a named quota. */
+  blocked?: QuotaBlock
 }
 
 function iso(value: number | undefined): string | undefined {
@@ -300,6 +305,7 @@ export function publicTurn(
     accounting: { state: turnAccounting(turn, options.activeReservationID), ...(nativeExecution && { nativeExecution }) },
     cancellation: turnCancellation(turn),
     recovery: turnRecovery(turn),
+    ...(turn.blocked ? { blocked: turn.blocked } : {}),
   }
 }
 

@@ -273,7 +273,9 @@ Stop and escalate to a decision brief when:
 ## What this does not do
 
 - It does not migrate conversation DO state or R2 checkpoint prefixes.
-- It does not enforce quotas (R1-8); per-tenant API keys are issued with the
-  [API key runbook](api-keys.md).
+- It does not enable or configure quota policies; drain active leases before
+  the R1-8 lease-authority cutover and follow the
+  [tenant quotas runbook](tenancy-quota.md). Per-tenant API keys are issued with
+  the [API key runbook](api-keys.md).
 - It does not close G1: the cross-tenant matrix (R1-9) and the egress boundary
   (R1-7) still own that gate.

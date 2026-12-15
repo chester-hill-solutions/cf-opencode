@@ -20,6 +20,9 @@ export interface QuotaRefusalDetail {
   max: number
   retryAt?: string
   metric?: "bytes" | "objects"
+  /** Usage cost is unresolved (unknown is a blocker, never zero free headroom). */
+  unknown?: true
+  unknownSourceIDs?: string[]
 }
 
 export interface QuotaRefusal {
@@ -29,6 +32,29 @@ export interface QuotaRefusal {
   quota: QuotaRefusalDetail
 }
 
+/** Durable/status-safe blocked state derived from a quota refusal. */
+export interface QuotaBlock {
+  code: "quota_exceeded"
+  limit: QuotaLimit
+  scope: QuotaScope
+  used: number
+  max: number
+  retryAt?: string
+  metric?: "bytes" | "objects"
+  unknown?: true
+  unknownSourceIDs?: string[]
+  state?: "blocked" | "stopped"
+  at?: number
+}
+
+export function quotaBlockFromRefusal(
+  refusal: QuotaRefusal,
+  state: "blocked" | "stopped" = "blocked",
+  at: number = Date.now(),
+): QuotaBlock {
+  return { code: refusal.code, ...refusal.quota, state, at }
+}
+
 export interface QuotaRefusalInput {
   limit: QuotaLimit
   scope: QuotaScope
@@ -36,10 +62,12 @@ export interface QuotaRefusalInput {
   max: number
   retryAt?: string
   metric?: "bytes" | "objects"
+  unknown?: true
+  unknownSourceIDs?: string[]
 }
 
 export function quotaRefusal(input: QuotaRefusalInput): QuotaRefusal {
-  const { limit, scope, used, max, retryAt, metric } = input
+  const { limit, scope, used, max, retryAt, metric, unknown, unknownSourceIDs } = input
   return {
     ok: false,
     error: `quota exceeded: ${limit}`,
@@ -51,6 +79,8 @@ export function quotaRefusal(input: QuotaRefusalInput): QuotaRefusal {
       max,
       ...(retryAt ? { retryAt } : {}),
       ...(metric ? { metric } : {}),
+      ...(unknown ? { unknown: true as const } : {}),
+      ...(unknownSourceIDs?.length ? { unknownSourceIDs } : {}),
     },
   }
 }

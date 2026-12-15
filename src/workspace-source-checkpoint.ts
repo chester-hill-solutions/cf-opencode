@@ -309,7 +309,7 @@ export interface StoredSourceCheckpoint extends SourceCheckpointReceipt {
 
 export const CHECKPOINT_FAILURE_PHASES = ["source", "prepare", "workspace", "state", "publish"] as const
 export type CheckpointFailurePhase = (typeof CHECKPOINT_FAILURE_PHASES)[number]
-export const CHECKPOINT_FAILURE_REASONS = ["timeout", "unavailable", "size_limit"] as const
+export const CHECKPOINT_FAILURE_REASONS = ["timeout", "unavailable", "size_limit", "quota"] as const
 export type CheckpointFailureReason = (typeof CHECKPOINT_FAILURE_REASONS)[number]
 
 export type CheckpointFailure = { at: number; phase: CheckpointFailurePhase; reason: CheckpointFailureReason }
@@ -340,6 +340,7 @@ export const CHECKPOINT_REASON_LABEL = {
   timeout: "timed out",
   unavailable: "unavailable",
   size_limit: "exceeded the size limit",
+  quota: "refused by the tenant storage quota",
 } satisfies Record<CheckpointFailureReason, string>
 
 export interface CheckpointFailureDisplay {

@@ -8,6 +8,7 @@ import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, parseSourceRestoreFailure, sourceCheckpointSHA256,
   type CheckpointFailure, type SourceCheckpointError, type SourceCheckpointReceipt, type SourceCheckpointStatus,
   type SourceRestoreFailureCode, type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
+import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
 
 const noStore = { "cache-control": "no-store" }
 const downloadPath = `${WORKSPACE_SOURCE_CHECKPOINT}/patch`
@@ -72,7 +73,10 @@ class SourceCaptureSizeLimit extends Error {}
 
 export function checkpointFailure(phase: CheckpointFailure["phase"], error: unknown): CheckpointFailure {
   const message = error instanceof Error ? error.message : ""
-  const reason = error instanceof SourceCaptureSizeLimit ? "size_limit" : /timeout|timed out|deadline/i.test(message) ? "timeout" : "unavailable"
+  const name = error instanceof Error ? error.name : ""
+  const reason = error instanceof SourceCaptureSizeLimit ? "size_limit"
+    : name === "StorageQuotaRefusedError" || /quota exceeded: storage/i.test(message) ? "quota"
+    : /timeout|timed out|deadline/i.test(message) ? "timeout" : "unavailable"
   return { at: Date.now(), phase, reason }
 }
 
@@ -89,6 +93,7 @@ type SourcePorts = {
   keyId(): Promise<string | undefined>
   decrypt(body: ReadableStream, encrypted: boolean, metadata?: { keyId?: string }): Promise<ReadableStream>
   allowsPlaintext(): boolean
+  quota?: QuotaStoragePort
 }
 
 /** Owns only the bounded Git source part. A slow full archive does not serialize this route. */
@@ -127,6 +132,37 @@ export class ConversationSourceCheckpoint {
     return new Uint8Array(await readBoundedResponseBytes(response, SOURCE_PATCH_LIMIT, 5_000))
   }
 
+  private async reservePublish(key: string, bytes: number): Promise<QuotaStorageHandle | undefined> {
+    const quota = this.ports.quota
+    if (!quota) return undefined
+    const reservation = await quota.reserve(key, bytes)
+    if (reservation.kind === "skipped") return undefined
+    if (reservation.kind === "refused") throw new Error("quota exceeded: storage")
+    if (reservation.kind === "unavailable") throw new Error("storage quota authority unavailable: " + reservation.reason)
+    return reservation.handle
+  }
+
+  private async commitSource(input: {
+    source: StoredSourceCheckpoint
+    key: string
+    encoded: Uint8Array<ArrayBuffer>
+    metadata: { customMetadata: Record<string, string> }
+    bindingID: string
+    handle?: QuotaStorageHandle
+  }): Promise<void> {
+    const { source, key, encoded, metadata, bindingID, handle } = input
+    try {
+      await this.ports.bucket.put(key, encoded, metadata)
+      const [, current] = await Promise.all([this.verifiedBytes(source), this.ports.store.get()])
+      if (current.workspaceRepository?.bindingID !== bindingID) throw new Error("The binding changed.")
+      await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
+    } catch (error) {
+      await this.ports.bucket.delete(key).catch(() => undefined)
+      await this.ports.quota?.revert(key, handle).catch(() => undefined)
+      throw error
+    }
+  }
+
   private async publish(binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>, bytes: Uint8Array<ArrayBuffer>, old?: StoredSourceCheckpoint) {
     const { revision } = parseWorkspacePatch(bytes, binding.repository)
     if (revision.base !== binding.baseCommit) throw new Error("Captured source has a different base.")
@@ -136,16 +172,13 @@ export class ConversationSourceCheckpoint {
     const encrypted = Boolean(cryptoKey)
     const encoded = cryptoKey ? new Uint8Array(await encryptBytes(bytes, cryptoKey)) : bytes
     const source = { ...revision, bindingID: binding.bindingID, capturedAt, sha256, bytes: bytes.byteLength, key, encrypted }
-    try {
-      await this.ports.bucket.put(key, encoded, { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) })
-      const [, current] = await Promise.all([this.verifiedBytes(source), this.ports.store.get()])
-      if (current.workspaceRepository?.bindingID !== binding.bindingID) throw new Error("The binding changed.")
-      await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
-    } catch (error) {
-      await this.ports.bucket.delete(key).catch(() => undefined)
-      throw error
+    const handle = await this.reservePublish(key, encoded.byteLength)
+    const metadata = { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) }
+    await this.commitSource({ source, key, encoded, metadata, bindingID: binding.bindingID, ...(handle ? { handle } : {}) })
+    if (old) {
+      await this.ports.bucket.delete(old.key).catch(() => undefined)
+      await this.ports.quota?.release(old.key).catch(() => undefined)
     }
-    if (old) await this.ports.bucket.delete(old.key).catch(() => undefined)
     return true
   }
 

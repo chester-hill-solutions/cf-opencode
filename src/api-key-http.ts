@@ -10,6 +10,7 @@ import type { AuthActor } from "./auth-session"
 import { defaultAgentID } from "./auth-session"
 import type { Env } from "./env"
 import { requestPricing } from "./request-pricing"
+import { resolveLimitsAgent, withUsageLimits } from "./quota-limits-route"
 import { agentBelongsToTenant, validTenantID, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { settingsDo } from "./worker-routes"
@@ -18,9 +19,13 @@ type ApiKeyActor = Extract<AuthActor, { kind: "apiKey" }>
 type Scope = ApiKeyPrincipal["scope"]
 const noStore = { "cache-control": "private, no-store" }
 
-export function usageRoute(env: Env, url: URL, actor: AuthActor): Promise<Response> {
+export async function usageRoute(env: Env, url: URL, actor: AuthActor): Promise<Response> {
   if (actor.kind === "apiKey") return scopedKeyUsage(env, url, actor)
-  return requestPricing(env, path => settingsDo(env, path)).usage(url)
+  const agent = await resolveLimitsAgent(env, url, actor)
+  if (agent instanceof Response) return agent
+  const handle = env.SETTINGS.getByName(agentSettingsName(agent))
+  const response = await requestPricing(env, path => handle.fetch(`https://settings${path}`)).usage(url)
+  return withUsageLimits(env, agent, response)
 }
 
 export function conversationListRoute(env: Env, actor: AuthActor): Promise<Response> {
@@ -77,7 +82,8 @@ async function scopedKeyUsage(env: Env, url: URL, actor: ApiKeyActor): Promise<R
   const agent = await resolveAgentForScope(env, actor.principal.scope, url.searchParams.get("agentID"))
   if (agent instanceof Response) return agent
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  return requestPricing(env, path => settings.fetch(`https://settings${path}`)).usage(url)
+  const response = await requestPricing(env, path => settings.fetch(`https://settings${path}`)).usage(url)
+  return withUsageLimits(env, agent, response)
 }
 
 /** Tenant-key preferences: read with a valid key, write only with settings:write. */

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { assertNoStaleVaultRecords } from "../src/vault-records"
 import { env, runInDurableObject } from "cloudflare:test"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaMigration from "../migrations/0005_tenancy_quota.sql?raw"
+// @ts-expect-error SQL text asset applied by the test harness
+import quotaIntegrationMigration from "../migrations/0006_quota_integration.sql?raw"
+import { applyMigration } from "./helpers/tenancy-schema"
+import { setAccountQuotaPolicy, setTenantQuotaPolicy } from "../src/tenancy-quota"
+import type { QuotaDatabase } from "../src/tenancy-quota-integration"
 
 /**
  * The Settings Durable Object is a singleton shared by every conversation.
@@ -73,6 +80,15 @@ describe("settings atomicity", () => {
 
   it("grants at most maxContainers leases when callers acquire together", async () => {
     await reset()
+    const d1 = env.TENANCY as unknown as D1Database
+    await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaMigration)
+    await applyMigration(d1 as unknown as Parameters<typeof applyMigration>[0], quotaIntegrationMigration)
+    const now = Date.now()
+    await d1.prepare("INSERT OR IGNORE INTO tenants (id, slack_team_id, name, created_at) VALUES ('default', 'TDEFAULT', 'Default', ?1)").bind(now).run()
+    await d1.prepare("INSERT OR IGNORE INTO agents (id, tenant_id, name, created_at) VALUES ('default', 'default', 'Default', ?1)").bind(now).run()
+    const db = env.TENANCY as unknown as QuotaDatabase
+    await setAccountQuotaPolicy(db, { maxContainers: 2 }, { now })
+    await setTenantQuotaPolicy(db, "default", { maxContainers: 2 }, { now })
     expect((await put({ maxContainers: 2 })).ok).toBe(true)
 
     const responses = await Promise.all(

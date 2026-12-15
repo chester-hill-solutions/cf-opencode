@@ -4,6 +4,7 @@ import { registerDispatchRecovery } from "./helpers/dispatch-recovery"
 import { registerRecentRequests } from "./helpers/my-recent-requests"
 import { registerObjectiveTests } from "./helpers/objective-record"
 import { applyMigration } from "./helpers/tenancy-schema"
+import { applyQuotaMigrations, seedTestTenantQuota } from "./helpers/quota-schema"
 import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
 import { registerGithubTests } from "./helpers/agent-github"
 import { registerMiddlewareTests } from "./helpers/request-middleware"
@@ -73,6 +74,7 @@ beforeAll(async () => {
     .prepare("INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES ('T0LEGACY', 'C-LEGACY', 'legacy-agent', 102)")
     .run()
   await applyMigration(d1(), authMigration)
+  await applyQuotaMigrations(d1())
 })
 
 interface SignedIn {
@@ -133,6 +135,7 @@ async function provisionTenant(
     .prepare("INSERT INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(agentID, tenantID, `Agent ${n}`, now)
     .run()
+  await seedTestTenantQuota(d1(), tenantID, now)
   return { tenantID, agentID, slackTeamID: team }
 }
 
@@ -204,7 +207,6 @@ describe("prepared browser branches", () => {
       conversations: [{ key: a.key, lastSeenAt: expect.any(Number) }],
     })
   })
-
   it("surfaces a failed index and repairs it on the same PUT without another selection or prompt", async () => {
     const a = await branchClient()
     const route = a.path(a.key)
@@ -265,7 +267,6 @@ describe("verified agent providers", () => {
     expect((await put({ ...preferences, model: "novel/v2/model#high", expectedVersion: 2, pollSeconds: 7 })).status).toBe(200)
     expect((await read()).pollSeconds).toBe(7)
   })
-
   it("isolates credential writes, handles failed and stale replacements and restores from encrypted storage", async () => {
     const { provider, runtime, account, settings, headers, configure } = await preferencesClient()
     const other = await preferencesClient()
@@ -299,7 +300,6 @@ describe("verified agent providers", () => {
     expect(await (await provider("integrations")).text()).not.toContain("cred_3")
     expect(runtime.credentials).toEqual([])
   })
-
   it("requires owner and CSRF through OAuth, and only replicates current access to an agent runtime", async () => {
     const { bound, provider, headers, settings } = await preferencesClient()
     const other = await preferencesClient()
@@ -367,7 +367,6 @@ describe("browser agent preferences", () => {
     const withoutRepo = await client.put({ ...preferences, expectedVersion: result.version, workspaceRepo: "" })
     expect(await withoutRepo.json()).toMatchObject({ workspaceRepo: "", version: result.version + 1 })
   })
-
   it("serializes competing edits and protects intervening operator updates", async () => {
     const client = await preferencesClient()
     const attempts = await Promise.all([client.put(preferences), client.put({ ...preferences, pollSeconds: 12 })])
@@ -705,7 +704,7 @@ describe("AUTH-1 foundation", () => {
     expect(lookups).toEqual([key])
     expect(await (await send("/api/conversations")).json()).toEqual({ conversations: [registry[1]] })
     expect(registries).toEqual([agentKeyPrefix(owned)])
-    expect(await (await send("/api/usage")).json()).toEqual({ calls: 2, budgetUSD: 4 })
+    expect(await (await send("/api/usage")).json()).toMatchObject({ calls: 2, budgetUSD: 4, limits: { containers: { agent: { limit: 10 } } } })
     expect(usage).toEqual([agentSettingsName(owned)])
 
     const write = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Test", nativeCheckGrant: {} }) })

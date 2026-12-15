@@ -9,6 +9,7 @@
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
 import type { CheckpointFailure, SourceRestoreFailureValue, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
+import type { QuotaBlock } from "./tenancy-quota-contract"
 
 export type Transport = "slack" | "http"
 
@@ -78,6 +79,8 @@ export interface QueuedMessage {
   nextAttemptAt?: number
   /** Why the last attempt failed, for operators. */
   lastError?: string
+  /** Named quota/capacity blocker holding this entry at the head of the queue. */
+  blocked?: QuotaBlock
 }
 
 export type QueueEnqueueResult =
@@ -180,6 +183,8 @@ export interface ConversationState {
   admissionStartedAt?: number
   /** Owned Settings hold for the current turn, if one has been acquired. */
   budgetReservation?: BudgetReservation
+  /** Latest named quota blocker for status; cleared when new work is admitted. */
+  blocked?: QuotaBlock
   /** Durable local pointer to the last acknowledged operator reconciliation receipt. */
   operatorReconciliation?: OperatorReconciliationMarker
   /** Fingerprint of the workspace at the last successful checkpoint. */
@@ -263,7 +268,7 @@ export interface ConversationState {
     promptFailures?: number
     reason: string
   }
-  closedTurn?: { at: number; reason: "session_missing" | "settlement_expired"; sessionID?: string }
+  closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */
   seen: string[]
   /** Pending permission requests: requestID -> sessionID. */
