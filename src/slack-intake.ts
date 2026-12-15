@@ -1,12 +1,9 @@
-import { slackAccess } from "./slack-access"
 import { z } from "zod"
 import { KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
 import { logEvent } from "./log"
-import { admitSlackActor } from "./slack-actor"
-import {
-  agentKeyPrefix, conversationKey, parseConversationKey, resolveChannelAgent, type TenancyResolution,
-} from "./tenancy"
+import { slackDispatchAccess } from "./slack-dispatch-access"
+import { agentKeyPrefix, parseConversationKey } from "./tenancy"
 import { conversationStub } from "./worker-routes"
 
 export const SLACK_INTAKE_PATH = "/slack/intake"
@@ -186,35 +183,6 @@ function claimDelivery(storage: DurableObjectStorage): Promise<Pending | undefin
   })
 }
 
-type DispatchAuthorization = "allowed" | "denied" | "retry"
-
-/**
- * Re-check identity at dispatch, not only at ingress: a receipt may outlive a
- * binding change. Strict mode accepts only the key the current binding owns;
- * an unreadable database retries instead of delivering or silently dropping.
- */
-async function dispatchAllowed(env: Env, input: Intake): Promise<DispatchAuthorization> {
-  const { event: source } = input.dispatch
-  if (!admitSlackActor(env, source, input.teamID)) return "denied"
-  const resolution = await resolveChannelAgent(env, input.teamID, source.channel)
-  if (resolution.state === "unavailable") {
-    logEvent("tenancy.unavailable", { conversationKey: input.key })
-    return "retry"
-  }
-  if (resolution.state === "invalid") return "denied"
-  if (keyMatchesResolution(env, input, resolution) !== "allowed") return "denied"
-  return slackAccess(env, { ...source, team: input.teamID }, input.key, "dispatch")
-}
-
-type UsableResolution = Extract<TenancyResolution, { state: "resolved" | "unbound" }>
-
-function keyMatchesResolution(_env: Env, input: Intake, resolution: UsableResolution): DispatchAuthorization {
-  if (resolution.state === "resolved") {
-    return input.key === conversationKey(resolution.agent, threadKey(input.key)) ? "allowed" : "denied"
-  }
-  return "denied"
-}
-
 const handledResponse = z.object({
   ok: z.literal(true), duplicate: z.boolean().optional(), unconfirmed: z.boolean().optional(),
   queued: z.boolean().optional(), image: z.string().optional(),
@@ -234,7 +202,8 @@ async function forwardingResult(response: Response): Promise<DispatchResult> {
 }
 
 async function forward(env: Env, row: Pending, signal: AbortSignal): Promise<DispatchResult> {
-  const authorization = await dispatchAllowed(env, row.input)
+  const { key, teamID, dispatch: { event: { user, channel } } } = row.input
+  const authorization = await slackDispatchAccess(env, { key, teamID, user, channel })
   if (authorization === "retry") return { state: "retry", reason: "tenancy-unavailable" }
   if (authorization === "denied") return { state: "failed", reason: "authorization-changed" }
   signal.throwIfAborted()
