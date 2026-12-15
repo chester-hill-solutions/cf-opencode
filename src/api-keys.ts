@@ -1,7 +1,7 @@
 /**
  * R1-6 API keys: pure storage and validation core.
  *
- * Tokens have the form `abo_v1_<kid>_<secret>`: a public 96-bit key id and a
+ * Tokens have the form `ska_v1_<kid>_<secret>`: a public 96-bit key id and a
  * 256-bit random base64url secret. Only the SHA-256 digest of the full token
  * is persisted; the plaintext is returned once by create/rotate and never
  * stored or logged. Authentication reads the live row on every call (no
@@ -34,11 +34,11 @@ const CAPABILITY_SET: ReadonlySet<string> = new Set(API_KEY_CAPABILITIES)
 export const API_KEY_SCOPE_KINDS = ["tenant", "agent", "channel"] as const
 export type ApiKeyScopeKind = (typeof API_KEY_SCOPE_KINDS)[number]
 
-export const API_KEY_TOKEN_VERSION = "abo_v1"
+export const API_KEY_TOKEN_VERSION = "ska_v1"
 export const API_KEY_LAST_USED_THROTTLE_MS = 60_000
 
 const API_KEY_ID_PATTERN = /^[0-9a-f]{24}$/
-const API_KEY_TOKEN_PATTERN = /^abo_v1_([0-9a-f]{24})_([A-Za-z0-9_-]{43})$/
+const API_KEY_TOKEN_PATTERN = /^ska_v1_([0-9a-f]{24})_([A-Za-z0-9_-]{43})$/
 const SLACK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const ACTOR_PATTERN = /^[A-Za-z0-9:_.@/-]{1,128}$/
 const TOKEN_PREFIX_LENGTH = 16

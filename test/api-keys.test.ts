@@ -79,7 +79,7 @@ function rawKey(overrides: Record<string, unknown> = {}): Record<string, unknown
   return {
     id: "a".repeat(24),
     token_sha256: "b".repeat(64),
-    token_prefix: "abo_v1_aaaaaaaaa",
+    token_prefix: "ska_v1_aaaaaaaaa",
     tenant_id: "tenant-a",
     agent_id: null,
     scope_kind: "tenant",
@@ -152,11 +152,11 @@ describe("api_keys migration 0004", () => {
   it("accepts one canonical row per scope kind", async () => {
     await insertRaw({ id: "1".repeat(24), token_sha256: "1".repeat(64) })
     await insertRaw({
-      id: "2".repeat(24), token_sha256: "2".repeat(64), token_prefix: "abo_v1_bbbbbbbbb",
+      id: "2".repeat(24), token_sha256: "2".repeat(64), token_prefix: "ska_v1_bbbbbbbbb",
       agent_id: "agent-a1", scope_kind: "agent",
     })
     await insertRaw({
-      id: "3".repeat(24), token_sha256: "3".repeat(64), token_prefix: "abo_v1_ccccccccc",
+      id: "3".repeat(24), token_sha256: "3".repeat(64), token_prefix: "ska_v1_ccccccccc",
       agent_id: "agent-a1", scope_kind: "channel", slack_team_id: "TA", channel_id: "CA1",
     })
     const count = await d1().prepare("SELECT COUNT(*) AS count FROM api_keys").first<{ count: number }>()
@@ -234,14 +234,14 @@ describe("api_keys migration 0004", () => {
 })
 
 describe("token format, hashing and verification", () => {
-  it("generates abo_v1 tokens with a 32-byte base64url secret and hashes the full token", async () => {
+  it("generates ska_v1 tokens with a 32-byte base64url secret and hashes the full token", async () => {
     const material = await generateApiKeyToken()
-    expect(material.token).toMatch(/^abo_v1_[0-9a-f]{24}_[A-Za-z0-9_-]{43}$/)
+    expect(material.token).toMatch(/^ska_v1_[0-9a-f]{24}_[A-Za-z0-9_-]{43}$/)
     const parsed = parseApiKeyToken(material.token)
     if (!parsed) throw new Error("expected parsable token")
     expect(parsed).toEqual({
       kid: material.kid,
-      secret: material.token.slice("abo_v1_".length + material.kid.length + 1),
+      secret: material.token.slice("ska_v1_".length + material.kid.length + 1),
     })
     expect(material.tokenPrefix).toBe(material.token.slice(0, 16))
     expect(material.tokenPrefix).not.toContain(parsed.secret)
@@ -263,13 +263,13 @@ describe("token format, hashing and verification", () => {
     const malformed = [
       "",
       "not-a-token",
-      `abo_v2_${kid}_${secret}`,
-      `abo_v1_${kid}`,
-      `abo_v1_${kid}_${secret}_extra`,
-      `abo_v1_${"A".repeat(24)}_${secret}`,
-      `abo_v1_${kid}_${secret.slice(0, -1)}`,
-      `abo_v1_${kid}_${secret.slice(0, -1)}+`,
-      `abo_v1_${kid}_${secret.slice(0, -1)}=`,
+      `ska_v2_${kid}_${secret}`,
+      `ska_v1_${kid}`,
+      `ska_v1_${kid}_${secret}_extra`,
+      `ska_v1_${"A".repeat(24)}_${secret}`,
+      `ska_v1_${kid}_${secret.slice(0, -1)}`,
+      `ska_v1_${kid}_${secret.slice(0, -1)}+`,
+      `ska_v1_${kid}_${secret.slice(0, -1)}=`,
       `${prefix}_${kid}_${secret}`,
     ]
     for (const token of malformed) {
@@ -310,10 +310,10 @@ describe("token format, hashing and verification", () => {
     const parsed = parseApiKeyToken(created.token)
     if (!parsed) throw new Error("expected parsable token")
     const flipped = parsed.secret.startsWith("A") ? "B" + parsed.secret.slice(1) : "A" + parsed.secret.slice(1)
-    const tampered = `abo_v1_${parsed.kid}_${flipped}`
+    const tampered = `ska_v1_${parsed.kid}_${flipped}`
     expect(parseApiKeyToken(tampered)).not.toBeNull()
     expect(await authenticateApiKey(db(), tampered, { now: NOW })).toEqual({ ok: false, reason: "mismatch" })
-    const unknown = `abo_v1_${"0".repeat(24)}_${parsed.secret}`
+    const unknown = `ska_v1_${"0".repeat(24)}_${parsed.secret}`
     expect(await authenticateApiKey(db(), unknown, { now: NOW })).toEqual({ ok: false, reason: "unknown" })
   })
 })

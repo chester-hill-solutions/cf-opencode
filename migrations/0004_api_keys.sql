@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   last_used_at  INTEGER,
   CHECK (length(id) = 24 AND id NOT GLOB '*[^0-9a-f]*'),
   CHECK (length(token_sha256) = 64 AND token_sha256 NOT GLOB '*[^0-9a-f]*'),
-  CHECK (length(token_prefix) BETWEEN 8 AND 32 AND substr(token_prefix, 1, 7) = 'abo_v1_'),
+  CHECK (length(token_prefix) BETWEEN 8 AND 32 AND substr(token_prefix, 1, 7) = 'ska_v1_'),
   CHECK (
     length(tenant_id) BETWEEN 1 AND 64 AND substr(tenant_id, 1, 1) GLOB '[A-Za-z0-9]'
     AND tenant_id NOT GLOB '*[^A-Za-z0-9_-]*'
