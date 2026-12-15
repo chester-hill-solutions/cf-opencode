@@ -15,9 +15,7 @@ tab. You decide whether the evidence supports the result.
 Start work from Slack, the browser, the reference CLI or an MCP client. The
 agent gets a workspace, a queue, a daily budget and an approval gate. Nothing
 reaches a remote branch until you review the exact commit and tree and publish
-it. A reconnect bug, for example, can be one worker fixing the retry while
-another documents recovery, each on its own branch, with both landing only after
-review. A retry test can pass for a dropped page request — ask whether a payment
+it. A retry test can pass for a dropped page request — ask whether a payment
 could still be sent twice, inspect the change, request the missing test and
 check the new revision before taking the patch.
 
@@ -29,7 +27,7 @@ check the new revision before taking the patch.
 | Review a code change | [Check the retry fix](#check-the-retry-fix) · [Download a patch](#browser-workspace) |
 | Run Aboiteau in my Cloudflare account | [Deploy](#deploy-workers-builds-no-local-docker) · [Limits](#limits-and-open-work) |
 | Connect an existing client | [Surfaces](#surfaces) · [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
-| Delegate parallel tasks from a coding harness | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
+| Use a coding harness over MCP | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
 
 ## What it is
 
@@ -198,7 +196,9 @@ its own Chromium profile. Opening Work does not share your tabs or logins.
 ## Connect a branch client
 
 This operator-gated path requires qualified container images and
-`WORKSPACE_PINNED_STARTS=true`. The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
+`WORKSPACE_PINNED_STARTS=true`. For parallel work, a supervisor can delegate
+tasks across granted slots, each with its own conversation and working branch —
+for example, one worker fixing the retry while another documents recovery. The optional `/mcp/branches` endpoint gives a supervisor up to eight slots,
 each with its own conversation and working branch. A worker can instead
 receive a token for one slot. The operator must first
 [verify pinned starts](docs/runbook.md#prepare-and-recover-a-branch-in-work)
