@@ -154,6 +154,28 @@ describe("container concurrency scopes", () => {
     })
   })
 
+  it("attributes a tenant-cap refusal to tenant even when one agent holds every slot", async () => {
+    await setTenantQuotaPolicy(db(), "tq-a", { maxContainers: 2 }, { now: NOW })
+    for (const leaseID of ["l1", "l2"]) {
+      expect((await acquireQuotaLease(db(), { ...lease("tq-a", "tq-a1", leaseID), ttlMs: TTL }, { now: NOW })).kind)
+        .toBe("granted")
+    }
+    const refused = refusedContainers(await acquireQuotaLease(db(), {
+      ...lease("tq-a", "tq-a1", "l3"), ttlMs: TTL,
+    }, { now: NOW }))
+    expectContainersRefusal(refused, {
+      scope: "tenant", used: 2, max: 2, retryAt: new Date(NOW + TTL).toISOString(),
+    })
+
+    await setAgentQuotaPolicy(db(), { tenantID: "tq-a", agentID: "tq-a1", maxContainers: 5 }, { now: NOW })
+    const overridden = refusedContainers(await acquireQuotaLease(db(), {
+      ...lease("tq-a", "tq-a1", "l4"), ttlMs: TTL,
+    }, { now: NOW }))
+    expectContainersRefusal(overridden, {
+      scope: "tenant", used: 2, max: 2, retryAt: new Date(NOW + TTL).toISOString(),
+    })
+  })
+
   it("enforces the account safety cap across tenants while keeping other tenants independent otherwise", async () => {
     await setAccountQuotaPolicy(db(), { maxContainers: 3 }, { now: NOW })
     for (const leaseID of ["a1", "a2"]) {
@@ -314,7 +336,7 @@ describe("lease lifecycle, expiry and renewal", () => {
       ...lease("tq-a", "tq-a1", "l1"), ttlMs: TTL,
     }, { now: NOW + 1000 }))
     expectContainersRefusal(refusal, {
-      scope: "agent", used: 2, max: 1, retryAt: new Date(NOW + TTL).toISOString(),
+      scope: "tenant", used: 2, max: 1, retryAt: new Date(NOW + TTL).toISOString(),
     })
     await releaseQuotaLease(db(), lease("tq-a", "tq-a1", "l2"), { now: NOW + 2000 })
     expect((await renewQuotaLease(db(), { ...lease("tq-a", "tq-a1", "l1"), ttlMs: TTL }, {
@@ -496,7 +518,7 @@ describe("typed refusal and fail-closed unavailable results", () => {
       error: "quota exceeded: containers",
       code: "quota_exceeded",
       quota: {
-        limit: "containers", scope: "agent", used: 1, max: 1,
+        limit: "containers", scope: "tenant", used: 1, max: 1,
         retryAt: new Date(NOW + TTL).toISOString(),
       },
     })

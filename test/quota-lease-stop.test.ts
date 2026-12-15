@@ -85,7 +85,7 @@ describe("running lease renewal quota stop", () => {
     expect(remaining).toBeNull()
     expect(result.state).toMatchObject({
       phase: "idle",
-      blocked: { code: "quota_exceeded", limit: "containers", scope: "agent", state: "stopped" },
+      blocked: { code: "quota_exceeded", limit: "containers", scope: "tenant", state: "stopped" },
       closedTurn: { reason: "quota_stopped" },
       budgetReservation: { reservationID: "res-1", dispatched: true },
     })

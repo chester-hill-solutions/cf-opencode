@@ -149,6 +149,21 @@ describe("R1-8b lease authority through Settings", () => {
     expect(rows?.count).toBe(2)
   })
 
+  it("attributes tenant-cap refusals to tenant when one agent holds every slot", async () => {
+    await setTenantQuotaPolicy(db(), "ten-a", { maxContainers: 2 }, { now: NOW })
+    const agent = { tenantID: "ten-a", agentID: "ag-a1" }
+    expect((await settingsAcquire(agent, "l1")).status).toBe(200)
+    expect((await settingsAcquire(agent, "l2")).status).toBe(200)
+    const refused = await settingsAcquire(agent, "l3")
+    expect(refused.status).toBe(429)
+    expect(await refused.json()).toMatchObject({
+      code: "quota_exceeded", quota: { limit: "containers", scope: "tenant", used: 2, max: 2 },
+    })
+    expect(await preflightQuotaAdmission(db(), { tenantID: "ten-a", agentID: "ag-a1" })).toMatchObject({
+      kind: "refused", refusal: { quota: { limit: "containers", scope: "tenant", used: 2, max: 2 } },
+    })
+  })
+
   it("fails closed when policy state is missing and blocks on legacy active leases during cutover", async () => {
     await d1().prepare("DELETE FROM account_quota_policies").bind().run()
     const unavailable = await settingsAcquire({ tenantID: "ten-a", agentID: "ag-a1" }, "l1")

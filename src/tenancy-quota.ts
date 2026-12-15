@@ -307,16 +307,20 @@ type Diagnosed =
   | { kind: "clear" }
 
 interface ConcurrencyCaps {
-  agent: number
+  agent: number | null
   tenant: number
   account: number
+}
+
+function explicitAgentCap(agentCap: number | null, tenantCap: number): number | null {
+  return agentCap !== null && agentCap <= tenantCap ? agentCap : null
 }
 
 function diagnoseConcurrency(
   caps: ConcurrencyCaps,
   counts: QuotaScopeCountsRow,
 ): Diagnosed | undefined {
-  if (counts.agent_used >= caps.agent) {
+  if (caps.agent !== null && counts.agent_used >= caps.agent) {
     return {
       kind: "refused",
       refusal: containerRefusal("agent", counts.agent_used, caps.agent, counts.agent_retry),
@@ -379,7 +383,7 @@ function diagnoseRefusal(input: DiagnoseInput): Diagnosed {
     return { kind: "unavailable", reason: "quota policy is not configured" }
   }
   const concurrency = diagnoseConcurrency({
-    agent: Math.min(tenantCap, context.agent_cap ?? tenantCap),
+    agent: explicitAgentCap(context.agent_cap, tenantCap),
     tenant: tenantCap,
     account: accountCap,
   }, counts)

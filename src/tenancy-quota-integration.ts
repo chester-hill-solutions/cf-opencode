@@ -205,10 +205,10 @@ function contextPolicies(
 }
 
 function diagnoseConcurrency(
-  caps: { agent: number; tenant: number; account: number },
+  caps: { agent: number | null; tenant: number; account: number },
   counts: QuotaScopeCountsRow,
 ): QuotaRefusal | undefined {
-  if (counts.agent_used >= caps.agent) return containerRefusal("agent", counts.agent_used, caps.agent, counts.agent_retry)
+  if (caps.agent !== null && counts.agent_used >= caps.agent) return containerRefusal("agent", counts.agent_used, caps.agent, counts.agent_retry)
   if (counts.tenant_used >= caps.tenant) return containerRefusal("tenant", counts.tenant_used, caps.tenant, counts.tenant_retry)
   if (counts.account_used >= caps.account) return containerRefusal("account", counts.account_used, caps.account, counts.account_retry)
   return undefined
@@ -316,7 +316,11 @@ async function resolvePreflightBasis(
     return { kind: "unavailable", reason }
   }
   const { context, counts, caps } = resolved
-  const concurrency = diagnoseConcurrency({ agent: caps.agentCap, tenant: caps.tenantCap, account: caps.accountCap }, counts)
+  const concurrency = diagnoseConcurrency({
+    agent: context.agent_cap !== null && context.agent_cap <= caps.tenantCap ? context.agent_cap : null,
+    tenant: caps.tenantCap,
+    account: caps.accountCap,
+  }, counts)
   if (concurrency) return { kind: "refused", refusal: concurrency }
   return { context, counts, day: utcDayWindow(now), now }
 }
