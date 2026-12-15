@@ -51,7 +51,7 @@ describe("Conversation Lifecycle job cutover", () => {
           ...(reserved ? { budgetReservation: { reservationID: "timeout-hold", date: "2026-11-14", dispatched: true } } : {}),
         } satisfies ConversationState)
         const logs = vi.spyOn(console, "log")
-        const settings = env.SETTINGS.getByName("global")
+        const settings = env.SETTINGS.getByName("tenant:default:agent:default")
         const before = await (await settings.fetch("https://settings/metrics")).json() as { metrics: Record<string, number> }
         await startLegacyBootstrap(instance, runtime.storage)
         await driveConversationJobs(instance, runtime.storage, ["turn:observe"])

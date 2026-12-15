@@ -13,7 +13,7 @@ import {
   createKeyValueVaultStore,
   type VaultKeyValueStorage,
 } from "@chester-hill-solutions/vault/core"
-import { parseConversationKey, tenancyMode, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
+import { parseConversationKey, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
 
 /** Only the environment fields credentials storage needs. */
 export interface VaultEnv {
@@ -93,43 +93,30 @@ export function settingsAgent(name: string | undefined): AgentRef | undefined {
 }
 
 /**
- * Settings DO name owning one conversation's configuration. A namespaced
- * conversation is always agent-scoped. An un-namespaced one is the pre-tenant
- * onboarding conversation, or any conversation in the explicit legacy mode;
- * strict tenancy refuses everything else instead of reading the global DO.
+ * Settings DO name owning one conversation's configuration. Only the explicit
+ * pre-tenant onboarding conversation addresses the global DO; every other
+ * conversation is agent-scoped, with the default agent as the pre-tenant target.
  */
 export function settingsNameForConversation(
-  env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
+  env: Pick<TenancyEnv, "TENANCY">,
   key: string | undefined,
 ): string {
-  const agent = parseConversationKey(key)
-  if (agent) return agentSettingsName(agent)
-  // Onboarding is pre-tenant by design; everything else must carry an agent
-  // once tenancy is strict instead of silently reading the global DO.
-  if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME
-  throw new Error("conversation is not bound to an agent; strict tenancy refuses global settings")
+  if (key === PRE_TENANT_CONVERSATION) return LEGACY_SETTINGS_NAME
+  return agentSettingsName(parseConversationKey(key) ?? DEFAULT_AGENT)
 }
 
 /** Settings DO handle for one conversation. */
 export function conversationSettings(
-  env: SettingsEnv & Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
+  env: SettingsEnv & Pick<TenancyEnv, "TENANCY">,
   key: string | undefined,
 ): SettingsHandle {
   const name = settingsNameForConversation(env, key)
   return name === LEGACY_SETTINGS_NAME ? legacySettings(env) : env.SETTINGS.getByName(name)
 }
 
-/**
- * Agent that owns a conversation's account seed: the conversation's own agent;
- * for an un-namespaced conversation in strict mode the default agent (the
- * migration target of the legacy global scope); or undefined - the legacy
- * single-tenant seed - while tenancy is off.
- */
-export function seedAgent(
-  env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
-  key: string | undefined,
-): AgentRef | undefined {
-  return parseConversationKey(key) ?? (tenancyMode(env) === "strict" ? DEFAULT_AGENT : undefined)
+/** Agent that owns a conversation's account seed; un-namespaced means the default agent. */
+export function seedAgent(_env: Pick<TenancyEnv, "TENANCY">, key: string | undefined): AgentRef {
+  return parseConversationKey(key) ?? DEFAULT_AGENT
 }
 
 /**

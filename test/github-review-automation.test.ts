@@ -208,7 +208,7 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.recent[0]?.runID
     expect(runID).toBeTruthy()
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const accounting = await runInDurableObject(settings, async (_instance, runtime) => ({
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
       retirement: await runtime.storage.get<{ reason?: string; released?: boolean }>(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
@@ -234,7 +234,7 @@ describe("GitHub review automation Worker flow", () => {
     expect((await eventLog(key)).filter(item => item.event.type === "assistant")).toHaveLength(0)
     const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
       hold: await runtime.storage.get("reservation:" + ledgerID),
       retirement: await runtime.storage.get(`reservation-retired:${JSON.stringify([ledgerID, read.recent[0]?.runID])}`),
     }))
@@ -261,7 +261,7 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.recent[0]?.runID
     if (!runID) throw new Error("stale review receipt did not retain its run ID")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
       hold: await runtime.storage.get(`reservation:${ledgerID}`),
       retirement: await runtime.storage.get<{ reason?: string; released?: boolean }>(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
@@ -299,7 +299,7 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.unconfirmed?.runID
     if (!runID) throw new Error("unconfirmed receipt did not retain its run ID")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
       hold: await runtime.storage.get<{ reservationID?: string }>(`reservation:${ledgerID}`),
       retirement: await runtime.storage.get(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
@@ -321,7 +321,7 @@ describe("GitHub review automation Worker flow", () => {
     expect((await deliver(key, connection, deliveryID())).status).toBe(202)
     if (gate === "paused") expect((await saveRule(key, connection.bindingID, false, 1)).status).toBe(200)
     if (gate === "budget") {
-      const settings = env.SETTINGS.getByName("global")
+      const settings = env.SETTINGS.getByName("tenant:default:agent:default")
       const result = await settings.fetch("https://settings/put", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ dailyBudgetUSD: 0.00001 }) })
       expect(result.status).toBe(200)

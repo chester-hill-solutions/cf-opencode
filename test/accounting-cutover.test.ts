@@ -3,7 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import { ACCOUNTING_POLICY_CONFIG, ACCOUNTING_POLICY_ID } from "../src/accounting-policy"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const API = { authorization: "Bearer test-token" }
 
 async function clearSettings(): Promise<void> {

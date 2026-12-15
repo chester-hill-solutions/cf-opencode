@@ -118,7 +118,7 @@ function installRuntime(instance: Conversation, options: { configureStatus?: num
 }
 
 async function settings(value: Record<string, unknown>) {
-  const response = await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify(value) })
+  const response = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify(value) })
   expect(response.status).toBe(200)
 }
 
@@ -143,7 +143,7 @@ async function seedBoundArchives(instance: Conversation, state: DurableObjectSta
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
   await settings({ workspaceRepo: "https://github.com/example/default", workspaceBranch: "default-base", streaming: false, dailyBudgetUSD: 0, maxContainers: 10 })
 })
 
@@ -151,7 +151,7 @@ describe("opt-in workspace repository API", () => {
   it("authenticates, validates methods/keys and keeps GET/PUT intent-only without registry/startup/accounting", async () => {
     const key = "repository-public"
     const url = `https://harness.test/api/conversations/${key}${PATH}`
-    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
+    const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
     expect((await SELF.fetch(url)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/repository", { headers: API })).status).toBe(400)
     const method = await SELF.fetch(url, { method: "POST", headers: API })
@@ -167,7 +167,7 @@ describe("opt-in workspace repository API", () => {
     const retry = await SELF.fetch(url, { method: "PUT", headers: API, body: JSON.stringify(selection) })
     expect(retry.status).toBe(200)
     expect(await retry.json()).toEqual(selected)
-    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+    expect(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()).toEqual(before)
     await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
       expect([...await state.storage.list()].map(([name]) => name)).toEqual(["state"])
       expect(await state.storage.getAlarm()).toBeNull()
@@ -445,7 +445,7 @@ describe("opt-in workspace repository API", () => {
     { label: "wrong base", receipt: "wrong-base" as const, expectedStatus: 503 },
   ])("handles a $label restored binding for publication without starting a model turn or hold", async ({ label, receipt: restoreReceipt, expectedStatus }) => {
     const token = `gho_${"a".repeat(36)}`
-    const saved = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
+    const saved = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
       method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
     })
     expect(saved.status).toBe(200)

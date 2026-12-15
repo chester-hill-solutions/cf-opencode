@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
 import { EVIDENCE_KEY, PUBLICATION_KEY } from "../src/conversation/workspace-publish"
@@ -9,16 +9,26 @@ import type { WorkspaceCheckExecution } from "../src/workspace-check-dispatch"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { conversationKey } from "../src/tenancy"
 
 const channel = "CREVIEWFIXTURE"
+const otherChannels = ["CREVIEWOTHER", "CREVIEWALLOWLISTED"]
 const thread = "1720000000.000001"
-const key = `${channel}:${thread}`
+const AGENT = { tenantID: "tenant-a", agentID: "agent-a" }
+const key = conversationKey(AGENT, `${channel}:${thread}`)
 const user = "UREVIEWOPERATOR"
 const repository = "https://github.com/example/slack-review-fixture"
 const commit = "b".repeat(40)
 const tree = "c".repeat(40)
 const workingBranch = "aboiteau/review"
 const baseBranch = "main"
+beforeEach(async () => {
+  for (const channelID of [channel, ...otherChannels]) {
+    await seedTenantBinding(env, { teamID: "T1", channelID, agent: AGENT })
+  }
+})
+
 const binding: WorkspaceRepositoryReceipt = {
   repository, workingBranch, baseBranch, schemaVersion: 1, status: "bound", baseCommit: "a".repeat(40),
   bindingID: "11111111-1111-4111-8111-111111111111",
@@ -180,7 +190,7 @@ it("keeps the bound review private to the authorized channel and thread", async 
   await send("Ev-review-denied", { user: "UUNAUTHORIZED" })
   const otherChannel = "CREVIEWOTHER"
   const otherThread = "1720000001.000001"
-  const otherConversation = env.CONVERSATION.getByName(`${channel}:${otherThread}`)
+  const otherConversation = env.CONVERSATION.getByName(conversationKey(AGENT, `${channel}:${otherThread}`))
   await runInDurableObject(otherConversation, instance => {
     Reflect.set(Reflect.get(instance, "env"), "CHECK_SLACK_CHANNEL_ID", channel)
   })
@@ -233,7 +243,7 @@ it("does not export or run a bound-base check for an unallowed actor or a non-ch
   expect(await checkWorkSideEffects(conversation)).toEqual(before)
 
   const otherChannel = "CREVIEWALLOWLISTED"
-  const otherConversation = env.CONVERSATION.getByName(`${otherChannel}:${thread}`)
+  const otherConversation = env.CONVERSATION.getByName(conversationKey(AGENT, `${otherChannel}:${thread}`))
   await runInDurableObject(otherConversation, instance => {
     const bindings = Reflect.get(instance, "env")
     Reflect.set(bindings, "CHECK_SLACK_CHANNEL_ID", channel)

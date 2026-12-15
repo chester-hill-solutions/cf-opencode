@@ -107,7 +107,7 @@ async function state(instance: { fetch(request: Request): Promise<Response> }) {
 }
 
 async function prepare(name: string) {
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, storage) => { await storage.storage.deleteAll() })
   await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
   return env.CONVERSATION.getByName(name)
@@ -220,7 +220,7 @@ describe("turn retries", () => {
 // baseline without retaining any proof of a later in-flight request.
 it.each(["acknowledged", "ambiguous"])("retains the %s dispatch across a lost turn and cold replay", async disposition => {
   const stub = await prepare("C1:lost-turn-" + disposition)
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   const messages: Message[] = [{ id: "before", type: "model-switched" }]
   const counters = { prompts: 0 }
   const request = () => new Request("https://conversation/message", {
@@ -273,6 +273,6 @@ it.each(["acknowledged", "ambiguous"])("retains the %s dispatch across a lost tu
   expect(observed.queue ?? []).toEqual([])
   expect(counters.prompts).toBe(1)
   const query = new URLSearchParams({ conversationID: before.owner, reservationID: before.hold?.reservationID ?? "" })
-  const ledger = await env.SETTINGS.getByName("global").fetch("https://settings/usage/cutover?" + query)
+  const ledger = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/cutover?" + query)
   expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID: before.hold?.reservationID }] })
 })

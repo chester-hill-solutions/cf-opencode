@@ -35,10 +35,10 @@ describe("tenancy D1 test binding (R1-5 S1)", () => {
     expect(await resolveChannelAgent(env, "TOLD", "COLD")).toMatchObject({ state: "invalid" })
   })
 
-  it("returns no agent for unknown channels and teams", async () => {
+  it("returns no agent for unknown channels and teams, and fails closed without D1", async () => {
     expect(await resolveAgentForChannel(env, "T1", "C-unknown")).toBeUndefined()
     expect(await resolveAgentForChannel(env, "T-unknown", "C1")).toBeUndefined()
-    expect(await resolveAgentForChannel({}, "T1", "C1")).toBeUndefined()
+    await expect(resolveAgentForChannel({}, "T1", "C1")).rejects.toThrow(/TENANCY binding is missing/)
   })
 
   it("never resolves rows whose ids fail validation", async () => {

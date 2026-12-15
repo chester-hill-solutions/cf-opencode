@@ -51,7 +51,7 @@ function fakeContainer() {
   return { transport, counters }
 }
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function configure(body: Record<string, unknown>): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => {

@@ -29,12 +29,7 @@ function tenancy(): TenancyDatabase {
   return env.TENANCY
 }
 
-/** Strict: D1 bound, no explicit legacy window. */
 const strictEnv = (): AlertSourceEnv => ({ TENANCY: tenancy(), SETTINGS: env.SETTINGS })
-/** Legacy: no registry, the global DO is the only source. */
-const legacyEnv = (): AlertSourceEnv => ({ SETTINGS: env.SETTINGS })
-/** Explicit migration window: D1 bound but legacy still selected. */
-const migrationEnv = (): AlertSourceEnv => ({ TENANCY: tenancy(), TENANCY_MODE: "legacy", SETTINGS: env.SETTINGS })
 
 function pathOf(input: Request | string | URL): string {
   return new URL(input instanceof Request ? input.url : String(input)).pathname
@@ -156,8 +151,8 @@ describe("agent enumeration", () => {
     })).rejects.toThrow("d1 down")
   })
 
-  it("has no agents when there is no registry (legacy)", async () => {
-    expect(await listAgents({})).toEqual([])
+  it("fails instead of returning an empty registry when D1 is missing", async () => {
+    await expect(listAgents({})).rejects.toThrow(/TENANCY/)
   })
 })
 
@@ -231,25 +226,6 @@ describe("strict aggregation", () => {
     expect(result.budgetUSD).toBe(10)
     expect(result.sources).toEqual([agentSettingsName(A)])
     expect(result.residual).toEqual([GLOBAL])
-  })
-})
-
-describe("legacy aggregation", () => {
-  it("reads the global DO exactly as the pre-tenancy cron", async () => {
-    await register(A)
-    await seed(GLOBAL, { metrics: { "turn.failed": 100 }, spendUSD: 99, budgetUSD: 1000 })
-    await seed(agentSettingsName(A), { metrics: { "turn.failed": 2 }, spendUSD: 1, budgetUSD: 10 })
-
-    for (const source of [legacyEnv(), migrationEnv()]) {
-      const result = await collectAlertSources(source)
-      expect(result.metrics).toEqual({ "turn.failed": 100 })
-      expect(result.spendUSD).toBe(99)
-      expect(result.budgetUSD).toBe(1000)
-      expect(result.sources).toEqual([GLOBAL])
-      expect(result.failures).toEqual([])
-      expect(result.rejectedAgents).toBe(0)
-      expect(result.residual).toEqual([])
-    }
   })
 })
 

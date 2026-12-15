@@ -54,12 +54,8 @@ describe("agent settings scope", () => {
     expect(settingsAgent("tenant:tenant-a:agent:agent-a:trailing")).toBeUndefined()
     expect(settingsNameForConversation(strict, conversationKey(A, "C1:1"))).toBe("tenant:tenant-a:agent:agent-a")
     expect(settingsNameForConversation(strict, "onboarding")).toBe("global")
-    expect(settingsNameForConversation({ TENANCY: env.TENANCY, TENANCY_MODE: "legacy" }, "C1:1")).toBe("global")
-    expect(settingsNameForConversation({}, "C1:1")).toBe("global")
-  })
-
-  it("refuses a legacy conversation key in strict mode", () => {
-    expect(() => settingsNameForConversation({ TENANCY: env.TENANCY }, "C1:dm")).toThrow(/not bound to an agent/)
+    expect(settingsNameForConversation({}, "C1:1")).toBe("tenant:default:agent:default")
+    expect(settingsNameForConversation(strict, "C1:dm")).toBe("tenant:default:agent:default")
   })
 
   it("derives the vault workspace from the DO name, not WORKSPACE_ID", () => {
@@ -122,7 +118,6 @@ function permissionPayload(key: string): SlackInteractionPayload {
 async function interact(options: {
   key: string
   tenancy?: Env["TENANCY"]
-  mode?: string
 }): Promise<{ dispatched: string[]; feedback: string[] }> {
   const dispatched: string[] = []
   const feedback: string[] = []
@@ -136,8 +131,7 @@ async function interact(options: {
     env: {
       SLACK_BOT_TOKEN: "xoxb-test",
       ...(options.tenancy ? { TENANCY: options.tenancy } : {}),
-      ...(options.mode ? { TENANCY_MODE: options.mode } : {}),
-    } as unknown as Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY" | "TENANCY_MODE">,
+    } as unknown as Pick<Env, "SLACK_BOT_TOKEN" | "TENANCY">,
     dispatch: async (key: string) => {
       dispatched.push(key)
       return Response.json({ ok: true })
@@ -174,13 +168,13 @@ describe("channel ownership boundary", () => {
     expect(await channelOwnsConversation({ TENANCY: env.TENANCY }, "T1", "C1", legacyKey)).toBe(false)
   })
 
-  it("keeps the legacy projection only in explicit legacy mode", async () => {
-    const { dispatched } = await interact({ key: legacyKey, tenancy: env.TENANCY, mode: "legacy" })
-    expect(dispatched).toEqual([legacyKey])
+  it("denies an un-namespaced key when its channel is unbound", async () => {
+    const { dispatched } = await interact({ key: legacyKey, tenancy: env.TENANCY })
+    expect(dispatched).toEqual([])
   })
 
   it("denies a namespaced key when its channel is unbound", async () => {
-    const { dispatched } = await interact({ key: conversationKey(A, "C1:dm"), tenancy: env.TENANCY, mode: "legacy" })
+    const { dispatched } = await interact({ key: conversationKey(A, "C1:dm"), tenancy: env.TENANCY })
     expect(dispatched).toEqual([])
   })
 })

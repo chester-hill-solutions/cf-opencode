@@ -1,6 +1,6 @@
 import { authConfigured, signupEnabled } from "./auth-config"
 import type { Env } from "./env"
-import { tenancyMode } from "./tenancy"
+
 
 /** Compile the deployed routing and account queries without reading customer rows. */
 const ROUTING_SCHEMA = `SELECT t.id, t.slack_team_id, a.id, a.tenant_id, b.agent_id, b.channel_id, b.slack_team_id
@@ -17,10 +17,7 @@ function configurationError(env: Env): string | undefined {
 
 export async function identityHealth(env: Env): Promise<{ ok: boolean; detail?: string }> {
   const accounts = Boolean(env.BETTER_AUTH_SECRET) || env.SIGNUP_ENABLED !== undefined
-  if (!env.TENANCY) {
-    if (accounts || tenancyMode(env) === "strict") return { ok: false, detail: "TENANCY binding missing" }
-    return { ok: true }
-  }
+  if (!env.TENANCY) return { ok: false, detail: "TENANCY binding missing" }
   const detail = accounts ? configurationError(env) : undefined
   if (detail) return { ok: false, detail }
   try {

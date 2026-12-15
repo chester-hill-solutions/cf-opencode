@@ -25,7 +25,7 @@
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { Settings as BaseSettings } from "../src/settings-do"
-import { accountStateKey, LEGACY_ACCOUNT_STATE_KEY } from "../src/tenancy"
+import { accountStateKey } from "../src/tenancy"
 import { agentSettingsName, DEFAULT_AGENT } from "../src/vault"
 import { authorizeApiToken } from "../src/worker-routes"
 
@@ -33,7 +33,7 @@ import { authorizeApiToken } from "../src/worker-routes"
 export const LEGACY_SETTINGS_NAME = "global"
 /** The only migration target: the default tenant's default agent. */
 export const DEFAULT_AGENT_SETTINGS_NAME = agentSettingsName(DEFAULT_AGENT)
-export const SEED_SOURCE_KEY = LEGACY_ACCOUNT_STATE_KEY
+export const SEED_SOURCE_KEY = "account/state.tar.gz"
 export const SEED_TARGET_KEY = accountStateKey(DEFAULT_AGENT)
 export const BACKFILL_ROUTE = "/tenancy/backfill"
 export const EXPORT_ROUTE = "/tenancy/export"

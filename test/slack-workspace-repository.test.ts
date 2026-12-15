@@ -51,15 +51,15 @@ function fixture(instance: Conversation) {
 
 async function defaultRepository(workspaceRepo: string) {
   // Reflect the canary's empty environment default without using the URL-only settings editor.
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => {
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => {
     const settings = await state.storage.get<Record<string, unknown>>("settings")
     await state.storage.put("settings", { ...settings, workspaceRepo })
   })
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
 
 describe("Slack repository controls reuse the guarded binding core", () => {
@@ -209,7 +209,7 @@ describe("Slack repository controls reuse the guarded binding core", () => {
       const f = fixture(instance), store = new ConversationStore(state.storage)
       await send(instance, slackEvent("!repo https://github.com/example/selected main task/example", "select"))
       expect(f.calls).toEqual([])
-      await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ workspaceRepo: "https://github.com/other/default", workspaceBranch: "other" }) })
+      await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ workspaceRepo: "https://github.com/other/default", workspaceBranch: "other" }) })
       await send(instance, slackEvent("Fix the public fixture", "work", { followUp: true }))
       expect(f.configured[0]).toMatchObject({ workspaceRepository: { repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/example" } })
       expect((await store.get()).workspaceRepository).toMatchObject({ status: "bound", baseCommit: "a".repeat(40) })

@@ -92,7 +92,7 @@ async function statusOf(key: string) {
 }
 
 async function clearSettings() {
-  const settings = env.SETTINGS.getByName("global")
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   await settings.fetch("https://settings/put", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }) })

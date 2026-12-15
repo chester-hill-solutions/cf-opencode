@@ -52,7 +52,7 @@ function enableCanaryKey(instance: unknown, key: string): () => void {
   return () => { environment.EVENTED_CANARY_KEY = previous }
 }
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function resetSettings(): Promise<void> {
   await runInDurableObject(settings(), async (_instance, runtime) => runtime.storage.deleteAll())

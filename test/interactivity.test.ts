@@ -30,6 +30,7 @@ function harness() {
   const env = {
     SLACK_SIGNING_SECRET: SECRET,
     SLACK_BOT_TOKEN: "xoxb-test",
+    TENANCY: { prepare: () => ({ bind: () => ({ first: async () => ({ tenant_id: "tenant-a", agent_id: "agent-a" }) }) }) },
     SETTINGS: captureSlackIntake(calls),
     CONVERSATION: {
       getByName(name: string) {
@@ -104,13 +105,14 @@ function permissionPayload(options: {
 }): Record<string, unknown> {
   return {
     type: "block_actions",
+    team: { id: "T1" },
     ...(options.userId ? { user: { id: options.userId } } : {}),
     ...(options.channelId ? { channel: { id: options.channelId } } : {}),
     actions: [
       {
         action_id: "oc_perm_always",
         value: JSON.stringify({
-          key: "C1:dm",
+          key: "tenant:tenant-a:agent:agent-a:C1:dm",
           requestID: "req_1",
           ...(options.buttonChannel ? { channel: options.buttonChannel } : {}),
         }),
@@ -132,7 +134,7 @@ describe("Slack interactivity", () => {
 
     expect(response.status).toBe(200)
     expect(calls).toEqual([
-      { key: "C1:dm", path: "/permission", body: { requestID: "req_1", decision: "always" } },
+      { key: "tenant:tenant-a:agent:agent-a:C1:dm", path: "/permission", body: { requestID: "req_1", decision: "always" } },
     ])
   })
 
@@ -203,31 +205,31 @@ describe("Slack event routing", () => {
 
   it("uses one conversation per DM and replies without a thread", async () => {
     const { status, calls } = await dispatch(
-      { type: "message", channel: "D1", channel_type: "im", ts: "10", text: "hello" },
+      { type: "message", channel: "D1", channel_type: "im", ts: "10", user: "U1", text: "hello" },
       "evt_dm",
       eyes("D1", "10"),
     )
     expect(status).toBe(200)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "D1:dm" } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:D1:dm", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:D1:dm" } })
     expect(calls[0]?.body.dispatch).not.toHaveProperty("replyTs")
   })
 
   it("uses the thread root for a threaded mention", async () => {
     const { calls } = await dispatch(
-      { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", text: "<@UBOT> hello" },
+      { type: "app_mention", channel: "C1", ts: "11", thread_ts: "10", user: "U1", text: "<@UBOT> hello" },
       "evt_thread",
       eyes("C1", "11"),
     )
-    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "C1:10", dispatch: { replyTs: "10" } } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:10", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:10", dispatch: { replyTs: "10" } } })
   })
 
   it("roots a top-level mention at its own timestamp", async () => {
     const { calls } = await dispatch(
-      { type: "app_mention", channel: "C1", ts: "12", text: "<@UBOT> hello" },
+      { type: "app_mention", channel: "C1", ts: "12", user: "U1", text: "<@UBOT> hello" },
       "evt_top",
       eyes("C1", "12"),
     )
-    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "C1:12", dispatch: { replyTs: "12" } } })
+    expect(calls[0]).toMatchObject({ key: "slack-intake:C1:12", path: "/slack/intake", body: { key: "tenant:tenant-a:agent:agent-a:C1:12", dispatch: { replyTs: "12" } } })
   })
 })

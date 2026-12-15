@@ -5,7 +5,7 @@ import { driveConversationJobs, startConversationJobs, waitForConversationJobs }
 import { emptySessionResponse } from "./helpers/usage-log"
 import type { ConversationState } from "../src/conversation-state"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function setTestBudget(dailyBudgetUSD: number): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => {

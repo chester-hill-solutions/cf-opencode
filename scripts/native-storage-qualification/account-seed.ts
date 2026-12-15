@@ -5,13 +5,13 @@ import { bearerAuthorized } from "../../src/control-auth"
 import { decryptBytes, encryptBytes } from "../../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { workspaceID } from "../../src/vault"
-import { LEGACY_ACCOUNT_STATE_KEY } from "../../src/tenancy"
 import { QUALIFICATION_ARTIFACT } from "./artifact"
 import { ACCOUNT_SEED_PROBE } from "../../.wrangler/native-storage-preflight/account-seed-probe-source"
 import { accountArchiveBoundary, isFreshStoppedRuntime } from "./account-seed-contract"
 
 export { Settings }
 
+const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"
 const SOURCE = "r0-15a-account-seed-source"
 const RECIPIENT = "r0-15a-account-seed-recipient"
 const MARKER = "synthetic-account-seed-marker-v1\n"

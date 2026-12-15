@@ -119,7 +119,7 @@ async function fixture(key: string) {
   return { ...seeded, get graph() { return seeded.getGraph() }, createReceipt }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
+beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll()) })
 afterEach(() => vi.restoreAllMocks())
 
 function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
@@ -216,7 +216,7 @@ describe("exact retained GitHub Actions evidence", () => {
     })
   })
 
-  it("does not trust client-injected provider authority or cross the strict legacy scope", async () => {
+  it("does not trust client-injected provider authority", async () => {
     const key = `github-ci-auth:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
     const upstream = mockGitHub(() => githubRuns())
     const settings = { ...env, MCP_TOKEN: "ci-mcp-test" } as Env
@@ -228,9 +228,7 @@ describe("exact retained GitHub Actions evidence", () => {
     const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), settings, context)
     expect(read.status).toBe(200)
     expect(await read.json()).not.toHaveProperty("githubCI")
-    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { Object.assign(Reflect.get(instance, "env"), { TENANCY_MODE: "strict" }) })
-    expect((await ci.refresh()).status).toBe(403)
-    expect(await ci.review()).not.toHaveProperty("githubCI")
+    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [] } })
     expect(upstream).not.toHaveBeenCalled()
   })
 })

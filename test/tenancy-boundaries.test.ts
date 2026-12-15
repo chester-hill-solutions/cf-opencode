@@ -50,12 +50,12 @@ describe("tenancy boundary guard on the integrated tree", () => {
   it("fails a seeded violation added to the same tree", async () => {
     const sources = await treeSources()
     const seeded = [...sources, source("src/seeded-violation.ts", [
-      "export function seed(env: { CHECKPOINTS: { get(key: string): unknown } }) {",
-      '  return env.CHECKPOINTS.get("account/state.tar.gz")',
+      "export function seed(env: { SETTINGS: { getByName(name: string): unknown } }) {",
+      '  return env.SETTINGS.getByName("global")',
       "}",
     ].join("\n"))]
     expect(scanTenancyBoundaries(seeded).violations).toMatchObject([{
-      rule: "account-state-literal", file: "src/seeded-violation.ts", line: 2,
+      rule: "global-settings", file: "src/seeded-violation.ts", line: 2,
     }])
   })
 })
@@ -80,7 +80,7 @@ function channelBoundTo(agent: AgentRef): TenancyDatabase {
 
 describe("channel ownership ingress", () => {
   it("refuses legacy keys if the strict deployment loses its D1 binding", async () => {
-    expect(await channelOwnsConversation({ TENANCY_MODE: "strict" }, "T1", "C1", "CA:1")).toBe(false)
+    expect(await channelOwnsConversation({}, "T1", "C1", "CA:1")).toBe(false)
   })
 
   it("denies A's conversation from B's channel, and a legacy key from any strict channel", async () => {

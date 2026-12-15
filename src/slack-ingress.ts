@@ -7,7 +7,7 @@ import { admitSlackActor } from "./slack-actor"
 import { handleSlackCanaryRoute } from "./slack-canary"
 import { handleSlackInteraction } from "./slack-interactivity"
 import { acknowledgeSlackReceipt } from "./slack-receipt"
-import { conversationKey, resolveChannelAgent, tenancyMode } from "./tenancy"
+import { conversationKey, resolveChannelAgent } from "./tenancy"
 import { conversationStub, KEY_PATTERN, settingsDo } from "./worker-routes"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { handleWorkspaceAccessAction, isWorkspaceAccessAction } from "./workspace-access-ingress"
@@ -133,34 +133,17 @@ function threadTarget(event: Event, env: Env): ThreadTarget | undefined {
   }
 }
 
-let loggedLegacyMode = false
-
-/** One explicit notice per isolate that tenancy is off, rather than a silent fallback. */
-function logLegacyMode(channel: string): void {
-  if (loggedLegacyMode) return
-  loggedLegacyMode = true
-  logEvent("tenancy.legacy_mode", { channel })
-}
-
 /**
  * A channel binding selects the agent, which namespaces the conversation (and so
- * its state, checkpoints and account seed). Strict tenancy never turns an
- * unbound, invalid or unavailable lookup into a legacy key: only the explicit
- * "legacy" migration setting may keep an unbound channel on the old key.
+ * its state, checkpoints and account seed). An unbound, invalid or unavailable
+ * lookup fails closed and never falls back to a legacy key.
  */
 async function resolveConversationKey(env: Env, teamId: string | undefined, channel: string, legacyKey: string): Promise<string> {
   const resolution = await resolveChannelAgent(env, teamId, channel)
   switch (resolution.state) {
     case "resolved":
       return conversationKey(resolution.agent, legacyKey)
-    case "legacy":
-      logLegacyMode(channel)
-      return legacyKey
     case "unbound":
-      if (tenancyMode(env) === "legacy") {
-        logEvent("tenancy.unbound_legacy", { channel })
-        return legacyKey
-      }
       logEvent("tenancy.unbound", { channel })
       throw new Error("Slack channel is not bound to an agent")
     case "invalid":

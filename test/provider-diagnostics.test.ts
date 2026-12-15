@@ -89,7 +89,7 @@ describe("authenticated provider diagnostics", () => {
   it("reports sanitized metadata from the current session location only", async () => {
     const stub = env.CONVERSATION.getByName("provider-diagnostics")
     const calls: string[] = []
-    const settingsResponse = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const settingsResponse = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
     const settings = await settingsResponse.json() as { version: number }
     await runInDurableObject(stub, async (instance, runtime) => {
       await runtime.storage.deleteAll()

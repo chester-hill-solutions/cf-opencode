@@ -8,7 +8,7 @@ import { channelOwnsConversation } from "./workspace-access-ingress"
 
 const DECISIONS = { oc_perm_once: "once", oc_perm_always: "always", oc_perm_reject: "reject", oc_perm_inspect: "allow_repository_inspection", oc_perm_tools: "use_repository_tools" } as const
 type Options = {
-  env: ActorEnv & Pick<Env, "TENANCY" | "TENANCY_MODE">
+  env: ActorEnv & Pick<Env, "TENANCY">
   dispatch(key: string, path: "/form" | "/permission", body: Record<string, unknown>): Promise<Response>
 }
 

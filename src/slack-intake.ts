@@ -5,7 +5,7 @@ import type { Env } from "./env"
 import { logEvent } from "./log"
 import { admitSlackActor } from "./slack-actor"
 import {
-  agentKeyPrefix, conversationKey, parseConversationKey, resolveChannelAgent, tenancyMode, type TenancyResolution,
+  agentKeyPrefix, conversationKey, parseConversationKey, resolveChannelAgent, type TenancyResolution,
 } from "./tenancy"
 import { conversationStub } from "./worker-routes"
 
@@ -206,17 +206,13 @@ async function dispatchAllowed(env: Env, input: Intake): Promise<DispatchAuthori
   return slackAccess(env, { ...source, team: input.teamID }, input.key, "dispatch")
 }
 
-type UsableResolution = Extract<TenancyResolution, { state: "legacy" | "resolved" | "unbound" }>
+type UsableResolution = Extract<TenancyResolution, { state: "resolved" | "unbound" }>
 
-function keyMatchesResolution(env: Env, input: Intake, resolution: UsableResolution): DispatchAuthorization {
-  const namespaced = parseConversationKey(input.key)
+function keyMatchesResolution(_env: Env, input: Intake, resolution: UsableResolution): DispatchAuthorization {
   if (resolution.state === "resolved") {
     return input.key === conversationKey(resolution.agent, threadKey(input.key)) ? "allowed" : "denied"
   }
-  if (resolution.state === "unbound") {
-    return tenancyMode(env) === "legacy" && !namespaced ? "allowed" : "denied"
-  }
-  return namespaced ? "denied" : "allowed"
+  return "denied"
 }
 
 const handledResponse = z.object({

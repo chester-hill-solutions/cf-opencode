@@ -196,7 +196,7 @@ describe("prepared browser branches", () => {
       branch: { bindingID: receipt.workspaceRepository.bindingID, workingBranch: a.selection.workingBranch } }
     expect(await (await a.call("", reread)).json()).toEqual({ conversations: [row] })
     expect(await b.list()).toEqual({ conversations: [] })
-    const global = env.SETTINGS.getByName("global")
+    const global = env.SETTINGS.getByName("tenant:default:agent:default")
     await global.fetch("https://settings/conversations", { method: "POST", body: JSON.stringify({ key: a.key }) })
     expect(await a.list()).toEqual({ conversations: [row] })
     expect(await (await global.fetch("https://settings/conversations")).json()).toEqual({

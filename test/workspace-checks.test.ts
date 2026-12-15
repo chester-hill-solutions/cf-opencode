@@ -106,8 +106,8 @@ function get(instance: Conversation, id: string, suffix = "") {
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
 
 describe("immutable workspace check exports", () => {
@@ -255,7 +255,7 @@ describe("immutable workspace check exports", () => {
     const url = `https://harness.test/api/conversations/${key}${PATH}`
     expect((await SELF.fetch(`${url}/${id}`)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/checks", { method: "POST", headers: API, body: "{}" })).status).toBe(400)
-    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
+    const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
     for (const suffix of ["", "/source", "/freshness"]) expect((await SELF.fetch(`${url}/${id}${suffix}`, { headers: API })).status).toBe(404)
     const method = await SELF.fetch(`${url}/${id}`, { method: "POST", headers: API, body: JSON.stringify({ outcome: "passed" }) })
     expect(method.status).toBe(405)
@@ -265,7 +265,7 @@ describe("immutable workspace check exports", () => {
       expect((await state.storage.list()).size).toBe(0)
       expect(await state.storage.getAlarm()).toBeNull()
     })
-    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+    expect(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()).toEqual(before)
   })
 
   it("exports through the public API with encrypted storage, exact source identity and no session/provider", async () => {
@@ -298,7 +298,7 @@ describe("immutable workspace check exports", () => {
   it("does not enter normal preparation or checkpoint paths when settings changed on a warm workspace", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("checks-no-settings-application"), async (instance, state) => {
       const f = await fixture(instance, state)
-      const settings = env.SETTINGS.getByName("global")
+      const settings = env.SETTINGS.getByName("tenant:default:agent:default")
       const version = (await (await settings.fetch("https://settings/get")).json() as { version: number }).version
       await f.store.patch({ settingsVersion: version })
       await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ workspaceBranch: "changed-global-base" }) })

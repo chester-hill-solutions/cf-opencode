@@ -25,8 +25,10 @@ async function drainDue(instance: Conversation, storage: DurableObjectStorage) {
 }
 
 async function setDefault(model: string) {
-  const result = await SELF.fetch("https://harness.test/api/settings", { method: "PUT", headers,
-    body: JSON.stringify({ model, streaming: false, dailyBudgetUSD: 1 }) })
+  const result = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model, streaming: false, dailyBudgetUSD: 1 }),
+  })
   expect(result.status).toBe(200)
 }
 

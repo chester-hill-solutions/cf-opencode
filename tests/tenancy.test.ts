@@ -7,7 +7,6 @@ import {
   parseConversationKey,
   resolveAgentForChannel,
   resolveChannelAgent,
-  tenancyMode,
   validAgentRef,
   type TenancyDatabase,
 } from "../src/tenancy"
@@ -64,26 +63,17 @@ describe("conversation namespacing", () => {
     expect(validAgentRef({ tenantID: "", agentID: "a" })).toBe(false)
   })
 
-  test("keeps namespaced account seeds separate from the legacy one", () => {
-    expect(accountStateKey(AGENT)).toBe(
-      "tenants/tenant-1/agents/agent-1/account/state.tar.gz",
-    )
-    expect(accountStateKey(undefined)).toBe("account/state.tar.gz")
+  test("derives an agent-scoped account seed and rejects an invalid ref", () => {
+    expect(accountStateKey(AGENT)).toBe("tenants/tenant-1/agents/agent-1/account/state.tar.gz")
+    expect(() => accountStateKey({ tenantID: "", agentID: "a" })).toThrow()
   })
 })
 
 describe("explicit channel resolution", () => {
-  test("reports legacy only when D1 is not bound", async () => {
-    expect(await resolveChannelAgent({}, "T1", "C1")).toEqual({ state: "legacy" })
-  })
-
-  test("losing D1 in strict mode never selects legacy routing or an empty alert registry", async () => {
-    const strict = { TENANCY_MODE: "strict" }
-    expect(tenancyMode(strict)).toBe("strict")
-    expect(await resolveChannelAgent(strict, "T1", "C1")).toMatchObject({ state: "unavailable" })
-    await expect(resolveAgentForChannel(strict, "T1", "C1")).rejects.toThrow(/TENANCY/)
-    await expect(enumerateAgents(strict)).rejects.toThrow(/TENANCY/)
-    expect(await resolveChannelAgent({ TENANCY_MODE: "legacy" }, "T1", "C1")).toEqual({ state: "legacy" })
+  test("missing D1 fails closed instead of selecting legacy routing", async () => {
+    expect(await resolveChannelAgent({}, "T1", "C1")).toMatchObject({ state: "unavailable" })
+    await expect(resolveAgentForChannel({}, "T1", "C1")).rejects.toThrow(/TENANCY/)
+    await expect(enumerateAgents({})).rejects.toThrow(/TENANCY/)
   })
 
   test("resolves a bound channel and binds the Slack team and channel", async () => {
@@ -123,7 +113,7 @@ describe("explicit channel resolution", () => {
   test("the compatibility projection keeps the old contract", async () => {
     const bound = fakeDatabase({ agent_id: "agent-1", tenant_id: "tenant-1" })
     expect(await resolveAgentForChannel({ TENANCY: bound.db }, "T1", "C1")).toEqual(AGENT)
-    expect(await resolveAgentForChannel({}, "T1", "C1")).toBeUndefined()
+    await expect(resolveAgentForChannel({}, "T1", "C1")).rejects.toThrow(/TENANCY/)
     const unbound = fakeDatabase(null)
     expect(await resolveAgentForChannel({ TENANCY: unbound.db }, "T1", "C1")).toBeUndefined()
     const unavailable = fakeDatabase(null, new Error("d1 unavailable"))
@@ -131,17 +121,4 @@ describe("explicit channel resolution", () => {
   })
 })
 
-describe("tenancy mode", () => {
-  const db = fakeDatabase(null).db
 
-  test("is strict whenever D1 is bound, unless explicitly staged", () => {
-    expect(tenancyMode({})).toBe("legacy")
-    expect(tenancyMode({ TENANCY: db })).toBe("strict")
-    expect(tenancyMode({ TENANCY: db, TENANCY_MODE: "strict" })).toBe("strict")
-    expect(tenancyMode({ TENANCY: db, TENANCY_MODE: "nonsense" })).toBe("strict")
-  })
-
-  test("only the explicit backfill setting keeps unbound channels on legacy keys", () => {
-    expect(tenancyMode({ TENANCY: db, TENANCY_MODE: "legacy" })).toBe("legacy")
-  })
-})

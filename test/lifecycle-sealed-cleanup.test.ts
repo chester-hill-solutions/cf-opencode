@@ -5,7 +5,7 @@ import type { ConversationState } from "../src/state"
 
 describe("sealed lifecycle cleanup", () => {
   it("requires explicit idle recovery before reset can release a stopped container lease", async () => {
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     await runInDurableObject(settings, async (_instance, runtime) => runtime.storage.deleteAll())
     const config = await settings.fetch("https://settings/put", {
       method: "POST",

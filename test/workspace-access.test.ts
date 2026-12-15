@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { WORKSPACE_ACCESS_ACTION } from "../src/workspace-access"
@@ -9,11 +9,13 @@ import type { ConversationWorkspaceAccess } from "../src/conversation/workspace-
 import type { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import type { MessageInfo } from "../src/messages"
 import { ConversationStore } from "../src/state"
-import { accountVault, workspaceID } from "../src/vault"
+import { accountVault, agentVaultWorkspace } from "../src/vault"
+import { conversationKey, type AgentRef } from "../src/tenancy"
 import { workspaceCredentialOwner, workspaceCredentialStub } from "../src/workspace-credential-vault"
 import { runAlarmToRest } from "./helpers/alarms"
 import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 
 const WORKSPACE = "outreach-team"
 const WORKSPACE_LINK = "https://metrics.example.test/workspaces/outreach-team/projects/december"
@@ -27,6 +29,16 @@ const THREAD = "1760000000.000001"
 const USER = "UREQUESTER"
 const TEAM = "TWORKSPACE"
 const ORIGIN = "https://harness.test"
+const AGENT: AgentRef = { tenantID: "tenant-a", agentID: "agent-a" }
+const OTHER_TEAM = "TOTHER"
+const OTHER_AGENT: AgentRef = { tenantID: "other", agentID: "other" }
+const agentForTeam = (team: string) => team === OTHER_TEAM ? OTHER_AGENT : AGENT
+const conversationFor = (thread: string, agent: AgentRef = AGENT) => conversationKey(agent, `${CHANNEL}:${thread}`)
+
+beforeEach(async () => {
+  await seedTenantBinding(env, { teamID: TEAM, channelID: CHANNEL, agent: AGENT })
+  await seedTenantBinding(env, { teamID: OTHER_TEAM, channelID: CHANNEL, agent: OTHER_AGENT })
+})
 interface SlackMessage { channel: string; thread_ts?: string; user?: string; text?: string; markdown_text?: string; blocks?: Array<{ elements?: Array<{ action_id?: string; value: string }> }> }
 
 function serviceFixture(beforeCheck: (key: string) => Promise<void> = async () => {}) {
@@ -116,7 +128,7 @@ function workspaceAccess(instance: Conversation): ConversationWorkspaceAccess {
 }
 
 async function queueOriginalSlackTurn(thread = THREAD, actor: { user?: string; team?: string } = {}) {
-  const stub = env.CONVERSATION.getByName(`${CHANNEL}:${thread}`)
+  const stub = env.CONVERSATION.getByName(conversationFor(thread, agentForTeam(actor.team ?? TEAM)))
   await runInDurableObject(stub, async (_instance, runtime) => {
     await new ConversationStore(runtime.storage).patch({ phase: "running", sessionID: SESSION, runStartedAt: Date.now() })
     await runtime.storage.put("controlToken", CONTROL)
@@ -142,9 +154,9 @@ async function queueOriginalSlackTurn(thread = THREAD, actor: { user?: string; t
   return { stub, turn, prompt }
 }
 
-async function statusTool(thread = THREAD, workspace?: string, sessionID = SESSION) {
+async function statusTool(thread = THREAD, workspace?: string, sessionID = SESSION, agent: AgentRef = AGENT) {
   return workerFetch(new Request(`${ORIGIN}/api/agent/workspace-status`, {
-    method: "POST", headers: { authorization: `Bearer ${workspaceStatusToken(CONTROL)}`, "x-aboiteau-conversation": `${CHANNEL}:${thread}` },
+    method: "POST", headers: { authorization: `Bearer ${workspaceStatusToken(CONTROL)}`, "x-aboiteau-conversation": conversationFor(thread, agent) },
     body: JSON.stringify({ sessionID, workspace }),
   }))
 }
@@ -218,7 +230,7 @@ describe("workspace status from a natural Slack message", () => {
     serviceFixture()
     const thread = "1760000000.000071", user = "USTOPPED"
     const { stub, turn } = await queueOriginalSlackTurn(thread, { user })
-    const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${thread}`, { user, team: TEAM })
+    const owner = workspaceCredentialOwner(env as Env, conversationFor(thread), { user, team: TEAM })
     const vault = await workspaceCredentialStub(env as Env, owner)
     expect(await vault.rememberSlackWorkspaceCredential(owner, `metrics/${WORKSPACE}`, API_KEY, Date.now())).toBe(true)
     await runInDurableObject(stub, async (instance, runtime) => {
@@ -277,7 +289,7 @@ describe("workspace status from a natural Slack message", () => {
       await waitForConversationJobs(runtime.storage)
     })
     await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
-    const restarted = env.CONVERSATION.getByName(`${CHANNEL}:${thread}`)
+    const restarted = env.CONVERSATION.getByName(conversationFor(thread))
 
     const page = await workerFetch(new Request(`${link.origin}${link.pathname}`))
     expect(page.status).toBe(200)
@@ -357,7 +369,7 @@ describe("workspace status from a natural Slack message", () => {
     expect(service.posted[1]).toMatchObject({ channel: CHANNEL, thread_ts: thread, markdown_text: summary })
     expect(service.checks).toEqual([BAD_KEY, API_KEY, API_KEY, API_KEY])
 
-    const owner = workspaceCredentialOwner(env as Env, `${CHANNEL}:${thread}`, { user, team: TEAM })
+    const owner = workspaceCredentialOwner(env as Env, conversationFor(thread), { user, team: TEAM })
     await runInDurableObject(await workspaceCredentialStub(env as Env, owner), async (_instance, runtime) => {
       const rows = await runtime.storage.list({ prefix: '["vault:",' })
       expect([...rows.values()]).toMatchObject([{ encryptedValue: expect.any(String) }])
@@ -384,12 +396,12 @@ describe("workspace status from a natural Slack message", () => {
     await queueOriginalSlackTurn(otherUser, { user: "UOTHER" })
     await queueOriginalSlackTurn(otherTeam, { team: "TOTHER" })
     expect((await statusTool(otherUser, WORKSPACE_LINK)).status).toBe(202)
-    expect((await statusTool(otherTeam, WORKSPACE_LINK)).status).toBe(202)
+    expect((await statusTool(otherTeam, WORKSPACE_LINK, SESSION, OTHER_AGENT)).status).toBe(202)
     const otherWorkspace = "1760000000.000044"
     await queueOriginalSlackTurn(otherWorkspace)
     expect((await statusTool(otherWorkspace, "metrics/somewhere-else")).status).toBe(202)
 
-    const otherAgent = workspaceCredentialOwner(env as Env, `tenant:other:agent:other:${CHANNEL}:${nextThread}`, { user: USER, team: TEAM })
+    const otherAgent = workspaceCredentialOwner(env as Env, conversationKey(OTHER_AGENT, `${CHANNEL}:${nextThread}`), { user: USER, team: TEAM })
     const otherVault = await workspaceCredentialStub(env as Env, otherAgent)
     expect(await otherVault.readSlackWorkspaceCredential(otherAgent, `metrics/${WORKSPACE}`)).toEqual({ kind: "missing" })
 
@@ -410,11 +422,11 @@ describe("workspace status from a natural Slack message", () => {
       const row = await runtime.storage.get<{ credential: string }>(requestKey)
       const vault = accountVault(env as Env, runtime.storage)
       if (!row || !vault) throw new Error("Legacy workspace vault fixture is unavailable")
-      await vault.setSecret(`workspace-access/${workspaceID(env as Env)}`, row.credential, API_KEY)
+      await vault.setSecret(`workspace-access/${agentVaultWorkspace(AGENT)}`, row.credential, API_KEY)
       await runtime.storage.put(requestKey, { ...row, outcome: "verified" })
       await new ConversationStore(runtime.storage).transitionTurn(turn, { state: "completed" })
     })
-    const url = `${ORIGIN}/api/conversations/${encodeURIComponent(`${CHANNEL}:${thread}`)}/workspace-access/migrate`
+    const url = `${ORIGIN}/api/conversations/${encodeURIComponent(conversationFor(thread))}/workspace-access/migrate`
     expect((await workerFetch(new Request(url, { method: "POST" }))).status).toBe(401)
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await workerFetch(new Request(url, { method: "POST", headers: { authorization: "Bearer test-token" } }))

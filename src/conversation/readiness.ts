@@ -54,7 +54,7 @@ type RuntimeContainer = NonNullable<DurableObjectState["container"]>
 type OpenCodeClient = ReturnType<typeof makeClient>
 type ReadinessEnv = Partial<Pick<Env, "SETTINGS">> & Pick<Env,
   "PROVIDER_CHANNEL_MODES" | "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
-  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY" | "TENANCY_MODE">
+  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY">
 
 export interface ConversationReadinessOptions {
   storage: DurableObjectStorage

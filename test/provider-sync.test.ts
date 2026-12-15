@@ -64,7 +64,7 @@ function installTransport(instance: unknown, transport: (port: number) => { fetc
 }
 
 async function setConnectedAt(value: number): Promise<void> {
-  await env.SETTINGS.getByName("global").fetch("https://settings/onboarding", {
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/onboarding", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ opencodeConnectedAt: value }),

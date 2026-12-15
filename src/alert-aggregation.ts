@@ -11,12 +11,11 @@
 import {
   enumerateAgents,
   selectAgents,
-  tenancyMode,
   type AgentRef,
   type AgentSelection,
   type TenancyDatabase,
 } from "./tenancy"
-import { agentSettingsName, conversationSettings, type SettingsEnv, type SettingsHandle } from "./vault"
+import { agentSettingsName, type SettingsEnv, type SettingsHandle } from "./vault"
 
 /** Above this many agents the fan-out refuses to run instead of truncating. */
 export const ALERT_SOURCE_LIMIT = 100
@@ -28,7 +27,6 @@ const LEGACY_SETTINGS_NAME = "global"
 
 export interface AlertSourceEnv extends SettingsEnv {
   TENANCY?: TenancyDatabase
-  TENANCY_MODE?: string
 }
 
 export interface AlertAggregationDeps {
@@ -154,32 +152,6 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item:
   return results
 }
 
-/** Pre-tenant source: the global DO, read exactly as the single-tenant cron did. */
-async function collectLegacy(env: AlertSourceEnv): Promise<AlertSources> {
-  const handle = conversationSettings(env, undefined)
-  const [metricsRes, usageRes, settingsRes] = await Promise.all([
-    handle.fetch("https://settings/metrics"),
-    handle.fetch("https://settings/usage/today"),
-    handle.fetch("https://settings/get"),
-  ])
-  // Same tolerance as checkAlerts before aggregation: an unreadable global
-  // response reads as zero rather than turning the whole cron into an error.
-  const [metricsBody, usageBody, settingsBody] = await Promise.all([
-    metricsRes.json<{ metrics?: Record<string, number> }>().catch(() => ({ metrics: {} })),
-    usageRes.json<{ costUSD?: number }>().catch(() => ({ costUSD: 0 })),
-    settingsRes.json<{ dailyBudgetUSD?: number }>().catch(() => ({ dailyBudgetUSD: 0 })),
-  ])
-  return {
-    metrics: metricsBody.metrics ?? {},
-    spendUSD: usageBody.costUSD ?? 0,
-    budgetUSD: settingsBody.dailyBudgetUSD ?? 0,
-    sources: [LEGACY_SETTINGS_NAME],
-    failures: [],
-    rejectedAgents: 0,
-    residual: [],
-  }
-}
-
 /** Strict source set: every registered agent, never the global DO. */
 async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): Promise<AlertSources> {
   const enumerated = await (deps.listAgents ?? enumerateAgents)(env)
@@ -227,6 +199,5 @@ export async function collectAlertSources(
   env: AlertSourceEnv,
   deps: AlertAggregationDeps = {},
 ): Promise<AlertSources> {
-  const mode = tenancyMode(env)
-  return mode === "legacy" ? collectLegacy(env) : collectAgents(env, deps)
+  return collectAgents(env, deps)
 }

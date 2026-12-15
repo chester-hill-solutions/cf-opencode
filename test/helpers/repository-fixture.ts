@@ -79,7 +79,7 @@ export async function repositoryFixture({ tenantID, agentID }: AgentRef) {
   const labels: Record<string, string> = {}
   const container = { running: false, inspect: async () => ({ image, labels }), interceptOutboundHttp: vi.fn(async () => {}) }
   const host: RepositoryHost = {
-    env: { ...env, TENANCY: env.TENANCY, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
+    env: { ...env, TENANCY: env.TENANCY, WORKSPACE_PINNED_STARTS: "true",
       PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
     storage, container, current: async () => current,
   }

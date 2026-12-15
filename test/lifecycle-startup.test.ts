@@ -4,7 +4,7 @@ import type { Conversation } from "../src/conversation"
 import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const stub = (key: string) => env.CONVERSATION.getByName(`C1:${key}`)
 const domainWakeIDs = ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake"]
 

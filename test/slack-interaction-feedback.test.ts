@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
+import { conversationKey } from "../src/tenancy"
+import { fakeTenancy } from "./helpers/tenancy-fixtures"
 
 const secret = "interaction-feedback-synthetic"
+const AGENT = { tenantID: "tenant-a", agentID: "agent-a" }
 type SlackCall = { method: string; body: Record<string, unknown> }
 
 async function setup(actionID: string, options: {
@@ -21,6 +24,8 @@ async function setup(actionID: string, options: {
   })
   const env = {
     SLACK_SIGNING_SECRET: secret, SLACK_BOT_TOKEN: "synthetic-bot-token",
+    TENANCY: fakeTenancy({ tenant_id: AGENT.tenantID, agent_id: AGENT.agentID }),
+    SETTINGS: { getByName: () => ({ fetch: async () => Response.json({ policy: null }) }) },
     CONVERSATION: { getByName: () => ({ fetch: async (_input: string, init?: RequestInit) => {
       dispatches.push(JSON.parse(String(init?.body)))
       return options.result?.() ?? Response.json({ ok: true })
@@ -28,14 +33,14 @@ async function setup(actionID: string, options: {
   } as unknown as Env
   const form = actionID.startsWith("form_")
   const payload = {
-    type: "block_actions", user: { id: "U1" }, channel: { id: "C1" },
+    type: "block_actions", team: { id: "T1" }, user: { id: "U1" }, channel: { id: "C1" },
     container: { type: "message", channel_id: "C1", message_ts: "12.345" },
     message: { ts: "12.345", text: "Choose how to proceed", blocks: [
       { type: "section", text: { type: "mrkdwn", text: "Choose how to proceed" } },
       { type: "actions", elements: [{ type: "button", action_id: actionID }] },
     ] },
     actions: [{ action_id: actionID, text: { type: "plain_text", text: "Fast" }, value: JSON.stringify({
-      key: "C1:10.0", requestID: form ? "form1" : "perm1", channel: "C1",
+      key: conversationKey(AGENT, "C1:10.0"), requestID: form ? "form1" : "perm1", channel: "C1",
       ...(form ? { sessionID: "ses1", field: "choice", value: options.value ?? "fast" } : {}),
     }) }],
   }
