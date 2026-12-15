@@ -55,16 +55,22 @@ function validatedAgentRequest(scope: Scope, rawAgentID: string | null): string 
 }
 
 async function resolveAgentForScope(env: Env, scope: Scope, rawAgentID: string | null): Promise<AgentRef | Response> {
-  if (!env.TENANCY) return Response.json({ error: "tenancy database is not configured" }, { status: 503 })
+  if (!env.TENANCY) {
+    return Response.json({ error: "tenancy database is not configured", code: "tenancy_unavailable" }, { status: 503 })
+  }
   const requested = validatedAgentRequest(scope, rawAgentID)
   if (requested instanceof Response) return requested
-  const agentID = scope.kind === "tenant" ? (requested ?? await defaultAgentID(env.TENANCY, scope.tenantID)) : scope.agentID
-  if (!agentID) return Response.json({ error: "not found", code: "key_not_found" }, { status: 404 })
-  const agent = { tenantID: scope.tenantID, agentID }
-  if (!validTenantID(agentID) || !await agentBelongsToTenant(env.TENANCY, agent)) {
-    return Response.json({ error: "conversation is outside this key's scope", code: "conversation_scope_denied" }, { status: 403 })
+  try {
+    const agentID = scope.kind === "tenant" ? (requested ?? await defaultAgentID(env.TENANCY, scope.tenantID)) : scope.agentID
+    if (!agentID) return Response.json({ error: "not found", code: "key_not_found" }, { status: 404 })
+    const agent = { tenantID: scope.tenantID, agentID }
+    if (!validTenantID(agentID) || !await agentBelongsToTenant(env.TENANCY, agent)) {
+      return Response.json({ error: "conversation is outside this key's scope", code: "conversation_scope_denied" }, { status: 403 })
+    }
+    return agent
+  } catch {
+    return Response.json({ error: "tenancy database is unavailable", code: "tenancy_unavailable" }, { status: 503 })
   }
-  return agent
 }
 
 async function scopedKeyUsage(env: Env, url: URL, actor: ApiKeyActor): Promise<Response> {

@@ -79,10 +79,18 @@ export class ConversationCheckpoints {
     return `workspaces/${this.options.conversationID}/`
   }
 
+  private assertOwnedKey(key: string): void {
+    if (!key.startsWith(this.prefix())) {
+      throw new Error("checkpoint object does not belong to this conversation")
+    }
+  }
+
   async latest(): Promise<RestorableCheckpoint | null> {
     const state = await this.options.store.get()
     const manifest = state.checkpointManifest
     if (manifest?.workspace) {
+      this.assertOwnedKey(manifest.workspace.key)
+      if (manifest.state) this.assertOwnedKey(manifest.state.key)
       const workspace = await this.options.bucket.get(manifest.workspace.key)
       if (!workspace) {
         this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "workspace_archive_missing" })
@@ -96,6 +104,7 @@ export class ConversationCheckpoints {
       return { workspace, state: stateObject, split: true }
     }
     if (state.checkpointKey) {
+      this.assertOwnedKey(state.checkpointKey)
       const recorded = await this.options.bucket.get(state.checkpointKey)
       if (!recorded) throw new Error(`recorded checkpoint is missing: ${state.checkpointKey}`)
       return { workspace: recorded, state: null, split: false }
