@@ -14,7 +14,7 @@ R1-8, deployed lifecycle R1-3 and production readiness are separate).
   unauthenticated `POST /prepare` 401) → prepare `ok:true, stage:prepared` →
   verify `ok:true, stage:verified, qualificationPassed:true` → cleanup →
   receipt uploaded.
-- Image: `registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-metadata-candidate@sha256:4fe5c456f39903be5cbbb5027a5d00f1961ac37fb63c7e6a3493c09af2903f24`
+- Image: `registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-metadata-candidate@sha256:4fe5c456f39903be5cbba5027a5d00f1961ac37fb63c7e6a3493c09af2903f24`
   (derived by `scripts/provider-egress-qualification/fixture-identity`; frozen
   metadata candidate).
 - Profile: `custom-1cpu-2gib`, `enableInternet:false`, fixed host
