@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
+import { lstatSync, mkdirSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { ownedDirectory, parseImportScope, parseManagedImportScope, parseManagedStowConfig, privateJSON, privateText, stowReadiness } from "./importer-scope"
 import { provisionImportScope, provisionManagedImportScope } from "./provision-import-scope"
@@ -9,9 +9,11 @@ import { managedWorkspaceRoute } from "./managed-workspace-routes"
 import { MAX_WORKSPACE_REQUEST_BYTES } from "../src/workspace-file-limits"
 import { createWorkspaceRepositoryImportHandler } from "../workspace-repository-import-service"
 import { stowWorkspaceObjectAPI } from "../workspace-repository-import-stow"
-import { createGitProxyGrant, proxyGitRequest, type GitProxyScope } from "../src/git-egress"
-import { configureGitProxyBase } from "../src/git-clone-env"
+import { createGitProxyGrant } from "../src/git-egress"
+import { localGitProxy } from "./portable-git-proxy"
 import type { WorkspaceReadiness } from "../stow-workspace"
+
+export { localGitProxy }
 
 function settings(directory: string, port: number) {
   const root = realpathSync(directory)
@@ -49,38 +51,6 @@ function ownScope({ root, scope, managed }: Settings) {
   } catch (error) { db.close(); throw error }
 }
 
-
-/** Loopback proxy that accepts only a host-issued gpx_ grant and injects the
- * operator credential at the boundary. Credentials are read once and scrubbed. */
-export function localGitProxy(root: string) {
-  const credential = (() => {
-    const value = process.env.ABOITEAU_GIT_CREDENTIAL
-    delete process.env.ABOITEAU_GIT_CREDENTIAL
-    if (value) return value
-    const path = process.env.ABOITEAU_GIT_CREDENTIAL_FILE
-    delete process.env.ABOITEAU_GIT_CREDENTIAL_FILE
-    if (!path) return undefined
-    const real = realpathSync(path), scopeRoot = realpathSync(root)
-    if (real === scopeRoot || real.startsWith(scopeRoot + "/")) throw new Error("Git credential file must live outside the checkout")
-    const stat = lstatSync(real)
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("Git credential file must be a private file")
-    return readFileSync(real, "utf8").trim()
-  })()
-  if (!credential) throw new Error("Private workspace import requires ABOITEAU_GIT_CREDENTIAL or _FILE")
-  let scope: GitProxyScope | undefined
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0, idleTimeout: 120,
-    fetch(request) {
-      if (!scope) return new Response(null, { status: 503 })
-      const url = new URL(request.url)
-      const rewritten = new Request("http://git.aboiteau" + url.pathname + url.search, request)
-      return proxyGitRequest(rewritten, scope, { credential: async () => credential, fetch })
-    },
-  })
-  const base = configureGitProxyBase(`http://127.0.0.1:${server.port}`)
-  delete process.env.GIT_PROXY_BASE_URL
-  return { base, use: (next: GitProxyScope) => { scope = next }, async close() { scope = undefined; await server.stop(true); configureGitProxyBase(undefined) } }
-}
 
 function listen(input: Settings, ready: () => WorkspaceReadiness) {
   const { root, scope, peerToken, port } = input
