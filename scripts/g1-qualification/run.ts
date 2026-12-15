@@ -1,0 +1,183 @@
+import { resolve } from "node:path"
+import { runR13 } from "./r1-3"
+import { runR18 } from "./r1-8"
+import { runR19 } from "./r1-9"
+import type { HttpClient } from "./http"
+import { HttpClient as Client } from "./http"
+import { readAppliedMigrations, type D1BoundStatementLike, type D1Like, type D1StatementLike } from "./d1"
+import { preflightErrorCode, loadRepoCandidate, readRequiredEnvironment, runPreflight, type PreflightSnapshot } from "./preflight"
+import { renderReceiptMarkdown, serializeReceipt, type CleanupReceipt, type QualificationReceipt } from "./receipt"
+import { seedCoreFixture, type CoreFixture } from "./seed"
+import type { SuiteContext, SuiteOutput } from "./runner"
+
+export const CONFIGURED_SUITES = {
+  "r1-9": { status: "implemented", receiptSuite: "r1-9-core" },
+  "r1-8": { status: "implemented", receiptSuite: "r1-8-quota" },
+  "r1-3": { status: "implemented", receiptSuite: "r1-3-lifecycle" },
+  "g1-c": {
+    status: "follow-up",
+    reason: "Requires approved provider fixture, browser Work checks, neutral client and Slack E27 workspace.",
+  },
+  "r1-7": {
+    status: "follow-up",
+    reason: "Reuse/extend scripts/provider-egress-qualification and its allowlist rules; do not duplicate its probe contract.",
+  },
+  browser: { status: "follow-up", reason: "E20/E26 Playwright Work checks require approved browser fixture." },
+  slack: { status: "follow-up", reason: "E27 requires private staging Slack workspace and app credentials." },
+} as const
+
+export async function runCoreSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
+  const r19 = await runR19(ctx)
+  const r18 = await runR18(ctx)
+  const r13 = await runR13(ctx)
+  return [r19, r18, r13]
+}
+
+export function buildReceipt(input: {
+  suite: string
+  runID: string
+  snapshot: PreflightSnapshot
+  output: SuiteOutput
+  cleanup: CleanupReceipt
+  generatedAt?: string
+}): QualificationReceipt {
+  return {
+    schema: "g1-qualification/v1",
+    suite: input.suite,
+    runID: input.runID,
+    generatedAt: input.generatedAt ?? new Date().toISOString(),
+    candidate: input.snapshot.candidate,
+    environment: input.snapshot.environment,
+    checks: input.output.checks,
+    limitations: input.output.limitations,
+    residuals: input.output.residuals,
+    cleanup: input.cleanup,
+  }
+}
+
+/** Offline default receipt cleanup block for suite-only unit construction. */
+export const CLEANUP_PENDING: CleanupReceipt = {
+  attempted: false,
+  confirmed: false,
+  workerAbsent: false,
+  containerAppsAbsent: false,
+  d1Absent: false,
+  r2Absent: false,
+}
+
+class CfCliD1Statement implements D1StatementLike {
+  constructor(private readonly db: CfCliD1, private readonly sql: string) {}
+
+  bind(...values: unknown[]): D1BoundStatementLike {
+    return {
+      first: async <T>() => {
+        const rows = await this.db.query(this.sql, values)
+        return (rows[0] as T | undefined) ?? null
+      },
+      all: async <T>() => ({ results: await this.db.query(this.sql, values) as T[] }),
+      run: async () => {
+        await this.db.query(this.sql, values)
+        return { meta: { changes: 1 } }
+      },
+    }
+  }
+}
+
+/** Narrow deployed D1 adapter through the supported cf CLI; tests inject their own D1 fake. */
+export class CfCliD1 implements D1Like {
+  constructor(readonly databaseID: string) {}
+
+  prepare(sql: string): D1StatementLike {
+    return new CfCliD1Statement(this, sql)
+  }
+
+  async query(sql: string, params: readonly unknown[]): Promise<unknown[]> {
+    const args = ["d1", "query", this.databaseID, "--sql", sql]
+    if (params.length > 0) args.push("--params", JSON.stringify(params))
+    const child = Bun.spawn(["cf", ...args], { stdout: "pipe", stderr: "pipe" })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    if (code !== 0) throw new Error(stderr.trim().slice(0, 120) || "cf_d1_query_failed")
+    const parsed = JSON.parse(stdout) as unknown
+    return extractD1Rows(parsed)
+  }
+}
+
+function extractD1Rows(value: unknown): unknown[] {
+  if (Array.isArray(value)) {
+    if (value.every(item => typeof item === "object" && item !== null && "success" in item)) {
+      return value.flatMap(item => extractD1Rows((item as { results?: unknown }).results))
+    }
+    return value
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as { results?: unknown; result?: unknown }
+    if (Array.isArray(record.results)) return record.results
+    if (record.result !== undefined) return extractD1Rows(record.result)
+  }
+  return []
+}
+
+async function main(): Promise<void> {
+  const root = resolve(import.meta.dir, "../..")
+  const repo = await loadRepoCandidate(root)
+  const env = readRequiredEnvironment(process.env)
+  const db = new CfCliD1(env.target.d1DatabaseID)
+  const appliedMigrations = await readAppliedMigrations(db)
+  const secretNames = (process.env.G1_WORKER_SECRET_NAMES ?? "OPERATOR_TOKEN,VAULT_MASTER_KEY,BETTER_AUTH_SECRET")
+    .split(",").map((value: string) => value.trim()).filter(Boolean)
+  const workerVars = process.env.G1_WORKER_VARS_JSON
+    ? JSON.parse(process.env.G1_WORKER_VARS_JSON) as Record<string, string>
+    : { TENANCY_MODE: env.tenancyMode, APP_ORIGIN: new URL(env.target.url).origin, EMAIL_FROM: "g1q@staging.invalid" }
+  const snapshot = runPreflight({
+    target: env.target,
+    approvals: env.approvals,
+    tenancyMode: env.tenancyMode,
+    imageProfile: env.imageProfile,
+    candidate: {
+      commit: repo.commit,
+      expectedCommit: env.candidateCommit,
+      images: repo.images,
+      profile: env.imageProfile,
+      migrationsPresent: repo.migrations,
+      sourceTexts: repo.sourceTexts,
+    },
+    appliedMigrations,
+    workerConfig: { vars: workerVars, secretNames, stagingOrigin: new URL(env.target.url).origin },
+    guard: {
+      production: repo.production,
+      sharedAccountApproved: process.env.G1_APPROVAL_SHARED_ACCOUNT === "approved",
+    },
+  })
+  const client: HttpClient = new Client({ baseUrl: env.target.url })
+  const fixture: CoreFixture = await seedCoreFixture({
+    client, operatorToken: env.operatorToken, db, runID: env.target.runID,
+  })
+  const ctx: SuiteContext = {
+    client, operatorToken: env.operatorToken, fixture, db, runID: env.target.runID,
+  }
+  const outputs = await runCoreSuites(ctx)
+  const dir = process.env.G1_RECEIPT_DIR || resolve(root, ".wrangler/g1-receipts")
+  const scan = { secrets: [env.operatorToken, ...fixture.secretScan.secrets], markers: fixture.secretScan.markers }
+  for (const output of outputs) {
+    const receipt = buildReceipt({
+      suite: output.suite, runID: env.target.runID, snapshot, output, cleanup: CLEANUP_PENDING,
+    })
+    const json = serializeReceipt(receipt, scan)
+    await Bun.write(resolve(dir, `g1-${output.suite}-deployed.json`), json)
+    await Bun.write(resolve(dir, `g1-${output.suite}-deployed.md`), renderReceiptMarkdown(receipt, scan))
+  }
+  console.log(JSON.stringify({ ok: true, runID: env.target.runID, suites: outputs.map(o => o.suite), receiptDir: dir }))
+}
+
+if (import.meta.main) {
+  try {
+    await main()
+  } catch (error) {
+    console.error(JSON.stringify({ ok: false, error: { code: preflightErrorCode(error) } }))
+    process.exitCode = 1
+  }
+}
