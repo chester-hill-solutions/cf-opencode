@@ -108,7 +108,14 @@ jobs:
           printf '{"API_TOKEN":"%s","PROVIDER_PROXY_API_KEY":"%s"}\n' "$API_TOKEN" "$UPSTREAM_SECRET" > scripts/provider-egress-qualification/.native-secrets.json
           OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
             printf '%s\n' "$OUT"
-            exit 1
+            if ! printf '%s\n' "$OUT" | grep -Fq 'application settings were not fully applied'; then
+              exit 1
+            fi
+            echo "container application settings were not fully applied; retrying the same cf deploy once" >&2
+            OUT=$(cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1) || {
+              printf '%s\n' "$OUT"
+              exit 1
+            }
           }
           printf '%s\n' "$OUT"
           URL=$(printf '%s\n' "$OUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | tail -1)
@@ -172,7 +179,16 @@ jobs:
         if: ${{ always() && !(inputs.keep_on_failure && failure()) }}
         run: |
           set +e
-          curl --silent --show-error --max-time 60 -X POST "${{ steps.deploy.outputs.url }}/cleanup" \
-            -H "authorization: Bearer $API_TOKEN" --data '' >/dev/null
-          cf workers delete "${{ steps.deploy.outputs.name }}" --force || true
+          URL="${{ steps.deploy.outputs.url }}"
+          NAME="${{ steps.deploy.outputs.name }}"
+          if [ -z "$NAME" ]; then
+            NAME=$(bun -e 'import { PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME } from "./scripts/provider-egress-qualification/fixture-identity"; console.log(PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME)')
+          fi
+          if [ -n "$URL" ] && [ -n "${API_TOKEN:-}" ]; then
+            curl --silent --show-error --max-time 60 -X POST "$URL/cleanup" \
+              -H "authorization: Bearer $API_TOKEN" --data '' >/dev/null
+          fi
+          if [ -n "$NAME" ]; then
+            cf workers delete "$NAME" --force || true
+          fi
           rm -f scripts/provider-egress-qualification/.native-secrets.json

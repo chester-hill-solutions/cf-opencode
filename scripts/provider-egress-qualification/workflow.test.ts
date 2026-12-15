@@ -19,7 +19,32 @@ describe("native outbound proof workflow", () => {
     expect(workflow.match(/--data ''/g)?.length).toBe(2)
   })
 
-  test("force-deletes the disposable worker during cleanup", () => {
-    expect(workflow).toContain('cf workers delete "${{ steps.deploy.outputs.name }}" --force || true')
+  test("retries deploy once only for the incomplete container application settings condition", () => {
+    const deployAt = workflow.indexOf("- name: Deploy disposable fixture")
+    const waitAt = workflow.indexOf("- name: Wait for disposable worker route")
+    expect(deployAt).toBeGreaterThan(-1)
+    expect(waitAt).toBeGreaterThan(deployAt)
+    const deployStep = workflow.slice(deployAt, waitAt)
+    const command = "cd scripts/provider-egress-qualification && cf deploy --secrets-file .native-secrets.json 2>&1"
+    const firstDeployAt = deployStep.indexOf(command)
+    const conditionAt = deployStep.indexOf("application settings were not fully applied")
+    const retryDeployAt = deployStep.indexOf(command, firstDeployAt + command.length)
+    expect(firstDeployAt).toBeGreaterThan(-1)
+    expect(conditionAt).toBeGreaterThan(firstDeployAt)
+    expect(retryDeployAt).toBeGreaterThan(conditionAt)
+    expect(deployStep.indexOf(command, retryDeployAt + command.length)).toBe(-1)
+    expect(deployStep).toContain("if ! printf '%s\\n' \"$OUT\" | grep -Fq 'application settings were not fully applied'; then")
+    expect(deployStep).toContain("exit 1")
+  })
+
+  test("force-deletes the disposable worker during cleanup on all paths", () => {
+    const deployAt = workflow.indexOf("- name: Deploy disposable fixture")
+    const cleanupAt = workflow.indexOf("- name: Delete disposable fixture")
+    expect(cleanupAt).toBeGreaterThan(deployAt)
+    const cleanup = workflow.slice(cleanupAt)
+    expect(cleanup).toContain("if: ${{ always() && !(inputs.keep_on_failure && failure()) }}")
+    expect(cleanup).toContain("PROVIDER_EGRESS_QUALIFICATION_WORKER_NAME")
+    expect(cleanup).toContain('cf workers delete "$NAME" --force || true')
+    expect(workflow).not.toContain("continue-on-error: true")
   })
 })
