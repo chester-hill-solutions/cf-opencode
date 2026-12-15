@@ -273,6 +273,9 @@ Stop and escalate to a decision brief when:
 ## What this does not do
 
 - It does not migrate conversation DO state or R2 checkpoint prefixes.
+  Existing R2 objects are inventoried for quota storage ownership separately by
+  the R1-8c tool in the [tenant quotas runbook](tenancy-quota.md); that tool
+  only attributes known objects and never deletes or renames R2 objects.
 - It does not enable or configure quota policies; drain active leases before
   the R1-8 lease-authority cutover and follow the
   [tenant quotas runbook](tenancy-quota.md). Per-tenant API keys are issued with
