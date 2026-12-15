@@ -272,9 +272,8 @@ function queuedBlockedPass(blocked: ReturnType<typeof blockedFromTurn>, listBloc
   return turnOk && listOk
 }
 
-async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservation> {
-  const { fixture, db, client } = ctx
-  const seams = resolveSeams(ctx)
+async function prepareSaturatedQueue(ctx: SuiteContext): Promise<void> {
+  const { fixture, db } = ctx
   await resetQuotaSeed(db)
   await applyQuotaPolicies(db, {
     account: { maxContainers: 4 },
@@ -283,12 +282,22 @@ async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservat
   await insertStagingLease(db, {
     leaseID: `${ctx.runID}-queue-blocker`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
   })
+}
+
+function queuedAccepted(queued: HttpResult, turnID: string | undefined): turnID is string {
+  return queued.status === 202 && asRecord(queued.json)?.queued === true && turnID !== undefined
+}
+
+async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservation> {
+  const { fixture, client } = ctx
+  const seams = resolveSeams(ctx)
+  await prepareSaturatedQueue(ctx)
   const conv = fixture.conversations.a1
   const queued = await client.post(conversationPath(fixture, conv, "messages"), {
     text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-q-block`, model: QUEUED_MODEL,
   }, { token: fixture.keys.tenantA.token })
   const queuedTurnID = turnIDFrom(queued)
-  if (queued.status !== 202 || asRecord(queued.json)?.queued !== true || !queuedTurnID) {
+  if (!queuedAccepted(queued, queuedTurnID)) {
     return {
       pass: false,
       observed: { status: queued.status, code: queued.code ?? "queue_not_accepted", acceptedStatus: 202 },
@@ -300,7 +309,8 @@ async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservat
     const blocked = blockedFromTurn(status.json)
     return { done: blocked.state === "blocked" && blocked.code === "quota_exceeded", value: { status, blocked } }
   })
-  if (!poll.done || !poll.value) {
+  const blockedValue = poll.value
+  if (!poll.done || blockedValue === undefined) {
     return {
       pass: false,
       observed: { status: queued.status, queuedStatus: 202, blockedVisible: false, persisted: false },
@@ -311,11 +321,11 @@ async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservat
     token: fixture.keys.tenantA.token,
   })
   const listBlocked = blockedFromList(list.json, queuedTurnID)
-  const blocked = poll.value.blocked
+  const blocked = blockedValue.blocked
   return {
     pass: queuedBlockedPass(blocked, listBlocked, list),
     observed: {
-      status: poll.value.status.status, queuedStatus: 202, blockedCode: blocked.code ?? "",
+      status: blockedValue.status.status, queuedStatus: 202, blockedCode: blocked.code ?? "",
       blockedLimit: blocked.limit ?? "", blockedScope: blocked.scope ?? "", blockedState: blocked.state ?? "",
       blockedVisible: listBlocked.state === "blocked", persisted: listBlocked.state === "blocked",
       queueDepth: numberField(asRecord(list.json), "queueDepth") ?? -1,
