@@ -149,6 +149,7 @@ export function MessageScroller<T>({
     if (atBottom(element)) scrollToLatest()
   }
 
+  // Removing Jump clamps scrollTop. Record the new end before the next resize.
   useLayoutEffect(() => {
     const element = viewport.current
     const body = content.current
@@ -166,7 +167,7 @@ export function MessageScroller<T>({
     // Individual rows can resize in opposite directions without changing the total.
     for (const row of body.children) observer.observe(row)
     return () => observer.disconnect()
-  }, [items, getKey, initialMessageId])
+  }, [items, getKey, initialMessageId, following])
 
   function rememberPosition(beforePrepend = false) {
     const element = viewport.current
