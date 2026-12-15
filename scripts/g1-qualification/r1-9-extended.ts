@@ -1,6 +1,6 @@
 import {
-  CheckRecorder, all, any, asRecord, at, booleanField, conversationPath, firstRecord, or, responseLeaks, stringField,
-  type SuiteContext, type SuiteOutput,
+  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, asRecord, at, booleanField, conversationPath, firstRecord, mcpPayload,
+  or, responseLeaks, stringField, type SuiteContext, type SuiteOutput,
 } from "./runner"
 import { applyQuotaPolicies, mintKey, resetQuotaSeed, revokeKey } from "./seed"
 import type { HttpResult } from "./http"
@@ -29,7 +29,7 @@ function browserHeaders(input: { cookie: string; csrfToken: string; sessionID: s
 }
 
 function mcpResult(result: HttpResult): { isError?: boolean; structuredContent?: Record<string, unknown> } {
-  const rpc = asRecord(at(result.json, "result"))
+  const rpc = asRecord(at(mcpPayload(result), "result"))
   return { isError: booleanField(rpc, "isError"), structuredContent: asRecord(at(rpc, "structuredContent")) }
 }
 
@@ -288,8 +288,8 @@ async function mcpChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<vo
     tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 2 }, { tenantID: fixture.tenants.b.id, maxContainers: 2 }],
   })
   await recorder.record("r1-9.mcp.principal_isolation", "MCP auth/scope/capability isolation and no credential leak", async () => {
-    const absent = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, {})
-    const operator = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: ctx.operatorToken })
+    const absent = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { headers: MCP_ACCEPT_HEADERS })
+    const operator = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: ctx.operatorToken, headers: MCP_ACCEPT_HEADERS })
     const started = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
       text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-mcp-own`,
     }, { token: fixture.keys.tenantA.token })
@@ -298,7 +298,7 @@ async function mcpChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<vo
     const rpcCall = (token: string, conversation: string, turn: string) => client.post("/mcp", {
       jsonrpc: "2.0", id: 2, method: "tools/call",
       params: { name: "status", arguments: { conversation, turn } },
-    }, { token })
+    }, { token, headers: MCP_ACCEPT_HEADERS })
     const own = await rpcCall(fixture.keys.tenantA.token, fixture.conversations.a1, turnID)
     const cross = await rpcCall(fixture.keys.tenantA.token, fixture.conversations.b1, "turn_1")
     const ownResult = mcpResult(own)
@@ -320,7 +320,7 @@ async function mcpChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<vo
     const submitDenied = await client.post("/mcp", {
       jsonrpc: "2.0", id: 3, method: "tools/call",
       params: { name: "submit", arguments: { conversation: fixture.conversations.a1, text: fixture.markers.a1 } },
-    }, { token: scopedKey.token })
+    }, { token: scopedKey.token, headers: MCP_ACCEPT_HEADERS })
     const capabilityDenied = all(mcpResult(submitDenied).isError === true, bodyText(submitDenied).includes("insufficient_capability"))
     const secretAbsent = all(!responseLeaks(cross.json, ctx), !bodyText(own).includes(fixture.keys.tenantA.token))
     const isolation = all(ownOk, foreignDenied, capabilityDenied, secretAbsent)

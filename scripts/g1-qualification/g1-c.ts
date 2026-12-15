@@ -1,7 +1,7 @@
 import { resolve } from "node:path"
 import {
-  CheckRecorder, all, any, arrayCount, asRecord, at, booleanField, hasText, or, responseLeaks, stringField,
-  type SuiteContext, type SuiteOutput,
+  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, arrayCount, asRecord, at, booleanField, hasText, mcpPayload, or,
+  responseLeaks, stringField, type SuiteContext, type SuiteOutput,
 } from "./runner"
 import { createNeutralClient } from "./neutral-client"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
@@ -47,8 +47,8 @@ async function runCli(args: string[], env: { url: string; token: string }): Prom
 async function mcpCall(ctx: SuiteContext, token: string, name: string, args: Record<string, unknown>) {
   const response = await ctx.client.post("/mcp", {
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-  }, { token })
-  const rpc = asRecord(at(response.json, "result"))
+  }, { token, headers: MCP_ACCEPT_HEADERS })
+  const rpc = asRecord(at(mcpPayload(response), "result"))
   return {
     status: response.status,
     isError: booleanField(rpc, "isError") === true,
@@ -322,7 +322,12 @@ async function manualPhaseCheck(ctx: SuiteContext, recorder: CheckRecorder): Pro
 
 async function prepareG1CQuota(ctx: SuiteContext): Promise<void> {
   await resetQuotaSeed(ctx.db)
-  await applyQuotaPolicies(ctx.db, baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents))
+  const policy = baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents)
+  await applyQuotaPolicies(ctx.db, {
+    ...policy,
+    tenants: policy.tenants?.map(tenant => ({ ...tenant, maxContainers: 4 })),
+    agents: policy.agents?.map(agent => ({ ...agent, maxContainers: 4 })),
+  })
 }
 
 export async function runG1C(ctx: SuiteContext): Promise<SuiteOutput> {

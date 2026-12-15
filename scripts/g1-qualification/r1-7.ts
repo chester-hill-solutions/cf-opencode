@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto"
 import {
-  CheckRecorder, all, any, asRecord, at, booleanField, choose, responseLeaks,
+  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, asRecord, at, booleanField, choose, mcpPayload, responseLeaks,
   type SuiteContext, type SuiteOutput,
 } from "./runner"
 import {
@@ -26,8 +26,8 @@ function bodyText(result: { text?: string; json?: unknown }): string {
 }
 
 function mcpBody(result: HttpResult): { isError?: boolean; contentText: string } {
-  const rpc = asRecord(at(result.json, "result"))
-  return { isError: booleanField(rpc, "isError"), contentText: JSON.stringify(rpc) }
+  const rpc = asRecord(at(mcpPayload(result), "result"))
+  return { isError: booleanField(rpc, "isError"), contentText: JSON.stringify(rpc) ?? "" }
 }
 
 function imagePass(probe: Awaited<ReturnType<NonNullable<SuiteContext["egress"]>["imageIdentity"]>>, candidate: NonNullable<SuiteContext["candidate"]>): boolean {
@@ -242,25 +242,25 @@ async function browserCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise
 async function toolsCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   await recorder.record("r1-7.mcp.agent_tools_auth", "MCP and agent-tool auth/scope boundaries reject wrong credentials", async () => {
-    const absentMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, {})
-    const operatorMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: ctx.operatorToken })
+    const absentMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { headers: MCP_ACCEPT_HEADERS })
+    const operatorMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: ctx.operatorToken, headers: MCP_ACCEPT_HEADERS })
     const revocable = await mintKey(client, ctx.operatorToken, {
       tenantID: fixture.tenants.a.id, name: "g1q r1-7 revocable", scope: { kind: "agent", agentID: fixture.agents.a1.agentID },
       capabilities: ["conversations:read"],
     })
     await revokeKey(client, ctx.operatorToken, { tenantID: revocable.tenantID, keyID: revocable.keyID })
-    const revokedMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: revocable.token })
-    const ownMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: fixture.keys.tenantA.token })
+    const revokedMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: revocable.token, headers: MCP_ACCEPT_HEADERS })
+    const ownMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: fixture.keys.tenantA.token, headers: MCP_ACCEPT_HEADERS })
     const foreignMcp = await client.post("/mcp", {
       jsonrpc: "2.0", id: 2, method: "tools/call",
       params: { name: "status", arguments: { conversation: fixture.conversations.b1, turn: "turn_1" } },
-    }, { token: fixture.keys.tenantA.token })
+    }, { token: fixture.keys.tenantA.token, headers: MCP_ACCEPT_HEADERS })
     const foreign = mcpBody(foreignMcp)
-    const branchAbsent = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, {})
-    const branchOperator = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: ctx.operatorToken })
-    const branchExpired = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_EXPIRED_TOKEN })
-    const branchForeign = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_FOREIGN_TOKEN })
-    const branchValid = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_TOKEN })
+    const branchAbsent = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { headers: MCP_ACCEPT_HEADERS })
+    const branchOperator = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: ctx.operatorToken, headers: MCP_ACCEPT_HEADERS })
+    const branchExpired = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_EXPIRED_TOKEN, headers: MCP_ACCEPT_HEADERS })
+    const branchForeign = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_FOREIGN_TOKEN, headers: MCP_ACCEPT_HEADERS })
+    const branchValid = await client.post("/mcp/branches", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { token: SYNTHETIC_BRANCH_GRANT_TOKEN, headers: MCP_ACCEPT_HEADERS })
     const toolPath = "/api/agent/publish"
     const missingHeader = await client.post(toolPath, {}, { token: fixture.keys.tenantA.token })
     const tenantToken = await client.post(toolPath, {}, {
