@@ -36,24 +36,33 @@ export async function readBoundedResponseBytes(response: Response, maxBytes: num
   }
 
   const bytes = new Uint8Array(maxBytes)
-  let offset = 0
-  const abort = new AbortController()
+  const reader = body.getReader()
+  const chunks = { [Symbol.asyncIterator]: () => ({ next: () => reader.read() }) }
+  const expiresAt = Date.now() + timeoutMs
+  const timeout = () => new Error("Response exceeded its read deadline")
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error("Response exceeded its read deadline"))
-      abort.abort()
-    }, timeoutMs)
+    timer = setTimeout(() => reject(timeout()), timeoutMs)
   })
-  const sink = new WritableStream<Uint8Array>({ write(chunk) {
-    if (chunk.byteLength > bytes.byteLength - offset) throw new Error("Response exceeds its size limit")
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  } })
-  try {
-    await Promise.race([body.pipeTo(sink, { signal: abort.signal }), deadline])
+  async function read() {
+    let offset = 0
+    for await (const chunk of chunks) {
+      if (Date.now() >= expiresAt) throw timeout()
+      if (chunk.byteLength > bytes.byteLength - offset) throw new Error("Response exceeds its size limit")
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    if (Date.now() >= expiresAt) throw timeout()
     return bytes.subarray(0, offset)
+  }
+  try {
+    return await Promise.race([read(), deadline])
+  } catch (error) {
+    // Cancel only after the race rejects. Cancellation can signal EOF or stall forever.
+    void reader.cancel().catch(() => {})
+    throw error
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+    reader.releaseLock()
   }
 }
