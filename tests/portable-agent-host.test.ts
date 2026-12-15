@@ -1,0 +1,173 @@
+import { expect, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { startPortableAgentHost, type PortableAgentRuntimeContext } from "../scripts/portable-agent-host"
+
+const PROVIDER_SECRET = "real-provider-secret"
+const GIT_SECRET = "real-github-secret"
+
+function restoreEnv(saved: Record<string, string | undefined>) {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+}
+
+test("portable agent host wires both loopback proxies and a scoped runtime end to end", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aboiteau-agent-host-"))
+  const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL",
+    "ABOITEAU_GIT_CREDENTIAL", "OPENAI_API_KEY", "GITHUB_TOKEN", "GIT_PROXY_TOKEN"]
+  const saved = Object.fromEntries(credentials.map(name => [name, process.env[name]]))
+  process.env.ABOITEAU_PROVIDER_CREDENTIAL = PROVIDER_SECRET
+  process.env.ABOITEAU_PROVIDER_UPSTREAM = "https://provider.example.test/v1/chat/completions"
+  process.env.ABOITEAU_PROVIDER_MODEL = "real-model"
+  process.env.ABOITEAU_GIT_CREDENTIAL = GIT_SECRET
+  process.env.OPENAI_API_KEY = PROVIDER_SECRET
+  process.env.GITHUB_TOKEN = GIT_SECRET
+  process.env.GIT_PROXY_TOKEN = GIT_SECRET
+
+  const realFetch = globalThis.fetch
+  const upstreams: { providerAuth?: string; providerBody?: string; gitAuth?: string } = {}
+  globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(String(input), init)
+    if (request.url === "https://provider.example.test/v1/chat/completions") {
+      upstreams.providerAuth = request.headers.get("authorization") ?? ""
+      upstreams.providerBody = await request.text()
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\ndata: [DONE]\n\n'))
+          controller.close()
+        },
+      })
+      return new Response(body, { headers: { "content-type": "text/event-stream" } })
+    }
+    if (request.url === "https://github.com/acme/repo.git/info/refs?service=git-upload-pack") {
+      upstreams.gitAuth = request.headers.get("authorization") ?? ""
+      return new Response("001e# service=git-upload-pack\n0000", {
+        headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+      })
+    }
+    throw new Error("unexpected egress " + request.url)
+  }) as typeof fetch
+
+  let runtimeClosed = false
+  let seen: PortableAgentRuntimeContext | undefined
+  let providerStatus = 0, providerSSE = "", gitStatus = 0, gitBody = "", wrongGrant = 0
+  try {
+    const host = await startPortableAgentHost(root, {
+      conversationID: "team-a:task-a",
+      async runtime(context) {
+        seen = context
+        const provider = Object.values(context.config.providers)[0]
+        if (!provider) throw new Error("provider config missing")
+        const base = provider.settings.baseURL
+        expect(base).toBe(context.providerBase + "/v1")
+        expect(base).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/)
+        expect(context.gitBase).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+        expect(provider.settings.apiKey).toMatch(/^prx_[0-9a-f]{64}$/)
+        expect(context.gitToken).toMatch(/^gpx_[0-9a-f]{64}$/)
+        expect(context.env.GIT_PROXY_TOKEN).toBe(context.gitToken)
+        expect(context.env.GIT_PROXY_BASE_URL).toBe(context.gitBase)
+        expect(context.env.OPENCODE_CONFIG).toBe(context.configPath)
+        expect(context.env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify(context.config))
+        expect(statSync(context.configPath).mode & 0o777).toBe(0o600)
+        expect(existsSync(context.configPath)).toBe(true)
+        expect(readFileSync(context.configPath, "utf8")).not.toContain(PROVIDER_SECRET)
+        expect(readFileSync(context.configPath, "utf8")).not.toContain(GIT_SECRET)
+        for (const value of [PROVIDER_SECRET, GIT_SECRET]) {
+          expect(JSON.stringify(context.env)).not.toContain(value)
+          expect(JSON.stringify(context.config)).not.toContain(value)
+          expect(context.configPath.startsWith(root)).toBe(false)
+        }
+        expect(process.env.ABOITEAU_PROVIDER_CREDENTIAL).toBeUndefined()
+        expect(process.env.ABOITEAU_PROVIDER_UPSTREAM).toBeUndefined()
+        expect(process.env.ABOITEAU_PROVIDER_MODEL).toBeUndefined()
+        expect(process.env.ABOITEAU_GIT_CREDENTIAL).toBeUndefined()
+
+        const models = await (await realFetch(base + "/models")).json() as { data: { id: string; object: string }[] }
+        expect(models.data).toEqual([{ id: "portable", object: "model" }])
+        const completion = await realFetch(base + "/chat/completions", {
+          method: "POST",
+          headers: { authorization: "Bearer " + provider.settings.apiKey, "content-type": "application/json" },
+          body: JSON.stringify({ model: "portable", stream: true, messages: [{ role: "user", content: "hi" }] }),
+        })
+        providerStatus = completion.status
+        expect(completion.headers.get("content-type")).toContain("text/event-stream")
+        providerSSE = await completion.text()
+
+        const gitURL = context.gitBase + "/acme/repo.git/info/refs?service=git-upload-pack"
+        const gitToken = Buffer.from("x-access-token:" + context.gitToken).toString("base64")
+        const git = await realFetch(gitURL, { headers: { authorization: "Basic " + gitToken } })
+        gitStatus = git.status
+        gitBody = await git.text()
+        expect(git.headers.get("content-type")).toContain("application/x-git-upload-pack-advertisement")
+        const refused = await realFetch(gitURL, {
+          headers: { authorization: "Basic " + Buffer.from("x-access-token:" + GIT_SECRET).toString("base64") },
+        })
+        wrongGrant = refused.status
+        return { close: async () => { runtimeClosed = true } }
+      },
+    })
+    expect(providerStatus).toBe(200)
+    expect(providerSSE).toContain("data: [DONE]")
+    expect(upstreams.providerAuth).toBe("Bearer " + PROVIDER_SECRET)
+    expect(upstreams.providerBody).toContain("real-model")
+    expect(upstreams.providerBody).toContain('"stream":true')
+    expect(gitStatus).toBe(200)
+    expect(gitBody).toContain("# service=git-upload-pack")
+    expect(upstreams.gitAuth).toBe("Basic " + Buffer.from("x-access-token:" + GIT_SECRET).toString("base64"))
+    expect(wrongGrant).toBe(401)
+    for (const value of [PROVIDER_SECRET, GIT_SECRET]) {
+      expect(JSON.stringify(host)).not.toContain(value)
+      expect(JSON.stringify(seen)).not.toContain(value)
+      expect(process.argv.join(" ")).not.toContain(value)
+    }
+    const providerBase = host.providerBase + "/v1/models"
+    await host.close()
+    await host.close()
+    expect(runtimeClosed).toBe(true)
+    expect(existsSync(host.configPath)).toBe(false)
+    expect(existsSync(dirname(host.configPath))).toBe(false)
+    await expect(realFetch(providerBase)).rejects.toThrow()
+    await expect(realFetch(host.gitBase + "/acme/repo.git/info/refs?service=git-upload-pack")).rejects.toThrow()
+  } finally {
+    globalThis.fetch = realFetch
+    restoreEnv(saved)
+  }
+})
+
+test("portable agent host fails closed without provider or git credentials", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aboiteau-agent-host-missing-"))
+  const configPath = join(root, "opencode.json")
+  const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_CREDENTIAL_FILE", "ABOITEAU_PROVIDER_UPSTREAM",
+    "ABOITEAU_GIT_CREDENTIAL", "ABOITEAU_GIT_CREDENTIAL_FILE"]
+  const saved = Object.fromEntries(credentials.map(name => [name, process.env[name]]))
+  for (const name of credentials) delete process.env[name]
+  try {
+    await expect(startPortableAgentHost(root, { configPath })).rejects.toThrow(/provider credentials/)
+    process.env.ABOITEAU_PROVIDER_CREDENTIAL = PROVIDER_SECRET
+    process.env.ABOITEAU_PROVIDER_UPSTREAM = "https://provider.example.test/v1/chat/completions"
+    await expect(startPortableAgentHost(root, { configPath })).rejects.toThrow(/git credentials/)
+    expect(process.env.ABOITEAU_PROVIDER_CREDENTIAL).toBe(PROVIDER_SECRET)
+    expect(existsSync(configPath)).toBe(false)
+  } finally { restoreEnv(saved) }
+})
+
+test("portable agent host removes an explicit config and closes proxies when runtime start fails", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aboiteau-agent-host-failure-"))
+  const configPath = join(root, "opencode.json")
+  writeFileSync(configPath, "old")
+  const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_GIT_CREDENTIAL"]
+  const saved = Object.fromEntries(credentials.map(name => [name, process.env[name]]))
+  process.env.ABOITEAU_PROVIDER_CREDENTIAL = PROVIDER_SECRET
+  process.env.ABOITEAU_PROVIDER_UPSTREAM = "https://provider.example.test/v1/chat/completions"
+  process.env.ABOITEAU_GIT_CREDENTIAL = GIT_SECRET
+  try {
+    await expect(startPortableAgentHost(root, {
+      configPath,
+      runtime: () => { throw new Error("runtime refused") },
+    })).rejects.toThrow("runtime refused")
+    expect(existsSync(configPath)).toBe(false)
+  } finally { restoreEnv(saved) }
+})

@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
-import { createProviderProxyGrant, proxyProviderRequest } from "../src/provider-egress"
+import { createProviderProxyGrant, proxyProviderRequest, type ProviderProxyScope } from "../src/provider-egress"
 import { configureProviderProxyBase } from "../src/provider-proxy-base"
 
 function credential(root: string): string {
@@ -24,13 +24,13 @@ export async function localProviderProxy(root: string, alias = "portable") {
   delete process.env.ABOITEAU_PROVIDER_UPSTREAM
   delete process.env.ABOITEAU_PROVIDER_MODEL
   if (!upstream) throw new Error("Portable provider proxy requires ABOITEAU_PROVIDER_UPSTREAM")
-  const { scope, token } = await createProviderProxyGrant("portable", alias)
-  scope.expiresAt = Date.now() + 24 * 60 * 60_000
-  let live = true
+  const { scope: initialScope, token } = await createProviderProxyGrant("portable", alias)
+  initialScope.expiresAt = Date.now() + 24 * 60 * 60_000
+  let scope: ProviderProxyScope | undefined = initialScope
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 255,
     async fetch(request) {
-      if (!live) return new Response(null, { status: 503 })
+      if (!scope) return new Response(null, { status: 503 })
       const url = new URL(request.url)
       if (request.method === "GET" && url.pathname === "/v1/models") {
         return Response.json({ object: "list", data: [{ id: alias, object: "model" }] }, { headers: { "cache-control": "no-store" } })
@@ -51,5 +51,5 @@ export async function localProviderProxy(root: string, alias = "portable") {
   delete process.env.GIT_PROXY_BASE_URL
   delete process.env.ABOITEAU_PROVIDER_PROXY_BASE_URL
   return { base, token, alias,
-    async close() { live = false; await server.stop(true); configureProviderProxyBase(undefined) } }
+    async close() { scope = undefined; await server.stop(true); configureProviderProxyBase(undefined) } }
 }
