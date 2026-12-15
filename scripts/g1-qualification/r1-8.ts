@@ -266,6 +266,7 @@ async function failClosedChecks(ctx: SuiteContext, recorder: CheckRecorder): Pro
 interface QueuedStart {
   queued: HttpResult
   queuedTurnID: string
+  firstTurnID?: string
 }
 
 async function startQueuedTurn(ctx: SuiteContext): Promise<QueuedStart | CheckObservation> {
@@ -285,7 +286,8 @@ async function startQueuedTurn(ctx: SuiteContext): Promise<QueuedStart | CheckOb
       observed: { status: queued.status, code: queued.code ?? "queue_not_accepted", acceptedStatus: 202 },
     }
   }
-  return { queued, queuedTurnID }
+  const firstTurnID = turnIDFrom(first)
+  return { queued, queuedTurnID, ...(firstTurnID ? { firstTurnID } : {}) }
 }
 
 async function saturateQueuedTenant(ctx: SuiteContext): Promise<void> {
@@ -317,6 +319,11 @@ async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservat
   const started = await startQueuedTurn(ctx)
   if ("pass" in started) return started
   await saturateQueuedTenant(ctx)
+  if (started.firstTurnID) {
+    await client.post(conversationPath(
+      fixture, fixture.conversations.a1, `turns/${encodeURIComponent(started.firstTurnID)}/cancel`,
+    ), {}, { token: fixture.keys.tenantA.token })
+  }
   const turnPath = conversationPath(
     fixture, fixture.conversations.a1, `turns/${encodeURIComponent(started.queuedTurnID)}`,
   )
@@ -427,6 +434,9 @@ async function leaseRenewalObservation(ctx: SuiteContext): Promise<CheckObservat
       counts: { polls: leasePoll.polls },
     }
   }
+  await insertStagingLease(ctx.db, {
+    leaseID: `${ctx.runID}-lease-cap-extra`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
+  })
   await lowerLeaseCap(ctx)
   const turnPath = conversationPath(fixture, fixture.conversations.a2, `turns/${encodeURIComponent(started.turnID)}`)
   const stopPoll = await waitForPoll(seams, seams.leaseRenewalMaxWaitMs, seams.leaseRenewalPollMs, async () => {

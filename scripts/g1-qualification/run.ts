@@ -38,8 +38,11 @@ export const CONFIGURED_SUITES = {
 } as const
 
 export async function runCoreSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
+  await resetSuiteQuota(ctx)
   const r19 = await runR19(ctx)
+  await resetSuiteQuota(ctx)
   const r18 = await runR18(ctx)
+  await resetSuiteQuota(ctx)
   const r13 = await runR13(ctx)
   return [r19, r18, r13]
 }
@@ -53,16 +56,20 @@ export async function runAllSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
   const filterRaw: string = process.env.G1_SUITE_FILTER ?? ""
   const only: string[] = filterRaw.split(",").map((item: string) => item.trim()).filter((item: string) => item.length > 0)
   const runners: Array<{ label: string; run: () => Promise<SuiteOutput[]> }> = [
-    { label: "core", run: () => runCoreSuites(ctx) },
+    { label: "r1-9", run: () => runR19(ctx).then(output => [output]) },
+    { label: "r1-8", run: () => runR18(ctx).then(output => [output]) },
+    { label: "r1-3", run: () => runR13(ctx).then(output => [output]) },
     { label: "r1-9-extended", run: () => runR19Extended(ctx).then(output => [output]) },
     { label: "r1-8-extended", run: () => runR18Extended(ctx).then(output => [output]) },
     { label: "r1-3-mutations", run: () => runR13Mutations(ctx).then(output => [output]) },
     { label: "r1-7", run: () => runR17(ctx).then(output => [output]) },
     { label: "g1-c", run: () => runG1C(ctx).then(output => [output]) },
   ]
+  const coreLabels = new Set(["r1-9", "r1-8", "r1-3"])
   const outputs: SuiteOutput[] = []
   for (const { label, run } of runners) {
-    if (only.length > 0 && !only.includes(label)) continue
+    const selected = only.length === 0 || only.includes(label) || (only.includes("core") && coreLabels.has(label))
+    if (!selected) continue
     await resetSuiteQuota(ctx)
     outputs.push(...await run())
   }
