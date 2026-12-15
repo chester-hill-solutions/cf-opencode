@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   chunkText,
   formatSlackContext,
+  formatSlackHistory,
   mrkdwnEscape,
   verifySlackSignature,
 } from "../src/adapters/slack"
@@ -80,7 +81,119 @@ describe("text helpers", () => {
     expect(context).toBe("<@U1>: earlier")
   })
 
+  test("unscoped formatSlackContext still omits only the exact trigger timestamp", () => {
+    expect(formatSlackContext([
+      { channel: "C1", text: "undated" },
+      { ts: "9", edited: { ts: "11" }, text: "edited" },
+      { channel: "C2", ts: "10", text: "trigger" },
+      { channel: "C2", ts: "11", text: "later" },
+    ], { botUserId: "UBOT", excludeTs: "10" })).toBe("someone: undated\nsomeone: edited\nsomeone: later")
+  })
+
   test("mrkdwnEscape escapes the three characters", () => {
     expect(mrkdwnEscape("a & <b>")).toBe("a &amp; &lt;b&gt;")
+  })
+})
+
+describe("formatSlackHistory", () => {
+  const channel = { channel: "C1", botUserId: "UBOT", excludeTs: "10.1" }
+  const thread = { ...channel, threadTs: "9.5" }
+
+  test("compares seconds and fractions exactly, excluding equivalent timestamps and later messages", () => {
+    const rows = [
+      { ts: "9.999", text: "first" },
+      { ts: "10.099999999999999999", text: "second" },
+      { ts: "10.1", text: "trigger" },
+      { ts: "010.100", text: "same" },
+      { ts: "10.100000000000000001", text: "future" },
+    ]
+    expect(formatSlackHistory(rows, channel)).toEqual({ text: "someone: first\nsomeone: second", partial: false })
+    expect(rows[0]?.text).toBe("first")
+  })
+
+  test("only includes wording known to predate the trigger, including edits on thread roots", () => {
+    const safe = { ts: "9.5", edited: { ts: "10.099999999999999999" }, text: "prior" }
+    expect(formatSlackHistory([safe], thread)).toEqual({ text: "someone: prior", partial: false })
+    for (const edited of [null, {}, { ts: "invalid" }, { ts: "9.499999999999999999" }, { ts: "10.100" }, { ts: "10.100000000000000001" }, { ts: "11" }]) {
+      const updated = { ts: "9.5", edited, text: "unverified" }
+      expect(formatSlackHistory([updated], thread)).toEqual({ text: "", partial: true })
+      expect(formatSlackHistory([safe, { ...updated, ts: "9.6" }], channel)).toEqual({ text: "someone: prior", partial: true })
+      expect(formatSlackHistory([{ ...updated, ts: "10.2" }], channel)).toEqual({ text: "", partial: false })
+    }
+  })
+
+  test("accepts an earlier thread root and replies, including omitted scope fields", () => {
+    const rows = [
+      { ts: "9.5", user: "U1", text: "root" },
+      { ts: "9.6", channel: "C1", thread_ts: "9.5", text: " one\n two " },
+      { ts: "10", text: "three" },
+      { ts: "10.10", thread_ts: "9.5", text: "trigger" },
+      { ts: "10.2", thread_ts: "9.5", text: "future" },
+    ]
+    expect(formatSlackHistory(rows, thread)).toEqual({
+      text: "<@U1>: root\nsomeone: one two\nsomeone: three", partial: false,
+    })
+    expect(formatSlackHistory(rows, { ...thread, excludeTs: "9.5" })).toEqual({ text: "", partial: false })
+  })
+
+  test("drops cross-channel, cross-thread and pre-root rows while retaining safe history", () => {
+    const rows = [
+      { ts: "9", thread_ts: "9.5", text: "too early" },
+      { ts: "9.5", thread_ts: "8", text: "wrong root" },
+      { ts: "9.6", thread_ts: "9.50", text: "wrong thread" },
+      { ts: "9.7", channel: "C2", text: "wrong channel" },
+      { ts: "10", text: "safe" },
+    ]
+    expect(formatSlackHistory(rows, thread)).toEqual({ text: "someone: safe", partial: true })
+    expect(formatSlackHistory([
+      { ts: "9", thread_ts: "9", text: "top-level" },
+      { ts: "10", thread_ts: "9", text: "reply" },
+    ], channel)).toEqual({ text: "someone: top-level", partial: true })
+  })
+
+  test("valid empty, whitespace, omitted text and intentional exclusions are complete", () => {
+    expect(formatSlackHistory([], channel)).toEqual({ text: "", partial: false })
+    expect(formatSlackHistory([
+      { ts: "1" }, { ts: "2", text: " \t " }, { ts: "3", bot_id: "B1", text: "bot" },
+      { ts: "4", user: "UBOT", text: "self" }, { ts: "5", subtype: "message_changed", text: "edit" },
+    ], channel)).toEqual({ text: "", partial: false })
+  })
+
+  test("a malformed trigger or thread boundary cannot admit any context", () => {
+    const rows = [{ ts: "1", text: "untrusted" }]
+    for (const invalid of ["", "-1", "1e2", "1.", ".5", " 10", "10\n"]) {
+      expect(formatSlackHistory(rows, { ...channel, excludeTs: invalid })).toEqual({ text: "", partial: true })
+      expect(formatSlackHistory([{ ts: invalid, text: "bad" }], channel)).toEqual({ text: "", partial: true })
+    }
+    expect(formatSlackHistory(rows, { ...channel, threadTs: "invalid" })).toEqual({ text: "", partial: true })
+    expect(formatSlackHistory(rows, { ...channel, threadTs: "11" })).toEqual({ text: "", partial: true })
+  })
+
+  test("malformed Slack rows never become context or masquerade as successful empty history", () => {
+    const rows = JSON.parse('[null,42,[],{},{"ts":2,"text":"numeric"},{"text":"missing"},{"ts":"3","text":42},{"ts":"4","user":{},"text":"invalid"},{"ts":"5","bot_id":false,"text":"invalid"}]')
+    for (const row of rows) {
+      expect(formatSlackHistory([row], channel)).toEqual({ text: "", partial: true })
+    }
+    expect(formatSlackHistory([...rows, { ts: "9", text: "safe" }], channel)).toEqual({ text: "someone: safe", partial: true })
+  })
+
+  test("marks per-message clipping only after whitespace normalization exceeds 500 characters", () => {
+    const text = "x".repeat(500)
+    const exact = { text: "someone: " + text, partial: false }
+    expect(formatSlackHistory([{ ts: "9", text: "  " + text + "  " }], channel)).toEqual(exact)
+    expect(formatSlackHistory([{ ts: "9", text: text + "!" }], channel)).toEqual({ ...exact, partial: true })
+  })
+
+  test("counts labels and separators in the 3000-character ceiling, keeping newest complete lines", () => {
+    const rows = Array.from({ length: 6 }, (_, i) => ({
+      ts: String(i + 1), user: "U", text: String(i).repeat(i === 0 ? 494 : 493),
+    }))
+    const text = rows.map(row => "<@U>: " + row.text).join("\n")
+    expect(text.length).toBe(3000)
+    expect(formatSlackHistory(rows, channel)).toEqual({ text, partial: false })
+    expect(formatSlackHistory([{ ts: "0", text: "older" }, ...rows], { ...channel, maxChars: 4000 }))
+      .toEqual({ text, partial: true })
+    expect(formatSlackHistory(rows, { ...channel, maxChars: 499 })).toEqual({ text: "<@U>: " + "5".repeat(493), partial: true })
+    expect(formatSlackHistory(rows, { ...channel, maxChars: 498 })).toEqual({ text: "", partial: true })
   })
 })
