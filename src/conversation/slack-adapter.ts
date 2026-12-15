@@ -2,6 +2,7 @@ import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
 import { chunkText, mrkdwnEscape } from "../adapters/slack"
 import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
+import { slackHistorySource } from "../slack-history-source"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
@@ -47,6 +48,7 @@ const SECURE_SLACK_ACCESS = "Slack credential handling: API keys, tokens, passwo
 const SLACK_WORKSPACE_STATUS = "For a request about a hosted workspace, call workspace_status before inspecting local files, fetching the login page or replying. Pass the workspace URL from this message or earlier in the same thread, including when the latest message offers an API key. If only a name or ID is known, use workspace_status to discover supported workspaces and ask for the workspace URL when the match is unclear. When the tool requests access, it posts a Connect workspace button and will resume this turn. Let the secure form handle the key."
 
 type OpenCodeClient = ReturnType<typeof makeClient>
+type SlackTurnMetadata = Pick<TurnRecord, "slackAccessRequester" | "slackHistorySource">
 
 export type { SlackEventRequest } from "./requests"
 
@@ -242,7 +244,7 @@ export class ConversationSlackAdapter {
       return Response.json({ ok: true, command: true })
     }
 
-    const requester = slackAccessRequester(input, target, text, this.options.env().WORKSPACE_STATUS_PROVIDERS)
+    const metadata = this.slackTurnMetadata(input, target, text)
     let prompt = this.secureAccessBrief(text), sessionID = ""
     let baseline: string | undefined
     let imageAttachment: SlackImageAttachment | undefined
@@ -254,7 +256,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, requester)
+      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -265,7 +267,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, requester)
+      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -324,7 +326,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.enqueueSlackTurn(prompt, target, requester)
+      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -352,7 +354,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", requester)))) {
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", metadata)))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
@@ -387,8 +389,17 @@ export class ConversationSlackAdapter {
     return Response.json({ ok: true, queued: false })
   }
 
-  private async enqueueSlackTurn(prompt: string, target: SlackTarget, requester?: SlackAccessRequester) {
-    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued", requester) })
+  private slackTurnMetadata(input: SlackEventRequest, target: SlackTarget, text: string): SlackTurnMetadata {
+    const requester = slackAccessRequester(input, target, text, this.options.env().WORKSPACE_STATUS_PROVIDERS)
+    const source = slackHistorySource(this.options.conversationKey(), input)
+    return {
+      ...(requester ? { slackAccessRequester: requester } : {}),
+      ...(source ? { slackHistorySource: source } : {}),
+    }
+  }
+
+  private async enqueueSlackTurn(prompt: string, target: SlackTarget, metadata: SlackTurnMetadata) {
+    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued", metadata) })
   }
 
   private async requestStop(followUp: string | undefined, target: SlackTarget): Promise<string | undefined> {
@@ -708,7 +719,7 @@ function validSlackAccessActors(user: string, team: string, channel: string): bo
   return [user, team, channel].every(id => SLACK_ACTOR_ID.test(id))
 }
 
-async function slackTurn(text: string, state: "accepted" | "queued", requester?: SlackAccessRequester) {
+async function slackTurn(text: string, state: "accepted" | "queued", metadata: SlackTurnMetadata) {
   const turn = newTurn({ delivery: "queue", digest: await turnDigest({ text, delivery: "queue" }), state })
-  return requester ? { ...turn, slackAccessRequester: requester } : turn
+  return { ...turn, ...metadata }
 }

@@ -308,6 +308,97 @@ describe("ConversationSlackAdapter delivery controls", () => {
 })
 
 
+describe("Slack history source on an admitted turn", () => {
+  const ts = "1710000000.000042", root = "1710000000.000040"
+  const key = "tenant:one:agent:agent:C1:" + ts
+  const source = { key, teamID: "T1", user: "U1", channel: "C1", eventID: "EvSource", ts, isDm: false }
+  const input = {
+    teamID: source.teamID, eventID: source.eventID, appUrl: "https://app.example.test", replyTs: ts,
+    event: { type: "app_mention", channel: "C1", channel_type: "channel", user: "U1", ts, text: "A private prompt" },
+  }
+
+  test("keeps a top-level mention distinct from its delivery thread and out of the SDK prompt", async () => {
+    const f = fixture({ conversationKey: () => key })
+    expect(await (await f.adapter.onEvent(input)).json()).toEqual({ ok: true, sessionID: "session-1" })
+    const turn = f.calls.find(([name]) => name === "dispatch")?.[1]
+    expect(turn).toHaveProperty("slackHistorySource", source)
+    expect(turn).toHaveProperty("slackAccessRequester.thread", ts)
+    const prompt = f.calls.find(([name]) => name === "prompt")?.[1]
+    expect(JSON.stringify(prompt)).not.toMatch(/slackHistorySource|EvSource|1710000000|tenant:one/)
+  })
+
+  test("retains a DM's own timestamp and owner without an app URL or reply target", async () => {
+    const owner = "tenant:one:agent:agent:D1:dm"
+    const f = fixture({ conversationKey: () => owner })
+    await f.adapter.onEvent({ eventID: input.eventID, teamID: input.teamID,
+      event: { ...input.event, type: "message", channel: "D1", channel_type: "im" } })
+    const turn = f.calls.find(([name]) => name === "dispatch")?.[1]
+    expect(turn).toHaveProperty("slackHistorySource", { ...source, key: owner, channel: "D1", isDm: true })
+    expect(turn).not.toHaveProperty("slackAccessRequester")
+  })
+
+  test.each(["busy", "startup", "context"])("binds a queued reply to the event on %s fallback", async failure => {
+    const owner = "tenant:one:agent:agent:C1:" + root
+    const f = fixture({ conversationKey: () => owner })
+    if (failure === "busy") vi.spyOn(f.options.admissions, "claim").mockResolvedValue(false)
+    if (failure === "startup") vi.spyOn(f.options.sessions, "ensure").mockRejectedValue(new Error("startup unavailable"))
+    if (failure === "context") {
+      f.options.workspaceCommands = { repository: async () => Response.json({}), check: async () => "", checks: async () => "" }
+      vi.spyOn(f.options, "settings").mockRejectedValueOnce(new Error("workspace brief unavailable"))
+    }
+    const enqueue = vi.spyOn(f.options.admissions, "enqueue").mockResolvedValue({ kind: "enqueued", id: "q1", position: 1, depth: 1, limit: 5 })
+    const result = await f.adapter.onEvent({ ...input, replyTs: root, event: { ...input.event, thread_ts: root } })
+    expect(await result.json()).toEqual({ ok: true, queued: true, queueResult: { kind: "enqueued", position: 1, depth: 1, limit: 5 } })
+    expect(enqueue).toHaveBeenCalledOnce()
+    const first = enqueue.mock.calls[0]?.[2]?.turn
+    const expected = { ...source, key: owner, threadTs: root }
+    expect(first).toHaveProperty("slackHistorySource", expected)
+    if (failure === "busy") {
+      const legacy = await f.adapter.onEvent({ eventID: "EvLegacy", replyTs: root,
+        event: { ...input.event, ts: "1710000000.000043", thread_ts: root } })
+      expect(await legacy.json()).toMatchObject({ queued: true })
+      expect(enqueue).toHaveBeenCalledTimes(2)
+      const second = enqueue.mock.calls[1]?.[2]?.turn
+      expect(second).toMatchObject({ state: "queued" })
+      expect(second).not.toHaveProperty("slackHistorySource")
+      expect(first).toHaveProperty("slackHistorySource", expected)
+    }
+    expect(f.calls.some(([name]) => name === "dispatch" || name === "prompt")).toBe(false)
+  })
+
+  test.each([
+    ["legacy owner", "conversation", input],
+    ["different channel", key.replace(":C1:", ":C2:"), input],
+    ["different root", key + "1", input],
+    ["missing actor", key, { ...input, event: { ...input.event, user: undefined } }],
+    ["malformed team", key, { ...input, teamID: "T 1" }],
+    ["generated event ID", key, { ...input, eventID: "slack:C1:" + ts }],
+    ["inferred thread", "tenant:one:agent:agent:C1:" + root, { ...input, replyTs: root }],
+  ] as const)("admits a %s without attaching history provenance", async (_case, owner, request) => {
+    const f = fixture({ conversationKey: () => owner })
+    expect(await (await f.adapter.onEvent(request)).json()).toMatchObject({ ok: true, sessionID: "session-1" })
+    const turn = f.calls.find(([name]) => name === "dispatch")?.[1]
+    expect(turn).toBeDefined()
+    expect(turn).not.toHaveProperty("slackHistorySource")
+  })
+
+  test("neither a duplicate nor a quota refusal admits a turn", async () => {
+    const f = fixture({ conversationKey: () => key })
+    vi.spyOn(f.options.store, "claimEvent").mockResolvedValueOnce(false)
+    const acquire = vi.spyOn(f.options.budget, "acquire").mockResolvedValue({
+      kind: "denied", message: "Quota reached", spentUSD: 1, reservedUSD: 0, budgetUSD: 1,
+      refusal: { ok: false, code: "quota_exceeded", error: "Quota reached", quota: { limit: "usage_usd", scope: "tenant", used: 1, max: 1 } },
+    })
+    const enqueue = vi.spyOn(f.options.admissions, "enqueue")
+    expect(await (await f.adapter.onEvent(input)).json()).toEqual({ ok: true, duplicate: true })
+    expect(acquire).not.toHaveBeenCalled()
+    expect(await (await f.adapter.onEvent(input)).json()).toEqual({ ok: true, queued: false })
+    expect(f.calls).toContainEqual(["releaseEvent", input.eventID])
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(f.calls.some(([name]) => name === "dispatch" || name === "prompt")).toBe(false)
+  })
+})
+
 const currentMessage = "Summarize the decision"
 const historyRow = { ts: "1700000000.000001", user: "UOTHER", text: "private synthetic history" }
 const currentTs = "1700000000.000003"

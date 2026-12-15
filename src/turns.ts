@@ -24,6 +24,18 @@ export interface TurnConfiguration {
   fingerprint?: string
 }
 
+/** Original Slack event identity. It carries no authorization or message content. */
+export interface SlackHistorySource {
+  key: string
+  teamID: string
+  user: string
+  channel: string
+  eventID: string
+  ts: string
+  threadTs?: string
+  isDm: boolean
+}
+
 export interface TurnRecord {
   id: string
   state: TurnState
@@ -59,6 +71,8 @@ export interface TurnRecord {
   slackStopNotice?: SlackTarget & { messageTs: string }
   /** Signed Slack actor whose turn may request workspace access. */
   slackAccessRequester?: SlackAccessRequester
+  /** Private to this turn. Never infer from a session or a delivery target. */
+  slackHistorySource?: SlackHistorySource
   recovery?: { available: boolean; fromTurnID?: string; verifiedAt?: number; restored: boolean }
   revision?: WorkspaceRevisionTurn
   githubReview?: { held: boolean }
