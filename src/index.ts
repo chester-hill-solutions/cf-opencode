@@ -8,6 +8,7 @@ import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
+import { metricsApiRoute } from "./metrics-route"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -250,9 +251,7 @@ async function handleApi(
 
   if (parts[1] === "limits") return limitsApiRoute(request, env, url, actor)
 
-  if (parts[1] === "metrics" && request.method === "GET") {
-    return settingsDo(env, `/metrics${url.search}`)
-  }
+  if (parts[1] === "metrics" && request.method === "GET") return metricsApiRoute(env, url)
 
   if (parts[1] === "leases" && request.method === "GET") return operatorLeasesRoute(env)
 
