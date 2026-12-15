@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { StagingDeployError } from "./staging-config"
 
@@ -20,6 +20,7 @@ export interface StagingFileSystem {
   exists(path: string): Promise<boolean>
   read(path: string): Promise<string>
   write(path: string, content: string, options?: { mode?: number }): Promise<void>
+  link(target: string, path: string): Promise<void>
   remove(path: string): Promise<void>
   removeDir(path: string): Promise<void>
 }
@@ -68,6 +69,10 @@ export class BunStagingFileSystem implements StagingFileSystem {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeFile(path, content, { mode })
     await chmod(path, mode)
+  }
+
+  async link(target: string, path: string): Promise<void> {
+    await symlink(target, path)
   }
 
   async remove(path: string): Promise<void> {

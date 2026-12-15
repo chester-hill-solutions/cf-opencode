@@ -85,12 +85,17 @@ registry or the shared-account approval flag must be set.
      `d1_migrations` includes all six, verify `PRAGMA foreign_key_check` is
      empty;
    - run full `runPreflight` against the new D1 target;
-   - write generated staging `cloudflare.config.ts` and a `0600` secrets file
-     under `.wrangler/g1-staging/<runID>/`, run `cf deploy --secrets-file`
-     with a run tag/message, then remove both local files even on failure;
+   - render a run-scoped `.wrangler/g1-staging/<runID>/deploy/` directory:
+     generated staging `cloudflare.config.ts` with a relative entrypoint,
+     sanitized `package.json` without `workspaces` (cf refuses to deploy from
+     a workspace root), a `0600` `secrets.json`, and a `node_modules` link;
+     run `cf deploy --secrets-file` from that directory with a run tag/message,
+     then remove generated local files even on failure (preserving any
+     pre-existing unrecognized config);
    - re-verify migrations and probe unauthenticated `GET /health` plus operator
      `GET /api/health` (bounded retries only for connection failure or edge
-     `404` `error code: 1042`);
+     propagation `404` responses: `error code: 1042` or the workers.dev HTML
+     `Page not found` page);
    - export `G1_STAGING_D1_ID`, names/URL and `G1_APPLIED_MIGRATIONS` to
      `GITHUB_ENV` for later steps;
    - on any operational failure after resource creation, invoke existing
@@ -100,10 +105,13 @@ registry or the shared-account approval flag must be set.
 7. `if: always()` cleanup: `preflight.ts --repo-only`, then
    `staging-deploy.ts --teardown` which re-checks production guards, deletes
    Worker, container applications matching the exact name, D1 by name/ID, and
-   only an empty R2 bucket, then verifies absence via list commands. Existence
-   list errors are unconfirmed, not absent. Generated config is removed only if
-   it carries the generated marker. Unconfirmed cleanup exits non-zero and must
-   be quarantined/force-deleted manually.
+   the run-scoped R2 bucket after deleting only objects under the expected
+   `workspaces/` or `tenants/` prefixes (any other object keep the bucket
+   quarantined), then verifies absence via list commands. Existence
+   list errors are unconfirmed, not absent. Generated deploy artifacts are
+   removed only if their config carries the generated marker; unrecognized
+   files are preserved. Unconfirmed cleanup exits non-zero and must be
+   quarantined/force-deleted manually.
 
 ## Cost and budget
 

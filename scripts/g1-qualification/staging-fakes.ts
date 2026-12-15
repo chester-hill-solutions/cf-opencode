@@ -7,6 +7,13 @@ import {
 } from "./staging-config"
 import type { CommandOptions, CommandResult, StagingCommandRunner, StagingFileSystem, StagingHttpClient, StagingHttpResult } from "./staging-runtime"
 
+function r2ItemKey(item: unknown): string | undefined {
+  if (typeof item === "string") return item
+  if (typeof item !== "object" || item === null) return undefined
+  const value = (item as { key?: unknown }).key
+  return typeof value === "string" ? value : undefined
+}
+
 export const STAGING_ROOT = "/repo"
 export const STAGING_COMMIT = "a".repeat(40)
 export const STAGING_RUN_ID = "g1q-testrun-abc123"
@@ -74,9 +81,10 @@ export function stagingRepo(production: ProductionSurface = DEFAULT_PRODUCTION_S
 
 export class FakeStagingFiles implements StagingFileSystem {
   readonly files = new Map<string, { content: string; mode: number }>()
+  readonly links = new Map<string, string>()
 
   async exists(path: string): Promise<boolean> {
-    return this.files.has(path)
+    return this.files.has(path) || this.links.has(path)
   }
 
   async read(path: string): Promise<string> {
@@ -89,13 +97,21 @@ export class FakeStagingFiles implements StagingFileSystem {
     this.files.set(path, { content, mode: options.mode ?? 0o600 })
   }
 
+  async link(target: string, path: string): Promise<void> {
+    this.links.set(path, target)
+  }
+
   async remove(path: string): Promise<void> {
     this.files.delete(path)
+    this.links.delete(path)
   }
 
   async removeDir(path: string): Promise<void> {
     for (const key of [...this.files.keys()]) {
       if (key === path || key.startsWith(`${path}/`)) this.files.delete(key)
+    }
+    for (const key of [...this.links.keys()]) {
+      if (key === path || key.startsWith(`${path}/`)) this.links.delete(key)
     }
   }
 }
@@ -111,6 +127,8 @@ interface DeployFiles {
   config: string
   secrets: string
   secretMode: number
+  cwd?: string
+  packageJson?: string
 }
 
 export class FakeCfRunner implements StagingCommandRunner {
@@ -120,7 +138,7 @@ export class FakeCfRunner implements StagingCommandRunner {
   readonly r2 = new Map<string, unknown[]>()
   readonly containers = new Map<string, string[]>()
   readonly files: FakeStagingFiles
-  readonly deploySnapshots: Array<{ config: string; secrets: string; secretMode: number }> = []
+  readonly deploySnapshots: Array<DeployFiles> = []
   failOn: string[]
   private counter = 0
   private migrationRows: string[] | undefined
@@ -188,13 +206,18 @@ export class FakeCfRunner implements StagingCommandRunner {
     return undefined
   }
 
-  private captureDeploy(args: string[]): DeployFiles | undefined {
-    const config = this.files.files.get(`${STAGING_ROOT}/cloudflare.config.ts`)
+  private captureDeploy(args: string[], cwd: string): DeployFiles | undefined {
+    const config = this.files.files.get(`${cwd}/cloudflare.config.ts`)
     const relative = args[args.indexOf("--secrets-file") + 1] ?? ""
-    const secrets = this.files.files.get(`${STAGING_ROOT}/${relative}`)
+    const secrets = this.files.files.get(`${cwd}/${relative}`)
     if (!config || !secrets) return undefined
-    this.deploySnapshots.push({ config: config.content, secrets: secrets.content, secretMode: secrets.mode })
-    return { config: config.content, secrets: secrets.content, secretMode: secrets.mode }
+    const packageJson = this.files.files.get(`${cwd}/package.json`)?.content
+    const snapshot = {
+      config: config.content, secrets: secrets.content, secretMode: secrets.mode,
+      cwd, ...(packageJson === undefined ? {} : { packageJson }),
+    }
+    this.deploySnapshots.push(snapshot)
+    return snapshot
   }
 
   private registerDeployTargets(config: string): void {
@@ -206,8 +229,8 @@ export class FakeCfRunner implements StagingCommandRunner {
     this.containers.set(container, [...(this.containers.get(container) ?? []), `app-${this.counter}`])
   }
 
-  private handleDeploy(args: string[]): CommandResult {
-    const captured = this.captureDeploy(args)
+  private handleDeploy(args: string[], cwd: string): CommandResult {
+    const captured = this.captureDeploy(args, cwd)
     if (captured) this.registerDeployTargets(captured.config)
     return this.ok("deployed")
   }
@@ -245,6 +268,14 @@ export class FakeCfRunner implements StagingCommandRunner {
     return this.ok()
   }
 
+  private deleteR2Object(args: string[]): CommandResult {
+    const key = args[3] ?? ""
+    const bucket = args[args.indexOf("--bucket-name") + 1] ?? ""
+    const objects = this.r2.get(bucket)
+    if (objects) this.r2.set(bucket, objects.filter(item => item !== key && r2ItemKey(item) !== key))
+    return this.ok()
+  }
+
   private deleteWorkerOrContainer(args: string[]): CommandResult | undefined {
     if (args[0] === "workers" && args[1] === "delete") return this.deleteWorker(args)
     if (args[0] === "containers" && args[1] === "applications" && args[2] === "delete") return this.deleteContainer(args)
@@ -266,19 +297,25 @@ export class FakeCfRunner implements StagingCommandRunner {
     return this.ok(JSON.stringify({ result: objects.map(key => ({ key })) }))
   }
 
-  private route(args: string[]): CommandResult | undefined {
-    const listed = this.handleList(args)
+  private r2ObjectRoute(args: string[]): CommandResult | undefined {
+    if (args[0] !== "r2" || args[1] !== "objects") return undefined
+    if (args[2] === "list") return this.listR2Objects(args)
+    if (args[2] === "delete") return this.deleteR2Object(args)
+    return undefined
+  }
+
+  private route(args: string[], options: CommandOptions = {}): CommandResult | undefined {
+    const listed = this.handleList(args) ?? this.r2ObjectRoute(args)
     if (listed) return listed
-    if (args[0] === "deploy") return this.handleDeploy(args)
-    if (args[0] === "r2" && args[1] === "objects" && args[2] === "list") return this.listR2Objects(args)
+    if (args[0] === "deploy") return this.handleDeploy(args, options.cwd ?? STAGING_ROOT)
     return this.handleCreate(args) ?? this.handleD1(args) ?? this.handleDelete(args)
   }
 
-  async run(command: string, args: string[], _options?: CommandOptions): Promise<CommandResult> {
+  async run(command: string, args: string[], options: CommandOptions = {}): Promise<CommandResult> {
     if (command !== "cf") return { code: 127, stdout: "", stderr: "unexpected_command" }
     this.calls.push(args.join(" "))
     if (this.shouldFail(args)) return { code: 1, stdout: "", stderr: "synthetic failure" }
-    return this.route(args) ?? { code: 1, stdout: "", stderr: "unhandled_fake_command" }
+    return this.route(args, options) ?? { code: 1, stdout: "", stderr: "unhandled_fake_command" }
   }
 }
 

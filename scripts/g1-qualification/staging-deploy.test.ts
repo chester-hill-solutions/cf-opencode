@@ -5,6 +5,9 @@ import {
 } from "./preflight"
 import { readStagingTeardownConfig, stagingDeployErrorCode } from "./staging-config"
 import { runStagingTeardown } from "./staging-cleanup"
+import {
+  GENERATED_STAGING_CONFIG_MARKER, stagingDeployDir, stagingSecretsRelativePath,
+} from "./staging-render"
 import { verifyStagingHealth, runStagingDeploy, type StagingDeployDeps, type StagingDeployResult } from "./staging-deploy"
 import {
   FakeCfRunner, FakeStagingHttp, STAGING_AUTH_SECRET, STAGING_OPERATOR_TOKEN, STAGING_ROOT,
@@ -107,7 +110,10 @@ describe("staging deploy dry-run and ordering", () => {
     expect(deployed.config).toContain(stagingRepo().candidate.images.base)
     expect(deployed.config).toContain(stagingRepo().candidate.images.evented)
     expect(deployed.config).toContain('TENANCY_MODE: bindings.text("strict")')
+    expect(deployed.config).toContain('entrypoint: "../../../../src/index.ts"')
     expect(deployed.config).not.toContain(STAGING_OPERATOR_TOKEN)
+    expect(deployed.cwd).toBe(resolve(STAGING_ROOT, stagingDeployDir(STAGING_RUN_ID)))
+    expect(JSON.parse(deployed.packageJson ?? "{}")).toEqual({ private: true })
     expect(JSON.parse(deployed.secrets)).toEqual({
       OPERATOR_TOKEN: STAGING_OPERATOR_TOKEN,
       VAULT_MASTER_KEY: STAGING_VAULT_KEY,
@@ -116,6 +122,7 @@ describe("staging deploy dry-run and ordering", () => {
     expect(deployed.secretMode).toBe(0o600)
     expect(runner.files.files.size).toBe(0)
     expect(runner.files.files.has(resolve(STAGING_ROOT, "cloudflare.config.ts"))).toBe(false)
+    expect(runner.files.files.has(resolve(STAGING_ROOT, stagingDeployDir(STAGING_RUN_ID), "secrets.json"))).toBe(false)
     expect(runner.workers.has(config.workerName)).toBe(true)
     expect(runner.d1.get(config.d1Name)).toBe("staging-d1-id-1")
     expect(runner.r2.get(config.r2Bucket)).toEqual([])
@@ -231,9 +238,9 @@ describe("staging deploy failure paths and cleanup", () => {
     expect(callIndex(runner, "deploy")).toBe(-1)
   })
 
-  test("pre-existing generated cloudflare config is never overwritten and cleanup preserves it", async () => {
+  test("pre-existing run-scoped deploy config is never overwritten and cleanup preserves it", async () => {
     const runner = new FakeCfRunner()
-    const configPath = resolve(STAGING_ROOT, "cloudflare.config.ts")
+    const configPath = resolve(STAGING_ROOT, stagingDeployDir(STAGING_RUN_ID), "cloudflare.config.ts")
     await runner.files.write(configPath, "// existing user config\n")
     const result = await deployWith(runner)
     expect(result.ok).toBe(false)
@@ -246,7 +253,30 @@ describe("staging deploy failure paths and cleanup", () => {
     expect(runner.r2.size).toBe(0)
   })
 
-  test("health retries only edge 404 error code 1042 and then succeeds", async () => {
+  test("sanitizes workspace package.json into the run-scoped deploy dir without touching the repo root", async () => {
+    const runner = new FakeCfRunner()
+    const rootPackagePath = resolve(STAGING_ROOT, "package.json")
+    const original = JSON.stringify({
+      name: "fixture-root", private: true, workspaces: ["packages/ui"],
+      devDependencies: { wrangler: "4.170.0" }, scripts: { test: "bun test" },
+    }, null, 2)
+    await runner.files.write(rootPackagePath, original)
+    const result = await deployWith(runner)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const deployed = deploySnapshot(runner)
+    expect(deployed.cwd).toBe(resolve(STAGING_ROOT, stagingDeployDir(STAGING_RUN_ID)))
+    expect(deployed.packageJson).toBeDefined()
+    const deployedPackage = JSON.parse(deployed.packageJson ?? "{}") as Record<string, unknown>
+    expect(deployedPackage.workspaces).toBeUndefined()
+    expect(deployedPackage.name).toBe("fixture-root")
+    expect(deployedPackage.devDependencies).toEqual({ wrangler: "4.170.0" })
+    expect(deployedPackage.scripts).toEqual({ test: "bun test" })
+    expect(runner.files.files.get(rootPackagePath)?.content).toBe(original)
+    expect(runner.files.files.size).toBe(1)
+  })
+
+  test("health retries edge 404 error code 1042 and the HTML workers.dev Page not found response", async () => {
     const http = new FakeStagingHttp()
     let apiCalls = 0
     http.handler = url => {
@@ -258,6 +288,20 @@ describe("staging deploy failure paths and cleanup", () => {
     await verifyStagingHealth(depsFor(runner, http), "https://g1q-testrun-abc123.workers.dev", STAGING_OPERATOR_TOKEN)
     expect(apiCalls).toBe(2)
     expect(http.calls.length).toBe(4)
+
+    const htmlHttp = new FakeStagingHttp()
+    let healthCalls = 0
+    htmlHttp.handler = url => {
+      if (!url.endsWith("/health") || url.endsWith("/api/health")) return undefined
+      healthCalls += 1
+      return healthCalls === 1
+        ? { status: 404, body: '<title>Page not found</title><link rel="icon" href="https://workers.cloudflare.com/favicon.ico">' }
+        : undefined
+    }
+    const htmlRunner = new FakeCfRunner()
+    await verifyStagingHealth(depsFor(htmlRunner, htmlHttp), "https://g1q-testrun-abc123.workers.dev", STAGING_OPERATOR_TOKEN)
+    expect(healthCalls).toBe(2)
+    expect(htmlHttp.calls.map(call => call.url.endsWith("/api/health"))).toEqual([false, false, true])
   })
 })
 
@@ -285,8 +329,10 @@ describe("guarded staging teardown via existing cleanup", () => {
   test("deletes exact staging resources, verifies absence and removes generated local artifacts", async () => {
     const runner = seededRunner()
     const config = stagingConfig()
-    await runner.files.write(resolve(STAGING_ROOT, "cloudflare.config.ts"), "// Generated by scripts/g1-qualification/staging-deploy.ts for disposable staging only.\n")
-    await runner.files.write(resolve(STAGING_ROOT, `.wrangler/g1-staging/${STAGING_RUN_ID}/secrets.json`), "{}")
+    const deployDir = resolve(STAGING_ROOT, stagingDeployDir(STAGING_RUN_ID))
+    await runner.files.write(resolve(deployDir, "cloudflare.config.ts"), `${GENERATED_STAGING_CONFIG_MARKER}\n`)
+    await runner.files.write(resolve(deployDir, "package.json"), "{\"private\":true}\n")
+    await runner.files.write(resolve(deployDir, stagingSecretsRelativePath()), "{}")
     const result = await teardown(runner)
     expect(result.ok).toBe(true)
     expect(result.cleanup).toMatchObject({
@@ -301,6 +347,31 @@ describe("guarded staging teardown via existing cleanup", () => {
     expect(callIndex(runner, "workers delete")).toBeLessThan(callIndex(runner, "containers applications delete"))
     expect(callIndex(runner, "containers applications delete")).toBeLessThan(callIndex(runner, "d1 delete"))
     expect(callIndex(runner, "d1 delete")).toBeLessThan(callIndex(runner, "r2 buckets delete"))
+  })
+
+  test("removes only owned workspaces/tenants objects from the disposable staging R2 bucket", async () => {
+    const runner = seededRunner()
+    const bucket = stagingConfig().r2Bucket
+    runner.r2.set(bucket, [
+      "workspaces/tenant/g1a/agent/a1/workspace-1.tar.gz",
+      "tenants/g1a/agents/a1/account/state.tar.gz",
+    ])
+    const result = await teardown(runner)
+    expect(result.ok).toBe(true)
+    expect(runner.r2.has(bucket)).toBe(false)
+    expect(runner.calls.some(call => call.startsWith("r2 objects delete "))).toBe(true)
+    expect(runner.calls.some(call => call.startsWith("r2 objects delete workspaces/"))).toBe(true)
+  })
+
+  test("refuses a non-empty R2 bucket containing an unrecognized object key", async () => {
+    const runner = seededRunner()
+    const bucket = stagingConfig().r2Bucket
+    runner.r2.set(bucket, ["workspaces/tenant/g1a/agent/a1/workspace-1.tar.gz", "foreign-object"])
+    const result = await teardown(runner)
+    expect(result.ok).toBe(false)
+    expect(result.cleanup).toMatchObject({ attempted: true, confirmed: false, r2Absent: false })
+    expect(runner.calls.some(call => call.startsWith("r2 objects delete "))).toBe(false)
+    expect(runner.r2.has(bucket)).toBe(true)
   })
 
   test("refuses to delete a non-empty R2 bucket and leaves resources quarantined", async () => {

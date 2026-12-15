@@ -103,6 +103,12 @@ class CfCliD1Statement implements D1StatementLike {
   }
 }
 
+/** cf d1 query takes a JSON request body so bound params keep their positions and JSON types. */
+export function d1QueryArgs(databaseID: string, sql: string, params: readonly unknown[]): string[] {
+  const body = JSON.stringify(params.length > 0 ? { sql, params } : { sql })
+  return ["d1", "query", databaseID, "--body", body]
+}
+
 /** Narrow deployed D1 adapter through the supported cf CLI; tests inject their own D1 fake. */
 export class CfCliD1 implements D1Like {
   constructor(readonly databaseID: string) {}
@@ -112,9 +118,7 @@ export class CfCliD1 implements D1Like {
   }
 
   async query(sql: string, params: readonly unknown[]): Promise<unknown[]> {
-    const args = ["d1", "query", this.databaseID, "--sql", sql]
-    if (params.length > 0) args.push("--params", JSON.stringify(params))
-    const child = Bun.spawn(["cf", ...args], { stdout: "pipe", stderr: "pipe" })
+    const child = Bun.spawn(["cf", ...d1QueryArgs(this.databaseID, sql, params)], { stdout: "pipe", stderr: "pipe" })
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
@@ -191,7 +195,13 @@ async function main(): Promise<void> {
     await Bun.write(resolve(dir, `g1-${output.suite}-deployed.json`), json)
     await Bun.write(resolve(dir, `g1-${output.suite}-deployed.md`), renderReceiptMarkdown(receipt, scan))
   }
-  console.log(JSON.stringify({ ok: true, runID: env.target.runID, suites: outputs.map(o => o.suite), receiptDir: dir }))
+  const failedChecks = outputs.flatMap(output =>
+    output.checks.filter(check => !check.pass).map(check => `${output.suite}:${check.checkID}`))
+  console.log(JSON.stringify({
+    ok: failedChecks.length === 0, runID: env.target.runID,
+    suites: outputs.map(o => o.suite), failedChecks, receiptDir: dir,
+  }))
+  if (failedChecks.length > 0) process.exitCode = 1
 }
 
 if (import.meta.main) {
