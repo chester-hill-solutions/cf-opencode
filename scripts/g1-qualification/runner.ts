@@ -4,6 +4,7 @@ import type { D1Like } from "./d1"
 import type { CoreFixture, SeedKey } from "./seed"
 import type { CandidateSnapshot } from "./receipt"
 import type { EgressSeams, LifecycleSeams, PlatformFaultMode, R2Probe } from "./seams"
+import type { BrowserSessionSeam } from "./browser-session"
 
 export interface SuiteSeams {
   now: () => number
@@ -43,6 +44,7 @@ export interface SuiteContext {
   egress?: EgressSeams
   r2?: R2Probe
   lifecycle?: LifecycleSeams
+  browserSession?: BrowserSessionSeam
 }
 
 export function resolveSeams(ctx: SuiteContext): SuiteSeams {

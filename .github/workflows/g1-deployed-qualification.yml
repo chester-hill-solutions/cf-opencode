@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      suite_filter:
+        description: Optional comma-separated suite labels (core, r1-9-extended, r1-8-extended, r1-3-mutations, r1-7, g1-c)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -68,6 +73,8 @@ jobs:
       G1_CANDIDATE_COMMIT: ${{ github.sha }}
       G1_EXPECTED_COMMIT: ${{ vars.G1_APPROVED_COMMIT }}
       G1_WORKER_VARS_JSON: ${{ vars.G1_WORKER_VARS_JSON }}
+      G1_SUITE_FILTER: ${{ inputs.suite_filter }}
+      G1_LEASE_RENEW_MAX_WAIT_MS: ${{ vars.G1_LEASE_RENEW_MAX_WAIT_MS }}
       G1_WORKER_SECRET_NAMES: OPERATOR_TOKEN,VAULT_MASTER_KEY,BETTER_AUTH_SECRET
       G1_OPERATOR_TOKEN: ${{ secrets.G1_OPERATOR_TOKEN }}
       G1_VAULT_MASTER_KEY: ${{ secrets.G1_VAULT_MASTER_KEY }}

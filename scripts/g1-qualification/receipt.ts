@@ -99,7 +99,7 @@ export const OBSERVED_KEY_ALLOWLIST: ReadonlySet<string> = new Set([
   "excludedFromClaim", "pathObserved", "basePathObserved", "eventedPathObserved", "internetPolicy", "diagnostic",
   "secretScanClean", "markerScanClean", "checkpointOwnedBeforeRead", "crossTenantUnchanged",
   "sameConversationState", "authRejected", "sessionCookieScoped", "agentSwitchDenied", "originRejected",
-  "failVisible", "queuedClearedOnly",
+  "failVisible", "queuedClearedOnly", "leaseBefore",
 ])
 
 export const COUNT_KEY_ALLOWLIST: ReadonlySet<string> = new Set([

@@ -14,6 +14,8 @@ import { preflightErrorCode, loadRepoCandidate, readRequiredEnvironment, runPref
 import { renderReceiptMarkdown, serializeReceipt, type CleanupReceipt, type QualificationReceipt } from "./receipt"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed, seedCoreFixture, type CoreFixture } from "./seed"
 import { CfCliR2Probe } from "./deployed-probes"
+import { createDeployedLifecycle } from "./deployed-lifecycle"
+import { createDeployedBrowserSession } from "./browser-session"
 import type { SuiteContext, SuiteOutput } from "./runner"
 
 export const CONFIGURED_SUITES = {
@@ -208,6 +210,8 @@ async function main(): Promise<void> {
     client, operatorToken: env.operatorToken, fixture, db, runID: env.target.runID,
     candidate: snapshot.candidate,
     ...(r2Bucket ? { r2: new CfCliR2Probe(r2Bucket) } : {}),
+    browserSession: createDeployedBrowserSession({ baseUrl: env.target.url, db }),
+    lifecycle: createDeployedLifecycle({ client, operatorToken: env.operatorToken, fixture }),
   }
   const outputs = await runAllSuites(ctx)
   const dir = process.env.G1_RECEIPT_DIR || resolve(root, ".wrangler/g1-receipts")
