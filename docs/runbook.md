@@ -37,7 +37,7 @@ Everything deploys through Cloudflare, driven by `cf`. There is no laptop deploy
 
 | Change | Path | Notes |
 |---|---|---|
-| Worker code | push to `main` | Workers Builds clones, runs `bun install --frozen-lockfile`, deploys |
+| Worker code | push to `main` | Workers Builds clones, runs `bun install --frozen-lockfile`, deploys with `bunx --no-install wrangler deploy` |
 | Container image | Image workflow ([`.github/workflows/image.yml`](../.github/workflows/image.yml)) | Builds, pushes both registry paths, opens a digest-bump PR |
 | Manual Worker build | `cf builds deploy-hooks trigger <hook-uuid>` | Same trigger, no commit needed |
 
@@ -93,9 +93,10 @@ and `!check` remain limited to the configured check channel. [Slack installation
 review and were not migrated` (and the same for both Durable Object exports), so the generated
 `cloudflare.config.ts` would drop the Conversation class's image list and `cf deploy` would ship a
 Worker without containers. Until `cf` can migrate containers, the Workers Builds deploy command
-stays Cloudflare's default, `npx wrangler deploy` — the builder's own command, not a laptop habit,
-and the only wrangler call left in this repo's pipeline. When it can, run `cf migrate` and switch
-the command to `npx cf deploy`; `parliament-facts` already deploys that way.
+stays `bunx --no-install wrangler deploy` — the builder's own Bun command, using the pinned
+dependency installed by `bun install --frozen-lockfile`, not a laptop habit, and the only wrangler
+call left in this repo's pipeline. When it can, run `cf migrate` and switch the command to
+`bunx cf@1.1.0 deploy`; `parliament-facts` already deploys that way.
 
 The build configuration carries one environment variable that is not in the repository:
 `NODE_AUTH_TOKEN`, a classic GitHub token with `read:packages`, because
