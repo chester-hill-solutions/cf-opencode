@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Locator, type Page, type Route } from "playwright"
+import { verifyJump } from "./smoke-chat-jump"
 import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
@@ -585,6 +586,8 @@ async function approvals(page: Page, state: State) {
   const radio = (name: string) => page.getByRole("radio", { name, exact: true })
   const send = button(page, "Send decision")
   await button(page, "View requests").click()
+  assert(await page.locator("#questions-heading").evaluate(node => node === document.activeElement))
+  assert(await button(page, "Jump to latest").isHidden())
   assert.equal(await page.locator(".chat-layout").evaluate(node => node.scrollTop), 0)
   await page.locator('[data-message-id="second"]').getByText("shell: bun test").waitFor()
   assert.equal(await page.getByText("Another turn").count(), 0)
@@ -664,6 +667,7 @@ async function follow(page: Page, state: State) {
     await stagedFollow(page)
   }
   await verifyPrepend(page, state, check, atBottom)
+  await verifyJump(page, state.key, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })
