@@ -15,9 +15,9 @@
     "build:ui": "bun scripts/build-ui.ts",
     "dev:ui": "bun scripts/dev-ui.ts",
     "deploy": "wrangler deploy",
-    "typecheck": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && tsc --noEmit && tsc -p tsconfig.tests.json && tsc -p tsconfig.worker-tests.json && tsc -p tsconfig.ui.json && tsc -p scripts/native-storage-qualification/tsconfig.json && tsc -p scripts/provider-egress-qualification/tsconfig.json && bun run --cwd runtime/opencode typecheck",
+    "typecheck": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && tsc --noEmit && tsc -p tsconfig.tests.json && tsc -p tsconfig.worker-tests.json && tsc -p tsconfig.ui.json && tsc -p scripts/native-storage-qualification/tsconfig.json && tsc -p scripts/provider-egress-qualification/tsconfig.json && tsc -p scripts/g1-qualification/tsconfig.json && bun run --cwd runtime/opencode typecheck",
     "check:config": "bun scripts/check-config.mjs",
-    "test": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && bun test tests scripts/native-storage-qualification/*.test.ts scripts/provider-egress-qualification/*.test.ts && bun run --cwd runtime/opencode test",
+    "test": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && bun test tests scripts/native-storage-qualification/*.test.ts scripts/provider-egress-qualification/*.test.ts scripts/g1-qualification/*.test.ts && bun run --cwd runtime/opencode test",
     "test:workers": "vitest run",
     "coverage:core": "bun test --coverage-reporter=lcov --coverage-dir=.wrangler/coverage/core tests",
     "coverage:workers": "vitest run --coverage --coverage.provider=v8 --coverage.include='src/**/*.ts' --coverage.reporter=lcovonly --coverage.reportsDirectory=.wrangler/coverage/workers --maxWorkers=3",
@@ -45,7 +45,8 @@
     "check:tenancy-boundaries": "bun scripts/check-tenancy-boundaries.ts",
     "check:graders": "bun test bench/comparison/qualification.test.ts bench/comparison/publication.test.ts && bun scripts/check-graders.mjs",
     "check:quality": "bun run check:tenancy-boundaries && bun run check:lint-ratchet && bun run check:graders && bun run check:strict-types && bun run check:dry && bun run check:telemetry && bun run check:file-size",
-    "ci:local": "bun run check:config && bun run typecheck && bun scripts/provider-egress-qualification/preflight.ts && bun run build:ui && bun run check:quality && bun run check:client-bundle && bun run test && bun run test:workers"
+    "ci:local": "bun run check:config && bun run typecheck && bun scripts/provider-egress-qualification/preflight.ts && bun run build:ui && bun run check:quality && bun run check:client-bundle && bun run test && bun run test:workers",
+    "qualification:g1": "tsc -p scripts/g1-qualification/tsconfig.json && bun test scripts/g1-qualification/*.test.ts && bun scripts/g1-qualification/preflight.ts --repo-only"
   },
   "dependencies": {
     "@aboiteau/ui": "workspace:*",

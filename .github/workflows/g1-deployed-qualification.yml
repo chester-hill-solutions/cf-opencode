@@ -1,0 +1,125 @@
+name: G1 Deployed Qualification
+
+# MANUAL, OPT-IN, DISPOSABLE STAGING ONLY. Authored but NOT dispatched.
+# Runs the offline-testable G1 harness core against an already provisioned,
+# user-approved disposable staging deployment, then always deletes the exact
+# staging resources named by G1_STAGING_* and verifies absence. No production
+# credentials, URLs, D1/R2/DO ids or deploy commands are part of this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type run-disposable-g1-qualification to approve one disposable staging run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g1-deployed-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: inputs.confirm == 'run-disposable-g1-qualification'
+    runs-on: ubuntu-latest
+    environment: g1-staging-qualification
+    timeout-minutes: 60
+    env:
+      G1_RUN_ID: ${{ vars.G1_RUN_ID }}
+      G1_STAGING_URL: ${{ vars.G1_STAGING_URL }}
+      G1_STAGING_WORKER_NAME: ${{ vars.G1_STAGING_WORKER_NAME }}
+      G1_STAGING_CONTAINER_NAME: ${{ vars.G1_STAGING_CONTAINER_NAME }}
+      G1_STAGING_ACCOUNT_ID: ${{ vars.G1_STAGING_ACCOUNT_ID }}
+      G1_STAGING_D1_ID: ${{ vars.G1_STAGING_D1_ID }}
+      G1_STAGING_D1_NAME: ${{ vars.G1_STAGING_D1_NAME }}
+      G1_STAGING_R2_BUCKET: ${{ vars.G1_STAGING_R2_BUCKET }}
+      G1_STAGING_DO_IDS: ${{ vars.G1_STAGING_DO_IDS }}
+      G1_APPROVAL_CONFIRM: ${{ inputs.confirm }}
+      G1_APPROVAL_BILLING: ${{ vars.G1_APPROVAL_BILLING }}
+      G1_APPROVAL_SECURITY: ${{ vars.G1_APPROVAL_SECURITY }}
+      G1_APPROVAL_REF: ${{ vars.G1_APPROVAL_REF }}
+      G1_APPROVAL_SHARED_ACCOUNT: ${{ vars.G1_APPROVAL_SHARED_ACCOUNT }}
+      G1_MAX_CONTAINERS: ${{ vars.G1_MAX_CONTAINERS }}
+      G1_MAX_CONTAINER_MINUTES: ${{ vars.G1_MAX_CONTAINER_MINUTES }}
+      G1_PROVIDER_SPEND_CAP_USD: "0"
+      G1_TENANCY_MODE: strict
+      G1_IMAGE_PROFILE: custom-1cpu-2gib
+      G1_CANDIDATE_COMMIT: ${{ github.sha }}
+      G1_EXPECTED_COMMIT: ${{ vars.G1_APPROVED_COMMIT }}
+      G1_APPLIED_MIGRATIONS: ${{ vars.G1_APPLIED_MIGRATIONS }}
+      G1_WORKER_VARS_JSON: ${{ vars.G1_WORKER_VARS_JSON }}
+      G1_WORKER_SECRET_NAMES: OPERATOR_TOKEN,VAULT_MASTER_KEY,BETTER_AUTH_SECRET
+      G1_OPERATOR_TOKEN: ${{ secrets.G1_OPERATOR_TOKEN }}
+      G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install cf
+        run: |
+          bun install --global cf@1.1.0
+          cf --version
+
+      - name: Install harness dependencies
+        run: bun install --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+
+      - name: Preflight production guard and offline core tests
+        run: |
+          set -euo pipefail
+          bun scripts/g1-qualification/preflight.ts
+          bun test scripts/g1-qualification/*.test.ts
+
+      - name: Run deployed G1 qualification suites
+        run: bun scripts/g1-qualification/run.ts
+
+      - name: Upload allowlisted redacted receipts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-deployed-receipts
+          path: ${{ runner.temp }}/g1-receipts/g1-*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Cleanup disposable staging resources
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Re-run the production guard before any deletion. If it fails, do not delete.
+          bun scripts/g1-qualification/preflight.ts --repo-only >/dev/null
+          bun scripts/g1-qualification/preflight.ts >/dev/null
+          set +e
+          cf workers delete "$G1_STAGING_WORKER_NAME" --force || true
+          export CONTAINER_NAME="$G1_STAGING_CONTAINER_NAME"
+          APP_IDS=$(cf containers applications list --name "$CONTAINER_NAME" | node -e 'const input = require("node:fs").readFileSync(0, "utf8"); let apps = []; try { const parsed = JSON.parse(input); apps = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.result) ? parsed.result : []); } catch {} for (const app of apps) if (app && app.name === process.env.CONTAINER_NAME && typeof app.id === "string" && app.id) console.log(app.id)')
+          for APP_ID in $APP_IDS; do
+            [ -n "$APP_ID" ] || continue
+            cf containers applications delete "$APP_ID" --force || true
+          done
+          cf d1 delete "$G1_STAGING_D1_ID" --force || true
+          cf r2 buckets delete "$G1_STAGING_R2_BUCKET" --force || true
+          rm -rf "$G1_RECEIPT_DIR"
+          set -e
+          if cf workers get "$G1_STAGING_WORKER_NAME" >/dev/null 2>&1; then
+            echo "cleanup unconfirmed: disposable Worker still exists" >&2
+            exit 1
+          fi
+          if cf d1 get "$G1_STAGING_D1_ID" >/dev/null 2>&1; then
+            echo "cleanup unconfirmed: disposable D1 still exists" >&2
+            exit 1
+          fi

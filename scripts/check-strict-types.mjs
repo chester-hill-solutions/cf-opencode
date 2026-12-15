@@ -7,7 +7,7 @@ import { checkCounts } from './lib/count-ratchet.mjs';
 // checks separately so adoption preserves behavior while every new diagnostic fails.
 export function strictTypeCounts(root = process.cwd(), configs = ['tsconfig.json', 'tsconfig.tests.json', 'tsconfig.worker-tests.json', 'tsconfig.ui.json',
     'scripts/native-storage-qualification/tsconfig.json', 'scripts/provider-egress-qualification/tsconfig.json',
-    'runtime/opencode/tsconfig.json']) {
+    'scripts/g1-qualification/tsconfig.json', 'runtime/opencode/tsconfig.json']) {
   const counts = {};
   for (const config of configs) {
     const path = resolve(root, config);
