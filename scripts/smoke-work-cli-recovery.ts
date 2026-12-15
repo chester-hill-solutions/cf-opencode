@@ -9,7 +9,9 @@ import { pathToFileURL } from "node:url"
 import { readWorkTurnLink } from "../src/work-turn-link"
 import { bytesToHex } from "../src/control-auth"
 import { accountingPolicyConfig, accountingPolicyStart } from "../test/helpers/accounting-policy"
+import { applyMigration } from "../test/helpers/tenancy-schema"
 import { usageLogResponse } from "../test/helpers/usage-log"
+import { setAccountQuotaPolicy, setTenantQuotaPolicy } from "../src/tenancy-quota"
 
 const project = dirname(import.meta.dir)
 const conversation = "tenant:portable:agent:issue:work"
@@ -218,15 +220,17 @@ try {
   local = open(0)
   const url = await local.ready, origin = url.origin
   const db = await local.getD1Database("TENANCY")
-  for (const file of ["0001_tenancy.sql", "0004_api_keys.sql"]) {
+  const migrationDb = db as unknown as Parameters<typeof applyMigration>[0]
+  for (const file of ["0001_tenancy.sql", "0004_api_keys.sql", "0005_tenancy_quota.sql", "0006_quota_integration.sql"]) {
     const sql = await Bun.file(join(project, "migrations", file)).text()
-    for (const statement of sql.split("\n").filter(line => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA")).join("\n").split(";").map(item => item.trim()).filter(Boolean)) {
-      await db.prepare(statement).run()
-    }
+    await applyMigration(migrationDb, sql)
   }
   const now = Date.now()
   await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES ('portable','TPORTABLE','Portable',?1)").bind(now).run()
   await db.prepare("INSERT INTO agents (id, tenant_id, name, created_at) VALUES ('issue','portable','Issue',?1)").bind(now).run()
+  const quotaDb = db as unknown as Parameters<typeof setAccountQuotaPolicy>[0]
+  await setAccountQuotaPolicy(quotaDb, { maxContainers: 10 }, { now })
+  await setTenantQuotaPolicy(quotaDb, "portable", { maxContainers: 10 }, { now })
   const kid = tenantKey.split("_")[2] ?? ""
   const digest = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tenantKey))))
   await db.prepare("INSERT INTO api_keys (id, token_sha256, token_prefix, tenant_id, agent_id, scope_kind, slack_team_id, channel_id, capabilities, name, created_by, created_at) VALUES (?1, ?2, ?3, 'portable', NULL, 'tenant', NULL, NULL, ?4, 'smoke', 'operator', ?5)")
