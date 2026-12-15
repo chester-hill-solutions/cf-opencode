@@ -1,7 +1,12 @@
 import { resolve } from "node:path"
 import { runR13 } from "./r1-3"
+import { runR13Mutations } from "./r1-3-mutations"
 import { runR18 } from "./r1-8"
+import { runR18Extended } from "./r1-8-extended"
 import { runR19 } from "./r1-9"
+import { runR19Extended } from "./r1-9-extended"
+import { runR17 } from "./r1-7"
+import { runG1C } from "./g1-c"
 import type { HttpClient } from "./http"
 import { HttpClient as Client } from "./http"
 import { readAppliedMigrations, type D1BoundStatementLike, type D1Like, type D1StatementLike } from "./d1"
@@ -12,18 +17,23 @@ import type { SuiteContext, SuiteOutput } from "./runner"
 
 export const CONFIGURED_SUITES = {
   "r1-9": { status: "implemented", receiptSuite: "r1-9-core" },
+  "r1-9-extended": { status: "implemented", receiptSuite: "r1-9-extended" },
   "r1-8": { status: "implemented", receiptSuite: "r1-8-quota" },
+  "r1-8-extended": { status: "implemented", receiptSuite: "r1-8-extended" },
   "r1-3": { status: "implemented", receiptSuite: "r1-3-lifecycle" },
+  "r1-3-mutations": { status: "implemented", receiptSuite: "r1-3-lifecycle-mutations" },
   "g1-c": {
-    status: "follow-up",
-    reason: "Requires approved provider fixture, browser Work checks, neutral client and Slack E27 workspace.",
+    status: "implemented",
+    receiptSuite: "g1-c-parity",
+    reason: "Offline CLI/neutral/MCP parity against fake backends; Work/browser and Slack phases gated as manual follow-ups.",
   },
   "r1-7": {
-    status: "follow-up",
-    reason: "Reuse/extend scripts/provider-egress-qualification and its allowlist rules; do not duplicate its probe contract.",
+    status: "implemented",
+    receiptSuite: "r1-7-egress",
+    reason: "Reuses scripts/provider-egress-qualification fixture/result/scan rules and allowlist contract; container probes are injectable seams offline.",
   },
-  browser: { status: "follow-up", reason: "E20/E26 Playwright Work checks require approved browser fixture." },
-  slack: { status: "follow-up", reason: "E27 requires private staging Slack workspace and app credentials." },
+  browser: { status: "follow-up", reason: "E20/E26 Playwright Work checks require approved browser fixture (manual phase)." },
+  slack: { status: "follow-up", reason: "E27 requires private staging Slack workspace and app credentials (manual phase)." },
 } as const
 
 export async function runCoreSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
@@ -31,6 +41,16 @@ export async function runCoreSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
   const r18 = await runR18(ctx)
   const r13 = await runR13(ctx)
   return [r19, r18, r13]
+}
+
+export async function runAllSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
+  const core = await runCoreSuites(ctx)
+  const r19Extended = await runR19Extended(ctx)
+  const r18Extended = await runR18Extended(ctx)
+  const r13Mutations = await runR13Mutations(ctx)
+  const r17 = await runR17(ctx)
+  const g1c = await runG1C(ctx)
+  return [...core, r19Extended, r18Extended, r13Mutations, r17, g1c]
 }
 
 export function buildReceipt(input: {
@@ -158,8 +178,9 @@ async function main(): Promise<void> {
   })
   const ctx: SuiteContext = {
     client, operatorToken: env.operatorToken, fixture, db, runID: env.target.runID,
+    candidate: snapshot.candidate,
   }
-  const outputs = await runCoreSuites(ctx)
+  const outputs = await runAllSuites(ctx)
   const dir = process.env.G1_RECEIPT_DIR || resolve(root, ".wrangler/g1-receipts")
   const scan = { secrets: [env.operatorToken, ...fixture.secretScan.secrets], markers: fixture.secretScan.markers }
   for (const output of outputs) {

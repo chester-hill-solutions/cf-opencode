@@ -114,9 +114,9 @@ describe("core suite runners against fake HTTP/SSE deployment and injected D1", 
         for (const token of harness.fixture.secretScan.secrets) expect(serialized).not.toContain(token)
         for (const marker of harness.fixture.secretScan.markers) expect(serialized).not.toContain(marker)
       }
-      expect(CONFIGURED_SUITES["r1-7"].status).toBe("follow-up")
+      expect(CONFIGURED_SUITES["r1-7"].status).toBe("implemented")
       expect(CONFIGURED_SUITES["r1-7"].reason).toContain("provider-egress-qualification")
-      expect(CONFIGURED_SUITES["g1-c"].status).toBe("follow-up")
+      expect(CONFIGURED_SUITES["g1-c"].status).toBe("implemented")
       expect(CONFIGURED_SUITES.slack.status).toBe("follow-up")
     } finally {
       harness.deployment.stop()
