@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
+import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
 const origin = "https://chat.invalid"
@@ -37,6 +38,7 @@ function fixture() {
     key: "", receipt: "", older: false, team: false, active: false, stopped: false, outage: false, writes: 0, replay: 0,
     admission: undefined as Awaited<ReturnType<typeof admittedRequest>> | undefined,
     emptyActivity: false, denyActivity: false, turnReads: 0,
+    olderRead: undefined as OlderRead | undefined,
     unexpected: [] as string[], answers: 0, stream: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(), show: Promise.withResolvers<void>(),
   }
   function turn(id: string) {
@@ -130,6 +132,12 @@ function fixture() {
       return route.fulfill({ json: { cancellation: turn("second").cancellation } })
     },
   }
+  function olderRead(route: Route, id: string, reply: boolean) {
+    const json = reply ? { available: true, replay: "retained", reply: "Earlier result " + id }
+      : { turn: { ...turn(id), workOrder: { goal: "Earlier goal " + id } } }
+    if (state.olderRead) return state.olderRead(route, id, reply, json)
+    return route.fulfill({ json })
+  }
   function handleConversation(route: Route, path: string) {
     const [, key, suffix] = /^\/api\/conversations\/([^/]+)\/(.*)$/.exec(path) ?? []
     assert(key && suffix && !state.team)
@@ -139,10 +147,7 @@ function fixture() {
     assert.equal(state.key, decoded)
     const older = /^turns\/(old[1-6])(\/reply)?$/.exec(suffix)
     if (older?.[1] && state.older && route.request().method() === "GET") {
-      const id = older[1]
-      const json = older[2] ? { available: true, replay: "retained", reply: "Earlier result " + id }
-        : { turn: { ...turn(id), workOrder: { goal: "Earlier goal " + id } } }
-      return route.fulfill({ json })
+      return olderRead(route, older[1], Boolean(older[2]))
     }
     const action = conversation[route.request().method() + " " + suffix]
     assert(action, "Unexpected conversation route " + path)
@@ -412,6 +417,54 @@ async function homeBeforeReply(page: Page) {
   await atBottom(page)
 }
 
+async function stagedFollow(page: Page) {
+  const log = page.getByRole("log", { name: "Messages" })
+  const jump = button(page, "Jump to latest")
+  await atBottom(page)
+  assert(await jump.isHidden())
+  const probe = await log.evaluateHandle(box => {
+    const first = box.querySelector<HTMLElement>('[data-message-id="old2"]')
+    const second = box.querySelector<HTMLElement>('[data-message-id="old1"]')
+    if (!first || !second) throw new Error("Missing older rows")
+    const sample = { before: box.scrollTop, top: -1, firstGap: -1, secondGap: -1, trusted: false }
+    const gap = () => box.scrollHeight - box.clientHeight - box.scrollTop
+    // Grow a second row after the browser posts the first follow scroll, before React reads it.
+    const expand = (event: Event) => {
+      if (event.target !== box || box.scrollTop <= sample.before) return
+      document.removeEventListener("scroll", expand, true)
+      sample.trusted = event.isTrusted
+      sample.top = box.scrollTop
+      sample.firstGap = gap()
+      second.style.paddingBottom = "64px"
+      sample.secondGap = gap()
+    }
+    document.addEventListener("scroll", expand, true)
+    first.style.paddingBottom = "64px"
+    return {
+      sample,
+      clear() {
+        document.removeEventListener("scroll", expand, true)
+        first.style.removeProperty("padding-bottom")
+        second.style.removeProperty("padding-bottom")
+      },
+    }
+  })
+  try {
+    await page.waitForFunction(test => test.sample.top > 0, probe)
+    const sample = await probe.evaluate(test => test.sample)
+    assert(sample.trusted)
+    assert(sample.top - sample.before > 32)
+    assert(Math.abs(sample.firstGap) <= 2)
+    assert(sample.secondGap > 32)
+    await atBottom(page)
+    assert(await log.evaluate(box => box.scrollTop) - sample.top > 32)
+    assert(await jump.isHidden())
+  } finally {
+    await probe.evaluate(test => test.clear())
+    await probe.dispose()
+  }
+}
+
 async function settled(page: Page, selector: string) {
   await page.waitForFunction(slot => {
     const overlay = document.querySelector(slot)
@@ -546,7 +599,11 @@ async function follow(page: Page, state: State) {
   }
   await history(page)
   await earlier(page, state)
-  if (page.viewportSize()?.width === 375) await homeBeforeReply(page)
+  if (page.viewportSize()?.width === 375) {
+    await homeBeforeReply(page)
+    await stagedFollow(page)
+  }
+  await verifyPrepend(page, state, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })
