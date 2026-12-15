@@ -120,15 +120,6 @@ jobs:
           G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
         run: bun scripts/g1-qualification/run.ts
 
-      - name: Upload allowlisted redacted receipts
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: g1-deployed-receipts
-          path: ${{ runner.temp }}/g1-receipts/g1-*.json
-          if-no-files-found: ignore
-          retention-days: 7
-
       - name: Cleanup disposable staging resources
         if: ${{ always() }}
         shell: bash
@@ -140,6 +131,24 @@ jobs:
           # --teardown re-checks production guards, invokes the existing cleanup
           # module, verifies absence, and removes generated config/secrets.
           bun scripts/g1-qualification/preflight.ts --repo-only >/dev/null
-          rm -rf "$G1_RECEIPT_DIR"
-          bun scripts/g1-qualification/staging-deploy.ts --teardown
+          TEARDOWN_FILE="$RUNNER_TEMP/g1-teardown.json"
+          set +e
+          bun scripts/g1-qualification/staging-deploy.ts --teardown > "$TEARDOWN_FILE"
+          TEARDOWN_CODE=$?
+          set -e
+          if [ -d "$G1_RECEIPT_DIR" ] && [ -f "$TEARDOWN_FILE" ]; then
+            bun scripts/g1-qualification/finalize-receipts.ts "$G1_RECEIPT_DIR" "$TEARDOWN_FILE" || true
+          fi
           rm -rf ".wrangler/g1-staging/$G1_RUN_ID"
+          exit "$TEARDOWN_CODE"
+
+      - name: Upload allowlisted redacted receipts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-deployed-receipts
+          path: |
+            ${{ runner.temp }}/g1-receipts/g1-*.json
+            ${{ runner.temp }}/g1-receipts/g1-*.md
+          if-no-files-found: ignore
+          retention-days: 7

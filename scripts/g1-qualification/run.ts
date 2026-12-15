@@ -12,7 +12,8 @@ import { HttpClient as Client } from "./http"
 import { readAppliedMigrations, type D1BoundStatementLike, type D1Like, type D1StatementLike } from "./d1"
 import { preflightErrorCode, loadRepoCandidate, readRequiredEnvironment, runPreflight, type PreflightSnapshot } from "./preflight"
 import { renderReceiptMarkdown, serializeReceipt, type CleanupReceipt, type QualificationReceipt } from "./receipt"
-import { seedCoreFixture, type CoreFixture } from "./seed"
+import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed, seedCoreFixture, type CoreFixture } from "./seed"
+import { CfCliR2Probe } from "./deployed-probes"
 import type { SuiteContext, SuiteOutput } from "./runner"
 
 export const CONFIGURED_SUITES = {
@@ -43,14 +44,26 @@ export async function runCoreSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
   return [r19, r18, r13]
 }
 
+async function resetSuiteQuota(ctx: SuiteContext): Promise<void> {
+  await resetQuotaSeed(ctx.db)
+  await applyQuotaPolicies(ctx.db, baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents))
+}
+
 export async function runAllSuites(ctx: SuiteContext): Promise<SuiteOutput[]> {
-  const core = await runCoreSuites(ctx)
-  const r19Extended = await runR19Extended(ctx)
-  const r18Extended = await runR18Extended(ctx)
-  const r13Mutations = await runR13Mutations(ctx)
-  const r17 = await runR17(ctx)
-  const g1c = await runG1C(ctx)
-  return [...core, r19Extended, r18Extended, r13Mutations, r17, g1c]
+  const runners: Array<() => Promise<SuiteOutput[]>> = [
+    () => runCoreSuites(ctx),
+    () => runR19Extended(ctx).then(output => [output]),
+    () => runR18Extended(ctx).then(output => [output]),
+    () => runR13Mutations(ctx).then(output => [output]),
+    () => runR17(ctx).then(output => [output]),
+    () => runG1C(ctx).then(output => [output]),
+  ]
+  const outputs: SuiteOutput[] = []
+  for (const run of runners) {
+    await resetSuiteQuota(ctx)
+    outputs.push(...await run())
+  }
+  return outputs
 }
 
 export function buildReceipt(input: {
@@ -176,13 +189,15 @@ async function main(): Promise<void> {
       sharedAccountApproved: process.env.G1_APPROVAL_SHARED_ACCOUNT === "approved",
     },
   })
-  const client: HttpClient = new Client({ baseUrl: env.target.url })
+  const client: HttpClient = new Client({ baseUrl: env.target.url, defaultTimeoutMs: 60_000 })
   const fixture: CoreFixture = await seedCoreFixture({
     client, operatorToken: env.operatorToken, db, runID: env.target.runID,
   })
+  const r2Bucket = process.env.G1_STAGING_R2_BUCKET?.trim()
   const ctx: SuiteContext = {
     client, operatorToken: env.operatorToken, fixture, db, runID: env.target.runID,
     candidate: snapshot.candidate,
+    ...(r2Bucket ? { r2: new CfCliR2Probe(r2Bucket) } : {}),
   }
   const outputs = await runAllSuites(ctx)
   const dir = process.env.G1_RECEIPT_DIR || resolve(root, ".wrangler/g1-receipts")

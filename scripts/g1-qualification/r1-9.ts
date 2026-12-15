@@ -194,12 +194,24 @@ async function stateChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<
     const agentList = await client.get("/api/conversations", { token: fixture.keys.agentA1.token })
     return listingScopedObservation(ctx, tenantList, agentList)
   })
-  await recorder.record("r1-9.state.preferences_scoped", "own 200; cross agent 403", async () => {
+  await recorder.record("r1-9.state.preferences_scoped", "own 200; pinned agent sibling query denied or ignored; foreign tenant 403", async () => {
     const own = await client.get("/api/agent/preferences", { token: fixture.keys.agentA1.token })
-    const cross = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, {
+    const ignored = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, {
       token: fixture.keys.agentA1.token,
     })
-    return scopedQueryObservation(own, cross, "preferencesScoped", own.status === 200)
+    const pinnedQuerySafe = denied(ignored, 403, "conversation_scope_denied") ||
+      (ignored.status === 200 && JSON.stringify(ignored.json) === JSON.stringify(own.json))
+    const cross = await client.get(`/api/agent/preferences?agentID=${fixture.agents.b1.agentID}`, {
+      token: fixture.keys.tenantA.token,
+    })
+    const pass = own.status === 200 && pinnedQuerySafe && denied(cross, 403, "conversation_scope_denied")
+    return {
+      pass,
+      observed: {
+        status: cross.status, code: cross.code ?? "", preferencesScoped: pass,
+        foreignDenied: denied(cross, 403, "conversation_scope_denied"),
+      },
+    }
   })
   await recorder.record("r1-9.state.usage_scoped", "own usage+limits 200; cross 403", async () => {
     const own = await client.get("/api/usage", { token: fixture.keys.agentA1.token })

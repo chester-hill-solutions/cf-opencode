@@ -110,6 +110,10 @@ export class CheckRecorder {
         ...(observation.inputHashes ? { inputHashes: observation.inputHashes } : {}),
       })
     } catch (error) {
+      if (process.env.G1_DEBUG === "1") {
+        const message = error instanceof Error ? error.message : "unknown"
+        console.error("G1_CHECK_ERROR", checkID, message.slice(0, 240))
+      }
       this.checks.push({
         checkID,
         expected,

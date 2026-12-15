@@ -125,6 +125,7 @@ export interface ConversationAdmissionsOptions {
   }
   startStream(sessionID: string): Promise<void>
   waitUntil(promise: Promise<unknown>): void
+  runtimeGeneration?(): string | undefined
 }
 
 /** Owns local admission state, queue retry, and accepted-turn transition bookkeeping. */
@@ -768,10 +769,12 @@ export class ConversationAdmissions {
         await store.patch({ phase: "running" })
       }
       if (current.turnID) {
+        const runtimeGeneration = this.options.runtimeGeneration?.()
         await store.transitionTurn(current.turnID, {
           state: "running",
           startedAt: current.runStartedAt ?? dispatchedAt,
           ...(current.sessionID ? { sessionID: current.sessionID } : {}),
+          ...(runtimeGeneration ? { runtimeGeneration } : {}),
         })
       }
       await jobs.schedule("turn:observe", Date.now() + POLL_MS, {

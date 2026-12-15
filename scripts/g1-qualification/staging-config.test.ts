@@ -30,6 +30,9 @@ describe("staging deploy config validation", () => {
     expect(plan.workerVars.APP_ORIGIN).toBe("https://g1q-testrun-abc123.workers.dev")
     expect(plan.workerVars.PROVIDER_CHANNEL_MODES).toBe("off")
     expect(plan.workerVars.CONTAINER_INSTANCE_PROFILE).toBe("custom-1cpu-2gib")
+    expect(plan.workerVars.MCP_ENABLED).toBe("1")
+    expect(plan.workerVars.OPENCODE_MODEL).toBe("opencode/deepseek-v4.1-flash")
+    expect(plan.workerVars.IDLE_CLOSE_SECONDS).toBe("30")
     const serialized = JSON.stringify(plan)
     expect(serialized).not.toContain(STAGING_OPERATOR_TOKEN)
     expect(serialized).not.toContain(STAGING_VAULT_KEY)
@@ -37,6 +40,15 @@ describe("staging deploy config validation", () => {
     expect(plan.approvals.providerSpendCapUSD).toBe(0)
     const blankVars = validateStagingDeployConfig(stagingConfig({ G1_WORKER_VARS_JSON: "" }), stagingRepo())
     expect(blankVars.workerVars.TENANCY_MODE).toBe("strict")
+    const overridden = validateStagingDeployConfig(stagingConfig({
+      G1_WORKER_VARS_JSON: JSON.stringify({
+        TENANCY_MODE: "strict", APP_ORIGIN: "https://g1q-testrun-abc123.workers.dev",
+        EMAIL_FROM: "g1q@staging.invalid", MCP_ENABLED: "0", POLL_SECONDS: "1",
+      }),
+    }), stagingRepo())
+    expect(overridden.workerVars.MCP_ENABLED).toBe("0")
+    expect(overridden.workerVars.POLL_SECONDS).toBe("1")
+    expect(overridden.workerVars.TENANCY_MODE).toBe("strict")
   })
 
   test("refuses production account, URL, worker, D1, bucket and container resources", () => {

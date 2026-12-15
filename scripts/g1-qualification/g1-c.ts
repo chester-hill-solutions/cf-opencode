@@ -4,6 +4,7 @@ import {
   type SuiteContext, type SuiteOutput,
 } from "./runner"
 import { createNeutralClient } from "./neutral-client"
+import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
 
 function uniqueConversation(ctx: SuiteContext, suffix: string): string {
   return `tenant:${ctx.fixture.tenants.a.id}:agent:${ctx.fixture.agents.a1.agentID}:${ctx.fixture.channels.a1}:g1c-${ctx.runID}-${suffix}`
@@ -104,14 +105,14 @@ async function submitIdempotencyCheck(ctx: SuiteContext, recorder: CheckRecorder
     const interruptList = at(interruptTurns.json, "turns")
     const followUpPreserved = Array.isArray(interruptList) &&
       interruptList.some(item => stringField(item, "id") === followUp.id)
-    const cliConv = uniqueConversation(ctx, "cli-submit")
+    const cliConv = conv
     const cliArgs = ["submit", "--conversation", cliConv, "--text", text, "--key", "cli-idem"]
     const cliFirst = await runCli(cliArgs, { url: client.baseUrl, token })
     const cliReplay = await runCli(cliArgs, { url: client.baseUrl, token })
     const cliTurn = cliResultTurn(cliFirst)
     const cliReplayTurn = cliResultTurn(cliReplay)
     const cliOk = all(cliTurn.id !== undefined, cliTurn.id === cliReplayTurn.id, booleanField(cliReplay, "replayed") === true)
-    const mcpConv = uniqueConversation(ctx, "mcp-submit")
+    const mcpConv = conv
     const mcpArgs = { conversation: mcpConv, text, idempotencyKey: "mcp-idem", delivery: "queue" }
     const mcpFirst = await mcpCall(ctx, token, "submit", mcpArgs)
     const mcpReplay = await mcpCall(ctx, token, "submit", mcpArgs)
@@ -125,7 +126,7 @@ async function submitIdempotencyCheck(ctx: SuiteContext, recorder: CheckRecorder
     const turnIDMatched = all(cliOk, mcpOk, noDuplicate)
     const pass = all(first.status === 200, noDuplicate, changedRejected, steerRejected,
       interruptSettled, followUpPreserved, turnIDMatched)
-    await Promise.all([conv, idleConv, interruptConv, cliConv, mcpConv].map(key => cleanupConversation(ctx, key)))
+    await Promise.all([...new Set([conv, idleConv, interruptConv])].map(key => cleanupConversation(ctx, key)))
     return {
       pass,
       observed: {
@@ -319,12 +320,20 @@ async function manualPhaseCheck(ctx: SuiteContext, recorder: CheckRecorder): Pro
   })
 }
 
+async function prepareG1CQuota(ctx: SuiteContext): Promise<void> {
+  await resetQuotaSeed(ctx.db)
+  await applyQuotaPolicies(ctx.db, baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents))
+}
+
 export async function runG1C(ctx: SuiteContext): Promise<SuiteOutput> {
   const recorder = new CheckRecorder("g1-c-parity")
-  await submitIdempotencyCheck(ctx, recorder)
-  await statusParityCheck(ctx, recorder)
-  await interactionsParityCheck(ctx, recorder)
-  await cancelReconnectCheck(ctx, recorder)
+  const checks: Array<(ctx: SuiteContext, recorder: CheckRecorder) => Promise<void>> = [
+    submitIdempotencyCheck, statusParityCheck, interactionsParityCheck, cancelReconnectCheck,
+  ]
+  for (const check of checks) {
+    await prepareG1CQuota(ctx)
+    await check(ctx, recorder)
+  }
   await manualPhaseCheck(ctx, recorder)
   return recorder.output(
     [

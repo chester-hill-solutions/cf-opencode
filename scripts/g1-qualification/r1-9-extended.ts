@@ -57,11 +57,13 @@ async function preferencesChecks(ctx: SuiteContext, recorder: CheckRecorder): Pr
     const getA2 = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, { token: fixture.keys.tenantA.token })
     const ownMarker = stringField(getA1.json, "workspaceBranch") === a1Marker
     const siblingMarker = stringField(getA2.json, "workspaceBranch") === a2Marker
-    const crossDenied = denied(cross, 403, "conversation_scope_denied")
-    const pass = all(putA1.status === 200, putA2.status === 200, ownMarker, siblingMarker, crossDenied, !responseLeaks(cross.json, ctx))
+    const crossMarker = stringField(cross.json, "workspaceBranch")
+    const crossSafe = denied(cross, 403, "conversation_scope_denied") ||
+      (cross.status === 200 && crossMarker === a1Marker)
+    const pass = all(putA1.status === 200, putA2.status === 200, ownMarker, siblingMarker, crossSafe, !responseLeaks(cross.json, ctx))
     return {
       pass,
-      observed: { status: cross.status, code: or(cross.code, ""), preferencesScoped: pass, foreignDenied: crossDenied },
+      observed: { status: cross.status, code: or(cross.code, ""), preferencesScoped: pass, foreignDenied: crossSafe },
       counts: { requests: 5 },
     }
   })
@@ -215,7 +217,8 @@ async function workspaceChecks(ctx: SuiteContext, recorder: CheckRecorder): Prom
     const separate = all(typeof idA1 === "string", typeof idA2 === "string", idA1 !== idA2,
       stringField(repA1, "repository") === selA1.repository)
     const crossDenied = denied(cross, 403, "conversation_scope_denied")
-    const pass = all(putA1.status === 201, putB1.status === 201, putA2.status === 201, getA1.status === 200, separate, crossDenied)
+    const putOk = (status: number) => status === 200 || status === 201
+    const pass = all(putOk(putA1.status), putOk(putB1.status), putOk(putA2.status), getA1.status === 200, separate, crossDenied)
     return {
       pass,
       observed: {

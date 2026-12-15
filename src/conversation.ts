@@ -403,7 +403,7 @@ export class Conversation extends DurableObject<Env> {
         postChunked: (channel, text, threadTs, blocks) => this.slackAdapter.postChunked(channel, text, threadTs, blocks),
         count: (name) => this.count(name),
       },
-      startStream: sessionID => this.turnExecution.startStream(sessionID),
+      startStream: sessionID => this.turnExecution.startStream(sessionID), runtimeGeneration: () => this.runtime.generation,
       waitUntil: (promise) => ctx.waitUntil(promise),
     })
     this.automations = createConversationAutomations({ storage: ctx.storage, env, key: () => this.key,
