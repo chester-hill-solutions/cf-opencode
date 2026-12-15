@@ -246,6 +246,20 @@ export interface CoreFixture {
   secretScan: { secrets: string[]; markers: string[] }
 }
 
+export function baseQuotaPolicySeed(
+  tenants: { a: { id: string }; b: { id: string } },
+  agents: { a1: AgentRef },
+): QuotaPolicySeed {
+  return {
+    account: { maxContainers: 4 },
+    tenants: [
+      { tenantID: tenants.a.id, maxContainers: 2, containerMinutesDaily: 120, storageBytes: 1_048_576, storageObjects: 64, usageUSDaily: 1 },
+      { tenantID: tenants.b.id, maxContainers: 2, containerMinutesDaily: 120, storageBytes: 1_048_576, storageObjects: 64, usageUSDaily: 1 },
+    ],
+    agents: [{ tenantID: tenants.a.id, agentID: agents.a1.agentID, maxContainers: 2 }],
+  }
+}
+
 export async function seedCoreFixture(input: {
   client: HttpClient
   operatorToken: string
@@ -288,14 +302,7 @@ export async function seedCoreFixture(input: {
     }),
   }
   await resetQuotaSeed(db)
-  await applyQuotaPolicies(db, {
-    account: { maxContainers: 4 },
-    tenants: [
-      { tenantID: tenantA, maxContainers: 2, containerMinutesDaily: 120, storageBytes: 1_048_576, storageObjects: 64, usageUSDaily: 1 },
-      { tenantID: tenantB, maxContainers: 2, containerMinutesDaily: 120, storageBytes: 1_048_576, storageObjects: 64, usageUSDaily: 1 },
-    ],
-    agents: [{ tenantID: tenantA, agentID: agents.a1.agentID, maxContainers: 2 }],
-  })
+  await applyQuotaPolicies(db, baseQuotaPolicySeed({ a: { id: tenantA }, b: { id: tenantB } }, { a1: agents.a1 }))
   const unknownKeyToken = createUnknownKeyToken()
   const markers = {
     a1: `G1Q_${runID}_A1`,

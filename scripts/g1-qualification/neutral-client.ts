@@ -56,6 +56,19 @@ function parseSse(text: string): NeutralSseEvent[] {
   return text.split(/\n\n+/).map(parseBlock).filter((event): event is NeutralSseEvent => event !== undefined)
 }
 
+async function readBoundedStream(response: Response): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ""
+  const decoder = new TextDecoder()
+  let text = ""
+  for (;;) {
+    const chunk = await reader.read().catch(() => ({ done: true as const, value: undefined }))
+    if (chunk.done) break
+    text += chunk.value ? decoder.decode(chunk.value, { stream: true }) : ""
+  }
+  return text + decoder.decode()
+}
+
 function requestInit(method: "GET" | "POST", body: unknown, headers: Record<string, string>): RequestInit {
   const merged: Record<string, string> = { ...headers }
   if (body !== undefined && merged["content-type"] === undefined) merged["content-type"] = "application/json"
@@ -93,9 +106,17 @@ export function createNeutralClient(config: NeutralConfig) {
     events: async (key: string, lastEventId?: string): Promise<{ status: number; events: NeutralSseEvent[]; text: string }> => {
       const headers: Record<string, string> = { authorization: `Bearer ${config.token}`, accept: "text/event-stream" }
       if (lastEventId !== undefined) headers["last-event-id"] = lastEventId
-      const response = await fetch(base + pathFor(key, "/events"), { headers })
-      const text = await response.text()
-      return { status: response.status, events: parseSse(text), text }
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 3_000)
+      try {
+        const response = await fetch(base + pathFor(key, "/events"), { headers, signal: controller.signal })
+        const text = await readBoundedStream(response)
+        return { status: response.status, events: parseSse(text), text }
+      } catch {
+        return { status: 0, events: [], text: "" }
+      } finally {
+        clearTimeout(timer)
+      }
     },
   }
 }

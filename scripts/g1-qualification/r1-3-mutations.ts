@@ -3,6 +3,12 @@ import {
   type SuiteContext, type SuiteOutput,
 } from "./runner"
 import type { HttpResult } from "./http"
+import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
+
+async function resetQuotaForMutation(ctx: SuiteContext): Promise<void> {
+  await resetQuotaSeed(ctx.db)
+  await applyQuotaPolicies(ctx.db, baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents))
+}
 
 function uniqueConversation(ctx: SuiteContext, agent: { tenantID: string; agentID: string }, channel: string, suffix: string): string {
   return `tenant:${agent.tenantID}:agent:${agent.agentID}:${channel}:g1q-${ctx.runID}-${suffix}`
@@ -314,12 +320,16 @@ export async function runR13Mutations(ctx: SuiteContext): Promise<SuiteOutput> {
   const recorder = new CheckRecorder("r1-3-lifecycle-mutations")
   const { fixture } = ctx
   const activeKey = uniqueConversation(ctx, fixture.agents.a1, fixture.channels.a1, "active")
+  await resetQuotaForMutation(ctx)
   await startIsolationCheck(ctx, recorder, activeKey)
   await activeInspectionCheck(ctx, recorder, activeKey)
   const recycleKey = uniqueConversation(ctx, fixture.agents.a1, fixture.channels.a1, "recycle")
+  await resetQuotaForMutation(ctx)
   await recycleCheck(ctx, recorder, recycleKey)
   const idleKey = uniqueConversation(ctx, fixture.agents.a1, fixture.channels.a1, "idle")
+  await resetQuotaForMutation(ctx)
   await idleChecks(ctx, recorder, idleKey)
+  await resetQuotaForMutation(ctx)
   await concurrentCheck(ctx, recorder)
   return recorder.output(
     [

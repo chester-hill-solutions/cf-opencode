@@ -60,15 +60,17 @@ fresh run-scoped staging target, and staging-only secrets. It runs:
    no production config, removes generated local artifacts, and verifies
    unauthenticated `/health` and operator `/api/health`;
 3. full staging preflight against the deployed D1 and suites via
-   `scripts/g1-qualification/run.ts` (exits non-zero and lists failed checks
-   in its summary when any deployed check fails);
-4. redacted receipt upload;
-5. `if: always()` cleanup via `staging-deploy.ts --teardown`, which re-runs the
+   `scripts/g1-qualification/run.ts` (60s HTTP timeout, per-suite quota reset,
+   read-only deployed R2 probe, exits non-zero and lists failed checks in its
+   summary when any deployed check fails);
+4. `if: always()` cleanup via `staging-deploy.ts --teardown`, which re-runs the
    production guard, invokes the existing cleanup module (`cleanup.ts`) for the
    exact Worker/container apps/D1/R2 bucket (removing only `workspaces/` and
    `tenants/` objects from the run-scoped bucket), verifies absence, and removes
    generated deploy artifacts only when `cloudflare.config.ts` carries the
-   generated marker; unrecognized local files are preserved.
+   generated marker; unrecognized local files are preserved;
+5. `finalize-receipts.ts` patches the teardown cleanup block into every receipt
+   (JSON and Markdown), then the allowlisted redacted receipts are uploaded.
 
 `teardown_only: true` skips provisioning/deploy/suites and runs only the guarded
 teardown path. Direct CLI teardown is `bun scripts/g1-qualification/staging-deploy.ts
