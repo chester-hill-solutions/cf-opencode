@@ -541,6 +541,63 @@ async function observeReplies(page: Page, base: string, responses: Map<string, o
   return reads
 }
 
+async function abandonedReply(page: Page, fixture: Fixture) {
+  const conversation = "tenant:fixture:agent:primary:work-" + crypto.randomUUID()
+  const base = "/api/conversations/" + encodeURIComponent(conversation)
+  const sessionID = "started-session"
+  const held = { ...turn("started", "failed"), sessionID, startedAt: date, queuePosition: null, accounting: { state: "held" } }
+  const closed = { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
+    cancellation: { requested: true, observedStop: false, settled: true } }
+  const partial = { ...closed, id: "partial" }
+  const text = "The first check started."
+  const path = "/turns/started/reply"
+  const responses = new Map<string, object>([
+    ["/turns", { ...emptyWork, sessionID, phase: "settling", activeTurnID: held.id, turns: [held, partial],
+      lastProgress: { turnID: held.id, kind: "failed_unsettled", observedAt: null } }],
+    [path, { available: false, replay: "expired", reply: "" }],
+    ["/turns/partial/reply", { available: true, replay: "retained", reply: text }],
+    ["/questions", { questions: [] }],
+  ])
+  const reads = await observeReplies(page, base, responses)
+  await page.goto(origin + workTurnPath(conversation, held.id))
+  const row = page.getByRole("listitem", { name: "Selected run turn" })
+  const unavailable = row.getByText("No reply is currently retained.", { exact: true })
+  await unavailable.waitFor()
+  assert(await row.getByText("Usage hold active").isVisible())
+  assert.doesNotMatch(await row.innerText(), /operator|Cost unknown/i)
+  assert.deepEqual(reads, [path])
+  const next = { ...held, id: "next-b", state: "running" }
+  responses.set("/turns", { ...emptyWork, sessionID, phase: "running", activeTurnID: next.id, turns: [next, closed, partial],
+    lastProgress: { turnID: next.id, kind: "running", observedAt: null } })
+  await row.getByText("Usage hold active").waitFor({ state: "detached" })
+  for (const label of ["abandoned", "abandoned-reload"]) {
+    if (label === "abandoned-reload") await page.reload()
+    await unavailable.waitFor()
+    const previous = page.locator(".work-turn").filter({ has: page.getByText(partial.id, { exact: true }) })
+    await previous.locator("summary").press("Enter")
+    await previous.getByText(text, { exact: true }).waitFor()
+    await capture(page, label)
+    const running = page.locator(".work-turn").filter({ has: page.getByText(next.id, { exact: true }) })
+    assert.equal(await action(page, "Stop turn").count(), 1)
+    assert(await running.getByRole("button", { name: "Stop turn", exact: true }).isVisible())
+    assert(await running.getByText("Usage hold active").isVisible())
+    assert.doesNotMatch(await running.innerText(), /operator|Cost unknown|Interruption|Resume work|Reservation closed|No reply/i)
+    for (const item of [row, previous]) {
+      const body = await item.innerText()
+      assert.match(body, /\boperator\b/i)
+      assert.match(body, /Reservation closed\. Cost unknown\. Interruption unconfirmed\./)
+      assert.doesNotMatch(body, /interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|operator_abandoned|No reply was recorded/i)
+    }
+    assert.equal(await previous.locator("pre").innerText(), text)
+    assert.equal(await row.getByText(text).count(), 0)
+  }
+  const refresh = row.getByRole("button", { name: "Refresh reply" })
+  await Promise.all([page.waitForResponse(origin + base + path), refresh.press("Enter")])
+  assert(await refresh.evaluate(node => node === document.activeElement))
+  assert.deepEqual(reads, [path, path, "/turns/partial/reply", path, "/turns/partial/reply", path])
+  assert.deepEqual(fixture.counts, { dispatch: 0, lookup: 0 })
+}
+
 async function settlingReply(page: Page, fixture: Fixture) {
   const conversation = "tenant:fixture:agent:primary:work-" + crypto.randomUUID()
   const sessionID = "session-shared"
@@ -697,6 +754,7 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
 })
 try {
+  await scenario("operator closure preserves uncertain and partial replies", [], abandonedReply, 320)
   await scenario("open reply follows settlement without moving focus", [], settlingReply, 320)
   for (const width of [320, 1280]) await scenario("failed and live replies at " + width, [], failedReplies, width)
   await scenario("503 index refusal allows an explicit fresh send", ["index"], indexRefusal)

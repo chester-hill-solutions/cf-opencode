@@ -55,11 +55,15 @@ export const workAttentionLabel: Record<WorkAttention, string> = {
 
 type Milestone = Omit<WorkProgress, "turnID">
 
+function stopProgress(turn: TurnRecord) {
+  return turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned" ? "stop_confirmed" : "stop_settled"
+}
+
 function finishedMilestone(turn: TurnRecord, stopped: boolean): Milestone | undefined {
   if (!isTerminalTurn(turn.state) && turn.state !== "unknown") return undefined
   const observedAt = turn.finishedAt ?? null
   if (turn.state !== "cancelled" || !turn.cancellation?.settled) return { kind: turn.state, observedAt }
-  if (stopped) return { kind: turn.repositoryUsageUnknown ? "stop_confirmed" : "stop_settled", observedAt }
+  if (stopped) return { kind: stopProgress(turn), observedAt }
   return { kind: turn.startedAt === undefined ? "removed_from_queue" : "cancelled", observedAt }
 }
 

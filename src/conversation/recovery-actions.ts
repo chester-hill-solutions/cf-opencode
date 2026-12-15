@@ -1,8 +1,10 @@
 import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
 import type { ConversationUsage } from "./usage"
-import { classifyRecovery, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
+import { classifyRecovery, consistentOwner, recoveryOwner, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
 import { traceId } from "../telemetry"
 import { emitConversationTelemetry } from "./telemetry"
+
+export { orphanFreeState } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
 
@@ -33,7 +35,7 @@ export interface RecoveryActionsOptions {
   /** Destroy the container and release its lease; used only by force_stop. */
   forceStop(): Promise<{ stopped: boolean; released: boolean }>
   /** Retire a reservation without measured usage; used only by abandon. */
-  abandonReservation(reservation: BudgetReservation): Promise<boolean>
+  abandonReservation(reservation: BudgetReservation, owner: string): Promise<boolean>
   jobs: RecoveryJobsPort
 }
 
@@ -48,13 +50,16 @@ function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** Drop the pending prompts and delivery records a dead turn can never consume. */
-export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
-  const pending = Object.fromEntries(Object.entries(state.pending ?? {}).filter(([, sessionID]) => sessionID !== state.sessionID))
-  const permissionNotifications = Object.fromEntries(
-    Object.entries(state.permissionNotifications ?? {}).filter(([requestID]) => Object.hasOwn(pending, requestID)),
-  )
-  return { pending, permissionNotifications }
+function stopAllowed(status: UnknownRecord, expected: string, action: "force_stop" | "abandon"): boolean {
+  if (status.snapshotID !== expected || !Array.isArray(status.actions) || !status.actions.includes(action)) return false
+  // A prior operator reconciliation must finish through its own receipt.
+  const retirement = isRecord(status.authority) ? status.authority.retirement : undefined
+  return action !== "abandon" || !isRecord(retirement) || retirement.operatorReceiptID === undefined
+}
+
+function ownerConflict(state: ConversationState): Response {
+  const error = consistentOwner(state) ? "recovery owner changed" : "Cannot verify this turn owns the reservation. No turn was abandoned."
+  return Response.json({ error }, { status: 409 })
 }
 
 function errorMessage(error: unknown): string {
@@ -76,8 +81,11 @@ export class ConversationRecoveryActions {
     return this.recoveryAction
   }
 
-  async status(): Promise<UnknownRecord> {
-    const state = await this.options.store.get()
+  private async currentStatus(): Promise<UnknownRecord> {
+    return this.status(await this.options.store.recoveryState())
+  }
+
+  private async status(state: ConversationState): Promise<UnknownRecord> {
     const localReservation = isRecord(state.budgetReservation) &&
       typeof state.budgetReservation.reservationID === "string"
       ? state.budgetReservation.reservationID
@@ -145,7 +153,7 @@ export class ConversationRecoveryActions {
 
   async inspect(): Promise<Response> {
     try {
-      return Response.json(await this.status())
+      return Response.json(await this.currentStatus())
     } catch (error) {
       return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
     }
@@ -156,8 +164,7 @@ export class ConversationRecoveryActions {
     this.emitActionTelemetry("recovery.started", action, "started")
     try {
       const response = await this.options.withAdmissionLock(() => {
-        if (action === "force_stop") return this.forceStopOwned(expectedSnapshotID)
-        if (action === "abandon") return this.abandonOwned(expectedSnapshotID)
+        if (action === "force_stop" || action === "abandon") return this.forceStopOwned(expectedSnapshotID, action)
         return this.actOwned(action, expectedSnapshotID)
       })
       const durationMs = Date.now() - startedAt
@@ -180,15 +187,19 @@ export class ConversationRecoveryActions {
     }
   }
 
-  /** Stop a wedged runtime and release its lease; accounting is left untouched. */
-  private async forceStopOwned(expectedSnapshotID: string, action: "force_stop" | "abandon" = "force_stop"): Promise<Response> {
+  /** Keep the recovery fence through the optional retirement of this exact dispatch. */
+  private async forceStopOwned(expectedSnapshotID: string, action: "force_stop" | "abandon"): Promise<Response> {
     const live = this.options.live()
     if (live.pumping || this.recoveryAction) {
       return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
     }
-    const status = await this.status()
-    if (status.snapshotID !== expectedSnapshotID || !Array.isArray(status.actions) || !status.actions.includes(action)) {
+    const current = await this.options.store.recoveryState()
+    const status = await this.status(current)
+    if (!stopAllowed(status, expectedSnapshotID, action)) {
       return Response.json({ error: "recovery snapshot changed", recovery: status }, { status: 409 })
+    }
+    if (action === "abandon" && (!await this.ownsDispatch(current) || this.options.live().pumping)) {
+      return ownerConflict(current)
     }
     this.recoveryAction = true
     try {
@@ -196,40 +207,25 @@ export class ConversationRecoveryActions {
       if (!stopped.stopped || !stopped.released) {
         return Response.json({ error: "container stop or lease release was not confirmed", retryable: true }, { status: 503 })
       }
+      if (action === "abandon") return await this.abandonOwned(current)
       return Response.json({ ok: true, stopped: true, released: true }, { status: 200 })
     } finally {
       this.recoveryAction = false
     }
   }
 
-  /**
-   * Give up on a wedged turn: stop the runtime and release the lease (the same
-   * path as force_stop), retire the reservation, then return to idle so an
-   * operator can discard the session or continue.
-   */
-  private async abandonOwned(expectedSnapshotID: string): Promise<Response> {
-    const stopped = await this.forceStopOwned(expectedSnapshotID, "abandon")
-    if (stopped.status !== 200) return stopped
-    const current = await this.options.store.get()
-    if (current.budgetReservation && !await this.options.abandonReservation(current.budgetReservation)) {
-      return Response.json({ error: "reservation could not be released", retryable: true }, { status: 503 })
-    }
-    if (current.turnID) {
-      await this.options.store.transitionTurn(current.turnID, {
-        state: "failed",
-        finishedAt: Date.now(),
-        cancellation: { requested: true, observedStop: true, settled: true },
-      }).catch(() => undefined)
-    }
-    await this.options.store.patch({
-      phase: "idle",
-      runStartedAt: undefined,
-      settlementError: undefined,
-      closedTurn: undefined,
-      turnRetry: undefined,
-      turnID: undefined,
-      ...orphanFreeState(current),
-    })
+  private async ownsDispatch(captured: ConversationState): Promise<boolean> {
+    return consistentOwner(captured) && recoveryOwner(captured) === recoveryOwner(await this.options.store.recoveryState())
+  }
+
+  /** Settings can replay its retirement if the local commit fails. Keep the hold until then. */
+  private async abandonOwned(current: ConversationState): Promise<Response> {
+    if (!await this.ownsDispatch(current)) return ownerConflict(current)
+    const owner = recoveryOwner(current)
+    const committed = current.budgetReservation
+      ? await this.options.abandonReservation(current.budgetReservation, owner)
+      : await this.options.store.commitAbandon(owner).catch(() => false)
+    if (!committed) return Response.json({ error: "abandonment was not confirmed", retryable: true }, { status: 503 })
     return Response.json({ ok: true, abandoned: true }, { status: 200 })
   }
 
@@ -254,7 +250,7 @@ export class ConversationRecoveryActions {
       if (live.admitting || live.pumping || this.recoveryAction || live.activeJobs > 0) {
         return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
       }
-      const status = await this.status()
+      const status = await this.currentStatus()
       if (status.snapshotID !== expectedSnapshotID) {
         return Response.json({ error: "recovery snapshot changed", recovery: status }, { status: 409 })
       }
@@ -266,7 +262,7 @@ export class ConversationRecoveryActions {
         return this.options.usage.serialize(async () => {
           try {
             this.recoveryAction = true
-            const refreshed = await this.status()
+            const refreshed = await this.currentStatus()
             if (refreshed.snapshotID !== expectedSnapshotID || refreshed.kind !== "sealed_idle") {
               return Response.json({ error: "recovery snapshot changed", recovery: refreshed }, { status: 409 })
             }
@@ -288,7 +284,7 @@ export class ConversationRecoveryActions {
         }
         try {
           this.recoveryAction = true
-          const refreshed = await this.status()
+          const refreshed = await this.currentStatus()
           const refreshedState = await this.options.store.get()
           const refreshedReservation = refreshedState.budgetReservation
           if (refreshed.snapshotID !== expectedSnapshotID ||
@@ -328,7 +324,7 @@ export class ConversationRecoveryActions {
       }
       this.recoveryAction = true
       try {
-        const refreshed = await this.status()
+        const refreshed = await this.currentStatus()
         if (refreshed.snapshotID !== expectedSnapshotID ||
           !Array.isArray(refreshed.actions) || !refreshed.actions.includes(action)) {
           return Response.json({ error: "recovery snapshot changed or action is blocked", recovery: refreshed }, { status: 409 })

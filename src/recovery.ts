@@ -2,6 +2,7 @@ import { isContainerIdleRecord } from "./conversation/idle-state"
 import type { BudgetReservation, ConversationState } from "./state"
 import { isConversationLeaseRecord } from "./conversation/lease-state"
 import { TURN_TIMEOUT_MS } from "./lifecycle"
+import { hasVerifiedStop, transitionedTurn, turnByID } from "./turns"
 
 const RECOVERY_ACTIONS = ["retry", "cancel_before_dispatch", "force_stop", "abandon"] as const
 
@@ -298,6 +299,59 @@ function undispatchedClassification(state: ConversationState, blockers: string[]
   return { kind: "undispatched", blockers, actions: ["cancel_before_dispatch"] }
 }
 
+/** Recovery must not move to a different dispatch in a reused session. */
+export function recoveryOwner(state: ConversationState): string {
+  const turn = state.turnID ? turnByID(state, state.turnID) : undefined
+  return JSON.stringify([
+    state.turnID, state.runStartedAt, state.sessionID, state.budgetReservation, state.phase,
+    turn?.state, turn?.acceptedAt, turn?.startedAt, turn?.sessionID, turn?.reservationID, turn?.cancellation,
+  ])
+}
+
+/** Drop the pending prompts and delivery records a dead turn can never consume. */
+export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
+  const pending = Object.fromEntries(Object.entries(state.pending ?? {}).filter(([, sessionID]) => sessionID !== state.sessionID))
+  const permissionNotifications = Object.fromEntries(
+    Object.entries(state.permissionNotifications ?? {}).filter(([requestID]) => Object.hasOwn(pending, requestID)),
+  )
+  return { pending, permissionNotifications }
+}
+
+/** A shared session or timestamp cannot link a historical turn to this hold. */
+export function consistentOwner(state: ConversationState): boolean {
+  if (state.turnID === undefined || !state.budgetReservation?.dispatched) return true
+  const turn = turnByID(state, state.turnID)
+  return !!turn && (turn.state === "running" || turn.state === "dispatched") &&
+    turn.sessionID === state.sessionID && turn.reservationID === state.budgetReservation.reservationID &&
+    typeof turn.startedAt === "number" && turn.startedAt > 0
+}
+
+/** Orphan prompt cleanup and ID-less dispatches do not authorize a turn transition. */
+export function abandonTransition(state: ConversationState, expectedOwner: string) {
+  if (!consistentOwner(state) || recoveryOwner(state) !== expectedOwner) return { result: false }
+  const turn = state.budgetReservation?.dispatched && state.turnID ? turnByID(state, state.turnID) : undefined
+  const stopped = hasVerifiedStop(turn)
+  const moved = turn && transitionedTurn(state, turn.id, {
+    state: stopped ? "cancelled" : "failed",
+    finishedAt: Date.now(),
+    failureReason: "operator_abandoned",
+    cancellation: { ...turn.cancellation, requested: true, observedStop: stopped, settled: true },
+  })
+  const next: ConversationState = {
+    ...(moved?.next ?? state),
+    phase: "idle",
+    budgetReservation: undefined,
+    runStartedAt: undefined,
+    settlementError: undefined,
+    settlementProgress: undefined,
+    closedTurn: undefined,
+    turnRetry: undefined,
+    turnID: undefined,
+    ...orphanFreeState(state),
+  }
+  return { next, result: true }
+}
+
 /** Hash the exact local/authority/live evidence used for a recovery decision. */
 export async function recoverySnapshotID(input: {
   conversationID: string
@@ -310,6 +364,7 @@ export async function recoverySnapshotID(input: {
   const snapshot = {
     conversationID: input.conversationID,
     local: {
+      owner: recoveryOwner(state),
       phase: state.phase ?? "idle",
       sessionID: state.sessionID ?? null,
       reservation: state.budgetReservation ?? null,

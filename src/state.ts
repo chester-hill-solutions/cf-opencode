@@ -1,6 +1,7 @@
 import { controlConflict } from "./conversation/control-receipts"
 import { writeState, archivedTurn, collectExpired, TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX } from "./turn-receipts"
 import { withRepositorySettlement } from "./provider-channel/repository-turn"
+import { abandonTransition } from "./recovery"
 /**
  * Per-conversation state, stored in the Durable Object's SQLite-backed storage.
  * Transport-neutral: Slack targets and HTTP/SSE consumers share it.
@@ -388,6 +389,12 @@ export class ConversationStore {
       if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
       return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true, prune: Boolean(options.turn) }
     })
+  }
+
+  /** Capture and compare the same unprojected cancellation evidence at commit. */
+  recoveryState(): Promise<ConversationState> { return this.read() }
+  commitAbandon(expectedOwner: string): Promise<boolean> {
+    return this.transact(state => abandonTransition(state, expectedOwner))
   }
 
   /** Clear only the same reference after an acknowledged Settings release. */

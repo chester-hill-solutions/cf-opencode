@@ -1,5 +1,6 @@
-import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { beforeAll, expect, it, vi } from "vitest"
+import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
 import { admitTurn, newTurn, turnDigest, TURN_KEY_LIMIT, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
@@ -106,6 +107,99 @@ it("replays a lost acknowledgement through detail pruning and restart until exac
       expect((await runtime.storage.list({ prefix: "submissionExpiry:" })).size).toBe(0)
     })
   } finally { clock.mockRestore() }
+})
+
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
+
+async function abandonKeyedTurn(name: string, verified: boolean) {
+  const digest = await turnDigest({ text: order.goal, delivery: "queue", workOrder: order })
+  const acceptedAt = Date.now() - TURN_RETENTION_MS - 60_000
+  const turn = newTurn({ state: "running", delivery: "queue", digest, acceptedAt })
+  return runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
+    const conversationID = runtime.id.toString(), reservationID = "hold-" + turn.id
+    const hold = await settings().fetch("https://settings/usage/reserve", {
+      method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD: 0.1 }),
+    })
+    expect(hold.ok).toBe(true)
+    const { date } = await hold.json<{ date: string }>()
+    const store = new ConversationStore(runtime.storage)
+    const startedAt = Date.now() - TURN_TIMEOUT_MS - 60_000, sessionID = "private-session"
+    const active = { ...turn, startedAt, sessionID, reservationID, executionBaseline: 0 }
+    expect((await store.beginTurn(active, { active: true, key, workOrder: order })).kind).toBe("created")
+    await store.patch({ phase: "running", sessionID, runStartedAt: startedAt, budgetReservation: { reservationID, date, dispatched: true } })
+    if (verified) {
+      await store.markTurnStopRequested(turn.id)
+      await store.patch({ usageExecution: { sessionID, startedSeq: 1, latestStepSeq: 2, terminalSeq: 3, terminalOutcome: "interrupted" } })
+      await store.observeTurnStop(turn.id)
+    }
+    // Exercise the stop without acquiring a native lease for the synthetic container.
+    instance.transport = () => { throw new Error("Recovery and replay must not borrow a runtime") }
+    const container = { running: true, async destroy() { this.running = false }, async setInactivityTimeout() {} }
+    Object.defineProperty(Reflect.get(instance, "ctx") as object, "container", { configurable: true, value: container })
+    const recovery = "https://conversation/recovery"
+    const { snapshotID } = await (await instance.fetch(new Request(recovery))).json<{ snapshotID: string }>()
+    const result = await instance.fetch(new Request(recovery, {
+      method: "POST", body: JSON.stringify({ action: "abandon", expectedSnapshotID: snapshotID }),
+    }))
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ abandoned: true })
+    expect(container.running).toBe(false)
+    return { id: turn.id, reservationID, conversationID }
+  })
+}
+
+it.each([false, true])("keeps usage unknown on pruned operator abandonment (verified stop=%s)", async verified => {
+  const conversation = "abandon-replay-" + verified
+  const name = defaultConversationKey(conversation)
+  const { id, reservationID, conversationID } = await abandonKeyedTurn(name, verified)
+  const detail = () => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(name)}/turns/${id}`, {
+    headers: { authorization: "Bearer " + tenantToken },
+  })
+  const expected = {
+    id, state: verified ? "cancelled" : "failed", accounting: { state: "unknown" },
+    cancellation: { requested: true, observedStop: verified, settled: true },
+  }
+  const checkReplay = async () => {
+    for (const suffix of ["/replay", ""] as const) {
+      const response = await request(conversation, suffix)
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      expect(body).toMatchObject({ replayed: true, duplicate: true, turn: expected })
+      if (verified) expect(body).not.toHaveProperty("turn.failureReason")
+      else expect(body).toHaveProperty("turn.failureReason", "operator_abandoned")
+    }
+  }
+  expect(await (await detail()).json()).toMatchObject({ turn: expected })
+  await checkReplay()
+  const stub = () => env.CONVERSATION.getByName(name)
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await fillHistory(store, TURN_RETENTION_COUNT - 1, false)
+    await store.beginTurn(newTurn({ state: "completed", delivery: "queue", digest: "sweep" }))
+    expect(await store.getTurn(id)).toBeUndefined()
+    const receipts = await runtime.storage.list({ prefix: "submissionReceipt:" })
+    expect([...receipts.values()]).toMatchObject([{ id }])
+    expect(JSON.stringify([...receipts])).not.toContain("private")
+  })
+  await evictDurableObject(stub())
+  const missing = await detail()
+  expect(missing.status).toBe(404)
+  expect(await missing.json()).toMatchObject({ error: "unknown_turn" })
+  await checkReplay()
+  for (const suffix of ["/replay", ""] as const) {
+    const conflict = await request(conversation, suffix, "different goal")
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict", turnID: id })
+  }
+  const query = new URLSearchParams({ conversationID, reservationID })
+  const ledger = await settings().fetch("https://settings/usage/cutover?" + query)
+  expect(await ledger.json()).toMatchObject({ rows: [], holds: [], retirement: { reason: "released", reservationID } })
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    expect(state.queue).toEqual([])
+    expect(state.budgetReservation).toBeUndefined()
+    expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
+  })
 })
 
 it("protects an unresolved turn beyond seven days even after its key rolls out of the index", async () => {

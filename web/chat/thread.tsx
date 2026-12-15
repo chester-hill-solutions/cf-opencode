@@ -11,6 +11,7 @@ import { useWork } from "../workspace/work-panel"
 import type { WorkSubmission } from "../workspace/work-submissions"
 import { WorkTurnControls, type TurnControlContext } from "../workspace/work-turn-controls"
 import { useWorkReply } from "../workspace/work-turn-reply"
+import { turnNotice } from "../workspace/work-turns"
 import { ChatMessage } from "./message"
 
 interface ThreadProps {
@@ -64,8 +65,9 @@ function Loading({ text }: { text: string }) {
   return <Status tone="busy" role="status"><Spinner aria-hidden="true" />{text}</Status>
 }
 
-function EmptyReply({ replay, settling }: { replay: string; settling: boolean }) {
+function EmptyReply({ replay, settling, abandoned }: { replay: string; settling: boolean; abandoned: boolean }) {
   if (settling) return <p className="chat-muted">No reply is available while settlement is pending.</p>
+  if (abandoned && replay !== "none") return <p className="chat-muted">No reply is currently retained.</p>
   return <p className="chat-muted">{replay === "expired" ? "This reply is no longer retained." : "No reply was recorded."}</p>
 }
 
@@ -75,22 +77,19 @@ function waitingForReply(reply: ReturnType<typeof useWorkReply>["reply"], live: 
   return !error && !reconnecting && (!reply || live && !reply.available)
 }
 
-function confirmedFailure({ state, admissionFailure, failureReason }: ListedTurn) {
-  if (state !== "failed" || admissionFailure) return
-  return failureReason === "execution_failed" || failureReason === "turn_timed_out" ? failureReason : undefined
-}
-
-function Reply({ turn, conversation, settling }: { turn: ListedTurn; conversation: string; settling: boolean }) {
+function Reply({ turn, conversation, settling, failureReason }: {
+  turn: ListedTurn; conversation: string; settling: boolean; failureReason: ListedTurn["failureReason"]
+}) {
   const [revision, reload] = useState(0)
   const live = ["running", "accepted", "dispatched"].includes(turn.state)
-  const { reply, error, reconnecting } = useWorkReply({ token: "", conversation, turnID: turn.id }, live, revision, confirmedFailure(turn))
+  const { reply, error, reconnecting } = useWorkReply({ token: "", conversation, turnID: turn.id }, live, revision, failureReason)
   return <>
     {reply?.available && <ChatMessage text={reply.reply} live={live} />}
     {reconnecting && <Loading text="Reconnecting to the reply…" />}
     {error && <Alert variant="destructive" role="alert"><AlertDescription>Couldn’t refresh this reply. <Button variant="outline" size="xs"
       onPress={() => reload(current => current + 1)}>Retry reply</Button></AlertDescription></Alert>}
     {waitingForReply(reply, live, error, reconnecting) && <Loading text={live ? "Waiting for reply…" : "Loading reply…"} />}
-    {reply && !reply.available && !live && <EmptyReply replay={reply.replay} settling={settling} />}
+    {reply && !reply.available && !live && <EmptyReply replay={reply.replay} settling={settling} abandoned={failureReason === "operator_abandoned"} />}
   </>
 }
 
@@ -100,15 +99,18 @@ function Exchange({ turn, context, name, title, sent, questions }: {
 }) {
   const progress = context.work.lastProgress
   const label = progress?.turnID === turn.id ? progress.kind : turn.state
+  const { failureReason, notice } = turnNotice(turn)
   return (
     <div className="chat-exchange">
       <Prompt conversation={context.conversation} id={turn.id} title={title} sent={sent} />
       <Message author={name} avatar={<Logo />} timestamp={<time dateTime={turn.acceptedAt}>{dateTime(turn.acceptedAt)}</time>}
         footer={dockedTurn(context.work)?.id !== turn.id && <WorkTurnControls turn={turn} context={context} />}>
         {label !== "completed" && <Status className="chat-progress" role="status">
-          {workProgressLabel[label]}{turn.queuePosition !== null && " · Position " + turn.queuePosition}
+          {workProgressLabel[label]}{failureReason === "operator_abandoned" && ". " + notice}
+          {turn.queuePosition !== null && " · Position " + turn.queuePosition}
         </Status>}
-        {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation} settling={label === "failed_unsettled"} />}
+        {turn.state !== "queued" && <Reply turn={turn} conversation={context.conversation}
+          settling={label === "failed_unsettled"} failureReason={failureReason} />}
       </Message>
       {questions}
     </div>

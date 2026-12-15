@@ -20,11 +20,12 @@ const turnLabels: Record<ListedTurn["state"], string> = {
 const failureLabels: Record<NonNullable<ListedTurn["failureReason"]>, string> = {
   execution_failed: "The run ended with an error.",
   turn_timed_out: "The run timed out.",
+  operator_abandoned: "An operator closed this turn.",
 }
 
-function turnNotice({ state, admissionFailure, failureReason }: ListedTurn) {
+export function turnNotice({ state, admissionFailure, failureReason, cancellation }: ListedTurn) {
   if (admissionFailure) return { notice: admissionFailureGuidance[admissionFailure] }
-  if (state === "failed" && typeof failureReason === "string" && Object.hasOwn(failureLabels, failureReason))
+  if (state === "failed" && !cancellation.observedStop && typeof failureReason === "string" && Object.hasOwn(failureLabels, failureReason))
     return { notice: failureLabels[failureReason], failureReason }
   return {}
 }
