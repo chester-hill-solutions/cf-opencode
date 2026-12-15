@@ -482,11 +482,8 @@ export class FakeQualificationBackend implements FakeExtension {
     if (this.forcesQueue(input)) return undefined
     return this.admissionRefusal(conversation.tenantID, conversation.agentID)
   }
-
   private forcesQueue(input: Record<string, unknown>): boolean {
-    if (typeof input.model === "string") return true
-    if (input.workOrder !== undefined) return true
-    return input.replaceQueue === true
+    return typeof input.model === "string" || input.workOrder !== undefined || input.replaceQueue === true
   }
 
   private turnReadRoute(request: Request, convKey: string, suffix: string[]): Response | undefined {
