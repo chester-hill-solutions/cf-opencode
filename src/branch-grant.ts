@@ -40,14 +40,13 @@ export type BranchScope = Awaited<ReturnType<typeof branchScope>>
 export type BranchTarget = BranchScope["branches"][number]
 
 interface GrantEnv extends TenancyEnv {
-  API_TOKEN?: string
-  MCP_TOKEN?: string
+  OPERATOR_TOKEN?: string
   BRANCH_MCP_GRANTS?: string
 }
 
 async function authorize(request: Request, env: GrantEnv, config: string) {
   const token = /^Bearer ([a-zA-Z0-9_-]{32,128})$/.exec(request.headers.get("authorization") ?? "")?.[1]
-  if (!token || token === env.API_TOKEN || token === env.MCP_TOKEN) return undefined
+  if (!token || token === env.OPERATOR_TOKEN) return undefined
   const digest = await sha256Hex(token)
   const grants = z.array(branchGrant).max(32).parse(JSON.parse(config))
   const matches = grants.filter(grant => constantTimeEqual(digest, grant.tokenSHA256))

@@ -7,11 +7,12 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { readWorkTurnLink } from "../src/work-turn-link"
+import { bytesToHex } from "../src/control-auth"
 import { accountingPolicyConfig, accountingPolicyStart } from "../test/helpers/accounting-policy"
 import { usageLogResponse } from "../test/helpers/usage-log"
 
 const project = dirname(import.meta.dir)
-const conversation = "portable:issue-work"
+const conversation = "tenant:portable:agent:issue:work"
 const sessionID = "ses_portable_issue"
 const approvalID = "perm_portable_issue"
 const issueURL = "https://github.com/example/portable-fixture/issues/42"
@@ -20,7 +21,11 @@ const prompt = `# ${issue.title}\n\nSource: ${issueURL}\n\n${issue.body}`
 const partial = "The synthetic issue is open."
 const reply = "The synthetic issue handoff was verified."
 const apiToken = "local-synthetic-api-token"
-const mcpToken = "local-synthetic-mcp-token"
+const tenantKey = await (async () => {
+  const kid = bytesToHex(crypto.getRandomValues(new Uint8Array(12)))
+  const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")
+  return `ska_v1_${kid}_${secret}`
+})()
 const data = (value: unknown) => Response.json({ data: value })
 const empty = () => new Response(null, { status: 204 })
 const sessionPath = `/api/session/${sessionID}`
@@ -108,12 +113,12 @@ async function buildLocalWorker(directory: string, fixture: ReturnType<typeof ru
   await build({ entryPoints: [join(project, "src/index.ts")], outfile: bundle, bundle: true, format: "esm", platform: "neutral",
     target: "es2022", external: ["cloudflare:*", "node:*", ...builtinModules], mainFields: ["browser", "module", "main"],
     conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
-  function open(port: number): { ready: Promise<URL>; dispose(): Promise<void> } {
+  function open(port: number) {
     return new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port, resourcePersistencePath: join(directory, "storage"), workers: [{
       name: "aboiteau-portable-cli-fixture", rootPath: directory, scriptPath: bundle, modules: true,
       compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
       durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
-      r2Buckets: ["CHECKPOINTS"], bindings: { API_TOKEN: apiToken, MCP_TOKEN: mcpToken, MCP_ENABLED: "1", VAULT_MASTER_KEY: "ab".repeat(32),
+      d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], bindings: { OPERATOR_TOKEN: apiToken, MCP_ENABLED: "1", VAULT_MASTER_KEY: "ab".repeat(32),
         CONTAINER_URL: "http://runtime.fixture", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false" },
       outboundService: async (request: Request) => {
         const response = await fixture.fetcher(request)
@@ -128,7 +133,7 @@ async function buildLocalWorker(directory: string, fixture: ReturnType<typeof ru
 
 async function cli(origin: string, directory: string, flags: string[]) {
   const command = Bun.spawn([process.execPath, "--no-env-file", join(project, "tools/cli/main.ts"), ...flags], {
-    cwd: project, env: { HOME: directory, PATH: `${directory}${delimiter}/usr/bin:/bin`, CF_OPENCODE_URL: origin, API_TOKEN: apiToken,
+    cwd: project, env: { HOME: directory, PATH: `${directory}${delimiter}/usr/bin:/bin`, CF_OPENCODE_URL: origin, ABOITEAU_API_KEY: tenantKey,
       GH_FIXTURE_JSON: JSON.stringify(issue) }, stdout: "pipe", stderr: "pipe",
   })
   const [status, stdout, stderr] = await Promise.all([command.exited, new Response(command.stdout).text(), new Response(command.stderr).text()])
@@ -136,7 +141,7 @@ async function cli(origin: string, directory: string, flags: string[]) {
   return JSON.parse(stdout) as unknown
 }
 
-async function rpc(origin: string, name: string, args: Record<string, unknown>, token = mcpToken) {
+async function rpc(origin: string, name: string, args: Record<string, unknown>, token = tenantKey) {
   return fetch(`${origin}/mcp`, { method: "POST", headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream",
     "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
     redirect: "error", signal: AbortSignal.timeout(10_000) })
@@ -178,7 +183,7 @@ async function verifiedStatus(origin: string, turnID: string) {
 
 async function verifySecondClient(origin: string, turnID: string, fixture: ReturnType<typeof runtimeFixture>) {
   const exact = { conversation, turn: turnID }
-  assert.equal((await rpc(origin, "status", exact, apiToken)).status, 401)
+  assert.equal((await rpc(origin, "status", exact, apiToken)).status, 403)
   const pending = await waitFor("Original scoped approval after reopen", () => visibleApproval(origin, turnID))
   assert.equal((await verifiedStatus(origin, turnID)).attention, "approval")
   const snapshot = await mcp(origin, "read", exact)
@@ -204,14 +209,28 @@ async function verifySecondClient(origin: string, turnID: string, fixture: Retur
 
 const directory = await mkdtemp(join(tmpdir(), "aboiteau-portable-cli-"))
 const fixture = runtimeFixture()
-let local: { ready: Promise<URL>; dispose(): Promise<void> } | undefined
+let local: ReturnType<Awaited<ReturnType<typeof buildLocalWorker>>> | undefined
 try {
   const gh = join(directory, "gh")
-  await writeFile(gh, '#!/bin/sh\n[ "$#" -eq 5 ] && [ "$1" = issue ] && [ "$2" = view ] && [ "$3" = https://github.com/example/portable-fixture/issues/42 ] && [ "$4" = --json ] && [ "$5" = title,body,url ] && [ -z "${API_TOKEN+x}" ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 12\nprintf \'%s\' "$GH_FIXTURE_JSON"\n')
+  await writeFile(gh, '#!/bin/sh\n[ "$#" -eq 5 ] && [ "$1" = issue ] && [ "$2" = view ] && [ "$3" = https://github.com/example/portable-fixture/issues/42 ] && [ "$4" = --json ] && [ "$5" = title,body,url ] && [ -z "${OPERATOR_TOKEN+x}" ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 12\nprintf \'%s\' "$GH_FIXTURE_JSON"\n')
   await chmod(gh, 0o700)
   const open = await buildLocalWorker(directory, fixture)
   local = open(0)
   const url = await local.ready, origin = url.origin
+  const db = await local.getD1Database("TENANCY")
+  for (const file of ["0001_tenancy.sql", "0004_api_keys.sql"]) {
+    const sql = await Bun.file(join(project, "migrations", file)).text()
+    for (const statement of sql.split("\n").filter(line => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("PRAGMA")).join("\n").split(";").map(item => item.trim()).filter(Boolean)) {
+      await db.prepare(statement).run()
+    }
+  }
+  const now = Date.now()
+  await db.prepare("INSERT INTO tenants (id, slack_team_id, name, created_at) VALUES ('portable','TPORTABLE','Portable',?1)").bind(now).run()
+  await db.prepare("INSERT INTO agents (id, tenant_id, name, created_at) VALUES ('issue','portable','Issue',?1)").bind(now).run()
+  const kid = tenantKey.split("_")[2] ?? ""
+  const digest = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tenantKey))))
+  await db.prepare("INSERT INTO api_keys (id, token_sha256, token_prefix, tenant_id, agent_id, scope_kind, slack_team_id, channel_id, capabilities, name, created_by, created_at) VALUES (?1, ?2, ?3, 'portable', NULL, 'tenant', NULL, NULL, ?4, 'smoke', 'operator', ?5)")
+    .bind(kid, digest, tenantKey.slice(0, 16), JSON.stringify(["conversations:read","conversations:submit","conversations:control","settings:write","usage:read","keys:manage"]), now).run()
   const settings = await fetch(`${origin}/api/settings`, { method: "PUT", headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
     body: JSON.stringify({ dailyBudgetUSD: 1, pollSeconds: 2, streaming: false }), redirect: "error" })
   assert.equal(settings.status, 200, await settings.text())

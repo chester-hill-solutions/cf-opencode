@@ -13,7 +13,7 @@ OpenCode remains the coding harness. Existing workspaces are not replaced or
 retargeted by this API; normal tool-managed repository work can continue in them.
 
 Load the existing API token through your usual secret-loading mechanism into
-`ABOITEAU_API_TOKEN`. The CLI accepts no token argument. Use an HTTPS service
+`ABOITEAU_API_KEY`. The CLI accepts no token argument. Use an HTTPS service
 origin; HTTP loopback is allowed for local development. Redirects are refused.
 
 ```sh
@@ -393,7 +393,7 @@ criteria when reviewing the patch.
 Use a warm, idle, bound workspace whose observed HEAD contains the two exact
 [setup fixture files](../../src/workspace-offline-setup.ts). Build the owned
 offline checker from `runtime/check/Dockerfile` and supply its inspected local
-image ID. The existing `ABOITEAU_API_TOKEN` authenticates export of the
+image ID. The existing `ABOITEAU_API_KEY` authenticates export of the
 committed source from Work. The setup runner uses a disposable checker with
 networking disabled and lifecycle hooks skipped. It verifies the pinned Bun
 fixture package inside that checker.
@@ -573,7 +573,7 @@ jq --arg manifestOID "$(git -C "$RATCHET_SOURCE" rev-parse "$commit:package.json
 ```
 
 The bound Work checkout must be warm and on the approved commit and tree.
-Use the operator's `ABOITEAU_API_TOKEN` to export the committed Work source
+Use the operator's `ABOITEAU_API_KEY` to export the committed Work source
 and run the disposable checker against that export.
 
 ```sh
@@ -625,7 +625,7 @@ separately. You can download the source checkpoint even when the runtime is
 cold and Review has no head. Activity recorded after the capture time means
 the checkpoint may predate later edits.
 
-With `CF_OPENCODE_URL` and `API_TOKEN` set, inspect or download the saved source.
+With `CF_OPENCODE_URL` and `ABOITEAU_API_KEY` (a tenant API key) set, inspect or download the saved source.
 Pin `--sha256` to the digest from status if you need that exact snapshot.
 
 ```sh

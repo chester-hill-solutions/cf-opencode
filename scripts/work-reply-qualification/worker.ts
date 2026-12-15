@@ -96,7 +96,7 @@ export default {
     if (!url.pathname.startsWith(WORK_REPLY_QUALIFICATION_PATH)) {
       return app.fetch(request, { ...runtimeEnv, CONVERSATION: WORK_REPLY_FIXTURE }, ctx)
     }
-    const action = qualificationAction(request, WORK_REPLY_FIXTURE_TOKEN, runtimeEnv.API_TOKEN)
+    const action = qualificationAction(request, WORK_REPLY_FIXTURE_TOKEN, runtimeEnv.OPERATOR_TOKEN)
     if (!action) return failure("not found", 404)
 
     const fixture = WORK_REPLY_FIXTURE.getByName(WORK_REPLY_QUALIFICATION_KEY)

@@ -14,7 +14,7 @@ set -euo pipefail
 #   SMOKE_PLATFORM=linux/arm64 bash scripts/smoke-container.sh  # native ARM Docker
 #
 # A real provider turn is measured separately by bench/measure.ts against a
-# deployed harness (HARNESS_URL + API_TOKEN).
+# deployed harness (HARNESS_URL + OPERATOR_TOKEN).
 
 fail() {
   echo "FAIL: $*" >&2

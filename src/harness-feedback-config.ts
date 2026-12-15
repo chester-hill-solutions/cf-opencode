@@ -8,7 +8,7 @@ import type { WorkspacePreflightFeedback } from "./workspace-preflight"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
-  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "API_TOKEN" | "MCP_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
+  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "OPERATOR_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
   "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN">
 
 export function feedbackRepository(env: FeedbackEnv) {
@@ -25,7 +25,7 @@ export function feedbackRepository(env: FeedbackEnv) {
 export function feedbackReportToken(env: FeedbackEnv): string | undefined {
   const token = env.HARNESS_FEEDBACK_REPORT_TOKEN
   if (!token || !/^[A-Za-z0-9_-]{32,256}$/.test(token)) return
-  if ([env.API_TOKEN, env.MCP_TOKEN, env.CHECK_COLLECTOR_TOKEN,
+  if ([env.OPERATOR_TOKEN, env.CHECK_COLLECTOR_TOKEN,
     env.HARNESS_FEEDBACK_GITHUB_TOKEN, env.HARNESS_FEEDBACK_WEBHOOK_SECRET].includes(token)) return
   return token
 }

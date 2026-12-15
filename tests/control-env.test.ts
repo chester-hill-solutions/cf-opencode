@@ -25,7 +25,7 @@ describe("buildOpencodeEnv", () => {
         HOME: "/home/agent",
         LANG: "en_US.UTF-8",
         CONTROL_TOKEN: "control-secret",
-        API_TOKEN: "api-secret",
+        OPERATOR_TOKEN: "operator-secret",
         OPENAI_API_KEY: "synthetic-upstream-marker",
         ANTHROPIC_API_KEY: "synthetic-upstream-marker",
         GITHUB_TOKEN: "synthetic-upstream-marker",
@@ -48,7 +48,7 @@ describe("buildOpencodeEnv", () => {
     })
     expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"background":true')
     expect(env.CONTROL_TOKEN).toBeUndefined()
-    expect(env.API_TOKEN).toBeUndefined()
+    expect(env.OPERATOR_TOKEN).toBeUndefined()
     expect(JSON.stringify(env)).not.toContain("synthetic-upstream-marker")
     expect(env.SLACK_BOT_TOKEN).toBeUndefined()
     expect(env.S3_ENDPOINT).toBe(readiness.endpoint)
@@ -147,7 +147,7 @@ describe("buildOpencodeEnv", () => {
       HOME: "/state",
       CONTROL_TOKEN: "control-secret",
       OPENCODE_PASSWORD: "opencode-secret",
-      API_TOKEN: "provider-secret",
+      OPERATOR_TOKEN: "provider-secret",
       HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
       HARNESS_FEEDBACK_REPORT_TOKEN: "report-only",
       AWS_SECRET_ACCESS_KEY: "aws-secret",
@@ -158,7 +158,7 @@ describe("buildOpencodeEnv", () => {
     expect(env.LANG).toBe("en_CA.UTF-8")
     expect(env.CONTROL_TOKEN).toBeUndefined()
     expect(env.OPENCODE_PASSWORD).toBeUndefined()
-    expect(env.API_TOKEN).toBeUndefined()
+    expect(env.OPERATOR_TOKEN).toBeUndefined()
     expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined()
     expect(Object.keys(env).sort()).toEqual([
       "HOME", "PATH", "WORKSPACE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "LANG",

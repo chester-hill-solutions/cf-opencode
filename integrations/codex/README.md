@@ -6,15 +6,19 @@ server separately so each Codex host can use its own instance and credential.
 
 ## Connect Aboiteau
 
-Enable `MCP_ENABLED=1` on the Aboiteau Worker and give the instance a dedicated
-`MCP_TOKEN`. Add a Streamable HTTP server named `aboiteau` to Codex. For a
-fixed bearer token, use the environment variable already supplied to your Codex
-host by your local secret configuration.
+Enable `MCP_ENABLED=1` on the Aboiteau Worker and mint a per-tenant hashed
+API key with the capabilities this host needs (for example
+`conversations:read` and `conversations:submit`) under
+`/api/tenants/<tenantID>/keys`. The key must address tenant-namespaced
+conversations such as `tenant:<tenantID>:agent:<agentID>:...`. Add a Streamable
+HTTP server named `aboiteau` to Codex. Supply the tenant key through the
+environment variable already populated by your local secret configuration;
+never use the operator token or a shared legacy credential here.
 
 ```toml
 [mcp_servers.aboiteau]
 url = "https://your-aboiteau-worker.example.com/mcp"
-bearer_token_env_var = "ABOITEAU_MCP_TOKEN"
+bearer_token_env_var = "ABOITEAU_API_KEY"
 default_tools_approval_mode = "prompt"
 ```
 

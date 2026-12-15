@@ -106,12 +106,12 @@ separate Cloudflare accounts or bills.
 | --- | --- | --- | --- |
 | Slack | `/slack/events`, `/slack/interactivity` | signing secret; configured mapping and channel membership | threads and DMs, `!` commands, approvals, questions, images |
 | Work and Chat | `/workspace/`, `/chat/` | session cookie, Origin and CSRF | submit, queue, stop, answer, review, patch, publish, automations |
-| Settings | `/settings/`, `/onboarding/` | session cookie and workspace permissions; deployment settings need `API_TOKEN` | providers and BYOK, model, budget, command rules, Internet policy, GitHub connections |
-| CLI | `bun run cli` | `API_TOKEN` | submit, status, wait, read, cancel, questions, answer, review, revise |
-| MCP operator | `POST /mcp` | `MCP_TOKEN`, else `API_TOKEN` | `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`; off unless `MCP_ENABLED=1` |
+| Settings | `/settings/`, `/onboarding/` | session cookie and workspace permissions; deployment settings need `OPERATOR_TOKEN` | providers and BYOK, model, budget, command rules, Internet policy, GitHub connections |
+| CLI | `bun run cli` | tenant API key (`ABOITEAU_API_KEY`) | submit, status, wait, read, cancel, questions, answer, review, revise |
+| MCP operator | `POST /mcp` | tenant API key with tool capabilities | `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`; off unless `MCP_ENABLED=1` |
 | MCP branches | `/mcp/branches` | scoped grant; `WORKSPACE_PINNED_STARTS=true` and qualified images | list, start, check, read and cancel granted slots; off unless `BRANCH_MCP_GRANTS` is set |
 | Webhooks | `/api/webhooks/github/*` (tickets, review delivery), harness feedback, automation webhook | per-feature secret, HMAC | ticket intake, conditional PR review, signed automation triggers |
-| Operator API | `/api/tenants`, `/api/agents`, `/api/metrics`, `/api/alerts`, `/api/leases` | `API_TOKEN` | tenancy records, metrics, alerts, runtime leases |
+| Operator API | `/api/tenants`, `/api/agents`, `/api/metrics`, `/api/alerts`, `/api/leases`, `/api/tenants/:tenantID/keys` | `OPERATOR_TOKEN` | tenancy records, key management, metrics, alerts, runtime leases |
 
 ## First run in the browser
 
@@ -331,19 +331,21 @@ for verification and rollout status.
 
 For an external coding client, see [OpenAI-compatible client access](docs/provider-channel.md). It uses a dedicated per-agent key and is disabled by default.
 
-These examples use the deployment operator's `API_TOKEN`. Keep that token
+These examples use a tenant API key with the required capabilities. Mint a
+key under `/api/tenants/:tenantID/keys` as described in the [API key runbook](docs/runbooks/api-keys.md);
+`OPERATOR_TOKEN` is operator-only and is refused on tenant routes. Keep the key
 private. Set `CF_OPENCODE_URL` to your deployment origin without a trailing
-slash. Use an unused conversation key for each independent task. The first
-request below can incur provider charges.
+slash. Use a tenant-namespaced conversation key for each independent task. The
+first request below can incur provider charges.
 
 ```sh
 # Feed the header on stdin to keep the token out of curl arguments.
 aboiteau_request() {
   curl -fsS -H @- "$@" <<EOF
-Authorization: Bearer ${API_TOKEN:?Set the operator token}
+Authorization: Bearer ${ABOITEAU_API_KEY:?Set a tenant API key}
 EOF
 }
-conversation="${CF_OPENCODE_URL:?Set the deployment origin}/api/conversations/demo"
+conversation="${CF_OPENCODE_URL:?Set the deployment origin}/api/conversations/tenant%3Adefault%3Aagent%3Adefault%3Ademo"
 aboiteau_request "$conversation/messages" \
   -H "content-type: application/json" \
   -d '{"text":"Describe the current workspace.","idempotencyKey":"demo-inspect-1"}'
@@ -419,7 +421,10 @@ event: settled
 data: {"type":"settled"}
 ```
 
-`API_TOKEN` is a Worker secret. Without it the API returns 503.
+`OPERATOR_TOKEN` is the Worker operator secret for admin/health/global routes.
+Tenant API and MCP callers use hashed keys from the `api_keys` D1 table; missing
+or unavailable D1 fails closed with 503, and revocation takes effect on the
+next request.
 
 Replayable event frames carry an SSE `id`; reconnect with `Last-Event-ID` to
 receive retained events after that ID, up to the last 200 events per conversation.
@@ -526,8 +531,12 @@ and [reconstruct reviewed changes offline](integrations/harness/README.md#recove
 conversations and answer approval requests. Keep its credentials private.
 
 Set `MCP_ENABLED=1` to expose the caller contract as a stateless MCP server at
-`POST /mcp`. It is off by default; `MCP_TOKEN` falls back to `API_TOKEN` so the
-connector can be revoked without breaking the HTTP API.
+`POST /mcp`. It is off by default and requires a per-tenant hashed API key;
+`MCP_TOKEN` and the `API_TOKEN` fallback are retired. The key must carry the
+capability for each tool (`conversations:read`, `conversations:submit`, or
+`conversations:control`) and address a tenant-namespaced conversation key.
+Revoke the key under `/api/tenants/:tenantID/keys` to cut off the connector
+without affecting other callers.
 
 Tools: `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`.
 `submit` returns a turn immediately and includes its browser link in `workURL`
@@ -541,9 +550,10 @@ when a worker only needs access to assigned tasks.
 
 ### Reference CLI
 
-The reference CLI uses the deployment operator’s HTTP API. Set
-`CF_OPENCODE_URL` and `API_TOKEN`. The commands below are independent examples.
-Substitute the turn ID from a submit response where shown.
+The reference CLI uses a tenant API key against the HTTP API. Set
+`CF_OPENCODE_URL` and `ABOITEAU_API_KEY` (never the operator token). The
+commands below are independent examples; use tenant-namespaced conversation
+keys. Substitute the turn ID from a submit response where shown.
 
 ```sh
 bun run cli -- submit --conversation demo --text "fix the failing test"
@@ -877,8 +887,8 @@ agents. Install the [local dependencies](#local-development) before the checks.
 2. Review [tenancy cutover](docs/runbooks/tenancy-cutover.md) for legacy data.
    Apply pending [migrations](migrations/) in order after recording a recovery point.
    Strict Slack routing needs a valid team and channel binding.
-3. Set `API_TOKEN`, `VAULT_MASTER_KEY` and `BETTER_AUTH_SECRET` in the Worker
-   secret store. Configure [email verification](docs/runbook.md#verify-browser-sign-up)
+3. Set `OPERATOR_TOKEN`, `VAULT_MASTER_KEY` and `BETTER_AUTH_SECRET` in the Worker
+   secret store, then mint tenant API keys ([runbook](docs/runbooks/api-keys.md)). Configure [email verification](docs/runbook.md#verify-browser-sign-up)
    and any enabled integrations.
 4. Run `bun run ci:local` and `bunx --no-install wrangler deploy --dry-run`.
    Check the [release procedure](docs/runbook.md#deploy) before merging. The

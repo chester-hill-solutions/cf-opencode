@@ -4,7 +4,7 @@
 # image (restoring the R2 archive). Assert on the start path, not the reply:
 # the model may fail for reasons unrelated to the fallback.
 set -u
-TOKEN=$(grep '^API_TOKEN=' .dev.vars | cut -d= -f2)
+TOKEN=$(grep '^OPERATOR_TOKEN=' .dev.vars | cut -d= -f2)
 BASE=${BASE:-https://cf-opencode.chester-hill-solutions.workers.dev}
 KEY=${KEY:-snap-fb3}
 AUTH=(-H "authorization: Bearer $TOKEN")

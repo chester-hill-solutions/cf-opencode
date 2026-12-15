@@ -83,7 +83,7 @@ async function fixture(directory: string) {
         compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
         durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
         d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], outboundService,
-        bindings: { API_TOKEN: apiToken, APP_ORIGIN: origin, EMAIL_FROM: "sender@example.invalid", SIGNUP_ENABLED: "true",
+        bindings: { OPERATOR_TOKEN: apiToken, APP_ORIGIN: origin, EMAIL_FROM: "sender@example.invalid", SIGNUP_ENABLED: "true",
           BETTER_AUTH_SECRET: secret, VAULT_MASTER_KEY: vaultKey, PROVIDER_CHANNEL_MODES: "model", POLL_SECONDS: "2" },
       }] }))
   }

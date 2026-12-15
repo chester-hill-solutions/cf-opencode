@@ -2,8 +2,10 @@
  * Browser sessions, tenant bindings and the CSRF gate.
  *
  * One request is authorized exactly one way:
- * - a bearer token (CLI, MCP, admin) is checked against API_TOKEN/MCP_TOKEN
- *   and never touches cookies;
+ * - the operator bearer (provisioning, health, global/operator routes) is
+ *   checked against OPERATOR_TOKEN and never touches cookies;
+ * - a tenant API bearer is resolved as a hashed, revocable D1 key
+ *   (ska_v1_<kid>_<secret>) on every request, with no positive auth cache;
  * - otherwise the Better Auth session cookie is read, its idle/absolute
  *   window is enforced, and the session must still be bound to the tenant the
  *   request addresses (the binding lives in that tenant's default-agent
@@ -25,6 +27,7 @@ import {
   isTrustedAuthOrigin,
   type AuthEnv,
 } from "./auth"
+import { asApiKeysDatabase, authenticateApiKey, parseApiKeyToken, type ApiKeyPrincipal, type ApiKeyRecord } from "./api-keys"
 import { bearerAuthorized, bytesToHex, constantTimeEqual } from "./control-auth"
 import type { Env } from "./env"
 import { parseObjectJson } from "./http-json"
@@ -495,10 +498,17 @@ export function sessionCSRFTokenFor(
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
 
-export type ApiAuthEnv = AuthEnv & Pick<Env, "API_TOKEN" | "MCP_TOKEN">
+export type ApiAuthEnv = AuthEnv & Pick<Env, "OPERATOR_TOKEN">
 
 export type AuthActor =
-  | { kind: "bearer"; token: "api" | "mcp" }
+  | { kind: "operator" }
+  | {
+      kind: "apiKey"
+      apiKey: ApiKeyRecord
+      principal: ApiKeyPrincipal
+      /** The presented bearer, retained only for live SSE revalidation. Never logged. */
+      token: string
+    }
   | {
       kind: "session"
       sessionID: string
@@ -511,19 +521,56 @@ export type AuthActor =
 
 export type AuthOutcome = { ok: true; actor: AuthActor } | { ok: false; response: Response }
 
-const deny = (status: number, error: string): Response => Response.json({ error }, { status })
+const deny = (status: number, error: string, code?: string): Response =>
+  Response.json({ error, ...(code ? { code } : {}) }, { status, headers: { "cache-control": "private, no-store" } })
 
-function bearerOutcome(authorization: string, env: Pick<Env, "API_TOKEN" | "MCP_TOKEN">): AuthOutcome {
-  if (!env.API_TOKEN && !env.MCP_TOKEN) {
-    return { ok: false, response: deny(503, "API_TOKEN is not configured") }
+const API_KEY_FAILURE_CODE = "invalid_api_key"
+
+/**
+ * Resolve one bearer credential. The operator token is returned as an operator
+ * actor (route policy then decides whether the route accepts it); a well-formed
+ * tenant key is resolved against live D1 state. Missing/unavailable D1 fails
+ * closed with 503 and never falls back to any global credential.
+ */
+export async function bearerOutcome(
+  authorization: string,
+  env: Pick<Env, "OPERATOR_TOKEN" | "TENANCY">,
+): Promise<AuthOutcome> {
+  const token = /^Bearer (.+)$/.exec(authorization)?.[1]
+  if (!token) return { ok: false, response: deny(401, "unauthorized") }
+  if (env.OPERATOR_TOKEN && bearerAuthorized(authorization, env.OPERATOR_TOKEN)) {
+    return { ok: true, actor: { kind: "operator" } }
   }
-  if (env.API_TOKEN && bearerAuthorized(authorization, env.API_TOKEN)) {
-    return { ok: true, actor: { kind: "bearer", token: "api" } }
+  if (!parseApiKeyToken(token)) {
+    return { ok: false, response: deny(401, "invalid API key", API_KEY_FAILURE_CODE) }
   }
-  if (env.MCP_TOKEN && bearerAuthorized(authorization, env.MCP_TOKEN)) {
-    return { ok: true, actor: { kind: "bearer", token: "mcp" } }
+  if (!env.TENANCY) {
+    return { ok: false, response: deny(503, "tenant API keys are unavailable", "api_keys_unavailable") }
   }
-  return { ok: false, response: deny(401, "unauthorized") }
+  try {
+    const result = await authenticateApiKey(asApiKeysDatabase(env.TENANCY), token)
+    if (!result.ok) {
+      return { ok: false, response: deny(401, "invalid API key", result.reason) }
+    }
+    return { ok: true, actor: { kind: "apiKey", apiKey: result.key, principal: result.principal, token } }
+  } catch {
+    return { ok: false, response: deny(503, "tenant API keys are unavailable", "api_keys_unavailable") }
+  }
+}
+
+/** Authenticate only the bearer token for a tenant API-key route (used by /mcp). */
+export async function authenticateApiKeyBearer(
+  request: Request,
+  env: Pick<Env, "OPERATOR_TOKEN" | "TENANCY">,
+): Promise<AuthOutcome> {
+  const authorization = request.headers.get("authorization")
+  if (!authorization) return { ok: false, response: deny(401, "unauthorized") }
+  const outcome = await bearerOutcome(authorization, env)
+  if (!outcome.ok) return outcome
+  if (outcome.actor.kind !== "apiKey") {
+    return { ok: false, response: Response.json({ error: "operator token is not allowed on tenant routes", code: "operator_token_not_allowed" }, { status: 403, headers: { "cache-control": "private, no-store" } }) }
+  }
+  return outcome
 }
 
 async function csrfFailure(request: Request, env: ApiAuthEnv, sessionID: string): Promise<Response | undefined> {

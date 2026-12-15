@@ -16,9 +16,8 @@ import { runtimeCache } from "./helpers/runtime-cache"
 
 const collector = "22222222-2222-4222-8222-222222222222"
 const apiToken = "project-work-api-token-fixture"
-const mcpToken = "project-work-mcp-token-fixture"
 const hostToken = "project-work-host-token-fixture-123456"
-const config = { CHECK_COLLECTOR_ID: collector, CHECK_COLLECTOR_TOKEN: hostToken, CHECK_RUNNER_PLATFORM: "linux/amd64", API_TOKEN: apiToken, MCP_TOKEN: mcpToken }
+const config = { CHECK_COLLECTOR_ID: collector, CHECK_COLLECTOR_TOKEN: hostToken, CHECK_RUNNER_PLATFORM: "linux/amd64", OPERATOR_TOKEN: apiToken }
 const manifest = '{"name":"work-setup","dependencies":{"example":"1.2.3"}}\n'
 const lockfile = '{"lockfileVersion":2,"configVersion":1,"workspaces":{"":{"name":"work-setup","dependencies":{"example":"1.2.3"}}},"packages":{"example":["example@1.2.3","",{},"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]}}\n'
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
@@ -97,7 +96,7 @@ async function exportWork(key: string, f: Awaited<ReturnType<typeof fixture>>) {
   const raw = { requestID, expectedBindingID: f.binding.bindingID, commitOID: f.snapshot.commit, argv: workspaceProjectSetupArgv(approvalSHA256),
     imageID: f.approval.profile.checker.imageID, timeoutMs: 120_000 }
   expect((await api(key, "checks", raw)).status).toBe(409)
-  expect((await api(key, "checks/project-setup/", body, mcpToken)).status).toBe(403)
+  expect((await api(key, "checks/project-setup/", body, "retired-mcp-token")).status).toBe(401)
   expect((await api(key, "checks/project-setup", { ...body, approvalSHA256: "d".repeat(64) })).status).toBe(409)
   expect(f.runtimeCalls).toEqual([])
   const response = await api(key, "checks/project-setup", body)

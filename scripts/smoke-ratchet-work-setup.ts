@@ -147,7 +147,7 @@ async function smoke(source: string, imageID: string, output: string, directory:
   try {
     const target = ["--url", fixture.server.url.origin, "--conversation", conversation, "--out", privateEvidence, "--json"]
     await workCLI(["run-work", ...target, "--binding-id", binding.bindingID, "--profile", approvalFile, "--cache", prepared.artifact],
-      { ABOITEAU_API_TOKEN: fixture.apiToken })
+      { ABOITEAU_API_KEY: fixture.apiToken })
     const report = ["report-work", ...target]
     const credentials = { CHECK_COLLECTOR_TOKEN: fixture.collectorToken, CHECK_COLLECTOR_ID: fixture.collectorID }
     await workCLI(report, credentials)

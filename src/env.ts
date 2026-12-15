@@ -61,12 +61,10 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   /** Explicit migration switch: "legacy" keeps unbound Slack channels on legacy keys. */
   /** Test seam: route container calls to an HTTP origin instead of ctx.container. */
   CONTAINER_URL?: string
-  /** Bearer token for the HTTP/SSE adapter. */
-  API_TOKEN?: string
+  /** Operator-only bearer token for provisioning, health and global routes. Tenant routes use hashed API keys. */
+  OPERATOR_TOKEN?: string
   /** Opt in to the MCP connector; absent means the route does not exist. */
   MCP_ENABLED?: string
-  /** MCP bearer token; falls back to API_TOKEN so it can be revoked alone. */
-  MCP_TOKEN?: string
   /** Optional JSON secret containing expiring, scoped branch delegations. */
   BRANCH_MCP_GRANTS?: string
   /** Better Auth signing secret, at least 32 characters. Never commit a value. */

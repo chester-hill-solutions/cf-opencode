@@ -564,16 +564,20 @@ describe("AUTH-2 signup and verification", () => {
     const bobActor = await sessionActor(bob.cookie)
     const tenancy = { TENANCY: db() }
 
-    expect(await requireTenantRole(tenancy, aliceActor, alice.tenantID, "owner")).toBeUndefined()
-    const crossed = await requireTenantRole(tenancy, aliceActor, bob.tenantID, "owner")
+    expect(aliceActor.kind).toBe("session")
+    expect(bobActor.kind).toBe("session")
+    const aliceSession = { kind: "session" as const, userID: alice.userID }
+    const bobSession = { kind: "session" as const, userID: bob.userID }
+    expect(await requireTenantRole(tenancy, aliceSession, alice.tenantID, "owner")).toBeUndefined()
+    const crossed = await requireTenantRole(tenancy, aliceSession, bob.tenantID, "owner")
     expect(crossed?.status).toBe(403)
-    const bobCrossed = await requireTenantRole(tenancy, bobActor, alice.tenantID, "owner")
+    const bobCrossed = await requireTenantRole(tenancy, bobSession, alice.tenantID, "owner")
     expect(bobCrossed?.status).toBe(403)
     // Unknown tenants answer like someone else's tenant, not like a 404.
-    expect((await requireTenantRole(tenancy, aliceActor, "tenant-does-not-exist", "owner"))?.status).toBe(403)
+    expect((await requireTenantRole(tenancy, aliceSession, "tenant-does-not-exist", "owner"))?.status).toBe(403)
     // The bearer operator administers every tenant and gets a real 404.
-    expect(await requireTenantRole(tenancy, { kind: "bearer" }, bob.tenantID, "owner")).toBeUndefined()
-    expect((await requireTenantRole(tenancy, { kind: "bearer" }, "tenant-does-not-exist", "owner"))?.status).toBe(404)
+    expect(await requireTenantRole(tenancy, { kind: "operator" }, bob.tenantID, "owner")).toBeUndefined()
+    expect((await requireTenantRole(tenancy, { kind: "operator" }, "tenant-does-not-exist", "owner"))?.status).toBe(404)
 
     // The binding gate refuses the same cross-tenant request one layer down.
     const bound = await authenticateRequest(
@@ -661,7 +665,7 @@ describe("AUTH-2 email identity and operator surfaces", () => {
     const signed = await signUpVerified("operator@test.invalid")
     const adminEnv: TenancyAdminEnv = {
       TENANCY: db(),
-      API_TOKEN: "test-token",
+      OPERATOR_TOKEN: "test-token",
       SETTINGS: env.SETTINGS,
       BETTER_AUTH_SECRET: AUTH_SECRET,
       APP_ORIGIN: ORIGIN,
@@ -718,7 +722,7 @@ describe("AUTH-2 email identity and operator surfaces", () => {
     const signed = await signUpVerified("backstop@test.invalid")
     const adminEnv: TenancyAdminEnv = {
       TENANCY: db(),
-      API_TOKEN: "test-token",
+      OPERATOR_TOKEN: "test-token",
       BETTER_AUTH_SECRET: AUTH_SECRET,
       APP_ORIGIN: ORIGIN,
     }
@@ -753,7 +757,7 @@ describe("AUTH-2 email identity and operator surfaces", () => {
         headers: { authorization: "Bearer test-token", "content-type": "application/json" },
         body: JSON.stringify({ id: longID, slackTeamID: "T-LONG", name: "Too long" }),
       }),
-      { TENANCY: db(), API_TOKEN: "test-token" },
+      { TENANCY: db(), OPERATOR_TOKEN: "test-token" },
       new URL(`${ORIGIN}/api/tenants`),
     )
     expect(response?.status).toBe(400)

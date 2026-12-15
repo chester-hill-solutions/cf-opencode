@@ -31,7 +31,7 @@ Commit the changes to be checked and obtain the full 40- or 64-character commit 
 an explicit command, timeout and a new evidence directory:
 
 ```sh
-export ABOITEAU_API_TOKEN='your-api-token'
+export ABOITEAU_API_KEY='your-api-token'
 bun scripts/workspace-check.ts run \
   --url https://your-worker.example --conversation task-123 \
   --binding-id 11111111-1111-4111-8111-111111111111 \

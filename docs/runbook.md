@@ -123,7 +123,7 @@ The binding is approximate per Cloudflare location; treat it as burst protection
 Secrets:
 
 ```sh
-cf workers secrets update cf-opencode --name API_TOKEN --text "$VALUE" --type secret_text
+cf workers secrets update cf-opencode --name OPERATOR_TOKEN --text "$VALUE" --type secret_text  # operator-only; never give to tenant callers
 cf workers secrets update cf-opencode --name VAULT_MASTER_KEY --text "$VALUE" --type secret_text  # 64 hex
 cf workers secrets update cf-opencode --name BETTER_AUTH_SECRET --text "$VALUE" --type secret_text  # independent, at least 32 characters
 cf workers secrets update cf-opencode --name GITHUB_CLIENT_ID --text "$VALUE" --type secret_text
@@ -133,9 +133,11 @@ cf workers secrets update cf-opencode --name GITHUB_CLIENT_SECRET --text "$VALUE
 
 Secrets survive a Workers Builds deploy, so setting them once is enough.
 
-Keep the local API token in the gitignored `.dev.vars` at the repo root (0600).
-The deployment bearer is an operator credential. Browser sessions only
-authorize the [allowed Work operations](../src/browser-work-scope.ts).
+Keep the operator token in the gitignored `.dev.vars` at the repo root (0600).
+`OPERATOR_TOKEN` is only for operator-admin, health and global routes; tenant
+API/CLI/MCP callers use hashed per-tenant keys minted under
+`/api/tenants/:tenantID/keys` ([issuance and migration](runbooks/api-keys.md)).
+Browser sessions only authorize the [allowed Work operations](../src/browser-work-scope.ts).
 
 `VAULT_MASTER_KEY` is required for persistence: without it, workspace checkpoints and account seeds are
 refused rather than written to R2 in plaintext, and `/api/health` returns 503. Set
@@ -163,7 +165,7 @@ result explicitly so an older Worker cannot pass this check by omitting it.
 ```sh
 curl -fsS "$DEPLOYMENT_URL/health"
 curl -fsS "$DEPLOYMENT_URL/api/auth/config" | jq .
-curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+curl -fsS -H "authorization: Bearer $OPERATOR_TOKEN" "$DEPLOYMENT_URL/api/health" |
   jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
@@ -608,7 +610,7 @@ deployment that token instead:
 
 ```sh
 curl -s -X POST https://<worker>/api/onboarding/github/token \
-  -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" \
+  -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   --data "$(jq -n --arg token "$(gh auth token)" '{token:$token}')"
 ```
 
@@ -679,11 +681,11 @@ Namespaced agents have separate Settings objects.
 
 ```sh
 # repo-free default (the usual choice for a team-wide agent)
-curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
+curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" -d '{"workspaceRepo":""}'
 
 # or set the global default for new conversations
-curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
+curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" \
   -d '{"workspaceRepo":"https://github.com/OWNER/REPO","workspaceBranch":"main"}'
 ```
@@ -760,7 +762,7 @@ Use JSON `null` for a verified absent remote branch.
 
 ```sh
 curl -X POST https://<worker>/api/conversations/<key>/workspace/publish \
-  -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" \
+  -H "authorization: Bearer $ABOITEAU_API_KEY" -H "content-type: application/json" \
   -d '{"requestID":"<uuid>","revision":{"bindingID":"<binding-uuid>","base":"<base-sha>","commit":"<reviewed-commit>","tree":"<reviewed-tree>","remoteHead":null},"title":"Optional title"}'
 ```
 
@@ -847,8 +849,8 @@ tools:
 All tool routes authenticate with a **scoped token derived from the container's
 control token** (`ABOITEAU_TOOL_TOKEN`), forwarded only to the OpenCode process
 when the conversation is listed in `AGENT_TOOLS_CONVERSATIONS`. It grants
-`/api/agent/*` and nothing else; the control token and the master `API_TOKEN`
-never reach the agent's shell. Every published
+`/api/agent/*` and nothing else; the control token, `OPERATOR_TOKEN`, and
+tenant API keys never reach the agent's shell. Every published
 triage comment is also posted to `CODE_CHAT_CHANNEL` (the marker is stripped and
 Markdown becomes Slack mrkdwn); `post_code_chat` lets a sweep report there
 directly. Invite the bot to `#code-chat` (`C0CFT4X2NQG`) first; without
@@ -1297,8 +1299,10 @@ cannot be exported over OTLP.
 | Symptom | Cause | Action |
 |---|---|---|
 | `{"ok":true,"queued":true,"error":"container port 4001 did not become ready"}` | No image has been built/rolled out | Connect Workers Builds, push to `main` |
-| `503 {"error":"API_TOKEN is not configured"}` | Secret missing | `wrangler secret put API_TOKEN` |
-| `401 unauthorized` | Wrong bearer token | Re-read `~/.config/cf-opencode/api-token` |
+| `503 {"error":"OPERATOR_TOKEN is not configured","code":"operator_token_not_configured"}` | Operator secret missing | `cf workers secrets update cf-opencode --name OPERATOR_TOKEN --text "$VALUE" --type secret_text` |
+| `503 {"error":"tenant API keys are unavailable","code":"api_keys_unavailable"}` | `TENANCY` D1 binding missing/unavailable or 0004 migration absent | Repair D1 binding/migration; fail-closed by design |
+| `403 {"code":"operator_token_not_allowed"}` | Operator token used on a tenant Work route or `/mcp` | Use a tenant API key (`ABOITEAU_API_KEY`) for tenant routes |
+| `401 unauthorized` / `invalid_api_key` | Wrong, revoked, expired or malformed bearer | Operator routes: `OPERATOR_TOKEN`; tenant routes: mint/rotate a tenant key |
 | Slack `401 invalid signature` | Wrong signing secret, or a proxy rewriting the body | Re-check the secret and request URL |
 | `202 queued` repeatedly, then an SSE `error` | Container capacity or a broken image | Check `queue.failed`, container logs |
 | `error: workspace checkpoint failed` | R2/tar failure | Check R2 binding and disk; the turn is not durable |

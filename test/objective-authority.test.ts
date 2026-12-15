@@ -76,7 +76,7 @@ it("S7 re-resolves the exact scoped bearer, owner and current grant for each rec
 
 it("rejects broad credentials, disabled starts, another slot or a changed pin", async () => {
   const { request, runtime, bearer, load, token } = await fixture()
-  for (const change of [{ API_TOKEN: token }, { MCP_TOKEN: token }, { WORKSPACE_PINNED_STARTS: "false" }]) {
+  for (const change of [{ OPERATOR_TOKEN: token }, { WORKSPACE_PINNED_STARTS: "false" }]) {
     expect((await check(request, { ...runtime, ...change }, intent, load)).reason).toBe("branch_denied")
   }
   expect((await check(request, runtime, { ...intent, slot: "consumer" }, load)).reason).toBe("slot_denied")

@@ -8,7 +8,7 @@ export default defineConfig({
       miniflare: {
         bindings: {
           WORKSPACE_PINNED_STARTS: "true",
-          API_TOKEN: "test-token",
+          OPERATOR_TOKEN: "test-token",
           GITHUB_APP_ID: "12345",
           GITHUB_APP_SLUG: "fixture-app",
           GITHUB_APP_CLIENT_ID: "Iv1.test_123",

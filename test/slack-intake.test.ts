@@ -8,6 +8,7 @@ import { drainSlackIntake, slackIntakeStub } from "../src/slack-intake"
 import { clearAlarm } from "./helpers/alarms"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 import { conversationKey } from "../src/tenancy"
 
@@ -20,6 +21,8 @@ const API = { authorization: "Bearer test-token" }
 const INTAKE_AGENT = { tenantID: "slackintake", agentID: "slackintake" }
 beforeEach(async () => {
   await seedTenantBinding(bindings, { teamID: "TINTAKE", channelID: CHANNEL, agent: INTAKE_AGENT })
+  const token = await issueTestTenantKey(bindings, tenantKeyScope(INTAKE_AGENT.tenantID, INTAKE_AGENT.agentID), undefined, "slack intake fixture")
+  API.authorization = "Bearer " + token
 })
 
 function signedEvent(event: Record<string, unknown> = mention, secret = SECRET, eventID = "Ev-synthetic-intake") {
@@ -68,8 +71,8 @@ function statusRequest(key: string) {
   return `https://harness.test/api/conversations/${encodeURIComponent(key)}/slack-intake`
 }
 
-async function status(key: string): Promise<IntakeDelivery[]> {
-  const response = await SELF.fetch(statusRequest(key), { headers: API })
+async function status(key: string, headers: Record<string, string> = API): Promise<IntakeDelivery[]> {
+  const response = await SELF.fetch(statusRequest(key), { headers })
   expect(response.status).toBe(200)
   return (await response.json<{ deliveries: IntakeDelivery[] }>()).deliveries
 }
@@ -280,6 +283,8 @@ describe("signed Slack intake", () => {
     const thread = CHANNEL + ":" + event.ts
     const originalKey = "tenant:original:agent:agent-a:" + thread
     const newKey = "tenant:replacement:agent:agent-b:" + thread
+    const originalAuth = { authorization: "Bearer " + await issueTestTenantKey(bindings, tenantKeyScope("original", "agent-a"), undefined, "slack intake moved") }
+    const replacementAuth = { authorization: "Bearer " + await issueTestTenantKey(bindings, tenantKeyScope("replacement", "agent-b"), undefined, "slack intake replacement") }
     let binding = { tenant_id: "original", agent_id: "agent-a" }
     const conversation = vi.fn(() => ({ fetch: async () => Response.json({ ok: true }) }))
     const env = {
@@ -297,18 +302,18 @@ describe("signed Slack intake", () => {
     replay.headers.set("x-slack-retry-num", "1")
     expect((await worker.fetch(request, env, context)).status).toBe(200)
     await drain()
-    expect(await status(originalKey)).toMatchObject([{ eventID, state: "pending", attempts: 0 }])
+    expect(await status(originalKey, originalAuth)).toMatchObject([{ eventID, state: "pending", attempts: 0 }])
 
     binding = { tenant_id: "replacement", agent_id: "agent-b" }
     await runInDurableObject(mailbox(thread), async (_instance, runtime) => {
       await drainSlackIntake(runtime.storage, env)
     })
-    const failure = await status(originalKey)
+    const failure = await status(originalKey, originalAuth)
     expect(failure).toMatchObject([{ eventID, attempts: 1, state: "failed", reason: "authorization-changed" }])
     expect((await worker.fetch(replay, env, context)).status).toBe(200)
     await drain()
-    expect(await status(originalKey)).toEqual(failure)
-    expect(await status(newKey)).toEqual([])
+    expect(await status(originalKey, originalAuth)).toEqual(failure)
+    expect(await status(newKey, replacementAuth)).toEqual([])
     expect(conversation).not.toHaveBeenCalled()
   })
 })

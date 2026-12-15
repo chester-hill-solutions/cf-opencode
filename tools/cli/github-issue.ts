@@ -29,7 +29,7 @@ export async function issueAsText(input: string): Promise<string> {
   const url = validatedIssueUrl(input)
   if (!url) throw new Error("--issue must be an HTTPS github.com/owner/repo/issues/<number> URL.")
   const env = { ...process.env }
-  delete env.API_TOKEN
+  for (const name of ["ABOITEAU_API_KEY", "OPERATOR_TOKEN", "API_TOKEN", "MCP_TOKEN"]) delete env[name]
 
   let stdout: string
   try {

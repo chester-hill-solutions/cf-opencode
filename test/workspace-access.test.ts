@@ -16,6 +16,7 @@ import { runAlarmToRest } from "./helpers/alarms"
 import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const WORKSPACE = "outreach-team"
 const WORKSPACE_LINK = "https://metrics.example.test/workspaces/outreach-team/projects/december"
@@ -428,8 +429,9 @@ describe("workspace status from a natural Slack message", () => {
     })
     const url = `${ORIGIN}/api/conversations/${encodeURIComponent(conversationFor(thread))}/workspace-access/migrate`
     expect((await workerFetch(new Request(url, { method: "POST" }))).status).toBe(401)
+    const token = await issueTestTenantKey(env, tenantKeyScope(AGENT.tenantID, AGENT.agentID), undefined, "workspace access fixture")
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await workerFetch(new Request(url, { method: "POST", headers: { authorization: "Bearer test-token" } }))
+      const response = await workerFetch(new Request(url, { method: "POST", headers: { authorization: `Bearer ${token}` } }))
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual({ remembered: true })
     }

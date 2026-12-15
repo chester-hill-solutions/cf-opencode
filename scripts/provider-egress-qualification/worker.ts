@@ -32,7 +32,7 @@ const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 const MAX_PROBE_BYTES = 8192
 
 interface QualificationEnv {
-  API_TOKEN?: string
+  OPERATOR_TOKEN?: string
   PROVIDER_PROXY_API_KEY?: string
   CONTAINER_INSTANCE_PROFILE?: string
   CONVERSATION: DurableObjectNamespace<ProviderEgressQualification>
@@ -119,7 +119,7 @@ export class ProviderEgressQualification extends DurableObject<QualificationEnv>
     if (await this.ctx.storage.get<boolean>(ATTEMPT_KEY)) return error(409, "preparation was already attempted; clean up and use a fresh fixture")
     const container = this.ctx.container
     const apiKey = this.env.PROVIDER_PROXY_API_KEY
-    if (!container || container.running || !this.env.API_TOKEN ||
+    if (!container || container.running || !this.env.OPERATOR_TOKEN ||
       !apiKey || !/^R1_7A_UPSTREAM_[A-Za-z0-9_-]{32,}$/.test(apiKey) ||
       this.env.CONTAINER_INSTANCE_PROFILE !== QUALIFICATION_ARTIFACT.profile ||
       container.images.evented !== QUALIFICATION_ARTIFACT.image || await this.ctx.storage.get("controlToken")) {
@@ -526,7 +526,7 @@ const actions = ["prepare", "verify", "cleanup"] as const
 
 export default {
   async fetch(request: Request, env: QualificationEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) return error(401, "unauthorized")
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) return error(401, "unauthorized")
     const url = new URL(request.url)
     if (request.method !== "POST" || url.search || await request.text() !== "") return error(404, "not found")
     const action = actions.find((candidate) => url.pathname === `/${candidate}`)

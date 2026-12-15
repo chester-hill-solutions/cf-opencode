@@ -3,8 +3,9 @@ import { bootstrapRoute } from "./workspace-team-route"
  * Operator provisioning for tenants, agents and Slack channel bindings.
  *
  * This is the bounded admin surface R1-5 needs before the Workspace/Agents
- * screens exist: JSON over the existing /api bearer until R1-6 adds per-tenant
- * tokens. It writes identity only; agent configuration stays in Settings.
+ * screens exist: JSON over the operator bearer. Tenant API keys carry the
+ * tenant contract and never reach this provisioning surface. It writes
+ * identity only; agent configuration stays in Settings.
  */
 
 import { operatorInternetRoute } from "./agent-internet-route"
@@ -21,7 +22,7 @@ import { authorizeApiToken, safeDecode } from "./worker-routes"
 
 export interface TenancyAdminEnv {
   TENANCY?: TenancyDatabase
-  API_TOKEN?: string
+  OPERATOR_TOKEN?: string
   /** Agent-scoped Settings DO; the operator vault write needs it. */
   SETTINGS?: SettingsEnv["SETTINGS"]
   /** Auth config for the operator password-reset backstop. */

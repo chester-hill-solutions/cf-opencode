@@ -211,7 +211,7 @@ secret update replaces the entire list and may deploy a Worker version.
 Merge existing grants you want to keep before applying the change. Use a
 maximum of 32 entries within your deployment's secret size limit. Keep
 `MCP_ENABLED` off unless the broader operator connector is independently
-needed. Never distribute `API_TOKEN` or `MCP_TOKEN` to branch clients.
+needed. Never distribute `OPERATOR_TOKEN` or a tenant API key to branch clients.
 
 To renew or rotate access, generate fresh credentials for the same target
 and set the new manifest's `runID` to the original UUID before replacing

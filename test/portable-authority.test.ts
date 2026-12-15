@@ -19,7 +19,7 @@ const object = () => env.CONVERSATION.getByName(conversation)
 function send(body: typeof first, replay = false, authorized = true) {
   return SELF.fetch("https://harness.test/api/conversations/" + conversation + "/messages" + (replay ? "/replay" : ""), {
     method: "POST", body: JSON.stringify(body),
-    headers: { "content-type": "application/json", ...(authorized ? { authorization: "Bearer " + env.API_TOKEN } : {}) },
+    headers: { "content-type": "application/json", ...(authorized ? { authorization: "Bearer " + env.OPERATOR_TOKEN } : {}) },
   })
 }
 

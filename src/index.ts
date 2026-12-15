@@ -22,7 +22,6 @@ import { authConfigRoute } from "./auth-config"
 import { identityHealth } from "./identity-health"
 import { workRunTransferRoute } from "./work-run-transfer-route"
 import { pinnedStartRefusal } from "./workspace-features"
-import { requestPricing } from "./request-pricing"
 import { withApiAccess, type ApiAccess } from "./request-middleware"
 import { indexBrowserBranch } from "./browser-work-scope"
 import { enforceRateLimit } from "./rate-limit"
@@ -47,6 +46,8 @@ import { harnessFeedbackRoute } from "./harness-feedback-routes"
 import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
 import { workspaceConnectPage } from "./workspace-access-ingress"
 import { tenancyAdminRoute } from "./tenancy-admin"
+import { tenantKeysRoute } from "./api-key-routes"
+import { conversationListRoute, usageRoute } from "./api-key-http"
 import { accountStateKey } from "./tenancy"
 
 export { Conversation } from "./conversation"
@@ -130,6 +131,8 @@ async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionCont
   if (account) return account
   const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
+  const keys = await tenantKeysRoute(request, env, url)
+  if (keys) return keys
   const tenancy = await tenancyAdminRoute(request, env, url)
   if (tenancy) return tenancy
   return withApiAccess(request, env, url, access => handleApi(request, env, url, { ctx, ...access }))
@@ -223,7 +226,7 @@ async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI, browser, questions, creatorFor }: ApiAccess & { ctx: ExecutionContext },
+  { ctx, githubCI, browser, questions, creatorFor, actor }: ApiAccess & { ctx: ExecutionContext },
 ): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
@@ -238,9 +241,7 @@ async function handleApi(
     return healthCheck(env)
   }
 
-  if (parts[1] === "usage" && request.method === "GET") {
-    return requestPricing(env, path => settingsDo(env, path)).usage(url)
-  }
+  if (parts[1] === "usage" && request.method === "GET") return usageRoute(env, url, actor)
 
   if (parts[1] === "metrics" && request.method === "GET") {
     return settingsDo(env, `/metrics${url.search}`)
@@ -277,9 +278,7 @@ async function handleApi(
 
   if (parts[1] === "onboarding") return onboardingRoute({ request, env, url, parts, fallback: handleOnboarding })
 
-  if (parts[1] === "conversations" && parts.length === 2 && request.method === "GET") {
-    return settingsDo(env, "/conversations")
-  }
+  if (parts[1] === "conversations" && parts.length === 2 && request.method === "GET") return conversationListRoute(env, actor)
 
   if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) {
     return Response.json({ error: "not found" }, { status: 404 })
@@ -708,8 +707,9 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
 /** Operator readiness check. Never start a container or return raw binding errors. */
 async function healthCheck(env: Env): Promise<Response> {
   const github = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
+  const operatorTokenOk = Boolean(env.OPERATOR_TOKEN)
   const checks: Record<string, { ok: boolean; detail?: string }> = {
-    apiToken: { ok: Boolean(env.API_TOKEN) },
+    operatorToken: { ok: operatorTokenOk },
     vault: {
       ok: Boolean(env.VAULT_MASTER_KEY) || plaintextArchivesAllowed(env),
       ...(env.VAULT_MASTER_KEY || plaintextArchivesAllowed(env)
@@ -739,7 +739,7 @@ async function healthCheck(env: Env): Promise<Response> {
   }
 
   checks.identity = await identityHealth(env)
-  const ok = checks.apiToken.ok && checks.vault.ok && checks.checkpoints.ok && checks.settings.ok && checks.identity.ok
+  const ok = operatorTokenOk && checks.vault.ok && checks.checkpoints.ok && checks.settings.ok && checks.identity.ok
   const trace = traceId()
   return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) },
     { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } })

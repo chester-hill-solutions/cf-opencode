@@ -161,7 +161,7 @@ describe("tenancy admin provisioning", () => {
 
     const noToken = await tenancyAdminRoute(request("GET", "/api/tenants"), { TENANCY: adminEnv.TENANCY }, new URL(BASE + "/api/tenants"))
     expect(noToken?.status).toBe(503)
-    const noDatabase = await tenancyAdminRoute(request("GET", "/api/tenants"), { API_TOKEN: "test-token" }, new URL(BASE + "/api/tenants"))
+    const noDatabase = await tenancyAdminRoute(request("GET", "/api/tenants"), { OPERATOR_TOKEN: "test-token" }, new URL(BASE + "/api/tenants"))
     expect(noDatabase?.status).toBe(503)
   })
 

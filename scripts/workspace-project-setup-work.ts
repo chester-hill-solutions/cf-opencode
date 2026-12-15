@@ -217,7 +217,7 @@ async function runWithApproval(options: RunWorkArgs, cli: WorkCLIOptions): Promi
   let target: WorkspaceAPITarget
   let approval: WorkspaceProjectSetupApproval
   try {
-    target = workspaceAPITarget(options.origin, options.conversation, cli.apiToken ?? process.env.ABOITEAU_API_TOKEN)
+    target = workspaceAPITarget(options.origin, options.conversation, cli.apiToken ?? process.env.ABOITEAU_API_KEY)
     approval = await readApproval(options.profile)
     if (approval.profile.source.commit.length !== approval.inputs.manifestOID.length || !/^[0-9a-f-]{36}$/.test(options.bindingID)) throw new Error("Invalid approval")
   } catch { return failure("Use a valid API token, bound workspace, approval, cache and new private output directory.") }

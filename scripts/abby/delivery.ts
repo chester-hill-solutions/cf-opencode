@@ -11,7 +11,8 @@ import { rules } from "./review"
 
 const target = z.object({
   CF_OPENCODE_URL: z.string().url().refine(value => value.startsWith("https://") && new URL(value).origin === value),
-  API_TOKEN: z.string().regex(/^[!-~]{1,4096}$/),
+  ABOITEAU_API_KEY: z.string().regex(/^ska_v1_[0-9a-f]{24}_[A-Za-z0-9_-]{43}$/),
+  OPERATOR_TOKEN: z.string().regex(/^[!-~]{1,4096}$/),
   ABBY_CONVERSATION: z.string().regex(/^tenant:[\w-]+:agent:[\w-]+:work-[0-9a-f-]{36}$/)
     .refine(key => z.uuidv4().safeParse(key.split(":work-").at(-1)).success),
   ABBY_MODEL: z.enum(["openai/gpt-6-luna", "opencode/deepseek-v4.1-flash"]),
@@ -36,10 +37,11 @@ export function order(report: Report, model: string): SubmitBody {
   }
 }
 
-async function request(config: Target, send: Transport, path: string, body?: SubmitBody) {
+async function request(config: Target, send: Transport, path: string, options: { body?: SubmitBody; token?: string } = {}) {
+  const { body, token = config.ABOITEAU_API_KEY } = options
   const response = await send(config.CF_OPENCODE_URL + path, {
     method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(12_000),
-    headers: { authorization: "Bearer " + config.API_TOKEN, "content-type": "application/json" },
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
     ...(body && { body: JSON.stringify(body) }),
   })
   if (!response.ok) {
@@ -53,7 +55,7 @@ async function checkBudget(config: Target, send: Transport) {
   const agent = parseConversationKey(config.ABBY_CONVERSATION)
   if (!agent) throw new Error("Missing Work scope")
   const endpoint = "/api/tenants/" + agent.tenantID + "/agents/" + agent.agentID + "/budget"
-  const result = budget.parse(await request(config, send, endpoint))
+  const result = budget.parse(await request(config, send, endpoint, { token: config.OPERATOR_TOKEN }))
   if (agent.tenantID !== result.tenantID || agent.agentID !== result.agentID ||
       result.dailyBudgetUSD > config.ABBY_MAX_DAILY_USD) throw new Error("Review budget mismatch")
 }
@@ -81,7 +83,7 @@ export async function deliver(dir: string, commit: string, env: Record<string, s
   if (existsSync(receipt)) return url(turn.parse(JSON.parse(readFileSync(receipt, "utf8"))).id)
   if (Date.now() - saved.at > 3_600_000) throw new Error("Reconcile in Work")
   if (!first) await checkBudget(config, send)
-  const result = z.object({ turn }).parse(await request(config, send, endpoint, body))
+  const result = z.object({ turn }).parse(await request(config, send, endpoint, { body }))
   publish(receipt, { id: result.turn.id })
   return url(result.turn.id)
 }

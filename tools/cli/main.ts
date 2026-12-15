@@ -20,7 +20,8 @@
  *   cf-opencode questions --conversation <key>
  *   cf-opencode answer  --conversation <key> --question <id> [--turn <id>] [--decision <decision>] [--answer JSON]
  *
- * Environment: CF_OPENCODE_URL and API_TOKEN. Output is JSON on stdout.
+ * Environment: CF_OPENCODE_URL and ABOITEAU_API_KEY (a tenant API key, never the
+ * operator token). Output is JSON on stdout.
  */
 import { readFile, writeFile } from "node:fs/promises"
 import { client, CliError, type AnswerBody, type CliClient, type Delivery } from "./client"
@@ -70,7 +71,7 @@ export interface RunOptions {
 export async function run(argv: string[], options: RunOptions = { env: {} }): Promise<unknown> {
   const url = options.env.url
   const token = options.env.token
-  if (!url || !token) throw new Error("CF_OPENCODE_URL and API_TOKEN are required")
+  if (!url || !token) throw new Error("CF_OPENCODE_URL and ABOITEAU_API_KEY are required")
   const { command, options: flags } = parse(argv)
   const api = client({ baseUrl: url, token })
   const conversation = required(flags, "conversation")
@@ -225,7 +226,7 @@ function dispatch(api: CliClient, command: string, conversation: string, { flags
 if (import.meta.main) {
   try {
     const payload = await run(process.argv.slice(2), {
-      env: { url: process.env.CF_OPENCODE_URL, token: process.env.API_TOKEN },
+      env: { url: process.env.CF_OPENCODE_URL, token: process.env.ABOITEAU_API_KEY },
     })
     process.stdout.write(`${JSON.stringify(payload)}\n`)
   } catch (error) {

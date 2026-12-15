@@ -57,10 +57,10 @@ export function alertsRoute(
   return undefined
 }
 
-/** Shared bearer policy for the API routes served before the main table. */
-export function authorizeApiToken(request: Request, env: Pick<Env, "API_TOKEN">): Response | undefined {
-  if (!env.API_TOKEN) return Response.json({ error: "API_TOKEN is not configured" }, { status: 503 })
-  if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.API_TOKEN)) {
+/** Shared operator bearer policy for operator-admin routes served before the main table. */
+export function authorizeApiToken(request: Request, env: Pick<Env, "OPERATOR_TOKEN">): Response | undefined {
+  if (!env.OPERATOR_TOKEN) return Response.json({ error: "OPERATOR_TOKEN is not configured", code: "operator_token_not_configured" }, { status: 503 })
+  if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.OPERATOR_TOKEN)) {
     return Response.json({ error: "unauthorized" }, { status: 401 })
   }
   return undefined

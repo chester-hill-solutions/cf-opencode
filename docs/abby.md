@@ -39,12 +39,13 @@ Findings live under `$(git rev-parse --git-common-dir)/abby/v1/` as one private 
 
 1. In an authorized Aboiteau workspace choose a dedicated, low-cost agent. Before starting, restrict its tools and Internet access, remove repository or external credentials and set a positive daily budget. A text request for no tools is advisory. The agent's actual settings govern operations. A daily reservation limit is separate from a provider billing ceiling.
 2. Open a **new** Work conversation for this reviewer. Use the verified agent's tenant and agent IDs with a fresh `work-<UUID v4>` suffix, as in [Work](../web/workspace/app.tsx). Keep this key for Abby alone. The first queued order creates the conversation. Never reuse an unrelated thread or guess an agent. No existing agent is renamed.
-3. In a trusted local shell supply the following settings. Do not place an operator credential in Git, a hook, a PR workflow or a shell command. Use a secret manager. The HTTP API credential can administer the deployment, so only use a reviewed checkout. Do not run this command in a checkout containing untrusted changes.
+3. In a trusted local shell supply the following settings. Do not place an operator credential or tenant key in Git, a hook, a PR workflow or a shell argument. Use a secret manager. The tenant key only needs read/submit for Abby's dedicated conversation; the operator token reads the agent budget route. Only use a reviewed checkout, and do not run this command in a checkout containing untrusted changes.
 
 | Setting | Required value |
 | --- | --- |
 | `CF_OPENCODE_URL` | Exact HTTPS origin of your verified deployment, without a trailing slash |
-| `API_TOKEN` | Operator API credential supplied to the trusted process |
+| `ABOITEAU_API_KEY` | Tenant API key (`ska_v1_...`) with `conversations:submit` for Abby's conversation |
+| `OPERATOR_TOKEN` | Operator credential used only to read the agent budget route |
 | `ABBY_CONVERSATION` | Dedicated `tenant:<tenantID>:agent:<agentID>:work-<UUID v4>` key |
 | `ABBY_MODEL` | An enabled `openai/gpt-6-luna` or `opencode/deepseek-v4.1-flash` |
 | `ABBY_MAX_DAILY_USD` | Positive maximum acceptable agent daily budget in USD |

@@ -9,6 +9,7 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { DEFAULT_AGENT } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { usageLogResponse } from "./helpers/usage-log"
@@ -21,6 +22,8 @@ const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
 
 beforeEach(async () => {
   await seedTenantBinding(env, { teamID: "T_LONG_TURN", channelID: channel, agent: DEFAULT_AGENT })
+  const token = await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "long turn fixture")
+  api.authorization = "Bearer " + token
 })
 const api = { authorization: "Bearer test-token" }
 const slackToken = "xoxb-synthetic-long-turn"
@@ -50,7 +53,7 @@ async function signedMention(eventID: string, text: string) {
 async function sendMention(eventID: string, text: string) {
   const ctx = createExecutionContext()
   const response = await worker.fetch(await signedMention(eventID, text),
-    { ...env, API_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user }, ctx)
+    { ...env, OPERATOR_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user }, ctx)
   await waitOnExecutionContext(ctx)
   expect(response.status).toBe(200)
 }
@@ -366,7 +369,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     const callback = await worker.fetch(await signSlackInteraction({ type: "block_actions", team: { id: "T_LONG_TURN" },
       user: { id: user }, channel: { id: channel }, message: { ts: card?.ts, text: String(card?.text ?? "Approval needed"), blocks: cardBlocks },
       actions: [{ action_id: "oc_perm_once", text: { type: "plain_text", text: "Approve once" }, value: JSON.stringify(button) }] }),
-      { ...env, API_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_BOT_TOKEN: slackToken }, callbackContext)
+      { ...env, OPERATOR_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_BOT_TOKEN: slackToken }, callbackContext)
     expect(callback.status).toBe(200)
     await waitOnExecutionContext(callbackContext)
     expect(slackUpdates).toHaveLength(1)

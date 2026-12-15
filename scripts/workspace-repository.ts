@@ -14,7 +14,7 @@ const USAGE = `Usage:
   bun scripts/workspace-repository.ts select --url <origin> --conversation <key> \\
     --repository https://github.com/owner/repo --base-branch main --working-branch aboiteau/task-123 [--json]
 
-Authentication: ABOITEAU_API_TOKEN environment variable; no token argument.
+Authentication: ABOITEAU_API_KEY environment variable; no token argument.
 Selection saves intent only. It does not start a runtime or call a provider.
 Exit codes: 0 successful API operation, 2 binding conflict, 1 request/error.`
 
@@ -65,8 +65,8 @@ export async function runWorkspaceRepository(args: string[], options: CliOptions
     values.set(flag, args[++index])
   }
   let target: WorkspaceAPITarget
-  try { target = workspaceAPITarget(values.get("--url"), values.get("--conversation"), options.token ?? process.env.ABOITEAU_API_TOKEN) }
-  catch { return failure("Use an HTTPS origin (or HTTP loopback), a valid conversation key and ABOITEAU_API_TOKEN, without URL credentials or extra paths.") }
+  try { target = workspaceAPITarget(values.get("--url"), values.get("--conversation"), options.token ?? process.env.ABOITEAU_API_KEY) }
+  catch { return failure("Use an HTTPS origin (or HTTP loopback), a valid conversation key and ABOITEAU_API_KEY, without URL credentials or extra paths.") }
   let selection: WorkspaceRepositorySelection | undefined
   if (action === "select") {
     try {
@@ -79,7 +79,7 @@ export async function runWorkspaceRepository(args: string[], options: CliOptions
       ...(selection ? { body: selection, conflictCode: DISCARD_PENDING } : {}),
       fetcher: options.fetcher, timeoutMs: options.timeoutMs,
     })
-    if (response.status === 401 || response.status === 403) return failure("API authentication was refused. Check ABOITEAU_API_TOKEN and workspace access.")
+    if (response.status === 401 || response.status === 403) return failure("API authentication was refused. Check ABOITEAU_API_KEY and workspace access.")
     if (response.status === 409) return bindingConflict(response.conflictCode)
     if (response.status !== 200 && !(action === "select" && response.status === 201)) return failure(`Workspace repository request failed (HTTP ${response.status}).`)
     const value = response.value

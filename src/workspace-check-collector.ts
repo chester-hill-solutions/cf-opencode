@@ -18,7 +18,7 @@ const setupReportPath = new RegExp(`^/api/check-collector/conversations/([^/]+)/
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } })
 function validCollectorToken(env: Env): boolean {
   const token = env.CHECK_COLLECTOR_TOKEN
-  return !!token && token.length >= 32 && !/[\s\x00-\x1f\x7f]/.test(token) && token !== env.API_TOKEN
+  return !!token && token.length >= 32 && !/[\s\x00-\x1f\x7f]/.test(token) && token !== env.OPERATOR_TOKEN
 }
 function machineIdentityPin(value: string | undefined): string | undefined {
   if (value !== undefined && !/^[a-f0-9]{64}$/.test(value)) throw new Error("Check collector is not configured")
@@ -38,7 +38,7 @@ export function checkCollectorConfig(env: Env): { collectorID: string; imageID: 
 }
 /** Offline setup reports use an independent image pin, but the collector identity and platform remain shared. */
 export function checkOfflineSetupCollectorConfig(env: Env): OfflineSetupCollectorConfig | undefined {
-  if (!validCollectorToken(env) || env.CHECK_COLLECTOR_TOKEN === env.MCP_TOKEN) return undefined
+  if (!validCollectorToken(env) || env.CHECK_COLLECTOR_TOKEN === env.OPERATOR_TOKEN) return undefined
   const { CHECK_COLLECTOR_ID: collectorID, CHECK_SETUP_IMAGE_ID: imageID } = env
   const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
   if (!collectorID || !CHECK_UUID.test(collectorID) || !imageID || !IMAGE.test(imageID) ||

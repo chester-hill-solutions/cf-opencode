@@ -102,7 +102,7 @@ try {
     rootPath: directory, scriptPath: bundle, modules: true,
     compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
     durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } }, r2Buckets: ["CHECKPOINTS"],
-    bindings: { API_TOKEN: apiToken, VAULT_MASTER_KEY: "ab".repeat(32), WORKSPACE_REPO: "", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false",
+    bindings: { OPERATOR_TOKEN: apiToken, VAULT_MASTER_KEY: "ab".repeat(32), WORKSPACE_REPO: "", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false",
       CONTAINER_URL: "http://control.fixture", SLACK_SIGNING_SECRET: signingSecret, SLACK_BOT_TOKEN: "synthetic-slack-token", SLACK_BOT_USER_ID: "UBOT",
       SLACK_CANARY_CHANNEL: SLACK_CANARY_CHANNEL, SLACK_CANARY_NEW_THREADS: "true", SLACK_CANARY_START_TS: Math.floor(Date.now() / 1000 - 60) + ".000000",
       CHECK_SLACK_CHANNEL_ID: SLACK_CANARY_CHANNEL, CHECK_COLLECTOR_TOKEN: collectorToken, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: platform, CHECK_RUNNER_TIMEOUT_MS: "20000" },
