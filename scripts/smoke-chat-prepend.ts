@@ -47,7 +47,7 @@ async function order(log: Locator) {
   assert.deepEqual(ids, ["old6", "old5", "old4", "old3", "old2", "old1", "first", "second"])
 }
 
-async function wheelToPartial(page: Page, log: Locator, key: string) {
+export async function wheelToPartial(page: Page, log: Locator, key: string) {
   const row = await position(log, key)
   await log.hover()
   await page.mouse.wheel(0, Math.round(row.top - row.viewport) + 24)

@@ -77,6 +77,7 @@ export function MessageScroller<T>({
   const { t } = useUiI18n()
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
+  const jumpRow = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const followedTop = useRef<number | null>(null)
   const anchor = useRef<ReadingPosition | null>(null)
@@ -86,6 +87,14 @@ export function MessageScroller<T>({
   const [load, setLoad] = useState({ loading: false, failed: false })
   const { loading, failed } = load
   const canLoad = Boolean(hasOlder && onLoadOlder)
+
+  function updateFollowing(next: boolean) {
+    const row = jumpRow.current
+    if (next && row?.contains(row.ownerDocument.activeElement))
+      viewport.current?.focus({ preventScroll: true })
+    follow.current = next
+    setFollowing(next)
+  }
 
   function followEnd(element: HTMLElement) {
     element.scrollTop = element.scrollHeight
@@ -98,8 +107,7 @@ export function MessageScroller<T>({
     if (!element) return
     followEnd(element)
     anchor.current = null
-    follow.current = true
-    setFollowing(true)
+    updateFollowing(true)
   }
   function scrollToMessage(id: string) {
     const element = viewport.current
@@ -108,8 +116,7 @@ export function MessageScroller<T>({
     element.scrollTop +=
       message.getBoundingClientRect().top - element.getBoundingClientRect().top
     followedTop.current = null
-    follow.current = false
-    setFollowing(false)
+    updateFollowing(false)
     anchor.current = visibleMessage(element, content.current)
     return true
   }
@@ -123,7 +130,9 @@ export function MessageScroller<T>({
         return rememberPosition()
       return followEnd(element)
     }
-    if (element.scrollHeight <= element.clientHeight) return scrollToLatest()
+    // The Jump row must not be the only reason the log still overflows.
+    const fullHeight = element.clientHeight + (jumpRow.current?.offsetHeight ?? 0)
+    if (element.scrollHeight <= fullHeight) return scrollToLatest()
     const position = anchor.current
     // A new scroll can precede its event. Let that event choose the next row.
     if (!position || position.scrollTop !== element.scrollTop) return
@@ -140,6 +149,7 @@ export function MessageScroller<T>({
     if (atBottom(element)) scrollToLatest()
   }
 
+  // Removing Jump clamps scrollTop. Record the new end before the next resize.
   useLayoutEffect(() => {
     const element = viewport.current
     const body = content.current
@@ -157,7 +167,7 @@ export function MessageScroller<T>({
     // Individual rows can resize in opposite directions without changing the total.
     for (const row of body.children) observer.observe(row)
     return () => observer.disconnect()
-  }, [items, getKey, initialMessageId])
+  }, [items, getKey, initialMessageId, following])
 
   function rememberPosition(beforePrepend = false) {
     const element = viewport.current
@@ -171,8 +181,7 @@ export function MessageScroller<T>({
     // Keep Home detached even if the entire scroll range fits in 32px.
     const next = remaining <= 0 ||
       (!anchored && remaining <= 32 && (follow.current || element.scrollTop > 0))
-    follow.current = next
-    setFollowing(next)
+    updateFollowing(next)
     // Home stays at zero until an explicit load chooses a row to preserve.
     anchor.current = next || (!beforePrepend && element.scrollTop === 0)
       ? null
@@ -259,8 +268,7 @@ export function MessageScroller<T>({
           event.preventDefault()
           // Detach before a resize can follow the end during native Home scrolling.
           followedTop.current = null
-          follow.current = false
-          setFollowing(false)
+          updateFollowing(false)
           anchor.current = null
           element.scrollTop = 0
         }}
@@ -275,8 +283,17 @@ export function MessageScroller<T>({
         </div>
       </div>
       {!following && (
-        <div className="absolute end-3 bottom-3">
-          <Button size="sm" variant="secondary" onPress={scrollToLatest}>
+        <div
+          ref={jumpRow}
+          data-slot="message-scroller-jump"
+          className="flex shrink-0 justify-end"
+        >
+          <Button
+            size="touch"
+            variant="secondary"
+            className="max-w-full whitespace-normal [--ui-control-height:44px]"
+            onPress={scrollToLatest}
+          >
             {t("jumpToLatest")}
           </Button>
         </div>

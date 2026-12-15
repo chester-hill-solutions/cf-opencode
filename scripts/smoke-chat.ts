@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Locator, type Page, type Route } from "playwright"
+import { verifyJump } from "./smoke-chat-jump"
 import { verifyPrepend, type OlderRead } from "./smoke-chat-prepend"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
 
@@ -477,16 +478,23 @@ async function homeBeforeReply(page: Page) {
   await atBottom(page)
 }
 
-async function stagedFollow(page: Page) {
+async function stagedFollow(page: Page, onJump = false) {
   const log = page.getByRole("log", { name: "Messages" })
   const jump = button(page, "Jump to latest")
   await atBottom(page)
   assert(await jump.isHidden())
-  const probe = await log.evaluateHandle(box => {
+  if (onJump) {
+    await log.press("Home")
+    await jump.waitFor()
+    assert.equal(await log.evaluate(box => box.scrollTop), 0)
+  }
+  const probe = await log.evaluateHandle((box, onJump) => {
     const first = box.querySelector<HTMLElement>('[data-message-id="old2"]')
     const second = box.querySelector<HTMLElement>('[data-message-id="old1"]')
     if (!first || !second) throw new Error("Missing older rows")
-    const sample = { before: box.scrollTop, top: -1, firstGap: -1, secondGap: -1, trusted: false }
+    const height = box.clientHeight
+    const sample = { before: -1, top: -1, firstGap: -1, secondGap: -1, trusted: false,
+      oldEnd: box.scrollHeight - height, released: 0, growth: 0 }
     const gap = () => box.scrollHeight - box.clientHeight - box.scrollTop
     // Grow a second row after the browser posts the first follow scroll, before React reads it.
     const expand = (event: Event) => {
@@ -498,18 +506,44 @@ async function stagedFollow(page: Page) {
       second.style.paddingBottom = "64px"
       sample.secondGap = gap()
     }
-    document.addEventListener("scroll", expand, true)
-    first.style.paddingBottom = "64px"
+    const begin = () => {
+      sample.before = box.scrollTop
+      document.addEventListener("scroll", expand, true)
+      first.style.paddingBottom = "64px"
+    }
+    let observer: MutationObserver | undefined
+    if (onJump) {
+      const row = box.nextElementSibling
+      if (!row || !box.parentElement) throw new Error("Missing Jump row")
+      observer = new MutationObserver(() => {
+        if (row.isConnected) return
+        observer?.disconnect()
+        // Force the new scroll limit before growing the row, still ahead of the native scroll event.
+        sample.released = box.clientHeight - height
+        begin()
+        sample.growth = gap()
+      })
+      observer.observe(box.parentElement, { childList: true })
+    } else begin()
     return {
       sample,
       clear() {
+        observer?.disconnect()
         document.removeEventListener("scroll", expand, true)
         first.style.removeProperty("padding-bottom")
         second.style.removeProperty("padding-bottom")
       },
     }
-  })
+  }, onJump)
   try {
+    if (onJump) {
+      await jump.press("Enter")
+      await page.waitForFunction(test => test.sample.released > 0, probe)
+      const clamp = await probe.evaluate(test => test.sample)
+      console.log("Jump follow clamp", clamp.oldEnd, clamp.before, clamp.released, clamp.growth)
+      assert(Math.abs(clamp.oldEnd - clamp.released - clamp.before) <= 2)
+      assert(clamp.growth > 32)
+    }
     await page.waitForFunction(test => test.sample.top > 0, probe)
     const sample = await probe.evaluate(test => test.sample)
     assert(sample.trusted)
@@ -585,6 +619,8 @@ async function approvals(page: Page, state: State) {
   const radio = (name: string) => page.getByRole("radio", { name, exact: true })
   const send = button(page, "Send decision")
   await button(page, "View requests").click()
+  assert(await page.locator("#questions-heading").evaluate(node => node === document.activeElement))
+  assert(await button(page, "Jump to latest").isHidden())
   assert.equal(await page.locator(".chat-layout").evaluate(node => node.scrollTop), 0)
   await page.locator('[data-message-id="second"]').getByText("shell: bun test").waitFor()
   assert.equal(await page.getByText("Another turn").count(), 0)
@@ -662,8 +698,10 @@ async function follow(page: Page, state: State) {
   if (page.viewportSize()?.width === 375) {
     await homeBeforeReply(page)
     await stagedFollow(page)
+    await stagedFollow(page, true)
   }
   await verifyPrepend(page, state, check, atBottom)
+  await verifyJump(page, state.key, check, atBottom)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })
