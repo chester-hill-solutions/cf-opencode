@@ -16,7 +16,11 @@ requires user-approved, disposable staging resources.
 | `r1-9.ts` | Core R1-9 identity, state, interactions, revocation (immediate + SSE close) and quota containment checks. |
 | `r1-8.ts` | R1-8 caps (agent/tenant/account), limits/usage projection, typed 429/503 fail-closed, queued blocked state, and lease renewal stop through an injectable timing seam. |
 | `r1-3.ts` | Passive R1-3 lifecycle inspection reads (turns, turn status, recovery, debug, runtime isolation, operator leases/limits) with secret/marker leak scan. |
-| `cleanup.ts` | Cleanup/absence-verification abstraction and `runWithGuaranteedCleanup` so cleanup runs when the qualification operation throws. |
+| `cleanup.ts` | Cleanup/absence-verification abstraction and `runWithGuaranteedCleanup` so cleanup runs when the qualification operation throws. Existence-check errors are treated as present so absence is never falsely confirmed. |
+| `staging-config.ts` | Parse/validate fresh staging deploy env, production guards for account/Worker/container/D1/R2/URL, approval/budget checks, pinned candidate image and migration/quota-wiring guard. |
+| `staging-render.ts` | Render disposable `cloudflare.config.ts` (staging names, pinned images, bindings, no secret values) and private `--secrets-file` content. |
+| `staging-cleanup.ts` | `cf` cleanup adapter over the existing `cleanup.ts` contract; guarded teardown that refuses production and non-empty R2 buckets and verifies absence. |
+| `staging-deploy.ts` | Config-driven provision/deploy/verify CLI and module: absent-resource precheck, create empty R2, create D1, apply/verify migrations through `0006`, seed config/secrets, `cf deploy`, health verification, guarded failure cleanup and `--teardown`. |
 | `run.ts` | Suite registry, core suite runner, receipt builder and a staging CLI using `cf d1 query` for deployed D1. |
 
 ## Offline verification
@@ -32,25 +36,46 @@ Tests use a fake HTTP/SSE deployment, an in-memory D1 fake, R2/cleanup fakes and
 a signed webhook fake. They never invoke the workflow, deploy anything, or call
 production.
 
-## Manual deployed run (not performed by this slice)
+## Disposable staging provisioning/deploy (manual, not dispatched)
 
 `.github/workflows/g1-deployed-qualification.yml` is manual `workflow_dispatch`
 only. It requires the `g1-staging-qualification` protected GitHub environment,
-the literal `confirm=run-disposable-g1-qualification` input, repository
-variables/approval flags for a unique run-scoped staging target, and fresh
-staging secrets. It runs the production guard first, runs the deployed suites
-through `scripts/g1-qualification/run.ts`, uploads redacted receipts, and has a
-cleanup step with `if: always()` that re-checks the guard before deleting exact
-staging resources. No deployment is automated in this slice and no dispatch was
-made; the staging Worker/D1/R2/container must be provisioned separately under
-written billing/security approval.
+the literal `confirm=run-disposable-g1-qualification` input, approval flags, a
+fresh run-scoped staging target, and staging-only secrets. It runs:
+
+1. repo production guard and offline tests, plus `staging-deploy.ts --dry-run`
+   (validates names/approvals/secrets/pins without invoking `cf`);
+2. `staging-deploy.ts --deploy`: prechecks target absence, creates an empty R2
+   bucket, creates D1 and applies/verifies `0001`–`0006` plus
+   `PRAGMA foreign_key_check`, renders staging config/secrets, runs
+   `cf deploy --secrets-file`, rebuilds no production config, removes local
+   secret/config files, and verifies unauthenticated `/health` and operator
+   `/api/health`;
+3. full staging preflight against the deployed D1 and suites via
+   `scripts/g1-qualification/run.ts`;
+4. redacted receipt upload;
+5. `if: always()` cleanup via `staging-deploy.ts --teardown`, which re-runs the
+   production guard, invokes the existing cleanup module (`cleanup.ts`) for the
+   exact Worker/container apps/D1/empty R2 bucket, verifies absence, and removes
+   `cloudflare.config.ts` only when it carries the generated marker.
+
+`teardown_only: true` skips provisioning/deploy/suites and runs only the guarded
+teardown path. Direct CLI teardown is `bun scripts/g1-qualification/staging-deploy.ts
+--teardown`; add `--dry-run` to validate and print the target without any
+`cf` command. No dispatch was made and no live deploy/teardown was run while
+authoring this automation; see
+[`docs/runbooks/g1-staging-deployment.md`](../../docs/runbooks/g1-staging-deployment.md)
+for prerequisites, approval flags, cost, rollback, user-supplied inputs and
+limitations.
 
 Required approval flags: `G1_APPROVAL_CONFIRM`,
 `G1_APPROVAL_BILLING=approved`, `G1_APPROVAL_SECURITY=approved`,
-`G1_APPROVAL_REF`, bounded `G1_MAX_CONTAINERS` /
-`G1_MAX_CONTAINER_MINUTES`, and `G1_PROVIDER_SPEND_CAP_USD=0` for synthetic
-provider runs. Production URL/worker/account/D1/R2/DO ids are refused;
-run-scoped names must include `G1_RUN_ID`.
+`G1_APPROVAL_REF`, bounded `G1_MAX_CONTAINERS` (1–16) /
+`G1_MAX_CONTAINER_MINUTES` (1–10000), and
+`G1_PROVIDER_SPEND_CAP_USD=0` (synthetic-only core runs). Production
+URL/worker/account/D1/R2/DO ids are refused; run-scoped names must include
+`G1_RUN_ID`. If the staging account equals the production account, the run is
+refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
 
 ## Limitations and residuals
 
@@ -69,9 +94,16 @@ run-scoped names must include `G1_RUN_ID`.
   `CONFIGURED_SUITES`. R1-7 must reuse/extend
   `scripts/provider-egress-qualification` and its allowlist/probe contract
   instead of duplicating it.
-- The workflow cleanup shell mirrors the R1-7a cleanup pattern; a dedicated
-  `cf` cleanup-adapter CLI and receipt cleanup-block backfill after deletion
-  remain follow-ups. Unconfirmed cleanup must quarantine and force-delete.
+- Cleanup now uses the `staging-cleanup.ts` `cf` adapter over the existing
+  `cleanup.ts` contract and refuses to delete non-empty R2 buckets. Unconfirmed
+  cleanup must still be quarantined and force-deleted manually; receipt
+  cleanup-block backfill after deletion remains a follow-up.
+- Staging deployment verifies and reuses the exact `base`/`evented` image pins
+  from `wrangler.jsonc`; it does not build/push images or repin production
+  config. The existing Image workflow builds the candidate, and a separate
+  staging account needs those digests available in its registry. The generated
+  staging `cloudflare.config.ts` binds the API/container/D1/R2/DO runtime; it
+  does not upload static UI assets (browser Work/G1-C remains a later phase).
 - Synthetic D1 lease rows are used for deterministic cap refusals without
   starting extra containers; concurrent real-container proof remains a staging
   step. Lease renewal stop polls with the real timing seam (up to the lease

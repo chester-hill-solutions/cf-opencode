@@ -52,7 +52,8 @@ async function exists(task: () => Promise<boolean>): Promise<boolean> {
   try {
     return await task()
   } catch {
-    return false
+    // Unknown existence is treated as present so absence is never falsely confirmed.
+    return true
   }
 }
 
