@@ -616,9 +616,25 @@ export class FakeDeployment {
   private messageRoute(request: Request, convKey: string, _key: FakeKey): Promise<Response> | Response {
     return request.json().then(body => {
       const conversation = this.ensureConversation(convKey)
-      const refusal = this.quotaRefusal(conversation.agentID, conversation.tenantID)
-      if (refusal) return json(refusal.body, refusal.status)
-      const input = body as { delivery?: string; idempotencyKey?: string; text?: string }
+      const input = body as {
+        delivery?: string; idempotencyKey?: string; text?: string; model?: string; workOrder?: unknown; replaceQueue?: boolean
+      }
+      const forceQueue = Boolean(input.model || input.workOrder || input.replaceQueue)
+      if (!forceQueue) {
+        const refusal = this.quotaRefusal(conversation.agentID, conversation.tenantID)
+        if (refusal) return json(refusal.body, refusal.status)
+      }
+      if (forceQueue && !conversation.activeTurnID) {
+        const queued = this.newTurn(conversation, "queued", false)
+        conversation.turns.push(queued)
+        conversation.queueDepth += 1
+        conversation.phase = "queued"
+        return json({
+          ok: true, replayed: false, queued: true, delivery: "queue",
+          queue: { id: `q-${queued.id}`, position: 1, depth: conversation.queueDepth, limit: 8 },
+          turn: this.turnView(queued),
+        }, 202)
+      }
       if (conversation.activeTurnID && (input.delivery ?? "queue") === "queue") {
         const queued = this.newTurn(conversation, "queued", false)
         conversation.turns.push(queued)

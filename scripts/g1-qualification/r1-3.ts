@@ -69,10 +69,10 @@ function turnsListObservation(result: HttpResult, ctx: SuiteContext): CheckObser
   }
 }
 
-async function turnsListCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<string | undefined> {
+async function turnsListCheck(ctx: SuiteContext, recorder: CheckRecorder, key: string): Promise<string | undefined> {
   let turnID: string | undefined
   await recorder.record("r1-3.conversation.turns_list", "200 turns list with lifecycle fields, no secrets", async () => {
-    const result = await ctx.client.get(conversationPath(ctx.fixture, ctx.fixture.conversations.a1, "turns"), {
+    const result = await ctx.client.get(conversationPath(ctx.fixture, key, "turns"), {
       token: ctx.fixture.keys.tenantA.token,
     })
     turnID = turnIDFromList(result)
@@ -117,11 +117,11 @@ function statusObservation(result: HttpResult, ctx: SuiteContext): CheckObservat
   }
 }
 
-async function statusCheck(ctx: SuiteContext, recorder: CheckRecorder, turnID: string | undefined): Promise<void> {
+async function statusCheck(ctx: SuiteContext, recorder: CheckRecorder, turnID: string | undefined, key: string): Promise<void> {
   await recorder.record("r1-3.turn.status_readable", "200 status with generation/recovery/accounting/cancellation", async () => {
     if (!turnID) return { pass: false, observed: { status: 0, code: "no_turn_recorded" } }
     const result = await ctx.client.get(
-      conversationPath(ctx.fixture, ctx.fixture.conversations.a1, `turns/${encodeURIComponent(turnID)}`),
+      conversationPath(ctx.fixture, key, `turns/${encodeURIComponent(turnID)}`),
       { token: ctx.fixture.keys.tenantA.token },
     )
     return statusObservation(result, ctx)
@@ -177,8 +177,8 @@ function debugPass(input: {
     flags && input.secretsAbsent
 }
 
-async function debugObservation(ctx: SuiteContext): Promise<CheckObservation> {
-  const result = await ctx.client.get(conversationPath(ctx.fixture, ctx.fixture.conversations.a1, "debug"), {
+async function debugObservation(ctx: SuiteContext, key: string): Promise<CheckObservation> {
+  const result = await ctx.client.get(conversationPath(ctx.fixture, key, "debug"), {
     token: ctx.operatorToken,
   })
   const body = asRecord(result.json)
@@ -197,9 +197,9 @@ async function debugObservation(ctx: SuiteContext): Promise<CheckObservation> {
   }
 }
 
-async function debugCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+async function debugCheck(ctx: SuiteContext, recorder: CheckRecorder, key: string): Promise<void> {
   await recorder.record("r1-3.debug.readable", "operator debug inspection fields, no secrets", async () => {
-    return debugObservation(ctx)
+    return debugObservation(ctx, key)
   })
 }
 
@@ -210,8 +210,8 @@ function distinctGeneration(a: HttpResult, b: HttpResult): boolean {
   return typeof genB !== "string" || genB.length === 0 || genA !== genB
 }
 
-async function runtimeIsolationObservation(ctx: SuiteContext): Promise<CheckObservation> {
-  const a = await ctx.client.get(conversationPath(ctx.fixture, ctx.fixture.conversations.a1, "debug"), {
+async function runtimeIsolationObservation(ctx: SuiteContext, key: string): Promise<CheckObservation> {
+  const a = await ctx.client.get(conversationPath(ctx.fixture, key, "debug"), {
     token: ctx.operatorToken,
   })
   const b = await ctx.client.get(conversationPath(ctx.fixture, ctx.fixture.conversations.b1, "debug"), {
@@ -230,9 +230,9 @@ async function runtimeIsolationObservation(ctx: SuiteContext): Promise<CheckObse
   }
 }
 
-async function runtimeIsolationCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+async function runtimeIsolationCheck(ctx: SuiteContext, recorder: CheckRecorder, key: string): Promise<void> {
   await recorder.record("r1-3.runtime.inspection_isolated", "A1/B1 debug readable with distinct generations", async () => {
-    return runtimeIsolationObservation(ctx)
+    return runtimeIsolationObservation(ctx, key)
   })
 }
 
@@ -269,15 +269,20 @@ async function operatorViewsCheck(ctx: SuiteContext, recorder: CheckRecorder): P
 
 export async function runR13(ctx: SuiteContext): Promise<SuiteOutput> {
   const recorder = new CheckRecorder("r1-3-lifecycle")
-  const turnID = await turnsListCheck(ctx, recorder)
-  await statusCheck(ctx, recorder, turnID)
+  const { fixture } = ctx
+  const key = `tenant:${fixture.tenants.a.id}:agent:${fixture.agents.a1.agentID}:${fixture.channels.a1}:g1q-${ctx.runID}-r13`
+  await ctx.client.post(conversationPath(fixture, key, "messages"), {
+    text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-r13-prime`,
+  }, { token: fixture.keys.tenantA.token })
+  const turnID = await turnsListCheck(ctx, recorder, key)
+  await statusCheck(ctx, recorder, turnID, key)
   await recoveryCheck(ctx, recorder)
-  await debugCheck(ctx, recorder)
-  await runtimeIsolationCheck(ctx, recorder)
+  await debugCheck(ctx, recorder, key)
+  await runtimeIsolationCheck(ctx, recorder, key)
   await operatorViewsCheck(ctx, recorder)
   return recorder.output(
     [
-      "R1-3 slice covers passive public/operator lifecycle inspection reads only.",
+      "R1-3 slice starts a dedicated fixture conversation, then performs public/operator lifecycle inspection reads only.",
       "Container start/recycle, idle close, image+R2 cold restore and lease renewal lifecycle mutations remain follow-up scenarios.",
       "Inspection reads assert absence of generated secrets/markers but are not a full content audit of arbitrary runtime state.",
     ],
