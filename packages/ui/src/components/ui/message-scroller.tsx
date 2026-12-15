@@ -110,14 +110,18 @@ export function MessageScroller<T>({
 
   useEffect(() => {
     const body = content.current
-    if (!body || typeof ResizeObserver === "undefined") return
+    const element = viewport.current
+    if (!body || !element || typeof ResizeObserver === "undefined") return
     const observer = new ResizeObserver(() => {
-      const element = viewport.current
-      if (!element) return
       if (follow.current) element.scrollTop = element.scrollHeight
+      else if (element.scrollHeight <= element.clientHeight) {
+        follow.current = true
+        setFollowing(true)
+      }
       if (snapshot.current) snapshot.current.firstTop = firstTop()
     })
     observer.observe(body)
+    observer.observe(element)
     return () => observer.disconnect()
   }, [])
 
@@ -173,12 +177,34 @@ export function MessageScroller<T>({
           "min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 [overflow-anchor:none]",
           viewportClassName
         )}
+        onKeyDown={(event) => {
+          const element = event.currentTarget
+          if (
+            event.key !== "Home" ||
+            event.defaultPrevented ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.shiftKey ||
+            event.target !== element ||
+            element.ownerDocument.activeElement !== element ||
+            element.scrollHeight <= element.clientHeight
+          ) return
+          event.preventDefault()
+          // Detach before a resize can follow the end during native Home scrolling.
+          follow.current = false
+          setFollowing(false)
+          element.scrollTop = 0
+        }}
         onScroll={() => {
           const element = viewport.current
           if (!element) return
+          const remaining =
+            element.scrollHeight - element.clientHeight - element.scrollTop
+          // Keep Home detached even if the entire scroll range fits in 32px.
           const next =
-            element.scrollHeight - element.clientHeight - element.scrollTop <=
-            32
+            remaining <= 32 &&
+            (follow.current || element.scrollTop > 0 || remaining <= 0)
           follow.current = next
           setFollowing(next)
           if (snapshot.current) snapshot.current.firstTop = firstTop()

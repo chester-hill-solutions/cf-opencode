@@ -364,6 +364,54 @@ async function earlier(page: Page, state: State) {
   await atBottom(page)
 }
 
+async function homeBeforeReply(page: Page) {
+  const reply = Promise.withResolvers<void>()
+  await page.route("**/turns/first/reply", async route => {
+    await reply.promise
+    await route.fallback()
+  }, { times: 1 })
+  const log = page.getByRole("log", { name: "Messages" })
+  const jump = button(page, "Jump to latest")
+  let height: number
+  try {
+    await page.reload()
+    await log.locator('[data-message-id="first"]').getByText("Loading reply…").waitFor()
+    await log.getByText(/^Loading (reply|message)…$/).nth(1).waitFor({ state: "detached" })
+    if (await jump.isVisible()) await jump.press("Enter")
+    await atBottom(page)
+    await log.focus()
+    height = await log.evaluate(box => box.scrollHeight)
+    assert(await log.evaluate(box => box.scrollTop > 0))
+    // Observe the real key after React handles it, before native scrolling can animate.
+    const home = await log.evaluateHandle(box => {
+      const result = { focused: false, top: -1 }
+      document.addEventListener("keydown", event => {
+        if (event.key === "Home" && event.target === box) {
+          result.focused = document.activeElement === box
+          result.top = box.scrollTop
+        }
+      }, { once: true })
+      return result
+    })
+    await log.press("Home")
+    assert.deepEqual(await home.jsonValue(), { focused: true, top: 0 })
+    await home.dispose()
+  } finally {
+    reply.resolve()
+  }
+  await log.locator('[data-slot="code-block"][data-variant="code"]').waitFor()
+  const resized = await log.evaluate(async box => {
+    // Allow the content resize observer to run before reading the next frame.
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    return { height: box.scrollHeight, top: box.scrollTop }
+  })
+  assert(resized.height > height)
+  assert.equal(resized.top, 0)
+  await jump.press("Enter")
+  await jump.waitFor({ state: "hidden" })
+  await atBottom(page)
+}
+
 async function settled(page: Page, selector: string) {
   await page.waitForFunction(slot => {
     const overlay = document.querySelector(slot)
@@ -498,6 +546,7 @@ async function follow(page: Page, state: State) {
   }
   await history(page)
   await earlier(page, state)
+  if (page.viewportSize()?.width === 375) await homeBeforeReply(page)
   const agent = page.locator(".chat-agent")
   await agent.press("Enter")
   const picker = page.getByLabel("Choose agent", { exact: true })
