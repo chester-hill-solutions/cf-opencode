@@ -165,7 +165,7 @@ async function authorizedRoute(route: Route, request: Request, env: TransferEnv)
   if (!auth.ok) return auth.response
   const actor = auth.actor
   if (isRecipientRoute(route)) return withSessionCookies(await recipientRoute(route, request, env, actor), actor)
-  if (actor.kind !== "bearer" || actor.token !== "api") return unavailable()
+  if (actor.kind !== "operator") return unavailable()
   return route.kind === "preview" ? preview(request, env) : createOffer(request, env)
 }
 

@@ -9,6 +9,7 @@ import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const token = "test-summary-collector-capability-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
@@ -217,18 +218,21 @@ describe("exact retained GitHub Actions evidence", () => {
   })
 
   it("does not trust client-injected provider authority", async () => {
-    const key = `github-ci-auth:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const tenantID = `review-auth-${crypto.randomUUID().slice(0, 8)}`
+    const key = `tenant:${tenantID}:agent:agent-review:github-ci-auth:${crypto.randomUUID()}`
+    const f = await fixture(key)
     const upstream = mockGitHub(() => githubRuns())
-    const settings = { ...env, MCP_TOKEN: "ci-mcp-test" } as Env
-    const forged = { authorization: "Bearer ci-mcp-test", [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" }
+    const token = await issueTestTenantKey(env, tenantKeyScope(tenantID, "agent-review"), ["conversations:read"], "provider authority fixture")
+    const forged = { authorization: `Bearer ${token}`, [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" }
     const context = { waitUntil() {} } as unknown as ExecutionContext
     const tuple = new URLSearchParams({ bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.graph.commit, tree: f.graph.tree })
-    const attempt = await worker.fetch(new Request(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${tuple}`, { method: "POST", headers: forged }), settings, context)
+    const attempt = await worker.fetch(new Request(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${tuple}`, { method: "POST", headers: forged }), env, context)
     expect(attempt.status).toBe(403)
-    const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), settings, context)
+    const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), env, context)
     expect(read.status).toBe(200)
-    expect(await read.json()).not.toHaveProperty("githubCI")
-    expect(await ci.review()).toMatchObject({ githubCI: { current: "unverified", observations: [] } })
+    const body = await read.json() as { githubCI?: { current?: string; observations?: unknown[] } }
+    expect(body.githubCI?.observations ?? []).toEqual([])
+    expect(JSON.stringify(body)).not.toContain("UPSTREAM")
     expect(upstream).not.toHaveBeenCalled()
   })
 })

@@ -13,7 +13,7 @@
  *   macOS notification      fallback via osascript (local desktop only)
  *
  * Configuration: environment, or the same keys in cf-opencode/.dev.vars.
- * API_TOKEN is read from .dev.vars when not in the environment.
+ * OPERATOR_TOKEN is read from .dev.vars when not in the environment.
  *
  *   node scripts/alert-forward.mjs            # forward if urgent
  *   node scripts/alert-forward.mjs --dry-run  # decide, print, send nothing
@@ -54,11 +54,11 @@ const local = devVars();
 const config = (key, fallback = "") => process.env[key] ?? local[key] ?? fallback;
 
 const BASE = config("ABOITEAU_URL", "https://cf-opencode.chester-hill-solutions.workers.dev");
-const TOKEN = config("API_TOKEN") || config("ABOITEAU_API_TOKEN");
+const TOKEN = config("OPERATOR_TOKEN");
 const CONV = config("ABOITEAU_CONVERSATION", "education-intel");
 
 if (!TOKEN) {
-  console.error("alert-forward: no API_TOKEN in environment or .dev.vars");
+  console.error("alert-forward: no OPERATOR_TOKEN in environment or .dev.vars");
   process.exit(2);
 }
 

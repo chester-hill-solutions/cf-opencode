@@ -12,7 +12,7 @@ OpenAI-compatible JSON and SSE responses. It never fetches a real provider.
 
 Use a newly deployed, disposable staging Worker with a fresh isolated DO
 namespace in the approved account. Bind no production resources.
-Set `API_TOKEN` as a Worker secret. Set `PROVIDER_PROXY_API_KEY` as a second
+Set `OPERATOR_TOKEN` as a Worker secret. Set `PROVIDER_PROXY_API_KEY` as a second
 Worker secret to a synthetic value beginning `R1_7A_UPSTREAM_` and containing
 at least 32 additional characters. Do not use a real provider key. The upstream
 secret remains in WorkerEntrypoint scope and is never placed in the container,

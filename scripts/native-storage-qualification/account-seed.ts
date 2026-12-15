@@ -177,7 +177,7 @@ const safeActions = ["prepare", "capture", "verify", "cleanup"] as const
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) return error(401, "unauthorized")
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) return error(401, "unauthorized")
     const url = new URL(request.url)
     if (request.method !== "POST" || url.search || await request.text() !== "") return error(404, "not found")
     const action = safeActions.find((value) => url.pathname === `/${value}`)

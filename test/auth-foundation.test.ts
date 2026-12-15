@@ -33,6 +33,7 @@ import {
 import { authRoute } from "../src/auth-routes"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER, type AgentPreferences } from "../src/agent-preferences"
 import worker from "../src/index"
+import { issueTestTenantKey } from "./helpers/tenant-api-key"
 import type { Env } from "../src/env"
 import { agentKeyPrefix, conversationKey } from "../src/tenancy"
 import { agentSettingsName } from "../src/vault"
@@ -521,7 +522,7 @@ describe("AUTH-1 foundation", () => {
     )
     expect(bearer.ok).toBe(true)
     if (bearer.ok) {
-      expect(bearer.actor).toMatchObject({ kind: "bearer", token: "api" })
+      expect(bearer.actor).toEqual({ kind: "operator" })
       const response = withSessionCookies(new Response("ok"), bearer.actor)
       expect(response.headers.get("set-cookie")).toBeNull()
     }
@@ -611,15 +612,13 @@ describe("AUTH-1 foundation", () => {
       { key, path: "/questions/permission%2F1", access: "manager", method: "POST", body: JSON.stringify({ turnID: "turn_1", decision: "once" }) },
       { key, path: "/turns/turn_1/cancel", access: null, method: "POST", body: "{}" },
     ])
-
-    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token", [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
-    expect(bearerRead.status).toBe(200)
-    expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions", access: null })
-    const mcpRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }),
-      { ...testEnv, MCP_TOKEN: "mcp-tool-token" }, ctx)
-    expect(mcpRead.status).toBe(401)
-    const unauthenticated = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)
-    expect(unauthenticated.status).toBe(401)
+    const deniedOperator = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token", [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
+    expect(deniedOperator.status).toBe(403); expect(await deniedOperator.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    const tenantKey = await issueTestTenantKey(env, { kind: "tenant", tenantID: bound.tenantID, agentID: null, slackTeamID: null, channelID: null }, ["conversations:read"], "foundation read")
+    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: `Bearer ${tenantKey}`, [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
+    expect(bearerRead.status).toBe(200); expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions", access: null })
+    expect((await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }), testEnv, ctx)).status).toBe(401)
+    expect((await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)).status).toBe(401)
     await Promise.all(calls)
   })
 
@@ -715,8 +714,11 @@ describe("AUTH-1 foundation", () => {
     expect(await work.json()).toEqual({ key })
     const operatorHeaders = { authorization: "Bearer test-token" }
     expect(await (await send(conversation(legacy), { headers: operatorHeaders })).json()).toEqual({ key: legacy })
-    expect(await (await send("/api/conversations", { headers: operatorHeaders })).json()).toEqual({ conversations: registry })
-    expect(await (await send("/api/usage", { headers: operatorHeaders })).json()).toEqual({ calls: 2, budgetUSD: 900 })
+    for (const path of ["/api/conversations", "/api/usage"]) {
+      const refused = await send(path, { headers: operatorHeaders })
+      expect(refused.status).toBe(403)
+      expect(await refused.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    }
 
     await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(bound.userID).run()
     expect((await send(conversation(key))).status).toBe(403)

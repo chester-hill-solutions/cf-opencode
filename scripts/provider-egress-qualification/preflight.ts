@@ -21,7 +21,7 @@ if (config.account_id !== accountID || config.name.includes("__SET_") ||
   config.exports.QualificationProviderEgress?.type !== "worker" ||
   config.exports.QualificationProviderEgressFailure?.type !== "worker" ||
   config.containers[0].images.evented.image !== QUALIFICATION_ARTIFACT.image ||
-  JSON.stringify(config.vars).includes("API_TOKEN") || JSON.stringify(config.vars).includes("PROVIDER_PROXY_API_KEY")) {
+  JSON.stringify(config.vars).includes("OPERATOR_TOKEN") || JSON.stringify(config.vars).includes("PROVIDER_PROXY_API_KEY")) {
   throw new Error("provider egress preflight config is not isolated")
 }
 const configPath = resolve(output, "provider-egress-wrangler.json")

@@ -15,6 +15,7 @@ import { newTurn, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
 import { conversationKey } from "../src/tenancy"
 import type { AutomationStatus, AutomationWebhook } from "../src/workspace-automation"
 import { applyMigration } from "./helpers/tenancy-schema"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const db = env.TENANCY as D1Database
 const origin = "https://harness.test"
@@ -68,6 +69,8 @@ beforeAll(async () => {
   await db.prepare(`INSERT INTO "user" (id,name,email,email_verified) VALUES ('owner','Owner','owner@example.test',1)`).run()
   await db.prepare(`INSERT INTO tenants (id,slack_team_id,name,created_at,owner_user_id) VALUES ('mine',NULL,'Mine',1,'owner')`).run()
   await db.prepare(`INSERT INTO agents (id,tenant_id,name,created_at) VALUES ('personal','mine','Original',1)`).run()
+  const token = await issueTestTenantKey(env, tenantKeyScope("mine", "personal"), undefined, "automation webhook fixture")
+  credentials.authorization = "Bearer " + token
 })
 
 beforeEach(async () => {

@@ -92,7 +92,7 @@ describe("reference client", () => {
   })
 
   test("run requires credentials and a conversation", async () => {
-    await expect(run(["status"], { env: {} })).rejects.toThrow("CF_OPENCODE_URL and API_TOKEN")
+    await expect(run(["status"], { env: {} })).rejects.toThrow("CF_OPENCODE_URL and ABOITEAU_API_KEY")
     await expect(run(["status"], { env: { url: baseUrl, token: "t" } })).rejects.toThrow("--conversation")
   })
 
@@ -188,13 +188,13 @@ describe("reference client", () => {
     await mkdir(bin)
     const ghLog = join(directory, "gh.log")
     const gh = join(bin, "gh")
-    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${API_TOKEN+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
+    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${ABOITEAU_API_KEY+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
     await chmod(gh, 0o755)
     const invoke = async (url: string, extraEnv: Record<string, string> = {}) => {
       const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", "--issue", url, "--key", "issue-key", "--model", "provider/model", "--delivery", "steer"], {
         cwd: process.cwd(),
         env: {
-          ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token",
+          ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token",
           PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog,
           GH_TOKEN_STATE: join(directory, "gh-token-state"), GH_PROMPT_STATE: join(directory, "gh-prompt-state"),
           GH_JSON: JSON.stringify({ title: "Resolved title", body: "Resolved body", url: "https://github.com/Canonical/Repo/issues/42" }),
@@ -241,7 +241,7 @@ describe("reference client", () => {
       ]) {
         const oldCount = seen.length
         const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", ...args], {
-          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
+          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
         })
         expect(await proc.exited).not.toBe(0)
         expect(await new Response(proc.stderr).text()).toContain("--issue")

@@ -11,7 +11,7 @@ function invalidTokenCharacter(character: string): boolean {
 
 function projectCollectorID(env: Env): string | undefined {
   const { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID } = env
-  if (!token || token.length < 32 || token === env.API_TOKEN || token === env.MCP_TOKEN || [...token].some(invalidTokenCharacter)) return
+  if (!token || token.length < 32 || token === env.OPERATOR_TOKEN || [...token].some(invalidTokenCharacter)) return
   return collectorID && CHECK_UUID.test(collectorID) ? collectorID : undefined
 }
 

@@ -33,7 +33,7 @@ bound channels on the target scope. See [rollback](#5-rollback).
 ## 1. Provision bindings and identity
 
 Run from the checkout at the cutover revision, with an authenticated `cf`
-profile for the target account and `DEPLOYMENT_URL`, `API_TOKEN`,
+profile for the target account and `DEPLOYMENT_URL`, `OPERATOR_TOKEN`,
 `SLACK_TEAM_ID` and `SLACK_CHANNEL_ID` exported. The D1 binding and database
 already exist on this revision (`wrangler.jsonc`, `migrations/0001_tenancy.sql`);
 this step proves the deployed database and creates the default identity rows.
@@ -48,17 +48,17 @@ cf d1 query 7023d3e6-4a0d-4329-9bf9-c406f8d84fd2 \
 
 # Default tenant (idempotent: the same row returns created:false).
 curl -sS -X POST "$DEPLOYMENT_URL/api/tenants" \
-  -H "authorization: Bearer $API_TOKEN" -H 'content-type: application/json' \
+  -H "authorization: Bearer $OPERATOR_TOKEN" -H 'content-type: application/json' \
   -d '{"id":"default","slackTeamID":"'"$SLACK_TEAM_ID"'","name":"Default"}' | jq .
 
 # Default agent in that tenant.
 curl -sS -X POST "$DEPLOYMENT_URL/api/agents" \
-  -H "authorization: Bearer $API_TOKEN" -H 'content-type: application/json' \
+  -H "authorization: Bearer $OPERATOR_TOKEN" -H 'content-type: application/json' \
   -d '{"id":"default","tenantID":"default","name":"Default agent"}' | jq .
 
 # Bind every production Slack channel that should keep working to that agent.
 curl -sS -X PUT "$DEPLOYMENT_URL/api/agents/default/channels" \
-  -H "authorization: Bearer $API_TOKEN" -H 'content-type: application/json' \
+  -H "authorization: Bearer $OPERATOR_TOKEN" -H 'content-type: application/json' \
   -d '{"channelID":"'"$SLACK_CHANNEL_ID"'"}' | jq .
 ```
 
@@ -66,11 +66,11 @@ What this proves: the resolver can answer `(team, channel) -> {default, default}
 so strict mode has a binding to resolve. Re-run each `GET` to confirm:
 
 ```sh
-curl -sS "$DEPLOYMENT_URL/api/tenants" -H "authorization: Bearer $API_TOKEN" \
+curl -sS "$DEPLOYMENT_URL/api/tenants" -H "authorization: Bearer $OPERATOR_TOKEN" \
   | jq -e '.tenants | map(.id) | index("default") != null'
-curl -sS "$DEPLOYMENT_URL/api/agents?tenantID=default" -H "authorization: Bearer $API_TOKEN" \
+curl -sS "$DEPLOYMENT_URL/api/agents?tenantID=default" -H "authorization: Bearer $OPERATOR_TOKEN" \
   | jq -e '.agents | map(.id) | index("default") != null'
-curl -sS "$DEPLOYMENT_URL/api/agents/default/channels" -H "authorization: Bearer $API_TOKEN" \
+curl -sS "$DEPLOYMENT_URL/api/agents/default/channels" -H "authorization: Bearer $OPERATOR_TOKEN" \
   | jq -e '.channels | length > 0'
 ```
 
@@ -89,7 +89,7 @@ window it opened.
 ```sh
 grep -n '"TENANCY_MODE"' wrangler.jsonc   # "legacy" for the window
 # Wait for Workers Builds to deploy the reviewed configuration change.
-curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+curl -fsS -H "authorization: Bearer $OPERATOR_TOKEN" "$DEPLOYMENT_URL/api/health" |
   jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
@@ -102,8 +102,10 @@ Stop new Slack traffic and wait for work to drain. The backfill copies holds and
 leases faithfully, but a cutover should still start from a quiet system.
 
 ```sh
-curl -sS "$DEPLOYMENT_URL/api/leases" -H "authorization: Bearer $API_TOKEN" | jq -e '.active == []'
-curl -sS "$DEPLOYMENT_URL/api/usage"  -H "authorization: Bearer $API_TOKEN" | jq -e '.reservedUSD == 0'
+curl -sS "$DEPLOYMENT_URL/api/leases" -H "authorization: Bearer $OPERATOR_TOKEN" | jq -e '.active == []'
+# /api/usage is a tenant route: use a tenant key with usage:read minted under
+# /api/tenants/default/keys (see api-keys.md); OPERATOR_TOKEN is refused there.
+curl -sS "$DEPLOYMENT_URL/api/usage"  -H "authorization: Bearer $TENANT_USAGE_KEY" | jq -e '.reservedUSD == 0'
 ```
 
 What this proves: no container lease and no held reservation is active, so no
@@ -131,7 +133,7 @@ backfill() {
   body="${1:-}"
   if [ -z "$body" ]; then body='{}'; fi
   curl -sS -X POST "$BACKFILL_URL/tenancy/backfill" \
-    -H "authorization: Bearer $API_TOKEN" -H 'content-type: application/json' \
+    -H "authorization: Bearer $OPERATOR_TOKEN" -H 'content-type: application/json' \
     -d "$body"
 }
 ```
@@ -208,7 +210,7 @@ invalid or unavailable binding into a closed refusal instead of a fallback.
 ```sh
 grep -n '"TENANCY_MODE"' wrangler.jsonc    # must be "strict"
 # Wait for Workers Builds to deploy the reviewed configuration change.
-curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+curl -fsS -H "authorization: Bearer $OPERATOR_TOKEN" "$DEPLOYMENT_URL/api/health" |
   jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
@@ -227,7 +229,7 @@ before treating legacy settings as authoritative.
 ```sh
 # Set TENANCY_MODE to "legacy" in wrangler.jsonc, then:
 # Wait for Workers Builds to deploy the reviewed configuration change.
-curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+curl -fsS -H "authorization: Bearer $OPERATOR_TOKEN" "$DEPLOYMENT_URL/api/health" |
   jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
@@ -249,6 +251,14 @@ Rollback consequences, stated up front:
   entries are no-ops, differing entries refuse), so it finishes the job instead
   of duplicating it.
 
+## 6. Issue tenant API keys
+
+Operator-admin provisioning above uses `OPERATOR_TOKEN`. Tenant API, CLI and MCP
+callers must use per-tenant hashed API keys instead of the retired shared
+`API_TOKEN`/`MCP_TOKEN`; follow the [tenant API key runbook](api-keys.md) to
+mint, rotate and revoke keys and to migrate callers before deploying the
+enforcing Worker.
+
 ## Stop conditions
 
 Stop and escalate to a decision brief when:
@@ -263,6 +273,7 @@ Stop and escalate to a decision brief when:
 ## What this does not do
 
 - It does not migrate conversation DO state or R2 checkpoint prefixes.
-- It does not issue per-tenant API keys (R1-6) or enforce quotas (R1-8).
+- It does not enforce quotas (R1-8); per-tenant API keys are issued with the
+  [API key runbook](api-keys.md).
 - It does not close G1: the cross-tenant matrix (R1-9) and the egress boundary
   (R1-7) still own that gate.

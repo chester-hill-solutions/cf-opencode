@@ -17,6 +17,7 @@ import { runAlarmToRest } from "./helpers/alarms"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { completeReviewedCheck, reviewedCheckConfiguration } from "./helpers/slack-reviewed-checks"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -27,8 +28,10 @@ const channel = `C${runID.replaceAll("-", "").slice(0, 12).toUpperCase()}`
 const thread = `1710000000.${runID.replaceAll(/[^0-9]/g, "").slice(0, 6).padEnd(6, "0")}`
 const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
 
+let apiToken = ""
 beforeEach(async () => {
   await seedTenantBinding(env, { teamID: "TREVIEWED", channelID: channel, agent: DEFAULT_AGENT })
+  apiToken = await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "reviewed draft fixture")
 })
 const user = "UOPERATOR"
 const token = `gho_${"a".repeat(36)}`
@@ -384,7 +387,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
 
   setStagedContent(secondContent, "Revise the README with the approved follow-up.")
   const revisionResponse = await SELF.fetch(`https://harness.test/api/conversations/${key}/messages`, {
-    method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+    method: "POST", headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
     body: JSON.stringify({ text: "Revise the README with the approved follow-up.", idempotencyKey: `reviewed-revision-${runID}`,
       revision: { bindingID: revision.bindingID, base: revision.base, commit: firstSnapshot.commit, tree: firstSnapshot.tree, remoteHead: firstSnapshot.commit } }),
   })
@@ -409,7 +412,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
 
   const secondCheckID = await completeSlackCheck(`Ev-reviewed-check-revised-${runID}`, secondSnapshot, secondContent, replies)
   expect(secondCheckID).not.toBe(firstCheckID)
-  const reviewed = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: "Bearer test-token" } })
+  const reviewed = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: `Bearer ${apiToken}` } })
   expect(reviewed.status).toBe(200)
   expect(await reviewed.json()).toMatchObject({
     head: { commit: secondSnapshot.commit, tree: secondSnapshot.tree },
@@ -520,7 +523,7 @@ it("composes intake, preview, server-resolved publish and client recovery (PE-3)
   expect(promptCount()).toBe(promptsBefore)
   expect(threadText()).toContain(`${selection.repository}/pull/12`)
   const read = await SELF.fetch(`https://harness.test/api/conversations/${key}/turns/${turnID}`, {
-    headers: { authorization: "Bearer test-token" },
+    headers: { authorization: `Bearer ${apiToken}` },
   })
   expect(read.status).toBe(200)
   const body = await read.json() as { turn: { id: string; state: string; accounting: { state: string }; cancellation: { requested: boolean; observedStop: boolean; settled: boolean }; recovery: { available: boolean } } }

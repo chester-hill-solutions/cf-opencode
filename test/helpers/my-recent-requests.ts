@@ -15,6 +15,7 @@ import { browser, browserRequest } from "./agent-switch"
 import { driveConversationJobs } from "./conversation-jobs"
 import { join } from "./objective-record"
 import { usageLogResponse } from "./usage-log"
+import { issueTestTenantKey, tenantKeyScope } from "./tenant-api-key"
 
 type Login = Parameters<typeof browser>[1]
 type Bound = Login & AgentRef
@@ -288,7 +289,8 @@ async function credentialIsolation(env: Env, owner: Bound) {
   const { key, object, messages } = await busy(env, owner)
   const client = browser(env, owner)
   const view = await client.read()
-  const token = { authorization: "Bearer " + env.API_TOKEN, "content-type": "application/json" }
+  const tenantToken = await issueTestTenantKey(env, tenantKeyScope(owner.tenantID, owner.agentID), undefined, "recent requests fixture")
+  const token = { authorization: "Bearer " + tenantToken, "content-type": "application/json" }
   const legacy = { text: "legacy", delivery: "queue", idempotencyKey: "legacy-key" }
   const digest = await turnDigest(legacy)
   await runInDurableObject(object, async (_, { storage }) => {

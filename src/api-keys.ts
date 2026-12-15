@@ -60,6 +60,15 @@ export interface ApiKeysDatabase extends TenancyDatabase {
   batch(statements: TenancyBoundStatement[]): Promise<readonly unknown[]>
 }
 
+/** Narrow the bound D1 surface without an unsafe double cast. */
+export function asApiKeysDatabase(db: TenancyDatabase): ApiKeysDatabase {
+  const candidate: Partial<ApiKeysDatabase> = db
+  if (typeof candidate.batch !== "function") {
+    throw new Error("API key storage does not support atomic batches")
+  }
+  return candidate as ApiKeysDatabase
+}
+
 export interface ApiKeyScope {
   kind: ApiKeyScopeKind
   tenantID: string

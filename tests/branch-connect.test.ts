@@ -117,7 +117,7 @@ function sandbox() {
   `
   writeFileSync(join(cwd, "fixture.mjs"), preloader)
   const client = `#!/bin/sh
-[ -n "$ABOITEAU_BRANCH_TOKEN" ] && [ -z "$API_TOKEN" ] && [ -z "$MCP_TOKEN" ] || exit 8
+[ -n "$ABOITEAU_BRANCH_TOKEN" ] && [ -z "$OPERATOR_TOKEN" ] && [ -z "$ABOITEAU_API_KEY" ] && [ -z "$API_TOKEN" ] && [ -z "$MCP_TOKEN" ] || exit 8
 printf '%s\\n' "$@" > client.args
 exit 0
 `
@@ -126,7 +126,7 @@ exit 0
     const node = Bun.which("node")
     if (!node) throw new Error("Node.js is required")
     const env = { PATH: cwd, HOME: cwd, CODEX_HOME: cwd, CLAUDE_CONFIG_DIR: cwd, FIXTURE: mode,
-      ABOITEAU_BRANCH_TOKEN: grantToken, API_TOKEN: "operator", MCP_TOKEN: "operator" }
+      ABOITEAU_BRANCH_TOKEN: grantToken, OPERATOR_TOKEN: "operator", ABOITEAU_API_KEY: "tenant", API_TOKEN: "operator", MCP_TOKEN: "operator" }
     const result = Bun.spawnSync([node, "--import", "./fixture.mjs", "connect.ts", ...args], { env, cwd })
     const output = result.stdout.toString()
     const error = result.stderr.toString()

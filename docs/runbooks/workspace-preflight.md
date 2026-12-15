@@ -19,7 +19,7 @@ provider credentials or an API token.
 
 ## Inspect an existing running workspace
 
-Supply the existing API token through `ABOITEAU_API_TOKEN`, using your usual
+Supply the existing API token through `ABOITEAU_API_KEY`, using your usual
 secret-loading mechanism. The CLI accepts no token command-line argument.
 
 ```sh

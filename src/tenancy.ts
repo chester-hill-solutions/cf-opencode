@@ -242,7 +242,7 @@ export const TENANT_ROLE_RANK: Readonly<Record<TenantRole, number>> = { owner: 1
  * CHS user.
  */
 export type TenantActor =
-  | { kind: "bearer" }
+  | { kind: "operator" }
   | { kind: "session"; userID: string }
 
 /**
@@ -272,7 +272,7 @@ export async function requireTenantRole(
   } catch {
     return Response.json({ error: "tenancy database is unavailable" }, { status: 503 })
   }
-  if (actor.kind === "bearer") {
+  if (actor.kind === "operator") {
     return row ? undefined : Response.json({ error: "not found" }, { status: 404 })
   }
   // Missing tenant, unowned tenant and another user's tenant are one answer.

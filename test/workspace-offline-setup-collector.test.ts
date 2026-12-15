@@ -23,7 +23,7 @@ const collectorConfig = {
   CHECK_RUNNER_IMAGE_ID: ordinaryImage, CHECK_SETUP_IMAGE_ID: setupImage,
   CHECK_RUNNER_PLATFORM: "linux/amd64", CHECK_RUNNER_TIMEOUT_MS: "1000",
   CHECK_RUNNER_MACHINE_IDENTITY_SHA256: machinePin, CHECK_SLACK_CHANNEL_ID: "CSETUPTEST",
-  API_TOKEN: "api-token-kept-distinct-0123456789", MCP_ENABLED: "true", MCP_TOKEN: "mcp-token-kept-distinct-0123456789",
+  OPERATOR_TOKEN: "api-token-kept-distinct-0123456789", MCP_ENABLED: "true",
 }
 const hostHeaders = { authorization: `Bearer ${collectorToken}`, "content-type": "application/json" }
 const enc = new TextEncoder()
@@ -148,21 +148,21 @@ describe("host-only offline setup receipt intake", () => {
     expect((await api(key, report, { authorization: `Bearer ${collectorToken}`, "content-type": "application/json" }, { ...collectorConfig, CHECK_SETUP_IMAGE_ID: ordinaryImage })).status).toBe(403)
     expect((await api(`missing:${key}`, report)).status).toBe(404)
     expect((await api(key, { invalid: true })).status).toBe(400)
-    expect((await api(key, report, { authorization: `Bearer ${collectorToken}`, "content-type": "application/json" }, { ...collectorConfig, MCP_TOKEN: collectorToken })).status).toBe(503)
+    expect((await api(key, report, { authorization: `Bearer ${collectorToken}`, "content-type": "application/json" }, { ...collectorConfig, OPERATOR_TOKEN: collectorToken })).status).toBe(503)
     const machineExecution = JSON.parse(JSON.stringify(report)) as { receipt: Record<string, unknown> }
     machineExecution.receipt.machineExecution = {}
     expect((await api(key, machineExecution)).status).toBe(400)
     const staleSource = structuredClone(report)
     staleSource.receipt.sourceSHA256 = "b".repeat(64)
     expect((await api(key, staleSource)).status).toBe(409)
-    const ordinaryAPI = await api(key, report, { authorization: `Bearer ${collectorConfig.API_TOKEN}`, "content-type": "application/json" })
+    const ordinaryAPI = await api(key, report, { authorization: `Bearer ${collectorConfig.OPERATOR_TOKEN}`, "content-type": "application/json" })
     expect(ordinaryAPI.status).toBe(401)
     expect(f.runtimeCalls).toEqual(["/workspace/checks/snapshot"])
 
     const pinBefore = await runInDurableObject(env.CONVERSATION.getByName(key), async instance => Reflect.get(instance, "checkDispatcher").offlineSetupPin())
     expect(pinBefore).toEqual({ imageID: setupImage, platform: "linux/amd64" })
     const reviewURL = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review`
-    const readReview = () => worker.fetch(new Request(reviewURL, { headers: { authorization: `Bearer ${collectorConfig.API_TOKEN}` } }),
+    const readReview = () => worker.fetch(new Request(reviewURL, { headers: { authorization: `Bearer ${collectorConfig.OPERATOR_TOKEN}` } }),
       { ...env, ...collectorConfig } as Env, { waitUntil() {} } as unknown as ExecutionContext)
     const reviewResponse = await readReview()
     expect(reviewResponse.status).toBe(200)
@@ -223,8 +223,8 @@ describe("host-only offline setup receipt intake", () => {
     actorAck = { ...ack, reportSHA256: "c".repeat(64) }
     expect((await send(setupEnv)).status).toBe(503)
 
-    const alias = { ...setupEnv, CHECK_RUNNER_IMAGE_ID: ordinaryImage, MCP_TOKEN: collectorToken, MCP_ENABLED: undefined }
-    expect(checkCollectorConfig(alias).collectorID).toBe(collectorID)
+    const alias = { ...setupEnv, CHECK_RUNNER_IMAGE_ID: ordinaryImage, OPERATOR_TOKEN: collectorToken, MCP_ENABLED: undefined }
+    expect(() => checkCollectorConfig(alias)).toThrow("Check collector is not configured")
     expect((await send(alias)).status).toBe(503)
     expect(seen).toHaveLength(6)
   })

@@ -3,6 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const BASE = "https://harness.test"
 const API = { authorization: "Bearer test-token" }
@@ -47,8 +48,12 @@ describe("worker surface", () => {
     expect(await res.json()).toMatchObject({ seen: [], pending: {} })
   })
 
-  it("serves the model catalogue with a token", async () => {
-    const res = await SELF.fetch(`${BASE}/api/models`, { headers: API })
+  it("refuses the operator token on the tenant model catalogue and accepts a tenant key", async () => {
+    const denied = await SELF.fetch(`${BASE}/api/models`, { headers: API })
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    const token = await issueTestTenantKey(env, tenantKeyScope("default", "default"), ["conversations:read"], "worker models fixture")
+    const res = await SELF.fetch(`${BASE}/api/models`, { headers: { authorization: `Bearer ${token}` } })
     expect(res.status).toBe(200)
     const data = (await res.json()) as { models: Array<{ ref: string }>; recommended: string }
     expect(data.models.length).toBeGreaterThan(0)
@@ -365,7 +370,8 @@ describe("worker surface", () => {
     expect(await blankText.json()).toMatchObject({ error: "empty message" })
     expect(await missingText.json()).toMatchObject({ error: "text is required" })
     const conversations = await SELF.fetch(`${BASE}/api/conversations`, { headers: API })
-    expect((await conversations.json() as { conversations: Array<{ key: string }> }).conversations.map((item) => item.key)).not.toContain(key)
+    expect(conversations.status).toBe(403)
+    expect(await conversations.json()).toMatchObject({ code: "operator_token_not_allowed" })
 
     const beforeResponse = await SELF.fetch(`${BASE}/api/settings`, { headers: API })
     const before = await beforeResponse.json() as { version: number }

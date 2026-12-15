@@ -98,18 +98,18 @@ test("real bounded Docker-client subprocess drops service environment and bounds
   await writeFile(program, `
 if(process.argv.includes("flood")){for(let n=0;n<100;n++)process.stdout.write("x".repeat(65536));setInterval(()=>{},1000)}
 else if(process.argv.includes("hang")){Bun.spawn([process.execPath,"-e",${JSON.stringify("setTimeout(async()=>{await Bun.write(" + JSON.stringify(marker) + ",'unexpected')},600)")}],{stdout:"inherit",stderr:"inherit"});console.log("child launched");setInterval(()=>{},1000)}
-else console.log(JSON.stringify({token:process.env.ABOITEAU_API_TOKEN,provider:process.env.OPENAI_API_KEY,args:process.argv.slice(2)}))
+else console.log(JSON.stringify({token:process.env.ABOITEAU_API_KEY,provider:process.env.OPENAI_API_KEY,args:process.argv.slice(2)}))
 `)
   const run = boundedDockerRunner([process.execPath, program])
-  const token = process.env.ABOITEAU_API_TOKEN, provider = process.env.OPENAI_API_KEY
-  process.env.ABOITEAU_API_TOKEN = "synthetic-collector-secret"
+  const token = process.env.ABOITEAU_API_KEY, provider = process.env.OPENAI_API_KEY
+  process.env.ABOITEAU_API_KEY = "synthetic-collector-secret"
   process.env.OPENAI_API_KEY = "synthetic-provider-secret"
   try {
     const result = await run(["literal;echo", "$(unsafe)"], { timeoutMs: 2000 })
     expect(result.exitCode).toBe(0)
     expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual({ args: ["literal;echo", "$(unsafe)"] })
   } finally {
-    if (token === undefined) delete process.env.ABOITEAU_API_TOKEN; else process.env.ABOITEAU_API_TOKEN = token
+    if (token === undefined) delete process.env.ABOITEAU_API_KEY; else process.env.ABOITEAU_API_KEY = token
     if (provider === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = provider
   }
   const flood = await run(["flood"], { timeoutMs: 2000 })

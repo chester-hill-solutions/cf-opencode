@@ -113,7 +113,7 @@ async function scopedPreferences(request: Request, env: Env, { agent, features }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
 export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | BrowserQuestionAccess | undefined> {
-  if (actor.kind === "bearer") return request.method + " " + url.pathname === recentOperation ? denied() : undefined
+  if (actor.kind !== "session") return request.method + " " + url.pathname === recentOperation ? denied() : undefined
   try {
     const workspace = await authorizeWorkspace(request, env, actor)
     if (workspace instanceof Response) return workspace

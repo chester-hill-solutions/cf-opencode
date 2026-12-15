@@ -115,7 +115,8 @@ test("installation preserves existing hooks and custom paths", async () => {
 })
 
 const config = {
-  CF_OPENCODE_URL: "https://review.example.invalid", API_TOKEN: "synthetic-key",
+  CF_OPENCODE_URL: "https://review.example.invalid",
+  ABOITEAU_API_KEY: "ska_v1_" + "a".repeat(24) + "_" + "A".repeat(43), OPERATOR_TOKEN: "synthetic-operator-key",
   ABBY_CONVERSATION: "tenant:team:agent:review:work-" + crypto.randomUUID(),
   ABBY_MODEL: "openai/gpt-6-luna", ABBY_MAX_DAILY_USD: "1",
 }
@@ -149,7 +150,7 @@ test("a lost acknowledgement reuses the same bounded Work order and exact target
   expect(order.idempotencyKey).toMatch(/^abby-[a-f0-9]{64}$/)
   expect(order.text.match(/"id":/g)).toHaveLength(6)
   expect(order.text).toContain("Abby")
-  for (const text of [marker, file, config.API_TOKEN, sha, config.ABBY_CONVERSATION]) {
+  for (const text of [marker, file, config.ABOITEAU_API_KEY, config.OPERATOR_TOKEN, sha, config.ABBY_CONVERSATION]) {
     expect(request).not.toContain(text)
     expect(readFileSync(join(dir, sha + ".intent"), "utf8")).not.toContain(text)
     expect(readFileSync(join(dir, sha + ".turn"), "utf8")).not.toContain(text)
@@ -165,7 +166,7 @@ test("no implicit submissions, permission changes, cross-agent or unbudgeted del
   check(root)
   let calls = 0
   const denied = async () => { calls++; return Response.json(budget) }
-  for (const overrides of [{ API_TOKEN: "" }, { CI: "1" }, { ABBY_CONVERSATION: "demo" }, { ABBY_MODEL: "unknown" },
+  for (const overrides of [{ ABOITEAU_API_KEY: "" }, { OPERATOR_TOKEN: "" }, { CI: "1" }, { ABBY_CONVERSATION: "demo" }, { ABBY_MODEL: "unknown" },
     { CF_OPENCODE_URL: "http://review.example.invalid" }, { ABBY_MAX_DAILY_USD: "0" }]) {
     await expect(deliver(dir, sha, { ...config, ...overrides }, denied)).rejects.toThrow()
   }

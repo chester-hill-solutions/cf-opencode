@@ -17,6 +17,7 @@ import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-chec
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { DEFAULT_AGENT } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { runAlarmToRest } from "./helpers/alarms"
@@ -387,7 +388,6 @@ describe("trusted workspace check dispatch", () => {
     expect((await api(`${route}/complete`, "POST", { ...body, receipt: { ...body.receipt, request: incorrect } })).status).toBe(409)
     expect((await api(`${route}/complete`, "POST", body)).status).toBe(200)
     expect((await api(`${route}/complete`, "POST", body)).status).toBe(200)
-
     await runInDurableObject(stub, async (instance) => {
       const service = dispatcher(instance)
       await service.notify()
@@ -398,7 +398,7 @@ describe("trusted workspace check dispatch", () => {
     const head = await claim(key)
     expect(head.workspaceCheck.commitOID).not.toBe(graph.commit)
     expect((await api(`conversations/${key}/attempts/${head.attemptID}/complete`, "POST", await completion(head))).status).toBe(200)
-    const review = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: "Bearer test-token" } })
+    const review = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: `Bearer ${await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "workspace check review fixture")}` } })
     expect(await review.json()).toMatchObject({ head: { commit: head.workspaceCheck.commitOID }, baselineComparisons: [{
       baseRequestID: base.workspaceCheck.requestID, headRequestID: head.workspaceCheck.requestID,
     }] })
@@ -575,7 +575,7 @@ describe("trusted workspace check dispatch", () => {
 
   it("keeps ordinary API/Slack authority out of collector routes and rejects equal capabilities", async () => {
     expect((await api("pending", "GET", undefined, { authorization: "Bearer test-token", "content-type": "application/json" })).status).toBe(401)
-    expect((await api("pending", "GET", undefined, headers, { API_TOKEN: token })).status).toBe(503)
+    expect((await api("pending", "GET", undefined, headers, { OPERATOR_TOKEN: token })).status).toBe(503)
     const result = await api("pending")
     expect(result.status).toBe(200); expect(await result.json()).toEqual({ pending: [], owner: null, nextCursor: null })
     await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => expect((await state.storage.list()).size).toBe(0))

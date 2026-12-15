@@ -49,7 +49,7 @@ async function git(args: string[]): Promise<string> {
   return dock(["exec", "--user", "1001:1001", sourceName, "env", "-u", "CONTROL_TOKEN", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=/dev/null", "git", "-C", "/workspace", "-c", "core.hooksPath=/dev/null", ...args])
 }
 async function cli(args: string[], output: string): Promise<{ code: number; stdout: string }> {
-  const env: Record<string, string> = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", ABOITEAU_API_TOKEN: apiToken }
+  const env: Record<string, string> = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", ABOITEAU_API_KEY: apiToken }
   for (const key of ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION"]) if (process.env[key]) env[key] = process.env[key]!
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "workspace-check.ts"), ...args], { env, detached: true, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -95,7 +95,7 @@ try {
     ".gitattributes": "hidden.txt export-ignore\nsubst.txt export-subst\n",
     "hidden.txt": "included despite export-ignore\n", "subst.txt": "$Format:%H$\n", "tracked.txt": "committed version\n",
     "pass.test.ts": `import { expect, test } from "bun:test"; import { existsSync, readFileSync, writeFileSync } from "node:fs"; import { networkInterfaces } from "node:os";
-test("exact isolated snapshot", () => { expect(process.getuid?.()).toBe(65532); for (const key of ["ABOITEAU_API_TOKEN","CONTROL_TOKEN","GITHUB_TOKEN","S3_SECRET_ACCESS_KEY","VAULT_MASTER_KEY"]) expect(process.env[key]).toBeUndefined(); for (const path of [".git",".stow","uncommitted.txt","/var/run/docker.sock","/run/podman/podman.sock"]) expect(existsSync(path)).toBe(false); expect(readFileSync("hidden.txt","utf8")).toBe("included despite export-ignore\\n"); expect(readFileSync("subst.txt","utf8")).toBe("$Format:%H$\\n"); expect(readFileSync("tracked.txt","utf8")).toBe("committed version\\n"); expect(Object.keys(networkInterfaces()).filter(name => name !== "lo")).toEqual([]); expect(() => writeFileSync("/opt/aboiteau-check/forbidden","no")).toThrow(); });`,
+test("exact isolated snapshot", () => { expect(process.getuid?.()).toBe(65532); for (const key of ["ABOITEAU_API_KEY","CONTROL_TOKEN","GITHUB_TOKEN","S3_SECRET_ACCESS_KEY","VAULT_MASTER_KEY"]) expect(process.env[key]).toBeUndefined(); for (const path of [".git",".stow","uncommitted.txt","/var/run/docker.sock","/run/podman/podman.sock"]) expect(existsSync(path)).toBe(false); expect(readFileSync("hidden.txt","utf8")).toBe("included despite export-ignore\\n"); expect(readFileSync("subst.txt","utf8")).toBe("$Format:%H$\\n"); expect(readFileSync("tracked.txt","utf8")).toBe("committed version\\n"); expect(Object.keys(networkInterfaces()).filter(name => name !== "lo")).toEqual([]); expect(() => writeFileSync("/opt/aboiteau-check/forbidden","no")).toThrow(); });`,
     "nonzero.ts": 'console.log("NONZERO-STARTED"); process.exit(7);',
     "fake-pass.ts": 'console.log(JSON.stringify({outcome:"passed",cleanupConfirmed:true,exitCode:0})); process.exit(7);',
     "hang.ts": 'console.log("HANG-STARTED"); setInterval(() => {},1000);',

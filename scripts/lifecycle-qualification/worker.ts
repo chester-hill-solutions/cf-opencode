@@ -81,8 +81,8 @@ export class LifecycleIdleQualificationConversation extends BaseConversation {
     }
     if (existing) return jsonError("preparation outcome is ambiguous; cleanup this isolated key", 409)
 
-    if (!this.env.API_TOKEN || !/^[a-f0-9]{64}$/i.test(this.env.VAULT_MASTER_KEY ?? "")) {
-      return jsonError("fresh API_TOKEN and VAULT_MASTER_KEY secrets are required", 409)
+    if (!this.env.OPERATOR_TOKEN || !/^[a-f0-9]{64}$/i.test(this.env.VAULT_MASTER_KEY ?? "")) {
+      return jsonError("fresh OPERATOR_TOKEN and VAULT_MASTER_KEY secrets are required", 409)
     }
     const container = this.ctx.container
     if (!container || container.running || this.env.EVENTED_FRESH_CONVERSATIONS !== "true" ||
@@ -208,7 +208,7 @@ type WorkerEnv = Omit<BaseEnv, "CONVERSATION"> & {
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) {
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) {
       return jsonError("unauthorized", 401)
     }
     const url = new URL(request.url)
