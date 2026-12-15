@@ -639,7 +639,9 @@ async function authenticateSession(
     read = await readBrowserSession(env, request)
   } catch (error) {
     if (error instanceof AuthConfigError) return { ok: false, response: deny(503, "auth is not configured") }
-    throw error
+    // The session store is part of the revocation surface: D1 errors and
+    // timeouts close browser access instead of escaping as an unhandled error.
+    return { ok: false, response: deny(503, "session store is unavailable") }
   }
   if (!read) return { ok: false, response: deny(401, "unauthorized") }
   const issue = sessionWindowIssue(read.session)
