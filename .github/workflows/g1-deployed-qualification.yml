@@ -72,7 +72,6 @@ jobs:
       G1_OPERATOR_TOKEN: ${{ secrets.G1_OPERATOR_TOKEN }}
       G1_VAULT_MASTER_KEY: ${{ secrets.G1_VAULT_MASTER_KEY }}
       G1_BETTER_AUTH_SECRET: ${{ secrets.G1_BETTER_AUTH_SECRET }}
-      G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
       CLOUDFLARE_API_TOKEN: ${{ secrets.G1_STAGING_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.G1_STAGING_ACCOUNT_ID }}
     steps:
@@ -117,6 +116,8 @@ jobs:
 
       - name: Run deployed G1 qualification suites
         if: ${{ !inputs.teardown_only }}
+        env:
+          G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
         run: bun scripts/g1-qualification/run.ts
 
       - name: Upload allowlisted redacted receipts
@@ -131,6 +132,8 @@ jobs:
       - name: Cleanup disposable staging resources
         if: ${{ always() }}
         shell: bash
+        env:
+          G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
         run: |
           set -euo pipefail
           # Re-run the repo production guard before any deletion. staging-deploy
