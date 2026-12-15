@@ -1,7 +1,7 @@
 import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
-import type { SlackContextMessage } from "../adapters/slack"
-import { chunkText, formatSlackContext, mrkdwnEscape } from "../adapters/slack"
+import { chunkText, mrkdwnEscape } from "../adapters/slack"
+import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
@@ -485,14 +485,16 @@ export class ConversationSlackAdapter {
     return text.replace(new RegExp(`<@${botUserId}>`, "g"), "").trim()
   }
 
-  async slack(method: string, body: Record<string, unknown>, attempt = 0): Promise<Record<string, any>> {
+  async slack(method: string, body: Record<string, unknown>, attempt = 0, history?: HistoryBudget): Promise<Record<string, any>> {
     const token = this.options.env().SLACK_BOT_TOKEN
     if (!token) throw new Error("SLACK_BOT_TOKEN is not configured")
     const res = await fetch(`https://slack.com/api/${method}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify(body),
+      ...(history ? { signal: history.signal } : {}),
     })
+    if (history) return readHistoryResponse(res, history, attempt, () => this.slack(method, body, attempt + 1, history))
     if (res.status === 429) {
       if (attempt >= 2) throw new Error(`${method}: rate_limited`)
       await sleep(retryAfterSeconds(res.headers.get("retry-after")) * 1000)
@@ -591,14 +593,11 @@ export class ConversationSlackAdapter {
     user?: string
   }): Promise<string> {
     // Memory and Slack context are independent reads; one round trip, not two.
-    const [messages, memory] = await Promise.all([
-      this.fetchContext(input.channel, input.ts, input.threadTs),
+    const [history, memory] = await Promise.all([
+      initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
       this.memoryContext(input.user),
     ])
-    const context = formatSlackContext(messages, { botUserId: this.options.env().SLACK_BOT_USER_ID ?? "", excludeTs: input.ts })
-    const prompt = context
-      ? [`<slack_context channel="${input.channel}" source="${input.threadTs ? `thread ${input.threadTs}` : "recent channel history"}">`, context, "</slack_context>", "", "<message>", input.text, "</message>"].join("\n")
-      : input.text
+    const prompt = slackHistoryPrompt(input, history)
     // Soul, then memory, then the workspace brief, then the message: stability
     // first, so the volatile part of the prompt stays at the end.
     const remembered = renderMemoryContext(memory)
@@ -647,19 +646,6 @@ export class ConversationSlackAdapter {
         "Finishing work or going idle never authorizes automatic deletion. Only explicit user workspace controls change retention; words such as temporary do not authorize disposal. Do not perform workspace disposal with shell tools; direct the user to !workspace discard."
     } catch {
       return "Workspace retention could not be verified. Do not infer permission to discard or delete workspace data."
-    }
-  }
-
-  private async fetchContext(channel: string, ts: string, threadTs: string | undefined): Promise<SlackContextMessage[]> {
-    try {
-      if (threadTs) {
-        const res = await this.slack("conversations.replies", { channel, ts: threadTs, limit: 60 })
-        return (res.messages ?? []) as SlackContextMessage[]
-      }
-      const res = await this.slack("conversations.history", { channel, latest: ts, inclusive: false, limit: 20 })
-      return ((res.messages ?? []) as SlackContextMessage[]).reverse()
-    } catch {
-      return []
     }
   }
 

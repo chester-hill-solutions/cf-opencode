@@ -116,31 +116,113 @@ export interface SlackContextMessage {
   text?: string
   bot_id?: string
   ts?: string
+  edited?: { ts?: string; user?: string } | null
   subtype?: string
+  channel?: string
+  thread_ts?: string
+}
+
+interface SlackContextOptions {
+  botUserId: string
+  excludeTs?: string
+  maxChars?: number
+}
+
+interface SlackHistoryOptions extends SlackContextOptions {
+  channel: string
+  threadTs?: string
+  excludeTs: string
+}
+
+function timestamp(value: unknown): value is string {
+  return typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value)
+}
+
+// Slack timestamps are decimal strings. Rounding to Number can merge distinct messages.
+function earlier(left: string, right: string): boolean {
+  const [a = "", x = ""] = left.replace(/^0+/, "").split(".")
+  const [b = "", y = ""] = right.replace(/^0+/, "").split(".")
+  if (a.length !== b.length) return a.length < b.length
+  if (a !== b) return a < b
+  return x.padEnd(y.length, "0") < y.padEnd(x.length, "0")
+}
+
+function validRow(row: SlackContextMessage) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false
+  if (row.text !== undefined && typeof row.text !== "string") return false
+  return [row.user, row.bot_id, row.subtype, row.channel].every(
+    value => value === undefined || (typeof value === "string" && value.trim().length > 0),
+  )
+}
+
+function priorEdit(edited: SlackContextMessage["edited"], posted: string, trigger: string) {
+  // Slack returns the latest wording, even when the original post predates the trigger.
+  if (edited === undefined) return true
+  const ts = edited?.ts
+  return timestamp(ts) && !earlier(ts, posted) && earlier(ts, trigger)
+}
+
+function matchesScope(row: SlackContextMessage, scope: SlackHistoryOptions): row is SlackContextMessage & { ts: string } {
+  if (!timestamp(row.ts)) return false
+  if (row.channel !== undefined && row.channel !== scope.channel) return false
+  const root = scope.threadTs
+  if (!root) return row.thread_ts === undefined || row.thread_ts === row.ts
+  if (row.thread_ts !== undefined && row.thread_ts !== root) return false
+  return row.ts === root || earlier(root, row.ts)
+}
+
+function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackHistoryOptions) {
+  if (row.bot_id || row.subtype || row.user === botUserId) return
+  if (scope) {
+    if (!matchesScope(row, scope)) return { partial: true }
+    if (!earlier(row.ts, scope.excludeTs)) return
+    if (!priorEdit(row.edited, row.ts, scope.excludeTs)) return { partial: true }
+  }
+  const text = row.text?.replace(/\s+/g, " ").trim()
+  if (!text) return
+  return { text: text.slice(0, 500), partial: text.length > 500 }
+}
+
+function renderHistory(
+  messages: SlackContextMessage[], botUserId: string, maxChars: number, scope?: SlackHistoryOptions,
+) {
+  const kept: string[] = []
+  let partial = false, used = 0
+  for (const row of messages.slice().reverse()) {
+    if (!validRow(row)) {
+      partial = true
+      continue
+    }
+    const result = historyLine(row, botUserId, scope)
+    if (!result) continue
+    if (result.partial) partial = true
+    if (!result.text) continue
+    const author = row.user ? `<@${row.user}>` : "someone"
+    const line = `${author}: ${result.text}`
+    used += line.length + (kept.length ? 1 : 0)
+    if (used > maxChars) {
+      partial = true
+      break
+    }
+    kept.push(line)
+  }
+  return { text: kept.reverse().join("\n"), partial }
+}
+
+/** Retain the newest complete lines from chronological history, strictly before the trigger. */
+export function formatSlackHistory(messages: SlackContextMessage[], options: SlackHistoryOptions) {
+  const { excludeTs, threadTs } = options
+  if (!timestamp(excludeTs) || (threadTs !== undefined && (!timestamp(threadTs) || earlier(excludeTs, threadTs)))) {
+    return { text: "", partial: true }
+  }
+  const maxChars = options.maxChars ?? 3000
+  return renderHistory(messages, options.botUserId, maxChars < 3000 ? maxChars : 3000, options)
 }
 
 export function formatSlackContext(
   messages: SlackContextMessage[],
-  options: { botUserId: string; excludeTs?: string; maxChars?: number },
+  options: SlackContextOptions,
 ): string {
-  const maxChars = options.maxChars ?? 3000
-  const lines: string[] = []
-  for (const message of messages) {
-    if (!message.text) continue
-    if (message.bot_id || message.subtype) continue
-    if (message.user === options.botUserId) continue
-    if (options.excludeTs && message.ts === options.excludeTs) continue
-    const text = message.text.replace(/\s+/g, " ").trim().slice(0, 500)
-    if (!text) continue
-    lines.push(`${message.user ? `<@${message.user}>` : "someone"}: ${text}`)
-  }
-  const kept: string[] = []
-  let used = 0
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!
-    if (used + line.length + 1 > maxChars) break
-    kept.unshift(line)
-    used += line.length + 1
-  }
-  return kept.join("\n")
+  const included = options.excludeTs ? messages.filter(row => row?.ts !== options.excludeTs) : messages
+  return renderHistory(included, options.botUserId, options.maxChars ?? 3000).text
 }
