@@ -36,11 +36,14 @@ function procIO(options: {
   pids?: string[]
   uids?: Record<string, number>
   envs?: Record<string, string>
+  cmdlines?: Record<string, string>
   inspectErrors?: Record<string, string>
   envErrors?: Record<string, string>
+  cmdlineErrors?: Record<string, string>
 } = {}): ProcessScanIO {
   const uids = options.uids ?? { "100": 1001, "101": 1001 }
   const envs = options.envs ?? { "100": "PATH=/bin", "101": "PATH=/bin" }
+  const cmdlines = options.cmdlines ?? { "100": "bun -e probe", "101": "bun /tmp/server.js" }
   return {
     processIDs: () => options.pids ?? Object.keys(uids),
     processUID(pid) {
@@ -52,6 +55,11 @@ function procIO(options: {
       if (options.envErrors?.[pid]) throw codedError(options.envErrors[pid]!)
       if (!(pid in envs)) throw codedError("ENOENT")
       return bytes(envs[pid]!)
+    },
+    commandLine(pid) {
+      if (options.cmdlineErrors?.[pid]) throw codedError(options.cmdlineErrors[pid]!)
+      if (!(pid in cmdlines)) throw codedError("ENOENT")
+      return bytes(cmdlines[pid]!)
     },
   }
 }
@@ -118,7 +126,10 @@ describe("provider egress exposure scans", () => {
 
   test("same-UID scan requires own environ and every still-present process environ", () => {
     const clean = scanSameUIDEnvironments("100", 1001, procIO())
-    expect(clean).toMatchObject({ exposed: false, complete: true, environmentsRead: 2, ownEnvironmentRead: true })
+    expect(clean).toMatchObject({
+      exposed: false, complete: true, environmentsRead: 2, commandLinesRead: 1,
+      ownEnvironmentRead: true, ownCommandLineExcluded: true,
+    })
 
     const unreadable = scanSameUIDEnvironments("100", 1001, procIO({
       envErrors: { "101": "EACCES" },
@@ -129,6 +140,40 @@ describe("provider egress exposure scans", () => {
       envErrors: { "100": "EACCES" },
     }))
     expect(ownUnreadable.complete).toBe(false)
+  })
+
+  test("same-UID scan ignores the probe's own embedded marker but checks peer command lines", () => {
+    let ownCommandLineRead = false
+    const clean = scanSameUIDEnvironments("100", 1001, {
+      processIDs: () => ["100", "101"],
+      processUID: () => 1001,
+      environment: () => bytes("PATH=/bin"),
+      commandLine: (pid) => {
+        if (pid === "100") {
+          ownCommandLineRead = true
+          return bytes('bun\0-e\0const UPSTREAM_MARKER = "R1_7A_UPSTREAM_"')
+        }
+        return bytes("bun\0/tmp/server.js")
+      },
+    })
+    expect(clean).toMatchObject({
+      exposed: false, complete: true, environmentsRead: 2, commandLinesRead: 1,
+      ownEnvironmentRead: true, ownCommandLineExcluded: true,
+    })
+    expect(ownCommandLineRead).toBe(false)
+
+    const peerCommandLine = scanSameUIDEnvironments("100", 1001, procIO({
+      cmdlines: { "100": "bun -e R1_7A_UPSTREAM_probe", "101": "bun server.js R1_7A_UPSTREAM_leak" },
+    }))
+    expect(peerCommandLine).toMatchObject({ exposed: true, complete: true, commandLinesRead: 1 })
+
+    const ownEnvironment = scanSameUIDEnvironments("100", 1001, procIO({
+      envs: { "100": "LEAK=R1_7A_UPSTREAM_secret", "101": "PATH=/bin" },
+      cmdlines: { "100": "bun -e R1_7A_UPSTREAM_probe", "101": "bun server.js" },
+    }))
+    expect(ownEnvironment).toMatchObject({
+      exposed: true, complete: true, ownEnvironmentRead: true, ownCommandLineExcluded: true,
+    })
   })
 
   test("same-UID scan tolerates ENOENT only when the process is confirmed gone", () => {
@@ -146,6 +191,7 @@ describe("provider egress exposure scans", () => {
         if (pid === "101") throw codedError("ENOENT")
         return bytes("safe")
       },
+      commandLine: () => bytes("safe"),
     }
     expect(scanSameUIDEnvironments("100", 1001, gone).complete).toBe(true)
 
@@ -157,6 +203,7 @@ describe("provider egress exposure scans", () => {
         return 1001
       },
       environment: (pid) => bytes(pid === "100" ? "safe" : "also safe"),
+      commandLine: () => bytes("also safe"),
     }
     expect(scanSameUIDEnvironments("100", 1001, initiallyDisappearing).complete).toBe(false)
 
@@ -177,6 +224,7 @@ describe("provider egress exposure scans", () => {
       processIDs: () => { throw codedError("EACCES") },
       processUID: () => 1001,
       environment: () => bytes("safe"),
+      commandLine: () => bytes("safe"),
     }).complete).toBe(false)
   })
 })

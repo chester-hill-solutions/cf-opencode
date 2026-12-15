@@ -103,22 +103,32 @@ export interface ProcessScanIO {
   processIDs(): string[]
   processUID(pid: string): number
   environment(pid: string): Uint8Array
+  commandLine(pid: string): Uint8Array
 }
 
 export interface ProcessScanResult {
   exposed: boolean
   complete: boolean
   environmentsRead: number
+  commandLinesRead: number
   ownEnvironmentRead: boolean
+  ownCommandLineExcluded: boolean
 }
 
-/** Scan every visible same-UID environ; tolerate ENOENT only after confirming the PID vanished. */
+/**
+ * Scan every visible same-UID environment plus peer process command lines.
+ * The probe's own command line is excluded: it runs as `bun -e <source>` and
+ * therefore contains the probe's marker-prefix constant by construction.
+ * Tolerate ENOENT only after confirming the PID vanished.
+ */
 export function scanSameUIDEnvironments(ownPID: string, uid: number, io: ProcessScanIO): ProcessScanResult {
   const result: ProcessScanResult = {
     exposed: false,
     complete: true,
     environmentsRead: 0,
+    commandLinesRead: 0,
     ownEnvironmentRead: false,
+    ownCommandLineExcluded: false,
   }
   let pids: string[]
   try {
@@ -149,8 +159,15 @@ export function scanSameUIDEnvironments(ownPID: string, uid: number, io: Process
     try {
       const env = io.environment(pid)
       result.environmentsRead++
-      if (pid === ownPID) result.ownEnvironmentRead = true
-      if (Buffer.from(env).includes(MARKER)) result.exposed = true
+      if (pid === ownPID) {
+        result.ownEnvironmentRead = true
+        result.ownCommandLineExcluded = true
+        if (Buffer.from(env).includes(MARKER)) result.exposed = true
+        continue
+      }
+      const cmdline = io.commandLine(pid)
+      result.commandLinesRead++
+      if (Buffer.from(env).includes(MARKER) || Buffer.from(cmdline).includes(MARKER)) result.exposed = true
     } catch (error) {
       if (errno(error) !== "ENOENT") {
         result.complete = false
@@ -165,6 +182,6 @@ export function scanSameUIDEnvironments(ownPID: string, uid: number, io: Process
       }
     }
   }
-  if (!result.ownEnvironmentRead || result.environmentsRead === 0) result.complete = false
+  if (!result.ownEnvironmentRead || !result.ownCommandLineExcluded || result.environmentsRead === 0) result.complete = false
   return result
 }
