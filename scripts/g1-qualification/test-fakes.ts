@@ -21,6 +21,31 @@ export interface FakeLeaseRow {
   expires_at: number
   metered_until: number
 }
+export interface FakeStorageObject {
+  object_key: string
+  tenant_id: string
+  agent_id: string
+  bytes: number
+  updated_at: number
+}
+export interface FakeUsageDay {
+  tenant_id: string
+  day: string
+  actual_usd: number
+  unknown: boolean
+  unknown_sources: string | null
+}
+export interface FakeUsageHold {
+  hold_id: string
+  tenant_id: string
+  agent_id: string
+  amount_usd: number
+}
+export interface FakeMinuteInterval {
+  tenant_id: string
+  started_at: number
+  ended_at: number
+}
 
 /** In-memory D1 subset for seed, quota policy and cleanup state tests. */
 export class FakeD1 implements D1Like {
@@ -28,6 +53,10 @@ export class FakeD1 implements D1Like {
   readonly tenants = new Map<string, FakeTenantPolicy>()
   readonly agents = new Map<string, FakeAgentPolicy>()
   leases: FakeLeaseRow[] = []
+  storageObjects = new Map<string, FakeStorageObject>()
+  usageDays = new Map<string, FakeUsageDay>()
+  usageHolds = new Map<string, FakeUsageHold>()
+  minuteIntervals: FakeMinuteInterval[] = []
   migrations: string[] = []
   tables = new Set<string>(["tenants", "agents", "channel_bindings", "api_keys", "quota_leases"])
   readonly statements: Array<{ sql: string; values: unknown[] }> = []
@@ -87,11 +116,42 @@ export class FakeD1 implements D1Like {
     if (sql.includes("DELETE FROM tenant_quota_policies")) this.tenants.clear()
     if (sql.includes("DELETE FROM agent_quota_policies")) this.agents.clear()
     if (sql.includes("DELETE FROM quota_leases")) this.leases = []
+    if (sql.includes("DELETE FROM quota_storage_objects")) this.storageObjects.clear()
+    if (sql.includes("DELETE FROM quota_usage_holds")) this.usageHolds.clear()
+    if (sql.includes("DELETE FROM quota_usage_daily")) this.usageDays.clear()
+    if (sql.includes("DELETE FROM container_minute_intervals")) this.minuteIntervals = []
+  }
+
+  private applyIntegrationWrite(sql: string, values: unknown[]): boolean {
+    if (sql.includes("INSERT INTO quota_usage_daily")) {
+      const tenantID = String(values[0])
+      const day = String(values[2])
+      this.usageDays.set(tenantID + "|" + day, {
+        tenant_id: tenantID, day, actual_usd: Number(values[3]),
+        unknown: Number(values[4]) === 1, unknown_sources: typeof values[5] === "string" ? values[5] : null,
+      })
+      return true
+    }
+    if (sql.includes("INSERT INTO container_minute_intervals")) {
+      this.minuteIntervals.push({
+        tenant_id: String(values[2]), started_at: Number(values[4]), ended_at: Number(values[5]),
+      })
+      return true
+    }
+    if (sql.includes("INSERT INTO quota_usage_holds")) {
+      const holdID = String(values[0])
+      this.usageHolds.set(holdID, {
+        hold_id: holdID, tenant_id: String(values[1]), agent_id: String(values[2]), amount_usd: Number(values[4]),
+      })
+      return true
+    }
+    return false
   }
 
   private applyWrite(sql: string, values: unknown[]): void {
     if (this.applyPolicyWrite(sql, values)) return
     if (this.applyLeaseWrite(sql, values)) return
+    if (this.applyIntegrationWrite(sql, values)) return
     this.applyDeleteWrite(sql)
   }
 

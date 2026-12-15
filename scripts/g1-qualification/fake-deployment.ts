@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 import { FakeD1 } from "./test-fakes"
 
-interface FakeKey {
+export interface FakeKey {
   id: string
   token: string
   tenantID: string
@@ -13,7 +13,7 @@ interface FakeKey {
   revoked: boolean
 }
 
-interface FakeTurn {
+export interface FakeTurn {
   id: string
   state: string
   acceptedAt: number
@@ -25,10 +25,13 @@ interface FakeTurn {
   accounting: { state: "held" | "settled" | "unknown" }
   cancellation: { requested: boolean; observedStop: boolean; settled: boolean }
   configuration: { settingsVersion: number | null; fingerprint: string | null }
-  blocked?: { code: string; limit: string; scope: string; used: number; max: number; state: string; at: number }
+  blocked?: {
+    code: string; limit: string; scope: string; used: number; max: number; state: string; at: number
+    metric?: string; retryAt?: string
+  }
 }
 
-interface FakeConversation {
+export interface FakeConversation {
   key: string
   tenantID: string
   agentID: string
@@ -40,12 +43,16 @@ interface FakeConversation {
   turns: FakeTurn[]
 }
 
-type AuthOutcome =
+export type AuthOutcome =
   | { kind: "operator" }
   | { kind: "key"; key: FakeKey }
   | { kind: "denied"; response: Response }
 
 const json = (body: unknown, status = 200, headers?: HeadersInit) => Response.json(body, { status, headers })
+
+export interface FakeExtension {
+  handle(request: Request, url: URL, deployment: FakeDeployment): Response | Promise<Response | undefined> | undefined
+}
 
 export class FakeDeployment {
   readonly db = new FakeD1()
@@ -59,7 +66,12 @@ export class FakeDeployment {
   readonly conversations = new Map<string, FakeConversation>()
   readonly streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>()
   override: ((request: Request, url: URL) => Response | undefined) | undefined
+  readonly extensions: FakeExtension[] = []
   private server: ReturnType<typeof Bun.serve> | undefined
+
+  use(extension: FakeExtension): void {
+    this.extensions.push(extension)
+  }
 
   start(): string {
     this.server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => this.handle(request) })
@@ -77,10 +89,14 @@ export class FakeDeployment {
     this.server = undefined
   }
 
-  private handle(request: Request): Promise<Response> | Response {
+  private async handle(request: Request): Promise<Response> {
     const url = new URL(request.url)
     const overridden = this.override?.(request, url)
     if (overridden) return overridden
+    for (const extension of this.extensions) {
+      const response = await extension.handle(request, url, this)
+      if (response) return response
+    }
     if (url.pathname.startsWith("/api/conversations/")) return this.handleConversation(request, url)
     if (url.pathname.startsWith("/api/tenants") || url.pathname.startsWith("/api/agents")) {
       return this.handleAdmin(request, url)
@@ -88,7 +104,7 @@ export class FakeDeployment {
     return this.handleApi(request, url)
   }
 
-  private auth(request: Request): AuthOutcome {
+  auth(request: Request): AuthOutcome {
     const header = request.headers.get("authorization")
     if (!header?.startsWith("Bearer ")) return { kind: "denied", response: json({ error: "unauthorized" }, 401) }
     const token = header.slice(7)
@@ -295,7 +311,7 @@ export class FakeDeployment {
     return json({ error: "conversation is outside this key's scope", code: "conversation_scope_denied" }, 403)
   }
 
-  private resolveKeyAgent(requested: string | null, key: FakeKey): { tenantID: string; agentID: string } | Response {
+  resolveKeyAgent(requested: string | null, key: FakeKey): { tenantID: string; agentID: string } | Response {
     if (key.agentID) {
       if (requested !== null && requested !== key.agentID) return this.scopedDenied()
       return { tenantID: key.tenantID, agentID: key.agentID }
@@ -389,13 +405,13 @@ export class FakeDeployment {
     })
   }
 
-  private parseConversationKey(key: string): { tenantID: string; agentID: string; remainder: string } | undefined {
+  parseConversationKey(key: string): { tenantID: string; agentID: string; remainder: string } | undefined {
     const match = /^tenant:([^:]+):agent:([^:]+):(.*)$/.exec(key)
     if (!match || !match[1] || !match[2]) return undefined
     return { tenantID: match[1], agentID: match[2], remainder: match[3] ?? "" }
   }
 
-  private conversationAuth(key: FakeKey, convKey: string): Response | undefined {
+  conversationAuth(key: FakeKey, convKey: string): Response | undefined {
     const parsed = this.parseConversationKey(convKey)
     if (!parsed) return json({ error: "conversation key is not tenant scoped", code: "conversation_key_not_tenant_scoped" }, 403)
     if (key.tenantID !== parsed.tenantID || (key.agentID && key.agentID !== parsed.agentID)) {
@@ -407,7 +423,7 @@ export class FakeDeployment {
     return undefined
   }
 
-  private ensureConversation(convKey: string): FakeConversation {
+  ensureConversation(convKey: string): FakeConversation {
     const existing = this.conversations.get(convKey)
     if (existing) return existing
     const parsed = this.parseConversationKey(convKey)
@@ -491,7 +507,7 @@ export class FakeDeployment {
     return this.handleTenantGet(convKey, suffix)
   }
 
-  private turnView(turn: FakeTurn | undefined): unknown {
+  turnView(turn: FakeTurn | undefined): unknown {
     if (!turn) return undefined
     return {
       id: turn.id, state: turn.state, acceptedAt: new Date(turn.acceptedAt).toISOString(),
@@ -509,7 +525,7 @@ export class FakeDeployment {
     }
   }
 
-  private turnList(conversation: FakeConversation) {
+  turnList(conversation: FakeConversation) {
     return {
       phase: conversation.phase, activeTurnID: conversation.activeTurnID, queueDepth: conversation.queueDepth,
       checkpointAt: conversation.checkpointAt,
@@ -560,6 +576,7 @@ export class FakeDeployment {
     turn.blocked = {
       code: "quota_exceeded", limit: "containers", scope: "tenant",
       used: active.length, max: tenantPolicy.maxContainers, state: "blocked", at: Date.now(),
+      retryAt: new Date(Date.now() + 30_000).toISOString(),
     }
     conversation.phase = "queued"
     conversation.activeTurnID = null

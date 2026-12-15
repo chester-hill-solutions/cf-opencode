@@ -2,6 +2,8 @@ import { redactionFindings, type ObservedValue, type ReceiptCheck } from "./rece
 import type { HttpClient } from "./http"
 import type { D1Like } from "./d1"
 import type { CoreFixture, SeedKey } from "./seed"
+import type { CandidateSnapshot } from "./receipt"
+import type { EgressSeams, LifecycleSeams, PlatformFaultMode, R2Probe } from "./seams"
 
 export interface SuiteSeams {
   now: () => number
@@ -14,6 +16,7 @@ export interface SuiteSeams {
   queueBlockedPollMs: number
   sseRevokeMaxWaitMs: number
   revokeKey?: (key: SeedKey) => Promise<void>
+  platformFault?: (mode: PlatformFaultMode) => Promise<void>
 }
 
 export const DEFAULT_SEAMS: SuiteSeams = {
@@ -36,6 +39,10 @@ export interface SuiteContext {
   runID: string
   seams?: Partial<SuiteSeams>
   secretScan?: { secrets: readonly string[]; markers: readonly string[] }
+  candidate?: CandidateSnapshot
+  egress?: EgressSeams
+  r2?: R2Probe
+  lifecycle?: LifecycleSeams
 }
 
 export function resolveSeams(ctx: SuiteContext): SuiteSeams {
@@ -116,6 +123,52 @@ export class CheckRecorder {
   output(limitations: string[], residuals: string[]): SuiteOutput {
     return { suite: this.suite, checks: this.checks, limitations, residuals }
   }
+}
+
+
+/** Small branch-free helpers keep qualification check callbacks readable and lint-complexity low. */
+export function all(...values: boolean[]): boolean { return values.every(Boolean) }
+export function any(...values: boolean[]): boolean { return values.some(Boolean) }
+export function or<T>(value: T | null | undefined, fallback: T): T {
+  return value === null || value === undefined ? fallback : value
+}
+export function val(value: unknown, key: string): unknown {
+  const record = asRecord(value)
+  return record === undefined ? undefined : record[key]
+}
+export function at(value: unknown, ...keys: string[]): unknown {
+  let current = value
+  for (const key of keys) current = val(current, key)
+  return current
+}
+export function stringAt(value: unknown, ...keys: string[]): string | undefined {
+  const found = at(value, ...keys)
+  return typeof found === "string" ? found : undefined
+}
+export function numberAt(value: unknown, ...keys: string[]): number | undefined {
+  const found = at(value, ...keys)
+  return typeof found === "number" && Number.isFinite(found) ? found : undefined
+}
+export function booleanAt(value: unknown, ...keys: string[]): boolean | undefined {
+  const found = at(value, ...keys)
+  return typeof found === "boolean" ? found : undefined
+}
+export function choose<T>(condition: boolean, yes: T, no: T): T {
+  return condition ? yes : no
+}
+export function firstRecord(value: unknown): Record<string, unknown> | undefined {
+  const list = Array.isArray(value) ? value : []
+  return asRecord(list[0])
+}
+export function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0
+}
+export function records(value: unknown): Array<Record<string, unknown> | undefined> {
+  if (!Array.isArray(value)) return []
+  return value.map(asRecord)
+}
+export function arrayCount(value: unknown): number {
+  return Array.isArray(value) ? value.length : -1
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
