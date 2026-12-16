@@ -109,9 +109,10 @@ function gitTarget(request: Request): GitTarget | undefined {
 
 function scopedToken(request: Request): string | undefined {
   const header = request.headers.get("authorization")
-  if (!header?.startsWith("Basic ")) return undefined
+  const match = header === null ? null : /^basic ([A-Za-z0-9+/=]+)$/i.exec(header.trim())
+  if (!match?.[1]) return undefined
   let decoded: string
-  try { decoded = atob(header.slice("Basic ".length)) } catch { return undefined }
+  try { decoded = atob(match[1]) } catch { return undefined }
   return /^x-access-token:(gpx_[0-9a-f]{64})$/.exec(decoded)?.[1]
 }
 
