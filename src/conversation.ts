@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers"
 import { Lifecycle } from "agents/lifecycle"
-import { ClientError } from "@opencode/client"
 import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "./state"
 import type { ConversationEvent } from "./events"
@@ -63,7 +62,8 @@ import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
 import { objectiveTurn } from "./objective-turn"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
-import { settleMissingSession } from "./conversation/missing-session"
+import { guardClientRecovery, settleMissingSession } from "./conversation/missing-session"
+import type { SessionPoll } from "./conversation/session-observation"
 import { ConversationScheduler } from "./conversation/scheduler"
 import { ConversationSessions, prepareNativeSession } from "./conversation/sessions"
 import { repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
@@ -296,7 +296,7 @@ export class Conversation extends DurableObject<Env> {
       runtime: {
         startup,
         openStream: embedded ? undefined : open => this.runtimeAccess.useReady(open),
-        withClient: this.host.use,
+        withClient: embedded ? this.host.use : (fn, recover, poll) => this.withClient(fn, recover, poll),
       },
       guards: {
         recovering: () => this.recoveryActions.active,
@@ -434,7 +434,7 @@ export class Conversation extends DurableObject<Env> {
       turnExecution: this.turnExecution, resumeDeferredStop: () => this.deliveryControls.resumeDeferredStop(),
       count: (name) => this.count(name),
       settings: () => this.settings(),
-      settleMissingSession: (error, observed) => this.settleLostSession(error, observed),
+      settleMissingSession: (error, observed, epoch) => this.settleLostSession(error, observed, epoch, !platform.transportEnabled()),
     })
     const runtime = this.runtime
     this.idleClose = new ConversationIdleClose({
@@ -1170,15 +1170,18 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.alarm()
   }
 
-  private settleLostSession(error: unknown, observed: ConversationState): Promise<boolean> {
+  private settleLostSession(error: unknown, observed: ConversationState, epoch: number | undefined, native: boolean): Promise<boolean> {
     const key = this.key
     return this.admissions.withLock(() => settleMissingSession({
       conversationID: this.ctx.id.toString(), store: this.store, storage: this.ctx.storage,
+      native, exclusive: task => this.runtimeAccess.exclusive(task),
+      ownsRuntime: ({ port, generation }) => this.runtimeAccess.warm && this.runtime.apiPort === port && this.runtime.generation === generation,
+      observe: (at, payload) => this.scheduler.schedule("turn:observe", at, payload),
       stopRuntime: () => this.runtime.stop(),
       releaseLease: () => this.leases.releaseAfterStop(),
       count: (name) => this.count(name),
       event: (event, owns) => this.deliver(event, { slackOwner: state => this.key === key && owns(state) }),
-    }, error, observed))
+    }, error, observed, epoch))
   }
 
   private async processAdmissionRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
@@ -1275,7 +1278,8 @@ export class Conversation extends DurableObject<Env> {
   /** Test seam: replaces the container port for a given number. */
   transport?: (number: number) => ContainerPort
 
-  private async withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection = true): Promise<T> {
+  private async withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection = true,
+    poll?: SessionPoll): Promise<T> {
     let used: { port: ContainerPort; generation?: string } | undefined
     try {
       const result = await this.runtimeAccess.useReady(async (port) => {
@@ -1285,11 +1289,8 @@ export class Conversation extends DurableObject<Env> {
       this.consecutiveFailures = 0
       return result
     } catch (error) {
-      if (error instanceof AccountingPolicyError || error instanceof IdleClosePendingError || error instanceof WorkspaceRepositoryConflictError || error instanceof ProviderRepairError || error instanceof WorkspaceMaintenanceError) throw error
-      // An invalid command/form or an unsupported optional endpoint does not
-      // prove the container is wedged. Never recycle live work for that. Real
-      // transport failures keep the existing recovery behavior.
-      if (!recoverOnRejection && !(error instanceof ClientError && error.reason === "Transport")) throw error
+      if ([AccountingPolicyError, IdleClosePendingError, WorkspaceRepositoryConflictError, ProviderRepairError, WorkspaceMaintenanceError].some(type => error instanceof type)) throw error
+      guardClientRecovery(error, used, poll, recoverOnRejection)
       // A cold start that outlasts the wait is slow, not wedged; never recycle it.
       if (error instanceof Error && error.message.includes("did not become ready")) throw error
       this.consecutiveFailures++
@@ -1302,8 +1303,7 @@ export class Conversation extends DurableObject<Env> {
       }
       if (used) {
         await this.runtimeAccess.exclusive(async () => {
-          // A newer prepare may have replaced this generation after the read
-          // borrow ended. Never invalidate or destroy that newer runtime.
+          // Never recycle a replacement prepared after this borrow ended.
           if (this.runtime.apiPort !== used!.port || this.runtime.generation !== used!.generation) return
           this.runtime.invalidate()
           if (recycle && await this.runtime.stop()) await this.leases.releaseAfterStop()

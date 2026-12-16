@@ -62,9 +62,17 @@ function cancelledProgress(turn: TurnRecord, stopped: boolean) {
   return turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned" ? "stop_confirmed" : "stop_settled"
 }
 
+function observedProgress(turn: TurnRecord) {
+  if (turn.observedOutcome === undefined || turn.finishedAt === undefined) return "unknown"
+  if (turn.cancellation?.verified === true && turn.cancellation.observedStop) return "stop_confirmed"
+  const outcome = turn.observedOutcome
+  return outcome === "completed" || outcome === "failed" ? outcome : "unknown"
+}
+
 function finishedMilestone(turn: TurnRecord, stopped: boolean): Milestone | undefined {
   if (!isTerminalTurn(turn.state) && turn.state !== "unknown") return undefined
   const observedAt = turn.finishedAt ?? null
+  if (turn.state === "unknown") return { kind: observedProgress(turn), observedAt }
   return { kind: turn.state === "cancelled" ? cancelledProgress(turn, stopped) : turn.state, observedAt }
 }
 
@@ -142,7 +150,7 @@ function workAttention(state: ConversationState, pendingApprovals: number, turn?
   if (state.blocked) return "quota"
   if (state.settlementError && state.budgetReservation) return "settlement"
   if (pendingApprovals > 0) return "approval"
-  return turn?.state === "unknown" ? "outcome_unknown" : null
+  return turn?.state === "unknown" && observedProgress(turn) === "unknown" ? "outcome_unknown" : null
 }
 
 export function conversationProgress(state: ConversationState) {

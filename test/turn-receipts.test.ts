@@ -314,6 +314,57 @@ it.each([false, true])("replays a missing session through pruning without inferr
   })
 })
 
+it.each([
+  { observedOutcome: "completed", verified: false },
+  { observedOutcome: "failed", verified: false },
+  { observedOutcome: "unknown", verified: false },
+  { observedOutcome: "completed", verified: true },
+] as const)("protects a pruned unresolved receipt past seven days ($observedOutcome, verified=$verified)", async ({ observedOutcome, verified }) => {
+  const conversation = "compacted-outcome-" + observedOutcome + "-" + verified
+  const stub = () => env.CONVERSATION.getByName(defaultConversationKey(conversation))
+  const digest = await turnDigest({ text: order.goal, delivery: "queue", workOrder: order })
+  const acceptedAt = Date.now() - week - 60_000
+  const original = newTurn({ state: "unknown", delivery: "queue", digest, acceptedAt })
+  const finishedAt = acceptedAt + 2000
+  const cancellation = verified ? { requested: true, observedStop: true, verified: true as const, settled: false } : undefined
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    const result = await store.beginTurn({
+      ...original, observedOutcome, startedAt: acceptedAt + 1000, finishedAt, cancellation,
+      sessionID: "private-session", reservationID: "private-hold",
+    }, { key, workOrder: order })
+    expect(result.kind).toBe("created")
+    await fillHistory(store, TURN_RETENTION_COUNT - 1, false)
+    await store.beginTurn(newTurn({ state: "completed", delivery: "queue", digest: "sweep" }))
+    expect(await store.getTurn(original.id)).toBeUndefined()
+    const receipts = await runtime.storage.list({ prefix: "submissionReceipt:" })
+    expect([...receipts.values()]).toMatchObject([{ id: original.id, state: "unknown", observedOutcome, finishedAt }])
+    expect(JSON.stringify([...receipts])).not.toMatch(/private|sessionID|reservationID/)
+    expect((await runtime.storage.list({ prefix: "submissionExpiry:" })).size).toBe(0)
+  })
+  await evictDurableObject(stub())
+  for (const suffix of ["/replay", ""] as const) {
+    const response = await request(conversation, suffix)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body).toMatchObject({ replayed: true, duplicate: true, turn: {
+      id: original.id, state: verified ? "cancelled" : observedOutcome, finishedAt: new Date(finishedAt).toISOString(),
+      cancellation: { requested: verified, observedStop: verified, settled: false }, accounting: { state: "unknown" },
+    } })
+    expect(JSON.stringify(body)).not.toMatch(/observedOutcome|private|sessionID|reservationID|digest|workOrder|failureReason/)
+    const conflict = await request(conversation, suffix, "changed payload")
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict", turnID: original.id })
+  }
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    expect(state.turnID).toBeUndefined()
+    expect(state.budgetReservation).toBeUndefined()
+    expect(state.queue).toEqual([])
+    expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
+  })
+})
+
 it("protects an unresolved turn beyond seven days even after its key rolls out of the index", async () => {
   const stub = env.CONVERSATION.getByName("unresolved-submission")
   const start = Date.now()

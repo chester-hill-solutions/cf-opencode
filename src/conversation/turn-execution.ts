@@ -16,7 +16,6 @@ import {
   type MessageInfo,
   type TurnFailure,
 } from "../messages"
-import { createSseParser } from "../sse"
 import type { ConversationEvent } from "../events"
 import type { ConversationUsage } from "./usage"
 import type { ConversationCheckpoints } from "./checkpoints"
@@ -31,6 +30,7 @@ import { hasVerifiedStop, type TurnFailureReason } from "../turns"
 import { SETTLEMENT_BACKOFF_AFTER_MS } from "../settlement"
 import { ConversationTurnRetry } from "./turn-retry"
 import type { RepositoryPermissionSummary } from "../repository-inspection"
+import { sessionStreamReader, streamReservation, type SessionPoll } from "./session-observation"
 
 export type PermissionSummary = RepositoryPermissionSummary
 
@@ -58,7 +58,8 @@ export interface ConversationTurnExecutionOptions {
   runtime: {
     startup?: import("./startup-context").StartupMetadata
     openStream?(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
-    withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+    withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean,
+      poll?: SessionPoll): Promise<T>
   }
   guards: {
     recovering(): boolean
@@ -212,8 +213,7 @@ export class ConversationTurnExecution {
       this.streamState = "opened"
       const reader = response.body.getReader()
       owner.reader = reader
-      const decoder = new TextDecoder()
-      const parse = createSseParser((message) => {
+      const readChunk = sessionStreamReader(reader, this.options.storage, () => this.owns(owner), (message) => {
         if (!this.owns(owner)) return
         let parsed: { type?: string; data?: { sessionID?: string } } | undefined
         if (message.data) {
@@ -229,18 +229,18 @@ export class ConversationTurnExecution {
         if (name === "session.execution.succeeded" || name === "session.execution.failed" ||
           name === "session.execution.interrupted" || name === "form.created" ||
           name === "form.replied" || name === "form.cancelled") {
-          void this.pumpOnce()
+          return () => this.options.waitUntil(this.pumpOnce())
         }
         if ((name === "session.step.ended" || name === "session.step.failed" ||
           name === "session.usage.recorded" || name === "session.usage.updated") &&
           parsed?.data?.sessionID === owner.sessionID && this.owns(owner)) {
-          this.options.waitUntil(this.options.usage.refresh(owner.sessionID).catch(() => {}))
+          return () => this.options.waitUntil(this.options.usage.refresh(owner.sessionID).catch(() => {}))
         }
+        return undefined
       })
       for (;;) {
-        const { done, value } = await reader.read()
+        const done = await readChunk()
         if (!this.owns(owner) || done) break
-        parse(decoder.decode(value, { stream: true }))
       }
     } catch (error) {
       if (this.owns(owner)) this.streamState = errorMessage(error)
@@ -252,11 +252,11 @@ export class ConversationTurnExecution {
         this.streaming = false
       }
       if (stillOwner && !owner.cancelled) {
-        const state = await this.options.store.get()
-        if (state.budgetReservation?.dispatched) {
+        const hold = await streamReservation(this.options.storage, this.options.store)
+        if (hold?.dispatched) {
           await this.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
-            reservationID: state.budgetReservation.reservationID,
-            reservationDate: state.budgetReservation.date,
+            reservationID: hold.reservationID,
+            reservationDate: hold.date,
             sessionID: owner.sessionID,
             reason: "stream-ended",
           })
@@ -324,11 +324,18 @@ export class ConversationTurnExecution {
     this.options.waitUntil(this.options.store.observeToolActivity(state.turnID, sessionID, at).catch(() => false))
   }
 
+  /** Rechecking a replaced runtime must never resume a retry or send a prompt. */
+  recheckContext(sessionID: string) { return this.readContext(sessionID, "recheck") }
+
+  private readContext(sessionID: string, poll: "context" | "recheck"): Promise<MessageInfo[]> {
+    return this.options.runtime.withClient(client =>
+      client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
+    poll === "context", poll) as Promise<MessageInfo[]>
+  }
+
   /** Read the session, its permissions and questions in one bounded poll. */
   private async observe(
-    state: ConversationState,
-    sessionID: string,
-    baseline: string | undefined,
+    state: ConversationState, sessionID: string, baseline: string | undefined,
   ): Promise<{
     messages: MessageInfo[]
     pending: PermissionSummary[] | undefined
@@ -338,14 +345,10 @@ export class ConversationTurnExecution {
     failure: TurnFailure | undefined
   }> {
     const [messages, pending, questions] = await Promise.all([
-      this.options.runtime.withClient((client) =>
-        client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-      ) as Promise<MessageInfo[]>,
+      this.readContext(sessionID, "context"),
       this.options.runtime.withClient((client) =>
         client.permission.list({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-      ).catch(
-        () => undefined,
-      ),
+      true, "permission").catch(() => undefined),
       state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
     ])
     const observation = {

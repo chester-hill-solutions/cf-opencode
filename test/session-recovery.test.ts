@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
+import { dispatchOwner } from "../src/conversation/session-recheck"
 import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
 import type { ConversationEventStream } from "../src/conversation/event-stream"
 import { newTurn } from "../src/turns"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 
 /**
  * A stored session id is a cache of OpenCode's own database. After a reset or a
@@ -298,7 +299,7 @@ async function expectPriorLoss(instance: Conversation, id: string, text: string)
   expect(await reply.json()).toEqual({ ...output, reply: text })
 }
 
-async function retryPausedObservation(instance: Conversation, storage: DurableObjectStorage, observed: { context: number; permission: number }) {
+async function retryPausedObservation(instance: Conversation, storage: DurableObjectStorage, observed: { context: number; permission: number }, duplicate = false) {
   const url = "https://conversation/recovery"
   const preview = await instance.fetch(new Request(url))
   const { snapshotID, actions } = await preview.json<{ snapshotID: string; actions: string[] }>()
@@ -313,12 +314,19 @@ async function retryPausedObservation(instance: Conversation, storage: DurableOb
       return transport(port).fetch(input)
     },
   })
-  const retry = await instance.fetch(new Request(url, {
+  const send = () => instance.fetch(new Request(url, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ action: "retry", expectedSnapshotID: snapshotID }),
   }))
+  const attempts = await Promise.all(duplicate ? [send(), send()] : [send()])
+  const [retry, replay] = attempts.sort((a, b) => a.status - b.status)
+  if (!retry) throw new Error("missing operator retry response")
   expect(retry.status).toBe(202)
   expect(await retry.json()).toEqual({ ok: true, scheduled: true })
+  if (replay) {
+    expect([202, 409]).toContain(replay.status)
+    expect(await storage.get("turnMissingRecheck")).toMatchObject({ status: "pending" })
+  }
   await driveConversationJobs(instance, storage, ["recovery:wake"])
   await driveConversationJobs(instance, storage, ["turn:observe"])
   expect(observed.context).toBe(before + 1)
@@ -510,6 +518,112 @@ describe("a turn whose session the runtime lost", () => {
       const settings = env.SETTINGS.getByName("tenant:default:agent:default")
       const ledger = await settings.fetch("https://settings/usage/cutover?" + query)
       expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID: budgetReservation.reservationID, costUSD: 0.1 }] })
+    })
+  })
+
+  it("coalesces overlapping wakes during a claimed runtime recheck", async () => {
+    const stub = env.CONVERSATION.getByName("C1:overlapping-recheck")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, store, observed, budgetReservation } = await trackedSession(instance, runtime)
+      const calls = cleanupCalls(instance)
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      const marker = { epoch: await scheduler.epoch(), owner: dispatchOwner(await store.get()) }
+      await runtime.storage.put("turnMissingRecheck", { ...marker, status: "pending" })
+      let enter!: () => void, unblock!: () => void
+      const entered = new Promise<void>(resolve => { enter = resolve })
+      const release = new Promise<void>(resolve => { unblock = resolve })
+      const fallback = lostSessionContainer(observed)
+      instance.transport = port => ({
+        async fetch(input) {
+          const url = new URL(input instanceof Request ? input.url : input)
+          if (!url.pathname.endsWith("/context")) return fallback(port).fetch(input)
+          observed.context++
+          enter()
+          await release
+          return Response.json({ data: [] })
+        },
+      })
+      const first = driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      try {
+        await Promise.race([entered, first.then(() => { throw new Error("recheck never entered") })])
+        expect(await runtime.storage.get("turnMissingRecheck")).toMatchObject({ ...marker, status: "verifying" })
+        const second = await startConversationJobs(instance, runtime.storage, ["turn:observe"])
+        await second.completion
+        expect(observed.context).toBe(1)
+      } finally {
+        unblock()
+        await first
+      }
+      expect(observed.context).toBe(1)
+      expect(await runtime.storage.get("turnMissingRecheck")).toBeUndefined()
+      expect(await store.get()).toMatchObject({ turnID: active.id, phase: "running", budgetReservation })
+      expect(schedulerRows(runtime.storage)).toHaveLength(1)
+      expect(calls).toEqual({ stops: 0, releases: 0 })
+    })
+  })
+
+  it("pauses an interrupted recheck across restart and allows one fresh read for the current owner", async () => {
+    const name = "C1:interrupted-recheck"
+    const stub = env.CONVERSATION.getByName(name)
+    const url = "https://conversation/recovery"
+    const before = await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, store, budgetReservation } = await trackedSession(instance, runtime)
+      const stale = await (await instance.fetch(new Request(url))).json<{ snapshotID: string }>()
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      const next = { ...active, id: "turn_after_replacement" }
+      const state = await store.patch({ turnID: next.id, turns: [next] })
+      const marker = { epoch: await scheduler.epoch(), owner: dispatchOwner(state), status: "verifying" }
+      await runtime.storage.put("turnMissingRecheck", marker)
+      return { stale, marker, next, budgetReservation }
+    })
+    await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
+      const observed = { context: 0, permission: 0 }
+      instance.transport = lostSessionContainer(observed)
+      const calls = cleanupCalls(instance)
+      const store = new ConversationStore(runtime.storage)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const paused = await store.get()
+      expect(paused).toMatchObject({
+        turnID: before.next.id, turns: [before.next], budgetReservation: before.budgetReservation,
+        settlementError: "Cannot verify which runtime reported the missing session. Operator review required.",
+        settlementProgress: { exhausted: true },
+      })
+      expect(paused.settlementProgress?.nextRetryAt).toBeUndefined()
+      const staleRetry = await instance.fetch(new Request(url, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "retry", expectedSnapshotID: before.stale.snapshotID }),
+      }))
+      expect(staleRetry.status).toBe(409)
+      expect(await runtime.storage.get("turnMissingRecheck")).toMatchObject({ ...before.marker, status: "paused" })
+      expect(observed).toEqual({ context: 0, permission: 0 })
+      expect(calls).toEqual({ stops: 0, releases: 0 })
+      expect(schedulerRows(runtime.storage)).toEqual([])
+      await retryPausedObservation(instance, runtime.storage, observed, true)
+      expect(await store.getTurn(before.next.id)).toMatchObject({ state: "failed", failureReason: "session_missing" })
+      expect((await store.get()).budgetReservation).toEqual(before.budgetReservation)
+      expect(calls).toEqual({ stops: 1, releases: 1 })
+    })
+  })
+
+  it("discards another owner's marker on observation and clears residual markers on reset", async () => {
+    const stub = env.CONVERSATION.getByName("C1:stale-recheck")
+    const residual = await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, store, observed } = await trackedSession(instance, runtime)
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      const owner = dispatchOwner({ ...await store.get(), turnID: "turn_earlier" })
+      const stale = { epoch: await scheduler.epoch(), owner, status: "paused" }
+      await runtime.storage.put("turnMissingRecheck", stale)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(observed.context).toBe(1)
+      expect(await store.getTurn(active.id)).toMatchObject({ failureReason: "session_missing" })
+      expect(await runtime.storage.get("turnMissingRecheck")).toBeUndefined()
+      return stale
+    })
+    await runInDurableObject(env.CONVERSATION.getByName("C1:idle-reset-recheck"), async (instance, runtime) => {
+      await runtime.storage.put("turnMissingRecheck", residual)
+      await (Reflect.get(instance, "scheduler") as ConversationScheduler).reset()
+      expect(await runtime.storage.get("turnMissingRecheck")).toBeUndefined()
     })
   })
 

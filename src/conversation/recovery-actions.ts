@@ -3,6 +3,7 @@ import type { ConversationUsage } from "./usage"
 import { classifyRecovery, consistentOwner, recoveryOwner, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
 import { traceId } from "../telemetry"
 import { emitConversationTelemetry } from "./telemetry"
+import { captureRecheckPause, retryRecheckPause, RecheckConflict, type RecheckPause } from "./session-recheck"
 
 export { orphanFreeState } from "../recovery"
 
@@ -62,6 +63,15 @@ function ownerConflict(state: ConversationState): Response {
   return Response.json({ error }, { status: 409 })
 }
 
+function retryFailure(error: unknown): Response {
+  if (error instanceof RecheckConflict) return Response.json({ error: error.message }, { status: 409 })
+  return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
+}
+
+function retryConflict(pause: RecheckPause | undefined, message: string): Error {
+  return pause ? new RecheckConflict() : new Error(message)
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   try {
@@ -83,6 +93,12 @@ export class ConversationRecoveryActions {
 
   private async currentStatus(): Promise<UnknownRecord> {
     return this.status(await this.options.store.recoveryState())
+  }
+
+  private async captureActionStatus() {
+    const state = await this.options.store.recoveryState()
+    const pause = await captureRecheckPause(this.options.storage, state)
+    return { status: await this.status(state), pause }
   }
 
   private async status(state: ConversationState): Promise<UnknownRecord> {
@@ -250,7 +266,7 @@ export class ConversationRecoveryActions {
       if (live.admitting || live.pumping || this.recoveryAction || live.activeJobs > 0) {
         return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
       }
-      const status = await this.currentStatus()
+      const { status, pause } = await this.captureActionStatus()
       if (status.snapshotID !== expectedSnapshotID) {
         return Response.json({ error: "recovery snapshot changed", recovery: status }, { status: 409 })
       }
@@ -296,14 +312,14 @@ export class ConversationRecoveryActions {
           }
           const epoch = await this.options.jobs.epoch()
           await this.options.storage.transaction(async (txn) => {
-            if (await txn.get<number>("conversationJobEpoch") !== epoch) throw new Error("recovery epoch changed")
+            if (await txn.get<number>("conversationJobEpoch") !== epoch) throw retryConflict(pause, "recovery epoch changed")
             const liveState = await txn.get<ConversationState>("state")
             const liveReservation = liveState?.budgetReservation
             if (!liveReservation?.dispatched || liveReservation.reservationID !== reservation.reservationID ||
               liveReservation.date !== reservation.date || liveState?.sessionID !== current.sessionID) {
-              throw new Error("recovery owner changed")
+              throw retryConflict(pause, "recovery owner changed")
             }
-            await this.reopenClosedTurn(txn, liveState)
+            await this.reopenClosedTurn(txn, liveState, epoch, pause)
             await this.options.jobs.scheduleRecovery(Date.now(), {
               reservationID: reservation.reservationID,
               reservationDate: reservation.date,
@@ -313,7 +329,7 @@ export class ConversationRecoveryActions {
           })
           return Response.json({ ok: true, scheduled: true }, { status: 202 })
         } catch (error) {
-          return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
+          return retryFailure(error)
         } finally {
           this.recoveryAction = false
         }
@@ -387,11 +403,13 @@ export class ConversationRecoveryActions {
   }
 
   /** Lift the seals an operator retry must lift before it re-observes the turn. */
-  private async reopenClosedTurn(txn: DurableObjectTransaction, state: ConversationState | undefined): Promise<void> {
-    await txn.delete("lifecycleJobsSealed")
+  private async reopenClosedTurn(txn: DurableObjectTransaction, state: ConversationState | undefined, epoch: number, pause: RecheckPause | undefined): Promise<void> {
     if (!state) return
-    if (!state.lifecycleJobsSealed && !state.closedTurn) return
-    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined, settlementProgress: undefined })
+    const paused = await retryRecheckPause(txn, state, epoch, pause)
+    await txn.delete("lifecycleJobsSealed")
+    if (!paused && !state.lifecycleJobsSealed && !state.closedTurn) return
+    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined, settlementProgress: undefined,
+      ...(paused ? { settlementError: undefined } : {}) })
   }
 
   async runAction<T>(operation: () => Promise<T>): Promise<T> {

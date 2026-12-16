@@ -5,6 +5,7 @@ import type { HarnessSettings } from "../settings"
 import type { PersistedTurnTimeout } from "../turn-observation"
 import type { ConversationJobPayload } from "./jobs"
 import { MISSING_SESSION_UNVERIFIED } from "./missing-session"
+import { claimRecheck, finishRecheck } from "./session-recheck"
 
 /** The phases in which a provider outcome is still expected. */
 const OBSERVED_PHASES = new Set(["running", "settling"])
@@ -20,7 +21,10 @@ export interface TurnObservationOptions {
   conversationID: string
   storage: DurableObjectStorage
   store: ConversationStore
-  scheduler: { isCurrent(payload: ConversationJobPayload): Promise<boolean> }
+  scheduler: {
+    isCurrent(payload: ConversationJobPayload): Promise<boolean>
+    schedule(kind: "turn:observe", at: number, payload: ConversationJobPayload): Promise<void>
+  }
   runtimeUpgrades: { hasPending(): Promise<boolean> }
   recoveryActive(): boolean
   admissions: {
@@ -31,6 +35,7 @@ export interface TurnObservationOptions {
     isPumping: boolean
     isStreaming: boolean
     pumpOnce(): Promise<boolean>
+    recheckContext(sessionID: string): Promise<unknown>
     pauseSettlement(message: string): Promise<void>
     finishTimedOutTurn(state: ConversationState, reply: string, failure: { message: string }): Promise<void>
   }
@@ -38,7 +43,7 @@ export interface TurnObservationOptions {
   count(name: string): Promise<void>
   settings(): Promise<HarnessSettings | undefined>
   /** Settles a turn whose runtime lost its session; false when it is another error. */
-  settleMissingSession(error: unknown, observed: ConversationState): Promise<boolean>
+  settleMissingSession(error: unknown, observed: ConversationState, epoch: number | undefined): Promise<boolean>
 }
 
 /**
@@ -54,15 +59,37 @@ export class ConversationTurnObservation {
   async run(payload: ConversationJobPayload): Promise<TurnObservationOutcome> {
     if (await this.shouldSkip(payload)) return undefined
     if (this.busy()) return { rescheduleAt: Date.now() + POLL_MS }
-    await this.resumeDispatchedPhase()
+    if (payload.reason !== "runtime-recheck-expiry") await this.resumeDispatchedPhase()
     const state = await this.options.store.recoveryState()
     if (this.payloadFencesAnotherTurn(payload, state) || !expectsProviderOutcome(state, payload.reason)) return undefined
+    if (payload.epoch === undefined) return undefined
+    // Claim before handling a late timeout, which can itself schedule another observation.
+    const check = await claimRecheck(this.options, state, payload.epoch, payload.reason)
+    if (check === "skip") return undefined
+    if (typeof check === "object") return this.recheck(state, payload.epoch, check.sessionID)
     if (await this.reconcileStale(state)) return undefined
+    return this.pollCurrent(state, payload)
+  }
+
+  private async recheck(state: ConversationState, epoch: number, sessionID: string): Promise<TurnObservationOutcome> {
+    try {
+      await this.options.turnExecution.recheckContext(sessionID)
+    } catch (error) {
+      if (!await this.options.settleMissingSession(error, state, epoch)) {
+        await finishRecheck(this.options, state, epoch, false)
+      }
+      return undefined
+    }
+    const current = await finishRecheck(this.options, state, epoch, true)
+    return current ? { rescheduleAt: Date.now() + POLL_MS } : undefined
+  }
+
+  private async pollCurrent(state: ConversationState, payload: ConversationJobPayload): Promise<TurnObservationOutcome> {
     try {
       return await this.poll()
     } catch (error) {
       if (!await this.options.scheduler.isCurrent(payload)) return undefined
-      if (!await this.options.settleMissingSession(error, state)) throw error
+      if (!await this.options.settleMissingSession(error, state, payload.epoch)) throw error
       return undefined
     }
   }
