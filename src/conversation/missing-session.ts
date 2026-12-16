@@ -1,3 +1,4 @@
+import { ClientError } from "@opencode/client"
 import type { ConversationEvent } from "../events"
 import { logEvent } from "../log"
 import type { ContainerPort } from "../opencode"
@@ -7,6 +8,7 @@ import { consistentOwner, orphanFreeState, recoveryOwner } from "../recovery"
 import { hasVerifiedStop, transitionedTurn, turnByID } from "../turns"
 import type { ConversationTransactionStorage } from "./mutation"
 import type { ConversationJobPayload } from "./jobs"
+import type { SessionPoll } from "./session-observation"
 import { currentDispatch, deferMissingSession, exhaustedProgress, SESSION_RECHECK } from "./session-recheck"
 import { jobFailureReason } from "./scheduler"
 
@@ -48,6 +50,17 @@ export interface MissingSessionPorts {
 /** The runtime answered that the session this turn observes no longer exists. */
 export function isSessionMissing(error: unknown): boolean {
   return jobFailureReason(error) === "session_missing"
+}
+
+/** Only a context read can establish which runtime lost a session. */
+export function guardClientRecovery(error: unknown, used: PollRuntime | undefined, poll: SessionPoll | undefined, recoverOnRejection: boolean) {
+  if (used && poll && isSessionMissing(error)) {
+    if (poll === "permission") throw error
+    throw new MissingSessionPoll(used)
+  }
+  // An inconclusive verification belongs to the durable recheck, even on transport failure.
+  if (poll === "recheck") throw error
+  if (!recoverOnRejection && !(error instanceof ClientError && error.reason === "Transport")) throw error
 }
 
 function observedTurn(state: ConversationState) {

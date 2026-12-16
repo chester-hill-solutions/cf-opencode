@@ -1,21 +1,8 @@
-import { ClientError } from "@opencode/client"
 import { createSseParser, type SseMessage } from "../sse"
 import type { ConversationStore, KeyValueStorage } from "../state"
-import { isSessionMissing, MissingSessionPoll, type PollRuntime } from "./missing-session"
 import { streamBlocked } from "./session-recheck"
 
 export type SessionPoll = "context" | "permission" | "recheck"
-
-/** Only a context read can establish which runtime lost a session. */
-export function guardClientRecovery(error: unknown, used: PollRuntime | undefined, poll: SessionPoll | undefined, recoverOnRejection: boolean) {
-  if (used && poll && isSessionMissing(error)) {
-    if (poll === "permission") throw error
-    throw new MissingSessionPoll(used)
-  }
-  // An inconclusive verification belongs to the durable recheck, even on transport failure.
-  if (poll === "recheck") throw error
-  if (!recoverOnRejection && !(error instanceof ClientError && error.reason === "Transport")) throw error
-}
 
 /** Read one chunk at a time, checking ownership before processing its complete frames. */
 export function sessionStreamReader(reader: ReadableStreamDefaultReader<Uint8Array>, storage: KeyValueStorage,
