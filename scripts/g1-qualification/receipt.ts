@@ -61,7 +61,7 @@ export const OBSERVED_KEY_ALLOWLIST: ReadonlySet<string> = new Set([
   "usageLimitsPresent", "projectionMatches", "retryAfterPresent", "failedClosed", "policyRestored",
   "noTurnCreated", "noHoldCreated", "acceptedStatus", "queuedStatus", "deniedCount", "deniedAll",
   "secretsAbsent", "recoveryStable", "actionsPresent", "snapshotID", "leaseCount",
-  "leasesExpectedOnly", "limitsReadable", "present", "absent", "resource", "reason", "stage",
+  "leasesExpectedOnly", "limitsReadable", "present", "absent", "resource", "reason", "stage", "fixtureCode", "variant",
   "mode", "recovered", "restoredSameSession", "turnCount", "sameSession", "runtimeGenerationPresent",
   "checkpointAdvanced", "stopConfirmed", "quotaMetric", "expectedLimit", "expectedScope",
   "observedLimit", "observedScope", "usedValue", "maxValue", "blockedCodePresent",
