@@ -1,9 +1,11 @@
 import {
   archiveManual, bounded, clearManualHistory, liveReceipts, manualReceipt, ManualHistoryUnavailable,
-  publicRun, RECEIPT_LIMIT, rememberManualScope, scopeDigest, type ManualReceipt,
+  automationResponse as response, lookupManualRun, matchesRule, publicRun, RECEIPT_LIMIT, rememberManualScope, replayManualRun,
+  ruleFence, sameAutomationScope, staleRule, type RuleFence,
 } from "./automation-receipts"
 import { clearWebhookHistory, processWebhook, isWebhookRoute } from "./webhook-delivery"
 export { verifiedAutomationScope } from "./webhook-delivery"
+export { sameAutomationScope } from "./automation-receipts"
 import type { SavedHook } from "./webhook-settings"
 import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
 import { z } from "zod"
@@ -14,7 +16,7 @@ import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest
 import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
 import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
-import type { AutomationRun, AutomationStatus } from "../workspace-automation"
+import { AUTOMATION_RUN_LOOKUP_PATH, type AutomationRun, type AutomationStatus } from "../workspace-automation"
 import { GITHUB_REVIEW_PREVIEW_PATH } from "../github-review-preview-contract"
 import { githubReviewPreview } from "../github-review-preview"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
@@ -78,33 +80,16 @@ export interface AutomationOptions {
 }
 
 const uuidSchema = z.string().uuid()
-const ruleFence = z.strictObject({ expectedRuleID: uuidSchema, expectedRevision: z.number().int().positive() })
 const runSchema = z.union([ruleFence.extend({ requestID: uuidSchema }), z.strictObject({ requestID: uuidSchema })])
-type RuleFence = z.infer<typeof ruleFence>
-
-function matchesRule(rule: DailyScheduleRule, expected: RuleFence) {
-  return rule.ruleID === expected.expectedRuleID && rule.revision === expected.expectedRevision
-}
 
 function staleSchedule(rule: DailyScheduleRule | undefined, input: z.infer<typeof saveSchema>) {
   if (rule?.schemaVersion === 2 && (input.cron === undefined || input.scheduleEnabled === undefined)) return true
   return input.expectedRuleID !== undefined && input.expectedRuleID !== (rule?.ruleID ?? null)
 }
 
-function staleRule(error = "The automation changed. Refresh before trying again.") {
-  return response({ error, code: "AUTOMATION_RULE_STALE" }, 409)
-}
 export function isAutomationControl(method: string, path: string): boolean {
-  return isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
+  return path === AUTOMATION_RUN_LOOKUP_PATH || isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
-}
-
-function response(value: unknown, status = 200): Response {
-  return Response.json(value, { status, headers: { "cache-control": "no-store" } })
-}
-
-export function sameAutomationScope(left: AutomationScope | null | undefined, right: AutomationScope | null | undefined): boolean {
-  return Boolean(left && right && left.profileID === right.profileID && left.bindingID === right.bindingID)
 }
 
 /** Work automations use an active persistent workspace's own delivery target. */
@@ -231,6 +216,7 @@ export class ConversationAutomations {
     if (path === "/workspace/automation/preview") return this.preview(request)
     if (path === GITHUB_REVIEW_PREVIEW_PATH) return this.previewReview(request)
     if (path === SLACK_DESTINATION_VERIFY_PATH) return this.verifyDestination(request)
+    if (path === AUTOMATION_RUN_LOOKUP_PATH) return lookupManualRun(request, this.options, STORAGE_KEY)
     if (path === "/workspace/automation/run") return this.manualRunRequest(request)
     if (path !== "/workspace/automation") return new Response("not found", { status: 404 })
     return this.action(request)
@@ -635,7 +621,7 @@ export class ConversationAutomations {
       const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
       if (!stored) return staleRule("Save an automation before running it.")
       const prior = await manualReceipt(txn, stored, requestID)
-      if (prior) return this.replayManual(stored, prior, expected)
+      if (prior) return replayManualRun(stored, prior, expected, this.options)
       if (expected ? !matchesRule(stored.rule, expected) : await txn.get(REMOVED_RULE)) return staleRule()
       if (deliveryFull(stored)) {
         return response({ error: "Wait for pending Slack deliveries before starting another run." }, 409)
@@ -645,14 +631,6 @@ export class ConversationAutomations {
       await txn.put(STORAGE_KEY, stored)
       return response({ run: publicRun(run) })
     })
-  }
-
-  private async replayManual(stored: StoredAutomation, prior: ManualReceipt, expected?: RuleFence) {
-    if ("retired" in prior || prior.run.ruleID !== stored.rule.ruleID) return staleRule()
-    const { run } = prior
-    if (expected && (expected.expectedRuleID !== run.ruleID || expected.expectedRevision !== run.ruleRevision)) return staleRule()
-    if (!sameAutomationScope(stored.scope, await this.options.scope()) || prior.scopeDigest !== await scopeDigest(stored.scope)) return staleRule()
-    return response({ run })
   }
 
   private async explicitReceipt(stored: StoredAutomation, requestID: string, trigger: "manual" | "webhook", task: string): Promise<RunReceipt> {

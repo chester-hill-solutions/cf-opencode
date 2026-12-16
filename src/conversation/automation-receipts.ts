@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { sha256Hex } from "../control-auth"
+import { readBoundedJsonResponse } from "../http-json"
 import type { AutomationScope } from "../conversation-state"
 import type { AutomationRun } from "../workspace-automation"
 import { isTerminalTurn } from "../turns"
@@ -28,7 +29,28 @@ const outcome = z.union([
   z.strictObject({ ...identity, retired: z.literal(true) }),
 ])
 
+export const ruleFence = z.strictObject({ expectedRuleID: uuid, expectedRevision: z.number().int().positive() })
+export type RuleFence = z.infer<typeof ruleFence>
+// Omit the admission key so an older server cannot treat a lookup as a run.
+const manualLookup = ruleFence.extend({ lookupRequestID: uuid })
+
 export class ManualHistoryUnavailable extends Error {}
+
+export function automationResponse(value: unknown, status = 200): Response {
+  return Response.json(value, { status, headers: { "cache-control": "no-store" } })
+}
+
+export function staleRule(error = "The automation changed. Refresh before trying again.") {
+  return automationResponse({ error, code: "AUTOMATION_RULE_STALE" }, 409)
+}
+
+export function matchesRule(rule: StoredAutomation["rule"], expected: RuleFence): boolean {
+  return rule.ruleID === expected.expectedRuleID && rule.revision === expected.expectedRevision
+}
+
+export function sameAutomationScope(left: AutomationScope | null | undefined, right: AutomationScope | null | undefined): boolean {
+  return Boolean(left && right && left.profileID === right.profileID && left.bindingID === right.bindingID)
+}
 
 export function scopeDigest(scope: AutomationScope) {
   return sha256Hex(JSON.stringify([scope.profileID, scope.bindingID]))
@@ -98,6 +120,33 @@ export async function manualReceipt(txn: DurableObjectTransaction, stored: Store
   const parsed = outcome.safeParse(saved)
   if (!parsed.success || parsed.data.requestID !== requestID) throw new ManualHistoryUnavailable()
   return parsed.data
+}
+
+export async function replayManualRun(
+  stored: StoredAutomation, prior: ManualReceipt, expected: RuleFence | undefined, options: Pick<AutomationOptions, "scope">,
+): Promise<Response> {
+  if ("retired" in prior || prior.run.ruleID !== stored.rule.ruleID) return staleRule()
+  const { run } = prior
+  if (expected && (expected.expectedRuleID !== run.ruleID || expected.expectedRevision !== run.ruleRevision)) return staleRule()
+  if (!sameAutomationScope(stored.scope, await options.scope()) || prior.scopeDigest !== await scopeDigest(stored.scope)) return staleRule()
+  return automationResponse({ run })
+}
+
+export async function lookupManualRun(
+  request: Request, options: Pick<AutomationOptions, "scope" | "storage">, storageKey: string,
+): Promise<Response> {
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  const raw = await readBoundedJsonResponse(new Response(request.body), 1024, 5000).catch(() => null)
+  const input = manualLookup.safeParse(raw)
+  if (!input.success) return automationResponse({ error: "Choose the original run and schedule revision." }, 400)
+  return options.storage.transaction(async (txn) => {
+    const stored = await txn.get<StoredAutomation>(storageKey)
+    if (!stored) return staleRule()
+    const prior = await manualReceipt(txn, stored, input.data.lookupRequestID)
+    if (prior) return replayManualRun(stored, prior, input.data, options)
+    if (!matchesRule(stored.rule, input.data) || !sameAutomationScope(stored.scope, await options.scope())) return staleRule()
+    return automationResponse({ error: "Work could not confirm the previous run.", code: "AUTOMATION_RUN_UNCONFIRMED" }, 404)
+  })
 }
 
 // Only immutable rows reach this point. Keep task text, Slack content, destinations

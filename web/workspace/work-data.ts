@@ -83,23 +83,40 @@ export function runAutomation(token: string, key: string, requestID: string, rul
   return api<{ run: AutomationRun }>(token, `${automationPath(key)}/run`, { body: { requestID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision } })
 }
 
-function staleAutomationRule(cause: unknown) {
-  if (!(cause instanceof ApiError) || cause.status !== 409) return false
+function matchingManualRun(run: AutomationRun, attempt: AutomationAttempt): AutomationRun {
+  if (!run?.runID || run.trigger !== "manual" || !["queued", "blocked"].includes(run.status) ||
+    run.ruleID !== attempt.ruleID || run.ruleRevision !== attempt.revision) {
+    throw new Error("The server returned no matching run receipt.")
+  }
+  return run
+}
+
+export async function lookupAutomationAttempt(token: string, key: string, attempt: AutomationAttempt): Promise<AutomationRun | null> {
+  if (attempt.conversation !== key) throw new Error("Switch back to the original conversation to check this run.")
+  try {
+    const { run } = await api<{ run: AutomationRun }>(token, automationPath(key) + "/run?lookup=1", {
+      body: { lookupRequestID: attempt.requestID, expectedRuleID: attempt.ruleID, expectedRevision: attempt.revision },
+    })
+    return matchingManualRun(run, attempt)
+  } catch (cause) {
+    if (automationError(cause, 404, "AUTOMATION_RUN_UNCONFIRMED")) return null
+    throw cause
+  }
+}
+
+function automationError(cause: unknown, status: number, code: string): boolean {
+  if (!(cause instanceof ApiError) || cause.status !== status) return false
   const details = cause.details
-  return !!details && typeof details === "object" && "code" in details && details.code === "AUTOMATION_RULE_STALE"
+  return !!details && typeof details === "object" && "code" in details && details.code === code
 }
 
 export async function submitAutomationAttempt(token: string, key: string, attempt: AutomationAttempt) {
   if (attempt.conversation !== key) throw new Error("Switch back to the original conversation to retry this run.")
   try {
     const { run } = await runAutomation(token, key, attempt.requestID, attempt)
-    if (!run?.runID || run.trigger !== "manual" || !["queued", "blocked"].includes(run.status) ||
-      run.ruleID !== attempt.ruleID || run.ruleRevision !== attempt.revision) {
-      throw new Error("The server returned no matching run receipt.")
-    }
-    return { run, unresolved: null }
+    return { run: matchingManualRun(run, attempt), unresolved: null }
   } catch (cause) {
-    return { run: null, unresolved: staleAutomationRule(cause) ? null : attempt, cause }
+    return { run: null, unresolved: automationError(cause, 409, "AUTOMATION_RULE_STALE") ? null : attempt, cause }
   }
 }
 

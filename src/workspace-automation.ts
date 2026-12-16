@@ -3,6 +3,8 @@ import type { AutomationScope } from "./conversation-state"
 import type { SlackAutomationDestination } from "./slack-automation-destination-contract"
 import type { TurnState } from "./turns"
 
+export const AUTOMATION_RUN_LOOKUP_PATH = "/automation/manual-lookup"
+
 export type AutomationDraft = Pick<DailyScheduleRule, "task" | "localTime" | "timeZone" | "missedRunPolicy"> & { cron?: string | null; scheduleEnabled?: boolean }
 
 export interface AutomationUpdate extends AutomationDraft {

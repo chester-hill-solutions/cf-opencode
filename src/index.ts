@@ -39,6 +39,7 @@ import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
 import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
+import { AUTOMATION_RUN_LOOKUP_PATH } from "./workspace-automation"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
 import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
@@ -120,6 +121,12 @@ function ticketIntakeConversation(env: Env): string {
  * this forwarded value against its canonical id name before routing or seeding.
  */
 const API_OR_MCP = new RegExp("^(?:/v1(?:/|$)|/api/|/mcp(?:/branches)?$)")
+
+function workspaceOperationPath(url: URL, suffix: string[]): string {
+  const path = suffix.join("/")
+  if (path === "workspace/automation/run" && url.searchParams.get("lookup") === "1") return AUTOMATION_RUN_LOOKUP_PATH
+  return "/" + path + (suffix[1] === "review" ? url.search : "")
+}
 
 function isManualAdmission(parts: string[]): boolean {
   return parts[1] === "conversations" && (parts[3] === "messages" ||
@@ -320,7 +327,7 @@ async function handleApi(
 
   if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
     // The DO applies operation-specific schemas and tighter payload limits.
-    const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
+    const response = await conversation.fetch(`https://conversation${workspaceOperationPath(url, suffix)}`, {
       method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI, isBrowserCheckForward(request.method, suffix, browser)), body: request.body,
     })
     if (suffix[1] === "automation" && request.method === "PUT" && response.ok) recordConversation()
