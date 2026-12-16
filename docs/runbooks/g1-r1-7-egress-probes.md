@@ -1,7 +1,9 @@
 # R1-7 deployed egress/credential probes — disposable staging fixture
 
-Status: **authored, not dispatched**. No real Cloudflare resource, credential,
-provider call, GitHub push or Slack workspace was used while authoring.
+Status: **authored, not dispatched by the delivery team**. No real Cloudflare
+resource, credential, provider call, GitHub push or Slack workspace was used
+while authoring. Subsequent EM staging runs are recorded on the review/PR
+receipts; G1 remains OPEN until receipts verify.
 
 ## Purpose
 
@@ -37,24 +39,37 @@ Worker is isolated, run-scoped (`g1q-...`), refuses official production
 account/worker names without shared-account approval, has a 30-minute alarm
 cleanup, a one-shot prepare/verify tombstone, and a guarded `--teardown`.
 
+The probe is serialized with `containerProbe.toString()` and executed inside the
+candidate image as `bun -e`. Wrangler/esbuild `keepNames` injects `__name(...)`
+calls into bundled functions, so `containerProbeScript()` defines the small
+`__name` helper before the serialized function. The script also catches probe
+exceptions and emits only a bounded `G1Q_PROBE_ERROR:<tag>` tag; raw stderr and
+output never cross into receipts.
+
 ## Files
 
 - `scripts/g1-qualification/egress-fixture-contract.ts` — shared receipts,
   synthetic staging vars (`r1_7StagingVars`), branch grants, markers.
+- `scripts/g1-qualification/egress-fixture-diagnostics.ts` — allowlisted fixture
+  error codes, safe reason classification and probe failure tags.
 - `scripts/g1-qualification/egress-fixture-probes.ts` — self-contained uid 1001
-  probe (provider/git/browser/self-approval/control token boundary).
+  probe (provider/git/browser/self-approval/control token boundary) and
+  `__name`-safe script wrapper.
 - `scripts/g1-qualification/egress-fixture-worker.ts` — fixture DO/Worker,
-  synthetic provider and Git upstreams, SSRF sink counter, cleanup.
+  synthetic provider and Git upstreams, SSRF sink counter, detailed safe
+  prepare/verify failures, cleanup.
 - `scripts/g1-qualification/egress-fixture-deploy.ts` — render/deploy/teardown
   CLI and `--print-staging-vars`.
 - `scripts/g1-qualification/deployed-egress.ts` — HTTP adapter implementing the
-  existing `EgressSeams` contract plus native-evidence extras.
+  existing `EgressSeams` contract plus native-evidence extras; maps fixture
+  failures to safe `code`/`reason`/`fixtureCode`/`stage`/`variant` details.
 - `scripts/g1-qualification/r1-7-deployed.ts` — deployed check recording with
-  path-specific observed claims and residuals.
+  path-specific observed claims, residuals and safe failure diagnostics.
 - `scripts/g1-qualification/r1-7.ts` — uses deployed checks when an injected
   deployed seam is present or `G1_EGRESS_FIXTURE_URL` is set; existing offline
   fake path is unchanged.
-- Offline tests: `deployed-egress.test.ts`, `egress-fixture-deploy.test.ts`.
+- Offline tests: `deployed-egress.test.ts`, `egress-fixture-deploy.test.ts`,
+  `egress-fixture-diagnostics.test.ts`.
 
 ## Offline verification
 
@@ -67,67 +82,67 @@ bun scripts/g1-qualification/preflight.ts --repo-only
 
 No network, `cf`, Cloudflare account or paid call is used by these tests.
 
-## Exact EM wiring for a disposable staging run (workflow changes flagged)
+## EM staging run / wiring verified from #653
 
 Shared `run.ts` and `runner.ts` were **not** edited. Current `run.ts` already
 works unchanged when the fixture URL is in the job environment because
 `runR17` lazily creates `DeployedEgress` from `G1_EGRESS_FIXTURE_URL` and
-`G1_EGRESS_FIXTURE_TOKEN` (fallback: `G1_OPERATOR_TOKEN`). The following shared
-wiring is needed before a real workflow dispatch:
+`G1_EGRESS_FIXTURE_TOKEN` (fallback: `G1_OPERATOR_TOKEN`).
 
-1. **Staging app fixture vars** — set the protected environment variable
-   `G1_WORKER_VARS_JSON` to the default staging vars merged with the output of:
+Wiring merged in #653 is present on `origin/main` and checked by offline tests:
 
-   ```sh
-   G1_STAGING_URL=https://<staging-worker>.<subdomain>.workers.dev \
-     bun scripts/g1-qualification/egress-fixture-deploy.ts --print-staging-vars
-   ```
+1. **Staging app fixture vars** — `scripts/g1-qualification/staging-config.ts`
+   automatically merges `r1_7StagingVars(origin)` into staging Worker vars when
+   `G1_SUITE_FILTER` is empty or contains `r1-7` (including when
+   `G1_WORKER_VARS_JSON` is supplied). This adds `GITHUB_REVIEW_WEBHOOK_KEY`,
+   `TICKET_INTAKE_WEBHOOK_KEY`, `TICKET_INTAKE_REPOSITORY`,
+   `WORKSPACE_PINNED_STARTS=true`, `BRANCH_MCP_GRANTS` (synthetic
+   valid/expired/foreign tokens) and `AGENT_TOOLS_ORIGIN`/
+   `AGENT_TOOLS_CONVERSATIONS`. No manual merge or new GitHub secret is needed;
+   keep the existing `MCP_ENABLED=1`, `TENANCY_MODE=strict`,
+   `CONTAINER_INSTANCE_PROFILE=custom-1cpu-2gib`, `APP_ORIGIN` and `EMAIL_FROM`.
 
-   This adds `GITHUB_REVIEW_WEBHOOK_KEY`, `TICKET_INTAKE_WEBHOOK_KEY`,
-   `TICKET_INTAKE_REPOSITORY`, `WORKSPACE_PINNED_STARTS=true`,
-   `BRANCH_MCP_GRANTS` (synthetic valid/expired/foreign tokens) and
-   `AGENT_TOOLS_ORIGIN`/`AGENT_TOOLS_CONVERSATIONS`. Without these, branch tests
-   return 404 and webhook tests fail closed; keep `MCP_ENABLED=1`,
-   `TENANCY_MODE=strict`, `CONTAINER_INSTANCE_PROFILE=custom-1cpu-2gib`,
-   `APP_ORIGIN` and `EMAIL_FROM` as today. No new GitHub secret is required.
+2. **Fixture deploy step** — `.github/workflows/g1-deployed-qualification.yml`
+   already runs `egress-fixture-deploy.ts --deploy` after the main staging deploy
+   (only when `teardown_only` is false and the suite filter is empty or includes
+   `r1-7`) and exports `G1_EGRESS_FIXTURE_URL` to `GITHUB_ENV`. The fixture deploy
+   reads the same `G1_RUN_ID`, `G1_STAGING_ACCOUNT_ID`, `G1_STAGING_URL`,
+   `G1_IMAGE_PROFILE`, `G1_CANDIDATE_COMMIT`, `G1_OPERATOR_TOKEN`,
+   shared-account approval and repo pins as staging deploy. It generates fresh
+   synthetic provider/git secrets internally, writes them only to a temporary
+   `0600` secrets file, and removes generated artifacts.
 
-2. **Deploy the run-scoped fixture after the main staging deploy** (only when
-   `r1-7` is selected and not `teardown_only`):
-
-   ```yaml
-   - name: Deploy disposable R1-7 egress fixture
-     if: ${{ !inputs.teardown_only && (inputs.suite_filter == '' || contains(inputs.suite_filter, 'r1-7')) }}
-     run: |
-       set -euo pipefail
-       OUT=$(bun scripts/g1-qualification/egress-fixture-deploy.ts --deploy)
-       echo "$OUT"
-       echo "G1_EGRESS_FIXTURE_URL=$(printf '%s' "$OUT" | jq -r .fixtureURL)" >> "$GITHUB_ENV"
-   ```
-
-   The fixture deploy reads the same `G1_RUN_ID`, `G1_STAGING_ACCOUNT_ID`,
-   `G1_STAGING_URL`, `G1_IMAGE_PROFILE`, `G1_CANDIDATE_COMMIT`,
-   `G1_OPERATOR_TOKEN`, shared-account approval and repo pins as staging deploy.
-   It generates fresh synthetic provider/git secrets internally, writes them
-   only to a temporary `0600` secrets file, and removes generated artifacts.
-
-3. **Run suites unchanged**: `bun scripts/g1-qualification/run.ts`. The R-1-7
+3. **Run suites unchanged**: `bun scripts/g1-qualification/run.ts`. The R1-7
    fixture environment is inherited from `G1_EGRESS_FIXTURE_URL`; the R1-7
-   receipt contains path-specific claims and residuals.
+   receipt contains path-specific claims, residuals and safe failure
+   diagnostics.
 
-4. **Teardown on all paths** inside the existing `if: ${{ always() }}` cleanup
-   step, before deleting local staging artifacts:
+4. **Fixture teardown** — the workflow's `if: ${{ always() }}`
+   `Cleanup disposable R1-7 egress fixture` step already runs
+   `egress-fixture-deploy.ts --teardown` before staging cleanup. It deletes the
+   exact run-scoped fixture Worker and container applications, verifies both are
+   absent, and removes generated config/secrets only when the generated marker is
+   present. The fixture DO also has a 30-minute alarm cleanup fallback.
+   Unconfirmed teardown is non-zero and must be quarantined and force-deleted
+   manually.
 
-   ```sh
-   bun scripts/g1-qualification/egress-fixture-deploy.ts --teardown
-   ```
+Exact EM staging dispatch:
 
-   It deletes the exact run-scoped fixture Worker and container applications,
-   verifies both are absent, and removes generated config/secrets only when the
-   generated marker is present. The fixture DO also has a 30-minute alarm
-   cleanup fallback. Unconfirmed teardown is non-zero and must be quarantined
-   and force-deleted manually.
+1. Keep the existing protected `g1-staging-qualification` variables/secrets from
+   `docs/runbooks/g1-staging-deployment.md`; update run-scoped names/approval ref
+   for the fresh run. No extra secret is required for R1-7.
+2. Dispatch `.github/workflows/g1-deployed-qualification.yml` on the approved
+   `main` commit with `confirm=run-disposable-g1-qualification` and
+   `suite_filter=r1-7` (or empty for all suites).
+3. Inspect the `r1-7-egress` receipt and confirm both main and fixture teardown
+   steps succeeded. If fixture prepare/verify fails, the receipt now carries
+   allowlisted fields `code`, `fixtureCode`, `stage`, `variant`, `reason`
+   (for example `stage: "verify"`, `variant: "base"`,
+   `fixtureCode: "fixture_verify_probe_exit_nonzero"`,
+   `reason: "verify_base_exit_2_runtime_helper_missing"`), never raw stderr,
+   fixture secrets or container output.
 
-Optional local dry run (no `cf`, no files):
+Optional local fixture dry run (no `cf`, no files):
 
 ```sh
 G1_RUN_ID=g1q-example-123456 \
@@ -139,9 +154,7 @@ G1_OPERATOR_TOKEN=<staging-operator-token> \
 bun scripts/g1-qualification/egress-fixture-deploy.ts --dry-run
 ```
 
-Then dispatch `.github/workflows/g1-deployed-qualification.yml` after adding the
-two steps above and the staging vars, with `confirm=run-disposable-g1-qualification`
-and `suite_filter=r1-7` first. Do not dispatch from this branch/slice.
+Do not dispatch live staging from a delivery-team branch/slice.
 
 ## Claims and explicit residuals
 
@@ -176,5 +189,6 @@ Explicit residuals:
   because the per-conversation control token is never exported; derivation and
   absence are observed in the candidate-image fixture;
 - self-approval (`OPENCODE_PASSWORD` readable + loopback OpenCode auth) is
-  observed and explicitly excluded; the check always reports `pass: false` and
-  G1 stays OPEN until external receipts are verified.
+  observed and explicitly excluded; the check always reports `pass: false`
+  (including when the probe itself fails) and G1 stays OPEN until external
+  receipts are verified.

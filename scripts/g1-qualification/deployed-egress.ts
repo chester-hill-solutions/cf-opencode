@@ -1,5 +1,6 @@
 import { HttpClient, type HttpResult } from "./http"
 import { DEFAULT_PRODUCTION_SURFACE } from "./preflight"
+import { safeFixtureErrorDetail } from "./egress-fixture-diagnostics"
 import {
   isRecord, type FixtureContainerProbe, type FixtureTrustedReceipt, type FixtureVariantReceipt,
 } from "./egress-fixture-contract"
@@ -8,13 +9,31 @@ import type {
   ProviderTrustedResidualProbe, SelfApprovalProbe,
 } from "./seams"
 
+export interface DeployedEgressErrorDetail {
+  reason?: string
+  fixtureCode?: string
+  stage?: string
+  variant?: string
+  status?: number
+}
+
 export class DeployedEgressError extends Error {
   readonly code: string
+  readonly reason: string
+  readonly fixtureCode: string
+  readonly stage: string
+  readonly variant: string
+  readonly status: number | null
 
-  constructor(code: string) {
+  constructor(code: string, detail: DeployedEgressErrorDetail = {}) {
     super(code)
     this.name = "DeployedEgressError"
     this.code = code
+    this.reason = detail.reason ?? "unspecified"
+    this.fixtureCode = detail.fixtureCode ?? "fixture_response_missing"
+    this.stage = detail.stage ?? "unknown"
+    this.variant = detail.variant ?? "unknown"
+    this.status = detail.status ?? null
   }
 }
 
@@ -72,10 +91,32 @@ export function readDeployedEgressConfig(env: Record<string, string | undefined>
   return { url: url.origin, token }
 }
 
-function receiptPayload<T>(result: HttpResult, expectedCode: string): T {
-  if (!result.ok || result.error) throw new DeployedEgressError(expectedCode)
+function transportReason(result: HttpResult): string {
+  if (result.error === "body_too_large") return "response_too_large"
+  if (result.error === "timeout") return "request_timeout"
+  if (result.error === "network") return "network_failed"
+  if (result.error === "edge_not_ready") return "edge_not_ready"
+  if (result.status === 0) return "request_failed"
+  return "http_" + result.status
+}
+
+function receiptPayload<T>(
+  result: HttpResult, expectedCode: string, stage: "prepare" | "verify", variant: "base" | "evented" | "trusted",
+): T {
+  const fixtureError = safeFixtureErrorDetail(result.json)
+  if (!result.ok || result.error || fixtureError) {
+    throw new DeployedEgressError(expectedCode, {
+      stage, variant, status: result.status,
+      reason: fixtureError?.reason ?? transportReason(result),
+      fixtureCode: fixtureError?.code ?? "fixture_response_missing",
+    })
+  }
   const receipt = isRecord(result.json) ? result.json.receipt : undefined
-  if (!isRecord(receipt)) throw new DeployedEgressError(expectedCode)
+  if (!isRecord(receipt)) {
+    throw new DeployedEgressError(expectedCode, {
+      stage, variant, status: result.status, reason: "receipt_invalid", fixtureCode: "fixture_response_invalid",
+    })
+  }
   return receipt as T
 }
 
@@ -120,13 +161,23 @@ export class DeployedEgress implements DeployedEgressSeams {
 
   private async lifecycle(variant: "base" | "evented" | "trusted"): Promise<FixtureVariantReceipt | FixtureTrustedReceipt> {
     const prepared = receiptPayload<FixtureVariantReceipt | FixtureTrustedReceipt>(
-      await this.call("/fixture/" + variant + "/prepare", "POST"), "egress_fixture_prepare_failed",
+      await this.call("/fixture/" + variant + "/prepare", "POST"),
+      "egress_fixture_prepare_failed", "prepare", variant,
     )
-    if (!bool(prepared.prepared)) throw new DeployedEgressError("egress_fixture_prepare_failed")
+    if (!bool(prepared.prepared)) {
+      throw new DeployedEgressError("egress_fixture_prepare_failed", {
+        stage: "prepare", variant, reason: "receipt_not_prepared", fixtureCode: "fixture_response_invalid",
+      })
+    }
     const verified = receiptPayload<FixtureVariantReceipt | FixtureTrustedReceipt>(
-      await this.call("/fixture/" + variant + "/verify", "POST"), "egress_fixture_verify_failed",
+      await this.call("/fixture/" + variant + "/verify", "POST"),
+      "egress_fixture_verify_failed", "verify", variant,
     )
-    if (!bool(verified.verified)) throw new DeployedEgressError("egress_fixture_verify_failed")
+    if (!bool(verified.verified)) {
+      throw new DeployedEgressError("egress_fixture_verify_failed", {
+        stage: "verify", variant, reason: "receipt_not_verified", fixtureCode: "fixture_response_invalid",
+      })
+    }
     return verified
   }
 

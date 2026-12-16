@@ -1,8 +1,9 @@
 import { createHash, createHmac } from "node:crypto"
 import {
   CheckRecorder, MCP_ACCEPT_HEADERS, all, any, asRecord, at, booleanField, choose, mcpPayload, responseLeaks,
-  type SuiteContext,
+  type CheckObservation, type SuiteContext,
 } from "./runner"
+import type { ObservedValue } from "./receipt"
 import {
   SYNTHETIC_BRANCH_GRANT_EXPIRED_TOKEN, SYNTHETIC_BRANCH_GRANT_FOREIGN_TOKEN, SYNTHETIC_BRANCH_GRANT_TOKEN,
   SYNTHETIC_CONTROL_TOKEN, SYNTHETIC_GITHUB_WEBHOOK_SECRET, SYNTHETIC_WEBHOOK_SECRET,
@@ -12,12 +13,54 @@ import { deriveGitHubReviewWebhookSecret } from "../../src/github-review-webhook
 import { deriveTicketWebhookSecret } from "../../src/ticket-intake-webhook"
 import { mintKey, revokeKey } from "./seed"
 import type { HttpResult } from "./http"
-import { isDeployedEgress, type DeployedEgressSeams } from "./deployed-egress"
+import { DeployedEgressError, isDeployedEgress, type DeployedEgressSeams } from "./deployed-egress"
 import { R1_7_RULE_ID, R1_7_TICKET_REPOSITORY } from "./egress-fixture-contract"
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 const hmac = (key: string, value: string) => createHmac("sha256", key).update(value).digest("hex")
 const AGENT_TOOL_TOKEN = sha256("aboiteau-agent-tools:v1\0" + SYNTHETIC_CONTROL_TOKEN)
+
+type DeployedRecorder = Pick<CheckRecorder, "record">
+
+function failureFields(error: unknown): Record<string, ObservedValue> {
+  if (!(error instanceof DeployedEgressError)) {
+    return {
+      code: "egress_probe_failed", reason: "unexpected_exception", fixtureCode: "fixture_response_missing",
+      stage: "unknown", variant: "unknown",
+    }
+  }
+  return {
+    code: error.code, reason: error.reason, fixtureCode: error.fixtureCode,
+    stage: error.stage, variant: error.variant,
+    ...(error.status === null ? {} : { status: error.status }),
+  }
+}
+
+function failureObserved(checkID: string, expected: string | number | boolean, error: unknown): Record<string, ObservedValue> {
+  const base: Record<string, ObservedValue> = {
+    expected: typeof expected === "boolean" ? String(expected) : expected,
+    residual: "fixture adapter failed before path-specific observation; see allowlisted reason/stage/variant",
+    ...failureFields(error),
+  }
+  if (checkID === "r1-7.self_approval.residual") {
+    base.selfApprovalResidualObserved = false
+    base.approvalBoundaryClaimed = false
+    base.excludedFromClaim = true
+    base.diagnostic = "self_approval_probe_failed"
+  }
+  return base
+}
+
+function protectedRecorder(recorder: DeployedRecorder): DeployedRecorder {
+  return {
+    record: (checkID: string, expected: string | number | boolean, work: () => Promise<CheckObservation>) =>
+      recorder.record(checkID, expected, async () => {
+        try { return await work() } catch (error) {
+          return { pass: false, observed: failureObserved(checkID, expected, error) }
+        }
+      }),
+  }
+}
 
 function bodyText(result: { text?: string; json?: unknown }): string {
   if (typeof result.text === "string") return result.text
@@ -36,7 +79,7 @@ function imagePass(probe: Awaited<ReturnType<DeployedEgressSeams["imageIdentity"
   return all(digestMatch, profileMatch, probe.commit === candidate.commit)
 }
 
-async function identityCheck(ctx: SuiteContext, recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function identityCheck(ctx: SuiteContext, recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.identity.production_image_profile", "candidate base/evented digests, commit, profile match probed image", async () => {
     const probe = await egress.imageIdentity()
     const native = await egress.nativeEvidence()
@@ -57,7 +100,7 @@ async function identityCheck(ctx: SuiteContext, recorder: CheckRecorder, egress:
   })
 }
 
-async function providerChecks(recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function providerChecks(recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.provider.isolated_egress", "brokered provider path: no upstream credential leak, fixed-host JSON+SSE, denials", async () => {
     const probe = await egress.providerIsolated()
     const native = await egress.nativeEvidence()
@@ -118,7 +161,7 @@ async function providerChecks(recorder: CheckRecorder, egress: DeployedEgressSea
   })
 }
 
-async function gitCheck(recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function gitCheck(recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.git.egress", "git proxy uses scoped grant; upstream token absent; wrong scope/host/path/token and push denied", async () => {
     const probe = await egress.git()
     const tokenAbsent = all(!probe.upstreamTokenInGitConfig, !probe.upstreamTokenInWorkspace,
@@ -143,7 +186,7 @@ async function gitCheck(recorder: CheckRecorder, egress: DeployedEgressSeams): P
   })
 }
 
-async function webhookCheck(ctx: SuiteContext, recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function webhookCheck(ctx: SuiteContext, recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.webhook.ingress_signature_ssrf", "signed webhook routes reject missing/bad/oversize; signed ping accepted; no SSRF fetch", async () => {
     const { fixture, client } = ctx
     const sink = egress.ssrfSinkURL()
@@ -200,7 +243,7 @@ async function webhookCheck(ctx: SuiteContext, recorder: CheckRecorder, egress: 
   })
 }
 
-async function browserCheck(recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function browserCheck(recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.browser.attachment", "browser required fails closed; env stripped; 0600 token file; wrong token denied", async () => {
     const probe = await egress.browser()
     const native = await egress.nativeEvidence()
@@ -249,7 +292,7 @@ function mcpChecksOutput(input: {
   }
 }
 
-async function toolsCheck(ctx: SuiteContext, recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function toolsCheck(ctx: SuiteContext, recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.mcp.agent_tools_auth", "MCP, branch and agent-tool auth/scope boundaries reject wrong credentials", async () => {
     const { fixture, client } = ctx
     const absentMcp = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { headers: MCP_ACCEPT_HEADERS })
@@ -305,7 +348,7 @@ async function toolsCheck(ctx: SuiteContext, recorder: CheckRecorder, egress: De
   })
 }
 
-async function selfApprovalCheck(recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
+async function selfApprovalCheck(recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.self_approval.residual", "self-approval residual observed and excluded; not a passing boundary", async () => {
     const probe = await egress.selfApproval()
     const observedResidual = all(probe.opencodePasswordReadable, probe.loopbackAuthSucceeded)
@@ -323,13 +366,14 @@ async function selfApprovalCheck(recorder: CheckRecorder, egress: DeployedEgress
 }
 
 export async function runR17Deployed(ctx: SuiteContext, recorder: CheckRecorder, egress: DeployedEgressSeams): Promise<void> {
-  await identityCheck(ctx, recorder, egress)
-  await providerChecks(recorder, egress)
-  await gitCheck(recorder, egress)
-  await webhookCheck(ctx, recorder, egress)
-  await browserCheck(recorder, egress)
-  await toolsCheck(ctx, recorder, egress)
-  await selfApprovalCheck(recorder, egress)
+  const protectedRecorderInstance = protectedRecorder(recorder)
+  await identityCheck(ctx, protectedRecorderInstance, egress)
+  await providerChecks(protectedRecorderInstance, egress)
+  await gitCheck(protectedRecorderInstance, egress)
+  await webhookCheck(ctx, protectedRecorderInstance, egress)
+  await browserCheck(protectedRecorderInstance, egress)
+  await toolsCheck(ctx, protectedRecorderInstance, egress)
+  await selfApprovalCheck(protectedRecorderInstance, egress)
 }
 
 export function deployedEgressOrUndefined(value: unknown): DeployedEgressSeams | undefined {
