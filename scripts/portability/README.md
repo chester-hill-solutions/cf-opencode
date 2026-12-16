@@ -36,9 +36,38 @@ declarations and literal dynamic imports. They reject unresolved `#` and
 Worker symbols heuristically. Worker roots include both hybrid workers.
 Only the storage worker's two staged Stow assets are handled separately
 by digest checks and bundle resolution.
-The legacy admission adapter still reaches Worker types, so that lane covers
-runtime edges only. Dependency internals, deployment and power-loss durability
-remain separate checks. See [the storage probe](../../bench/hybrid/standalone/pglite/README.md).
+Dependency internals, deployment and power-loss durability remain separate
+checks. See [the storage probe](../../bench/hybrid/standalone/pglite/README.md).
+
+### Execution and interface inventory (#480)
+
+All six entries must bundle. The table distinguishes what runs after install
+from what still requires a host.
+
+| Matrix root | Execution in this gate | Direct package licenses (MIT unless listed) |
+| --- | --- | --- |
+| `.` | Bundle only; requires Worker bindings | Apache-2.0: MCP server, Drizzle |
+| `runtime/opencode` | Bundle only; requires isolated executor | All MIT |
+| `bench/hybrid/harness` | Bundle only; requires workerd and harness bindings | Apache-2.0: MCP server |
+| `bench/hybrid/storage` | Bundle only; requires workerd and staged Stow assets | Apache-2.0: Stow S3 |
+| `bench/hybrid/standalone/pglite` | Bundle only; filesystem probe requires a trusted host | Apache-2.0: PGlite |
+| `scripts/portability/vector` | Fresh Bun process, local WASM/data, extension creation and zero-distance query | Apache-2.0: PGlite, pgvector wrapper, Drizzle |
+
+The vector process disables implicit installs; only the separate Linux SQLite
+write/reopen test enforces socket denial. Neither assigns storage authority
+([#456](https://github.com/chester-hill-solutions/cf-opencode/issues/456)).
+
+- **Adapter only:** keep Worker lifecycle, telemetry and D1 behind Worker
+  entry points. The mixed `scripts/standalone-session-admission.ts` scan
+  permits only the listed erased source/target pairs and ambient names.
+  Runtime edges must pass independently. The unrestricted source walk
+  includes type imports and generated declarations and still reaches
+  `src/env.ts`. Its findings are diagnostic; public types remain unqualified
+  until [#462](https://github.com/chester-hill-solutions/cf-opencode/issues/462).
+- **No package change:** co-resolve Drizzle, PGlite and pgvector in the
+  trusted fixture. Keep the existing executor, Stow and vendored contracts.
+- **Reusable upstream changes:** none proposed. Require a failing minimal
+  consumer before requesting one.
 
 ## Handling a failure
 
@@ -114,6 +143,7 @@ Its assets receive inspection only in the network-denied storage check.
 
 | Component | Evidence and remaining obligation |
 | --- | --- |
+| Stow 0.4.4 | The installed S3 package declares Apache-2.0 but has no root LICENSE or NOTICE. Supply the license and check upstream notices. Preserve the Go Authors' [BSD-style license](https://go.dev/LICENSE) for `wasm_exec.js`. Inventory linked Go modules and notices for `stow-runtime.wasm` and both Linux sidecars before shipping. Dockerfile SHA-512 comparisons verify pins, not binary contents or rights. |
 | Storage executable and guard | Three first-party Bun inputs and the guard's C source use the repository [MIT license](../../LICENSE). Preserve copyright and license. The executable permits only the reviewed Bun SQLite and Node built-ins as external imports. |
 | Native runtime | Bun is embedded. Retain [Bun's license and third-party notices](https://github.com/oven-sh/bun/blob/main/LICENSE.md), including applicable WebKit obligations. SQLite is [public domain](https://sqlite.org/copyright.html). ELF inspection on x64 found the host glibc loader, libc, libpthread, libdl and libm. These are supplied by the OS. Review glibc LGPL terms before packaging any of them. |
 | PGlite and Drizzle | The two portable lockfiles contain only PGlite 0.6.3, pgvector wrapper 0.1.3 and Drizzle 0.45.4. All declare Apache-2.0. The PGlite packages include LICENSE, Drizzle lacked it at the package root, and none shipped a root NOTICE. Supply the Apache text and verify upstream notices. An added transitive package fails inventory review. |

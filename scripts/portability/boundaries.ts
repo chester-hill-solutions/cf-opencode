@@ -16,8 +16,7 @@ const entries = {
     "runtime/opencode/agent-capabilities/server.ts", "runtime/opencode/harness-feedback/server.ts",
     "runtime/opencode/repository-inspection/server.ts", "runtime/opencode/crab-browser/server.ts",
   ],
-  // Admission still references Worker types through shared request contracts.
-  // Check its executable dependencies without qualifying it as a portable type surface.
+  // Mixed adapter until #462 separates the shared Worker contracts.
   admission: ["scripts/standalone-session-admission.ts"],
 }
 type Profile = keyof typeof entries
@@ -25,8 +24,27 @@ const guidance = {
   worker: "Worker adapter must keep standalone storage in the trusted controller",
   portable: "Portable controller must move Worker bindings behind the Worker adapter",
   guest: "Isolated executor must use a scoped broker instead of host services",
-  admission: "Admission adapter must inject Worker services through a portable runtime port",
+  admission: "Admission adapter must inject Worker services through a portable runtime port; Worker types stay pinned to the existing files",
 }
+
+// Only erased edges in the existing admission entry get this exception.
+// Never skip a value import, even between the same pair of files.
+const conversation = "src/conversation/"
+const mixedTypes = new Map([
+  ["admissions", "automations.ts"],
+  ["message-pipeline", "sessions.ts"],
+  ["session-recheck", "jobs.ts"],
+  ["turn-retry", "jobs.ts"],
+  ["turn-execution", "checkpoints.ts", "control-plane.ts", "workspace-access.ts"],
+  ["workspace-check-dispatcher", "checkpoints.ts", "DurableObjectStorage", "R2Bucket"],
+  ["workspace-checks", "checkpoints.ts", "DurableObjectStorage", "R2Bucket", "R2Object"],
+  ["workspace-github-ci", "DurableObjectStorage"],
+  ["workspace-offline-setup-report-store", "DurableObjectStorage"],
+  ["workspace-project-setup-report-store", "DurableObjectStorage"],
+].map(([file, ...types]) => [
+  conversation + file + ".ts",
+  new Set(types.map(type => type.endsWith(".ts") ? conversation + type : "Worker global " + type)),
+] as const))
 
 const workerOnly = /^(?:Worker global |cloudflare:|@cloudflare\/|agents(?:\/|$)|@chester-hill-solutions\/auth-d1(?:\/|$))/
 const controllerOnly = /(?:^|\/)(?:@electric-sql\/pglite[^/]*|pglite|nodefs|(?:bun|node):sqlite|standalone|private-services?|host-credentials?)(?:[-/.]|$)/i
@@ -70,23 +88,32 @@ function dependency(target: string | undefined, profile: Profile, specifier: str
   return {}
 }
 
+function checkoutRoot(root: string) {
+  return existsSync(root) ? realpathSync(root) : resolve(root)
+}
+
 function checkoutFile(root: string, path: string) {
   return existsSync(path) && inside(relative(root, realpathSync(path)))
 }
 
-// Only these two package assets are staged by the storage probe and digest-checked separately.
-function skipEdge(profile: Profile, file: string, edge: { typeOnly: boolean; specifier: string }) {
-  if (profile === "admission" && edge.typeOnly) return true
-  return profile === "worker" && file === "bench/hybrid/storage/worker.js" &&
-    ["./assets/wasm_exec.js", "./assets/stow-runtime.wasm"].includes(edge.specifier)
+function exceptions(profile: Profile, files: string[], runtimeOnly: boolean) {
+  const mixed = profile === "admission" && files.length === 1 && files[0] === entries.admission[0]
+  return (file: string, edge: { typeOnly: boolean; specifier: string }, target: string | undefined) => {
+    if (edge.typeOnly && runtimeOnly) return true
+    if (edge.typeOnly && mixed && target) return mixedTypes.get(file)?.has(target)
+    // The storage probe stages these two digest-checked assets separately.
+    return profile === "worker" && file === "bench/hybrid/storage/worker.js" &&
+      ["./assets/wasm_exec.js", "./assets/stow-runtime.wasm"].includes(edge.specifier)
+  }
 }
 
-export function scan(root: string, profile: Profile, files = entries[profile]) {
+export function scan(root: string, profile: Profile, files = entries[profile], runtimeOnly = false) {
+  const skipEdge = exceptions(profile, files, runtimeOnly)
   // Compare against the real root so checkouts under symlinks such as macOS /tmp
   // still resolve their own files as contained.
-  const base = existsSync(root) ? realpathSync(root) : resolve(root)
+  const base = checkoutRoot(root)
   const errors: string[] = files.length ? [] : [profile + " has no configured source roots"]
-  const visited = new Set<string>()
+  let count = 0
   const pending = new Set(files)
   for (const file of pending) {
     const absolute = resolve(base, file)
@@ -94,25 +121,38 @@ export function scan(root: string, profile: Profile, files = entries[profile]) {
       errors.push(profile + " missing or outside checkout: " + file)
       continue
     }
-    visited.add(file)
+    count++
     for (const edge of sourceEdges(absolute)) {
-      if (skipEdge(profile, file, edge)) continue
       const target = resolveEdge(base, file, edge.specifier)
+      if (skipEdge(file, edge, target)) continue
       const location = profile + " " + file + ":" + edge.line + " -> " + safeSpecifier(edge.specifier)
       const next = dependency(target, profile, edge.specifier)
       if (next.error) errors.push(location + " — " + next.error)
       if (next.file) pending.add(next.file)
     }
   }
-  return { errors, count: visited.size }
+  return { errors, count }
+}
+
+// Re-run without the mixed adapter exceptions to report the full source
+// closure, including declarations. This is not a public API certification.
+export function declarationSurface(root: string) {
+  return scan(root, "portable", entries.admission)
 }
 
 if (import.meta.main) {
   for (const profile of Object.keys(entries) as Profile[]) {
     const { errors, count } = scan(process.cwd(), profile)
-    console.log(profile + (profile === "admission" ? " (runtime only, Worker types remain)" : "") +
+    console.log(profile + (profile === "admission" ? " (mixed adapter, bounded exceptions)" : "") +
       ": " + count + " files, " + errors.length + " violations")
     for (const message of errors) console.error(message)
     if (errors.length) process.exitCode = 1
   }
+  const runtime = scan(process.cwd(), "admission", entries.admission, true)
+  if (runtime.errors.length) process.exitCode = 1
+  console.log("admission runtime: " + runtime.count + " files, " + runtime.errors.length + " violations")
+  const surface = declarationSurface(process.cwd())
+  console.log("admission including declarations (unqualified, #462): " + surface.count +
+    " files, " + surface.errors.length + " portable violations" +
+    (surface.errors.some(error => error.includes(" src/env.ts:")) ? ", including src/env.ts" : ""))
 }
