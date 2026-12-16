@@ -10,6 +10,8 @@ import {
 import { PROVIDER_EGRESS_QUALIFICATION_PROFILE } from "../provider-egress-qualification/fixture-identity"
 import { mintKey, revokeKey } from "./seed"
 import type { HttpResult } from "./http"
+import { createDeployedEgressFromEnv, type DeployedEgressSeams } from "./deployed-egress"
+import { deployedEgressOrUndefined, runR17Deployed } from "./r1-7-deployed"
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 const hmac = (key: string, value: string) => createHmac("sha256", key).update(value).digest("hex")
@@ -326,26 +328,54 @@ async function selfApprovalCheck(ctx: SuiteContext, recorder: CheckRecorder): Pr
   })
 }
 
+const DEPLOYED_LIMITATIONS = [
+  "R1-7 deployed evidence runs against a separate disposable staging fixture pinned to the candidate base/evented digests and custom-1cpu-2gib profile; it is not a production deployment.",
+  "It reuses the provider-egress qualification result/scan rules with synthetic provider/git upstreams, synthetic staged webhook keys and synthetic branch grants; no real Slack, GitHub or provider credential is used.",
+  "The staging app's positive agent publish-tool call is not invoked because its per-conversation control token is never exported; fixture observes control-token absence and scoped token derivation.",
+  "Self-approval residual is recorded as observed and explicitly excluded; this suite makes no secure approval-boundary claim.",
+]
+const DEPLOYED_RESIDUALS = [
+  "Trusted provider placement with enableInternet=true remains a documented residual and is not an R1-7 isolated pass.",
+  "Chromium runs outside the workspace interceptor and is excluded from restricted-egress claims.",
+  "Signed webhook pings verify signature rejection/acceptance and no outbound fetch; automation receipt replay dedupe needs a seeded rule for a live receipt.",
+  "No general outbound MCP server, real Slack/GitHub connector, real Git repository push or full external browser UX is qualified.",
+  "Self-approval residual is a non-passing G1 blocker; deployed evidence must reproduce it on the production image and G1 stays OPEN.",
+]
+const OFFLINE_LIMITATIONS = [
+  "R1-7 broader suite covers production image/profile identity, isolated vs trusted provider placement, git egress, webhook ingress signatures/SSRF, browser attachment boundaries, MCP/agent-tool auth and the self-approval residual.",
+  "It reuses scripts/provider-egress-qualification fixture/result/scan rules instead of duplicating the R1-7a allowlist/probe contract.",
+  "No real credentials, provider calls, GitHub pushes, Slack workspaces or external connections are used; synthetic loopback fixtures only.",
+  "Self-approval residual is recorded as observed and explicitly excluded; this suite makes no secure approval-boundary claim.",
+]
+const OFFLINE_RESIDUALS = [
+  "R1-7a frozen image evidence does not cover production wrangler.jsonc base/evented digests beyond this candidate identity check.",
+  "Trusted provider placement with enableInternet=true remains a documented residual and is not an R1-7 isolated pass.",
+  "Chromium runs outside the workspace interceptor and is excluded from restricted-egress claims.",
+  "No general outbound MCP server, real Slack/GitHub connector or real browser UX is qualified offline.",
+  "Self-approval residual is a non-passing G1 blocker; deployed evidence must reproduce it on the production image.",
+]
+
+async function runDeployed(ctx: SuiteContext, egress: DeployedEgressSeams): Promise<SuiteOutput> {
+  const recorder = new CheckRecorder("r1-7-egress")
+  await runR17Deployed(ctx, recorder, egress)
+  return recorder.output(DEPLOYED_LIMITATIONS, DEPLOYED_RESIDUALS)
+}
+
 export async function runR17(ctx: SuiteContext): Promise<SuiteOutput> {
+  const injected = deployedEgressOrUndefined(ctx.egress)
+  if (injected) return runDeployed(ctx, injected)
+  if (!ctx.egress) {
+    const owned = createDeployedEgressFromEnv()
+    if (owned) {
+      try { return await runDeployed(ctx, owned) }
+      finally { await owned.dispose() }
+    }
+  }
   const recorder = new CheckRecorder("r1-7-egress")
   await identityAndProviderChecks(ctx, recorder)
   await webhookChecks(ctx, recorder)
   await browserCheck(ctx, recorder)
   await toolsCheck(ctx, recorder)
   await selfApprovalCheck(ctx, recorder)
-  return recorder.output(
-    [
-      "R1-7 broader suite covers production image/profile identity, isolated vs trusted provider placement, git egress, webhook ingress signatures/SSRF, browser attachment boundaries, MCP/agent-tool auth and the self-approval residual.",
-      "It reuses scripts/provider-egress-qualification fixture/result/scan rules instead of duplicating the R1-7a allowlist/probe contract.",
-      "No real credentials, provider calls, GitHub pushes, Slack workspaces or external connections are used; synthetic loopback fixtures only.",
-      "Self-approval residual is recorded as observed and explicitly excluded; this suite makes no secure approval-boundary claim.",
-    ],
-    [
-      "R1-7a frozen image evidence does not cover production wrangler.jsonc base/evented digests beyond this candidate identity check.",
-      "Trusted provider placement with enableInternet=true remains a documented residual and is not an R1-7 isolated pass.",
-      "Chromium runs outside the workspace interceptor and is excluded from restricted-egress claims.",
-      "No general outbound MCP server, real Slack/GitHub connector or real browser UX is qualified offline.",
-      "Self-approval residual is a non-passing G1 blocker; deployed evidence must reproduce it on the production image.",
-    ],
-  )
+  return recorder.output(OFFLINE_LIMITATIONS, OFFLINE_RESIDUALS)
 }
