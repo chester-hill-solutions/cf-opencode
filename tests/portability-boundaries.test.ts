@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import ts from "typescript"
-import { scan } from "../scripts/portability/boundaries"
+import { declarationSurface, scan } from "../scripts/portability/boundaries"
 
 const roots: string[] = []
 afterEach(() => {
@@ -47,7 +47,7 @@ test("generated declarations, type imports, ambient names and triple-slash refer
   for (const name of ["@cloudflare/workers-types", "D1Database", "agents/lifecycle", "auth-d1/schema"]) {
     expect(errors.some(error => error.includes("api.generated.d.ts") && error.includes(name))).toBe(true)
   }
-  expect(scan(root, "admission", ["main.ts"]).errors).toEqual([])
+  expect(scan(root, "admission", ["main.ts"]).errors).toHaveLength(errors.length)
 })
 
 test("declaration emit cannot silently expose a Worker binding", () => {
@@ -81,13 +81,16 @@ test("guest code cannot reach a trusted credential module via a re-export", () =
   expect(scan(root, "worker", ["app/main.ts"]).errors).toEqual([])
 })
 
-test("private services stay outside both deployed Worker and guest graphs", () => {
+test("private services and host credentials stay outside Worker and guest graphs", () => {
   const root = fixture({
-    "main.ts": "export * from './private-services/internal'",
+    "main.ts": "export * from './private-services/internal'\nimport './host-credentials'",
     "private-services/internal.ts": "export const name = 'fixture'",
+    "host-credentials.ts": "export const name = 'fixture'",
   })
   for (const profile of ["guest", "worker"] as const) {
-    expect(scan(root, profile, ["main.ts"]).errors[0]).toContain("private-services/internal")
+    const { errors } = scan(root, profile, ["main.ts"])
+    expect(errors[0]).toContain("private-services/internal")
+    expect(errors[1]).toContain("host-credentials")
   }
 })
 
@@ -115,6 +118,45 @@ test("empty coverage, unresolvable files and computed loaders fail closed", () =
   expect(scan(root, "portable", []).errors).toHaveLength(1)
   expect(scan(root, "portable", ["missing.ts"]).errors).toHaveLength(1)
   expect(scan(root, "portable", ["entry.ts"]).errors).toHaveLength(4)
+})
+
+test("admission type exception is pinned to the existing Worker-typed files", () => {
+  const pinned = "src/conversation/workspace-checks.ts"
+  const entry = "scripts/standalone-session-admission.ts"
+  const allowed = fixture({
+    [entry]: "import '../src/conversation/workspace-checks'",
+    [pinned]: "export type Check = { db: DurableObjectStorage }",
+  })
+  expect(scan(allowed, "admission").errors).toEqual([])
+  expect(scan(allowed, "admission", [pinned]).errors[0]).toContain("DurableObjectStorage")
+  expect(scan(allowed, "portable", [entry]).errors[0]).toContain("DurableObjectStorage")
+
+  const added = fixture({
+    [entry]: "import type { Store } from '../src/new-store'\nimport type { Agent } from 'agents/lifecycle'\nimport type { Worker } from 'cloudflare:workers'",
+    "src/new-store.ts": "export type Store = { db: DurableObjectStorage }\nexport const name = 'fixture'",
+  })
+  const errors = scan(added, "admission").errors
+  expect(errors).toHaveLength(3)
+  expect(errors.some(error => error.includes("new-store.ts") && error.includes("Worker global DurableObjectStorage"))).toBe(true)
+  expect(errors.some(error => error.includes("agents/lifecycle"))).toBe(true)
+  expect(errors.some(error => error.includes("cloudflare:workers"))).toBe(true)
+})
+
+test("an allowed erased edge never exempts a runtime import or another Worker global", () => {
+  const entry = "scripts/standalone-session-admission.ts"
+  const source = "src/conversation/workspace-checks.ts"
+  const root = fixture({
+    [entry]: "import '../src/conversation/workspace-checks'",
+    [source]: "export type { Check } from './checkpoints'",
+    "src/conversation/checkpoints.ts": "import 'cloudflare:workers'",
+  })
+  expect(scan(root, "admission").errors).toEqual([])
+  expect(declarationSurface(root).errors[0]).toContain("cloudflare:workers")
+  writeFileSync(join(root, source), "import './checkpoints'\nexport type Added = D1Database")
+  const errors = scan(root, "admission").errors
+  expect(errors).toHaveLength(2)
+  expect(errors.join(" ")).toContain("cloudflare:workers")
+  expect(errors.join(" ")).toContain("D1Database")
 })
 
 test("only the storage Worker can reference the two verified staged assets", () => {
