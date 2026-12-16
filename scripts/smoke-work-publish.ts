@@ -5,7 +5,7 @@ import { chromium, type Browser, type Download, type Page, type Route } from "pl
 import { agentKeyPrefix, conversationKey } from "../src/tenancy"
 import { workspaceOfflineSetupEvidence } from "../src/workspace-offline-setup-report"
 import { workspacePatchFilename, workspacePatchHeader } from "../src/workspace-patch"
-import type { PublicationReceipt } from "../src/workspace-publication-contract"
+import type { DraftRejectionStatus, PublicationReceipt } from "../src/workspace-publication-contract"
 import { formatWorkspaceReviewSummary } from "../src/workspace-review-summary"
 import type { WorkspaceReview, WorkspaceReviewCheck } from "../src/workspace-review"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../src/workspace-repository"
@@ -45,7 +45,8 @@ function receipt(requestID: string): PublicationReceipt {
 }
 
 function fixture() {
-  const publications: Array<Partial<PublicationAttempt>> = []
+  type PublicationInput = Partial<PublicationAttempt> & { resolveDraftRejection?: true }
+  const publications: PublicationInput[] = []
   const bindings: WorkspaceRepositorySelection[] = []
   const workRequests: string[] = []
   const chosen = new Map<string, WorkspaceRepositoryBinding>()
@@ -53,14 +54,21 @@ function fixture() {
   const status = {
     blocked: undefined as string | undefined,
     selection: selection as WorkspaceRevisionSelection | null,
-    pending: null as PublicationAttempt | null,
+    pending: null as (PublicationAttempt & { draftRejection?: DraftRejectionStatus }) | null,
     publication: null as PublicationReceipt | null,
   }
 
   function publish(route: Route) {
     if (route.request().method() === "GET") return route.fulfill({ json: status })
-    const input = route.request().postDataJSON() as PublicationAttempt
+    const input = route.request().postDataJSON() as PublicationAttempt & PublicationInput
     publications.push(input)
+    if (input.resolveDraftRejection === true) {
+      assert.equal(status.pending?.requestID, input.requestID)
+      assert.equal(status.pending?.draftRejection, 403)
+      status.pending = null
+      status.selection = { ...selection, remoteHead: selection.commit }
+      return route.fulfill({ json: { requestID: input.requestID, draftRejectionResolved: true } })
+    }
     if (losesCompletedReceipt) {
       status.publication = receipt(input.requestID)
       status.selection = { ...selection, remoteHead: selection.commit }
@@ -270,6 +278,32 @@ async function staleAndRefRecreation(page: Page, set: Fixture) {
   await button(page, "Refresh review").click()
   await button(page, "Publish draft pull request").waitFor()
   assert.equal(set.publications.length, 0)
+}
+
+async function resolvesRejectedDraft(page: Page, set: Fixture) {
+  const requestID = crypto.randomUUID()
+  set.status.pending = { requestID, revision: selection, draftRejection: 403 }
+  set.status.selection = null
+
+  await openReview(page)
+  await page.getByText(/refused the draft pull request/).waitFor()
+  const end = button(page, "End failed publication attempt")
+  assert(await end.isEnabled())
+  assert(await button(page, "Retry publication").isHidden())
+  assert(await button(page, "Publish draft pull request").isHidden())
+  assert.equal(set.publications.length, 0)
+  if (process.env.WORK_REVIEW_SCREENSHOTS) await page.locator(".work-publication").screenshot({
+    path: resolve(process.env.WORK_REVIEW_SCREENSHOTS, "rejected-draft-" + page.viewportSize()?.width + ".png"),
+  })
+  await end.press("Enter")
+  await page.getByText(/The pushed branch remains on GitHub/).waitFor()
+  assert.deepEqual(set.publications, [{ requestID, resolveDraftRejection: true }])
+  assert(await button(page, "Publish draft pull request").isHidden())
+
+  await button(page, "Refresh review").click()
+  await button(page, "Publish draft pull request").waitFor()
+  assert.equal(set.publications.length, 1)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
 }
 
 async function readDownload(page: Page, label: string, filename: string) {
@@ -615,6 +649,8 @@ try {
   await scenario(browser, recoverPublication)
   await scenario(browser, readLostCompletion)
   await scenario(browser, staleAndRefRecreation)
+  await scenario(browser, resolvesRejectedDraft, 320)
+  await scenario(browser, resolvesRejectedDraft, 1240)
   await scenario(browser, downloadsExactReviewHandoff)
   await scenario(browser, downloadsExactReviewHandoff, 1240)
   await scenario(browser, cancelsObsoleteReviewDownloads)

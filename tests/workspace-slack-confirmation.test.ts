@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation } from "../src/conversation/workspace-publish"
-import { baseCommit, binding, expectCode, fixture, headCommit, moved, otherID, pull, requestID, resetPublicationFetch, revision, tree } from "./workspace-publication-fixture"
+import { baseCommit, binding, expectCode, fixture, headCommit, moved, otherID, publish, pull, requestID, resetPublicationFetch, revision, tree } from "./workspace-publication-fixture"
 
 afterEach(resetPublicationFetch)
 
@@ -90,6 +90,22 @@ describe("Slack publication confirmation", () => {
     expect((await prepareWorkspacePublishConfirmation(deps, requestID, scope, revision)).status).toBe(200)
     await expectCode(await confirmWorkspacePublish(deps, otherID, scope), 409, "WORKSPACE_CONFIRMATION_EXPIRED")
     expect(f.controlBodies).toHaveLength(0)
+  })
+
+  test("the signed confirmation replays the rejection resolved through Work", async () => {
+    const f = fixture()
+    f.github({ rejectDraft: 403, expectedTitle: "Aboiteau: aboiteau/task" })
+    const scope = { actor: "U1", team: "T1", channel: "C1", thread: "ts1" }
+    const deps = f.deps({ reviewHead: async () => ({ commit: headCommit, tree }) })
+    expect((await prepareWorkspacePublishConfirmation(deps, requestID, scope, revision)).status).toBe(200)
+    await expectCode(await confirmWorkspacePublish(deps, requestID, scope), 409, "WORKSPACE_DRAFT_CREATION_REJECTED")
+    const resolved = await publish(deps, { requestID, resolveDraftRejection: true })
+    expect(resolved.status).toBe(200)
+    const actions = [...f.actions]
+    expect(await (await confirmWorkspacePublish(deps, requestID, scope)).json()).toEqual(await resolved.json())
+    expect(f.actions).toEqual(actions)
+    expect(f.controlBodies).toHaveLength(1)
+    expect(actions.filter(action => action === "create draft")).toHaveLength(1)
   })
 
   test("a moved checkout refused by runtime is durably stale before any push", async () => {

@@ -426,6 +426,23 @@ describe("reviewed workspace publish route", () => {
     expect(await readPublication(f.deps().storage)).toBeNull()
   })
 
+  test("returns draft field limits without effects and preserves valid draft text", async () => {
+    const f = fixture()
+    const title = "t".repeat(200)
+    const body = " " + "b".repeat(3998) + " "
+    f.github({ expectedTitle: title, expectedBody: body })
+    const tooLong = await publish(f.deps(), { ...input, title, body: body + "b" })
+    expect(tooLong.status).toBe(400)
+    expect(await tooLong.json()).toEqual({ code: "INVALID_PUBLICATION", error: "body must be 1–4000 characters." })
+    const longTitle = await publish(f.deps(), { ...input, title: title + "t", body })
+    expect(longTitle.status).toBe(400)
+    expect(await longTitle.json()).toEqual({ code: "INVALID_PUBLICATION", error: "title must be 1–200 characters." })
+    expect(f.actions).toEqual([])
+    expect(f.store.size).toBe(0)
+    expect((await publish(f.deps(), { ...input, title, body })).status).toBe(200)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+  })
+
   test("rejects malformed input without touching the workspace", async () => {
     const f = fixture()
     f.github()

@@ -33,8 +33,8 @@ export function resetPublicationFetch(): void { globalThis.fetch = originalFetch
 export function fixture() {
   const store = new Map<string, unknown>()
   const actions: string[] = []
-  const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean; comments: { id: number; body: string }[]; nextCommentID: number } =
-    { head: null, offline: false, comments: [], nextCommentID: 40 }
+  const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean; history: Record<string, unknown>[]; comments: { id: number; body: string }[]; nextCommentID: number } =
+    { head: null, offline: false, history: [], comments: [], nextCommentID: 40 }
   function renderComment(comment: { id: number; body: string }) {
     return { id: comment.id, html_url: `${repository}/issues/5#issuecomment-${comment.id}`, body: comment.body }
   }
@@ -98,17 +98,24 @@ export function fixture() {
     return patch?.[1] && request.method === "PATCH" ? patchEvidence(request, patch[1], options) : undefined
   }
 
-  type LookupOptions = { failDraftLookup?: boolean; disconnectAfterMatch?: boolean }
+  type LookupOptions = { failDraftLookup?: boolean; disconnectAfterMatch?: boolean; moveDuringDraftHistory?: boolean }
 
   function findDraft(url: URL, options: LookupOptions) {
     actions.push("find draft")
     if (options.failDraftLookup) return new Response(null, { status: 503 })
     if (options.disconnectAfterMatch && remote.pull) remote.offline = true
     expect(url.searchParams.get("head")).toBe(`${owner}:${binding.workingBranch}`)
-    return Response.json(remote.pull ? [remote.pull] : [])
+    const known = remote.pull ? [remote.pull] : []
+    if (url.searchParams.get("state") !== "all") return Response.json(known)
+    if (options.moveDuringDraftHistory) remote.head = moved
+    return Response.json([...known, ...remote.history])
   }
 
-  function github(options: LookupOptions & { loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
+  function github(options: LookupOptions & { rejectDraft?: 403 | 422; expectedTitle?: string; expectedBody?: string; loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
+    const expectedMetadata = {
+      title: options.expectedTitle ?? input.title,
+      ...(options.expectedBody === undefined ? {} : { body: options.expectedBody }),
+    }
     globalThis.fetch = Object.assign(async (target: Request | string | URL, init?: RequestInit) => {
       const request = target instanceof Request ? target : new Request(String(target), init)
       const url = new URL(request.url)
@@ -122,8 +129,9 @@ export function fixture() {
       expect(url.pathname).toBe(`/repos/${owner}/callcaster/pulls`)
       if (request.method === "GET") return findDraft(url, options)
       actions.push("create draft")
-      expect(await request.json()).toMatchObject({ title: input.title, head: binding.workingBranch, base: binding.baseBranch, draft: true })
+      expect(await request.json()).toMatchObject({ ...expectedMetadata, head: binding.workingBranch, base: binding.baseBranch, draft: true })
       if (!remote.head) throw new Error("Draft creation requires a pushed branch")
+      if (options.rejectDraft) return Response.json({ message: "synthetic provider diagnostic" }, { status: options.rejectDraft })
       remote.pull = pull(remote.head)
       if (options.loseDraftResponse) {
         remote.offline = true
@@ -139,7 +147,7 @@ export function fixture() {
 export function pull(commit: string, base = binding.baseBranch) {
   const repo = { full_name: `${owner}/callcaster` }
   return {
-    number: 5, html_url: `${repository}/pull/5`, draft: true,
+    number: 5, html_url: `${repository}/pull/5`, draft: true, state: "open",
     head: { sha: commit, ref: binding.workingBranch, repo }, base: { ref: base, repo },
   }
 }
