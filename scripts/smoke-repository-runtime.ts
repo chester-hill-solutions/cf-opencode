@@ -2,14 +2,25 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
-import { launch, type Launch } from "./repository-runtime/session"
+import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
+async function continueActive(command: { reply?: string; finish?: string; sign?: WireEvidence }) {
+  if (!active) throw new Error("Missing runtime")
+  if (command.reply) return active.reply(command.reply)
+  if (command.finish !== undefined) return active.finish(command.finish)
+  if (!command.sign) throw new Error("Unexpected runtime command")
+  const value = await active.sign(command.sign)
+  await active.close()
+  active = undefined
+  return value
+}
+
 async function exchange(request: Request) {
-  const command = await request.json() as { pin?: boolean; start?: Launch; reply?: string; finish?: string }
+  const command = await request.json() as { pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence }
   if (command.pin && !active && !reviewer) {
     reviewer = await independentChecker()
     return reviewer.pin
@@ -20,15 +31,7 @@ async function exchange(request: Request) {
     reviewer = undefined
     return active.next()
   }
-  if (!active) throw new Error("Missing runtime")
-  if (command.reply) return active.reply(command.reply)
-  if (command.finish !== undefined) {
-    const value = await active.finish(command.finish)
-    await active.close()
-    active = undefined
-    return value
-  }
-  throw new Error("Unexpected runtime command")
+  return continueActive(command)
 }
 
 const server = Bun.serve({

@@ -11,7 +11,7 @@ import {
   finalizeRepositoryResult, pinRepositoryCheck, recoverRepositoryResult,
   type RepositoryCheck, type RepositoryProof,
 } from "../src/provider-channel/repository-result"
-import { admitRepository, readApprovedRepositoryResult, recoverRepository } from "../src/provider-channel/repository-admission"
+import { admitRepository, captureApprovedRepositorySource, readApprovedRepositoryResult, readApprovedRepositorySource, recoverRepository } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { readSession, recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
@@ -21,6 +21,7 @@ import { Settings } from "../src/settings-do"
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
 import { orders, pilot } from "../integrations/harness/objective-spec"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
+import { sourceCheckpointSHA256 } from "../src/workspace-source-checkpoint"
 
 declare const __REPOSITORY_LOOPBACK__: string
 const bridge = globalThis.fetch.bind(globalThis)
@@ -107,7 +108,10 @@ async function stepResponse(mode: Mode, step: number, ready: Awaited<ReturnType<
   return text
 }
 
-async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
+type Boot = Awaited<ReturnType<typeof boot>>
+type Spend = Awaited<ReturnType<typeof repositorySpend>>
+
+async function execute(mode: Mode, ready: Boot) {
   const { current, token, sessionID, cancel } = ready
   const sent = syntheticProvider(cancel, mode)
   const plan = await reviewPlan(ready.host, ready.store, ready.record)
@@ -115,7 +119,11 @@ async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
   const { checker, publicKey } = await exchange<{ checker: string; publicKey: string }>({ pin: true })
   const pinned = await pinRepositoryCheck(ready.host, checker, publicKey)
   expect(pinned).toMatchObject({ assignment: plan.assignment, criteria: plan.criteria, checker })
-  const start = { ...plan, mode, sessionID, token }
+  const sourcePlan = {
+    ...plan, repository: current.repository, objectiveRevision: ready.approval.objectiveRevision,
+    approvalSHA256: await sha256Hex(JSON.stringify(ready.approval)),
+  }
+  const start = { ...sourcePlan, mode, sessionID, token }
   let wire = await exchange<Wire>({ start })
   for (let step = 1; step <= 3; step++) {
     expect(wire.sessionID).toBe(sessionID)
@@ -123,27 +131,25 @@ async function execute(mode: Mode, ready: Awaited<ReturnType<typeof boot>>) {
     const text = await stepResponse(mode, step, ready, wire)
     expect(sent()).toBe(Math.min(step, scenarios[mode].sends))
     if (step === 3) {
-      const proof = await exchange<Proof>({ finish: text })
-      const completed = mode === "complete"
-      expect(proof).toMatchObject({
-        requests: 3, edits: 1, restarted: true, completed, checker,
-        check: { assignment: plan.assignment, criteria: plan.criteria, checker, completed, pass: true, workspace: proof.workspace, patch: proof.patch, tree: proof.tree },
-      })
-      return { token, body: wire.body, proof, approval: ready.approval }
+      const captured = await exchange<{ capture: { patch: string; sha256: string } }>({ finish: text })
+      const preRecovery = await repositorySpend(ready.host)
+      const preBudget = await budget()
+      await recoverRepositoryCall(ready.host)
+      return { token, body: wire.body, plan: sourcePlan, approval: ready.approval, checker, ...captured, preRecovery, preBudget }
     } else wire = await exchange<Wire>({ reply: text })
   }
   throw new Error("Missing result")
 }
 
-async function verifySettlement(host: RepositoryHost, mode: Mode) {
-  const before = await repositorySpend(host)
+async function verifySettlement(host: RepositoryHost, mode: Mode, before?: Spend, priorBudget?: Awaited<ReturnType<typeof budget>>) {
+  const prior = before ?? await repositorySpend(host)
   const { charged: known, sends: count, stop } = scenarios[mode]
-  expect(before.knownUSD).toBeCloseTo(known * 0.00002, 10)
+  expect(prior.knownUSD).toBeCloseTo(known * 0.00002, 10)
   if (mode === "settling") {
-    expect(before.attempts.at(-1)?.phase).toBe("settling")
-    expect(await budget()).toMatchObject({ reservedUSD: 0.266 })
+    expect(prior.attempts.at(-1)?.phase).toBe("settling")
+    expect(priorBudget ?? await budget()).toMatchObject({ reservedUSD: 0.266 })
   }
-  if (mode === "complete") expect(before.stop).toBe("call_limit")
+  if (mode === "complete") expect(prior.stop).toBe("call_limit")
   await recoverRepositoryCall(host)
   const spend = await repositorySpend(host)
   await recoverRepositoryCall(host)
@@ -153,7 +159,7 @@ async function verifySettlement(host: RepositoryHost, mode: Mode) {
   expect(new Set(spend.attempts.map(a => a.reservationID)).size).toBe(count)
   expect(spend.attempts.map(a => a.phase)).toEqual(mode === "unknown"
     ? ["settled", "settled", "uncertain"] : Array(count).fill("settled"))
-  expect(spend.costUSD).toBe(mode === "unknown" ? null : before.knownUSD)
+  expect(spend.costUSD).toBe(mode === "unknown" ? null : prior.knownUSD)
   expect(spend.unconfirmedReservationUSD).toBe(mode === "unknown" ? 0.266 : 0)
   const ledger = await budget()
   expect(ledger.costUSD).toBeCloseTo(known * 0.00002, 10)
@@ -166,6 +172,8 @@ const settings = () => env.SETTINGS.getByName(agentSettingsName(agent))
 const conversation = (key: string) => env.CONVERSATION.getByName(key)
 const digest = (value: unknown) => sha256Hex(JSON.stringify(value))
 const denied = /Repository broker unavailable/
+const encodePatch = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
+const decodePatch = (value: string) => Uint8Array.from(atob(value), char => char.charCodeAt(0))
 
 type Identity = { agent: typeof agent; userID: string; objectiveID: string }
 
@@ -243,7 +251,14 @@ async function persist(context: Context, proof: Proof, identity: Identity, mode:
   return digest(result)
 }
 
-type Replay = Awaited<ReturnType<typeof execute>>
+type Replay = {
+  token: string
+  body: string
+  approval: Boot["approval"]
+  proof: Proof
+  preRecovery: Spend
+  preBudget: Awaited<ReturnType<typeof budget>>
+}
 
 async function inspect(context: Context, replay: Replay, mode: Mode) {
   const { host, granted, store } = context
@@ -254,7 +269,7 @@ async function inspect(context: Context, replay: Replay, mode: Mode) {
   }
   expect((await repositoryBrokerRequest(host, request(replay.token, replay.body))).status).toBe(403)
   expect(await repositorySpend(host)).toMatchObject({ turnID, objectiveID: intent.objectiveID })
-  const spend = await verifySettlement(host, mode)
+  const spend = await verifySettlement(host, mode, replay.preRecovery, replay.preBudget)
   const plan = await reviewPlan(host, store, granted.record)
   const result = verdict(plan, spend, replay.proof)
   if (mode === "complete") {
@@ -272,8 +287,38 @@ async function perform(mode: Mode) {
   const granted = await grant()
   const { key, turnID } = granted.current
   const identity = { agent, userID: granted.userID, objectiveID: granted.record.objectiveID }
-  const replay = await runInDurableObject(conversation(key), async (_, ctx) => execute(mode, await boot(granted, ctx.storage)))
+  const stage = await runInDurableObject(conversation(key), async (_, ctx) => execute(mode, await boot(granted, ctx.storage)))
   await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+  const patch = decodePatch(stage.capture.patch)
+  expect(await sourceCheckpointSHA256(patch)).toBe(stage.capture.sha256)
+  const snapshot = await captureApprovedRepositorySource(env, {
+    ...identity, assignment: stage.plan.assignment, patch, sha256: stage.capture.sha256,
+  })
+  expect(snapshot).toMatchObject({
+    schemaVersion: 1, assignment: stage.plan.assignment, criteria: stage.plan.criteria,
+    objectiveID: stage.plan.runID, objectiveRevision: stage.plan.objectiveRevision, turnID: stage.plan.turnID,
+    repository: pilot.repository, branch: stage.plan.branch, base: pilot.expectedBaseCommit,
+  })
+  await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+  const source = await readApprovedRepositorySource(env, identity)
+  expect(source).toMatchObject({ snapshot, historical: false })
+  expect(source.patch).toEqual(patch)
+  const proof = await exchange<Proof>({ sign: {
+    snapshot: source.snapshot, patch: encodePatch(source.patch), historical: source.historical,
+  } })
+  const completed = mode === "complete"
+  expect(proof).toMatchObject({
+    requests: 3, edits: 1, restarted: true, completed, checker: stage.checker,
+    check: {
+      assignment: stage.plan.assignment, criteria: stage.plan.criteria, checker: stage.checker,
+      completed, pass: true, workspace: proof.workspace, patch: proof.patch, tree: proof.tree,
+    },
+  })
+  expect(proof).toMatchObject({ tree: snapshot.tree, workspace: snapshot.workspace, patch: snapshot.patch })
+  const replay: Replay = {
+    token: stage.token, body: stage.body, approval: stage.approval,
+    proof, preRecovery: stage.preRecovery, preBudget: stage.preBudget,
+  }
   const { resultDigest, hold } = await runInDurableObject(conversation(key), async (_, ctx) => {
     const host = granted.host(ctx.storage)
     const store = new ConversationStore(ctx.storage)
