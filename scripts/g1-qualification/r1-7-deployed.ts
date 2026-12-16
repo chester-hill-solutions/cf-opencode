@@ -278,7 +278,7 @@ function mcpChecksOutput(input: {
     pass,
     observed: {
       expected: "absent/operator/revoked/foreign MCP and branch grants denied; branch valid grant accepted; agent tool rejects missing header, tenant/operator/unknown tokens, and control-token boundary is observed in fixture",
-      residual: "no general outbound MCP server is claimed; branch grants and webhook keys are synthetic staging vars. The staging app's positive agent publish-tool call is not invoked because the per-conversation control token is never exported; fixture observes control-token absence and ABOITEAU_TOOL_TOKEN derivation",
+      residual: "no general outbound MCP server is claimed; branch grants and webhook keys are synthetic staging vars. Per-conversation control token is never exported; fixture observes control-token absence and agent-tool token derivation.",
       mcpAbsentDenied: input.mcpAbsentDenied, mcpOperatorDenied: input.mcpOperatorDenied,
       mcpRevokedDenied: input.mcpRevokedDenied, mcpForeignDenied: input.mcpForeignDenied,
       mcpIsolationHeld: all(input.ownMcpOk, input.mcpForeignDenied, input.branchChecks), mcpSecretAbsent: input.secretAbsent,
