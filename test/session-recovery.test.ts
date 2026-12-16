@@ -118,12 +118,7 @@ describe("session recovery", () => {
   })
 })
 
-/**
- * A turn dispatched to a session the runtime has since lost can never settle:
- * every observation retries, re-prepares a container and renews its lease. The
- * observation itself must close the turn and stop looking.
- */
-
+/** Observing a lost session must close the turn so retries cannot keep renewing its lease. */
 function lostSessionContainer(observed: { context: number; permission: number }, beforeError?: () => Promise<void>) {
   return (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
@@ -161,10 +156,10 @@ async function startLegacyJobs(
 }
 
 function schedulerRows(storage: DurableObjectStorage) {
-  return storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = ?", "turn:observe").toArray()
+  return storage.sql.exec("SELECT id, running FROM cf_agents_jobs WHERE id = ?", "turn:observe").toArray()
 }
 
-async function trackedSession(instance: Conversation, runtime: DurableObjectState) {
+async function trackedSession(instance: Conversation, runtime: DurableObjectState, observeDelayMs = 0) {
   const observed = { context: 0, permission: 0 }
   instance.transport = lostSessionContainer(observed)
   const sessionID = "ses_lost"
@@ -184,7 +179,7 @@ async function trackedSession(instance: Conversation, runtime: DurableObjectStat
     seen: [], pending: { perm_lost: sessionID, perm_other: "ses_other" },
   } satisfies ConversationState)
   const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
-  await scheduler.schedule("turn:observe", Date.now(), { sessionID, reservationID, reservationDate: date, reason: "lost-session" })
+  await scheduler.schedule("turn:observe", Date.now() + observeDelayMs, { sessionID, reservationID, reservationDate: date, reason: "lost-session" })
   return { observed, active, budgetReservation, store: new ConversationStore(runtime.storage) }
 }
 
@@ -567,13 +562,18 @@ describe("a turn whose session the runtime lost", () => {
     const stub = env.CONVERSATION.getByName(name)
     const url = "https://conversation/recovery"
     const before = await runInDurableObject(stub, async (instance, runtime) => {
-      const { active, store, budgetReservation } = await trackedSession(instance, runtime)
+      // Keep the wake queued through the owner swap. Drive it explicitly after restart.
+      const { active, store, budgetReservation, observed } = await trackedSession(instance, runtime, 60_000)
       const stale = await (await instance.fetch(new Request(url))).json<{ snapshotID: string }>()
       const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
       const next = { ...active, id: "turn_after_replacement" }
       const state = await store.patch({ turnID: next.id, turns: [next] })
       const marker = { epoch: await scheduler.epoch(), owner: dispatchOwner(state), status: "verifying" }
       await runtime.storage.put("turnMissingRecheck", marker)
+      const claims = await runtime.storage.get<Record<string, unknown>>("conversationJobClaims")
+      expect(schedulerRows(runtime.storage)).toEqual([{ id: "turn:observe", running: 0 }])
+      expect(claims?.["turn:observe"]).toBeUndefined()
+      expect(observed).toEqual({ context: 0, permission: 0 })
       return { stale, marker, next, budgetReservation }
     })
     await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
