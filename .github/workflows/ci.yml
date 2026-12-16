@@ -97,6 +97,7 @@ jobs:
           bun --no-env-file scripts/smoke-objective-resume.ts
           bun scripts/smoke-work-setup-evidence.ts
           bun scripts/smoke-work-github-ci.ts
+          bun scripts/smoke-work-check.ts
           bun scripts/smoke-work-run-claim.ts
       - name: Exercise private repository accounting through OpenCode and a local Worker
         run: bun --no-env-file scripts/smoke-repository-runtime.ts

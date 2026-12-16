@@ -7,6 +7,7 @@ import { savePatch } from "./save-patch"
 import type { WorkOrderReviewSource } from "./work-order-review"
 import { WorkReviewChanges } from "./work-review-changes"
 import { WorkReviewHeader } from "./work-review-header"
+import { WorkRequestCheck } from "./work-request-check"
 import { WorkGitHubCI } from "./work-github-ci"
 import { WorkPublication } from "./work-publication"
 import { WorkSetupEvidence } from "./work-setup-evidence"
@@ -156,6 +157,8 @@ function ReviewDetails({ review, token, conversation, scope, version, slackConne
       warm={Boolean(review.head)} onSync={onSync} />}
     <ReviewRepository review={review} restoreAction={restoreAction} />
     {bound && <>
+      <WorkRequestCheck key={JSON.stringify([scope, conversation, changes])} token={token} conversation={conversation}
+        selection={changes} onRequested={onSync} />
       {changes && <WorkReviewChanges key={JSON.stringify([scope, conversation, repository.repository, changes])}
         token={token} conversation={conversation} repository={repository.repository} {...changes} />}
       <WorkSetupEvidence receipts={review.offlineSetup} unavailable={review.offlineSetupUnavailable}
@@ -256,6 +259,26 @@ function ReviewBody({ token, conversation, scope, slackConnected, turns, selecte
     )
     return () => { controller.abort(); downloadRequest.current?.abort() }
   }, [token, conversation, revision])
+
+  const awaitingCollector = Boolean(review?.checks.some(check => check.status !== "completed"))
+
+  /**
+   * @effect Poll retained check status while a browser-requested check is outstanding.
+   * @effect-deps token, conversation, awaitingCollector, review
+   * @effect-side-effects Cancel the pending poll timer when Review closes or a newer read replaces it.
+   * @effect-why-not-loader Check progress changes asynchronously after an explicit request.
+   */
+  useEffect(() => {
+    if (!awaitingCollector) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void readReview(token, conversation, controller.signal).then(
+        (result) => { if (!controller.signal.aborted) setReview(result) },
+        (cause: unknown) => { if (!controller.signal.aborted) setError(errorMessage(cause)) },
+      )
+    }, 5000)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [token, conversation, awaitingCollector, review])
 
   const pending = !review && !error
   function refresh() {

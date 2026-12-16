@@ -1,7 +1,8 @@
 import type { ConversationStore } from "../state"
 import type { ConversationState } from "../conversation-state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
-import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
+import { sameWorkspaceCheckRequest, WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
+import { parseBrowserWorkspaceCheckRequest, WORKSPACE_BROWSER_CHECK_HEADER, WORKSPACE_CHECK_REQUEST_PATH } from "../workspace-check-request"
 import { isWorkspaceOfflineSetup } from "../workspace-offline-setup"
 import { workspaceOfflineSetupReview } from "../workspace-offline-setup-report"
 import { isWorkspaceProjectSetupArgv, workspaceProjectSetupReview } from "../workspace-project-setup-report"
@@ -10,7 +11,8 @@ import { WORKSPACE_REVIEW_RESTORE_PATH, WORKSPACE_REVIEW_SUMMARY_PATH, type Slac
 import { formatWorkspaceReviewSummary, workspaceReviewSummaryFilename, type WorkspaceReviewSummaryOrder } from "../workspace-review-summary"
 import { turnByID } from "../turns"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
-import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
+import { WorkspaceCheckDispatcherError, type ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
+import { CheckError } from "./workspace-check-source"
 import { workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
@@ -381,21 +383,79 @@ export function workspaceReviewChecks(
   }
 }
 
-/** Public check and review routes. Collector authority remains on its own route. */
-export async function workspaceCheckRequest(
-  request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
-): Promise<Response> {
-  const { pathname } = new URL(request.url)
-  if (pathname === WORKSPACE_GITHUB_CI_PATH) return checks.githubCI.refresh(request)
-  if (pathname === WORKSPACE_REVIEW_RESTORE_PATH) {
+const browserCheckMessages: Record<string, string> = {
+  CHECK_COLLECTOR_UNAVAILABLE: "The trusted check collector is unavailable. Ask your operator to configure the collector, or review retained checks.",
+  WORKSPACE_CHECK_RUNTIME_NOT_WARM: "The workspace is cold. Restore it in Work Review, then request the check again.",
+  WORKSPACE_CHECK_WORKSPACE_BUSY: "The workspace is busy with current work or recovery. Wait for it to finish, then request the check again.",
+  WORKSPACE_CHECK_REVISION_STALE: "The reviewed commit or tree is no longer the observed head. Refresh Review and request a check for the current revision.",
+  CHECK_REQUEST_CONFLICT: "This request key was already used for a different revision or command. Start a new check request.",
+  WORKSPACE_CHECK_REQUEST_CONFLICT: "This request key was already used for a different revision or command. Start a new check request.",
+  WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY: "This workspace has no bound repository to check.",
+  WORKSPACE_CHECK_BINDING_CONFLICT: "The repository binding changed. Refresh Review and request the check again.",
+  WORKSPACE_CHECK_HEAD_UNAVAILABLE: "The current commit and tree could not be verified. Restore the workspace or refresh Review, then try again.",
+  WORKSPACE_CHECK_SOURCE_UNAVAILABLE: "The committed snapshot could not be exported. Keep the workspace running and try again.",
+  WORKSPACE_CHECK_EXPORT_REFUSED: "The committed snapshot could not be exported. Keep the workspace running and try again.",
+  WORKSPACE_CHECK_EXPORT_UNAVAILABLE: "The workspace could not export the checked snapshot. Try again when it is running.",
+  WORKSPACE_CHECK_SOURCE_CONFLICT: "The workspace moved while exporting the committed snapshot. Refresh Review and try again.",
+  WORKSPACE_CHECK_INTENT_LIMIT: "This workspace has reached the retained check request limit.",
+  WORKSPACE_CHECK_STATE_UNAVAILABLE: "Check storage is temporarily unavailable. Try again.",
+  WORKSPACE_CHECK_ENCRYPTION_REQUIRED: "Check storage is not configured. Ask your operator to inspect the workspace.",
+}
+
+function browserCheckFailure(error: unknown): Response {
+  const known = error instanceof WorkspaceCheckDispatcherError || error instanceof CheckError
+  const code = known ? error.code : "WORKSPACE_CHECK_REQUEST_UNAVAILABLE"
+  const status = known ? error.status : 503
+  const errorMessage = browserCheckMessages[code] ?? "The check request could not be completed. Inspect the workspace and try again."
+  return Response.json({ code, error: errorMessage }, { status, headers: noStore })
+}
+
+async function browserWorkspaceCheckRequest(request: Request, dispatcher: ConversationWorkspaceCheckDispatcher): Promise<Response> {
+  if (request.method !== "POST") {
     return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
   }
-  if (isReviewPath(pathname)) return reviewRequest(request, store, checks, dispatcher)
-  const response = await checks.fetch(request)
+  let input: ReturnType<typeof parseBrowserWorkspaceCheckRequest>
+  try {
+    if (!request.body) throw new WorkspaceCheckValidationError()
+    const bytes = await readWorkspaceCheckBytes(request.body, 16 * 1024, 5000)
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes))
+    input = parseBrowserWorkspaceCheckRequest(value)
+  } catch {
+    return Response.json({
+      code: "INVALID_WORKSPACE_CHECK_REQUEST",
+      error: "Send only the reviewed binding, commit, tree, bounded argv and request key. Collector settings and targets are server-owned.",
+    }, { status: 400, headers: noStore })
+  }
+  try {
+    const result = await dispatcher.queueBrowserCheck(input)
+    return Response.json({ workspaceCheck: result.intent, execution: result.execution, replayed: result.replayed },
+      { status: result.replayed ? 200 : 201, headers: noStore })
+  } catch (error) { return browserCheckFailure(error) }
+}
+
+function isBrowserCheckRoute(request: Request, pathname: string): boolean {
+  return pathname === WORKSPACE_CHECK_REQUEST_PATH && request.method === "POST" && request.headers.get(WORKSPACE_BROWSER_CHECK_HEADER) === "1"
+}
+
+async function augmentWorkspaceCheckResponse(request: Request, dispatcher: ConversationWorkspaceCheckDispatcher, response: Response, pathname: string): Promise<Response> {
   const match = /^\/workspace\/checks\/([a-f0-9-]+)$/.exec(pathname)
   if (request.method !== "GET" || !match?.[1] || !response.ok) return response
   try {
     const body = await response.json() as { workspaceCheck: unknown }
     return Response.json({ ...body, execution: await dispatcher.get(match[1]) ?? null }, { headers: noStore })
   } catch { return Response.json({ error: "Workspace check status is unavailable." }, { status: 503, headers: noStore }) }
+}
+
+/** Public check and review routes. Collector authority remains on its own route. */
+export async function workspaceCheckRequest(
+  request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
+): Promise<Response> {
+  const { pathname } = new URL(request.url)
+  if (isBrowserCheckRoute(request, pathname)) return browserWorkspaceCheckRequest(request, dispatcher)
+  if (pathname === WORKSPACE_GITHUB_CI_PATH) return checks.githubCI.refresh(request)
+  if (pathname === WORKSPACE_REVIEW_RESTORE_PATH) {
+    return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
+  }
+  if (isReviewPath(pathname)) return reviewRequest(request, store, checks, dispatcher)
+  return augmentWorkspaceCheckResponse(request, dispatcher, await checks.fetch(request), pathname)
 }
