@@ -3,11 +3,95 @@ import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { ConversationRuntime } from "../src/conversation/runtime"
+import { dispatchOwner, SESSION_RECHECK } from "../src/conversation/session-recheck"
 import type { ConversationUsage } from "../src/conversation/usage"
 import type { ConversationCheckpoints } from "../src/conversation/checkpoints"
 import type { ConversationControlPlane } from "../src/conversation/control-plane"
 
+async function streamDuringRecheck(
+  status: "pending" | "verifying" | "paused",
+  event: string,
+  stale?: "owner" | "epoch",
+) {
+  const stub = env.CONVERSATION.getByName(`C1:stream-recheck-${status}-${stale ?? "current"}`)
+  return runInDurableObject(stub, async (_instance, runtime) => {
+    const storage = runtime.storage
+    const store = new ConversationStore(storage)
+    const sessionID = "ses_recheck"
+    const turnID = "turn_recheck"
+    const retry = { turnID, attempts: 1, nextAttemptAt: 0, afterMessageID: "failed", reason: "Service unavailable" }
+    await storage.put("state", {
+      phase: "running", sessionID, turnID, runStartedAt: Date.now(), turnRetry: retry, slack: { channel: "C1" },
+      budgetReservation: { reservationID: "r_recheck", date: "2026-12-01", dispatched: true },
+      seen: [], pending: {},
+    })
+    await storage.put("conversationJobEpoch", 7)
+    const state = await store.recoveryState()
+    const marker = {
+      status, epoch: stale === "epoch" ? 6 : 7,
+      owner: dispatchOwner(stale === "owner" ? { ...state, turnID: "older" } : state),
+    }
+    const calls: string[] = []
+    const work: Promise<unknown>[] = []
+    const client = {
+      session: {
+        prompt: async () => { calls.push("prompt") },
+        context: async () => { calls.push("context"); return [] },
+      },
+      permission: { list: async () => { calls.push("permission"); return [] } },
+    }
+    const execution = new ConversationTurnExecution({
+      conversationID: runtime.id.toString(), storage, store,
+      usage: { refresh: async () => { calls.push("usage") }, recordContext: async () => {} },
+      checkpoints: { capture: async () => true },
+      controlPlane: { pendingForms: async () => { calls.push("forms"); return [] } },
+      runtime: {
+        openStream: async open => open({
+          async fetch() {
+            // The stream was already starting when the scheduler disputed its runtime.
+            await storage.put(SESSION_RECHECK, marker)
+            const body = [event, "session.usage.updated"].map(type =>
+              "data: " + JSON.stringify({ type, data: { sessionID } }) + "\n\n").join("")
+            return new Response(body, { headers: { "content-type": "text/event-stream" } })
+          },
+        }),
+        withClient: async fn => fn(client as never),
+      },
+      guards: { recovering: () => false, hasPendingUpgrade: async () => false },
+      delivery: {
+        event: async () => { calls.push("delivery") }, toSlack: async () => {}, slack: async () => ({}),
+        count: async () => {}, slackBotToken: () => undefined,
+      },
+      conversationKey: () => undefined,
+      jobs: () => ({ schedule: async kind => { calls.push(kind) } }),
+      settings: async () => ({ streaming: true }),
+      releaseBudgetReservation: async () => { calls.push("release"); return true },
+      waitUntil: task => { work.push(task) },
+    })
+    await execution.startStream(sessionID)
+    for (const task of work) await task
+    expect([...execution.observedEvents.keys()]).toEqual([event, "session.usage.updated"])
+    if (!stale) {
+      expect(await storage.get(SESSION_RECHECK)).toEqual(marker)
+      expect((await store.get()).turnRetry).toEqual(retry)
+    }
+    return calls.sort()
+  })
+}
+
 describe("turn native stream ownership", () => {
+  it.each(["pending", "verifying", "paused"] as const)("blocks late stream work during a %s recheck", async status => {
+    const event = status === "verifying" ? "form.created" : "session.execution.failed"
+    expect(await streamDuringRecheck(status, event)).toEqual([])
+  })
+
+  it.each(["owner", "epoch"] as const)("keeps normal stream callbacks for a stale recheck %s", async stale => {
+    const event = stale === "owner" ? "form.created" : "session.execution.failed"
+    expect(await streamDuringRecheck("paused", event, stale)).toEqual([
+      "context", "forms", "permission", "prompt", "turn:observe", "usage",
+    ])
+  })
+
   it("fences the stream synchronously before destroying the native container", async () => {
     const stub = env.CONVERSATION.getByName("C1:turn-stream-stop-order")
     const order = await runInDurableObject(stub, async () => {

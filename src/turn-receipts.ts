@@ -23,7 +23,7 @@ export function protectedKey(turn: TurnRecord | undefined, at: number, now: numb
 }
 
 type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
-type Receipt = Pick<TurnRecord, "browserCreator" | "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt">
+type Receipt = Pick<TurnRecord, "browserCreator" | "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt" | "observedOutcome">
   & { failureReason?: "operator_abandoned" | "session_missing" }
 type Replay = Exclude<TurnBeginResult, { kind: "created" }>
 
@@ -54,6 +54,8 @@ function saveReceipt(storage: KeyValueStorage, turn: TurnRecord, fingerprint: st
   if (!protectedKey(turn, acceptedAt, now)) return []
   const receipt: Receipt = { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure, cancellation: cancellationReceipt(turn) }
   if (turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing") receipt.failureReason = turn.failureReason
+  const outcome = turn.observedOutcome
+  if (state === "unknown" && (outcome === "completed" || outcome === "failed" || outcome === "unknown")) receipt.observedOutcome = outcome
   if (turn.browserCreator) receipt.browserCreator = turn.browserCreator
   const writes = [storage.put(RECEIPT + fingerprint, receipt)]
   if (isTerminalTurn(state)) {

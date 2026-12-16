@@ -43,6 +43,8 @@ export interface TurnRecord {
   acceptedAt: number
   startedAt?: number
   finishedAt?: number
+  /** Private evidence after disputed runtime expiry. Keep the unresolved key and usage independent. */
+  observedOutcome?: "completed" | "failed" | "unknown"
   sessionID?: string
   runtimeGeneration?: string
   /** Queue entry that will become this turn, while it waits. */
@@ -275,6 +277,12 @@ function completionProjection(
   turn: TurnRecord,
   completion?: { at: number; outcome: "completed" | "failed" },
 ): { state: TurnState; finishedAt: number } | undefined {
+  if (turn.state === "unknown" && turn.observedOutcome !== undefined) {
+    if (turn.finishedAt === undefined) return undefined
+    const outcome = turn.observedOutcome
+    const state = outcome === "completed" || outcome === "failed" ? outcome : "unknown"
+    return { state: hasVerifiedStop(turn) ? "cancelled" : state, finishedAt: turn.finishedAt }
+  }
   if (!completion || isTerminalTurn(turn.state)) return undefined
   return { state: completion.outcome, finishedAt: completion.at }
 }
@@ -335,14 +343,19 @@ function executionFailure(turn: TurnRecord): Pick<PublicTurn, "failureReason"> {
   return {}
 }
 
+function confirmedEmptyFailure(turn: TurnRecord, reply: unknown, reason: TurnFailureReason | undefined) {
+  return turn.state === "failed" && (reply === "" || reason === "execution_failed" || reason === "turn_timed_out")
+}
+
 /** A missing historical reply is not proof that the turn never produced one. */
 export function turnOutput(turn: TurnRecord, reply: unknown) {
   if (reply !== undefined && typeof reply !== "string") return { available: false, replay: "expired" as const }
   if (reply) return { available: true, replay: "retained" as const }
   const reason = executionFailure(turn).failureReason
-  if (reason === "session_missing") return { available: false, replay: "expired" as const }
-  const emptyFailure = turn.state === "failed" && (reply === "" || reason === "execution_failed" || reason === "turn_timed_out")
-  return { available: false, replay: turn.startedAt && !emptyFailure ? "expired" as const : "none" as const }
+  if (reason === "session_missing" || (turn.state === "unknown" && turn.finishedAt !== undefined)) {
+    return { available: false, replay: "expired" as const }
+  }
+  return { available: false, replay: turn.startedAt && !confirmedEmptyFailure(turn, reply, reason) ? "expired" as const : "none" as const }
 }
 
 function inspectionReceipt(grant: RepositoryInspectionGrant | undefined): Pick<PublicTurn, "repositoryInspection"> {
