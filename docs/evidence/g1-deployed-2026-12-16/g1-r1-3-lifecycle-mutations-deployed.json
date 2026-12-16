@@ -1,0 +1,216 @@
+{
+  "schema": "g1-qualification/v1",
+  "suite": "r1-3-lifecycle-mutations",
+  "runID": "g1q-1216r13w",
+  "generatedAt": "2026-12-16T05:15:16.755Z",
+  "candidate": {
+    "commit": "a5702f234b9a1dd34c7cacec7600f6e8373a0dd3",
+    "workerVersion": null,
+    "images": {
+      "base": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:b444bc4525241aca881db1c7fd47e775554d0b4901f4edde3883321dc0760abe",
+      "evented": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:b444bc4525241aca881db1c7fd47e775554d0b4901f4edde3883321dc0760abe"
+    },
+    "profile": "custom-1cpu-2gib"
+  },
+  "environment": {
+    "label": "g1q-1216r13w",
+    "host": "g1q-1216r13w-worker.chester-hill-solutions.workers.dev",
+    "tenancyMode": "strict",
+    "migrations": [
+      "0001_tenancy.sql",
+      "0002_auth_identity.sql",
+      "0003_work_run_transfers.sql",
+      "0004_api_keys.sql",
+      "0005_tenancy_quota.sql",
+      "0006_quota_integration.sql"
+    ]
+  },
+  "checks": [
+    {
+      "checkID": "r1-3.mutation.start_isolation",
+      "expected": "cold conversation starts one container/runtime generation",
+      "observed": {
+        "status": 200,
+        "code": "",
+        "runtimeGenerationPresent": true,
+        "containerRunning": true,
+        "leaseCount": 1,
+        "startMode": "image",
+        "sessionID": "present",
+        "restored": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 10350
+    },
+    {
+      "checkID": "r1-3.mutation.active_inspection",
+      "expected": "active turn inspection and passive recovery stable",
+      "observed": {
+        "status": 200,
+        "code": "",
+        "activeTurnID": "turn_f82a32fd-9f1b-4fa7-9228-6b4ca00e3ec1",
+        "phase": "running",
+        "sessionID": "present",
+        "accountingState": "held",
+        "cancellationRequested": false,
+        "cancellationObservedStop": false,
+        "cancellationSettled": false,
+        "runtimeGenerationPresent": true,
+        "recoveryStable": true,
+        "actionsPresent": true,
+        "restored": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 926
+    },
+    {
+      "checkID": "r1-3.mutation.recycle_restart",
+      "expected": "recycle records checkpoint, restarts same session/turn history",
+      "observed": {
+        "status": 500,
+        "code": "",
+        "recycled": true,
+        "startModeBefore": "image",
+        "startModeAfter": "image",
+        "restoredAfterRestart": false,
+        "restored": false,
+        "sameSession": true,
+        "sameTurnHistory": true,
+        "turnHistoryPreserved": true,
+        "checkpointBefore": 1797397986105,
+        "checkpointAfter": 1797397986105,
+        "checkpointAdvanced": true,
+        "runtimeGenerationPresent": true,
+        "turnCount": 2,
+        "checkpointPending": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 27164
+    },
+    {
+      "checkID": "r1-3.mutation.cold_restore",
+      "expected": "snapshot invalidate then restart restores from image+R2 checkpoint",
+      "observed": {
+        "status": 500,
+        "code": "",
+        "snapshotInvalidated": true,
+        "coldRestoreObserved": true,
+        "startModeBefore": "image",
+        "startModeAfter": "image",
+        "restoredAfterRestart": false,
+        "restored": false,
+        "sameSession": true,
+        "sameTurnHistory": true,
+        "turnHistoryPreserved": true,
+        "checkpointAdvanced": true,
+        "checkpointBefore": 1797397999783,
+        "checkpointAfter": 1797397999783,
+        "runtimeGenerationPresent": true,
+        "checkpointPending": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 13808
+    },
+    {
+      "checkID": "r1-3.mutation.idle_close",
+      "expected": "idle close stops container, preserves checkpoint, releases lease after stop",
+      "observed": {
+        "status": 200,
+        "code": "",
+        "idleClosed": true,
+        "leaseReleasedAfterStop": true,
+        "leaseReleased": true,
+        "checkpointAdvanced": true,
+        "checkpointBefore": 1797398026043,
+        "checkpointAfter": 1797398056930,
+        "sameSession": true,
+        "sameTurnHistory": true,
+        "restoredSameSession": true,
+        "leaseBefore": true,
+        "startModeAfter": "image",
+        "stopConfirmed": true,
+        "checkpointPending": false,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 57754
+    },
+    {
+      "checkID": "r1-3.mutation.concurrent_states",
+      "expected": "two tenants run concurrently with distinct generations/sessions",
+      "observed": {
+        "status": 200,
+        "code": "",
+        "runtimeGenerationPresent": true,
+        "containerRunning": true,
+        "sameSession": false,
+        "activeTurnID": "turn_505d660c-8943-4af2-b13c-8ef664ed95dd",
+        "phase": "running",
+        "queueDepth": 0,
+        "turnCount": 2,
+        "secretsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 8109
+    },
+    {
+      "checkID": "r1-3.mutation.missing_checkpoint_visible",
+      "expected": "missing checkpoint fails restore visibly without state loss",
+      "observed": {
+        "status": 202,
+        "code": "",
+        "checkpointScoped": true,
+        "missingCheckpointVisible": true,
+        "failVisible": true,
+        "noStateLoss": true,
+        "sameTurnHistory": true,
+        "checkpointPending": false,
+        "sameSession": true,
+        "restored": false
+      },
+      "pass": true,
+      "latencyMs": 14683,
+      "counts": {
+        "polls": 6
+      }
+    },
+    {
+      "checkID": "r1-3.mutation.lease_renewal",
+      "expected": "lease renewal extends expiry once per renewal seam",
+      "observed": {
+        "status": 200,
+        "code": "",
+        "leaseRenewed": true,
+        "expiryExtended": true,
+        "leaseReleased": false,
+        "leaseRetained": true,
+        "leaseBefore": true
+      },
+      "pass": true,
+      "latencyMs": 21111
+    }
+  ],
+  "limitations": [
+    "R1-3 mutation suite exercises start, active inspection, recycle/restart, snapshot invalidation cold restore, idle close, lease renewal, concurrent tenant states and missing-checkpoint restore failure.",
+    "Deployed staging settles lifecycle turns with the G1-C zero-inference synthetic model fixture (G1C_COMPLETE); active-turn checks hold on the synthetic permission prompt (G1C_QUESTION). Turn session/recovery fields come from /turns and /turns/:id.",
+    "Missing checkpoint deletes only run-scoped R2 checkpoint archives after a real recycle capture; deployed restore failure is visible on the queued admission error, while offline fakes emulate the recycle refusal.",
+    "IDLE_CLOSE_SECONDS=30 is the approved staging divergence; production 300s timing remains an unmeasured residual."
+  ],
+  "residuals": [
+    "Deployed receipts still require user-approved staging; offline fakes do not create a deployed receipt.",
+    "Real production idle-close timing (IDLE_CLOSE_SECONDS=300) and real renewal job timing remain staging measurements.",
+    "Checkpoint capture with unchanged fingerprints is an idempotent record, so checkpointAt may stay equal; image snapshot invalidation usually observes an already absent handle and falls back from image+R2."
+  ],
+  "cleanup": {
+    "attempted": true,
+    "confirmed": true,
+    "workerAbsent": true,
+    "containerAppsAbsent": true,
+    "d1Absent": true,
+    "r2Absent": true
+  }
+}
