@@ -110,8 +110,11 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
 - R1-3 mutating actions and idle-close/lease-renewal triggers are injectable
   seams offline and drive real product APIs on deployed staging through the
   #642 zero-inference synthetic model fixture (no external/paid model calls).
-  Production `IDLE_CLOSE_SECONDS=300`, real renewal job timing and real
-  container image+R2 cold restore remain staging measurements.
+  The mutation fixture leaves tenant storage caps unset so checkpoint archives
+  are not refused by the small storage-quota test defaults, and records bounded
+  checkpoint failure phase/reason when capture still fails. Production
+  `IDLE_CLOSE_SECONDS=300`, real renewal job timing and real container image+R2
+  cold restore remain staging measurements.
 - R1-7 offline coverage uses synthetic loopback provider/git/browser fixtures
   and reusable `scripts/provider-egress-qualification` scan/result rules. The
   self-approval check intentionally reports `pass: false` with
