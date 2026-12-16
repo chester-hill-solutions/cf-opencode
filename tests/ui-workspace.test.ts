@@ -596,16 +596,20 @@ test("Work shows only known failure reasons on the failed turn and prefers admis
   const failed = "The run ended with an error."
   expect(render("execution_failed")).toContain(failed)
   expect(render("turn_timed_out")).toContain("The run timed out.")
-  const lost = "The runtime lost this session."
-  for (const accounting of ["held", "unknown", "settled"]) {
-    const missing = render("session_missing", "failed", undefined, accounting)
-    expect(missing).toContain(lost)
-    expect(missing.includes("Usage hold active")).toBe(accounting === "held")
-    expect(missing.includes("Final usage unavailable.")).toBe(accounting === "unknown")
-    expect(missing).not.toMatch(/session_missing|stop confirmed|reservation closed|operator closed|resume work|retry|lease released/i)
+  for (const [reason, notice] of [
+    ["session_missing", "The runtime lost this session."],
+    ["quota_stopped", "A quota limit stopped this run."],
+  ] as const) {
+    for (const accounting of ["held", "unknown", "settled"]) {
+      const markup = render(reason, "failed", undefined, accounting)
+      expect(markup).toContain(notice)
+      expect(markup.includes("Usage hold active")).toBe(accounting === "held")
+      expect(markup.includes("Final usage unavailable.")).toBe(accounting === "unknown")
+      expect(markup).not.toMatch(/session_missing|quota_stopped|stop confirmed|reservation closed|operator closed|resume work|retry|lease released|usage settled/i)
+    }
+    expect(render(reason, "running")).not.toContain(notice)
+    expect(render(reason, "failed", "model_unavailable")).not.toContain(notice)
   }
-  expect(render("session_missing", "running")).not.toContain(lost)
-  expect(render("session_missing", "failed", "model_unavailable")).not.toContain(lost)
   expect(render("execution_failed", "running")).not.toContain(failed)
   expect(render("private provider detail")).not.toContain("private provider detail")
   expect(render("__proto__")).not.toContain("connection-note")
@@ -658,4 +662,5 @@ test("Work identifies explicit operator closure without inventing a stop or a fi
   expect(stopped).toContain("Stop confirmed.")
   expect(stopped).toContain("Resume work")
   expect(stopped).not.toMatch(/\boperator\b/i)
+  expect(render("unknown", "quota_stopped", true)).not.toContain("A quota limit stopped this run.")
 })

@@ -4,6 +4,7 @@ import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
 import { CONTROL_PREFIXES } from "./control-receipts"
 import { TURN_DEADLINE_CLOCK_KEY } from "./turn-deadline-clock"
+import { QUOTA_STOP_PENDING } from "./quota-stop"
 import { SESSION_RECHECK } from "./session-recheck"
 import { TURN_ARCHIVE_PREFIXES } from "../turn-receipts"
 import { ConversationStore, type ConversationState } from "../state"
@@ -13,7 +14,7 @@ import { withSpan } from "../telemetry"
 
 const POLL_MS = 2000
 const CHECKPOINT_RETRY_MS = 30_000
-const RESET_CLOCK_KEYS = new Set(["containerIdle", TURN_DEADLINE_CLOCK_KEY, SESSION_RECHECK])
+const RESET_CLOCK_KEYS = new Set(["containerIdle", TURN_DEADLINE_CLOCK_KEY, SESSION_RECHECK, QUOTA_STOP_PENDING])
 const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES, ...CONTROL_PREFIXES]
 
 type DomainOutcome = { rescheduleAt: number } | undefined

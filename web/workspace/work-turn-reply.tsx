@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import { isTerminalTurn, type TurnState } from "../../src/turn-policy"
-import type { TurnFailureReason } from "../../src/turns"
 import { ApiError } from "../shared/api"
-import { errorMessage } from "./work-data"
+import { errorMessage, type ListedTurn } from "./work-data"
 import { readWorkReply, streamWorkReply, type WorkReply, type WorkReplySource } from "./work-reply-stream"
 
 type ReplyView = { reply: WorkReply | null; error: string; reconnecting: boolean }
@@ -14,7 +13,7 @@ function canRetry(cause: unknown): boolean {
 }
 
 export function useWorkReply({ token, conversation, turnID }: WorkReplySource, live: boolean, revision: number,
-  failureReason?: TurnFailureReason) {
+  failureReason?: ListedTurn["failureReason"]) {
   const [view, setView] = useState(initial)
 
   /**
@@ -94,7 +93,7 @@ export function useWorkReply({ token, conversation, turnID }: WorkReplySource, l
 const liveStates: readonly TurnState[] = ["accepted", "dispatched", "running"]
 
 export function WorkTurnReply({ source, state, failureReason }: {
-  source: WorkReplySource; state: TurnState; failureReason?: TurnFailureReason
+  source: WorkReplySource; state: TurnState; failureReason?: ListedTurn["failureReason"]
 }) {
   const [revision, setRevision] = useState(0)
   const view = useWorkReply(source, liveStates.includes(state), revision, failureReason)

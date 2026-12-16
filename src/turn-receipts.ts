@@ -4,6 +4,7 @@ import { STATE_VERSION, type ConversationState } from "./conversation-state"
 import type { WorkOrder } from "./work-order"
 import type { TurnBeginResult, TurnRecord } from "./turns"
 import { isTerminalTurn, reconcileLostQueueTurn, TURN_KEY_WINDOW_MS } from "./turn-policy"
+import { quotaStopped } from "./work-progress"
 
 const RECEIPT = "submissionReceipt:"
 const EXPIRY = "submissionExpiry:"
@@ -24,7 +25,7 @@ export function protectedKey(turn: TurnRecord | undefined, at: number, now: numb
 
 type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
 type Receipt = Pick<TurnRecord, "browserCreator" | "id" | "digest" | "delivery" | "state" | "acceptedAt" | "finishedAt" | "admissionFailure" | "cancellation" | "startedAt" | "observedOutcome">
-  & { failureReason?: "operator_abandoned" | "session_missing" }
+  & { failureReason?: "operator_abandoned" | "session_missing"; quotaStopReceipt?: "quota_stopped" }
 type Replay = Exclude<TurnBeginResult, { kind: "created" }>
 
 // Only pruned identities live here. The conversation's own storage is the scope.
@@ -49,11 +50,19 @@ function cancellationReceipt(turn: TurnRecord) {
   return { requested, observedStop, settled, verified }
 }
 
+function failureReceipt(turn: TurnRecord): Pick<Receipt, "failureReason" | "quotaStopReceipt"> {
+  if (turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing") return { failureReason: turn.failureReason }
+  if (turn.blocked && quotaStopped(turn)) return { quotaStopReceipt: "quota_stopped" }
+  return {}
+}
+
 function saveReceipt(storage: KeyValueStorage, turn: TurnRecord, fingerprint: string, now: number) {
   const { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure } = turn
   if (!protectedKey(turn, acceptedAt, now)) return []
-  const receipt: Receipt = { id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure, cancellation: cancellationReceipt(turn) }
-  if (turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing") receipt.failureReason = turn.failureReason
+  const receipt: Receipt = {
+    id, digest, state, acceptedAt, delivery, startedAt, finishedAt, admissionFailure,
+    cancellation: cancellationReceipt(turn), ...failureReceipt(turn),
+  }
   const outcome = turn.observedOutcome
   if (state === "unknown" && (outcome === "completed" || outcome === "failed" || outcome === "unknown")) receipt.observedOutcome = outcome
   if (turn.browserCreator) receipt.browserCreator = turn.browserCreator

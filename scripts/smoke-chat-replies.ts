@@ -62,27 +62,29 @@ async function observeReplies(page: Page, base: string, routes: Record<string, (
   return errors
 }
 
-function recoveryTurns(missing = false) {
+type InterruptCause = "session_missing" | "quota_stopped"
+
+function recoveryTurns(reason?: InterruptCause) {
   const startedAt = "2026-11-24T00:00:00Z"
   const sessionID = "started-session"
   const held = { id: "started", sessionID, startedAt, acceptedAt: startedAt, state: "failed", queuePosition: null,
     accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false } }
-  const lost = { ...held, failureReason: "session_missing" }
-  const closed = missing ? { ...lost, accounting: { state: "unknown" } } : { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
+  const interrupted = { ...held, failureReason: reason }
+  const closed = reason ? { ...interrupted, accounting: { state: "unknown" } } : { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
     cancellation: { requested: true, observedStop: false, settled: true } }
   const partial = { ...closed, id: "partial", sessionID: "prior-session" }
   const next = { ...held, id: "next-b", state: "running", sessionID: "replacement" }
-  const state = { missing, closed: false, successor: false, reads: [] as string[], text: "The first check started.",
+  const state = { reason, closed: false, successor: false, reads: [] as string[], text: "The first check started.",
     streams: 0, release: Promise.withResolvers<void>() }
   const current = () => {
     if (state.successor) return closed
-    if (missing) return state.closed ? lost : { ...held, state: "running" }
+    if (reason) return state.closed ? interrupted : { ...held, state: "running" }
     return state.closed ? closed : held
   }
   const status = () => {
     if (state.successor) return { sessionID: next.sessionID, phase: "running", activeTurnID: next.id, turns: [next, closed, partial],
       lastProgress: { turnID: next.id, kind: "running", observedAt: null } }
-    if (missing) return { phase: state.closed ? "idle" : "running", activeTurnID: state.closed ? null : held.id,
+    if (reason) return { phase: state.closed ? "idle" : "running", activeTurnID: state.closed ? null : held.id,
       settlementBlocked: state.closed, lastProgress: { turnID: held.id, kind: current().state, observedAt: null }, turns: [current(), partial] }
     return { phase: state.closed ? "idle" : "settling", activeTurnID: state.closed ? null : held.id,
       lastProgress: { turnID: held.id, kind: state.closed ? "failed" : "failed_unsettled", observedAt: null },
@@ -111,7 +113,7 @@ function recoveryTurns(missing = false) {
       return route.fulfill({ json: { available: true, replay: "retained", reply: "Live reply for B" } })
     },
     events: async route => {
-      assert(state.successor || missing && !state.closed)
+      assert(state.successor || reason && !state.closed)
       state.streams++
       await state.release.promise
       return route.fulfill({ status: 204 })
@@ -127,18 +129,20 @@ function expectClosure(body: string) {
   assert.doesNotMatch(body, /interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|operator_abandoned|no longer retained|No reply was recorded|Live reply for B/i)
 }
 
-function expectMissing(body: string, held = false) {
-  assert.match(body, /The runtime lost this session\./)
+function expectInterruption(body: string, reason: InterruptCause, held = false) {
+  const notice = reason === "session_missing" ? "The runtime lost this session." : "A quota limit stopped this run."
+  assert(body.includes(notice), body)
   assert.equal(body.includes("Usage hold active"), held)
   assert.equal(body.includes("Final usage unavailable."), !held)
-  assert.doesNotMatch(body, /session_missing|lease released|stop confirmed|operator closed|retry|resume work|usage settled|no longer retained|no reply was recorded|live reply for B/i)
+  assert.doesNotMatch(body, /session_missing|quota_stopped|lease released|stop confirmed|operator closed|retry|resume work|usage settled|no longer retained|no reply was recorded|live reply for B/i)
 }
 
 async function checkSuccessor(page: Page, conversation: string, state: ReturnType<typeof recoveryTurns>["state"],
   check: (page: Page, label: string) => Promise<void>) {
   const stream = "https://chat.invalid/api/conversations/" + encodeURIComponent(conversation) + "/events"
-  const prefix = state.missing ? "session-missing" : "abandoned"
-  const expectFailure = state.missing ? expectMissing : expectClosure
+  const { reason } = state
+  const prefix = reason ? reason.replace("_", "-") : "abandoned"
+  const expectFailure = reason ? (body: string) => expectInterruption(body, reason) : expectClosure
   state.successor = true
   for (const label of [prefix + "-successor", prefix + "-successor-reload"]) {
     state.reads.length = 0
@@ -156,19 +160,19 @@ async function checkSuccessor(page: Page, conversation: string, state: ReturnTyp
     expectFailure(await closed.innerText())
     expectFailure(await partial.innerText())
     assert(!(await closed.innerText()).includes(state.text))
-    assert.doesNotMatch(await next.innerText() + " " + await dock.innerText(), /operator|Cost unknown|Interruption|Resume work|No reply|first check|lost this session|Final usage unavailable/i)
+    assert.doesNotMatch(await next.innerText() + " " + await dock.innerText(), /operator|Cost unknown|Interruption|Resume work|No reply|first check|lost this session|quota limit|Final usage unavailable/i)
     await check(page, label)
     assert.deepEqual(state.reads.sort(), ["closed", "partial", "running"])
     const finished = page.waitForResponse(stream)
     state.release.resolve()
     await finished
   }
-  assert.equal(state.streams, state.missing ? 3 : 2)
+  assert.equal(state.streams, reason ? 3 : 2)
 }
 
-export async function verifyMissingReply(source: Page, conversation: string, check: (page: Page, label: string) => Promise<void>) {
+async function verifyInterruptedReply(source: Page, conversation: string, check: (page: Page, label: string) => Promise<void>, reason: InterruptCause) {
   const page = await source.context().newPage()
-  const { state, routes } = recoveryTurns(true)
+  const { state, routes } = recoveryTurns(reason)
   const base = "/api/conversations/" + encodeURIComponent(conversation) + "/"
   try {
     const errors = await observeReplies(page, base, routes)
@@ -188,19 +192,20 @@ export async function verifyMissingReply(source: Page, conversation: string, che
     await latest.locator(".chat-muted").waitFor()
     state.release.resolve()
     assert(await log.evaluate(node => node === document.activeElement))
-    for (const label of ["session-missing", "session-missing-reload"]) {
-      if (label === "session-missing-reload") await page.reload()
+    const prefix = reason.replace("_", "-")
+    for (const label of [prefix, prefix + "-reload"]) {
+      if (label !== prefix) await page.reload()
       await latest.getByText("Check the current task.").waitFor()
       await latest.locator(".chat-muted").waitFor()
       await partial.getByText(state.text, { exact: true }).waitFor()
       await check(page, label)
       const body = await latest.innerText()
-      expectMissing(body, true)
+      expectInterruption(body, reason, true)
       assert(body.includes("No reply is currently retained."))
       assert(!body.includes(state.text))
-      expectMissing(await partial.innerText())
+      expectInterruption(await partial.innerText(), reason)
       assert.equal(await page.getByRole("button", { name: "Stop turn" }).count(), 0)
-      assert.doesNotMatch(await page.locator(".chat-dock").innerText(), /lost this session|Usage hold active|Final usage unavailable|resume work/i)
+      assert.doesNotMatch(await page.locator(".chat-dock").innerText(), /lost this session|quota limit|Usage hold active|Final usage unavailable|resume work/i)
     }
     assert.deepEqual(state.reads.sort(), ["closed", "closed", "held", "partial", "partial"])
     await checkSuccessor(page, conversation, state, check)
@@ -258,7 +263,8 @@ export async function verifySettledReply(source: Page, conversation: string,
   check: (page: Page, label: string) => Promise<void>, atBottom: (page: Page) => Promise<void>) {
   const detached = source.viewportSize()?.width === 375
   if (detached) {
-    await verifyMissingReply(source, conversation, check)
+    await verifyInterruptedReply(source, conversation, check, "session_missing")
+    await verifyInterruptedReply(source, conversation, check, "quota_stopped")
     await verifyAbandonedReply(source, conversation, check)
   }
   const page = await source.context().newPage()

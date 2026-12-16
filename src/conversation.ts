@@ -15,9 +15,8 @@ import { NativeExecutionUsage } from "./conversation/native-execution-usage"
 import { ConversationRecoveryActions } from "./conversation/recovery-actions"
 import { ConversationControlPlane, type PermissionRequest, type SlackFormRequest } from "./conversation/control-plane"
 import { ConversationImages, imageSettings } from "./conversation/images"
-import { ConversationLease, LeaseQuotaRefusedError } from "./conversation/lease"
-import { ConversationQuota } from "./conversation/quota"
-import { renewConversationLease } from "./conversation/lease-renewal"
+import { ConversationLease } from "./conversation/lease"
+import { ConversationQuota, QuotaStopPendingError } from "./conversation/quota"
 import { ConversationBudgetReservations, slackBudgetAcquireResult, type BudgetReservationResult } from "./conversation/budget-reservations"
 import { ConversationTurnExecution } from "./conversation/turn-execution"
 import { ConversationTurnObservation, readStopObservation } from "./conversation/turn-observation"
@@ -200,7 +199,7 @@ export class Conversation extends DurableObject<Env> {
       },
     })
     this.runtimeAccess = new ConversationRuntimeAccess({
-      assertAvailable: async () => { if (await this.workspaceLifecycle.hasPending()) throw new WorkspaceMaintenanceError() },
+      assertAvailable: async () => { if (await this.workspaceLifecycle.hasPending()) throw new WorkspaceMaintenanceError(); await this.quota.assertAvailable() },
       assertWarm: verifyInternet,
       prepareOwned: () => this.ensureReadyOwned(),
       onUseComplete: () => this.idleClose.touch().then(() => undefined).catch(() => {}),
@@ -458,7 +457,7 @@ export class Conversation extends DurableObject<Env> {
       eligibleNative: () => this.nativeLeaseEnabled(),
       locallyBusy: async () => this.admissions.active || this.turnExecution.isPumping ||
         this.recoveryActions.active || this.providerOnboarding.activeOperations > 0 ||
-        this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync") || await this.runtimeUpgrades.hasPending() || await this.providerRepair.hasPending(),
+        this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync") || await this.runtimeUpgrades.hasPending() || await this.providerRepair.hasPending() || await this.quota.pendingStop(),
       withAdmissionLock: (task) => this.admissions.withLock(task),
       stopStream: () => this.turnExecution.stopStream(),
       prove: (client, sessionID) => this.runtimeUpgrades.proveSession(client, sessionID),
@@ -619,9 +618,11 @@ export class Conversation extends DurableObject<Env> {
   private get quota(): ConversationQuota {
     return this.quotaPort ??= new ConversationQuota({
       env: this.env, key: () => this.key, store: this.store, count: name => this.count(name),
-      stopRuntime: () => this.runtimeAccess.exclusive(() => this.runtime.stop()),
-      releaseLease: () => this.leases.releaseAfterStop(),
-      event: message => this.deliver({ type: "error", message }),
+      storage: () => this.ctx.storage,
+      runtime: () => ({ native: this.nativeLeaseEnabled(), container: this.ctx.container, port: this.runtime.apiPort, generation: this.runtime.generation }),
+      locked: task => this.admissions.withLock(() => this.runtimeAccess.exclusive(task)),
+      stopRuntime: () => this.runtime.stop(), releaseLease: () => this.leases.releaseAfterStop(),
+      event: (event, slackOwner) => this.deliver(event, { slackOwner }),
     })
   }
 
@@ -879,7 +880,7 @@ export class Conversation extends DurableObject<Env> {
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       adoptLeaseIfNeeded: () => this.scheduleLeaseAdoptionIfNeeded(),
       work: {
-        turnObserve: (payload) => this.turnObserver.run(payload),
+        turnObserve: async payload => await this.quota.pendingStop() ? { rescheduleAt: Date.now() + 30_000 } : this.turnObserver.run(payload),
         admissionRetry: (payload) => this.processAdmissionRetry(payload),
         checkpointRetry: (payload) => this.processCheckpointRetry(payload),
         recoveryWake: (payload) => this.processRecoveryWake(payload),
@@ -1256,21 +1257,13 @@ export class Conversation extends DurableObject<Env> {
     return undefined
   }
 
-  private async processLeaseRenew(payload: ConversationJobPayload): Promise<undefined> {
-    try {
-      return await renewConversationLease({
-        status: () => this.leases.status(), ensureHeld: () => this.leases.ensureHeld(),
-        releaseUnused: () => this.leases.releaseUnused(), maintain: () => this.leases.maintain(),
-        nativeEnabled: () => this.nativeLeaseEnabled(), containerRunning: this.ctx.container?.running,
-        beforeRenew: () => this.idleClose.ensureScheduled().then(() => undefined).catch(() => undefined),
-      }, payload.reason)
-    } catch (error) {
-      if (error instanceof LeaseQuotaRefusedError) {
-        await this.quota.stopLeaseForQuota(error.refusal)
-        return undefined
-      }
-      throw error
-    }
+  private async processLeaseRenew(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
+    return this.quota.renewLease({
+      status: () => this.leases.status(), ensureHeld: () => this.leases.ensureHeld(),
+      releaseUnused: () => this.leases.releaseUnused(), maintain: () => this.leases.maintain(),
+      nativeEnabled: () => this.nativeLeaseEnabled(), containerRunning: this.ctx.container?.running,
+      beforeRenew: () => this.idleClose.ensureScheduled().then(() => undefined).catch(() => undefined),
+    }, payload.reason)
   }
 
   // ---------------------------------------------------------------- container
@@ -1289,7 +1282,7 @@ export class Conversation extends DurableObject<Env> {
       this.consecutiveFailures = 0
       return result
     } catch (error) {
-      if ([AccountingPolicyError, IdleClosePendingError, WorkspaceRepositoryConflictError, ProviderRepairError, WorkspaceMaintenanceError].some(type => error instanceof type)) throw error
+      if ([AccountingPolicyError, IdleClosePendingError, WorkspaceRepositoryConflictError, ProviderRepairError, WorkspaceMaintenanceError, QuotaStopPendingError].some(type => error instanceof type)) throw error
       guardClientRecovery(error, used, poll, recoverOnRejection)
       // A cold start that outlasts the wait is slow, not wedged; never recycle it.
       if (error instanceof Error && error.message.includes("did not become ready")) throw error
