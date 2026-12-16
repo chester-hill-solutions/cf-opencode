@@ -1,36 +1,47 @@
 import {
-  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, asRecord, at, booleanField, conversationPath, firstRecord, mcpPayload,
+  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, asRecord, at, booleanField, conversationPath, mcpPayload,
   or, responseLeaks, stringField, type SuiteContext, type SuiteOutput,
 } from "./runner"
-import { applyQuotaPolicies, mintKey, resetQuotaSeed, revokeKey } from "./seed"
+import { mintKey, revokeKey } from "./seed"
 import type { HttpResult } from "./http"
-
-function denied(result: HttpResult, status: number, code: string): boolean {
-  return result.status === status && result.code === code
-}
-
-function bodyText(result: HttpResult): string {
-  if (typeof result.text === "string") return result.text
-  if (result.json === undefined) return ""
-  return JSON.stringify(result.json)
-}
+import {
+  bodyText, browserConversationDenied, csrfRefused, denied, extendedDocumentedResiduals, preferenceUpdateBody,
+  providerTenantKeyDenied, r2PrefixOnly, sessionBindingDenied,
+} from "./r1-9-extended-helpers"
 
 function checkpointPath(ctx: SuiteContext, key: string): string {
   return conversationPath(ctx.fixture, key, "workspace/review/source-checkpoint")
 }
 
-function browserHeaders(input: { cookie: string; csrfToken: string; sessionID: string; csrf?: string | false }): Record<string, string> {
+interface BrowserOpenSession {
+  sessionID: string
+  csrfToken: string
+  cookie: string
+  origin: string
+  agentScope: string
+  revoke(): Promise<void>
+}
+
+function browserHeaders(input: {
+  session: BrowserOpenSession
+  csrf?: string | false
+  origin?: string
+  agentScope?: string
+}): Record<string, string> {
   const headers: Record<string, string> = {
-    cookie: input.cookie, origin: "https://staging.invalid",
-    "x-aboiteau-session-id": input.sessionID, "x-aboiteau-agent-scope": "initial",
+    cookie: input.session.cookie,
+    origin: input.origin ?? input.session.origin,
+    "x-aboiteau-session-id": input.session.sessionID,
+    "x-aboiteau-agent-scope": input.agentScope ?? input.session.agentScope,
   }
-  if (input.csrf !== false) headers["x-csrf-token"] = typeof input.csrf === "string" ? input.csrf : input.csrfToken
+  if (input.csrf !== false) headers["x-csrf-token"] = typeof input.csrf === "string" ? input.csrf : input.session.csrfToken
   return headers
 }
 
-interface BrowserOpenSession { sessionID: string; csrfToken: string; cookie: string; revoke(): Promise<void> }
-
-async function openBrowserSession(ctx: SuiteContext, fixture: SuiteContext["fixture"]): Promise<BrowserOpenSession | { status: number; code: string }> {
+async function openBrowserSession(
+  ctx: SuiteContext,
+  fixture: SuiteContext["fixture"],
+): Promise<BrowserOpenSession | { status: number; code: string }> {
   if (ctx.browserSession) {
     return ctx.browserSession.login({ tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID, runID: ctx.runID })
   }
@@ -45,6 +56,8 @@ async function openBrowserSession(ctx: SuiteContext, fixture: SuiteContext["fixt
   }
   return {
     sessionID: or(sessionID, ""), csrfToken: or(csrfToken, ""), cookie: or(cookie, ""),
+    origin: stringField(login.json, "origin") ?? "https://staging.invalid",
+    agentScope: stringField(login.json, "agentScope") ?? "initial",
     revoke: async () => { await ctx.client.post("/api/g1q/browser/revoke", { sessionID }, {}) },
   }
 }
@@ -54,165 +67,165 @@ function mcpResult(result: HttpResult): { isError?: boolean; structuredContent?:
   return { isError: booleanField(rpc, "isError"), structuredContent: asRecord(at(rpc, "structuredContent")) }
 }
 
-function prefPath(agent: { tenantID: string; agentID: string }, suffix = ""): string {
-  return `/api/tenants/${agent.tenantID}/agents/${agent.agentID}/secrets${suffix}`
-}
-
-function providerBase(agent: { tenantID: string; agentID: string }): string {
-  return `/api/tenants/${agent.tenantID}/agents/${agent.agentID}/provider-accounts`
-}
-
-function seedBase(agent: { tenantID: string; agentID: string }, suffix = ""): string {
-  return `/api/tenants/${agent.tenantID}/agents/${agent.agentID}/account-seeds${suffix}`
-}
-
 async function preferencesChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
-  await recorder.record("r1-9.storage.preferences_scoped", "own agent marker persists; sibling/foreign denied", async () => {
-    const a1Marker = fixture.markers.a1 + "-pref"
-    const a2Marker = fixture.markers.a2 + "-pref"
-    const putA1 = await client.put("/api/agent/preferences", { workspaceBranch: a1Marker }, { token: fixture.keys.agentA1.token })
-    const putA2 = await client.put(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, { workspaceBranch: a2Marker }, { token: fixture.keys.tenantA.token })
+  await recorder.record("r1-9.storage.preferences_scoped", "own agent marker persists; sibling/foreign denied or ignored", async () => {
+    const a1Branch = `g1q-${ctx.runID}-a1-pref`
+    const a2Branch = `g1q-${ctx.runID}-a2-pref`
+    const getA1Before = await client.get("/api/agent/preferences", { token: fixture.keys.agentA1.token })
+    const updateA1 = preferenceUpdateBody(getA1Before.json, a1Branch)
+    const getA2Before = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, {
+      token: fixture.keys.tenantA.token,
+    })
+    const updateA2 = preferenceUpdateBody(getA2Before.json, a2Branch)
+    if (!updateA1 || !updateA2) {
+      return {
+        pass: false,
+        observed: {
+          status: getA1Before.status, code: or(getA1Before.code, ""),
+          ownSnapshot: updateA1 !== undefined, siblingSnapshot: updateA2 !== undefined,
+        },
+      }
+    }
+    const putA1 = await client.put("/api/agent/preferences", updateA1, { token: fixture.keys.agentA1.token })
+    const putA2 = await client.put(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, updateA2, {
+      token: fixture.keys.tenantA.token,
+    })
     const getA1 = await client.get("/api/agent/preferences", { token: fixture.keys.agentA1.token })
-    const cross = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, { token: fixture.keys.agentA1.token })
-    const getA2 = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, { token: fixture.keys.tenantA.token })
-    const ownMarker = stringField(getA1.json, "workspaceBranch") === a1Marker
-    const siblingMarker = stringField(getA2.json, "workspaceBranch") === a2Marker
+    const getA2 = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, {
+      token: fixture.keys.tenantA.token,
+    })
+    const cross = await client.get(`/api/agent/preferences?agentID=${fixture.agents.a2.agentID}`, {
+      token: fixture.keys.agentA1.token,
+    })
+    const foreign = await client.get(`/api/agent/preferences?agentID=${fixture.agents.b1.agentID}`, {
+      token: fixture.keys.tenantA.token,
+    })
+    const ownMarker = stringField(getA1.json, "workspaceBranch") === a1Branch
+    const siblingMarker = stringField(getA2.json, "workspaceBranch") === a2Branch
     const crossMarker = stringField(cross.json, "workspaceBranch")
     const crossSafe = denied(cross, 403, "conversation_scope_denied") ||
-      (cross.status === 200 && crossMarker === a1Marker)
-    const pass = all(putA1.status === 200, putA2.status === 200, ownMarker, siblingMarker, crossSafe, !responseLeaks(cross.json, ctx))
-    return {
-      pass,
-      observed: { status: cross.status, code: or(cross.code, ""), preferencesScoped: pass, foreignDenied: crossSafe },
-      counts: { requests: 5 },
-    }
-  })
-}
-
-async function vaultChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
-  const { fixture, client, operatorToken } = ctx
-  await recorder.record("r1-9.storage.vault_scoped", "per-agent vault secrets isolated, tenant key denied", async () => {
-    const a1Secret = fixture.markers.a1 + "-vault"
-    const a2Secret = fixture.markers.a2 + "-vault"
-    const b1Secret = fixture.markers.b1 + "-vault"
-    const puts = await Promise.all([
-      client.post(prefPath(fixture.agents.a1), { key: "github.token", value: a1Secret }, { token: operatorToken }),
-      client.post(prefPath(fixture.agents.a2), { key: "github.token", value: a2Secret }, { token: operatorToken }),
-      client.post(prefPath(fixture.agents.b1), { key: "github.token", value: b1Secret }, { token: operatorToken }),
-    ])
-    const own = await client.post(prefPath(fixture.agents.a1, "/get"), { key: "github.token" }, { token: operatorToken })
-    const sibling = await client.post(prefPath(fixture.agents.a2, "/get"), { key: "github.token" }, { token: operatorToken })
-    const keys = await client.get(prefPath(fixture.agents.a1), { token: operatorToken })
-    const tenantDenied = await client.get(prefPath(fixture.agents.a1), { token: fixture.keys.tenantA.token })
-    const ownValue = stringField(own.json, "value") === a1Secret
-    const siblingValue = stringField(sibling.json, "value") === a2Secret
-    const plaintextAbsent = ![a1Secret, a2Secret, b1Secret].some(marker => bodyText(keys).includes(marker))
-    const pass = all(puts.every(item => item.status === 200), ownValue, siblingValue, plaintextAbsent, denied(tenantDenied, 403, "operator_required"))
+      (cross.status === 200 && crossMarker === a1Branch)
+    const foreignDenied = denied(foreign, 403, "conversation_scope_denied")
+    const pass = all(getA1Before.status === 200, getA2Before.status === 200,
+      putA1.status === 200, putA2.status === 200, ownMarker, siblingMarker, crossSafe, foreignDenied,
+      !responseLeaks(cross.json, ctx), !responseLeaks(foreign.json, ctx))
     return {
       pass,
       observed: {
-        status: tenantDenied.status, code: or(tenantDenied.code, ""), vaultScoped: pass,
-        plaintextSecretAbsent: plaintextAbsent, foreignDenied: denied(tenantDenied, 403, "operator_required"),
+        status: foreign.status, code: or(foreign.code, ""), preferencesScoped: pass, foreignDenied,
+        positiveControl: all(ownMarker, siblingMarker, crossSafe),
+        expected: "own agent marker persists; sibling/foreign denied or ignored under real preferences route",
       },
       counts: { requests: 8 },
     }
   })
 }
 
-async function providerChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+async function vaultChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client, operatorToken } = ctx
-  await recorder.record("r1-9.storage.provider_ciphertext", "provider accounts stored ciphertext-only per agent", async () => {
-    const a1Key = fixture.markers.a1 + "-provider-plaintext"
-    const a2Key = fixture.markers.a2 + "-provider-plaintext"
-    const putA1 = await client.put(providerBase(fixture.agents.a1) + "/cred_a1", { integrationID: "openai", key: a1Key }, { token: operatorToken })
-    const putA2 = await client.put(providerBase(fixture.agents.a2) + "/cred_a2", { integrationID: "openai", key: a2Key }, { token: operatorToken })
-    const listA1 = await client.get(providerBase(fixture.agents.a1), { token: operatorToken })
-    const listA2 = await client.get(providerBase(fixture.agents.a2), { token: operatorToken })
-    const accountsA1 = at(listA1.json, "accounts")
-    const accountsA2 = at(listA2.json, "accounts")
-    const firstA1 = firstRecord(accountsA1)
-    const firstA2 = firstRecord(accountsA2)
-    const cipherA1 = or(stringField(firstA1, "ciphertext"), "")
-    const cipherA2 = or(stringField(firstA2, "ciphertext"), "")
-    const ciphertextStored = all(cipherA1.startsWith("enc:"), cipherA2.startsWith("enc:"), cipherA1 !== cipherA2)
-    const plaintextAbsent = ![a1Key, a2Key].some(marker => bodyText(listA1).includes(marker) || bodyText(putA1).includes(marker))
-    const tenantDenied = await client.get(providerBase(fixture.agents.a1), { token: fixture.keys.tenantA.token })
-    const pass = all(putA1.status === 201, putA2.status === 201, listA1.status === 200, listA2.status === 200,
-      ciphertextStored, plaintextAbsent, denied(tenantDenied, 403, "operator_required"))
+  await recorder.record("r1-9.storage.vault_operator_allowlist", "operator vault write narrow allowlist; tenant/agent path denied", async () => {
+    const aMarker = fixture.markers.a1 + "-vault"
+    const bMarker = fixture.markers.b1 + "-vault"
+    const path = (tenantID: string) => `/api/tenants/${tenantID}/secrets`
+    const putA = await client.post(path(fixture.tenants.a.id), {
+      key: "slack.client_secret", value: aMarker,
+    }, { token: operatorToken })
+    const putB = await client.post(path(fixture.tenants.b.id), {
+      key: "slack.client_secret", value: bMarker,
+    }, { token: operatorToken })
+    const disallowed = await client.post(path(fixture.tenants.a.id), {
+      key: "github.token", value: aMarker,
+    }, { token: operatorToken })
+    const tenantDenied = await client.post(path(fixture.tenants.a.id), {
+      key: "slack.client_secret", value: aMarker,
+    }, { token: fixture.keys.tenantA.token })
+    const agentPath = await client.post(
+      `/api/tenants/${fixture.tenants.a.id}/agents/${fixture.agents.a2.agentID}/secrets`,
+      { key: "slack.client_secret", value: aMarker }, { token: operatorToken },
+    )
+    const read = await client.get(path(fixture.tenants.a.id), { token: operatorToken })
+    const responses = [putA, putB, disallowed, tenantDenied, agentPath, read]
+    const plaintextSecretAbsent = ![aMarker, bMarker].some(marker => responses.some(item => bodyText(item).includes(marker)))
+    const writesOk = all(putA.status === 200, putB.status === 200,
+      booleanField(putA.json, "ok") === true, stringField(putA.json, "key") === "slack.client_secret")
+    const pass = all(writesOk, disallowed.status === 403, tenantDenied.status === 401,
+      agentPath.status === 404, read.status === 405, plaintextSecretAbsent)
     return {
       pass,
       observed: {
-        status: tenantDenied.status, code: or(tenantDenied.code, ""), providerCiphertextOnly: ciphertextStored,
-        plaintextSecretAbsent: plaintextAbsent, ciphertextStored, foreignDenied: tenantDenied.status === 403,
+        status: tenantDenied.status, code: or(tenantDenied.code, ""), vaultScoped: pass,
+        plaintextSecretAbsent, foreignDenied: tenantDenied.status === 401,
+        positiveControl: all(writesOk, disallowed.status === 403, agentPath.status === 404, read.status === 405),
+        expected: "operator write accepts only allowlisted key for default agent; tenant/agent path and read denied",
+        residual: "per-agent vault read/list isolation is not exposed by the narrow operator route; local matrix covers Settings DO",
       },
-      counts: { requests: 5 },
+      counts: { requests: 6 },
     }
   })
 }
 
-async function seedChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
-  const { fixture, client, operatorToken, r2 } = ctx
-  await recorder.record("r1-9.seeds.prefix_isolated", "R2 account seed prefixes/markers isolated per agent", async () => {
-    if (!r2) return { pass: false, observed: { code: "r2_probe_unavailable" } }
-    const putA1 = await client.put(seedBase(fixture.agents.a1) + "/state", { marker: fixture.markers.a1 }, { token: operatorToken })
-    const putA2 = await client.put(seedBase(fixture.agents.a2) + "/state", { marker: fixture.markers.a2 }, { token: operatorToken })
-    const putB1 = await client.put(seedBase(fixture.agents.b1) + "/state", { marker: fixture.markers.b1 }, { token: operatorToken })
-    const prefixA1 = `tenants/${fixture.agents.a1.tenantID}/agents/${fixture.agents.a1.agentID}/account/`
-    const prefixA2 = `tenants/${fixture.agents.a2.tenantID}/agents/${fixture.agents.a2.agentID}/account/`
-    const listA1 = await r2.list(prefixA1)
-    const listA2 = await r2.list(prefixA2)
-    const ownKey = listA1[0]
-    const ownText = ownKey === undefined ? null : await r2.getText(ownKey)
-    const ownProbe = await client.post(seedBase(fixture.agents.a1, "/probe"), { marker: fixture.markers.a1 }, { token: operatorToken })
-    const foreignProbe = await client.post(seedBase(fixture.agents.a1, "/probe"), { marker: fixture.markers.b1 }, { token: operatorToken })
-    const ownMarkerPresent = booleanField(ownProbe.json, "present") === true
-    const foreignMarkerAbsent = booleanField(foreignProbe.json, "present") === false
-    const prefixOwned = all(listA1.length === 1, listA1.every(key => key.startsWith(prefixA1)),
-      listA2.length === 1, listA2.every(key => key.startsWith(prefixA2)), listA1[0] !== listA2[0])
-    const plaintextAbsent = all(ownText !== null, or(ownText, "").startsWith("enc:"),
-      ![fixture.markers.a1, fixture.markers.a2, fixture.markers.b1].some(marker => or(ownText, "").includes(marker)))
-    const pass = all(putA1.status === 201, putA2.status === 201, putB1.status === 201, prefixOwned,
-      ownMarkerPresent, foreignMarkerAbsent, plaintextAbsent)
-    return {
-      pass,
-      observed: {
-        seedScoped: pass, objectPrefixOwned: prefixOwned, ownMarkerPresent, foreignMarkerAbsent,
-        plaintextSecretAbsent: plaintextAbsent, prefixOwned,
-      },
-      counts: { objects: listA1.length + listA2.length },
+async function providerSurfaceCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+  const { fixture, client } = ctx
+  await recorder.record("r1-9.storage.provider_surface_boundary", "provider route requires browser session; CSRF/malformed refused; ciphertext-at-rest residual", async () => {
+    const path = "/api/agent/integrations/openai/connect/key"
+    const malformed = { key: "not a provider key" }
+    const absent = await client.post(path, malformed, {})
+    const tenantKey = await client.post(path, malformed, { token: fixture.keys.tenantA.token })
+    const session = await openBrowserSession(ctx, fixture)
+    if ("code" in session) return { pass: false, observed: { status: session.status, code: session.code } }
+    try {
+      const noCsrf = await client.post(path, malformed, { headers: browserHeaders({ session, csrf: false }) })
+      const bad = await client.post(path, malformed, { headers: browserHeaders({ session }) })
+      const secretAbsent = ![absent, tenantKey, noCsrf, bad].some(item => bodyText(item).includes(malformed.key))
+      const pass = all(absent.status === 401, providerTenantKeyDenied(tenantKey), csrfRefused(noCsrf),
+        bad.status === 400, secretAbsent)
+      return {
+        pass,
+        observed: {
+          status: bad.status, code: or(bad.code, ""),
+          foreignDenied: providerTenantKeyDenied(tenantKey), csrfDenied: csrfRefused(noCsrf),
+          secretsAbsent: secretAbsent, providerCiphertextOnly: false,
+          positiveControl: all(absent.status === 401, bad.status === 400),
+          expected: "provider route requires an owner browser session and refuses CSRF/malformed input; ciphertext-at-rest is residual",
+          residual: "provider connection ciphertext-at-rest and per-agent isolation are not observable through HTTP; local matrix covers AgentProviderStore",
+        },
+        counts: { requests: 4 },
+      }
+    } finally {
+      await session.revoke().catch(() => undefined)
     }
   })
 }
 
 async function checkpointChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
-  const { fixture, client, r2 } = ctx
-  await recorder.record("r1-9.checkpoints.prefix_ownership", "foreign checkpoint routes refused before prefix read", async () => {
-    if (!r2) return { pass: false, observed: { code: "r2_probe_unavailable" } }
-    const bCreate = await client.post(checkpointPath(ctx, fixture.conversations.b1), {
-      bytes: 48, marker: fixture.markers.b1,
-    }, { token: fixture.keys.tenantB.token })
-    const bListBefore = await r2.list(`workspaces/${fixture.conversations.b1}/`)
-    const aRead = await client.get(checkpointPath(ctx, fixture.conversations.b1), { token: fixture.keys.tenantA.token })
-    const aWrite = await client.post(checkpointPath(ctx, fixture.conversations.b1), {
-      bytes: 48, marker: fixture.markers.a1,
+  await recorder.record("r1-9.checkpoints.prefix_ownership", "foreign source-checkpoint routes refused before read; R2 prefix unchanged", async () => {
+    if (!ctx.r2) return { pass: false, observed: { code: "r2_probe_unavailable" } }
+    const { fixture, client, r2 } = ctx
+    const prefix = `workspaces/${fixture.conversations.b1}/`
+    const before = await r2.list(prefix)
+    const own = await client.get(checkpointPath(ctx, fixture.conversations.a1), { token: fixture.keys.tenantA.token })
+    const foreignGet = await client.get(checkpointPath(ctx, fixture.conversations.b1), { token: fixture.keys.tenantA.token })
+    const foreignPost = await client.post(checkpointPath(ctx, fixture.conversations.b1), {
+      marker: fixture.markers.a1,
     }, { token: fixture.keys.tenantA.token })
-    const bListAfter = await r2.list(`workspaces/${fixture.conversations.b1}/`)
-    const bKey = bListBefore[0]
-    const bText = bKey === undefined ? null : await r2.getText(bKey)
-    const foreignPrefixDenied = all(denied(aRead, 403, "conversation_scope_denied"), denied(aWrite, 403, "conversation_scope_denied"))
-    const unchanged = JSON.stringify(bListBefore) === JSON.stringify(bListAfter)
-    const checkpointOwned = all(bCreate.status === 201, bListBefore.length === 1,
-      typeof bKey === "string", or(bKey, "").startsWith(`workspaces/${fixture.conversations.b1}/`),
-      bText !== null, !or(bText, "").includes(fixture.markers.b1))
-    const pass = all(checkpointOwned, foreignPrefixDenied, unchanged)
+    const after = await r2.list(prefix)
+    const foreignPrefixDenied = all(denied(foreignGet, 403, "conversation_scope_denied"),
+      denied(foreignPost, 403, "conversation_scope_denied"))
+    const unchanged = JSON.stringify(before) === JSON.stringify(after)
+    const prefixOwned = all(r2PrefixOnly(before, prefix), r2PrefixOnly(after, prefix))
+    const ownReadable = all(own.status === 200, !responseLeaks(own.json, ctx))
+    const pass = all(ownReadable, foreignPrefixDenied, unchanged, prefixOwned)
     return {
       pass,
       observed: {
-        status: aRead.status, code: or(aRead.code, ""), checkpointOwned, checkpointScoped: checkpointOwned,
-        foreignPrefixDenied, foreignDenied: foreignPrefixDenied, checkpointOwnedBeforeRead: unchanged,
+        status: foreignGet.status, code: or(foreignGet.code, ""), checkpointOwned: prefixOwned,
+        checkpointScoped: prefixOwned, foreignPrefixDenied, foreignDenied: foreignPrefixDenied,
+        checkpointOwnedBeforeRead: unchanged, r2ListingOwnOnly: prefixOwned, positiveControl: ownReadable,
+        expected: "foreign source-checkpoint routes denied before DO/R2; R2 prefix stable under probe",
+        residual: "live source-checkpoint capture requires a prepared bound workspace and container runtime",
       },
-      counts: { requests: 2, objects: bListAfter.length },
+      counts: { requests: 3, objects: before.length + after.length },
     }
   })
 }
@@ -239,12 +252,14 @@ async function workspaceChecks(ctx: SuiteContext, recorder: CheckRecorder): Prom
       stringField(repA1, "repository") === selA1.repository)
     const crossDenied = denied(cross, 403, "conversation_scope_denied")
     const putOk = (status: number) => status === 200 || status === 201
-    const pass = all(putOk(putA1.status), putOk(putB1.status), putOk(putA2.status), getA1.status === 200, separate, crossDenied)
+    const pass = all(putOk(putA1.status), putOk(putB1.status), putOk(putA2.status), getA1.status === 200, separate,
+      crossDenied, !responseLeaks(getA1.json, ctx), !responseLeaks(cross.json, ctx))
     return {
       pass,
       observed: {
         status: cross.status, code: or(cross.code, ""), workspaceScoped: pass,
         workspaceBindingSeparate: separate, foreignDenied: crossDenied,
+        positiveControl: all(putOk(putA1.status), putOk(putB1.status), putOk(putA2.status), getA1.status === 200),
       },
       counts: { requests: 5 },
     }
@@ -253,105 +268,126 @@ async function workspaceChecks(ctx: SuiteContext, recorder: CheckRecorder): Prom
 
 async function browserChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
-  await recorder.record("r1-9.operator.browser_session_boundary", "browser session tenant scope, CSRF, revocation", async () => {
+  await recorder.record("r1-9.operator.browser_session_boundary", "browser session tenant scope, CSRF, origin and revocation", async () => {
     const session = await openBrowserSession(ctx, fixture)
     if ("code" in session) {
       return { pass: false, observed: { status: session.status, code: session.code } }
     }
-    const { sessionID, csrfToken, cookie } = session
-    const headers = (override: { csrf?: string | false } = {}) => browserHeaders({
-      cookie, csrfToken, sessionID,
-      ...(override.csrf === undefined ? {} : { csrf: override.csrf }),
-    })
-    const own = await client.get(conversationPath(fixture, fixture.conversations.a1), { headers: headers() })
-    const cross = await client.get(conversationPath(fixture, fixture.conversations.b1), { headers: headers() })
-    const missingCsrf = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
-      text: fixture.markers.a1, delivery: "queue",
-    }, { headers: headers({ csrf: false }) })
-    const wrongCsrf = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
-      text: fixture.markers.a1, delivery: "queue",
-    }, { headers: headers({ csrf: "wrong-csrf" }) })
-    const crossWrite = await client.post(conversationPath(fixture, fixture.conversations.b1, "messages"), {
-      text: fixture.markers.a1, delivery: "queue",
-    }, { headers: headers() })
-    const crossKeys = await client.get(`/api/tenants/${fixture.tenants.b.id}/keys`, { headers: headers() })
-    const switchCross = await client.post("/api/session/agent", {
-      tenantID: fixture.tenants.b.id, agentID: fixture.agents.b1.agentID,
-    }, { headers: headers() })
-    await session.revoke()
-    const afterRevoke = await client.get(conversationPath(fixture, fixture.conversations.a1), { headers: headers() })
-    const csrfDenied = all(missingCsrf.status === 403, wrongCsrf.status === 403, missingCsrf.code === "csrf_denied")
-    const boundary = all(own.status === 200, denied(cross, 403, "conversation_scope_denied"),
-      denied(crossWrite, 403, "conversation_scope_denied"), crossKeys.status === 403, switchCross.status === 403,
-      !bodyText(cross).includes(fixture.markers.b1))
-    const sessionRevoked = all(afterRevoke.status === 401, any(denied(afterRevoke, 401, "session_revoked"),
-      or(afterRevoke.text, "").includes("session revoked"), or(afterRevoke.text, "").includes("unauthorized")))
-    const pass = all(csrfDenied, boundary, sessionRevoked)
-    return {
-      pass,
-      observed: {
-        status: cross.status, code: or(cross.code, ""), browserBoundaryHeld: boundary, csrfDenied,
-        sessionRevoked, agentSwitchDenied: switchCross.status === 403, secretsAbsent: !responseLeaks(cross.json, ctx),
-      },
-      counts: { requests: 9 },
+    let revoked = false
+    try {
+      const ownPath = conversationPath(fixture, fixture.conversations.a1)
+      const crossPath = conversationPath(fixture, fixture.conversations.b1)
+      const messageBody = { text: fixture.markers.a1, delivery: "queue" }
+      const own = await client.get(ownPath, { headers: browserHeaders({ session }) })
+      const cross = await client.get(crossPath, { headers: browserHeaders({ session }) })
+      const missingCsrf = await client.post(`${ownPath}/messages`, messageBody, {
+        headers: browserHeaders({ session, csrf: false }),
+      })
+      const wrongCsrf = await client.post(`${ownPath}/messages`, messageBody, {
+        headers: browserHeaders({ session, csrf: "wrong-csrf" }),
+      })
+      const wrongOrigin = await client.post(`${ownPath}/messages`, messageBody, {
+        headers: browserHeaders({ session, origin: "https://evil.invalid" }),
+      })
+      const crossWrite = await client.post(`${crossPath}/messages`, messageBody, {
+        headers: browserHeaders({ session }),
+      })
+      const crossKeys = await client.get(`/api/tenants/${fixture.tenants.b.id}/keys`, {
+        headers: browserHeaders({ session }),
+      })
+      const switchCross = await client.post("/api/session/agent", {
+        tenantID: fixture.tenants.b.id, agentID: fixture.agents.b1.agentID,
+      }, { headers: browserHeaders({ session }) })
+      const csrfDenied = all(csrfRefused(missingCsrf), csrfRefused(wrongCsrf), csrfRefused(wrongOrigin))
+      const crossDenied = browserConversationDenied(cross)
+      const crossWriteDenied = browserConversationDenied(crossWrite)
+      const keysDenied = all(crossKeys.status === 403, sessionBindingDenied(crossKeys))
+      const switchDenied = all(switchCross.status === 403, sessionBindingDenied(switchCross))
+      const boundary = all(own.status === 200, crossDenied, crossWriteDenied, keysDenied, switchDenied,
+        !bodyText(cross).includes(fixture.markers.b1), !responseLeaks(cross.json, ctx))
+      await session.revoke()
+      revoked = true
+      const afterRevoke = await client.get(ownPath, { headers: browserHeaders({ session }) })
+      const sessionRevoked = all(afterRevoke.status === 401,
+        any(denied(afterRevoke, 401, "session_revoked"), /unauthori[sz]ed|session revoked/i.test(bodyText(afterRevoke))))
+      const pass = all(csrfDenied, boundary, sessionRevoked)
+      return {
+        pass,
+        observed: {
+          status: cross.status, code: or(cross.code, ""), browserBoundaryHeld: boundary, csrfDenied,
+          sessionRevoked, agentSwitchDenied: switchDenied, ownReadOk: own.status === 200,
+          originRejected: csrfRefused(wrongOrigin), foreignDenied: all(crossDenied, crossWriteDenied, keysDenied),
+          secretsAbsent: !responseLeaks(cross.json, ctx),
+          positiveControl: own.status === 200,
+        },
+        counts: { requests: 11 },
+      }
+    } finally {
+      if (!revoked) await session.revoke().catch(() => undefined)
     }
   })
 }
 
 async function mcpChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
-  const { fixture, client, db } = ctx
-  await resetQuotaSeed(db)
-  await applyQuotaPolicies(db, {
-    account: { maxContainers: 4 },
-    tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 2 }, { tenantID: fixture.tenants.b.id, maxContainers: 2 }],
-  })
+  const { fixture, client } = ctx
   await recorder.record("r1-9.mcp.principal_isolation", "MCP auth/scope/capability isolation and no credential leak", async () => {
-    const absent = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { headers: MCP_ACCEPT_HEADERS })
-    const operator = await client.post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { token: ctx.operatorToken, headers: MCP_ACCEPT_HEADERS })
-    const started = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
-      text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-mcp-own`,
-    }, { token: fixture.keys.tenantA.token })
-    const turnID = stringField(asRecord(at(started.json, "turn")), "id")
-    if (!turnID) return { pass: false, observed: { status: started.status, code: or(started.code, "turn_start_failed") } }
-    const rpcCall = (token: string, conversation: string, turn: string) => client.post("/mcp", {
+    const mcpConversation = `tenant:${fixture.agents.a1.tenantID}:agent:${fixture.agents.a1.agentID}:${fixture.channels.a1}:g1q-${ctx.runID}-mcp`
+    const listCall = (token?: string) => client.post("/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/list", params: {},
+    }, { ...(token === undefined ? {} : { token }), headers: MCP_ACCEPT_HEADERS })
+    const toolsList = await listCall(fixture.keys.tenantA.token)
+    const absent = await listCall()
+    const operator = await listCall(ctx.operatorToken)
+    const tools = at(mcpPayload(toolsList), "result", "tools")
+    const toolNames = Array.isArray(tools) ? tools.map(item => stringField(item, "name")) : []
+    const toolsListed = all(toolsList.status === 200, ["status", "questions", "submit", "read", "cancel"]
+      .every(name => toolNames.includes(name)))
+    const rpcCall = (token: string, conversation: string) => client.post("/mcp", {
       jsonrpc: "2.0", id: 2, method: "tools/call",
-      params: { name: "status", arguments: { conversation, turn } },
+      params: { name: "questions", arguments: { conversation } },
     }, { token, headers: MCP_ACCEPT_HEADERS })
-    const own = await rpcCall(fixture.keys.tenantA.token, fixture.conversations.a1, turnID)
-    const cross = await rpcCall(fixture.keys.tenantA.token, fixture.conversations.b1, "turn_1")
+    const own = await rpcCall(fixture.keys.tenantA.token, mcpConversation)
     const ownResult = mcpResult(own)
+    const ownQuestions = at(ownResult.structuredContent, "questions")
+    const ownOk = all(own.status === 200, ownResult.isError !== true, Array.isArray(ownQuestions))
+    const cross = await rpcCall(fixture.keys.tenantA.token, fixture.conversations.b1)
     const crossResult = mcpResult(cross)
     const crossText = bodyText(cross)
-    const foreignDenied = all(cross.status === 200, crossResult.isError === true, crossText.includes("conversation_scope_denied"))
-    const ownOk = all(own.status === 200, ownResult.isError !== true,
-      stringField(asRecord(at(ownResult.structuredContent, "turn")), "id") === turnID)
+    const foreignDenied = all(cross.status === 200, crossResult.isError === true,
+      crossText.includes("conversation_scope_denied"))
     const revocable = await mintKey(client, ctx.operatorToken, {
       tenantID: fixture.tenants.a.id, name: "g1q mcp revocable", scope: { kind: "agent", agentID: fixture.agents.a1.agentID },
       capabilities: ["conversations:read"],
     })
     await revokeKey(client, ctx.operatorToken, { tenantID: revocable.tenantID, keyID: revocable.keyID })
-    const revoked = await rpcCall(revocable.token, fixture.conversations.a1, turnID)
+    const revoked = await rpcCall(revocable.token, mcpConversation)
     const scopedKey = await mintKey(client, ctx.operatorToken, {
       tenantID: fixture.tenants.a.id, name: "g1q mcp read only", scope: { kind: "agent", agentID: fixture.agents.a1.agentID },
       capabilities: ["conversations:read"],
     })
     const submitDenied = await client.post("/mcp", {
       jsonrpc: "2.0", id: 3, method: "tools/call",
-      params: { name: "submit", arguments: { conversation: fixture.conversations.a1, text: fixture.markers.a1 } },
+      params: { name: "submit", arguments: { conversation: mcpConversation, text: fixture.markers.a1 } },
     }, { token: scopedKey.token, headers: MCP_ACCEPT_HEADERS })
-    const capabilityDenied = all(mcpResult(submitDenied).isError === true, bodyText(submitDenied).includes("insufficient_capability"))
-    const secretAbsent = all(!responseLeaks(cross.json, ctx), !bodyText(own).includes(fixture.keys.tenantA.token))
+    const capabilityDenied = all(mcpResult(submitDenied).isError === true,
+      bodyText(submitDenied).includes("insufficient_capability"))
+    const secretAbsent = all(!responseLeaks(cross.json, ctx), !responseLeaks(own.json, ctx),
+      !bodyText(own).includes(fixture.keys.tenantA.token))
     const isolation = all(ownOk, foreignDenied, capabilityDenied, secretAbsent)
     const absentDenied = all(absent.status === 401, absent.json !== undefined,
       any(absent.code === "invalid_api_key", absent.code === "unauthorized"))
-    const pass = all(absentDenied, denied(operator, 403, "operator_token_not_allowed"), isolation, denied(revoked, 401, "revoked"))
+    const pass = all(toolsListed, absentDenied, denied(operator, 403, "operator_token_not_allowed"),
+      isolation, denied(revoked, 401, "revoked"))
     return {
       pass,
       observed: {
         status: cross.status, code: or(cross.code, ""), mcpPrincipalScoped: isolation,
-        mcpAbsentDenied: absentDenied, mcpOperatorDenied: denied(operator, 403, "operator_token_not_allowed"),
+        mcpAbsentDenied: absentDenied,
+        mcpOperatorDenied: denied(operator, 403, "operator_token_not_allowed"),
         mcpForeignDenied: foreignDenied, mcpRevokedDenied: denied(revoked, 401, "revoked"),
         mcpIsolationHeld: isolation, mcpSecretAbsent: secretAbsent,
+        positiveControl: all(toolsListed, ownOk),
+        expected: "tools/list authenticated with MCP enabled; own questions works; foreign/revoked/capability denied",
       },
       counts: { requests: 7 },
     }
@@ -365,52 +401,64 @@ async function activeLeaseCount(ctx: SuiteContext): Promise<number> {
   return rows.results.length
 }
 
-async function faultChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+async function resolverOutageProbe(ctx: SuiteContext, fault: "d1_table" | "missing_tenancy"): Promise<{
+  closed: boolean
+  statuses: number[]
+  codes: string[]
+}> {
   const { fixture, client } = ctx
   const setFault = ctx.seams?.platformFault
-  await recorder.record("r1-9.d1.fault_variants", "D1 table fault and missing TENANCY fail closed without lease", async () => {
-    if (!setFault) return { pass: false, observed: { code: "fault_seam_unavailable" } }
+  if (!setFault) return { closed: false, statuses: [], codes: [] }
+  const results: HttpResult[] = []
+  try {
+    await setFault(fault)
+    results.push(
+      await client.get("/api/limits", { token: fixture.keys.tenantA.token }),
+      await client.get("/api/usage", { token: fixture.keys.tenantA.token }),
+      await client.get("/api/agent/preferences", { token: fixture.keys.tenantA.token }),
+      await client.get("/api/conversations", { token: fixture.keys.tenantA.token }),
+      await client.get(conversationPath(fixture, fixture.conversations.a1), { token: fixture.keys.tenantA.token }),
+      await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
+        text: fixture.markers.a1, delivery: "queue",
+      }, { token: fixture.keys.tenantA.token }),
+    )
+  } finally {
+    await setFault("none")
+  }
+  const closed = results.every(item => item.status === 503 && typeof item.code === "string" && item.code.length > 0)
+  return { closed, statuses: results.map(item => item.status), codes: results.map(item => item.code ?? "") }
+}
+
+async function faultChecks(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
+  const setFault = ctx.seams?.platformFault
+  if (!setFault) return
+  await recorder.record("r1-9.d1.fault_variants", "offline injected fault seam: D1/missing-TENANCY/resolver outages fail closed 503 without lease", async () => {
     const beforeLeases = await activeLeaseCount(ctx)
-    let d1Closed = false
-    let missingClosed = false
-    try {
-      await setFault("d1_table")
-      const aConv = await client.get(conversationPath(fixture, fixture.conversations.a1), { token: fixture.keys.tenantA.token })
-      const aLimits = await client.get("/api/limits", { token: fixture.keys.tenantA.token })
-      const aMsg = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
-        text: fixture.markers.a1, delivery: "queue",
-      }, { token: fixture.keys.tenantA.token })
-      d1Closed = all(aConv.status === 503, aLimits.status === 503, aMsg.status === 503)
-      await setFault("missing_tenancy")
-      const mLimits = await client.get("/api/limits", { token: fixture.keys.tenantA.token })
-      const mMsg = await client.post(conversationPath(fixture, fixture.conversations.a1, "messages"), {
-        text: fixture.markers.a1, delivery: "queue",
-      }, { token: fixture.keys.tenantA.token })
-      const mConv = await client.get(conversationPath(fixture, fixture.conversations.a1), { token: fixture.keys.tenantA.token })
-      missingClosed = all(mLimits.status === 503, mMsg.status === 503, mConv.status === 503)
-    } finally {
-      await setFault("none")
-    }
+    const d1 = await resolverOutageProbe(ctx, "d1_table")
+    const missing = await resolverOutageProbe(ctx, "missing_tenancy")
     const afterLeases = await activeLeaseCount(ctx)
     const noLease = afterLeases === beforeLeases
-    const pass = all(d1Closed, missingClosed, noLease)
+    const pass = all(d1.closed, missing.closed, noLease)
     return {
       pass,
       observed: {
-        d1FaultFailClosed: d1Closed, missingTenancyFailClosed: missingClosed,
-        tableFaultFailClosed: all(d1Closed, missingClosed), failedClosed: pass,
+        mode: "offline-injected-fault-seam",
+        d1FaultFailClosed: d1.closed, missingTenancyFailClosed: missing.closed,
+        tableFaultFailClosed: all(d1.closed, missing.closed), failedClosed: pass,
+        expected: "explicitly offline injected fault seam: D1/missing-TENANCY and resolver outage probes fail closed 503",
+        residual: "deployed fault injection requires a separate disposable deployment variant",
       },
-      counts: { requests: 5, leases: afterLeases - beforeLeases },
+      counts: { requests: 12, leases: afterLeases - beforeLeases },
     }
   })
 }
 
 export async function runR19Extended(ctx: SuiteContext): Promise<SuiteOutput> {
   const recorder = new CheckRecorder("r1-9-extended")
+  const hasFaultSeam = typeof ctx.seams?.platformFault === "function"
   await preferencesChecks(ctx, recorder)
   await vaultChecks(ctx, recorder)
-  await providerChecks(ctx, recorder)
-  await seedChecks(ctx, recorder)
+  await providerSurfaceCheck(ctx, recorder)
   await checkpointChecks(ctx, recorder)
   await workspaceChecks(ctx, recorder)
   await browserChecks(ctx, recorder)
@@ -418,15 +466,13 @@ export async function runR19Extended(ctx: SuiteContext): Promise<SuiteOutput> {
   await faultChecks(ctx, recorder)
   return recorder.output(
     [
-      "R1-9 extended suite covers storage/seed/checkpoint/workspace/operator-browser/MCP boundaries and offline D1 fault variants.",
-      "R2 object listing uses the injected staging R2 probe; an absent probe fails the affected check rather than passing.",
-      "Browser sessions use a synthetic owner login fixture and invalidate on session revocation; no real account or cookie is used.",
-      "D1 table-fault and missing-TENANCY variants require the injectable platform fault seam in offline mode.",
+      "R1-9 extended suite uses real product routes for preferences, operator vault allowlist, provider surface boundary, source-checkpoint prefix denial, workspace repository bindings, browser-session boundaries and MCP principal isolation.",
+      "R2 probes are read-only over the injected staging CLI contract; checkpoint prefix ownership fails closed when the probe is absent.",
+      hasFaultSeam
+        ? "D1 table-fault, missing-TENANCY and representative resolver-outage probes run only through the explicitly offline injected platform fault seam."
+        : "D1 table-fault, missing-TENANCY and resolver-outage probes were not run on this target; they require an injectable fault seam or a separate disposable deployment variant.",
+      "Provider ciphertext-at-rest, account-seed prefix isolation, live source-checkpoint capture and deployed resolver outages are explicit residuals, not claimed as deployed passes.",
     ],
-    [
-      "Deployed receipts still require user-approved staging; offline fakes do not create a deployed receipt.",
-      "Real-container own/foreign seed marker probes and raw D1 timeout observability remain staging follow-ups.",
-      "MCP branch tool calls and full browser UX evidence remain configured follow-ups.",
-    ],
+    extendedDocumentedResiduals({ hasFaultSeam }),
   )
 }

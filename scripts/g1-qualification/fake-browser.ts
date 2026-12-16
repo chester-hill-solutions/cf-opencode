@@ -1,6 +1,14 @@
 import type { FakeDeployment } from "./fake-deployment"
 
-export interface FakePreference { version: number; workspaceBranch: string; dailyBudgetUSD: number }
+export interface FakePreference {
+  version: number
+  workspaceBranch: string
+  workspaceRepo: string
+  model: string
+  pollSeconds: number
+  streaming: boolean
+  dailyBudgetUSD: number
+}
 interface FakeBrowserSession { sessionID: string; tenantID: string; agentID: string; csrf: string; revoked: boolean }
 const json = (body: unknown, status = 200) => Response.json(body, { status })
 
@@ -44,6 +52,7 @@ export class FakeBrowserBackend {
     this.sessions.set(sessionID, session)
     return json({
       sessionID, csrfToken: csrf, cookie: "g1q-session=" + sessionID,
+      origin: "https://staging.invalid", agentScope: "initial",
       binding: { tenantID: record.tenantID, agentID: record.agentID },
     }, 201)
   }
@@ -120,10 +129,33 @@ export class FakeBrowserBackend {
 
   private async apiRoute(session: FakeBrowserSession, request: Request, url: URL): Promise<Response> {
     const parts = url.pathname.split("/").filter(Boolean)
+    if (parts[0] === "api" && parts[1] === "agent" && parts[2] === "integrations") {
+      return this.providerSurfaceRoute(session, request, url)
+    }
+    return this.resourceRoute(session, request, parts)
+  }
+
+  private async resourceRoute(session: FakeBrowserSession, request: Request, parts: string[]): Promise<Response> {
     if (parts[0] === "api" && parts[1] === "tenants") return this.tenantRoute(session, request, parts)
     if (parts[0] === "api" && parts[1] === "usage" && request.method === "GET") return this.usageView(session)
     if (parts[0] === "api" && parts[1] === "conversations") return this.conversationRoute(session, request, parts)
     return json({ error: "not found" }, 404)
+  }
+
+  private providerSurfaceRoute(session: FakeBrowserSession, request: Request, url: URL): Promise<Response> | Response {
+    if (request.method !== "GET" && this.csrfInvalid(session, request)) {
+      return json({ error: "invalid csrf token" }, 403)
+    }
+    if (request.method !== "POST" || url.pathname !== "/api/agent/integrations/openai/connect/key") {
+      return json({ error: "Unsupported provider request." }, 400)
+    }
+    return request.json().catch(() => null).then(body => {
+      const key = body && typeof body === "object" ? (body as { key?: unknown }).key : undefined
+      if (typeof key !== "string" || !/^[!-~]{1,8192}$/.test(key)) {
+        return json({ error: "Unsupported provider request." }, 400)
+      }
+      return json({ error: "provider runtime unavailable" }, 503)
+    })
   }
 
   private tenantRoute(session: FakeBrowserSession, request: Request, parts: string[]): Response {

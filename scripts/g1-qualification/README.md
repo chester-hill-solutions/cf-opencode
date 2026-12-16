@@ -14,7 +14,7 @@ requires user-approved, disposable staging resources.
 | `http.ts` | Bounded HTTP and SSE client. Retries only pre-request edge failures (404 Cloudflare edge `error code: 1042` or connection-refused/DNS before request), never timeouts, 4xx/5xx responses or mid-stream failures. |
 | `seed.ts` / `d1.ts` | Operator API seeding for tenants, agents, channel bindings and all three key scopes; D1 policy/lease/seed helpers through an injected D1 abstraction. |
 | `r1-9.ts` | Core R1-9 identity, state, interactions, revocation (immediate + SSE close) and quota containment checks. |
-| `r1-9-extended.ts` | R1-9 storage/preferences/vault/provider-ciphertext/seed prefixes, checkpoint/workspace isolation, browser-session boundary, MCP principal isolation and D1-fault/missing-TENANCY variants through injectable seams. |
+| `r1-9-extended.ts` | R1-9 product-surface coverage for preferences, operator vault allowlist, provider route boundary, checkpoint foreign-route/R2 prefix, workspace repository bindings, browser-session boundary and MCP principal isolation. D1/missing-TENANCY/resolver faults run only through the explicitly offline fault seam; provider ciphertext-at-rest and account-seed prefix rows are documented deployed residuals. |
 | `r1-8.ts` | R1-8 caps (agent/tenant/account), limits/usage projection, typed 429/503 fail-closed, queued blocked state, and lease renewal stop through an injectable timing seam. |
 | `r1-8-extended.ts` | R1-8 storage bytes/objects refusal before R2 commit, container-minute ceiling, USD admission ceiling and unknown-cost blocker, queue retry metadata, unconfirmed lease-stop retention, legacy lease cutover, quota alert evaluation (delivery gap recorded). |
 | `r1-3.ts` | Passive R1-3 lifecycle inspection reads (turns, turn status, recovery, debug, runtime isolation, operator leases/limits) with secret/marker leak scan. |
@@ -100,10 +100,13 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
   Container-minute metering is exercised with durable interval rows offline;
   real renewal-job timing and external alert delivery remain staging gaps
   (alert evaluation records `alertDeliveryGap: true`).
-- R1-9 extended offline cases use injectable R2/browser/fault seams; deployed
-  staging wiring for R2 object listing, synthetic browser-owner accounts, raw
-  D1 promise timeout observation and the separate missing-`TENANCY` deployment
-  variant remain operator/EM follow-ups.
+- R1-9 extended now uses real product routes for preferences, the narrow
+  operator vault allowlist, provider surface boundary, source-checkpoint
+  foreign denial with R2 probe, workspace repository bindings, the real
+  Better Auth owner session fixture and MCP principal isolation. Provider
+  ciphertext-at-rest, per-agent account-seed write/read/injection, live
+  source-checkpoint capture and deployed resolver-outage/fault injection remain
+  explicit residuals; local R1-9 matrix tests cover the underlying boundaries.
 - R1-3 mutating actions and idle-close/lease-renewal triggers are injectable
   seams offline; production `IDLE_CLOSE_SECONDS=300`, real renewal job timing
   and real container image+R2 cold restore remain staging measurements.

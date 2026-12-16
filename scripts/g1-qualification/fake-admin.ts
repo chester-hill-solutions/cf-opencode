@@ -5,7 +5,35 @@ import type { FakePreference } from "./fake-browser"
 const json = (body: unknown, status = 200) => Response.json(body, { status })
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 const agentKey = (tenantID: string, agentID: string) => tenantID + ":" + agentID
+const preferenceDefaults: FakePreference = {
+  version: 1, workspaceBranch: "main", workspaceRepo: "", model: "opencode/deepseek-v4.1-flash",
+  pollSeconds: 2, streaming: true, dailyBudgetUSD: 22,
+}
 interface FakeProviderAccount { id: string; integrationID: string; ciphertext: string }
+
+function validBranch(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)
+}
+
+function validRepo(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256
+}
+
+function validModel(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 192
+}
+
+function validPoll(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= 60
+}
+
+function validPreferenceFields(record: Record<string, unknown>): Record<string, unknown> | undefined {
+  const { workspaceRepo, workspaceBranch, model, pollSeconds, streaming } = record
+  const valid = validRepo(workspaceRepo) && validBranch(workspaceBranch) && validModel(model) &&
+    validPoll(pollSeconds) && typeof streaming === "boolean"
+  if (!valid) return undefined
+  return { workspaceRepo, workspaceBranch, model, pollSeconds, streaming }
+}
 
 /** Synthetic admin/vault/provider/seed routes for the offline G1 suites. */
 export class FakeAdminRoutes {
@@ -46,18 +74,30 @@ export class FakeAdminRoutes {
       return json({ error: "insufficient capability", code: "insufficient_capability", capability: "settings:write" }, 403)
     }
     const id = agentKey(agent.tenantID, agent.agentID)
-    const current = this.preferences.get(id) ?? { version: 1, workspaceBranch: "main", dailyBudgetUSD: 22 }
+    const current = this.preferences.get(id) ?? { ...preferenceDefaults }
     if (request.method === "GET") return json({ ...current, tenantID: agent.tenantID, agentID: agent.agentID })
     return request.json().then(body => this.savePreference(body, id, current, agent))
   }
 
-  private savePreference(body: unknown, id: string, current: FakePreference, agent: { tenantID: string; agentID: string }): Response {
+  private preferencePatch(body: unknown, current: FakePreference): Record<string, unknown> | Response {
     const record = typeof body === "object" && body !== null ? body as Record<string, unknown> : {}
-    const next: FakePreference = {
-      version: current.version + 1,
-      workspaceBranch: typeof record.workspaceBranch === "string" ? record.workspaceBranch : current.workspaceBranch,
-      dailyBudgetUSD: typeof record.dailyBudgetUSD === "number" ? record.dailyBudgetUSD : current.dailyBudgetUSD,
+    const editable = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming"] as const
+    const expectedVersion = record.expectedVersion
+    const versionOk = typeof expectedVersion === "number" && Number.isSafeInteger(expectedVersion)
+    if (!editable.every(key => Object.hasOwn(record, key)) || !versionOk) {
+      return json({ error: "Send the five editable preferences and their original version." }, 400)
     }
+    if (expectedVersion !== current.version) {
+      return json({ error: "These settings changed elsewhere. Reload the latest version before saving." }, 409)
+    }
+    const patch = validPreferenceFields(record)
+    return patch ?? json({ error: "Invalid preferences update." }, 400)
+  }
+
+  private savePreference(body: unknown, id: string, current: FakePreference, agent: { tenantID: string; agentID: string }): Response {
+    const patch = this.preferencePatch(body, current)
+    if (patch instanceof Response) return patch
+    const next: FakePreference = { ...current, ...patch, version: current.version + 1 } as FakePreference
     this.preferences.set(id, next)
     return json({ ...next, tenantID: agent.tenantID, agentID: agent.agentID })
   }
@@ -78,35 +118,32 @@ export class FakeAdminRoutes {
     return created
   }
 
+  /** Mirrors the narrow product operator vault write: POST /api/tenants/:id/secrets. */
   vaultRoute(request: Request, url: URL): Response | Promise<Response> {
-    const denied = this.operatorOnly(request)
-    if (denied) return denied
-    const target = this.adminTarget(url, "secrets")
-    if (!target) return json({ error: "not found" }, 404)
-    const map = this.vaultMap(target.id)
-    if (target.length === 6) return this.vaultCollection(request, map)
-    if (target.tail === "get" && request.method === "POST") return this.vaultGet(request, map)
-    return json({ error: "not found" }, 404)
+    const parts = url.pathname.split("/").filter(Boolean)
+    if (!(parts[0] === "api" && parts[1] === "tenants" && parts[3] === "secrets" && parts.length === 4)) {
+      return json({ error: "not found" }, 404)
+    }
+    const auth = this.deployment.auth(request)
+    if (auth.kind !== "operator") return json({ error: "unauthorized" }, 401)
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+    const tenantID = parts[2] ?? ""
+    if (!this.deployment.tenants.has(tenantID)) return json({ error: "not found" }, 404)
+    return request.json().catch(() => null).then(body => this.operatorSecretPut(body, tenantID))
   }
 
-  private vaultCollection(request: Request, map: Map<string, string>): Response | Promise<Response> {
-    if (request.method === "GET") return json({ keys: [...map.keys()] })
-    if (request.method === "POST") return request.json().then(body => this.vaultPut(body, map))
-    return json({ error: "not found" }, 404)
-  }
-
-  private vaultPut(body: unknown, map: Map<string, string>): Response {
-    const record = body as { key?: unknown; value?: unknown }
-    if (typeof record.key !== "string" || typeof record.value !== "string") return json({ error: "invalid secret" }, 400)
-    map.set(record.key, record.value)
+  private operatorSecretPut(body: unknown, tenantID: string): Response {
+    const record = typeof body === "object" && body !== null ? body as { key?: unknown; value?: unknown } : {}
+    if (record.key !== "slack.client_secret") {
+      return json({ error: "secret key is not writable by the operator" }, 403)
+    }
+    if (typeof record.value !== "string" || record.value.length === 0 || record.value.length > 2048) {
+      return json({ error: "value must be a non-empty string of at most 2048 characters" }, 400)
+    }
+    const agentID = this.deployment.agentOrder.find(id => this.deployment.agents.get(id)?.tenantID === tenantID)
+    if (!agentID) return json({ error: "tenant has no default agent" }, 409)
+    this.vaultMap(agentKey(tenantID, agentID)).set(record.key, record.value)
     return json({ ok: true, key: record.key })
-  }
-
-  private vaultGet(request: Request, map: Map<string, string>): Promise<Response> {
-    return request.json().then(body => {
-      const key = (body as { key?: unknown }).key
-      return json({ value: typeof key === "string" ? map.get(key) ?? null : null })
-    })
   }
 
   providerRoute(request: Request, url: URL): Response | Promise<Response> {

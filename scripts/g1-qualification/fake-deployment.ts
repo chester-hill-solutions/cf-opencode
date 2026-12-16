@@ -495,7 +495,8 @@ export class FakeDeployment {
   private handleTenantGet(convKey: string, suffix: string[]): Response {
     const conversation = this.ensureConversation(convKey)
     if (suffix.length === 0) return json({ phase: conversation.phase, seen: [], pending: {} })
-    if (suffix[0] === "context" || suffix[0] === "questions") return json({ ok: true })
+    if (suffix[0] === "context") return json({ ok: true })
+    if (suffix[0] === "questions") return json({ questions: [] })
     if (suffix[0] === "turns") return this.handleTurnsGet(conversation, suffix)
     return json({ ok: true })
   }

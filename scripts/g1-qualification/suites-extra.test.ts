@@ -107,25 +107,47 @@ function expectReceipt(output: SuiteOutput, harness: Harness): void {
 }
 
 describe("remaining G1 offline qualification suites", () => {
-  test("R1-9 extended storage/checkpoint/workspace/browser/MCP/D1-fault checks pass and redact", async () => {
+  test("R1-9 extended product-surface checks pass and redact; residuals stay explicit", async () => {
     const harness = await setup()
     try {
+      harness.backend.r2.set(`workspaces/${harness.fixture.conversations.b1}/fixture.tar.gz`, "enc:seeded")
       const output = await runR19Extended(harness.ctx)
       expectAllPass(output)
-      expect(output.checks.length).toBeGreaterThanOrEqual(9)
+      expect(output.checks.length).toBe(8)
+      expect(output.checks.map(check => check.checkID)).toEqual([
+        "r1-9.storage.preferences_scoped", "r1-9.storage.vault_operator_allowlist",
+        "r1-9.storage.provider_surface_boundary", "r1-9.checkpoints.prefix_ownership",
+        "r1-9.workspace.repository_scoped", "r1-9.operator.browser_session_boundary",
+        "r1-9.mcp.principal_isolation", "r1-9.d1.fault_variants",
+      ])
+      const fault = output.checks.find(check => check.checkID === "r1-9.d1.fault_variants")
+      expect(fault?.observed.mode).toBe("offline-injected-fault-seam")
+      expect(output.residuals.join(" ")).toContain("Provider connection ciphertext-at-rest")
+      expect(output.residuals.join(" ")).toContain("account-seed write/read/injection")
       expectReceipt(output, harness)
       expect(CONFIGURED_SUITES["r1-9-extended"].status).toBe("implemented")
     } finally { harness.stop() }
   })
 
-  test("R1-9 extended fails affected checks when R2 probe is unavailable", async () => {
+  test("R1-9 extended omits fault check and records residual without an injected fault seam", async () => {
+    const harness = await setup()
+    try {
+      const ctx = { ...harness.ctx, seams: undefined }
+      const output = await runR19Extended(ctx)
+      expectAllPass(output)
+      expect(output.checks.find(check => check.checkID === "r1-9.d1.fault_variants")).toBeUndefined()
+      expect(output.residuals.join(" ")).toContain("separate disposable deployment variant")
+    } finally { harness.stop() }
+  })
+
+  test("R1-9 extended fails checkpoint probe when R2 probe is unavailable", async () => {
     const harness = await setup()
     try {
       const ctx = { ...harness.ctx, r2: undefined }
       const output = await runR19Extended(ctx)
-      expect(output.checks.find(c => c.checkID === "r1-9.seeds.prefix_isolated")?.pass).toBe(false)
       expect(output.checks.find(c => c.checkID === "r1-9.checkpoints.prefix_ownership")?.pass).toBe(false)
       expect(output.checks.find(c => c.checkID === "r1-9.workspace.repository_scoped")?.pass).toBe(true)
+      expect(output.checks.find(c => c.checkID === "r1-9.seeds.prefix_isolated")).toBeUndefined()
     } finally { harness.stop() }
   })
 
