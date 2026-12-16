@@ -126,7 +126,10 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
   remain gated manual follow-ups in `CONFIGURED_SUITES`; no paid inference or
   real Slack/GitHub connector is used. Expired-cursor SSE reset is only
   triggerable after event-log pruning (>200 events) and is recorded as a residual
-  on a fresh log rather than falsely passing.
+  on a fresh log rather than falsely passing. G1-C paces message submissions and
+  retries only the staging `RATE_LIMITED` 429 contract (bounded attempts,
+  honoring `Retry-After`) with receipt diagnostics; `quota_exceeded` 429s are
+  never retried or masked.
 - `run.ts` now invokes all implemented suites. Wiring deployed seams/fixtures
   for the new suites (R2/egress/lifecycle probes, browser session fixture,
   manual browser/Slack phases) in the owner workflow is noted for EM/CoS

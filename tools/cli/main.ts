@@ -231,7 +231,9 @@ if (import.meta.main) {
     })
     process.stdout.write(`${JSON.stringify(payload)}\n`)
   } catch (error) {
-    const message = error instanceof CliError ? `${error.status} ${error.code}` : error instanceof Error ? error.message : String(error)
+    const message = error instanceof CliError
+      ? `${error.status} ${error.code}${error.retryAfter ? ` retry-after=${error.retryAfter}` : ""}`
+      : error instanceof Error ? error.message : String(error)
     process.stderr.write(`cf-opencode: ${message}\n`)
     process.exitCode = 1
   }

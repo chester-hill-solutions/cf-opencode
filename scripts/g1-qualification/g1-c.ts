@@ -4,8 +4,28 @@ import {
   resolveSeams, responseLeaks, stringField, waitForPoll, type SuiteContext, type SuiteOutput,
 } from "./runner"
 import { createNeutralClient } from "./neutral-client"
+import {
+  createRequestPacer, DEFAULT_RATE_LIMIT_POLICY, isRateLimitedError, retryAfterDelayMs, type RequestPacer,
+} from "./rate-limit"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
 import { G1C_PROMPT_HOLD, G1C_PROMPT_QUESTION } from "../../src/g1c-synthetic"
+
+const G1C_SUBMIT_PACE_MS = 1_100
+const pacers = new WeakMap<SuiteContext, RequestPacer>()
+
+function pacerFor(ctx: SuiteContext): RequestPacer {
+  let pacer = pacers.get(ctx)
+  if (!pacer) {
+    const seams = resolveSeams(ctx)
+    pacer = createRequestPacer({
+      intervalMs: ctx.seams === undefined ? G1C_SUBMIT_PACE_MS : 0,
+      sleep: seams.sleep,
+      now: seams.now,
+    })
+    pacers.set(ctx, pacer)
+  }
+  return pacer
+}
 
 function uniqueConversation(ctx: SuiteContext, suffix: string): string {
   return `tenant:${ctx.fixture.tenants.a.id}:agent:${ctx.fixture.agents.a1.agentID}:${ctx.fixture.channels.a1}:g1c-${ctx.runID}-${suffix}`
@@ -36,15 +56,52 @@ async function runCli(args: string[], env: { url: string; token: string }): Prom
     new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
   ])
   if (code !== 0) {
-    const match = /cf-opencode: (\d{3}) ([a-z0-9_.-]+)/.exec(stderr.trim())
+    const match = /cf-opencode: (\d{3}) ([A-Za-z0-9_.-]+)(?: retry-after=([^\s]+))?/.exec(stderr.trim())
     throw {
       status: match ? Number(match[1]) : 1,
       code: match ? match[2] : stderr.trim().slice(0, 120) || "cli_failed",
+      ...(match?.[3] ? { retryAfter: match[3] } : {}),
     }
   }
   const trimmed = stdout.trim()
   if (trimmed.length === 0 || trimmed === "undefined") return null
   return JSON.parse(trimmed) as unknown
+}
+
+interface CliSubmitResult {
+  payload: unknown
+  attempts: number
+  rateLimited: boolean
+  rateLimitWaitMs: number
+  retryAfter?: string
+}
+
+async function runCliSubmit(ctx: SuiteContext, args: string[], env: { url: string; token: string }): Promise<CliSubmitResult> {
+  const sleep = resolveSeams(ctx).sleep
+  const pacer = pacerFor(ctx)
+  let attempts = 0
+  let rateLimited = false
+  let waitMs = 0
+  let retryAfter: string | undefined
+  for (;;) {
+    attempts += 1
+    await pacer.wait()
+    try {
+      const payload = await runCli(args, env)
+      return { payload, attempts, rateLimited, rateLimitWaitMs: waitMs, ...(retryAfter === undefined ? {} : { retryAfter }) }
+    } catch (error) {
+      const record = asRecord(error)
+      const status = numberField(record, "status")
+      const code = stringField(record, "code")
+      if (!isRateLimitedError(status ?? 0, code) || attempts >= DEFAULT_RATE_LIMIT_POLICY.maxAttempts) throw error
+      const header = stringField(record, "retryAfter")
+      const delay = retryAfterDelayMs(header ?? null, attempts, DEFAULT_RATE_LIMIT_POLICY)
+      rateLimited = true
+      waitMs += delay
+      if (header !== undefined) retryAfter = header
+      await sleep(delay)
+    }
+  }
 }
 
 async function mcpCall(ctx: SuiteContext, token: string, name: string, args: Record<string, unknown>) {
@@ -60,8 +117,20 @@ async function mcpCall(ctx: SuiteContext, token: string, name: string, args: Rec
   }
 }
 
+type NeutralClient = ReturnType<typeof createNeutralClient>
+
+function createG1CNeutral(ctx: SuiteContext): NeutralClient {
+  return createNeutralClient({
+    baseUrl: ctx.client.baseUrl,
+    token: ctx.fixture.keys.tenantA.token,
+    beforeSubmit: () => pacerFor(ctx).wait(),
+    sleep: resolveSeams(ctx).sleep,
+    rateLimit: DEFAULT_RATE_LIMIT_POLICY,
+  })
+}
+
 async function cleanupConversation(ctx: SuiteContext, key: string): Promise<void> {
-  const neutral = createNeutralClient({ baseUrl: ctx.client.baseUrl, token: ctx.fixture.keys.tenantA.token })
+  const neutral = createG1CNeutral(ctx)
   const turns = await neutral.turns(key)
   const items = at(turns.json, "turns")
   if (!Array.isArray(items)) return
@@ -71,8 +140,6 @@ async function cleanupConversation(ctx: SuiteContext, key: string): Promise<void
     if (turnID && any(state === "running", state === "queued", state === "accepted")) await neutral.cancel(key, turnID)
   }
 }
-
-type NeutralClient = ReturnType<typeof createNeutralClient>
 
 async function waitForTurn(
   ctx: SuiteContext,
@@ -117,7 +184,7 @@ function observedStop(turn: Record<string, unknown> | undefined): boolean {
 async function submitIdempotencyCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   const token = fixture.keys.tenantA.token
-  const neutral = createNeutralClient({ baseUrl: client.baseUrl, token })
+  const neutral = createG1CNeutral(ctx)
   await recorder.record("g1-c.submit.idempotency_parity", "CLI/neutral/MCP submit idempotency and control parity", async () => {
     const conv = uniqueConversation(ctx, "submit")
     const text = fixture.markers.a1 + " submit parity"
@@ -153,11 +220,11 @@ async function submitIdempotencyCheck(ctx: SuiteContext, recorder: CheckRecorder
     const interruptSettled = all(interruptAccepted, stopPoll.done, followUpPreserved)
     const cliConv = conv
     const cliArgs = ["submit", "--conversation", cliConv, "--text", text, "--key", "cli-idem"]
-    const cliFirst = await runCli(cliArgs, { url: client.baseUrl, token })
-    const cliReplay = await runCli(cliArgs, { url: client.baseUrl, token })
-    const cliTurn = cliResultTurn(cliFirst)
-    const cliReplayTurn = cliResultTurn(cliReplay)
-    const cliOk = all(cliTurn.id !== undefined, cliTurn.id === cliReplayTurn.id, booleanField(cliReplay, "replayed") === true)
+    const cliFirst = await runCliSubmit(ctx, cliArgs, { url: client.baseUrl, token })
+    const cliReplay = await runCliSubmit(ctx, cliArgs, { url: client.baseUrl, token })
+    const cliTurn = cliResultTurn(cliFirst.payload)
+    const cliReplayTurn = cliResultTurn(cliReplay.payload)
+    const cliOk = all(cliTurn.id !== undefined, cliTurn.id === cliReplayTurn.id, booleanField(cliReplay.payload, "replayed") === true)
     const mcpConv = conv
     const mcpArgs = { conversation: mcpConv, text, idempotencyKey: "mcp-idem", delivery: "queue" }
     const mcpFirst = await mcpCall(ctx, token, "submit", mcpArgs)
@@ -192,7 +259,7 @@ async function submitIdempotencyCheck(ctx: SuiteContext, recorder: CheckRecorder
 async function statusParityCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   const token = fixture.keys.tenantA.token
-  const neutral = createNeutralClient({ baseUrl: client.baseUrl, token })
+  const neutral = createG1CNeutral(ctx)
   await recorder.record("g1-c.status.runtime_parity", "status/runtime fields match across neutral, CLI and MCP", async () => {
     const conv = uniqueConversation(ctx, "status")
     const submitted = await neutral.submit(conv, {
@@ -241,7 +308,7 @@ function stringAtTurn(turn: Record<string, unknown> | undefined, group: string, 
 async function interactionsParityCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   const token = fixture.keys.tenantA.token
-  const neutral = createNeutralClient({ baseUrl: client.baseUrl, token })
+  const neutral = createG1CNeutral(ctx)
   const seams = ctx.seams
   const setFault = seams === undefined ? undefined : seams.platformFault
   await recorder.record("g1-c.interactions.question_answer_parity", "pending questions/answers first-wins across clients; unreadable 503", async () => {
@@ -334,6 +401,11 @@ async function queuedCancelParity(ctx: SuiteContext, neutral: NeutralClient, que
     observed: {
       activeObservedRunning: activePoll.done, activeSubmitStatus: active.status,
       queuedStatus: queued.status, queuedCancelStatus: cancelQueued.status,
+      queuedSubmitAttempts: queued.attempts ?? 1,
+      queuedSubmitRateLimited: queued.rateLimited === true,
+      queuedSubmitRetryAfter: queued.retryAfter ?? null,
+      queuedSubmitWaitMs: queued.rateLimitWaitMs ?? 0,
+      queuedSubmitCode: or(queued.code, ""),
       queuedCleared, queuedCancelObservedStop, queuedCancelSettled,
       activeTurnPresent, activeTurnState: or(activeTurnState, "missing"),
       queuedTurnState: or(queuedTurnState, "absent"), queuedTurnCleared, noQueuedTurnsRemaining: noQueuedRemaining,
@@ -368,7 +440,7 @@ async function sseResumeParity(neutral: NeutralClient, conv: string) {
 async function cancelReconnectCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   const token = fixture.keys.tenantA.token
-  const neutral = createNeutralClient({ baseUrl: client.baseUrl, token })
+  const neutral = createG1CNeutral(ctx)
   await recorder.record("g1-c.cancel.reconnect_parity", "cancel/hold/settlement, queued cancellation, SSE resume/reset and restart identity", async () => {
     const conv = uniqueConversation(ctx, "cancel")
     const submitted = await neutral.submit(conv, {
@@ -391,7 +463,7 @@ async function cancelReconnectCheck(ctx: SuiteContext, recorder: CheckRecorder):
     const queuedConv = uniqueConversation(ctx, "queued-cancel")
     const queuedCancel = await queuedCancelParity(ctx, neutral, queuedConv)
     const sse = await sseResumeParity(neutral, conv)
-    const restartedClient = createNeutralClient({ baseUrl: client.baseUrl, token })
+    const restartedClient = createG1CNeutral(ctx)
     const reconnected = await restartedClient.status(conv, turnID)
     const sameIdentity = all(reconnected.status === 200, turnFromBody(reconnected.json).id === turnID)
     const pass = all(cancelRequested, cancelNotImmediate, cancellationObservedStop, holdRetained,
@@ -439,6 +511,12 @@ async function prepareG1CQuota(ctx: SuiteContext): Promise<void> {
 }
 
 export async function runG1C(ctx: SuiteContext): Promise<SuiteOutput> {
+  const seams = resolveSeams(ctx)
+  pacers.set(ctx, createRequestPacer({
+    intervalMs: ctx.seams === undefined ? G1C_SUBMIT_PACE_MS : 0,
+    sleep: seams.sleep,
+    now: seams.now,
+  }))
   const recorder = new CheckRecorder("g1-c-parity")
   const checks: Array<(ctx: SuiteContext, recorder: CheckRecorder) => Promise<void>> = [
     submitIdempotencyCheck, statusParityCheck, interactionsParityCheck, cancelReconnectCheck,

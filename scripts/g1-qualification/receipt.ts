@@ -107,6 +107,7 @@ export const OBSERVED_KEY_ALLOWLIST: ReadonlySet<string> = new Set([
   "activeObservedRunning", "activeSubmitStatus", "queuedCancelStatus", "queuedCleared", "queuedCancelObservedStop",
   "queuedCancelSettled", "activeTurnPresent", "activeTurnState", "queuedTurnState", "queuedTurnCleared",
   "noQueuedTurnsRemaining", "faultSeamAvailable", "deployedResidual", "verification", "offlineContract",
+  "queuedSubmitAttempts", "queuedSubmitRateLimited", "queuedSubmitRetryAfter", "queuedSubmitWaitMs", "queuedSubmitCode",
 ])
 
 export const COUNT_KEY_ALLOWLIST: ReadonlySet<string> = new Set([
