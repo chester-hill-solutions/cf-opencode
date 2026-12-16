@@ -230,12 +230,63 @@ describe("remaining G1 offline qualification suites", () => {
 
   test("G1-C CLI/neutral/MCP parity suite passes against fake backend", async () => {
     const harness = await setup()
+    const queuedCancelRequests: string[] = []
+    harness.deployment.override = (request, url) => {
+      const parts = url.pathname.split("/").filter(Boolean)
+      if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) return undefined
+      let key: string
+      try { key = decodeURIComponent(parts[2]) } catch { return undefined }
+      if (key.endsWith("-queued-cancel")) queuedCancelRequests.push(request.method + " " + parts.slice(3).join("/"))
+      return undefined
+    }
     try {
       const output = await runG1C(harness.ctx)
       expectAllPass(output)
       expect(output.checks.map(c => c.checkID)).toContain("g1-c.cancel.reconnect_parity")
+      const cancel = output.checks.find(c => c.checkID === "g1-c.cancel.reconnect_parity")
+      expect(cancel?.observed).toMatchObject({
+        activeObservedRunning: true, activeSubmitStatus: 200,
+        queuedStatus: 202, queuedCancelStatus: 202,
+        queuedCleared: true, queuedCancelObservedStop: false, queuedCancelSettled: true,
+        activeTurnPresent: true, activeTurnState: "running",
+        queuedTurnState: "cancelled", queuedTurnCleared: true,
+        noQueuedTurnsRemaining: true, queueDepth: 0,
+      })
+      const firstSubmit = queuedCancelRequests.indexOf("POST messages")
+      const activeStatus = queuedCancelRequests.findIndex((entry, index) => index > firstSubmit && entry.startsWith("GET turns/"))
+      const secondSubmit = queuedCancelRequests.indexOf("POST messages", firstSubmit + 1)
+      expect(firstSubmit).toBeGreaterThanOrEqual(0)
+      expect(activeStatus).toBeGreaterThan(firstSubmit)
+      expect(secondSubmit).toBeGreaterThan(activeStatus)
       expect(CONFIGURED_SUITES.browser.status).toBe("follow-up")
       expect(CONFIGURED_SUITES.slack.status).toBe("follow-up")
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("G1-C queued cancel accepts a turn list that omits the cancelled queued turn", async () => {
+    const harness = await setup()
+    harness.deployment.override = (_request, url) => {
+      const parts = url.pathname.split("/").filter(Boolean)
+      if (parts[0] !== "api" || parts[1] !== "conversations" || parts[3] !== "turns" || parts.length !== 4) return undefined
+      let key: string
+      try { key = decodeURIComponent(parts[2] ?? "") } catch { return undefined }
+      if (!key.endsWith("-queued-cancel")) return undefined
+      const conversation = harness.deployment.conversations.get(key)
+      if (!conversation) return undefined
+      const list = harness.deployment.turnList(conversation)
+      return Response.json({
+        ...list,
+        turns: list.turns.filter(turn => (turn as { state?: string }).state !== "cancelled"),
+      })
+    }
+    try {
+      const output = await runG1C(harness.ctx)
+      expectAllPass(output)
+      const cancel = output.checks.find(c => c.checkID === "g1-c.cancel.reconnect_parity")
+      expect(cancel?.observed.queuedTurnState).toBe("absent")
+      expect(cancel?.observed.queuedTurnCleared).toBe(true)
+      expect(cancel?.observed.noQueuedTurnsRemaining).toBe(true)
       expectReceipt(output, harness)
     } finally { harness.stop() }
   })
