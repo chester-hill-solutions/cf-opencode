@@ -1,5 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+// Load the real MCP SDK during collection, outside the per-test deadline.
+import "agents/mcp"
 import { sha256Hex } from "../src/control-auth"
 import { revokeAuthBinding } from "../src/auth-session"
 import { agentSettingsName } from "../src/vault"
