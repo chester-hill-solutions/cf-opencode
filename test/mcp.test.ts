@@ -252,6 +252,17 @@ describe("MCP connector", () => {
     })
     expect(JSON.parse(first.content[0]?.text ?? "null")).toEqual(first.structuredContent)
 
+    const changedBody = structuredClone(body)
+    changedBody.params.arguments.workOrder.acceptanceCriteria = "changed after initial dispatch"
+    changedBody.id = 4
+    const changed = await result((await mcpRoute(rpc(changedBody, token, {
+      url: "https://harness.test/mcp",
+    }), auth, ctx)) as Response)
+    expect(changed).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: "409 idempotency_conflict" }],
+    })
+
     const modern = "2026-07-28"
     const replayBody = { ...body, id: 3, params: { ...body.params, _meta: {
       [PROTOCOL_VERSION_META_KEY]: modern, [CLIENT_CAPABILITIES_META_KEY]: {},
