@@ -6,7 +6,7 @@ import { slackHistorySource } from "../slack-history-source"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
-import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
+import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackPublicationScope, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
 import { admissionFailureGuidance, conversationProgress } from "../work-progress"
@@ -74,6 +74,7 @@ export interface ConversationSlackAdapterOptions {
     publish?: SlackWorkspaceCommandServices["publish"]
     publishStatus?: SlackWorkspaceCommandServices["publishStatus"]
     publishReviewed?: SlackWorkspaceCommandServices["publishReviewed"]
+    prepareReviewed?: SlackWorkspaceCommandServices["prepareReviewed"]
     check(argv: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: Parameters<SlackWorkspaceCommandServices["check"]>[1]): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
@@ -102,7 +103,7 @@ export class ConversationSlackAdapter {
 
   async handleControl(text: string, input: SlackEventRequest, target: SlackTarget): Promise<void> {
     const eventID = input.eventID ?? `slack:${target.channel}:${input.event.ts}`
-    const workspaceServices = this.workspaceServices(target, eventID, input.eventID)
+    const workspaceServices = this.workspaceServices(target, input, eventID)
     const memory = this.options.memory
     await handleSlackCommand(text, {
       getState: async () => {
@@ -140,18 +141,22 @@ export class ConversationSlackAdapter {
   }
 
   /** Full workspace controls stay on the check channel; read-only review also activates on allowlisted channels. */
-  private workspaceServices(target: SlackTarget, eventID: string, rawEventID: string | undefined): SlackWorkspaceCommandServices | undefined {
+  private workspaceServices(target: SlackTarget, input: SlackEventRequest, eventID: string): SlackWorkspaceCommandServices | undefined {
     const workspace = this.options.workspaceCommands
     if (!workspace) return undefined
     const full = !workspace.enabled || workspace.enabled(target)
-    if (full) return this.fullWorkspaceServices(workspace, target, eventID, rawEventID)
+    if (full) return this.fullWorkspaceServices(workspace, target, input, eventID)
     if (workspace.reviewEnabled?.(target) && workspace.review) return this.reviewOnlyWorkspaceServices(workspace)
     return undefined
   }
 
   private fullWorkspaceServices(
-    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>, target: SlackTarget, eventID: string, rawEventID: string | undefined,
+    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>, target: SlackTarget, input: SlackEventRequest, eventID: string,
   ): SlackWorkspaceCommandServices {
+    const publicationScope: SlackPublicationScope = {
+      actor: input.event.user ?? "", team: input.teamID ?? "", channel: target.channel,
+      thread: target.replyTs ?? input.event.thread_ts ?? input.event.ts ?? "",
+    }
     return {
       ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
       discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
@@ -160,8 +165,10 @@ export class ConversationSlackAdapter {
       ...(workspace.publish ? { publish: workspace.publish } : {}),
       ...(workspace.publishStatus ? { publishStatus: workspace.publishStatus } : {}),
       ...(workspace.publishReviewed ? { publishReviewed: workspace.publishReviewed } : {}),
+      prepareReviewed: workspace.prepareReviewed,
+      publicationScope: () => publicationScope,
       publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
-      check: (argv, checkTarget) => workspace.check(argv, target, rawEventID, checkTarget),
+      check: (argv, checkTarget) => workspace.check(argv, target, input.eventID, checkTarget),
       checks: () => workspace.checks(target),
     }
   }

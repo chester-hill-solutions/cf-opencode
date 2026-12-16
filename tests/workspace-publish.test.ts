@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { isRetainedPublicationMetadata, PUBLICATION_KEY, readPublication, workspacePublishReviewedSelection } from "../src/conversation/workspace-publish"
+import { isRetainedPublicationMetadata, PUBLICATION_KEY, readPublication } from "../src/conversation/workspace-publish"
 import type { ConversationState } from "../src/state"
 import {
   baseCommit, binding, expectCode, fixture, headCommit, input, legacy, missingDraftGuidance, moved, otherID, publish, pull,
@@ -54,46 +54,6 @@ describe("reviewed workspace publish route", () => {
     expect(f.actions.indexOf("prepare cold checkout")).toBeLessThan(f.actions.indexOf("push"))
     expect(f.actions.indexOf("push")).toBeLessThan(f.actions.indexOf("create draft"))
     expect(await readPublication(f.deps().storage)).toMatchObject({ requestID, commit: headCommit })
-  })
-
-  test("publishes the server-resolved reviewed selection without copied revision arguments", async () => {
-    const f = fixture()
-    f.github()
-    // Reviewed publish uses the default draft title; pre-seed the fake draft so
-    // ensureDraftPullRequest finds it instead of asserting the explicit title.
-    f.remote.pull = pull(headCommit)
-    const response = await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) }), otherID)
-    expect(response.status).toBe(200)
-    expect(await response.json()).toMatchObject({ publication: { requestID: otherID, commit: headCommit, pullRequest: legacy.pullRequest } })
-    expect(f.controlBodies).toEqual([{ revision, token }])
-  })
-
-  test("replays a server-resolved request without resolving its now-changed remote again", async () => {
-    const f = fixture()
-    f.github()
-    f.remote.pull = pull(headCommit)
-    const deps = f.deps({
-      token: async () => { f.actions.push("read credential"); return token },
-      reviewHead: async () => { f.actions.push("read checkout"); return { commit: headCommit, tree } },
-    })
-    const first = await workspacePublishReviewedSelection(deps, requestID)
-    expect(first.status).toBe(200)
-    const original = await first.json()
-    const actions = [...f.actions]
-    const replay = await workspacePublishReviewedSelection(deps, requestID)
-    expect(replay.status).toBe(200)
-    expect(await replay.json()).toEqual(original)
-    expect(f.actions).toEqual(actions)
-  })
-
-  test("refuses reviewed publish when no head is verified or GitHub is unreachable, without pushing", async () => {
-    const f = fixture()
-    f.github()
-    await expectCode(await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => null }), otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
-    const warm = f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) })
-    f.remote.offline = true
-    await expectCode(await workspacePublishReviewedSelection(warm, otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
-    expect(f.actions).not.toContain("push")
   })
 
   test("replays a completed request without touching GitHub or the runtime and rejects altered input", async () => {
@@ -464,6 +424,23 @@ describe("reviewed workspace publish route", () => {
     expect(await replay.json()).toEqual(stale)
     expect(f.actions).toEqual(calls)
     expect(await readPublication(f.deps().storage)).toBeNull()
+  })
+
+  test("returns draft field limits without effects and preserves valid draft text", async () => {
+    const f = fixture()
+    const title = "t".repeat(200)
+    const body = " " + "b".repeat(3998) + " "
+    f.github({ expectedTitle: title, expectedBody: body })
+    const tooLong = await publish(f.deps(), { ...input, title, body: body + "b" })
+    expect(tooLong.status).toBe(400)
+    expect(await tooLong.json()).toEqual({ code: "INVALID_PUBLICATION", error: "body must be 1–4000 characters." })
+    const longTitle = await publish(f.deps(), { ...input, title: title + "t", body })
+    expect(longTitle.status).toBe(400)
+    expect(await longTitle.json()).toEqual({ code: "INVALID_PUBLICATION", error: "title must be 1–200 characters." })
+    expect(f.actions).toEqual([])
+    expect(f.store.size).toBe(0)
+    expect((await publish(f.deps(), { ...input, title, body })).status).toBe(200)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
   })
 
   test("rejects malformed input without touching the workspace", async () => {
