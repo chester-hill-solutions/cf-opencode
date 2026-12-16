@@ -45,7 +45,7 @@ protected environment (with required reviewers enabled):
 | Variable | `G1_APPROVAL_REF` | Written approval reference, 8–256 chars naming account/run/budget. |
 | Variable | `G1_APPROVAL_SHARED_ACCOUNT` | Literal `approved` only when intentionally using the production account; otherwise unset. |
 | Variable | `G1_MAX_CONTAINERS`, `G1_MAX_CONTAINER_MINUTES` | Approved budget bounds: integers `1–16` and `1–10000`. |
-| Variable | `G1_WORKER_VARS_JSON` (optional) | Full Worker vars override. Must keep `TENANCY_MODE=strict`, staging `APP_ORIGIN`, non-empty `EMAIL_FROM`, and no secret values. Defaults use `PROVIDER_CHANNEL_MODES=off`, `CONTAINER_INSTANCE_PROFILE=custom-1cpu-2gib`. |
+| Variable | `G1_WORKER_VARS_JSON` (optional) | Full Worker vars override. Must keep `TENANCY_MODE=strict`, staging `APP_ORIGIN`, non-empty `EMAIL_FROM`, `CONTAINER_INSTANCE_PROFILE`, and no secret values. Because `G1_PROVIDER_SPEND_CAP_USD=0` is synthetic-only, it must also set `OPENCODE_MODEL=g1c-fixture/fixture` and `G1_SYNTHETIC_PROVIDER=g1c-v1`; defaults use those plus `PROVIDER_CHANNEL_MODES=off`, `CONTAINER_INSTANCE_PROFILE=custom-1cpu-2gib`. |
 | Secret | `G1_STAGING_API_TOKEN` | Fresh staging-scoped token limited to Workers/Containers/D1/R2 for that account. Never a production token. Mapped only to `CLOUDFLARE_API_TOKEN` inside the protected environment job. |
 | Secret | `G1_OPERATOR_TOKEN` | Fresh per-run operator token (≥16 chars). |
 | Secret | `G1_VAULT_MASTER_KEY` | Fresh 64 lowercase hex chars. |
@@ -96,11 +96,13 @@ registry or the shared-account approval flag must be set.
      `GET /api/health` (bounded retries only for connection failure or edge
      propagation `404` responses: `error code: 1042` or the workers.dev HTML
      `Page not found` page);
-   - default staging vars include `OPENCODE_MODEL`, `POLL_SECONDS`,
+   - default staging vars include `OPENCODE_MODEL=g1c-fixture/fixture`,
+     `G1_SYNTHETIC_PROVIDER=g1c-v1`, `POLL_SECONDS`,
      `IDLE_CLOSE_SECONDS=30` (staging divergence from production 300s, recorded
      in receipts), `MCP_ENABLED=1`, `PROVIDER_CHANNEL_MODES=off` and
      `CONTAINER_INSTANCE_PROFILE`; `G1_WORKER_VARS_JSON` is a complete override
-     and must include `TENANCY_MODE`, `APP_ORIGIN` and `EMAIL_FROM`;
+     and must include `TENANCY_MODE`, `APP_ORIGIN`, `EMAIL_FROM`, `OPENCODE_MODEL=g1c-fixture/fixture`
+     and `G1_SYNTHETIC_PROVIDER=g1c-v1`;
    - export `G1_STAGING_D1_ID`, names/URL and `G1_APPLIED_MIGRATIONS` to
      `GITHUB_ENV` for later steps;
    - on any operational failure after resource creation, invoke existing
@@ -133,6 +135,44 @@ deployment duration is bounded by workflow timeout 60 minutes; dispose
 immediately after the run. Prefer synthetic credentials and a separate staging
 account. Cloudflare container billing is not a hard stop from this script; keep
 caps tight and clean up on every path.
+
+## G1-C zero-inference synthetic model fixture
+
+The disposable staging Worker is rendered with `OPENCODE_MODEL=g1c-fixture/fixture`
+and `G1_SYNTHETIC_PROVIDER=g1c-v1`. The conversation container forwards that
+exact mode to OpenCode, whose `runtime/opencode/g1c-fixture/server.ts` plugin
+registers an in-process streaming model provider (`g1c-fixture/fixture`) with
+no network or provider credentials. Prompt tokens select deterministic
+behaviour: `G1C_HOLD` streams a partial reply and waits for a user
+interruption, `G1C_QUESTION` requests an out-of-workspace read permission and
+then completes after the first answer, and `G1C_COMPLETE` completes normally.
+The fixture is disabled by default: production `wrangler.jsonc` omits
+`G1_SYNTHETIC_PROVIDER`, unknown values are dropped, and no production tenant
+route was added.
+
+The fixture code ships inside the conversation image. Before a real staging
+dispatch, the candidate images must be rebuilt from this commit through the
+existing Image workflow and both `base` and `evented` digests repinned in
+`wrangler.jsonc`; `staging-deploy.ts` does not build/push images. To verify
+G1-C only on disposable staging:
+
+1. Build/repin candidate images from the PR head and commit the pin.
+2. Supply the protected-environment variables/secrets above for a fresh
+   `g1q-*` run; leave `G1_WORKER_VARS_JSON` unset or include the synthetic
+   vars. `G1_PROVIDER_SPEND_CAP_USD=0` is fixed by the workflow.
+3. Dispatch `.github/workflows/g1-deployed-qualification.yml` with
+   `confirm=run-disposable-g1-qualification` and optionally
+   `suite_filter=g1-c`.
+4. Verify the uploaded `g1-g1-c-parity-deployed.json`/`.md` show 5/5 checks
+   passing and cleanup confirmed; then confirm the disposable resources were
+   deleted by teardown. G1/G1-C stay open until the deployed receipt is
+   reviewed.
+
+Deployed G1-C residuals are explicit in the receipt: expired-cursor SSE reset
+needs a pruned event log (input >200 events) and is recorded as
+`resetFrames` residual rather than claimed on a fresh log; unreadable-questions
+503 requires the offline fault seam and is recorded `skipped_no_fault_seam` on
+staging; Work/browser E20/E26 and Slack E27 remain manual follow-ups.
 
 ## Rollback / teardown
 

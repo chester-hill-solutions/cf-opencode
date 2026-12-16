@@ -41,6 +41,16 @@ describe("secret request plugin", () => {
   })
 })
 
+describe("G1-C synthetic fixture plugin", () => {
+  test("loads only for the exact staging mode value", () => {
+    const enabled: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "g1c-v1", OPENCODE_CONFIG_CONTENT: '{"model":"g1c-fixture/fixture"}' }
+    const content = JSON.parse(serverOptions(enabled, runtimePaths(enabled), "2.4.2").config?.content ?? "{}") as { plugins?: string[] }
+    expect(content.plugins?.some(plugin => basename(plugin) === "g1c-fixture")).toBe(true)
+    const off: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "off", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}' }
+    expect(serverOptions(off, runtimePaths(off), "2.4.2").config?.content).toBe(off.OPENCODE_CONFIG_CONTENT)
+  })
+})
+
 describe("project config merge", () => {
   test("keeps the model and permissions while adding the bundled plugins", () => {
     const configHome = mkdtempSync(join(tmpdir(), "opencode-config-"))

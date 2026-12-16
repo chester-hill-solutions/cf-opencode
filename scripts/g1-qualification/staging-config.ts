@@ -3,6 +3,10 @@ import {
   assertStagingWorkerConfig, type ApprovalFlags, type CandidateImages, type ProductionSurface,
   type StagingTarget,
 } from "./preflight"
+import {
+  G1C_SYNTHETIC_MODEL_REF, G1C_SYNTHETIC_PROVIDER_ENV, G1C_SYNTHETIC_PROVIDER_MODE,
+  g1cSyntheticProviderMode,
+} from "../../src/g1c-synthetic"
 
 export class StagingDeployError extends Error {
   readonly code: string
@@ -123,7 +127,10 @@ function defaultWorkerVars(env: Record<string, string | undefined>, origin: stri
     EMAIL_FROM: DEFAULT_EMAIL_FROM,
     PROVIDER_CHANNEL_MODES: "off",
     CONTAINER_INSTANCE_PROFILE: imageProfile,
-    OPENCODE_MODEL: "opencode/deepseek-v4.1-flash",
+    // Disposable staging uses the zero-inference synthetic model fixture only.
+    // Production config omits both values, so the fixture stays disabled there.
+    OPENCODE_MODEL: G1C_SYNTHETIC_MODEL_REF,
+    [G1C_SYNTHETIC_PROVIDER_ENV]: G1C_SYNTHETIC_PROVIDER_MODE,
     POLL_SECONDS: "2",
     // Staging may use a shorter inactivity window; production keeps 300 seconds.
     IDLE_CLOSE_SECONDS: "30",
@@ -144,6 +151,13 @@ function parseWorkerVarsJson(raw: string): Record<string, string> {
   return Object.fromEntries(entries.map(([key, value]) => [key, value as string]))
 }
 
+function assertSyntheticStagingModel(vars: Record<string, string>): void {
+  const mode = g1cSyntheticProviderMode(vars[G1C_SYNTHETIC_PROVIDER_ENV])
+  if (mode !== G1C_SYNTHETIC_PROVIDER_MODE || vars.OPENCODE_MODEL !== G1C_SYNTHETIC_MODEL_REF) {
+    throw new PreflightError("invalid_worker_config")
+  }
+}
+
 function parseWorkerVars(env: Record<string, string | undefined>, origin: string, imageProfile: string): Record<string, string> {
   const raw = env.G1_WORKER_VARS_JSON
   const vars = raw === undefined || raw.trim().length === 0
@@ -153,6 +167,7 @@ function parseWorkerVars(env: Record<string, string | undefined>, origin: string
   const forbidden = ["OPERATOR_TOKEN", "VAULT_MASTER_KEY", "BETTER_AUTH_SECRET", "API_TOKEN", "MCP_TOKEN"]
   if (forbidden.some(name => Object.hasOwn(vars, name))) throw new PreflightError("legacy_secret_present")
   if (vars.CONTAINER_INSTANCE_PROFILE !== imageProfile) throw new PreflightError("invalid_worker_config")
+  assertSyntheticStagingModel(vars)
   return vars
 }
 

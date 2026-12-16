@@ -31,7 +31,8 @@ describe("staging deploy config validation", () => {
     expect(plan.workerVars.PROVIDER_CHANNEL_MODES).toBe("off")
     expect(plan.workerVars.CONTAINER_INSTANCE_PROFILE).toBe("custom-1cpu-2gib")
     expect(plan.workerVars.MCP_ENABLED).toBe("1")
-    expect(plan.workerVars.OPENCODE_MODEL).toBe("opencode/deepseek-v4.1-flash")
+    expect(plan.workerVars.OPENCODE_MODEL).toBe("g1c-fixture/fixture")
+    expect(plan.workerVars.G1_SYNTHETIC_PROVIDER).toBe("g1c-v1")
     expect(plan.workerVars.IDLE_CLOSE_SECONDS).toBe("30")
     const serialized = JSON.stringify(plan)
     expect(serialized).not.toContain(STAGING_OPERATOR_TOKEN)
@@ -44,11 +45,22 @@ describe("staging deploy config validation", () => {
       G1_WORKER_VARS_JSON: JSON.stringify({
         TENANCY_MODE: "strict", APP_ORIGIN: "https://g1q-testrun-abc123.workers.dev",
         EMAIL_FROM: "g1q@staging.invalid", MCP_ENABLED: "0", POLL_SECONDS: "1",
+        OPENCODE_MODEL: "g1c-fixture/fixture", G1_SYNTHETIC_PROVIDER: "g1c-v1",
       }),
     }), stagingRepo())
     expect(overridden.workerVars.MCP_ENABLED).toBe("0")
     expect(overridden.workerVars.POLL_SECONDS).toBe("1")
     expect(overridden.workerVars.TENANCY_MODE).toBe("strict")
+    const paidOverride = JSON.stringify({
+      TENANCY_MODE: "strict", APP_ORIGIN: "https://g1q-testrun-abc123.workers.dev",
+      EMAIL_FROM: "g1q@staging.invalid", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash",
+    })
+    expectCode(() => validateStagingDeployConfig(stagingConfig({ G1_WORKER_VARS_JSON: paidOverride }), stagingRepo()), "invalid_worker_config")
+    const wrongSyntheticMode = JSON.stringify({
+      TENANCY_MODE: "strict", APP_ORIGIN: "https://g1q-testrun-abc123.workers.dev",
+      EMAIL_FROM: "g1q@staging.invalid", OPENCODE_MODEL: "g1c-fixture/fixture", G1_SYNTHETIC_PROVIDER: "off",
+    })
+    expectCode(() => validateStagingDeployConfig(stagingConfig({ G1_WORKER_VARS_JSON: wrongSyntheticMode }), stagingRepo()), "invalid_worker_config")
   })
 
   test("refuses production account, URL, worker, D1, bucket and container resources", () => {

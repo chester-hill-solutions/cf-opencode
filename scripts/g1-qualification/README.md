@@ -20,7 +20,7 @@ requires user-approved, disposable staging resources.
 | `r1-3.ts` | Passive R1-3 lifecycle inspection reads (turns, turn status, recovery, debug, runtime isolation, operator leases/limits) with secret/marker leak scan. |
 | `r1-3-mutations.ts` | Mutating R1-3 lifecycle via injectable action/timing seams: start/active inspection, recycle/restart, snapshot invalidation cold restore, visible missing-checkpoint failure, idle close, lease renewal and concurrent tenant states. |
 | `r1-7.ts` | Broader R1-7 egress/credential coverage with explicit expected/residual fields: production image/profile identity, isolated vs trusted provider placement, git egress, webhook signatures/SSRF, browser attachment, MCP/agent-tool auth and the non-passing self-approval residual. Reuses `scripts/provider-egress-qualification` fixture/result/scan rules. |
-| `g1-c.ts` / `neutral-client.ts` | G1-C client parity against fake backends: neutral HTTP/SSE (no server imports), CLI subprocess and MCP tool calls for submit/idempotency, status/runtime, questions/answers, cancel/hold/settlement, SSE resume/reset and restart identity. Work/browser and Slack phases remain gated manual follow-ups. |
+| `g1-c.ts` / `neutral-client.ts` | G1-C client parity against fake backends offline or the staging zero-inference synthetic model fixture: neutral HTTP/SSE (no server imports), CLI subprocess and MCP tool calls for submit/idempotency, status/runtime, pending permission questions/answers, cancel/observed-stop/hold, queued cancellation, SSE resume and restart identity. Expired-cursor reset on a fresh log and deployed unreadable-questions 503 are recorded residuals, not false passes. Work/browser and Slack phases remain gated manual follow-ups. |
 | `seams.ts` / `fake-egress.ts` / `fake-extensions.ts` | Injectable platform/R2/egress/lifecycle probes and offline loopback fake HTTP/SSE provider, git, browser, webhook, MCP, quota and storage backends (split across `fake-admin.ts`, `fake-browser.ts`, `fake-g1c.ts`, `fake-lifecycle.ts`, `fake-webhooks.ts`). |
 | `cleanup.ts` | Cleanup/absence-verification abstraction and `runWithGuaranteedCleanup` so cleanup runs when the qualification operation throws. Existence-check errors are treated as present so absence is never falsely confirmed. |
 | `staging-config.ts` | Parse/validate fresh staging deploy env, production guards for account/Worker/container/D1/R2/URL, approval/budget checks, pinned candidate image and migration/quota-wiring guard. |
@@ -113,10 +113,15 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
   `selfApprovalResidualObserved: true`; no receipt may claim a secure approval
   boundary. Trusted provider placement with `enableInternet=true` and Chromium
   outside the workspace interceptor are explicit residuals, not R1-7 passes.
-- G1-C parity covers CLI, neutral HTTP/SSE and MCP against fake backends.
+- G1-C parity covers CLI, neutral HTTP/SSE and MCP against fake backends offline
+  or the staging synthetic model fixture (`G1_SYNTHETIC_PROVIDER=g1c-v1`,
+  `OPENCODE_MODEL=g1c-fixture/fixture`) on its own container image. The fixture
+  is off unless that exact Worker/container mode is set; production omits it.
   Work/browser (E20/E26 Playwright) and Slack (E27 private workspace/app) phases
   remain gated manual follow-ups in `CONFIGURED_SUITES`; no paid inference or
-  real Slack/GitHub connector is used.
+  real Slack/GitHub connector is used. Expired-cursor SSE reset is only
+  triggerable after event-log pruning (>200 events) and is recorded as a residual
+  on a fresh log rather than falsely passing.
 - `run.ts` now invokes all implemented suites. Wiring deployed seams/fixtures
   for the new suites (R2/egress/lifecycle probes, browser session fixture,
   manual browser/Slack phases) in the owner workflow is noted for EM/CoS
