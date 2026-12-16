@@ -263,41 +263,7 @@ async function failClosedChecks(ctx: SuiteContext, recorder: CheckRecorder): Pro
   })
 }
 
-interface QueuedStart {
-  queued: HttpResult
-  queuedTurnID: string
-}
-
-async function startQueuedTurn(ctx: SuiteContext): Promise<QueuedStart | CheckObservation> {
-  const { fixture, client } = ctx
-  const path = conversationPath(fixture, fixture.conversations.a1, "messages")
-  const first = await client.post(path, {
-    text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-q1`,
-  }, { token: fixture.keys.tenantA.token })
-  if (!first.ok) return { pass: false, observed: { status: first.status, code: first.code ?? "first_turn_failed" } }
-  const queued = await client.post(path, {
-    text: fixture.markers.a2, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-q2`,
-  }, { token: fixture.keys.tenantA.token })
-  const queuedTurnID = turnIDFrom(queued)
-  if (queued.status !== 202 || asRecord(queued.json)?.queued !== true || !queuedTurnID) {
-    return {
-      pass: false,
-      observed: { status: queued.status, code: queued.code ?? "queue_not_accepted", acceptedStatus: 202 },
-    }
-  }
-  return { queued, queuedTurnID }
-}
-
-async function saturateQueuedTenant(ctx: SuiteContext): Promise<void> {
-  const { fixture, db } = ctx
-  await insertStagingLease(db, {
-    leaseID: `${ctx.runID}-queue-blocker`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a2.agentID,
-  })
-  await applyQuotaPolicies(db, {
-    account: { maxContainers: 4 },
-    tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 1 }],
-  })
-}
+const QUEUED_MODEL = "opencode/deepseek-v4.1-flash"
 
 function queuedBlockedPass(blocked: ReturnType<typeof blockedFromTurn>, listBlocked: ReturnType<typeof blockedFromList>, list: HttpResult): boolean {
   const turnOk = blocked.code === "quota_exceeded" && blocked.limit === "containers" &&
@@ -306,41 +272,60 @@ function queuedBlockedPass(blocked: ReturnType<typeof blockedFromTurn>, listBloc
   return turnOk && listOk
 }
 
-async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservation> {
-  const { fixture, db, client } = ctx
-  const seams = resolveSeams(ctx)
+async function prepareSaturatedQueue(ctx: SuiteContext): Promise<void> {
+  const { fixture, db } = ctx
   await resetQuotaSeed(db)
   await applyQuotaPolicies(db, {
     account: { maxContainers: 4 },
-    tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 2 }],
+    tenants: [{ tenantID: fixture.tenants.a.id, maxContainers: 1 }],
   })
-  const started = await startQueuedTurn(ctx)
-  if ("pass" in started) return started
-  await saturateQueuedTenant(ctx)
-  const turnPath = conversationPath(
-    fixture, fixture.conversations.a1, `turns/${encodeURIComponent(started.queuedTurnID)}`,
-  )
+  await insertStagingLease(db, {
+    leaseID: `${ctx.runID}-queue-blocker`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
+  })
+}
+
+function queuedAccepted(queued: HttpResult, turnID: string | undefined): turnID is string {
+  return queued.status === 202 && asRecord(queued.json)?.queued === true && turnID !== undefined
+}
+
+async function queueBlockedObservation(ctx: SuiteContext): Promise<CheckObservation> {
+  const { fixture, client } = ctx
+  const seams = resolveSeams(ctx)
+  await prepareSaturatedQueue(ctx)
+  const conv = fixture.conversations.a1
+  const queued = await client.post(conversationPath(fixture, conv, "messages"), {
+    text: fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-q-block`, model: QUEUED_MODEL,
+  }, { token: fixture.keys.tenantA.token })
+  const queuedTurnID = turnIDFrom(queued)
+  if (!queuedAccepted(queued, queuedTurnID)) {
+    return {
+      pass: false,
+      observed: { status: queued.status, code: queued.code ?? "queue_not_accepted", acceptedStatus: 202 },
+    }
+  }
+  const turnPath = conversationPath(fixture, conv, `turns/${encodeURIComponent(queuedTurnID)}`)
   const poll = await waitForPoll(seams, seams.queueBlockedMaxWaitMs, seams.queueBlockedPollMs, async () => {
     const status = await client.get(turnPath, { token: fixture.keys.tenantA.token })
     const blocked = blockedFromTurn(status.json)
     return { done: blocked.state === "blocked" && blocked.code === "quota_exceeded", value: { status, blocked } }
   })
-  if (!poll.done || !poll.value) {
+  const blockedValue = poll.value
+  if (!poll.done || blockedValue === undefined) {
     return {
       pass: false,
-      observed: { status: started.queued.status, queuedStatus: 202, blockedVisible: false, persisted: false },
+      observed: { status: queued.status, queuedStatus: 202, blockedVisible: false, persisted: false },
       counts: { polls: poll.polls },
     }
   }
-  const list = await client.get(conversationPath(fixture, fixture.conversations.a1, "turns"), {
+  const list = await client.get(conversationPath(fixture, conv, "turns"), {
     token: fixture.keys.tenantA.token,
   })
-  const listBlocked = blockedFromList(list.json, started.queuedTurnID)
-  const blocked = poll.value.blocked
+  const listBlocked = blockedFromList(list.json, queuedTurnID)
+  const blocked = blockedValue.blocked
   return {
     pass: queuedBlockedPass(blocked, listBlocked, list),
     observed: {
-      status: poll.value.status.status, queuedStatus: 202, blockedCode: blocked.code ?? "",
+      status: blockedValue.status.status, queuedStatus: 202, blockedCode: blocked.code ?? "",
       blockedLimit: blocked.limit ?? "", blockedScope: blocked.scope ?? "", blockedState: blocked.state ?? "",
       blockedVisible: listBlocked.state === "blocked", persisted: listBlocked.state === "blocked",
       queueDepth: numberField(asRecord(list.json), "queueDepth") ?? -1,
@@ -427,6 +412,9 @@ async function leaseRenewalObservation(ctx: SuiteContext): Promise<CheckObservat
       counts: { polls: leasePoll.polls },
     }
   }
+  await insertStagingLease(ctx.db, {
+    leaseID: `${ctx.runID}-lease-cap-extra`, tenantID: fixture.tenants.a.id, agentID: fixture.agents.a1.agentID,
+  })
   await lowerLeaseCap(ctx)
   const turnPath = conversationPath(fixture, fixture.conversations.a2, `turns/${encodeURIComponent(started.turnID)}`)
   const stopPoll = await waitForPoll(seams, seams.leaseRenewalMaxWaitMs, seams.leaseRenewalPollMs, async () => {
