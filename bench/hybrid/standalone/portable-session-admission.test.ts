@@ -156,6 +156,11 @@ test("ordinary HTTP admission uses SQLite state, portable Settings accounting an
     expect((await replay.json() as { replayed?: boolean }).replayed).toBe(true)
     expect(promptCalls).toHaveLength(1)
 
+    const changedReplay = await host.message({ text: "Please delete the current workspace", idempotencyKey: "fixture-key" })
+    expect(changedReplay.status).toBe(409)
+    expect(promptCalls).toHaveLength(1)
+    expect(await settingsHandle.storage.get(`reservation:${conversationID}`)).toEqual(hold)
+
   } finally {
     await inspector?.close()
     await host?.close()
