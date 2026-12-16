@@ -466,8 +466,8 @@ export class FakeQualificationBackend implements FakeExtension {
   private sourceCheckpointView(convKey: string): Response {
     const list = this.checkpoints.get(convKey) ?? []
     const latest = list[list.length - 1]
-    if (!latest) return json({ error: "source_checkpoint_missing", code: "source_checkpoint_missing" }, 404)
-    return json({ available: true, checkpoint: latest })
+    if (!latest) return json({ available: true, source: null, checkpoint: null })
+    return json({ available: true, checkpoint: latest, source: latest })
   }
 
   private async messagePreflight(request: Request, convKey: string, suffix: string[]): Promise<Response | undefined> {
