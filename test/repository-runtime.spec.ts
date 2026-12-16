@@ -8,11 +8,12 @@ import { reviewPlan, verdict, type Proof } from "./helpers/repository-verdict"
 import { sha256Hex } from "../src/control-auth"
 import { agentSettingsName } from "../src/vault"
 import {
-  finalizeRepositoryResult, pinRepositoryCheck, recordRepositoryCheck, recoverRepositoryResult,
+  finalizeRepositoryResult, pinRepositoryCheck, recoverRepositoryResult,
+  type RepositoryCheck, type RepositoryProof,
 } from "../src/provider-channel/repository-result"
 import { admitRepository, captureApprovedRepositorySource, readApprovedRepositoryResult, readApprovedRepositorySource, recoverRepository } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
-import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
+import { readSession, recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { turnStatusReceipt } from "../src/conversation/turn-replies"
 import { ConversationStore } from "../src/state"
@@ -193,7 +194,7 @@ async function snapshot(key: string) {
 
 // Interrupt either just before the transaction commits or after it commits,
 // before the caller learns whether it was applied.
-async function interrupt(host: RepositoryHost, proof: Proof, commit: boolean) {
+async function interrupt(host: RepositoryHost, proof: RepositoryProof, check: RepositoryCheck, commit: boolean) {
   let reached = false
   const storage: RepositoryHost["storage"] = {
     get: key => host.storage.get(key),
@@ -209,22 +210,22 @@ async function interrupt(host: RepositoryHost, proof: Proof, commit: boolean) {
       throw new Error("Lost acknowledgement")
     },
   }
-  await expect(finalizeRepositoryResult({ ...host, storage }, proof)).rejects.toThrow()
+  await expect(finalizeRepositoryResult({ ...host, storage }, proof, check)).rejects.toThrow()
   expect(reached).toBe(true)
 }
 
-async function loseAcknowledgement(context: Context, proof: Proof, identity: Identity) {
+async function loseAcknowledgement(context: Context, proof: RepositoryProof, check: RepositoryCheck, identity: Identity) {
   const { host, granted, store } = context
   const local = { env: reader().env, storageFor: () => host.storage }
-  await interrupt(host, proof, false)
-  const pending = await recoverRepositoryResult(local, identity)
-  expect(pending).toMatchObject({
-    turnID: granted.current.turnID, status: "pending", execution: "unresolved", check: "missing",
+  await interrupt(host, proof, check, false)
+  const rolledBack = await recoverRepositoryResult(local, identity)
+  expect(rolledBack).toMatchObject({
+    turnID: granted.current.turnID, status: "unverified", execution: "unresolved", check: "missing",
     tree: null, workspace: null, patch: null, accepted: false,
   })
   expect(await store.getTurn(granted.current.turnID)).toMatchObject({ state: "running" })
   expect(fetch).toHaveBeenCalledTimes(3)
-  await interrupt(host, proof, true)
+  await interrupt(host, proof, check, true)
   expect(await recoverRepositoryResult(local, identity)).toMatchObject({ status: "verified-local", accepted: false })
 }
 
@@ -233,16 +234,15 @@ async function persist(context: Context, proof: Proof, identity: Identity, mode:
   const { tree, patch, workspace, checker, completed, check } = proof
   if (!check) throw new Error("Missing independent proof")
   const observed = { tree, patch, workspace, checker, completed }
-  if (!completed) await expect(recordRepositoryCheck(host, { ...check, completed: true })).rejects.toThrow(denied)
-  await recordRepositoryCheck(host, check)
-  const finish = () => finalizeRepositoryResult(host, observed)
-  const forge = () => finalizeRepositoryResult(host, { ...observed, completed: !completed })
+  if (!completed) await expect(finalizeRepositoryResult(host, observed, { ...check, completed: true })).rejects.toThrow(denied)
+  const finish = () => finalizeRepositoryResult(host, observed, check)
+  const forge = () => finalizeRepositoryResult(host, { ...observed, completed: !completed }, check)
   await expect(forge()).rejects.toThrow(denied)
-  if (mode === "complete") await loseAcknowledgement(context, observed, identity)
+  if (mode === "complete") await loseAcknowledgement(context, observed, check, identity)
   const result = await finish()
   expect(await finish()).toEqual(result)
   await expect(forge()).rejects.toThrow(denied)
-  await expect(finalizeRepositoryResult(host, { ...observed, patch: "0".repeat(64) })).rejects.toThrow(denied)
+  await expect(finalizeRepositoryResult(host, { ...observed, patch: "0".repeat(64) }, check)).rejects.toThrow(denied)
   expect(result).toMatchObject({
     objectiveID: identity.objectiveID, objectiveRevision: granted.record.current.revision, turnID: granted.current.turnID,
     assignment: check.assignment, criteria: check.criteria, base: pilot.expectedBaseCommit, tree, patch, workspace, checker,
@@ -319,7 +319,7 @@ async function perform(mode: Mode) {
     token: stage.token, body: stage.body, approval: stage.approval,
     proof, preRecovery: stage.preRecovery, preBudget: stage.preBudget,
   }
-  const resultDigest = await runInDurableObject(conversation(key), async (_, ctx) => {
+  const { resultDigest, hold } = await runInDurableObject(conversation(key), async (_, ctx) => {
     const host = granted.host(ctx.storage)
     const store = new ConversationStore(ctx.storage)
     const context = { host, store, granted }
@@ -334,16 +334,16 @@ async function perform(mode: Mode) {
     }
     expect((await repositoryBrokerRequest(host, request(replay.token, replay.body))).status).toBe(403)
     expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
-    return saved
+    return { resultDigest: saved, hold: (await readSession(host)).calls.at(-1)?.hold }
   })
-  return { key, turnID, identity, resultDigest }
+  return { key, turnID, identity, resultDigest, hold }
 }
 
 for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broker accounting " + mode, async () => {
   try {
     // Drop the session, grant, proof and observed bytes. Only the original owner
     // and objective are supplied to the reader after both stores restart.
-    const { key, turnID, identity, resultDigest } = await perform(mode)
+    const { key, turnID, identity, resultDigest, hold } = await perform(mode)
     const before = await snapshot(key)
     await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
     await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
@@ -354,6 +354,18 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     assertResult(mode, cold)
     expect(await snapshot(key)).toEqual(before)
     expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
+    if (mode === "unknown") {
+      if (!hold) throw new Error("Missing uncertain hold")
+      const res = await settings().fetch("https://settings/usage/release", { method: "POST", body: JSON.stringify(hold) })
+      expect(res.ok).toBe(true)
+      const releasedSnapshot = await snapshot(key)
+      expect(releasedSnapshot[1]).toBe(before[1])
+      const released = await readApprovedRepositoryResult(env, identity)
+      expect(await readApprovedRepositoryResult(env, identity)).toEqual(released)
+      expect(released).toEqual({ ...cold, heldUSD: 0 })
+      expect(await snapshot(key)).toEqual(releasedSnapshot)
+      expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
+    }
   } finally {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()

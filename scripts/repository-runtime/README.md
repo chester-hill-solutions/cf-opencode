@@ -83,6 +83,15 @@ only the matching original evidence. If the original evidence is
 unavailable, leave the result unresolved. Never resubmit.
 Unknown usage takes priority over both `unverified` and `pending`.
 
+When the trusted host has both the original observation and the signed
+check, it can submit them together to
+[`finalizeRepositoryResult`](../../src/provider-channel/repository-result.ts).
+Work saves the check, result and any turn completion in one transaction.
+If that transaction rolls back, neither new record survives. Settings
+still retains the original charges. If only the acknowledgement was lost,
+read the saved result first. A retry must match the original evidence.
+An older, separately recorded check can still be finalized.
+
 A denied lookup, missing authoritative usage or conflicting receipt
 prevents verification. Check current access and recover the original
 evidence. Never infer zero cost or permission to retry. The

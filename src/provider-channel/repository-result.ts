@@ -85,8 +85,15 @@ function project(work: Work & { pin: Pin }, costs: Costs, historical: boolean, c
   }
 }
 
-async function evidence(work: Work & { pin: Pin }, costs: Costs, proof: RepositoryProof, raw: unknown) {
-  const check = await verifyCheck(work.pin, raw)
+async function evidence(
+  work: Work & { pin: Pin }, costs: Costs, proof: RepositoryProof,
+  { raw, suppliedCheck, sealed }: { raw: unknown; suppliedCheck?: RepositoryCheck; sealed: boolean },
+) {
+  const check = await verifyCheck(work.pin, suppliedCheck === undefined ? raw : suppliedCheck)
+  if (suppliedCheck !== undefined) {
+    if (raw === undefined && sealed) throw denied()
+    if (raw !== undefined && !identical(raw, check)) throw denied()
+  }
   matchEvidence(work.pin, proof, check)
   const status = classify(work.session, check, costs, Boolean(work.turn.cancellation?.requested))
   const [checkSHA256, pinSHA256] = await Promise.all([digest(check), digest(work.pin)])
@@ -130,7 +137,11 @@ function verifyStored(work: Work, prior: unknown, seal: Seal) {
 
 /** Read authoritative charges outside Work. The sealed broker snapshot
  * must still match inside the transaction that acknowledges completion. */
-export async function finalizeRepositoryResult(host: RepositoryHost, input: RepositoryProof): Promise<RepositoryResult> {
+export async function finalizeRepositoryResult(
+  host: RepositoryHost,
+  input: RepositoryProof,
+  suppliedCheck?: RepositoryCheck,
+): Promise<RepositoryResult> {
   const proof = parse(observation, input)
   const source = await liveSource(host)
   const snapshot = await pinned(host.storage, source)
@@ -139,14 +150,15 @@ export async function finalizeRepositoryResult(host: RepositoryHost, input: Repo
   return host.storage.transaction(async txn => {
     const [work, raw, prior] = await Promise.all([pinned(txn, source), txn.get(checkKey), txn.get(resultKey)])
     if (!identical(snapshot.session, work.session)) throw denied()
-    if (raw === undefined && prior === undefined) return pending(work, source, costs, false)
-    const final = await evidence(work, costs, proof, raw)
+    if (raw === undefined && prior === undefined && suppliedCheck === undefined) return pending(work, source, costs, false)
+    const final = await evidence(work, costs, proof, { raw, suppliedCheck, sealed: prior !== undefined })
     if (prior !== undefined) {
       verifyStored(work, prior, final.seal)
     } else {
       if (work.status !== "running") throw denied()
       const { status } = final.seal
       if (status === "verified-local" || status === "failed") await complete(txn, work, status === "failed")
+      if (raw === undefined) await txn.put(checkKey, final.check)
       await txn.put(resultKey, final.seal)
     }
     return report(work, source, costs, final)
@@ -167,7 +179,7 @@ async function inspect(host: RecoveryHost, source: Source, storage: Reader) {
     if (raw !== undefined) await verifyCheck(work.pin, raw)
     return pending(work, source, costs, raw !== undefined)
   }
-  const final = await evidence(work, costs, parse(observation, saved.proof), raw)
+  const final = await evidence(work, costs, parse(observation, saved.proof), { raw, sealed: true })
   verifyStored(work, saved, final.seal)
   return report(work, source, costs, final)
 }
