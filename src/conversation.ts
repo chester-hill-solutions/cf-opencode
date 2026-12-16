@@ -85,22 +85,11 @@ import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
 import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
-import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
+import { isRecord, jsonBody, type MessageRequest, type SlackEventRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 import { recoverConversationRepositoryResult, type RepositoryResult } from "./provider-channel/repository-result"
+import { captureRepositorySource, recoverRepositorySource, type CaptureRequest } from "./provider-channel/repository-source"
 import type { RecoveryRequest } from "./provider-channel/repository-admission"
-
-type UnknownRecord = Record<string, unknown>
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-/** Parse a request body as JSON, or return the shared 400 response. */
-async function jsonBody(request: Request): Promise<unknown> {
-  try { return await request.json() }
-  catch { return Response.json({ error: "valid JSON is required" }, { status: 400 }) }
-}
 
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
@@ -1137,6 +1126,17 @@ export class Conversation extends DurableObject<Env> {
     return recoverConversationRepositoryResult({
       env: this.env, id: this.ctx.id, storage: this.ctx.storage,
     }, request).catch(() => null)
+  }
+
+  /** Private producer handoff for an already stopped turn.
+   * Neither operation starts a runtime or signs a check. */
+  async captureRepositorySource(request: CaptureRequest) {
+    return captureRepositorySource(this.env, this.ctx, this.checkpoints.source, request).catch(() => null)
+  }
+
+  /** Revalidate the original approval before returning retained bytes. */
+  async readRepositorySource(request: RecoveryRequest) {
+    return recoverRepositorySource(this.env, this.ctx, this.checkpoints.source, request).catch(() => null)
   }
 
   // -------------------------------------------------------------- reply pump

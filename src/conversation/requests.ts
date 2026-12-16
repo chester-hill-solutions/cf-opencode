@@ -16,7 +16,13 @@ export function parseNativeCheckGrant(value: unknown): NativeCheckGrantRequest |
   return normalizedGrantPaths(value.paths)
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Parse a request body as JSON, or return the shared 400 response. */
+export async function jsonBody(request: Request): Promise<unknown> {
+  try { return await request.json() }
+  catch { return Response.json({ error: "valid JSON is required" }, { status: 400 }) }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 

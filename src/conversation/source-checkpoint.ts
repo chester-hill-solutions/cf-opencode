@@ -159,20 +159,33 @@ export class ConversationSourceCheckpoint {
     return reservation.handle
   }
 
-  private async commitSource(input: {
-    source: StoredSourceCheckpoint
-    key: string
-    encoded: Uint8Array<ArrayBuffer>
-    metadata: { customMetadata: Record<string, string> }
-    bindingID: string
-    handle?: QuotaStorageHandle
-  }): Promise<void> {
-    const { source, key, encoded, metadata, bindingID, handle } = input
+  private async sourceKey(retained: boolean) {
+    const cryptoKey = await this.ports.archiveKey()
+    if (retained && !cryptoKey) throw new SourceCheckpointReadError("checkpoint_invalid")
+    return cryptoKey
+  }
+
+  private async storeSource(
+    binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>,
+    bytes: Uint8Array<ArrayBuffer>,
+    retained: boolean,
+  ): Promise<StoredSourceCheckpoint> {
+    const { revision } = parseWorkspacePatch(bytes, binding.repository)
+    if (revision.base !== binding.baseCommit) throw new Error("Captured source has a different base.")
+    const capturedAt = Date.now()
+    const [sha256, cryptoKey, keyId] = await Promise.all([sourceCheckpointSHA256(bytes), this.sourceKey(retained), this.ports.keyId()])
+    const key = this.ports.prefix() + (retained ? "source-turn-" : "source-") + crypto.randomUUID() + ".patch"
+    const encrypted = Boolean(cryptoKey)
+    const encoded = cryptoKey ? new Uint8Array(await encryptBytes(bytes, cryptoKey)) : bytes
+    const source = { ...revision, bindingID: binding.bindingID, capturedAt, sha256, bytes: bytes.byteLength, key, encrypted }
+    const handle = await this.reservePublish(key, encoded.byteLength)
+    const metadata = { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) }
     try {
       await this.ports.bucket.put(key, encoded, metadata)
       const [, current] = await Promise.all([this.verifiedBytes(source), this.ports.store.get()])
-      if (current.workspaceRepository?.bindingID !== bindingID) throw new Error("The binding changed.")
-      await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
+      if (current.workspaceRepository?.bindingID !== binding.bindingID) throw new Error("The binding changed.")
+      if (!retained) await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
+      return source
     } catch (error) {
       await this.ports.bucket.delete(key).catch(() => undefined)
       await this.ports.quota?.revert(key, handle).catch(() => undefined)
@@ -180,18 +193,26 @@ export class ConversationSourceCheckpoint {
     }
   }
 
+  /** A unique object per attempt keeps a losing writer from deleting the winner. */
+  retain(binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>, bytes: Uint8Array<ArrayBuffer>) {
+    return this.storeSource(binding, bytes, true)
+  }
+
+  async readRetained(source: StoredSourceCheckpoint) {
+    if (!source.encrypted || !source.key.startsWith(this.ports.prefix() + "source-turn-")) {
+      throw new SourceCheckpointReadError("checkpoint_invalid")
+    }
+    return this.verifiedBytes(source)
+  }
+
+  async discardRetained(key: string) {
+    if (!key.startsWith(this.ports.prefix() + "source-turn-")) throw new SourceCheckpointReadError("checkpoint_invalid")
+    await this.ports.bucket.delete(key)
+    await this.ports.quota?.release(key)
+  }
+
   private async publish(binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>, bytes: Uint8Array<ArrayBuffer>, old?: StoredSourceCheckpoint) {
-    const { revision } = parseWorkspacePatch(bytes, binding.repository)
-    if (revision.base !== binding.baseCommit) throw new Error("Captured source has a different base.")
-    const capturedAt = Date.now()
-    const [sha256, cryptoKey, keyId] = await Promise.all([sourceCheckpointSHA256(bytes), this.ports.archiveKey(), this.ports.keyId()])
-    const key = `${this.ports.prefix()}source-${crypto.randomUUID()}.patch`
-    const encrypted = Boolean(cryptoKey)
-    const encoded = cryptoKey ? new Uint8Array(await encryptBytes(bytes, cryptoKey)) : bytes
-    const source = { ...revision, bindingID: binding.bindingID, capturedAt, sha256, bytes: bytes.byteLength, key, encrypted }
-    const handle = await this.reservePublish(key, encoded.byteLength)
-    const metadata = { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) }
-    await this.commitSource({ source, key, encoded, metadata, bindingID: binding.bindingID, ...(handle ? { handle } : {}) })
+    await this.storeSource(binding, bytes, false)
     if (old) {
       await this.ports.bucket.delete(old.key).catch(() => undefined)
       await this.ports.quota?.release(old.key).catch(() => undefined)

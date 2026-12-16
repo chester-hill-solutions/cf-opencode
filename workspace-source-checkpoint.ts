@@ -67,7 +67,8 @@ export async function captureWorkspaceSource({ workspace, workspaceRepository }:
       base, tree, "--", ".", ":(top,exclude).stow"], { env, limit: WORKSPACE_PATCH_MAX_BYTES })
     await verifyWorkspacePatchTree(workspace, revision, diff)
     if ((await readWorkspaceCheckHead(workspace, workspaceRepository)).commit !== before.commit) throw new WorkspacePatchStale()
-    return new Uint8Array(await new Blob([workspacePatchHeader(workspaceRepository.repository, revision), diff]).arrayBuffer())
+    const header = workspacePatchHeader(workspaceRepository.repository, revision, diff.byteLength)
+    return new Uint8Array(await new Blob([header, diff]).arrayBuffer())
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
