@@ -1,0 +1,129 @@
+import { describe, expect, test } from "bun:test"
+import { createDeployedLifecycle } from "./deployed-lifecycle"
+import { CfCliR2Mutation, r2ObjectDeleteArgs, r2ObjectsListArgs } from "./deployed-lifecycle-storage"
+import { HttpClient } from "./http"
+import { checkpointAdvanced, historyPreserved, turnView } from "./lifecycle-mutation"
+import type { SuiteContext } from "./runner"
+
+const fixture = {
+  runID: "g1q-testrun",
+  tenants: { a: { id: "ta", slackTeamID: "TA" }, b: { id: "tb", slackTeamID: "TB" } },
+  agents: { a1: { tenantID: "ta", agentID: "a1" } },
+} as unknown as SuiteContext["fixture"]
+
+function fakeHttp(handler: (request: Request) => Response): HttpClient {
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    handler(new Request(input, init))) as typeof fetch
+  return new HttpClient({ baseUrl: "https://staging.example.test", fetchImpl })
+}
+
+describe("deployed lifecycle mutation seams", () => {
+  test("settles a provider-free turn through product turns APIs", async () => {
+    const bodies: unknown[] = []
+    const client = fakeHttp(request => {
+      const url = new URL(request.url)
+      if (request.method === "POST" && url.pathname.endsWith("/messages")) {
+        bodies.push(request.clone().json())
+        return Response.json({ ok: true, queued: true, turn: { id: "turn_settled" } }, { status: 202 })
+      }
+      if (url.pathname.endsWith("/turns/turn_settled")) {
+        return Response.json({ turn: { id: "turn_settled", state: "completed", sessionID: "ses_one" } })
+      }
+      if (url.pathname.endsWith("/turns")) {
+        return Response.json({ phase: "idle", activeTurnID: null, queueDepth: 0, sessionID: "ses_one", turns: [] })
+      }
+      return Response.json({ error: "not found" }, { status: 404 })
+    })
+    const lifecycle = createDeployedLifecycle({
+      client, operatorToken: "operator", fixture, settleMaxWaitMs: 2_000, pollMs: 1, idleCloseMaxWaitMs: 50,
+    })
+    const result = await lifecycle.settleIdleTurn?.("tenant:ta:agent:a1:CG1A1:test", {
+      token: "tenant", text: "marker", idempotencyKey: "g1q-test-settle",
+    })
+    expect(result).toEqual({ status: 202, turnID: "turn_settled", sessionID: "ses_one", state: "completed" })
+    expect(bodies).toHaveLength(1)
+    expect(await (bodies[0] as Promise<unknown>)).toMatchObject({
+      model: "opencode/deepseek-v4.1-flash-free", delivery: "queue", idempotencyKey: "g1q-test-settle",
+    })
+  })
+
+  test("reports a bounded settle timeout instead of hanging", async () => {
+    const client = fakeHttp(request => {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/messages")) {
+        return Response.json({ ok: true, queued: true, turn: { id: "turn_slow" } }, { status: 202 })
+      }
+      if (url.pathname.endsWith("/turns/turn_slow")) {
+        return Response.json({ turn: { id: "turn_slow", state: "running" } })
+      }
+      return Response.json({ phase: "running", activeTurnID: "turn_slow", queueDepth: 0, turns: [] })
+    })
+    const lifecycle = createDeployedLifecycle({
+      client, operatorToken: "operator", fixture, settleMaxWaitMs: 5, pollMs: 1,
+    })
+    const result = await lifecycle.settleIdleTurn?.("tenant:ta:agent:a1:CG1A1:test", {
+      token: "tenant", text: "marker", idempotencyKey: "g1q-test-timeout",
+    })
+    expect(result?.code).toBe("turn_settle_timeout")
+    expect(result?.state).toBe("running")
+  })
+
+  test("removes conversation checkpoint archives with the pinned cf CLI shape", async () => {
+    expect(r2ObjectsListArgs("bucket", "workspaces/id/")).toEqual([
+      "r2", "objects", "list", "--bucket-name", "bucket", "--prefix", "workspaces/id/",
+    ])
+    expect(r2ObjectDeleteArgs("bucket", "workspaces/id/workspace-1.tar.gz")).toEqual([
+      "r2", "objects", "delete", "workspaces/id/workspace-1.tar.gz", "--bucket-name", "bucket", "--force",
+    ])
+    const calls: string[][] = []
+    const cf = async (args: string[]): Promise<string> => {
+      calls.push(args)
+      if (args[2] === "list") {
+        return JSON.stringify({ result: [
+          { key: "workspaces/do-id/workspace-1.tar.gz" },
+          { key: "workspaces/do-id/state-1.tar.gz" },
+        ] })
+      }
+      return ""
+    }
+    const client = fakeHttp(request => {
+      expect(new URL(request.url).pathname).toContain("/recovery")
+      return Response.json({ conversationID: "do-id" })
+    })
+    const lifecycle = createDeployedLifecycle({
+      client, operatorToken: "operator", fixture, r2Bucket: "g1q-test-bucket", cfStorage: cf,
+    })
+    const result = await lifecycle.removeCheckpointArchives?.("tenant:ta:agent:a1:CG1A1:test")
+    expect(result).toEqual({ removed: 2, conversationID: "do-id" })
+    expect(calls.map(args => args.slice(0, 3))).toEqual([
+      ["r2", "objects", "list"], ["r2", "objects", "delete"], ["r2", "objects", "delete"],
+    ])
+  })
+
+  test("R2 mutation adapter parses list output and rejects command failures", async () => {
+    const mutation = new CfCliR2Mutation("bucket", async args => {
+      if (args[2] === "list") return JSON.stringify([{ name: "workspaces/id/a" }])
+      return ""
+    })
+    expect(await mutation.list("workspaces/id/")).toEqual(["workspaces/id/a"])
+    expect(await mutation.remove(["workspaces/id/a"])).toBe(1)
+    const failing = new CfCliR2Mutation("bucket", async () => { throw new Error("failed") })
+    await expect(failing.list("prefix")).rejects.toThrow("failed")
+  })
+
+  test("turn history and turn status helpers use public /turns shapes", () => {
+    expect(historyPreserved(["turn_b", "turn_a"], ["turn_c", "turn_b", "turn_a"])).toBe(true)
+    expect(historyPreserved(["turn_b", "turn_a"], ["turn_c", "turn_a"])).toBe(false)
+    expect(checkpointAdvanced(undefined, 10)).toBe(true)
+    expect(checkpointAdvanced(10, 10)).toBe(false)
+    const view = turnView({ json: { turn: {
+      id: "turn_a", state: "running", sessionID: "ses_a", runtimeGeneration: "gen_a",
+      accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false },
+      recovery: { available: false, fromTurnID: null, restored: false },
+    } } })
+    expect(view).toMatchObject({
+      id: "turn_a", state: "running", sessionID: "ses_a", runtimeGeneration: "gen_a",
+      accountingState: "held", recoveryReadable: true, recoveryRestored: false,
+    })
+  })
+})

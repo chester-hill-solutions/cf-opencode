@@ -87,9 +87,33 @@ export interface R2Probe {
   getText(key: string): Promise<string | null>
 }
 
+export interface LifecycleTurnInput {
+  token: string
+  text: string
+  idempotencyKey: string
+}
+
+export interface LifecycleTurnReceipt {
+  status: number
+  turnID?: string
+  sessionID?: string
+  state?: string
+  code?: string
+}
+
+export interface LifecycleCheckpointRemoval {
+  removed: number
+  conversationID?: string
+  code?: string
+}
+
 export interface LifecycleSeams {
   idleClose(key: string): Promise<void>
   renewLease(key: string): Promise<void>
+  /** Deployed-only: run one real provider-free turn to settled idle through product APIs. */
+  settleIdleTurn?(key: string, input: LifecycleTurnInput): Promise<LifecycleTurnReceipt>
+  /** Deployed-only: remove one conversation's R2 checkpoint archives to exercise missing-checkpoint failure. */
+  removeCheckpointArchives?(key: string): Promise<LifecycleCheckpointRemoval>
 }
 
 export type PlatformFaultMode = "none" | "d1_table" | "missing_tenancy" | "lease_cutover" | "stop_failed" | "g1c_questions_unavailable"
