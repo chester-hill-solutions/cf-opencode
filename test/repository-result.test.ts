@@ -9,6 +9,7 @@ import { repositoryBrokerRequest } from "../src/provider-channel/repository-brok
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { finalizeRepositoryResult, pinRepositoryCheck, recordRepositoryCheck, recoverRepositoryResult } from "../src/provider-channel/repository-result"
+import { checkKey, resultKey } from "../src/provider-channel/repository-result-proof"
 import { channelModel } from "../src/provider-channel/types"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
 import { ConversationStore } from "../src/state"
@@ -98,6 +99,26 @@ async function restart({ key, request }: Fixture) {
     expect(fetch).toHaveBeenCalledTimes(3)
   }
   return { unchanged, request }
+}
+
+async function stored(key: string) {
+  return runInDurableObject(env.CONVERSATION.getByName(key), (_, ctx) =>
+    Promise.all([ctx.storage.get(checkKey), ctx.storage.get(resultKey)]))
+}
+
+// Fail after the write callback but before the transaction commits.
+async function withCommitFailure(host: RepositoryHost, write: (host: RepositoryHost) => Promise<unknown>) {
+  let interrupted = false
+  const storage: RepositoryHost["storage"] = {
+    get: <T>(key: string) => host.storage.get<T>(key),
+    transaction: <T>(fn: (txn: DurableObjectTransaction) => Promise<T>) => host.storage.transaction(async txn => {
+      await fn(txn)
+      interrupted = true
+      throw new Error("Simulated interrupted result commit")
+    }),
+  }
+  await expect(write({ ...host, storage })).rejects.toThrow()
+  return interrupted
 }
 
 // Read-only resolver receives the conversation key from Settings. No pin, branch
@@ -312,19 +333,7 @@ it("keeps spend visible if result persistence fails after a valid check", async 
   const f = await fixture()
   await f.capture()
   const ledger = await budget()
-  const failure = new Error("Simulated interrupted result commit")
-  let interrupted = false
-  await expect(f.withHost(host => {
-    const storage = {
-      get: <T>(key: string) => host.storage.get<T>(key),
-      transaction: <T>(fn: (txn: DurableObjectTransaction) => Promise<T>) => host.storage.transaction(async txn => {
-        await fn(txn)
-        interrupted = true
-        throw failure
-      }),
-    }
-    return finalizeRepositoryResult({ ...host, storage }, proof)
-  })).rejects.toThrow()
+  const interrupted = await f.withHost(host => withCommitFailure(host, next => finalizeRepositoryResult(next, proof)))
   const { request, unchanged } = await restart(f)
   expect(interrupted).toBe(true)
   const receipt = await reader().read(request)
@@ -332,6 +341,46 @@ it("keeps spend visible if result persistence fails after a valid check", async 
     turnID: f.turnID, status: "pending", accepted: false, execution: "unresolved", check: "missing",
     tree: null, patch: null, workspace: null, heldUSD: 0, costUSD: ledger.costUSD,
   })
+  await unchanged()
+})
+
+it("rolls back an interrupted atomic finalize, then recovers one result from concurrent retries", async () => {
+  const f = await fixture()
+  const ledger = await budget()
+  expect(await f.withHost(host => withCommitFailure(host, next => finalizeRepositoryResult(next, proof, f.signed)))).toBe(true)
+  expect(await stored(f.key)).toEqual([undefined, undefined])
+  const { request, unchanged } = await restart(f)
+  expect(await readApprovedRepositoryResult(env, request)).toMatchObject({
+    turnID: f.turnID, status: "unverified", accepted: false, execution: "unresolved", check: "missing",
+    tree: null, patch: null, workspace: null, heldUSD: 0, costUSD: ledger.costUSD,
+  })
+  await unchanged()
+  const finish = () => f.withHost(host => finalizeRepositoryResult(host, proof, f.signed))
+  const [first, second] = await Promise.all([finish(), finish()])
+  expect(second).toEqual(first)
+  expect(first).toMatchObject({
+    ...observed, objectiveID: request.objectiveID, turnID: f.turnID,
+    status: "verified-local", execution: "completed", check: "passed", accepted: false, heldUSD: 0, settledCalls: 3,
+  })
+  expect(await readApprovedRepositoryResult(env, request)).toEqual(first)
+  expect(await budget()).toEqual(ledger)
+  expect(fetch).toHaveBeenCalledTimes(3)
+})
+
+it("rejects a mismatched first observation, conflicting signed retry and a sealed result without its check", async () => {
+  const f = await fixture()
+  await expect(f.withHost(host => finalizeRepositoryResult(host, { ...proof, tree: "7".repeat(40) }, f.signed))).rejects.toThrow(denied)
+  expect(await stored(f.key)).toEqual([undefined, undefined])
+  const original = await f.withHost(host => finalizeRepositoryResult(host, proof, f.signed))
+  const conflictingProof = { ...proof, patch: "8".repeat(64) }
+  const conflicting = await f.sign({ ...f.check, patch: conflictingProof.patch })
+  await expect(f.withHost(host => finalizeRepositoryResult(host, conflictingProof, conflicting))).rejects.toThrow(denied)
+  expect(await readApprovedRepositoryResult(env, f.request)).toEqual(original)
+  await runInDurableObject(env.CONVERSATION.getByName(f.key), (_, ctx) => ctx.storage.delete(checkKey))
+  const { request, unchanged } = await restart(f)
+  await expect(f.withHost(host => finalizeRepositoryResult(host, proof, f.signed))).rejects.toThrow(denied)
+  await expect(readApprovedRepositoryResult(env, request)).rejects.toThrow(denied)
+  expect(await env.CONVERSATION.getByName(f.key).readRepositoryResult(request)).toBeNull()
   await unchanged()
 })
 
