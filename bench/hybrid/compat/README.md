@@ -19,7 +19,7 @@ bun bench/hybrid/compat/run.ts          # redacted JSON receipt
 bun test bench/hybrid/compat/count-transform.test.ts
 ```
 
-`python3` must be on `PATH`; the isolated-job leg is skipped otherwise.
+`python3` must be on `PATH`; both commands fail if the job cannot run.
 
 ## What it proves locally
 
@@ -31,7 +31,7 @@ bun test bench/hybrid/compat/count-transform.test.ts
 | Direct mutation of the input is rejected | editing `task.json` (read grant only) throws; head and write count are unchanged |
 | Publication is once | replaying the same call identity returns the same revision with no extra writes |
 | The native path is one isolated job | `python.jobStarts === 1` with a fixed `-I -c` argv, scratch cwd, `0o400` input, and the scratch directory removed afterwards |
-| Replay and recreation do not start work again | `python.replayJobStarts === 1`, `python.recreatedJobStarts === 0`; a fresh VM reads the unchanged original and finds no scratch |
+| Replay and recreation do not start work again | `python.replayJobStarts === 1`, `python.recreatedJobStarts === 0`; the fixture checks the original and scratch after constructing a fresh runner |
 | Pending writes need approval | `approval.queued`, head unchanged, patch absent before approval |
 | Revocation publishes nothing | `approval.writesAfterRevoke` is unchanged, head unchanged, scratch empty |
 | Interrupted approval reconciles as unknown | `approval.recreatedStatus === "unknown"` with no write |

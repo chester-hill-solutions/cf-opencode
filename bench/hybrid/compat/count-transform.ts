@@ -12,6 +12,7 @@ import { CHECK_UUID } from "../../../src/workspace-check-dispatch"
 import { memoryApi } from "../storage/workspace-test-helpers.mjs"
 import { workspacePhase } from "../storage/workspace-api.mjs"
 import { applyWorkspaceEdits, createWorkspace, readWorkspaceFile, readWorkspaceHead } from "../storage/workspace.mjs"
+import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -57,23 +58,6 @@ interface ApprovalGate {
   approve(candidate: string): Promise<ToolResult>
   revoke(candidate: string): void
   staged(): number
-}
-
-export interface CountTransformEvidence {
-  schemaVersion: 1
-  kind: "port-5b2-count-transform-compat"
-  status: "passed"
-  issue: 479
-  relatedIssues: [468]
-  scope: string
-  light: Record<string, unknown>
-  python: Record<string, unknown>
-  approval: Record<string, unknown>
-}
-
-export function pythonAvailable(): boolean {
-  const result = spawnSync("python3", ["-V"], { encoding: "utf8", timeout: 5_000 })
-  return !result.error && result.status === 0
 }
 
 function patchText(count: number): string {
@@ -360,7 +344,7 @@ async function pythonPath(api: WorkspaceApi, python: PythonRunner) {
   const repeat = await call(tools, "python_count", { revisionID: headBefore }, context)
   if (repeat.count !== result.count) throw new Error("python replay returned a different count")
   const extraInputRejected = await rejected(() =>
-    call(tools, "python_count", { revisionID: headBefore, command: "rm -rf /" }, { ...context, id: "call-python-extra" }))
+    call(tools, "python_count", { revisionID: headBefore, command: "unexpected" }, { ...context, id: "call-python-extra" }))
   const ungranted = await registeredTools(pythonCountPlugin(python, false))
   const scratch = String(result.scratchDir)
   const recreated = createPythonRunner(api)
@@ -433,8 +417,64 @@ async function approvalPath(patch: string) {
   }
 }
 
-export async function runCountTransform(): Promise<CountTransformEvidence> {
-  if (!pythonAvailable()) throw new Error("python3 is required for the isolated job leg")
+function verifyTransform(
+  light: Awaited<ReturnType<typeof lightPath>>,
+  python: Awaited<ReturnType<typeof pythonPath>>,
+  approval: Awaited<ReturnType<typeof approvalPath>>,
+) {
+  assert.equal(light.count, 42)
+  assert.equal(light.jobStarts, 0)
+  assert.equal(light.processStarts, 0)
+  assert.equal(light.sourceUnchangedBeforeWrite, true)
+  assert.equal(light.headAfterRead, light.headBefore)
+  assert.equal(light.writesAfterRead, light.writesBeforeRead)
+  assert.deepEqual(light.operationsBeforeWrite, ["workspace-head", "workspace-file"])
+  assert.equal(light.directMutationRejected, true)
+  assert.equal(light.directMutationWrites, light.writesBeforeRead)
+  assert.equal(light.directMutationHead, light.headBefore)
+  assert.equal(light.parentRevision, light.headBefore)
+  assert.notEqual(light.approvedRevision, light.headBefore)
+  assert.equal(light.sourceUnchangedAfterWrite, true)
+  assert.equal(light.patchVerified, true)
+  assert.equal(light.replayRevision, light.approvedRevision)
+  assert.equal(light.replayWrites, light.publishWrites)
+
+  assert.equal(python.count, 42)
+  assert.equal(python.jobStarts, 1)
+  assert.equal(python.processStarts, 1)
+  assert.equal(python.replayJobStarts, 1)
+  assert.equal(python.headUnchanged, true)
+  assert.equal(python.writesUnchanged, true)
+  assert.deepEqual(python.argv, PYTHON_ARGV)
+  assert.equal(python.cwdIsScratch, true)
+  assert.equal(python.scratchRemoved, true)
+  assert.equal(python.scratchAbsentAfterRecreate, true)
+  assert.equal(python.recreatedJobStarts, 0)
+  assert.equal(python.originalUnchanged, true)
+  assert.equal(python.extraInputRejected, true)
+  assert.equal(python.ungrantedToolAbsent, true)
+
+  assert.equal(approval.queued, "queued")
+  assert.equal(approval.stagedAfterQueue, 1)
+  assert.equal(approval.headAfterQueue, true)
+  assert.equal(approval.patchBeforeApproval, true)
+  assert.equal(approval.revokedScratchEmpty, true)
+  assert.equal(approval.headAfterRevoke, true)
+  assert.equal(approval.writesAfterRevoke, true)
+  assert.equal(approval.recreatedStatus, "unknown")
+  assert.equal(approval.headAfterRecreate, true)
+  assert.equal(approval.writesAfterRecreate, true)
+  assert.equal(approval.sourceAfterRecreate, true)
+  assert.equal(approval.observedStatus, "committed")
+  assert.equal(approval.replayRevision, approval.approvedRevision)
+  assert.equal(approval.publishedOnce, true)
+  assert.equal(approval.sourceUnchanged, true)
+  assert.equal(approval.patchVerified, true)
+  assert.equal(approval.directMutationRejected, true)
+  assert.equal(python.patch, patchText(42))
+}
+
+export async function runCountTransform() {
   const api = memoryApi() as WorkspaceApi
   const created = await createWorkspace(api, [{ path: TASK, data: INITIAL_TASK }]) as { status?: unknown; revisionID?: unknown }
   if (created.status !== "committed" || typeof created.revisionID !== "string") throw new Error("workspace create failed")
@@ -442,6 +482,7 @@ export async function runCountTransform(): Promise<CountTransformEvidence> {
   const light = await lightPath(api, python)
   const pythonLeg = await pythonPath(api, python)
   const approval = await approvalPath(pythonLeg.patch)
+  verifyTransform(light, pythonLeg, approval)
   return {
     schemaVersion: 1,
     kind: "port-5b2-count-transform-compat",
