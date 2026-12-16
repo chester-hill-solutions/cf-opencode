@@ -145,6 +145,14 @@ export class FakeD1 implements D1Like {
       })
       return true
     }
+    if (sql.includes("INSERT INTO quota_storage_objects")) {
+      const objectKey = String(values[0])
+      this.storageObjects.set(objectKey, {
+        object_key: objectKey, tenant_id: String(values[1]), agent_id: String(values[2]),
+        bytes: Number(values[3]), updated_at: Number(values[4]),
+      })
+      return true
+    }
     return false
   }
 

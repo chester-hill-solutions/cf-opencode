@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationCheckpoints } from "../src/conversation/checkpoints"
-import { ConversationStore } from "../src/state"
+import { ConversationSourceCheckpoint } from "../src/conversation/source-checkpoint"
+import { ConversationStore, type ConversationState } from "../src/state"
 import type { ContainerPort } from "../src/opencode"
 import { sourceCheckpointSHA256, WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
@@ -127,6 +128,52 @@ describe("ConversationCheckpoints publication fence", () => {
     expect(recovered.headers.get("x-aboiteau-source-sha256")).toBe(sha256)
     expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(bytes)
     expect((await SELF.fetch(path, { method: "POST", headers })).status).toBe(409)
+  })
+
+  it("returns a typed storage quota refusal before any source checkpoint put", async () => {
+    const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
+    const repository = "https://github.com/example/checkpoint-fixture"
+    const bytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(repository, revision)))
+    const binding = {
+      repository, baseBranch: "main", workingBranch: "task/quota-refusal",
+      schemaVersion: 1 as const, bindingID: crypto.randomUUID(), status: "bound" as const, baseCommit: revision.base,
+    }
+    let state: ConversationState = { seen: [], pending: {}, workspaceRepository: binding }
+    const refusal = {
+      ok: false as const, code: "quota_exceeded" as const, error: "quota exceeded: storage",
+      quota: { limit: "storage" as const, scope: "tenant" as const, used: 11, max: 10, metric: "bytes" as const },
+    }
+    let puts = 0
+    const source = new ConversationSourceCheckpoint({
+      store: {
+        get: async () => state,
+        patch: async (patch) => { state = { ...state, ...patch }; return state },
+      },
+      bucket: {
+        put: async () => { puts += 1 },
+        get: async () => null,
+        delete: async () => {},
+      },
+      prefix: () => "workspaces/source-quota/",
+      control: async () => ({ fetch: async () => new Response(bytes) }),
+      quota: {
+        reserve: async () => ({ kind: "refused" as const, refusal }),
+        revert: async () => {}, release: async () => {},
+      },
+      archiveKey: async () => undefined,
+      keyId: async () => undefined,
+      decrypt: async (body) => body,
+      allowsPlaintext: () => true,
+    })
+    const response = await source.request(
+      new Request(`https://conversation${WORKSPACE_SOURCE_CHECKPOINT}`, { method: "POST" }),
+      () => source.captureResult(),
+    )
+    expect(response.status).toBe(429)
+    expect(await response.json()).toEqual(refusal)
+    expect(puts).toBe(0)
+    expect(state.sourceCheckpoint).toBeUndefined()
+    expect(state.sourceCheckpointFailure).toMatchObject({ phase: "source", reason: "quota" })
   })
 
   it("authenticates both split archives and rejects corrupted bytes or plaintext idle close", async () => {

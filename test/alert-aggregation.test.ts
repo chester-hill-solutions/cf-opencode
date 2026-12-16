@@ -297,4 +297,24 @@ describe("strict-tenancy operator metrics route", () => {
     expect(body.rejectedAgents).toBe(0)
     expect(body.failures).toEqual([])
   })
+
+  it("reads the requested UTC day from every agent DO", async () => {
+    await register(A)
+    await register(B)
+    const past = "2026-01-02"
+    for (const [agent, value] of [[A, 2], [B, 3]] as const) {
+      await runInDurableObject(settings(agentSettingsName(agent)), async (_instance, state) => {
+        await state.storage.put(`metric:${past}:quota.storage_rejected`, value)
+        await state.storage.put(`metric:${today()}:quota.storage_rejected`, 99)
+      })
+    }
+    await seed(GLOBAL, { metrics: { "quota.storage_rejected": 50 } })
+    const response = await SELF.fetch(`https://harness.test/api/metrics?date=${past}`, {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json() as { date: string; metrics: Record<string, number> }
+    expect(body.date).toBe(past)
+    expect(body.metrics).toEqual({ "quota.storage_rejected": 5 })
+  })
 })

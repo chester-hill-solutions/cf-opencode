@@ -48,4 +48,27 @@ describe("alert rules", () => {
     expect(names({ metrics: { "settlement.expired": 2 }, marks: { "settlement.expired": 2 } })).not.toContain("settlement.expired")
     expect(names({ metrics: { "settlement.expired": 3 }, marks: { "settlement.expired": 2 } })).toContain("settlement.expired")
   })
+
+  it("accepts a partial input so callers can omit empty spend, budget and lease fields", () => {
+    expect(evaluateAlerts({ metrics: { "quota.rejected": 2 } }).map((alert) => alert.name)).toEqual(["quota.rejected"])
+    expect(evaluateAlerts({ metrics: { "quota.unavailable": 1 }, marks: { "quota.unavailable": 1 } })).toEqual([])
+    expect(evaluateAlerts({})).toEqual([])
+  })
+
+  it("maps every quota alias to the documented severity", () => {
+    const alerts = evaluateAlerts({
+      metrics: {
+        "quota.rejected": 1, "quota.blocked": 1, "quota.stopped": 1,
+        "quota.storage_rejected": 1, "quota.unavailable": 1, "quota.lease.stop_failed": 1,
+      },
+    })
+    expect(Object.fromEntries(alerts.map((alert) => [alert.name, alert.severity]))).toEqual({
+      "quota.rejected": "notice",
+      "quota.blocked": "notice",
+      "quota.stopped": "escalation",
+      "quota.storage_rejected": "escalation",
+      "quota.unavailable": "escalation",
+      "quota.lease.stop_failed": "escalation",
+    })
+  })
 })

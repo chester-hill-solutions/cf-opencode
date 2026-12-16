@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { ALERT_SOURCE_LIMIT, AlertSourceLimitError } from "../src/alert-aggregation"
@@ -185,6 +185,51 @@ describe("scheduled alert check", () => {
     expect(posts[0]?.text).toContain("Failed turns: 100 today")
     expect(await marks()).toEqual({ "turn.failed": 100 })
     expect(await storedMetrics()).toEqual({ "turn.failed": 2 })
+  })
+
+  it("evaluates quota alerts without a request body across agent DOs and dedupes them", async () => {
+    await register(A)
+    await register(B)
+    await seed(agentSettingsName(A), {
+      metrics: {
+        "quota.rejected": 2, "quota.blocked": 1, "quota.stopped": 1,
+        "quota.storage_rejected": 1, "quota.lease.stop_failed": 1,
+      },
+    })
+    await seed(agentSettingsName(B), { metrics: { "quota.unavailable": 3 } })
+    const posts = slackSpy()
+
+    const first = await runCheck(strictEnv())
+    expect(first.status).toBe(200)
+    const severity = Object.fromEntries(first.body.alerts.map((alert) => [alert.name, (alert as { severity?: string }).severity]))
+    expect(severity).toMatchObject({
+      "quota.rejected": "notice",
+      "quota.blocked": "notice",
+      "quota.stopped": "escalation",
+      "quota.storage_rejected": "escalation",
+      "quota.lease.stop_failed": "escalation",
+      "quota.unavailable": "escalation",
+    })
+    expect(posts.filter((post) => post.channel === "C_ESCALATION")).toHaveLength(4)
+    expect(posts.filter((post) => post.channel === "C_ALERTS")).toHaveLength(2)
+
+    const listed = await SELF.fetch(`https://harness.test/api/alerts?date=${today()}`, {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(listed.status).toBe(200)
+    const listedBody = await listed.json() as { alerts: Array<{ name: string }> }
+    expect(listedBody.alerts.map((alert) => alert.name)).toEqual(expect.arrayContaining(Object.keys(severity)))
+
+    const second = await runCheck(strictEnv())
+    expect(second.body.alerts).toEqual([])
+    expect(posts).toHaveLength(6)
+  })
+
+  it("evaluates the Settings DO alert route when no body is supplied", async () => {
+    await seed(GLOBAL, { metrics: { "quota.rejected": 1 } })
+    const response = await settings(GLOBAL).fetch("https://settings/alerts/check", { method: "POST" })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ alerts: [] })
   })
 
   it("fails visibly when the registry exceeds the fan-out cap", async () => {

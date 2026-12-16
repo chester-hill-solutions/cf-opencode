@@ -266,9 +266,12 @@ describe("R1-8b admission and status routes", () => {
     expect(state.queue[0]?.lastError).toMatch(/quota exceeded: containers/)
     expect(state.queue[0]?.blocked).toMatchObject({
       code: "quota_exceeded", limit: "containers", scope: "agent", state: "blocked",
+      retryAt: expect.any(String),
     })
     expect(state.blocked).toMatchObject({ code: "quota_exceeded", limit: "containers" })
-    expect(state.turns[0]?.blocked).toMatchObject({ limit: "containers" })
+    expect(state.turns[0]?.blocked).toMatchObject({
+      limit: "containers", retryAt: state.queue[0]?.blocked?.retryAt,
+    })
     expect(state.phase).toBe("queued")
     const stub = env.CONVERSATION.getByName(key)
     const turnStatus = await runInDurableObject(stub, async (instance) =>

@@ -13,7 +13,7 @@ import { withRetries } from "../retry"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
 import { ConversationStore, type CheckpointManifest, type ConversationState } from "../state"
-import { checkpointFailure, ConversationSourceCheckpoint } from "./source-checkpoint"
+import { checkpointFailure, ConversationSourceCheckpoint, type SourceCaptureResult } from "./source-checkpoint"
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
 import type { QuotaRefusal } from "../tenancy-quota-contract"
 import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
@@ -77,10 +77,10 @@ export class ConversationCheckpoints {
     })
   }
 
-  async captureSourceWhenQuiescent(control: () => Promise<ContainerPort>): Promise<boolean> {
+  async captureSourceWhenQuiescent(control: () => Promise<ContainerPort>): Promise<SourceCaptureResult> {
     const state = await this.options.store.get()
-    if (state.turnID || state.budgetReservation || state.phase === "running" || state.phase === "admitting") return false
-    return this.source.capture(control)
+    if (state.turnID || state.budgetReservation || state.phase === "running" || state.phase === "admitting") return { saved: false }
+    return this.source.captureResult(control)
   }
 
   private emitTelemetry(input: Omit<ConversationTelemetryInput, "conversationID">): void {

@@ -145,6 +145,23 @@ describe("remaining G1 offline qualification suites", () => {
     } finally { harness.stop() }
   })
 
+  test("R1-8 extended records explicit residual when deployed fault seams are unavailable", async () => {
+    const harness = await setup()
+    try {
+      const output = await runR18Extended({ ...harness.ctx, seams: undefined })
+      expectAllPass(output)
+      const stop = output.checks.find(c => c.checkID === "r1-8.lease.stop_failed_retained")
+      expect(stop?.observed.faultSeamAvailable).toBe(false)
+      expect(stop?.observed.deployedResidual).toBe(true)
+      expect(stop?.observed.residual).toContain("no production backdoor")
+      const cutover = output.checks.find(c => c.checkID === "r1-8.failclosed.lease_cutover")
+      expect(cutover?.observed.faultSeamAvailable).toBe(false)
+      expect(cutover?.observed.deployedResidual).toBe(true)
+      expect(output.residuals.join(" ")).toContain("explicit deployed residuals")
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
   test("R1-3 mutation lifecycle suite exercises recycle/restore/idle-close/lease-renewal", async () => {
     const harness = await setup()
     try {

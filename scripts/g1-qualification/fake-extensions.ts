@@ -644,7 +644,7 @@ export class FakeQualificationBackend implements FakeExtension {
       marks: Object.fromEntries(this.alertMarks),
     })
     this.advanceAlertMarks(evaluated)
-    this.alerts = evaluated
+    this.alerts = [...this.alerts, ...evaluated]
     return json({ date: dayOf(), alerts: evaluated })
   }
 
