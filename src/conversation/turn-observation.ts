@@ -4,6 +4,7 @@ import { logEvent } from "../log"
 import type { HarnessSettings } from "../settings"
 import type { PersistedTurnTimeout } from "../turn-observation"
 import type { ConversationJobPayload } from "./jobs"
+import { MISSING_SESSION_UNVERIFIED } from "./missing-session"
 
 /** The phases in which a provider outcome is still expected. */
 const OBSERVED_PHASES = new Set(["running", "settling"])
@@ -37,7 +38,7 @@ export interface TurnObservationOptions {
   count(name: string): Promise<void>
   settings(): Promise<HarnessSettings | undefined>
   /** Settles a turn whose runtime lost its session; false when it is another error. */
-  settleMissingSession(error: unknown): Promise<boolean>
+  settleMissingSession(error: unknown, observed: ConversationState): Promise<boolean>
 }
 
 /**
@@ -51,21 +52,19 @@ export class ConversationTurnObservation {
   constructor(private readonly options: TurnObservationOptions) {}
 
   async run(payload: ConversationJobPayload): Promise<TurnObservationOutcome> {
-    try {
-      return await this.observe(payload)
-    } catch (error) {
-      if (!await this.options.settleMissingSession(error)) throw error
-      return undefined
-    }
-  }
-
-  private async observe(payload: ConversationJobPayload): Promise<TurnObservationOutcome> {
     if (await this.shouldSkip(payload)) return undefined
     if (this.busy()) return { rescheduleAt: Date.now() + POLL_MS }
     await this.resumeDispatchedPhase()
-    const state = await this.options.store.get()
+    const state = await this.options.store.recoveryState()
+    if (this.payloadFencesAnotherTurn(payload, state) || !expectsProviderOutcome(state, payload.reason)) return undefined
     if (await this.reconcileStale(state)) return undefined
-    return this.poll()
+    try {
+      return await this.poll()
+    } catch (error) {
+      if (!await this.options.scheduler.isCurrent(payload)) return undefined
+      if (!await this.options.settleMissingSession(error, state)) throw error
+      return undefined
+    }
   }
 
   /** A stale payload or a turn that expects no provider outcome owns no observation. */
@@ -73,7 +72,7 @@ export class ConversationTurnObservation {
     if (await this.payloadIsStale(payload)) return true
     const state = await this.options.store.get()
     if (this.payloadFencesAnotherTurn(payload, state)) return true
-    return !expectsProviderOutcome(state)
+    return !expectsProviderOutcome(state, payload.reason)
   }
 
   private async payloadIsStale(payload: ConversationJobPayload): Promise<boolean> {
@@ -198,8 +197,10 @@ function hasFreshToolActivity(state: ConversationState, activity: number | undef
 }
 
 /** Whether this turn still expects a provider outcome worth polling. */
-function expectsProviderOutcome(state: ConversationState): boolean {
+function expectsProviderOutcome(state: ConversationState, reason?: string): boolean {
   if (state.closedTurn) return false
+  // A timeout can queue this wake before ownership fails. Explicit recovery still gets a fresh poll.
+  if (reason === "settlement-paused" && state.settlementProgress?.exhausted && state.settlementError === MISSING_SESSION_UNVERIFIED) return false
   return state.budgetReservation?.dispatched === true || OBSERVED_PHASES.has(state.phase ?? "idle")
 }
 

@@ -62,20 +62,28 @@ async function observeReplies(page: Page, base: string, routes: Record<string, (
   return errors
 }
 
-function abandonedTurns() {
+function recoveryTurns(missing = false) {
   const startedAt = "2026-11-24T00:00:00Z"
   const sessionID = "started-session"
   const held = { id: "started", sessionID, startedAt, acceptedAt: startedAt, state: "failed", queuePosition: null,
     accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false } }
-  const closed = { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
+  const lost = { ...held, failureReason: "session_missing" }
+  const closed = missing ? { ...lost, accounting: { state: "unknown" } } : { ...held, failureReason: "operator_abandoned", accounting: { state: "unknown" },
     cancellation: { requested: true, observedStop: false, settled: true } }
-  const partial = { ...closed, id: "partial" }
-  const next = { ...held, id: "next-b", state: "running" }
-  const state = { closed: false, successor: false, reads: [] as string[], text: "The first check started.",
+  const partial = { ...closed, id: "partial", sessionID: "prior-session" }
+  const next = { ...held, id: "next-b", state: "running", sessionID: "replacement" }
+  const state = { missing, closed: false, successor: false, reads: [] as string[], text: "The first check started.",
     streams: 0, release: Promise.withResolvers<void>() }
+  const current = () => {
+    if (state.successor) return closed
+    if (missing) return state.closed ? lost : { ...held, state: "running" }
+    return state.closed ? closed : held
+  }
   const status = () => {
-    if (state.successor) return { phase: "running", activeTurnID: next.id, turns: [next, closed, partial],
+    if (state.successor) return { sessionID: next.sessionID, phase: "running", activeTurnID: next.id, turns: [next, closed, partial],
       lastProgress: { turnID: next.id, kind: "running", observedAt: null } }
+    if (missing) return { phase: state.closed ? "idle" : "running", activeTurnID: state.closed ? null : held.id,
+      settlementBlocked: state.closed, lastProgress: { turnID: held.id, kind: current().state, observedAt: null }, turns: [current(), partial] }
     return { phase: state.closed ? "idle" : "settling", activeTurnID: state.closed ? null : held.id,
       lastProgress: { turnID: held.id, kind: state.closed ? "failed" : "failed_unsettled", observedAt: null },
       turns: [state.closed ? closed : held, partial] }
@@ -85,7 +93,7 @@ function abandonedTurns() {
       sessionID, queueDepth: 0, settlementBlocked: false, pendingApprovals: 0, slackConnected: false, ...status(),
     } }),
     "turns/started": route => route.fulfill({ json: { turn: {
-      ...(state.closed ? closed : held), workOrder: { goal: "Check the current task." },
+      ...current(), workOrder: { goal: "Check the current task." },
     } } }),
     "turns/partial": route => route.fulfill({ json: { turn: { ...partial, workOrder: { goal: "Check the first task." } } } }),
     "turns/started/reply": route => {
@@ -103,7 +111,7 @@ function abandonedTurns() {
       return route.fulfill({ json: { available: true, replay: "retained", reply: "Live reply for B" } })
     },
     events: async route => {
-      assert(state.successor)
+      assert(state.successor || missing && !state.closed)
       state.streams++
       await state.release.promise
       return route.fulfill({ status: 204 })
@@ -119,11 +127,20 @@ function expectClosure(body: string) {
   assert.doesNotMatch(body, /interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|operator_abandoned|no longer retained|No reply was recorded|Live reply for B/i)
 }
 
-async function checkSuccessor(page: Page, conversation: string, state: ReturnType<typeof abandonedTurns>["state"],
+function expectMissing(body: string, held = false) {
+  assert.match(body, /The runtime lost this session\./)
+  assert.equal(body.includes("Usage hold active"), held)
+  assert.equal(body.includes("Final usage unavailable."), !held)
+  assert.doesNotMatch(body, /session_missing|lease released|stop confirmed|operator closed|retry|resume work|usage settled|no longer retained|no reply was recorded|live reply for B/i)
+}
+
+async function checkSuccessor(page: Page, conversation: string, state: ReturnType<typeof recoveryTurns>["state"],
   check: (page: Page, label: string) => Promise<void>) {
   const stream = "https://chat.invalid/api/conversations/" + encodeURIComponent(conversation) + "/events"
+  const prefix = state.missing ? "session-missing" : "abandoned"
+  const expectFailure = state.missing ? expectMissing : expectClosure
   state.successor = true
-  for (const label of ["abandoned-successor", "abandoned-successor-reload"]) {
+  for (const label of [prefix + "-successor", prefix + "-successor-reload"]) {
     state.reads.length = 0
     state.release = Promise.withResolvers<void>()
     await Promise.all([page.waitForRequest(stream), page.reload()])
@@ -135,21 +152,69 @@ async function checkSuccessor(page: Page, conversation: string, state: ReturnTyp
     await partial.getByText(state.text, { exact: true }).waitFor()
     await next.getByText("Live reply for B").waitFor()
     await dock.getByRole("button", { name: "Stop turn" }).waitFor()
-    expectClosure(await closed.innerText())
-    expectClosure(await partial.innerText())
-    assert.doesNotMatch(await next.innerText() + " " + await dock.innerText(), /operator|Cost unknown|Interruption|Resume work|No reply|first check/i)
+    assert.equal(await page.getByRole("button", { name: "Stop turn" }).count(), 1)
+    expectFailure(await closed.innerText())
+    expectFailure(await partial.innerText())
+    assert(!(await closed.innerText()).includes(state.text))
+    assert.doesNotMatch(await next.innerText() + " " + await dock.innerText(), /operator|Cost unknown|Interruption|Resume work|No reply|first check|lost this session|Final usage unavailable/i)
     await check(page, label)
     assert.deepEqual(state.reads.sort(), ["closed", "partial", "running"])
     const finished = page.waitForResponse(stream)
     state.release.resolve()
     await finished
   }
-  assert.equal(state.streams, 2)
+  assert.equal(state.streams, state.missing ? 3 : 2)
+}
+
+export async function verifyMissingReply(source: Page, conversation: string, check: (page: Page, label: string) => Promise<void>) {
+  const page = await source.context().newPage()
+  const { state, routes } = recoveryTurns(true)
+  const base = "/api/conversations/" + encodeURIComponent(conversation) + "/"
+  try {
+    const errors = await observeReplies(page, base, routes)
+    const url = "https://chat.invalid/chat/?" + new URLSearchParams({ conversation })
+    await Promise.all([page.waitForRequest("https://chat.invalid" + base + "events"), page.goto(url)])
+    const latest = page.locator('[data-message-id="started"]')
+    const partial = page.locator('[data-message-id="partial"]')
+    await latest.getByText("Waiting for reply…").waitFor()
+    await partial.getByText(state.text, { exact: true }).waitFor()
+    const log = page.getByRole("log", { name: "Messages" })
+    await log.focus()
+    await page.keyboard.press("End")
+    assert(await log.evaluate(node => node === document.activeElement))
+    assert.deepEqual([...state.reads].sort(), ["held", "partial"])
+    state.closed = true
+    await latest.getByText("Turn failed", { exact: false }).waitFor()
+    await latest.locator(".chat-muted").waitFor()
+    state.release.resolve()
+    assert(await log.evaluate(node => node === document.activeElement))
+    for (const label of ["session-missing", "session-missing-reload"]) {
+      if (label === "session-missing-reload") await page.reload()
+      await latest.getByText("Check the current task.").waitFor()
+      await latest.locator(".chat-muted").waitFor()
+      await partial.getByText(state.text, { exact: true }).waitFor()
+      await check(page, label)
+      const body = await latest.innerText()
+      expectMissing(body, true)
+      assert(body.includes("No reply is currently retained."))
+      assert(!body.includes(state.text))
+      expectMissing(await partial.innerText())
+      assert.equal(await page.getByRole("button", { name: "Stop turn" }).count(), 0)
+      assert.doesNotMatch(await page.locator(".chat-dock").innerText(), /lost this session|Usage hold active|Final usage unavailable|resume work/i)
+    }
+    assert.deepEqual(state.reads.sort(), ["closed", "closed", "held", "partial", "partial"])
+    await checkSuccessor(page, conversation, state, check)
+    assert.deepEqual(errors, [])
+  } finally {
+    state.release.resolve()
+    await page.unrouteAll({ behavior: "wait" })
+    await page.close()
+  }
 }
 
 export async function verifyAbandonedReply(source: Page, conversation: string, check: (page: Page, label: string) => Promise<void>) {
   const page = await source.context().newPage()
-  const { state, routes } = abandonedTurns()
+  const { state, routes } = recoveryTurns()
   try {
     const errors = await observeReplies(page, "/api/conversations/" + encodeURIComponent(conversation) + "/", routes)
     await page.goto("https://chat.invalid/chat/?" + new URLSearchParams({ conversation }))
@@ -192,7 +257,10 @@ export async function verifyAbandonedReply(source: Page, conversation: string, c
 export async function verifySettledReply(source: Page, conversation: string,
   check: (page: Page, label: string) => Promise<void>, atBottom: (page: Page) => Promise<void>) {
   const detached = source.viewportSize()?.width === 375
-  if (detached) await verifyAbandonedReply(source, conversation, check)
+  if (detached) {
+    await verifyMissingReply(source, conversation, check)
+    await verifyAbandonedReply(source, conversation, check)
+  }
   const page = await source.context().newPage()
   const { state, routes } = settlement()
   const base = "/api/conversations/" + encodeURIComponent(conversation) + "/"

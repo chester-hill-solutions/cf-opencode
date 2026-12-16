@@ -17,7 +17,7 @@ export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDiges
  */
 
 export type AdmissionFailure = "session_start_retry_limit" | "queue_entry_lost" | "model_unavailable"
-export type TurnFailureReason = "execution_failed" | "turn_timed_out" | "operator_abandoned"
+export type TurnFailureReason = "execution_failed" | "turn_timed_out" | "operator_abandoned" | "session_missing"
 
 export interface TurnConfiguration {
   settingsVersion?: number
@@ -230,7 +230,7 @@ function iso(value: number | undefined): string | undefined {
 function turnAccounting(turn: TurnRecord, activeReservationID?: string): PublicTurn["accounting"]["state"] {
   const held = Boolean(turn.reservationID && activeReservationID && turn.reservationID === activeReservationID)
   if (held || turn.githubReview?.held) return "held"
-  if (turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned") return "unknown"
+  if (turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing") return "unknown"
   return isTerminalTurn(turn.state) ? "settled" : "unknown"
 }
 
@@ -330,14 +330,17 @@ export function publicTurn(
 function executionFailure(turn: TurnRecord): Pick<PublicTurn, "failureReason"> {
   if (turn.state !== "failed" || turn.admissionFailure || hasVerifiedStop(turn)) return {}
   const { failureReason } = turn
-  return failureReason === "execution_failed" || failureReason === "turn_timed_out" || failureReason === "operator_abandoned" ? { failureReason } : {}
+  if (failureReason === "execution_failed" || failureReason === "turn_timed_out" ||
+    failureReason === "operator_abandoned" || failureReason === "session_missing") return { failureReason }
+  return {}
 }
 
 /** A missing historical reply is not proof that the turn never produced one. */
 export function turnOutput(turn: TurnRecord, reply: unknown) {
   if (reply !== undefined && typeof reply !== "string") return { available: false, replay: "expired" as const }
-  if (reply?.length) return { available: true, replay: "retained" as const }
+  if (reply) return { available: true, replay: "retained" as const }
   const reason = executionFailure(turn).failureReason
+  if (reason === "session_missing") return { available: false, replay: "expired" as const }
   const emptyFailure = turn.state === "failed" && (reply === "" || reason === "execution_failed" || reason === "turn_timed_out")
   return { available: false, replay: turn.startedAt && !emptyFailure ? "expired" as const : "none" as const }
 }

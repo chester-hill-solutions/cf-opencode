@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers"
 import { Lifecycle } from "agents/lifecycle"
 import { ClientError } from "@opencode/client"
 import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
-import { ConversationStore, type BudgetReservation } from "./state"
+import { ConversationStore, type BudgetReservation, type ConversationState } from "./state"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
 import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
@@ -434,7 +434,7 @@ export class Conversation extends DurableObject<Env> {
       turnExecution: this.turnExecution, resumeDeferredStop: () => this.deliveryControls.resumeDeferredStop(),
       count: (name) => this.count(name),
       settings: () => this.settings(),
-      settleMissingSession: (error) => this.settleLostSession(error),
+      settleMissingSession: (error, observed) => this.settleLostSession(error, observed),
     })
     const runtime = this.runtime
     this.idleClose = new ConversationIdleClose({
@@ -1129,13 +1129,13 @@ export class Conversation extends DurableObject<Env> {
   // -------------------------------------------------------------------- SSE
 
   /** Emit to SSE and, when the conversation has a Slack target, post there too. */
-  private async deliver(event: ConversationEvent, options: { slack?: boolean } = {}): Promise<void> {
-    const turnID = event.turnID ?? (await this.store.get()).turnID
+  private async deliver(event: ConversationEvent, options: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean } = {}): Promise<void> {
+    const turnID = options.slackOwner ? event.turnID : event.turnID ?? (await this.store.get()).turnID
     const stamped = turnID ? { ...event, turnID } : event
     const seq = await this.store.appendEvent(stamped)
     await this.eventStream.publish(stamped, seq)
     if (options.slack === false) return
-    await this.slackAdapter.deliverToSlack(stamped)
+    await this.slackAdapter.deliverToSlack(stamped, options.slackOwner)
   }
 
   // -------------------------------------------------------------- reply pump
@@ -1170,15 +1170,15 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.alarm()
   }
 
-  private settleLostSession(error: unknown): Promise<boolean> {
-    return settleMissingSession({
-      conversationID: this.ctx.id.toString(),
-      store: this.store,
+  private settleLostSession(error: unknown, observed: ConversationState): Promise<boolean> {
+    const key = this.key
+    return this.admissions.withLock(() => settleMissingSession({
+      conversationID: this.ctx.id.toString(), store: this.store, storage: this.ctx.storage,
       stopRuntime: () => this.runtime.stop(),
       releaseLease: () => this.leases.releaseAfterStop(),
       count: (name) => this.count(name),
-      event: (event) => this.deliver(event),
-    }, error)
+      event: (event, owns) => this.deliver(event, { slackOwner: state => this.key === key && owns(state) }),
+    }, error, observed))
   }
 
   private async processAdmissionRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {

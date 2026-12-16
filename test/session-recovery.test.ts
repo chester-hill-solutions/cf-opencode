@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import type { ConversationState } from "../src/state"
+import type { Conversation } from "../src/conversation"
+import type { ConversationScheduler } from "../src/conversation/scheduler"
+import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
+import type { ConversationEventStream } from "../src/conversation/event-stream"
+import { newTurn } from "../src/turns"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { driveConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 
 /**
  * A stored session id is a cache of OpenCode's own database. After a reset or a
@@ -10,9 +14,9 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
  * harness must verify the session and create a replacement.
  */
 
-function fakeContainer(lookupStatus = 404) {
+function fakeContainer(lookupStatus = 404, oldSession = "ses_old", next: unknown[] = []) {
   const lookupBody = lookupStatus === 404
-    ? { _tag: "SessionNotFoundError", sessionID: "ses_old", message: "Session not found" }
+    ? { _tag: "SessionNotFoundError", sessionID: oldSession, message: "Session not found" }
     : { error: "lookup unavailable" }
   const prompts = { old: 0, fresh: 0 }
   const transport = (port: number) => ({
@@ -36,8 +40,8 @@ function fakeContainer(lookupStatus = 404) {
 
       // The old session is gone from this OpenCode database.
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
-      if (url.pathname === "/api/session/ses_old") return json(lookupBody, lookupStatus)
-      if (url.pathname === "/api/session/ses_old/prompt") {
+      if (url.pathname === "/api/session/" + oldSession) return json(lookupBody, lookupStatus)
+      if (url.pathname === "/api/session/" + oldSession + "/prompt") {
         prompts.old++
         return json({ error: "not found" }, 404)
       }
@@ -51,7 +55,7 @@ function fakeContainer(lookupStatus = 404) {
         prompts.fresh++
         return json({ data: {} })
       }
-      if (url.pathname === "/api/session/ses_new/context") return json({ data: [] })
+      if (url.pathname === "/api/session/ses_new/context") return json({ data: next })
       if (url.pathname === "/api/session/ses_new/permission") return json({ data: [] })
       if (url.pathname === "/api/event") {
         return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } })
@@ -119,7 +123,7 @@ describe("session recovery", () => {
  * observation itself must close the turn and stop looking.
  */
 
-function lostSessionContainer(observed: { context: number; permission: number }) {
+function lostSessionContainer(observed: { context: number; permission: number }, beforeError?: () => Promise<void>) {
   return (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
       const request = input instanceof Request ? input : new Request(input)
@@ -134,7 +138,8 @@ function lostSessionContainer(observed: { context: number; permission: number })
       if (url.pathname === "/api/config") return json(accountingPolicyConfig)
       if (url.pathname === "/api/session/ses_lost/context") {
         observed.context += 1
-        return json({ data: { message: "Session not found" } }, 404)
+        await beforeError?.()
+        return json({ data: { message: "Session not found: private-runtime-detail" } }, 404)
       }
       if (url.pathname === "/api/session/ses_lost/permission") {
         observed.permission += 1
@@ -154,7 +159,464 @@ async function startLegacyJobs(
   await instance.alarm()
 }
 
+function schedulerRows(storage: DurableObjectStorage) {
+  return storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = ?", "turn:observe").toArray()
+}
+
+async function trackedSession(instance: Conversation, runtime: DurableObjectState) {
+  const observed = { context: 0, permission: 0 }
+  instance.transport = lostSessionContainer(observed)
+  const sessionID = "ses_lost"
+  const runStartedAt = Date.now() - 5000
+  const turn = newTurn({ delivery: "queue", digest: "lost", state: "running", acceptedAt: runStartedAt })
+  const reservationID = "hold-" + turn.id
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
+  const reserve = await settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID: runtime.id.toString(), reservationID, costUSD: 0.1 }),
+  })
+  expect(reserve.status).toBe(200)
+  const { date } = await reserve.json<{ date: string }>()
+  const budgetReservation = { reservationID, date, dispatched: true }
+  const active = { ...turn, startedAt: runStartedAt, sessionID, reservationID }
+  await runtime.storage.put("state", {
+    phase: "running", runStartedAt, sessionID, turnID: turn.id, turns: [active], budgetReservation,
+    seen: [], pending: { perm_lost: sessionID, perm_other: "ses_other" },
+  } satisfies ConversationState)
+  const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+  await scheduler.schedule("turn:observe", Date.now(), { sessionID, reservationID, reservationDate: date, reason: "lost-session" })
+  return { observed, active, budgetReservation, store: new ConversationStore(runtime.storage) }
+}
+
+function cleanupCalls(instance: Conversation, handlers: {
+  stop?: () => Promise<void>; release?: () => Promise<void>
+} = {}) {
+  const calls = { stops: 0, releases: 0 }
+  const runtime = Reflect.get(instance, "runtime") as { stop(): Promise<boolean> }
+  const leases = Reflect.get(instance, "leases") as { releaseAfterStop(): Promise<boolean> }
+  runtime.stop = async () => { calls.stops++; await handlers.stop?.(); return true }
+  leases.releaseAfterStop = async () => { calls.releases++; await handlers.release?.(); return true }
+  return calls
+}
+
+async function failMissingSessionWrite(instance: Conversation, storage: DurableObjectStorage, id: string) {
+  const ctx = Reflect.get(instance, "ctx") as DurableObjectState
+  const original = Object.getOwnPropertyDescriptor(ctx, "storage")
+  const store = Reflect.get(instance, "store") as { storage: KeyValueStorage }
+  const direct = store.storage
+  const failure = new Error("synthetic terminal write failure")
+  const injected: string[] = []
+  let rejected: unknown
+  function failOnce(state: ConversationState | undefined, path: string) {
+    if (injected.length || !state?.turns?.some(turn => turn.id === id && turn.state === "failed")) return
+    injected.push(path)
+    throw failure
+  }
+  // Also exercise the same fault if the terminal write regresses to the old split store path.
+  store.storage = {
+    get: <T>(key: string) => direct.get<T>(key),
+    delete: key => direct.delete(key),
+    async put(key, value) {
+      if (key === "state") failOnce(value as ConversationState, "direct")
+      await direct.put(key, value)
+    },
+  }
+  // Interrupt the actual commit after the state write. The entire transition must roll back.
+  const guarded = new Proxy(storage, { get(target, key) {
+    if (key === "transaction") return (write: (txn: DurableObjectTransaction) => Promise<unknown>) =>
+      target.transaction(async txn => {
+        const result = await write(txn)
+        failOnce(await txn.get<ConversationState>("state"), "transaction")
+        return result
+      }).catch(error => {
+        rejected = error
+        throw error
+      })
+    const value = Reflect.get(target, key, target)
+    return typeof value === "function" ? value.bind(target) : value
+  } })
+  Object.defineProperty(ctx, "storage", { configurable: true, value: guarded })
+  try {
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    expect(injected).toHaveLength(1)
+    return { injected, rejected }
+  } finally {
+    store.storage = direct
+    if (original) Object.defineProperty(ctx, "storage", original)
+    else Reflect.deleteProperty(ctx, "storage")
+  }
+}
+
+const heldNotice = "The runtime lost this session. The usage hold remains active."
+
+async function observeSlackPosts(instance: Conversation, storage: DurableObjectStorage) {
+  const posts: unknown[] = []
+  const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init)
+    posts.push({ url: request.url, method: request.method, body: await request.json() })
+    return Response.json({ ok: true, ts: "100.4" })
+  })
+  try {
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    expect(outbound).toHaveBeenCalledTimes(posts.length)
+    return posts
+  } finally {
+    outbound.mockRestore()
+  }
+}
+
+async function unheldLoss(instance: Conversation, runtime: DurableObjectState, text: string) {
+  const observed = { context: 0, permission: 0 }
+  instance.transport = lostSessionContainer(observed)
+  const sessionID = "ses_lost"
+  const runStartedAt = Date.now() - 5000
+  const turn = newTurn({ delivery: "queue", digest: "unheld", state: "running", acceptedAt: runStartedAt })
+  const store = new ConversationStore(runtime.storage)
+  await store.beginTurn({ ...turn, sessionID, startedAt: runStartedAt }, { active: true })
+  await store.patch({ phase: "running", sessionID, runStartedAt })
+  if (text) await store.appendEvent({ type: "assistant", turnID: turn.id, text })
+  const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+  await scheduler.schedule("turn:observe", Date.now(), { sessionID, reason: "unheld-session" })
+  await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+  expect(observed.context).toBeGreaterThan(0)
+  expect((await store.get()).budgetReservation).toBeUndefined()
+  expect(await store.getTurn(turn.id)).toMatchObject({ state: "failed", failureReason: "session_missing" })
+  return turn.id
+}
+
+async function expectPriorLoss(instance: Conversation, id: string, text: string) {
+  const get = (path: string) => instance.fetch(new Request("https://conversation/turns" + path))
+  const output = text ? { available: true, replay: "retained" } : { available: false, replay: "expired" }
+  const prior = {
+    id, sessionID: "ses_lost", state: "failed", failureReason: "session_missing",
+    accounting: { state: "unknown" }, cancellation: { observedStop: false }, recovery: { available: false },
+  }
+  expect(await (await get("/" + id)).json()).toMatchObject({ turn: { ...prior, output } })
+  const list = await (await get("")).json<{ turns: Array<{ id: string }> }>()
+  expect(list.turns.find(turn => turn.id === id)).toMatchObject(prior)
+  const reply = await get("/" + id + "/reply")
+  expect(reply.headers.get("cache-control")).toBe("no-store")
+  expect(await reply.json()).toEqual({ ...output, reply: text })
+}
+
+async function retryPausedObservation(instance: Conversation, storage: DurableObjectStorage, observed: { context: number; permission: number }) {
+  const url = "https://conversation/recovery"
+  const preview = await instance.fetch(new Request(url))
+  const { snapshotID, actions } = await preview.json<{ snapshotID: string; actions: string[] }>()
+  expect(actions).toContain("retry")
+  const before = observed.context
+  let prompts = 0
+  const transport = lostSessionContainer(observed)
+  instance.transport = port => ({
+    fetch(input) {
+      const url = new URL(input instanceof Request ? input.url : input)
+      if (url.pathname.endsWith("/prompt")) prompts++
+      return transport(port).fetch(input)
+    },
+  })
+  const retry = await instance.fetch(new Request(url, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "retry", expectedSnapshotID: snapshotID }),
+  }))
+  expect(retry.status).toBe(202)
+  expect(await retry.json()).toEqual({ ok: true, scheduled: true })
+  await driveConversationJobs(instance, storage, ["recovery:wake"])
+  await driveConversationJobs(instance, storage, ["turn:observe"])
+  expect(observed.context).toBe(before + 1)
+  expect(prompts).toBe(0)
+  expect(schedulerRows(storage)).toEqual([])
+}
+
 describe("a turn whose session the runtime lost", () => {
+  it.each(["", "old partial"])("preserves the unheld loss after restart and a new session's reply (%s)", async text => {
+    const name = "C1:lost-after-restart-" + text.length
+    const stub = env.CONVERSATION.getByName(name)
+    const id = await runInDurableObject(stub, (instance, runtime) => unheldLoss(instance, runtime, text))
+    await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
+      const messages: unknown[] = []
+      const fake = fakeContainer(404, "ses_lost", messages)
+      instance.transport = fake.transport
+      await expectPriorLoss(instance, id, text)
+      const admission = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "new work" }),
+      }))
+      expect(admission.status).toBe(200)
+      const { turn } = await admission.json<{ turn: { id: string } }>()
+      expect(turn.id).not.toBe(id)
+      expect(fake.prompts).toEqual({ old: 0, fresh: 1 })
+      messages.push(
+        { id: "u1", type: "user", content: [{ type: "text", text: "new work" }] },
+        { id: "a1", type: "assistant", finish: "tool-calls", content: [{ type: "text", text: "new answer" }] },
+      )
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const successor = await instance.fetch(new Request("https://conversation/turns/" + turn.id + "/reply"))
+      expect(await successor.json()).toEqual({ available: true, replay: "retained", reply: "new answer" })
+      await expectPriorLoss(instance, id, text)
+    })
+  })
+
+  it.each(["", "partial answer"])("closes only the missing session's dispatch and preserves its reply (%s)", async text => {
+    const stub = env.CONVERSATION.getByName("C1:session-lost-tracked-" + text.length)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { observed, active, budgetReservation, store } = await trackedSession(instance, runtime)
+      const now = Date.now()
+      await store.patch({ settlementProgress: { pausedAt: now, lastAttemptAt: now, attempts: 1, nextRetryAt: now + 60_000 } })
+      if (text) await store.appendEvent({ type: "assistant", text, turnID: active.id })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(observed.context).toBeGreaterThan(0)
+      const status = await instance.fetch(new Request("https://conversation/turns/" + active.id))
+      const reply = await instance.fetch(new Request("https://conversation/turns/" + active.id + "/reply"))
+      const output = text ? { available: true, replay: "retained" } : { available: false, replay: "expired" }
+      const errors = (await store.eventsAfter(0)).filter(({ event }) => event.type === "error")
+      const response = { detail: await status.json(), reply: await reply.json(), errors }
+      expect(JSON.stringify(response)).not.toContain("private-runtime-detail")
+      expect(response).toMatchObject({
+        detail: { turn: {
+          id: active.id, state: "failed", failureReason: "session_missing", accounting: { state: "held" },
+          cancellation: { observedStop: false }, recovery: { available: false }, output,
+        } },
+        reply: { ...output, reply: text },
+        errors: [{ event: { type: "error", turnID: active.id, message: heldNotice } }],
+      })
+      const state = await store.get()
+      expect(state).toMatchObject({ phase: "idle", closedTurn: { reason: "session_missing" }, budgetReservation })
+      expect(state.turnID).toBeUndefined()
+      expect(state.settlementProgress?.nextRetryAt).toBeUndefined()
+      expect(state.pending).toEqual({ perm_other: "ses_other" })
+      const polls = observed.context
+      await startLegacyJobs(instance, runtime.storage)
+      expect(observed.context).toBe(polls)
+      expect(schedulerRows(runtime.storage)).toEqual([])
+    })
+  })
+
+  it.each(["poll", "stop", "release"])("does not carry stale effects across a takeover during %s", async boundary => {
+    const stub = env.CONVERSATION.getByName("C1:session-lost-replaced-" + boundary)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, store, observed } = await trackedSession(instance, runtime)
+      const next = { ...active, id: "turn_successor", reservationID: "successor-hold", startedAt: Date.now() }
+      const replacement = {
+        phase: "running" as const, turnID: next.id, sessionID: next.sessionID, runStartedAt: next.startedAt,
+        budgetReservation: { reservationID: next.reservationID, date: new Date().toISOString().slice(0, 10), dispatched: true },
+        pending: { perm_next: next.sessionID }, lastReply: "successor text",
+      }
+      let cursor: number | undefined
+      // Simulate another owner committing in the same session while the previous operation awaits I/O.
+      const swap = async () => {
+        const first = await store.getTurn(active.id)
+        if (!first || cursor !== undefined) throw new Error("unexpected replacement")
+        cursor = (await store.eventsAfter(0)).at(-1)?.seq ?? 0
+        await runtime.storage.put("state", { ...replacement, turns: [first, next], seen: [] } satisfies ConversationState)
+      }
+      instance.transport = lostSessionContainer(observed, boundary === "poll" ? swap : undefined)
+      const calls = cleanupCalls(instance, {
+        stop: boundary === "stop" ? swap : undefined,
+        release: boundary === "release" ? swap : undefined,
+      })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      if (cursor === undefined) throw new Error("replacement was not exercised")
+      expect(calls).toEqual({ stops: boundary === "poll" ? 0 : 1, releases: boundary === "release" ? 1 : 0 })
+      expect(await store.getTurn(next.id)).toEqual(next)
+      const state = await store.get()
+      expect(state).toMatchObject(replacement)
+      expect(state.pending).toEqual(replacement.pending)
+      expect(state.closedTurn).toBeUndefined()
+      expect(state.lastTurnError).toBeUndefined()
+      expect((await store.eventsAfter(cursor)).filter(({ event }) => event.type === "error")).toEqual([])
+    })
+  })
+
+  it.each([
+    { tracked: true, swap: false },
+    { tracked: true, swap: true },
+    { tracked: false, swap: true },
+  ])("keeps session-loss notices on the original Slack target (tracked=$tracked swap=$swap)", async ({ tracked, swap }) => {
+    const stub = env.CONVERSATION.getByName("C1:lost-slack-" + tracked + "-" + swap)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, store } = await trackedSession(instance, runtime)
+      const slack = { channel: "CORIGINAL", replyTs: "100.1" }
+      await store.patch({ slack, transport: "slack", ...(tracked ? {} : { turnID: undefined, turns: [] }) })
+      const events = Reflect.get(instance, "eventStream") as ConversationEventStream
+      const publish = events.publish.bind(events)
+      const successor = { ...active, id: "turn_new", reservationID: "new-hold", startedAt: Date.now() }
+      const destination = { channel: "CNEXT", replyTs: "200.1" }
+      events.publish = async (event, seq) => {
+        await publish(event, seq)
+        if (event.type !== "error" || !swap) return
+        const turns = (await store.get()).turns ?? []
+        await store.patch({
+          phase: "running", turnID: successor.id, turns: [...turns, successor], runStartedAt: successor.startedAt,
+          slack: destination, closedTurn: undefined, reportedError: undefined, settlementError: undefined,
+          budgetReservation: { reservationID: successor.reservationID, date: new Date().toISOString().slice(0, 10), dispatched: true },
+        })
+      }
+      const posts = await observeSlackPosts(instance, runtime.storage)
+      const errors = (await store.eventsAfter(0)).filter(({ event }) => event.type === "error")
+      expect(errors).toMatchObject([{ event: { message: heldNotice } }])
+      expect(errors[0]?.event.turnID).toBe(tracked ? active.id : undefined)
+      if (swap) {
+        expect(await store.get()).toMatchObject({ slack: destination, turnID: successor.id })
+        expect(await store.getTurn(successor.id)).toEqual(successor)
+        expect(posts).toEqual([])
+      } else {
+        expect(posts).toMatchObject([{ url: "https://slack.com/api/chat.postMessage", method: "POST",
+          body: { channel: slack.channel, thread_ts: slack.replyTs, text: expect.stringContaining(heldNotice) } }])
+      }
+    })
+  })
+
+  it("pauses an unlinked dispatch without releasing its hold or polling again on a later alarm", async () => {
+    const stub = env.CONVERSATION.getByName("C1:lost-unlinked-hold")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { observed, active, store, budgetReservation } = await trackedSession(instance, runtime)
+      const calls = cleanupCalls(instance)
+      const unlinked = await store.transitionTurn(active.id, { reservationID: undefined })
+      const now = Date.now()
+      await store.patch({
+        settlementError: "prior settlement pause",
+        settlementProgress: { pausedAt: now - 1000, lastAttemptAt: now - 1000, attempts: 1, nextRetryAt: now },
+      })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(observed.context).toBeGreaterThan(0)
+      const polls = { ...observed }
+      expect(schedulerRows(runtime.storage)).toEqual([])
+      await startLegacyJobs(instance, runtime.storage)
+      await waitForConversationJobs(runtime.storage)
+      expect(observed).toEqual(polls)
+      expect(schedulerRows(runtime.storage)).toEqual([])
+      // A timeout may also have scheduled a replacement observation before settlement paused.
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      await scheduler.schedule("turn:observe", Date.now() + 60_000, {
+        sessionID: active.sessionID, reservationID: budgetReservation.reservationID,
+        reservationDate: budgetReservation.date, reason: "settlement-paused",
+      })
+      expect(schedulerRows(runtime.storage)).toHaveLength(1)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(observed).toEqual(polls)
+      expect(schedulerRows(runtime.storage)).toEqual([])
+      expect((await store.get()).settlementProgress).toMatchObject({ exhausted: true })
+      await retryPausedObservation(instance, runtime.storage, observed)
+      const state = await store.get()
+      expect(state).toMatchObject({
+        phase: "running", turnID: active.id, budgetReservation, pending: { perm_lost: active.sessionID },
+        settlementError: "Cannot verify ownership of the missing session. Operator review required.",
+        settlementProgress: { exhausted: true },
+      })
+      expect(state.settlementProgress?.nextRetryAt).toBeUndefined()
+      expect(state.turns).toEqual([unlinked])
+      expect(calls).toEqual({ stops: 0, releases: 0 })
+      expect((await store.eventsAfter(0)).filter(({ event }) => event.type === "error")).toEqual([])
+      const query = new URLSearchParams({ conversationID: runtime.id.toString(), reservationID: budgetReservation.reservationID })
+      const settings = env.SETTINGS.getByName("tenant:default:agent:default")
+      const ledger = await settings.fetch("https://settings/usage/cutover?" + query)
+      expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID: budgetReservation.reservationID, costUSD: 0.1 }] })
+    })
+  })
+
+  it.each(["different session", "dangling ID"])("protects conflicting unheld work with a %s", async mismatch => {
+    const stub = env.CONVERSATION.getByName("C1:lost-unheld-" + mismatch)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const observed = { context: 0, permission: 0 }
+      instance.transport = lostSessionContainer(observed)
+      const calls = cleanupCalls(instance)
+      const startedAt = Date.now() - 5000
+      const sessionID = "ses_lost"
+      const turn = newTurn({ delivery: "queue", digest: "conflict", state: "running", acceptedAt: startedAt })
+      const initial = {
+        phase: "running", sessionID, runStartedAt: startedAt, seen: [], pending: { req: sessionID },
+        turnID: mismatch === "dangling ID" ? "turn_absent" : turn.id,
+        turns: [{ ...turn, startedAt, sessionID: mismatch === "different session" ? "ses_other" : sessionID }],
+      } satisfies ConversationState
+      await runtime.storage.put("state", initial)
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      await scheduler.schedule("turn:observe", Date.now(), { sessionID, reason: "unheld-conflict" })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(observed.context).toBeGreaterThan(0)
+      const preserved = await runtime.storage.get<ConversationState>("state")
+      expect(preserved).toMatchObject({
+        ...initial, settlementError: "Cannot verify ownership of the missing session. Operator review required.",
+        settlementProgress: { exhausted: true },
+      })
+      expect(preserved?.settlementProgress?.nextRetryAt).toBeUndefined()
+      expect(preserved?.closedTurn).toBeUndefined()
+      expect(preserved?.budgetReservation).toBeUndefined()
+      expect(schedulerRows(runtime.storage)).toEqual([])
+      expect(calls).toEqual({ stops: 0, releases: 0 })
+      expect((await new ConversationStore(runtime.storage).eventsAfter(0)).filter(({ event }) => event.type === "error")).toEqual([])
+    })
+  })
+
+  it("keeps an independently verified interruption cancelled while the reservation remains held", async () => {
+    const stub = env.CONVERSATION.getByName("C1:session-lost-verified")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, budgetReservation, store } = await trackedSession(instance, runtime)
+      await store.transitionTurn(active.id, { executionBaseline: 4 })
+      await store.markTurnStopRequested(active.id)
+      await store.patch({
+        usageExecution: { sessionID: active.sessionID, startedSeq: 5, latestStepSeq: 6, terminalSeq: 7, terminalOutcome: "interrupted" },
+      })
+      await store.observeTurnStop(active.id)
+      const stop = (await store.getTurn(active.id))?.cancellation
+      expect(stop).toMatchObject({ requested: true, verified: true, observedStop: true, settled: false })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect((await store.get()).budgetReservation).toEqual(budgetReservation)
+      expect((await store.getTurn(active.id))?.cancellation).toEqual(stop)
+      const response = await instance.fetch(new Request("https://conversation/turns/" + active.id))
+      const { turn } = await response.json<{ turn: unknown }>()
+      expect(turn).toMatchObject({
+        state: "cancelled", accounting: { state: "held" }, cancellation: { requested: true, observedStop: true, settled: false },
+        recovery: { available: false }, output: { available: false, replay: "expired" },
+      })
+      expect(turn).not.toHaveProperty("failureReason")
+      expect(schedulerRows(runtime.storage)).toEqual([])
+    })
+  })
+
+  it("keeps the dispatch retryable when its missing-session outcome cannot be persisted", async () => {
+    const stub = env.CONVERSATION.getByName("C1:session-lost-write")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, budgetReservation, store } = await trackedSession(instance, runtime)
+      const calls = cleanupCalls(instance)
+      const { injected, rejected } = await failMissingSessionWrite(instance, runtime.storage, active.id)
+      const reloaded = await runtime.storage.get<ConversationState>("state")
+      expect(reloaded).toMatchObject({
+        turnID: active.id, turns: [active], phase: "running", runStartedAt: active.startedAt, budgetReservation,
+        pending: { perm_lost: active.sessionID, perm_other: "ses_other" },
+      })
+      expect(reloaded?.closedTurn).toBeUndefined()
+      expect(reloaded?.reportedError).toBeUndefined()
+      expect(reloaded?.settlementError).toBeUndefined()
+      expect(await store.getTurn(active.id)).toEqual(active)
+      expect(await store.get()).toMatchObject({ phase: "running", turnID: active.id, budgetReservation, pending: { perm_lost: active.sessionID } })
+      expect(calls).toEqual({ stops: 0, releases: 0 })
+      expect((await store.eventsAfter(0)).filter(({ event }) => event.type === "error")).toEqual([])
+      expect(injected).toEqual(["transaction"])
+      expect(rejected).toMatchObject({ message: "synthetic terminal write failure" })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(await store.getTurn(active.id)).toMatchObject({ state: "failed", failureReason: "session_missing" })
+      expect(calls).toEqual({ stops: 1, releases: 1 })
+    })
+  })
+
+  it.each([
+    { stage: "stop", notice: "The runtime stop could not be confirmed.", releases: 0 },
+    { stage: "release", notice: "The runtime stopped, but lease release could not be confirmed.", releases: 1 },
+  ])("reports a failed $stage separately from the missing session", async ({ stage, notice, releases }) => {
+    const stub = env.CONVERSATION.getByName("C1:session-lost-" + stage + "-failed")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const { active, budgetReservation, store } = await trackedSession(instance, runtime)
+      const calls = cleanupCalls(instance, { [stage]: async () => { throw new Error("private-lease-detail") } })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(calls).toEqual({ stops: 1, releases })
+      expect(await store.get()).toMatchObject({ phase: "idle", budgetReservation, closedTurn: { reason: "session_missing" } })
+      expect(await store.getTurn(active.id)).toMatchObject({ state: "failed", failureReason: "session_missing" })
+      const errors = (await store.eventsAfter(0)).filter(({ event }) => event.type === "error")
+      expect(errors).toMatchObject([{ event: { turnID: active.id, message: heldNotice + " " + notice } }])
+      expect(JSON.stringify(errors)).not.toContain("private-lease-detail")
+      expect(schedulerRows(runtime.storage)).toEqual([])
+    })
+  })
+
   it("settles the turn, drops its orphaned prompts and stops observing", async () => {
     const stub = env.CONVERSATION.getByName("C1:session-lost-observe")
     const result = await runInDurableObject(stub, async (instance, runtime) => {
