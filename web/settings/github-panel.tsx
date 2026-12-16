@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button, Field, FieldDescription, FieldLabel, Input, SecretInput, Status } from "@aboiteau/ui"
-import { githubConnectionPath, type GithubConnection } from "../../src/agent-github-contract"
+import {
+  githubCodePath, githubConnectionPath, type GithubCodeConnection, type GithubConnection,
+} from "../../src/agent-github-contract"
 import { parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
 import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { activeAgent, hasPendingWrites } from "../shared/agent-scope"
 import { ApiError } from "../shared/api"
 import { useSession } from "../shared/session"
 import { agentApi } from "./agent-api"
-import { checkAccess, connectionFailure, returnMessage, startAuthorization, validated } from "./github-access"
+import {
+  checkAccess, checkCodeAccess, connectionFailure, returnMessage, startAuthorization, validated, validatedCode,
+} from "./github-access"
 
-export type GithubEdit = "app" | "token" | "disconnect"
+export type GithubEdit = "app" | "token" | "disconnect" | "code" | "code-disconnect"
 type Props = {
   disabled: boolean
   leaveBlocked: boolean
@@ -18,8 +22,12 @@ type Props = {
   repository: string
 }
 type Action = "GET" | "PUT" | "DELETE" | "POST" | "start"
+type Mode = "metadata" | "code"
+type Connection = { login: string; resource: string; expiresAt?: number; verifiedAt?: number }
 const tokens = "https://github.com/settings/personal-access-tokens"
 const applications = "https://github.com/settings/applications"
+const metadataFailure = (cause: unknown) => connectionFailure(cause)
+const codeFailure = (cause: unknown) => connectionFailure(cause, "code")
 
 function clearOnFailure(cause: unknown) {
   return !(cause instanceof ApiError) || ![400, 422, 424, 429].includes(cause.status)
@@ -48,8 +56,23 @@ function useConnectionLink(load: (hint?: string) => Promise<void>, opened: { cur
   }, [load, opened])
 }
 
-function useConnection({ onEdit, leaveBlocked, disabled }: Props) {
-  const [saved, setSaved] = useState<GithubConnection>()
+type BrokerOptions<T extends { revision: string }> = {
+  path: string
+  disabled: boolean
+  leaveBlocked: boolean
+  onEdit(edit?: GithubEdit): void
+  validate(value: T): T
+  check(expectedRevision: string): Promise<string>
+  loadNotice?(hint: string, saved: T): string
+  putNotice: string
+  deleteNotice: string
+  failure(cause: unknown): string
+  start?(expectedRevision: string, fields: { repository: string }): Promise<string>
+}
+
+function useBrokerConnection<T extends { revision: string }>(options: BrokerOptions<T>) {
+  const { disabled, leaveBlocked, path, validate, loadNotice, failure } = options
+  const [saved, setSaved] = useState<T>()
   const [pending, setPending] = useState<Action>()
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
@@ -70,7 +93,7 @@ function useConnection({ onEdit, leaveBlocked, disabled }: Props) {
   function change(next?: GithubEdit) {
     setError("")
     setNotice("")
-    onEdit(next)
+    options.onEdit(next)
   }
 
   const load = useCallback(async (hint = "") => {
@@ -81,21 +104,30 @@ function useConnection({ onEdit, leaveBlocked, disabled }: Props) {
     setNotice("")
     setError("")
     try {
-      const result = validated(await agentApi<GithubConnection>(githubConnectionPath))
+      const result = validate(await agentApi<T>(path))
       setSaved(result)
-      setNotice(returnMessage(hint, result))
+      setNotice(loadNotice?.(hint, result) ?? "")
     } catch (cause) {
       setSaved(undefined)
-      setError(connectionFailure(cause))
+      setError(failure(cause))
     } finally {
       lock.current = false
       setPending(undefined)
     }
-  }, [])
+  }, [path, validate, loadNotice, failure])
   useConnectionLink(load, opened)
 
-  async function authorize(expectedRevision: string, repository: string) {
-    const url = await startAuthorization(expectedRevision, repository, window.location.origin, AbortSignal.timeout(20_000))
+  function fail(cause: unknown) {
+    if (clearOnFailure(cause)) {
+      setSaved(undefined)
+      change()
+    }
+    setError(options.failure(cause))
+  }
+
+  async function startRun(expectedRevision: string, fields?: { repository: string; token?: string }) {
+    if (!fields || !options.start) throw new Error()
+    const url = await options.start(expectedRevision, { repository: fields.repository })
     if (canLeave.current && !hasPendingWrites()) window.location.assign(url)
     else setError("Finish your other edits, then authorize again.")
   }
@@ -106,24 +138,16 @@ function useConnection({ onEdit, leaveBlocked, disabled }: Props) {
     setPending(method)
     setError("")
     setNotice("")
-    const expectedRevision = saved.revision
     try {
-      if (method === "POST") return setNotice(await checkAccess(expectedRevision))
-      if (method === "start") {
-        if (!fields) throw new Error()
-        return await authorize(expectedRevision, fields.repository)
-      }
-      const body = { expectedRevision, ...fields }
-      const result = validated(await agentApi<GithubConnection>(githubConnectionPath, { method, body }))
+      if (method === "POST") return setNotice(await options.check(saved.revision))
+      if (method === "start") return await startRun(saved.revision, fields)
+      const body = { expectedRevision: saved.revision, ...fields }
+      const result = validate(await agentApi<T>(path, { method, body }))
       setSaved(result)
       change()
-      setNotice(method === "PUT" ? "Connected. GitHub confirmed access to repository metadata." : "Disconnected. Revoke access on GitHub if no longer needed.")
+      setNotice(method === "PUT" ? options.putNotice : options.deleteNotice)
     } catch (cause) {
-      if (clearOnFailure(cause)) {
-        setSaved(undefined)
-        change()
-      }
-      setError(connectionFailure(cause))
+      fail(cause)
     } finally {
       lock.current = false
       setPending(undefined)
@@ -132,7 +156,38 @@ function useConnection({ onEdit, leaveBlocked, disabled }: Props) {
   return { saved, change, pending, error, notice, run, load }
 }
 
-type Editor = ReturnType<typeof useConnection>
+function useConnection(props: Props) {
+  return useBrokerConnection<GithubConnection>({
+    path: githubConnectionPath, validate: validated, check: checkAccess,
+    loadNotice: returnMessage, failure: metadataFailure,
+    putNotice: "Connected. GitHub confirmed access to repository metadata.",
+    deleteNotice: "Disconnected. Revoke access on GitHub if no longer needed.",
+    onEdit: props.onEdit, disabled: props.disabled, leaveBlocked: props.leaveBlocked,
+    start: (expectedRevision, { repository }) =>
+      startAuthorization(expectedRevision, repository, window.location.origin, AbortSignal.timeout(20_000)),
+  })
+}
+
+function useCodeConnection(props: Props) {
+  return useBrokerConnection<GithubCodeConnection>({
+    path: githubCodePath, validate: validatedCode, check: checkCodeAccess,
+    failure: codeFailure,
+    putNotice: "Connected. GitHub confirmed contents read/write access for this repository.",
+    deleteNotice: "Disconnected. Code and publish operations for this agent will refuse until reconnected.",
+    onEdit: props.onEdit, disabled: props.disabled, leaveBlocked: props.leaveBlocked,
+  })
+}
+
+type ConnectionState = {
+  saved?: { revision: string; connection: Connection | null; app?: { installURL: string } }
+  pending?: Action
+  error: string
+  notice: string
+  change(next?: GithubEdit): void
+  load(hint?: string): Promise<void>
+  run(method: Exclude<Action, "GET">, fields?: { repository: string; token?: string }): Promise<void>
+}
+type Editor = ConnectionState
 type Control = { editor: Editor; blocked: boolean }
 
 function AppInstructions({ url }: { url: string }) {
@@ -144,27 +199,34 @@ function AppInstructions({ url }: { url: string }) {
   </div>
 }
 
-function TokenField({ blocked }: { blocked: boolean }) {
+function TokenField({ blocked, mode }: { blocked: boolean; mode: Mode }) {
+  const id = mode === "code" ? "github-code-credential" : "github-credential"
   return <Field>
-    <FieldLabel htmlFor="github-credential">Fine-grained GitHub token</FieldLabel>
-    <SecretInput name="credential" id="github-credential" disabled={blocked} maxLength={211} required aria-describedby="github-hint" />
-    <FieldDescription id="github-hint">
+    <FieldLabel htmlFor={id}>Fine-grained GitHub token</FieldLabel>
+    <SecretInput name="credential" id={id} disabled={blocked} maxLength={211} required aria-describedby={id + "-hint"} />
+    <FieldDescription id={id + "-hint"}>
       <a href={tokens + "/new"} target="_blank" rel="noopener noreferrer">Create a token on GitHub</a> for this repository only.
-      Choose an expiry and keep just Metadata (read). Aboiteau checks the account and repository, then saves the token in this agent’s vault.
+      {mode === "code"
+        ? <> Choose an expiry and grant Repository permissions → Contents: Read and write (Metadata: Read is added automatically).
+          Aboiteau verifies write access, then stores the token encrypted in this agent’s vault. It is not shown to the assistant or workspace.</>
+        : <> Choose an expiry and keep just Metadata (read). Aboiteau checks the account and repository, then saves the token in this agent’s vault.</>}
     </FieldDescription>
   </Field>
 }
 
-function submitLabel(app: boolean, replacing: boolean) {
+function submitLabel(app: boolean, replacing: boolean, mode: Mode) {
   if (app) return "Authorize GitHub"
+  if (mode === "code") return replacing ? "Confirm code access replacement" : "Verify and connect code access"
   return replacing ? "Confirm replacement" : "Verify and connect"
 }
 
-function submitRepository(editor: Editor, input: HTMLInputElement, form: HTMLFormElement, app: boolean) {
+function submitRepository({ editor, input, form, app, mode }: {
+  editor: Editor; input: HTMLInputElement; form: HTMLFormElement; app: boolean; mode: Mode
+}) {
   try {
     const repository = parseWorkspaceRepositoryURL(input.value.trim())
     if (app) return void editor.run("start", { repository })
-    const secret = form.querySelector<HTMLInputElement>("#github-credential")
+    const secret = form.querySelector<HTMLInputElement>(mode === "code" ? "#github-code-credential" : "#github-credential")
     if (!secret) return
     const token = secret.value.trim()
     secret.value = ""
@@ -175,47 +237,63 @@ function submitRepository(editor: Editor, input: HTMLInputElement, form: HTMLFor
   }
 }
 
-function connectFields(editor: Editor, props: Props) {
+function connectFields(editor: Editor, props: Props, mode: Mode) {
   const connection = editor.saved?.connection
   const repository = connection ? "https://github.com/" + connection.resource : props.repository
-  const app = props.edit === "app" ? editor.saved?.app : undefined
+  const app = mode === "metadata" && props.edit === "app" ? editor.saved?.app : undefined
   const wait = !!app && props.leaveBlocked
   const pending = editor.pending === (app ? "start" : "PUT")
   return { connection, repository, app, pending, wait }
 }
 
-function Connect({ props, blocked, editor }: Control & { props: Props }) {
-  const target = useRef<HTMLInputElement>(null)
-  const { connection, repository, app, pending, wait } = connectFields(editor, props)
+function targetId(mode: Mode) {
+  return mode === "code" ? "github-code-target" : "github-target"
+}
+
+function targetLabel(mode: Mode) {
+  return mode === "code" ? "Repository for code and publish access" : "Repository to check"
+}
+
+function replacementCopy(mode: Mode, connection: Connection) {
+  return "Connecting replaces the saved " + (mode === "code" ? "code and publish" : "metadata") +
+    " access for " + connection.resource + " on this agent."
+}
+
+function Connect({ props, blocked, editor, mode }: Control & { props: Props; mode: Mode }) {
+  const input = useRef<HTMLInputElement>(null)
+  const { connection, repository, app, pending, wait } = connectFields(editor, props, mode)
+  const id = targetId(mode)
   return <form className="agent-name-form" autoComplete="off" onSubmit={event => {
     event.preventDefault()
-    if (blocked || wait || !target.current) return
-    submitRepository(editor, target.current, event.currentTarget, !!app)
+    if (blocked || wait || !input.current) return
+    submitRepository({ editor, input: input.current, form: event.currentTarget, app: !!app, mode })
   }}>
     {app && <AppInstructions url={app.installURL} />}
     <Field>
-      <FieldLabel htmlFor="github-target">Repository to check</FieldLabel>
-      <Input ref={target} id="github-target" type="url" placeholder="https://github.com/owner/repo"
+      <FieldLabel htmlFor={id}>{targetLabel(mode)}</FieldLabel>
+      <Input ref={input} id={id} type="url" placeholder="https://github.com/owner/repo"
         autoComplete="off" required disabled={blocked} defaultValue={repository} maxLength={256}
         onInput={event => event.currentTarget.setCustomValidity("")} autoCapitalize="none" spellCheck={false} />
     </Field>
-    {!app && <TokenField blocked={blocked} />}
-    {connection && <p>Connecting replaces the saved access for <code>{connection.resource}</code> on this agent.</p>}
+    {!app && <TokenField blocked={blocked} mode={mode} />}
+    {connection && <p>{replacementCopy(mode, connection)}</p>}
     {wait && <p role="status">Save or discard other edits before leaving Settings for GitHub.</p>}
     <div className="agent-name-actions">
       <Button type="submit" size="sm" pending={pending}
         pendingLabel={app ? "Opening GitHub…" : "Checking…"} isDisabled={blocked || wait}>
-        {submitLabel(!!app, !!connection)}
+        {submitLabel(!!app, !!connection, mode)}
       </Button>
       <Button type="button" variant="ghost" size="sm" onPress={() => editor.change()} isDisabled={blocked}>Cancel</Button>
     </div>
   </form>
 }
 
-function Disconnect({ editor, blocked }: Control) {
+function Disconnect({ editor, blocked, mode }: Control & { mode: Mode }) {
+  const later = mode === "code"
+    ? " Later clone, sync, publish, GitHub Actions and review operations for this agent will refuse until another credential is connected. A check already sent may finish. This leaves the token on GitHub in place."
+    : " New checks will stop. A check already sent may finish. This leaves the grant on GitHub in place."
   return <>
-    <p>Disconnect <code>{editor.saved?.connection?.resource}</code> from this agent? New checks will stop.
-      A check already sent may finish. This leaves the grant on GitHub in place.</p>
+    <p>Disconnect <code>{editor.saved?.connection?.resource}</code> from this agent?{later}</p>
     <div className="agent-name-actions">
       <Button size="sm" variant="destructive" pending={editor.pending === "DELETE"} pendingLabel="Disconnecting…" isDisabled={blocked}
         onPress={() => void editor.run("DELETE")}>Confirm disconnect</Button>
@@ -224,7 +302,14 @@ function Disconnect({ editor, blocked }: Control) {
   </>
 }
 
-function ConnectActions({ editor, blocked, expired }: Control & { expired: boolean }) {
+function CodeConnectAction({ editor, blocked }: Control) {
+  const connected = Boolean(editor.saved?.connection)
+  return <Button size="sm" variant="outline" isDisabled={blocked} onPress={() => editor.change("code")}>
+    {connected ? "Replace code access" : "Connect code access"}
+  </Button>
+}
+
+function MetadataConnectActions({ editor, blocked, expired }: Control & { expired: boolean }) {
   const { saved, change } = editor
   if (!saved) return null
   const connected = saved.connection
@@ -238,16 +323,41 @@ function ConnectActions({ editor, blocked, expired }: Control & { expired: boole
   </>
 }
 
-function Actions({ blocked, editor, expired }: Control & { expired: boolean }) {
-  const { saved, pending, change, run, load } = editor
-  const connected = saved?.connection
+function ConnectActions({ editor, blocked, expired, mode }: Control & { expired: boolean; mode: Mode }) {
+  return mode === "code"
+    ? <CodeConnectAction editor={editor} blocked={blocked} />
+    : <MetadataConnectActions editor={editor} blocked={blocked} expired={expired} />
+}
+
+function CheckAction({ blocked, editor, expired, mode }: Control & { expired: boolean; mode: Mode }) {
+  if (!editor.saved?.connection || expired) return null
+  return <Button size="sm" pending={editor.pending === "POST"} pendingLabel="Checking…" isDisabled={blocked}
+    onPress={() => void editor.run("POST")}>{mode === "code" ? "Check code and publish access" : "Check repository access"}</Button>
+}
+
+function DisconnectAction({ blocked, editor, mode }: Control & { mode: Mode }) {
+  if (!editor.saved?.connection) return null
+  return <Button size="sm" variant="outline" isDisabled={blocked}
+    onPress={() => editor.change(mode === "code" ? "code-disconnect" : "disconnect")}>
+    {mode === "code" ? "Disconnect code access" : "Disconnect GitHub"}</Button>
+}
+
+function refreshLabel(mode: Mode, saved: boolean) {
+  if (mode === "code") return saved ? "Refresh code connection" : "View code access"
+  return saved ? "Refresh connection" : "View GitHub connection"
+}
+
+function RefreshAction({ blocked, editor, mode }: Control & { mode: Mode }) {
+  return <Button size="sm" variant={editor.saved ? "ghost" : "outline"} pending={editor.pending === "GET"} pendingLabel="Loading…" isDisabled={blocked}
+    onPress={() => void editor.load()}>{refreshLabel(mode, Boolean(editor.saved))}</Button>
+}
+
+function Actions({ blocked, editor, expired, mode }: Control & { expired: boolean; mode: Mode }) {
   return <div className="agent-name-actions">
-    {connected && !expired && <Button size="sm" pending={pending === "POST"} pendingLabel="Checking…" isDisabled={blocked}
-      onPress={() => void run("POST")}>Check repository access</Button>}
-    <ConnectActions editor={editor} blocked={blocked} expired={expired} />
-    {connected && <Button size="sm" variant="outline" isDisabled={blocked} onPress={() => change("disconnect")}>Disconnect GitHub</Button>}
-    <Button size="sm" variant={saved ? "ghost" : "outline"} pending={pending === "GET"} pendingLabel="Loading…" isDisabled={blocked}
-      onPress={() => void load()}>{saved ? "Refresh connection" : "View GitHub connection"}</Button>
+    <CheckAction blocked={blocked} editor={editor} expired={expired} mode={mode} />
+    <ConnectActions editor={editor} blocked={blocked} expired={expired} mode={mode} />
+    <DisconnectAction blocked={blocked} editor={editor} mode={mode} />
+    <RefreshAction blocked={blocked} editor={editor} mode={mode} />
   </div>
 }
 
@@ -272,13 +382,24 @@ function showError(node: HTMLParagraphElement | null) {
   node?.scrollIntoView({ block: "center", behavior: "instant" })
 }
 
-function SavedStatus({ saved }: { saved: GithubConnection }) {
+function SavedStatus({ saved }: { saved: NonNullable<ConnectionState["saved"]> }) {
   const { connection } = saved
   if (!connection) return <p role="status" ref={showSection}>{saved.app ? "No GitHub connection saved." :
     "GitHub App authorization isn’t configured here. You can connect a fine-grained token instead."}</p>
   return <div className="agent-name-heading" ref={showSection}>
     <p role="status">Saved for <strong>@{connection.login}</strong> · <code>{connection.resource}</code></p>
     <a href={connection.expiresAt ? applications : tokens} target="_blank" rel="noopener noreferrer">Manage access on GitHub</a>
+  </div>
+}
+
+function CodeStatus({ saved }: { saved: NonNullable<ConnectionState["saved"]> }) {
+  const { connection } = saved
+  if (!connection) return <p role="status" ref={showSection}>No code and publish credential saved for this agent.</p>
+  return <div className="agent-name-heading" ref={showSection}>
+    <p role="status">Code and publish access for <strong>@{connection.login}</strong> · <code>{connection.resource}</code>
+      {connection.verifiedAt ? <> · verified {new Date(connection.verifiedAt).toLocaleString()}</> : null}</p>
+    <Status tone="neutral">Contents read/write</Status>
+    <a href={tokens} target="_blank" rel="noopener noreferrer">Manage token on GitHub</a>
   </div>
 }
 
@@ -289,10 +410,20 @@ function AppStatus({ expired, expiry }: { expired: boolean; expiry: number }) {
     </div>
 }
 
+function isMetadataEdit(edit?: GithubEdit) {
+  return edit === "app" || edit === "token" || edit === "disconnect"
+}
+
 function Controls({ editor, blocked, props, expired }: Control & { props: Props; expired: boolean }) {
-  if (props.edit === "disconnect") return <Disconnect editor={editor} blocked={blocked} />
-  if (props.edit) return <Connect editor={editor} blocked={blocked} props={props} />
-  return <Actions editor={editor} blocked={blocked} expired={expired} />
+  if (!isMetadataEdit(props.edit)) return <Actions editor={editor} blocked={blocked} expired={expired} mode="metadata" />
+  if (props.edit === "disconnect") return <Disconnect editor={editor} blocked={blocked} mode="metadata" />
+  return <Connect editor={editor} blocked={blocked} props={props} mode="metadata" />
+}
+
+function CodeControls({ editor, blocked, props }: Control & { props: Props }) {
+  if (props.edit === "code-disconnect") return <Disconnect editor={editor} blocked={blocked} mode="code" />
+  if (props.edit === "code") return <Connect editor={editor} blocked={blocked} props={props} mode="code" />
+  return <Actions editor={editor} blocked={blocked} expired={false} mode="code" />
 }
 
 function useExpired(expiry?: number) {
@@ -311,7 +442,7 @@ function useExpired(expiry?: number) {
   return (expiry ?? Infinity) <= Date.now()
 }
 
-function Panel({ props, name }: { props: Props; name: string }) {
+function MetadataSection({ props, name }: { props: Props; name: string }) {
   const editor = useConnection(props)
   const blocked = props.disabled || !!editor.pending
   const connection = editor.saved?.connection
@@ -326,4 +457,29 @@ function Panel({ props, name }: { props: Props; name: string }) {
     {editor.error && <p role="alert" ref={showError} tabIndex={-1}>{editor.error}</p>}
     <Controls editor={editor} blocked={blocked} props={props} expired={expired} />
   </div>
+}
+
+function CodeSection({ props, name }: { props: Props; name: string }) {
+  const code = useCodeConnection(props)
+  const blocked = props.disabled || !!code.pending
+  return <div className="agent-name">
+    <h3>Code and publish access</h3>
+    <p>Workspace checkout, sync, draft pull requests, GitHub Actions and review automation use a separate fine-grained
+      credential for <strong>{name}</strong>. Metadata access above does not grant code or publish access.</p>
+    {code.saved && <CodeStatus saved={code.saved} />}
+    {code.notice && <p role="status" tabIndex={-1} ref={focusDetails}>{code.notice}</p>}
+    {code.error && <p role="alert" ref={showError} tabIndex={-1}>{code.error}</p>}
+    <CodeControls editor={code} blocked={blocked} props={props} />
+  </div>
+}
+
+function Panel({ props, name }: { props: Props; name: string }) {
+  return <>
+    <MetadataSection props={props} name={name} />
+    <CodeSection props={props} name={name} />
+  </>
+}
+
+export function isCodeGithubEdit(edit?: GithubEdit) {
+  return edit === "code" || edit === "code-disconnect"
 }

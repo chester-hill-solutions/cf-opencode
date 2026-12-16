@@ -34,7 +34,7 @@ export interface GitProxyScope {
 }
 
 export interface GitProxyPorts {
-  credential(): Promise<string | undefined>
+  credential(repository: string): Promise<string | undefined>
   fetch(request: Request): Promise<Response>
   now?(): number
 }
@@ -92,19 +92,31 @@ interface GitTarget {
   search: string
   push: boolean
   infoRefs: boolean
+  repository: string
 }
 
-/** Parse the exact HTTP git path on the fixed proxy host. */
-function gitTarget(request: Request): GitTarget | undefined {
-  const url = proxyUrl(request)
-  if (!url || !cleanPath(url.pathname)) return undefined
+function targetRepository(pathname: string) {
+  const segments = pathname.split("/")
+  const owner = segments[1] ?? ""
+  const repo = (segments[2] ?? "").replace(/\.git$/, "")
+  return owner && repo ? owner + "/" + repo : undefined
+}
+
+function parseGitPath(url: URL): GitTarget | undefined {
   const { pathname, search } = url
   const infoRefs = [INFO_REFS, PLAIN_INFO_REFS].some((pattern) => pattern.test(pathname))
   const upload = [UPLOAD, PLAIN_UPLOAD].some((pattern) => pattern.test(pathname))
   const receive = [RECEIVE, PLAIN_RECEIVE].some((pattern) => pattern.test(pathname))
   if (!infoRefs && !upload && !receive) return undefined
   if (search && !(infoRefs && SERVICE_QUERY.test(search))) return undefined
-  return { pathname, search, push: receive, infoRefs }
+  const repository = targetRepository(pathname)
+  return repository ? { pathname, search, push: receive, infoRefs, repository } : undefined
+}
+
+/** Parse the exact HTTP git path on the fixed proxy host. */
+function gitTarget(request: Request): GitTarget | undefined {
+  const url = proxyUrl(request)
+  return url && cleanPath(url.pathname) ? parseGitPath(url) : undefined
 }
 
 function scopedToken(request: Request): string | undefined {
@@ -129,9 +141,9 @@ function grantAllows(request: Request, scope: GitProxyScope, target: GitTarget):
   return true
 }
 
-async function resolveCredential(ports: GitProxyPorts): Promise<string | undefined> {
+async function resolveCredential(ports: GitProxyPorts, repository: string): Promise<string | undefined> {
   try {
-    const value = await ports.credential()
+    const value = await ports.credential(repository)
     return value && /^[\x21-\x7e]{1,4096}$/.test(value) ? value : undefined
   } catch {
     return undefined
@@ -177,7 +189,7 @@ async function admit(request: Request, scope: GitProxyScope, ports: GitProxyPort
   if (!grantAllows(request, scope, target)) return noStore(methodStatus(request), "git operation outside this grant")
   if (!await authorized(request, scope)) return noStore(401, "invalid git proxy authorization")
   if (!validScope(scope, ports.now?.() ?? now)) return noStore(403, "git proxy grant expired or invalid")
-  const credential = await resolveCredential(ports)
+  const credential = await resolveCredential(ports, target.repository)
   return credential ? { target, credential } : noStore(503, "git credential unavailable")
 }
 

@@ -1,18 +1,21 @@
 import {
-  githubCallbackPath, githubConnectionPath, githubStartPath, type GithubConnection,
+  githubCallbackPath, githubCodePath, githubConnectionPath, githubStartPath,
+  type GithubCodeConnection, type GithubConnection,
 } from "../../src/agent-github-contract"
 import { parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
 
-export function connectionFailure(error: unknown) {
+export function connectionFailure(error: unknown, access: "metadata" | "code" = "metadata") {
   if (error instanceof ApiError) {
     switch (error.status) {
       case 400: return "Check the repository URL and connection details."
       case 403: return "Only an active workspace owner can use this connection."
       case 409: return "The connection or your access changed. Refresh the connection before continuing."
       case 422: return "GitHub rejected this credential. Check for expiry or revocation, then reconnect."
-      case 424: return "GitHub couldn’t confirm access. Check the repository and its permissions."
+      case 424: return access === "code"
+        ? "GitHub didn’t confirm Contents read/write access to this repository. Check the token permissions and repository."
+        : "GitHub couldn’t confirm access. Check the repository and its permissions."
       case 429: return "GitHub rate limit reached. Wait before trying again."
     }
   }
@@ -27,18 +30,37 @@ export function validated(value: GithubConnection) {
   return value
 }
 
+function validateLoginResource(login: unknown, resource: unknown) {
+  const url = "https://github.com/" + resource
+  if (typeof login !== "string" || !/^[a-z0-9_-]{1,39}$/i.test(login) ||
+    typeof resource !== "string" || parseWorkspaceRepositoryURL(url) !== url) throw new Error()
+}
+
 function validateIdentity(connection: NonNullable<GithubConnection["connection"]>) {
-  const url = "https://github.com/" + connection.resource
-  if (typeof connection.login !== "string" || !/^[a-z0-9_-]{1,39}$/i.test(connection.login) ||
-    parseWorkspaceRepositoryURL(url) !== url) throw new Error()
+  validateLoginResource(connection.login, connection.resource)
   const { expiresAt } = connection
   if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= 0 || expiresAt > 8.64e15)) throw new Error()
+}
+
+export function validatedCode(value: GithubCodeConnection) {
+  if (!value || typeof value.revision !== "string" || !value.revision || !("connection" in value)) throw new Error()
+  const { connection } = value
+  if (connection === null) return value
+  validateLoginResource(connection.login, connection.resource)
+  if (!Number.isSafeInteger(connection.verifiedAt) || connection.verifiedAt <= 0) throw new Error()
+  return value
 }
 
 export async function checkAccess(expectedRevision: string) {
   const check = await agentApi<{ revision: string; accessible: boolean }>(githubConnectionPath, { body: { expectedRevision } })
   if (check.revision !== expectedRevision || check.accessible !== true) throw new Error()
   return "GitHub returned repository metadata. This check doesn’t verify push access."
+}
+
+export async function checkCodeAccess(expectedRevision: string) {
+  const check = await agentApi<{ revision: string; accessible: boolean; write: boolean }>(githubCodePath, { body: { expectedRevision } })
+  if (check.revision !== expectedRevision || check.accessible !== true || check.write !== true) throw new Error()
+  return "GitHub confirmed contents read/write access for this repository."
 }
 
 /** Only follow the provider's authorization endpoint for this deployment. */

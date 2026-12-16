@@ -6,7 +6,7 @@ import type { WorkspaceRepositoryBinding } from "./workspace-repository"
 
 interface GitHubReviewPreviewOptions {
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-  token: () => Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
 }
 
 function reply(body: unknown, status = 200): Response {
@@ -32,7 +32,7 @@ export async function githubReviewPreview(request: Request, options: GitHubRevie
   const { pullNumber, reviewer, baseBranch, requiredLabels } = parsed.data
   const repository = new URL(binding.repository).pathname.slice(1)
   try {
-    const snapshot = await readGitHubReviewSnapshot({ repository, pullNumber, token: await options.token() })
+    const snapshot = await readGitHubReviewSnapshot({ repository, pullNumber, token: await options.token(binding.repository) })
     if ((await options.binding())?.bindingID !== binding.bindingID) {
       return reply({ error: "The Work repository changed. Refresh it before previewing again." }, 409)
     }

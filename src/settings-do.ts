@@ -13,6 +13,7 @@ import { providerStoreRoute } from "./agent-provider-store"
 import { agentNameQuota } from "./agent-name-suggestion"
 import { githubBrokerPrefix } from "./agent-github"
 import { githubBroker } from "./agent-github-broker"
+import { agentGithubCodeRoute } from "./agent-github-code"
 import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
@@ -71,7 +72,6 @@ import {
 const OAUTH_STATE_TTL_MS = 10 * 60_000 // Lifetime of a GitHub OAuth state value.
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota], ["/agent-objectives", objectiveStore], [resultLedgerPath, resultLedgerRoute]])
 const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"] // Pruned by retention day.
-
 export class Settings extends DurableObject<Env> {
   async readSlackWorkspaceCredential(owner: WorkspaceCredentialOwner, workspace: string) {
     return new WorkspaceCredentialVault(this.env, this.ctx).read(owner, workspace)
@@ -83,7 +83,6 @@ export class Settings extends DurableObject<Env> {
 
   /** Serialize read-modify-write routes, including key edits, leases and OAuth consumption. */
   private tail: Promise<unknown> = Promise.resolve()
-
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     // Convert pre-package-swap records, then fail closed on anything unreadable.
@@ -96,6 +95,7 @@ export class Settings extends DurableObject<Env> {
     if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
     const run = this.tail.then(async () => {
       const pathname = new URL(request.url).pathname
+      if (pathname === "/github/code" || pathname === "/github/code/credential") return agentGithubCodeRoute(request, this.ctx, this.env)
       const response = pathname === "/credentials/use" && request.method === "POST"
         ? await credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
         : await (providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))

@@ -55,7 +55,7 @@ import type { HarnessSettings } from "./settings"
 import { staleAction } from "./lifecycle"
 import { recoveryRequest } from "./recovery"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
-import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
+import { conversationSettings, workspaceID } from "./vault"
 import { DEFAULT_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
@@ -79,7 +79,7 @@ import { ConversationWorkspaceAccess } from "./conversation/workspace-access"
 import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./workspace-access"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
-import { readCredential, writeCredential } from "./credential-read"
+import { readGitHubCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
@@ -381,10 +381,10 @@ export class Conversation extends DurableObject<Env> {
       quota: this.quota,
       session: this.sessions,
       verifyRevision: (revision) => verifyWorkspaceRevision(revision, this.store, this.workspaceChecks,
-        () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY)),
+        (repository) => readGitHubCredential(this.settingsDO, repository)),
       automation: {
         verify: (owner) => verifyDailyAutomation(owner, {
-          scope: () => verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+          scope: () => verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), binding: async () => (await this.store.get()).workspaceRepository, token: (repository) => readGitHubCredential(this.settingsDO, repository),
         }),
         scopeMatches: async (owner) => sameAutomationScope(await verifiedAutomationScope(this.automationScope(), env, this.key, owner.webhookOwner), owner.scope),
         blockOwned: (runID, reason) => this.automations.markBlockedOwned(runID, reason),
@@ -408,7 +408,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.automations = createConversationAutomations({ storage: ctx.storage, env, key: () => this.key,
       withLock: (task) => this.admissions.withLock(task), scope: () => this.automationScope(),
-      binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+      binding: async () => (await this.store.get()).workspaceRepository, token: (repository) => readGitHubCredential(this.settingsDO, repository),
       enqueueOwned: (text, turn, automation) => this.admissions.enqueueOwned(text, undefined, { turn, automation }),
       schedule: (at, fence) => this.scheduler.schedule("automation:run", at, fence), cancel: () => this.scheduler.cancel("automation:run"),
       queuedRunIDs: async () => (await this.store.get()).queue?.flatMap((entry) => entry.automation ? [entry.automation.runID] : []) ?? [],
@@ -420,7 +420,7 @@ export class Conversation extends DurableObject<Env> {
       busy: () => this.workspaceSyncBlocked(),
       warm: () => this.runtimeAccess.warm && Boolean(this.controlPlane.cachedToken), head: (binding) => this.workspaceChecks.reviewHead(binding),
       control: (init) => this.runtimeAccess.useWarm(() => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "").fetch("http://container/workspace/sync", init)),
-      token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+      token: (repository) => readGitHubCredential(this.settingsDO, repository),
       schedule: (at) => this.scheduler.schedule("workspace:sync", at), cancel: () => this.scheduler.cancel("workspace:sync"),
     })
     this.turnObserver = new ConversationTurnObservation({
@@ -859,7 +859,7 @@ export class Conversation extends DurableObject<Env> {
     return workspacePublishRoute(request, this.publishDeps(request.headers.get("x-aboiteau-agent-publish") === "1"))
   }
   private publishDeps(agentPublish: boolean): WorkspacePublishDeps {
-    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY),
+    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => agentPublish || !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: (repository) => readGitHubCredential(this.settingsDO, repository),
       preparePush: () => installPushGitEgress(this.ctx, this.ctx.container, this.key || this.ctx.id.name || this.ctx.id.toString()),
       now: () => Date.now() }
   }
@@ -899,7 +899,7 @@ export class Conversation extends DurableObject<Env> {
   }
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: () => readCredential(this.settingsDO, GITHUB_TOKEN_KEY), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: (repository: string) => readGitHubCredential(this.settingsDO, repository), publish: (request: Request) => this.workspacePublish(request), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }

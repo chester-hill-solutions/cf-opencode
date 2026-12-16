@@ -145,8 +145,8 @@ function Controls() {
         </div>
         <div data-accent="pink">
           <dt>Keep publication separate</dt>
-          <dd>Connecting GitHub in Settings reads repository metadata. Private checkout and draft pull requests
-            require separate access. You can review a patch without publishing it.</dd>
+          <dd>Connecting GitHub for metadata in Settings doesn’t grant code access. Private checkout, sync and draft
+            pull requests need the separate code and publish connection for that agent. You can review a patch without publishing it.</dd>
         </div>
       </dl>
     </section>

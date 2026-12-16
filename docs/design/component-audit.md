@@ -1,6 +1,6 @@
 # Where to improve the interface
 
-**Give a new user a short route from provider to first request. Give a returning user the decision that needs attention, with its workspace, agent and revision attached.** Both can use the kit we ship. The largest missing capability is a safe way for an authorized owner to grant the selected agent GitHub code and publication access; the current Settings connection is metadata-only.
+**Give a new user a short route from provider to first request. Give a returning user the decision that needs attention, with its workspace, agent and revision attached.** Both can use the kit we ship. Settings separates metadata-only GitHub inspection from the explicit agent-scoped code/publish connection used by workspace checkout, sync, publication, Actions and review automation.
 
 [First priorities](#p0-access-and-decisions) · [Everyday work](#p1-everyday-work) · [Other surfaces](#p2-other-surfaces) · [Checks](#how-to-check-a-change) · [Component index](component-inventory.md) · [CHS and OpenCode](component-upstream.md)
 
@@ -47,11 +47,11 @@ These scenarios affect who can act, what gets sent or what evidence can be trust
 
 ### GitHub setup requires separate metadata and code access
 
-[Settings](../../web/settings/github-panel.tsx) now has an agent-scoped GitHub connection panel for metadata-only inspection through a GitHub App or fine-grained token. It stores `connection.github` in the isolated connection broker (`src/agent-github-broker.ts`) and explicitly grants no checkout, code access, push or publication authority; see [GitHub connection](github-app.md).
+[Settings](../../web/settings/github-panel.tsx) has two agent-scoped GitHub connections per agent. Metadata-only inspection through a GitHub App or fine-grained token stores `connection.github` in the isolated connection broker (`src/agent-github-broker.ts`) and grants no checkout, code access, push or publication authority. A separate code and publish connection verifies a fine-grained token's Contents: Read and write permission for the exact repository, then stores the token encrypted in the agent's [settings vault](../../src/vault.ts) with code-connection metadata. See [GitHub connection](github-app.md).
 
-[Publication](../../src/conversation.ts), branch sync and GitHub Actions evidence still read `github.token` from the conversation's [settings vault](../../src/vault.ts). [Legacy GitHub onboarding](../../src/onboarding-github-token.ts) writes to global settings and cannot provision a per-agent Work credential. No Settings editor writes an agent-scoped code/publish credential; that gap is tracked in [#629](https://github.com/chester-hill-solutions/cf-opencode/issues/629).
+[Publication](../../src/conversation.ts), branch sync, Git egress, GitHub Actions evidence and review automation read the agent's code/publish credential only when its recorded repository matches the bound repository. Connect, replace, check and disconnect require live owner permission (`github.manage` for mutations), CSRF and session binding; revocation and replacement fail closed for later operations. [Legacy GitHub onboarding](../../src/onboarding-github-token.ts) remains pre-tenant global only and is not used by strict-tenancy Work conversations.
 
-Show the reason and the patch download when publication is unavailable. Do not send users through legacy onboarding or silently substitute global credentials or metadata-only access for code access. The code/publish flow needs a server-authorized, agent-scoped connect, replace and disconnect operation kept separate from metadata inspection. Return availability without the secret, identify the affected agent, require the right workspace permission and revalidate on publish. Test two agents in one workspace, a revoked grant and a receipt replay with the credential removed.
+Show the reason and the patch download when publication is unavailable. Do not send users through legacy onboarding or silently substitute global credentials or metadata-only access for code access. Test two agents in one workspace, a revoked grant and a receipt replay with the credential removed.
 
 ## P1 Everyday work
 

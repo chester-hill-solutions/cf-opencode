@@ -61,7 +61,7 @@ export interface AutomationOptions {
   scope: () => Promise<AutomationScope | null>
   review: {
     binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-    token: () => Promise<string | undefined>
+    token: (repository: string) => Promise<string | undefined>
   }
   slackDestination?: () => SlackDestinationBindings
   postSlack?: (channelID: string, rootTs: string, text: string) => Promise<void>
@@ -117,14 +117,14 @@ export function workAutomationScope(profile: WorkspaceProfile, state: Conversati
 export async function verifyDailyAutomation(owner: AutomationQueueOwner, options: {
   scope(): Promise<AutomationScope | null>
   binding(): Promise<WorkspaceRepositoryBinding | undefined>
-  token(): Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
 }): Promise<"scope_changed" | "repository_unavailable" | null> {
   if (!sameAutomationScope(await options.scope(), owner.scope)) return "scope_changed"
   if (owner.scope.bindingID === null) return null
   const binding = await options.binding()
   if (!binding || binding.bindingID !== owner.scope.bindingID) return "scope_changed"
   try {
-    const head = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.baseBranch, token: await options.token() })
+    const head = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.baseBranch, token: await options.token(binding.repository) })
     return head === null ? "repository_unavailable" : null
   } catch { return "repository_unavailable" }
 }

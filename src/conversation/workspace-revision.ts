@@ -76,7 +76,7 @@ export async function verifyWorkspaceRevision(
   revision: WorkspaceRevisionTurn,
   store: Pick<ConversationStore, "get">,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead">,
-  credential: () => Promise<string | undefined>,
+  credential: (repository: string) => Promise<string | undefined>,
 ): Promise<void> {
   const binding = revisionBinding(await store.get(), revision)
   const head = await checks.reviewHead(binding, revision.remoteHead ?? undefined)
@@ -84,7 +84,7 @@ export async function verifyWorkspaceRevision(
   if (head.commit !== revision.commit || head.tree !== revision.tree) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_CHECKOUT_CHANGED")
   let remote: string | null
   try {
-    remote = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token: await credential() })
+    remote = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token: await credential(binding.repository) })
   } catch { throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_REMOTE_UNVERIFIED") }
   if (remote !== revision.remoteHead) throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_REMOTE_CHANGED")
 }

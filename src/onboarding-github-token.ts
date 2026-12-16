@@ -1,5 +1,9 @@
 /**
- * Store a GitHub credential from an operator-supplied token.
+ * Store a legacy pre-tenant GitHub credential from an operator-supplied token.
+ *
+ * This writes the global Settings DO only. Strict-tenancy agent Work
+ * credentials are connected separately through Settings (agent GitHub
+ * code/publish connection) and never fall back to this record.
  *
  * The OAuth app is the normal path, but a token minted by `gh auth token` is
  * already scoped to the operator's account and avoids a browser round trip on

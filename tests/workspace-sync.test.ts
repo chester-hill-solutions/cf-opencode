@@ -19,6 +19,7 @@ function fixture() {
   const gitHost = { warm: true, busy: false, head: local, binding: { ...binding } }
   const requests: unknown[] = []
   const schedule = { armed: 0, cancelled: 0 }
+  const requestedRepositories: string[] = []
   const create = () => new ConversationWorkspaceSync({
     storage: {
       get: async <T>(key: string) => records.get(key) as T | undefined,
@@ -29,10 +30,10 @@ function fixture() {
     withLock: task => task(), busy: async () => gitHost.busy, warm: () => gitHost.warm,
     head: async () => ({ commit: gitHost.head, tree: local, observedAt: 1 }),
     control: async init => { requests.push(JSON.parse(String(init.body))); gitHost.head = remote; return Response.json("synced") },
-    token: async () => credential,
+    token: async repository => { requestedRepositories.push(repository); return credential },
     schedule: async () => { schedule.armed++ }, cancel: async () => { schedule.cancelled++ },
   })
-  return { create, gitHost, requests, schedule }
+  return { create, gitHost, requests, schedule, requestedRepositories }
 }
 
 function request(method: string, body?: unknown) {
@@ -47,6 +48,7 @@ test("manual is the default and only explicit sync changes the checkout", async 
   expect(mock).not.toHaveBeenCalled()
   expect(await (await sync.fetch(request("POST"))).json()).toMatchObject({ mode: "manual", result: { outcome: "synced" } })
   expect(f.requests).toEqual([{ workspaceRepository: binding, expected: local, target: remote, token: credential }])
+  expect(f.requestedRepositories).toEqual([binding.repository])
   expect(mock).toHaveBeenCalledWith(expect.stringContaining("/git/matching-refs/heads/codex%2Ftask"), expect.objectContaining({
     headers: expect.objectContaining({ authorization: `Bearer ${credential}` }),
   }))
