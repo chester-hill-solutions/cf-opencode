@@ -219,7 +219,7 @@ export const flows: Flow[] = [
     "review evidence", "Refresh the bound revision before a decision", "Unrelated check cannot validate the selected change",
     { ...approval, parent: "submitted revision and check", current: "review" }),
   flow("publish", "Publish the reviewed change once", "review", "mixed",
-    "forward:@/workspace/publish browser:GET:workspace/publish browser:POST:workspace/publish slack:publish tool:publish_workspace agent:/api/agent/publish",
+    "forward:@/workspace/publish browser:GET:workspace/publish browser:POST:workspace/publish slack:publish agent:/api/agent/publish",
     "external repository publication", "Inspect the original publication ID and remote head", "Reject altered intent without pushing",
     { ...approval, current: "publish", parent: "reviewed tree and publication request", gaps: [502] }),
   flow("sync", "Synchronize the workspace", "review", "mixed",

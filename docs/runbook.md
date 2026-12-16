@@ -821,7 +821,7 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 | `TICKET_INTAKE_REPOSITORY` | var | `https://github.com/owner/name`; the only repository accepted |
 | `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
 | `AGENT_TOOLS_ORIGIN` | var | public Worker origin, e.g. `https://<worker>` |
-| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `publish_workspace`, and `post_code_chat` |
+| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `commit_workspace`, and `post_code_chat` |
 | `CODE_CHAT_CHANNEL` | var | Slack channel id (`C…`/`G…`) or name (`code-chat`) that receives every automation comment. Set to `C0CFT4X2NQG` for #code-chat in `teamnatelib` |
 
 1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
@@ -841,18 +841,23 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 
 The turn follows the repository's own triage instructions
 (`.opencode/agents/issue-triage.md`) and writes `.issue-triage/triage.json`.
-When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds two
-tools:
+When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds
+scoped tools:
 
 - `publish_issue_triage` reads `.issue-triage/triage.json` and `.issue-triage/issue.json`,
   verifies every cited path against the workspace's base commit, writes the org
   `Priority` field, and posts or edits one marker comment.
 - `commit_workspace` stages and commits **only the paths the agent lists**, with
   a message it supplies, on the conversation's branch. No amend, no `--all`, no
-  pathspec expansion, and `.git`/`.env` are refused. It runs as the agent user.
-- `publish_workspace` pushes the working branch and opens a draft pull request.
-  The agent's own publish skips the operator idle guard (it is the last act of
-  the turn); the branch, bound checkout and receipt checks still apply.
+  pathspec expansion, and `.git`/`.env` are refused. It runs as the agent user
+  and returns the exact local commit and tree for review.
+- After the turn ends, open **Review** in Work and verify that the displayed
+  commit and tree match the agent's handoff. An authorized reviewer can approve
+  the exact reviewed revision and publish the draft there. The optional draft
+  title and body in the authenticated publication API are limited to 200 and
+  4,000 characters respectively.
+- Older agent clients calling `/api/agent/publish` receive a review-required
+  response before any external write.
 
 All tool routes authenticate with a **scoped token derived from the container's
 control token** (`ABOITEAU_TOOL_TOKEN`), forwarded only to the OpenCode process

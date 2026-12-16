@@ -1,6 +1,5 @@
 /**
- * Capability routes the agent's own tools call: publish a triage result, and
- * publish the workspace branch as a draft pull request.
+ * Capability routes for repository commits, triage and other scoped agent tools.
  *
  * Authentication is the container's control token, which the Worker generated
  * for this conversation and the OpenCode server already receives. The token
@@ -37,7 +36,6 @@ export interface AgentToolPorts {
   controlToken: string | undefined
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
   token: (repository: string) => Promise<string | undefined>
-  publish: (request: Request) => Promise<Response>
   /** Best-effort delivery to the team's code channel. */
   notify: (text: string) => Promise<boolean>
   /** The warm container's control port, reached only through the admission lock. */
@@ -57,22 +55,14 @@ function authorized(request: Request, ports: AgentToolPorts): boolean {
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } })
   if (!authorized(request, ports)) return reply({ error: "unauthorized" }, 401)
-  if (path === AGENT_PUBLISH_PATH) return agentPublish(request, ports)
+  if (path === AGENT_PUBLISH_PATH) return reply({
+    code: "WORKSPACE_PUBLICATION_REVIEW_REQUIRED",
+    error: "Open Review in Work. An authorized reviewer must inspect and approve the exact revision before publishing a draft pull request.",
+  }, 409)
   if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
   if (path === AGENT_COMMIT_PATH) return commitWorkspace(request, ports)
   if (path === AGENT_CREDENTIAL_USE_PATH) return credentialUse(request, ports)
   return publishTriage(request, ports)
-}
-
-/**
- * Publish on behalf of the agent. It is the agent's last act, so the operator's
- * idle guard would always refuse it; the branch, bound checkout and receipt
- * checks still apply, and the header is set here, never accepted from the model.
- */
-function agentPublish(request: Request, ports: AgentToolPorts): Promise<Response> {
-  const forwarded = new Request(request, { headers: new Headers(request.headers) })
-  forwarded.headers.set("x-aboiteau-agent-publish", "1")
-  return ports.publish(forwarded)
 }
 
 async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise<Response> {

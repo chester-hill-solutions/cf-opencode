@@ -38,7 +38,7 @@ function continuity(facts: Record<string, unknown>) {
 function providedTools(tools: Record<string, unknown>) {
   const has = (key: string) => Object.hasOwn(tools, key)
   const scoped = ["request_credential", "use_credential", "workspace_status", "report_harness_feedback", "commit_workspace",
-    "publish_workspace", "publish_issue_triage", "post_code_chat"].filter(has)
+    "publish_issue_triage", "post_code_chat"].filter(has)
   return [
     has("execute") && "Start with execute when Code Mode tools in the current catalog cover the task. When the catalog is partial, use search inside execute to discover more. Use direct tools separately.",
     has("repository_inspect") && "Prefer repository_inspect for checkout reads, listings and literal search. Approval may be required.",

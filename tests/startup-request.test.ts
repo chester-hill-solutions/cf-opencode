@@ -16,7 +16,7 @@ const fixture = join(runtime, "startup/fixture")
 const scoped = { ABOITEAU_ORIGIN: "https://example.invalid", ABOITEAU_CONVERSATION: "synthetic", ABOITEAU_TOOL_TOKEN: "fake-private-token",
   HARNESS_FEEDBACK_ORIGIN: "https://example.invalid", HARNESS_FEEDBACK_REPORT_TOKEN: "f".repeat(32) }
 const tools = ["edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "webfetch", "websearch", "write"]
-const extra = ["aboiteau_capabilities", "commit_workspace", "post_code_chat", "publish_issue_triage", "publish_workspace",
+const extra = ["aboiteau_capabilities", "commit_workspace", "post_code_chat", "publish_issue_triage",
   "report_harness_feedback", "request_credential", "use_credential"]
 
 async function loopbackPort() {

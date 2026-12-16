@@ -6,6 +6,7 @@
  */
 
 import { printable } from "./printable"
+import { PUBLICATION_COMMIT } from "./workspace-publication-contract"
 
 export const COMMIT_MESSAGE_LIMIT = 200
 export const COMMIT_PATHS_LIMIT = 50
@@ -69,4 +70,22 @@ export function parseCommitRequest(value: unknown): CommitRequest | string {
   if (!text) return `message must be 1-${COMMIT_MESSAGE_LIMIT} printable characters`
   if (!files) return `paths must be 1-${COMMIT_PATHS_LIMIT} repository files`
   return { message: text, paths: files }
+}
+
+/** Use the selected-path commit's own full object ID, rather than a later HEAD read. */
+export function workspaceCommitArgs({ message, paths }: CommitRequest): string[] {
+  return ["-c", "core.abbrev=no", "-c", "color.ui=false", "commit", "--no-verify", "-m", message, "--", ...paths]
+}
+
+export async function committedWorkspaceRevision(
+  output: string,
+  git: (args: string[]) => Promise<{ code: number; output: string }>,
+): Promise<{ commit: string; tree: string }> {
+  // Git's C-locale commit summary starts with the ref (or detached HEAD),
+  // an optional root-commit marker and the object ID reported by that command.
+  const commit = /^\[(?:\S+|detached HEAD)(?: \(root-commit\))? ([a-f0-9]+)\](?: |$)/.exec(output)?.[1]
+  if (!commit || !PUBLICATION_COMMIT.test(commit)) return { commit: "", tree: "" }
+  const tree = await git(["rev-parse", "--verify", commit + "^{tree}"])
+  const id = tree.output.trim()
+  return { commit, tree: tree.code === 0 && PUBLICATION_COMMIT.test(id) ? id : "" }
 }

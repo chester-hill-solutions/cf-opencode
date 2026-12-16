@@ -3,6 +3,8 @@ import { Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
+import { KEY_PATTERN } from "../../../src/conversation-key.ts"
+import { PUBLICATION_COMMIT } from "../../../src/workspace-publication-contract.ts"
 import { workspaceStatusTool } from "./workspace-status.ts"
 import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
 import { credentialUseRequest, credentialUseSpec, type CredentialUseInput } from "./credential-use-spec.ts"
@@ -58,18 +60,6 @@ function triageFailure(reply: Reply, body: { error?: unknown } | undefined): str
   return `The triage publisher failed (${reply.status}). ${String(body?.error ?? "No detail.")}`
 }
 
-function pullRequestOf(body: { publication?: { pullRequest?: { url?: unknown; number?: unknown } } } | undefined) {
-  return body?.publication?.pullRequest
-}
-
-function publishMessage(reply: Reply): string {
-  const body = reply.body as { publication?: { pullRequest?: { url?: unknown; number?: unknown } }; error?: unknown } | undefined
-  const pull = pullRequestOf(body)
-  if (reply.status === 200 && typeof pull?.url === "string") return `Opened draft pull request #${String(pull.number ?? "?")}: ${pull.url}`
-  if (reply.status === 409) return `Publish refused: ${String(body?.error ?? "the workspace cannot publish yet")}`
-  return `Publish failed (${reply.status}). ${String(body?.error ?? "No detail.")}`
-}
-
 async function triageAction(target: Target, root: string): Promise<string> {
   let triage: unknown
   let issue: unknown
@@ -94,11 +84,27 @@ async function commitAction(target: Target, input: { message: string; paths: str
   if (input.paths.length === 0 || input.paths.length > 50) return "List between 1 and 50 changed files."
   const reply = await post(target, "commit", { message: input.message, paths: input.paths }, { timeout: 45_000 })
     .catch(() => ({ status: 0, body: undefined }))
-  const body = reply.body as { commit?: unknown; error?: unknown; detail?: unknown } | undefined
-  if (reply.status === 200 && typeof body?.commit === "string") {
-    return `Committed ${input.paths.length} file(s) at ${body.commit.slice(0, 12)}. Call publish_workspace next.`
-  }
+  const body = reply.body as { committed?: unknown; commit?: unknown; tree?: unknown; error?: unknown; detail?: unknown } | undefined
+  if (reply.status === 200 && body?.committed === true) return reviewHandoff(target, body)
   return `Commit failed (${reply.status}). ${String(body?.detail ?? body?.error ?? "No detail.")}`
+}
+
+function reviewHandoff(target: Target, result: { commit?: unknown; tree?: unknown }): string {
+  const { commit, tree } = result
+  if (typeof commit !== "string" || typeof tree !== "string" || !PUBLICATION_COMMIT.test(commit) || !PUBLICATION_COMMIT.test(tree)) {
+    return "The commit was recorded locally. Open Review in Work to verify the commit and tree before handing it off."
+  }
+  const href = workConversationLink(target)
+  const review = href ? "Open Review in Work at " + href + "." : "Open Review in Work."
+  return "Committed locally at " + commit + " (tree " + tree + "). " + review +
+    " After this turn ends, ask the authorized reviewer to verify this commit and tree and approve publication there."
+}
+
+function workConversationLink({ origin, conversation }: Target): string | undefined {
+  if (!KEY_PATTERN.test(conversation) || conversation === "." || conversation === "..") return
+  const url = URL.parse(origin)
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return
+  return new URL("/workspace/?" + new URLSearchParams({ conversation }), url.origin).href
 }
 
 const CREDENTIAL_LIMIT = 300 * 1024
@@ -118,15 +124,6 @@ async function useCredentialAction(target: Target, input: CredentialUseInput): P
     limit: CREDENTIAL_LIMIT,
   }).catch(() => ({ status: 0, body: undefined }))
   return credentialReply(reply)
-}
-
-async function publishAction(target: Target, input: { title?: string; body?: string }): Promise<string> {
-  const reply = await post(target, "publish", {
-    requestID: crypto.randomUUID(),
-    ...(input.title ? { title: input.title } : {}),
-    ...(input.body ? { body: input.body } : {}),
-  }, { timeout: 120_000 }).catch(() => ({ status: 0, body: undefined }))
-  return publishMessage(reply)
 }
 
 interface CredentialToolInput {
@@ -248,7 +245,7 @@ export default Plugin.define({
 
       tools.add({
         name: "commit_workspace",
-        description: "Commit only the files you changed, on this conversation's branch, before publish_workspace. One issue per commit. List every changed path and a short message; untracked files count too.",
+        description: "Commit only the listed changed files on this conversation's branch and hand the exact commit and tree to an authorized reviewer in Work. One issue per commit. List every changed path and a short message; untracked files count too.",
         options: { codemode: false },
         input: Schema.Struct({
           message: Schema.String.check(Schema.isMaxLength(200)),
@@ -266,21 +263,6 @@ export default Plugin.define({
 
 
       tools.add(credentialUseTool(target))
-
-      tools.add({
-        name: "publish_workspace",
-        description: "Push the conversation's working branch and open a draft pull request. Refuses when the branch has no commits beyond the base or the workspace is busy. Include a body with `Closes #<issue>` when the work resolves one issue.",
-        options: { codemode: false },
-        input: Schema.Struct({
-          title: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
-          body: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(8_000))),
-        }),
-        output: Schema.Struct({ message: Schema.String }),
-        execute: async (input, _context) => {
-          const message = await publishAction(target, input)
-          return { output: { message }, content: message }
-        },
-      })
     })
   },
 })
