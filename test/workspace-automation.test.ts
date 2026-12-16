@@ -4,11 +4,13 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { usageLogResponse } from "./helpers/usage-log"
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
-import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
+import { LEGACY_ALARM_MIGRATION_KEY } from "../src/conversation/job-state"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
 const runID = "11111111-1111-4111-8111-111111111111"
+const lookupPath = "automation/run?lookup=1"
 
 function futureAnchor() {
   const date = new Date()
@@ -172,6 +174,66 @@ describe("workspace automation Worker API", () => {
     const expired = await (await api(key, "automation")).json() as { runs: { executionState?: string; turnHistoryPath?: string }[] }
     expect(expired.runs[0]).toMatchObject({ executionState: "unknown" })
     expect(expired.runs[0]?.turnHistoryPath).toBeUndefined()
+  })
+
+  it("checks an exact manual run through the authorized public path without starting it", async () => {
+    const key = defaultConversationKey("automation:manual-lookup")
+    const saved = await save(key, await profile(key), {})
+    const { rule } = await saved.json<{ rule: { ruleID: string; revision: number } }>()
+    const fence = { expectedRuleID: rule.ruleID, expectedRevision: rule.revision }
+    const lookup = { method: "POST", body: { ...fence, lookupRequestID: runID } }
+    const readOnly = await defaultTenantAuth(env, ["conversations:read"])
+    const foreign = await issueTestTenantKey(env, tenantKeyScope("automation-foreign", "fixture-agent"))
+
+    expect((await api(key, lookupPath, { ...lookup, auth: { "content-type": "application/json" } })).status).toBe(401)
+    expect((await api(key, lookupPath, { ...lookup, auth: readOnly })).status).toBe(403)
+    expect((await api(key, lookupPath, { ...lookup, auth: { authorization: `Bearer ${foreign}` } })).status).toBe(403)
+
+    const before = await (await api(key, "automation")).json()
+    const notConfirmed = await api(key, lookupPath, lookup)
+    expect(notConfirmed.status).toBe(404)
+    expect(await notConfirmed.json()).toMatchObject({ code: "AUTOMATION_RUN_UNCONFIRMED" })
+    expect(await (await api(key, "automation")).json()).toEqual(before)
+
+    const original = { method: "POST", body: { ...fence, requestID: runID } }
+    const first = await api(key, "automation/run", original)
+    expect(first.status).toBe(200)
+    const admitted = await first.json()
+    const found = await api(key, lookupPath, lookup)
+    expect(found.status).toBe(200)
+    expect(await found.json()).toEqual(admitted)
+    expect(await (await api(key, "automation/run", original)).json()).toEqual(admitted)
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+      expect((await state.storage.get<{ queue?: unknown[] }>("state"))?.queue).toHaveLength(1)
+    })
+  })
+
+  it("does not initialize or restore automation wakes when a lookup reaches a cold object", async () => {
+    const key = defaultConversationKey("automation:cold-manual-lookup")
+    const saved = await save(key, await profile(key), { enabled: true })
+    const { rule } = await saved.json<{ rule: { ruleID: string; revision: number } }>()
+    const stub = env.CONVERSATION.getByName(key)
+    const before = await runInDurableObject(stub, async (_instance, { storage }) => {
+      const jobs = storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs WHERE id = 'automation:run'").toArray()
+      expect(jobs).toEqual([{ id: "automation:run" }])
+      storage.sql.exec("DELETE FROM cf_agents_jobs WHERE id IN ('automation:run', 'reply:deliver')")
+      await storage.deleteAlarm()
+      await storage.delete(LEGACY_ALARM_MIGRATION_KEY)
+      return storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs ORDER BY id").toArray()
+    })
+    await expect(runInDurableObject(stub, (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+
+    const body = { lookupRequestID: runID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision }
+    const oversized = await api(key, lookupPath, { method: "POST", body: { ...body, padding: "x".repeat(1024) } })
+    expect(oversized.status).toBe(400)
+    const lookup = await api(key, lookupPath, { method: "POST", body })
+    expect(lookup.status).toBe(404)
+    expect(await lookup.json()).toMatchObject({ code: "AUTOMATION_RUN_UNCONFIRMED" })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, { storage }) => {
+      expect(storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs ORDER BY id").toArray()).toEqual(before)
+      expect(await storage.getAlarm()).toBeNull()
+      expect(await storage.get(LEGACY_ALARM_MIGRATION_KEY)).toBeUndefined()
+    })
   })
 
   it("projects the stopped turn without changing its admitted automation receipt after restart", async () => {

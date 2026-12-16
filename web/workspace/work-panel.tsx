@@ -321,7 +321,7 @@ function WorkspaceTools({ locked, token, conversation, recoveryScope, work, canS
       <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected}
         turns={work?.turns} selectedTurnID={selectedTurnID} />
       {canSend && <WorkGitHubReviewPreview token={token} conversation={conversation} />}
-      {canSend && <WorkAutomation token={token} conversation={conversation} onSaved={onSaved}
+      {canSend && <WorkAutomation token={token} conversation={conversation} recoveryScope={recoveryScope} onSaved={onSaved}
         onWorkChanged={onWorkChanged} onViewTurn={onViewTurn} />}
     </section>
   )

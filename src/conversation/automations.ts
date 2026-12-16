@@ -14,7 +14,7 @@ import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest
 import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
 import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
-import type { AutomationRun, AutomationStatus } from "../workspace-automation"
+import { AUTOMATION_RUN_LOOKUP_PATH, type AutomationRun, type AutomationStatus } from "../workspace-automation"
 import { GITHUB_REVIEW_PREVIEW_PATH } from "../github-review-preview-contract"
 import { githubReviewPreview } from "../github-review-preview"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
@@ -80,6 +80,8 @@ export interface AutomationOptions {
 const uuidSchema = z.string().uuid()
 const ruleFence = z.strictObject({ expectedRuleID: uuidSchema, expectedRevision: z.number().int().positive() })
 const runSchema = z.union([ruleFence.extend({ requestID: uuidSchema }), z.strictObject({ requestID: uuidSchema })])
+// Omit the required admission key so older servers cannot turn a lookup into a run.
+const manualLookupSchema = ruleFence.extend({ lookupRequestID: uuidSchema })
 type RuleFence = z.infer<typeof ruleFence>
 
 function matchesRule(rule: DailyScheduleRule, expected: RuleFence) {
@@ -95,7 +97,7 @@ function staleRule(error = "The automation changed. Refresh before trying again.
   return response({ error, code: "AUTOMATION_RULE_STALE" }, 409)
 }
 export function isAutomationControl(method: string, path: string): boolean {
-  return isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
+  return path === AUTOMATION_RUN_LOOKUP_PATH || isWebhookRoute(path) || (method === "GET" && (path === "/workspace/automation" || path === "/workspace/automation/index")) ||
     path === "/workspace/automation/preview" || path === GITHUB_REVIEW_PREVIEW_PATH || path === SLACK_DESTINATION_VERIFY_PATH
 }
 
@@ -231,6 +233,7 @@ export class ConversationAutomations {
     if (path === "/workspace/automation/preview") return this.preview(request)
     if (path === GITHUB_REVIEW_PREVIEW_PATH) return this.previewReview(request)
     if (path === SLACK_DESTINATION_VERIFY_PATH) return this.verifyDestination(request)
+    if (path === AUTOMATION_RUN_LOOKUP_PATH) return this.manualLookupRequest(request)
     if (path === "/workspace/automation/run") return this.manualRunRequest(request)
     if (path !== "/workspace/automation") return new Response("not found", { status: 404 })
     return this.action(request)
@@ -255,6 +258,14 @@ export class ConversationAutomations {
     if (!input.success) return response({ error: "A UUID requestID is required." }, 400)
     const data = input.data
     return this.options.withLock(() => this.runNow(data.requestID, "expectedRuleID" in data ? data : undefined))
+  }
+
+  private async manualLookupRequest(request: Request): Promise<Response> {
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+    const raw = await readBoundedJsonResponse(new Response(request.body), 1024, 5000).catch(() => null)
+    const input = manualLookupSchema.safeParse(raw)
+    if (!input.success) return response({ error: "Choose the original run and schedule revision." }, 400)
+    return this.lookupManual(input.data.lookupRequestID, input.data)
   }
 
   private async remove(request: Request) {
@@ -628,6 +639,17 @@ export class ConversationAutomations {
       return response({ error: "Invalid automation schedule or time zone." }, 400)
     }
     return { currentScope, prior, rule, slackDestination }
+  }
+
+  private lookupManual(requestID: string, expected: RuleFence): Promise<Response> {
+    return this.options.storage.transaction(async (txn) => {
+      const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
+      if (!stored) return staleRule()
+      const prior = await manualReceipt(txn, stored, requestID)
+      if (prior) return this.replayManual(stored, prior, expected)
+      if (!matchesRule(stored.rule, expected) || !sameAutomationScope(stored.scope, await this.options.scope())) return staleRule()
+      return response({ error: "Work could not confirm the previous run.", code: "AUTOMATION_RUN_UNCONFIRMED" }, 404)
+    })
   }
 
   private async runNow(requestID: string, expected?: RuleFence): Promise<Response> {
