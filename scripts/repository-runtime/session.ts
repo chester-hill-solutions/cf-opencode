@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert"
-import { capture, freezeChecker, type independentChecker, requireCoverage, type ReviewPlan } from "./check"
+import { capture, freezeChecker, type independentChecker, requireCoverage, type RetainedSourceEvidence, type SourceReviewPlan } from "./check"
 import { join } from "node:path"
 import { startRuntime } from "../../integrations/harness/objective-execution-runtime"
 import { z } from "zod"
@@ -8,12 +8,20 @@ import { orders, pilot } from "../../integrations/harness/objective-spec"
 import { brokerConfig } from "../../src/provider-proxy-config"
 import { PROVIDER_PROXY_ID, PROVIDER_PROXY_PATH } from "../../src/provider-egress"
 import { channelModel } from "../../src/provider-channel/types"
+import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
+import { sourceCheckpointSHA256 } from "../../src/workspace-source-checkpoint"
+import { captureWorkspaceSource } from "../../workspace-source-checkpoint"
 
-export interface Launch extends ReviewPlan {
+export interface Launch extends SourceReviewPlan {
   mode: "complete" | "stop" | "late" | "settling" | "unknown"
   sessionID: string
-  turnID: string
   token: string
+}
+
+export interface WireEvidence {
+  snapshot: RetainedSourceEvidence["snapshot"]
+  patch: string
+  historical: boolean
 }
 
 function transport(token: string) {
@@ -62,6 +70,14 @@ export async function launch(scratch: string, input: Launch, reviewer: Awaited<R
   const home = join(scratch, "runtime")
   assert.equal(await seed(source), pilot.expectedBaseCommit)
   await checkout(root, source, input.branch)
+  const binding = parseWorkspaceRepositoryReceipt(input.repository)
+  assert.equal(binding.repository, pilot.repository)
+  assert.equal(binding.baseBranch, pilot.baseBranch)
+  assert.equal(binding.workingBranch, input.branch)
+  assert.equal(binding.baseCommit, pilot.expectedBaseCommit)
+  assert.equal(binding.expectedBaseCommit, pilot.expectedBaseCommit)
+  assert.match(input.approvalSHA256, /^[0-9a-f]{64}$/)
+  assert(Number.isSafeInteger(input.objectiveRevision) && input.objectiveRevision > 0)
   assert.equal(reviewer.pin.checker, await freezeChecker(), "Checker changed before launch")
   const wire = transport(input.token)
   const run = (signal?: AbortSignal) => startRuntime({ home, root, config: wire.config, signal })
@@ -77,6 +93,7 @@ export async function launch(scratch: string, input: Launch, reviewer: Awaited<R
     const ack = await client.session.prompt({ sessionID, text: orders.contract.goal, id: messageID, delivery: "queue" })
     assert.equal(ack.id, messageID)
     const next = async () => ({ sessionID, body: await wire.next() })
+    let pending: { initial: Awaited<ReturnType<typeof capture>>; completed: boolean; captured: Uint8Array<ArrayBuffer> } | undefined
     return {
       close, next, async reply(text: string) { wire.respond(text); return next() },
       async finish(text: string) {
@@ -88,8 +105,20 @@ export async function launch(scratch: string, input: Launch, reviewer: Awaited<R
         await runtime.close()
         const cold = await run()
         const completed = await verifyLog(cold.client, input, messageID).finally(cold.close)
-        const proof = await reviewer.inspect(scratch, input, initial, completed)
-        return { requests: wire.count(), edits: 1, restarted: true, completed, ...proof }
+        const captured = await captureWorkspaceSource({ workspace: root, workspaceRepository: binding })
+        const sha256 = await sourceCheckpointSHA256(captured)
+        pending = { initial, completed, captured }
+        return { capture: { patch: Buffer.from(captured).toString("base64"), sha256 } }
+      },
+      async sign(evidence: WireEvidence) {
+        if (!pending) throw new Error("Missing captured source")
+        const patch = Uint8Array.from(Buffer.from(evidence.patch, "base64"))
+        assert.equal(Buffer.from(patch).toString("base64"), evidence.patch, "Invalid source encoding")
+        const proof = await reviewer.inspect({
+          scratch, plan: input, initial: pending.initial, completed: pending.completed,
+          captured: pending.captured, evidence: { snapshot: evidence.snapshot, patch, historical: evidence.historical },
+        })
+        return { requests: wire.count(), edits: 1, restarted: true, completed: pending.completed, ...proof }
       },
     }
   } catch (error) { await close(); throw error }

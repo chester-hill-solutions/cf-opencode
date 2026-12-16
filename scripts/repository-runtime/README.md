@@ -145,12 +145,22 @@ real model quality, live billing or cross-machine restore is established here.
 The [checker](check.ts) covers one fixed request to change contract.json to
 mills, with one criterion that a dollar equals 1000 mills. It pins that text
 independently of the work order. A different goal or criterion needs a new
-check. The checker hashes its source before dispatch, captures the two-file
-checkout when the final request is pending and inspects it after restart.
-It commits the observed diff in a disposable copy, exports the patch and
-uses the [branch reviewer](../../integrations/harness/review.ts) to apply it
-again on the frozen base. It checks the tree, changed paths and file bytes
-without running code from the checkout. The original edit stays uncommitted.
+check. The checker hashes its source before dispatch, snapshots the two-file
+checkout when the final request is pending, and inspects it after restart.
+The rehearsal now captures the actual uncommitted Git source with
+[`captureWorkspaceSource`](../../workspace-source-checkpoint.ts), stores it
+through `captureApprovedRepositorySource` on the original Conversation, and
+recovers the encrypted bytes with `readApprovedRepositorySource` after a
+Conversation restart. Before signing, the independent checker requires the
+returned bytes to equal the original capture, verifies the complete patch
+length, original approved assignment, binding, turn and revision, recomputes
+the tree, patch and workspace digests, reconstructs the declared tree on the
+clean base with `verifyWorkspacePatchTree`, and uses the
+[branch reviewer](../../integrations/harness/review.ts) to apply the recovered
+patch again. Changed, truncated, wrong-assignment, historical or substituted
+evidence is refused before any signature is produced. It checks the tree,
+changed paths and file bytes without running code from the checkout. The
+original edit stays uncommitted.
 
 Before the first model call, the trusted local host pins the checker
 source digest and a fresh Ed25519 public key. The independent loopback
@@ -180,8 +190,14 @@ the host to supply the original capture. The Worker does not run Git or
 independently establish that the patch produces the declared tree.
 The [Git test](../../tests/repository-source-snapshot.test.ts) reconstructs
 the tree on a clean base. The [Worker tests](../../test/repository-source.test.ts)
-use synthetic patches for storage, replay and refusal checks. A production
-checker must still inspect the exact bytes and sign its own result.
+use synthetic patches for storage, replay and refusal checks. The
+[offline OpenCode rehearsal](../../test/repository-runtime.spec.ts) now carries
+the actual uncommitted capture through encrypted retention and a Conversation
+restart before the independent checker signs, while the
+[checker proof tests](../../tests/repository-runtime-proof.test.ts) reconstruct
+the clean base and refuse changed, partial, wrong-assignment and stale
+evidence. A production checker must still inspect the exact bytes and sign its
+own result.
 
 The result is local evidence for one scripted operation. Every result
 retains `accepted: false`. The rehearsal grants no permission to accept
