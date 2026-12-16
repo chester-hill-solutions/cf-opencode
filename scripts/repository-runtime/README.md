@@ -164,6 +164,25 @@ Run `bun test tests/repository-runtime-proof.test.ts` for altered, hidden and
 out-of-scope changes. The Worker scenarios also exercise absent or malformed
 digests, changed orders and bindings, interrupted execution and unsettled usage.
 
+### Turn-bound source capture
+
+The private host must supply the original pinned assignment, the complete
+patch from [Git capture](../../workspace-source-checkpoint.ts) and its SHA-256
+to [`captureApprovedRepositorySource`](../../src/provider-channel/repository-admission.ts).
+The original Conversation checks the verified owner, approval, stopped broker,
+assignment, repository and base. It retains one encrypted copy independently
+of the latest workspace checkpoint. A changed objective bars new captures.
+The original owner can still read the earlier snapshot as historical evidence.
+
+[`readApprovedRepositorySource`](../../src/provider-channel/repository-admission.ts)
+returns the bytes and their binding after restart. This internal handoff trusts
+the host to supply the original capture. The Worker does not run Git or
+independently establish that the patch produces the declared tree.
+The [Git test](../../tests/repository-source-snapshot.test.ts) reconstructs
+the tree on a clean base. The [Worker tests](../../test/repository-source.test.ts)
+use synthetic patches for storage, replay and refusal checks. A production
+checker must still inspect the exact bytes and sign its own result.
+
 The result is local evidence for one scripted operation. Every result
 retains `accepted: false`. The rehearsal grants no permission to accept
 a result, publish a change, or launch public coding.
