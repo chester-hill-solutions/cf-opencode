@@ -8,6 +8,8 @@ import { sameWorkspaceRepositorySelection, type WorkspaceRepositoryBinding, type
 import { admissionKey, approvalFor, approvalStore, readApproval, repositoryStatus, sameApproval } from "./repository-approval"
 import { denied, repositoryGrant, type RepositoryHost } from "./repository-broker-authority"
 import type { RepositoryResult } from "./repository-result"
+import type { RepositorySourceEvidence, RepositorySourceSnapshot } from "./repository-source-snapshot"
+import type { CaptureRequest } from "./repository-source"
 import { brokerState } from "./repository-turn"
 
 export type { RepositoryApproval }
@@ -115,6 +117,23 @@ export async function recoveryContext(host: RecoveryHost, request: RecoveryReque
 export async function readApprovedRepositoryResult(env: Env, request: RecoveryRequest): Promise<RepositoryResult> {
   const { approval } = await verifiedApproval(env, request)
   const result = await env.CONVERSATION.getByName(approval.key).readRepositoryResult(request)
+  if (!result) throw denied()
+  return result
+}
+
+/** Store one verified uncommitted source snapshot for the original claimed turn. */
+export async function captureApprovedRepositorySource(env: Env, request: CaptureRequest): Promise<RepositorySourceSnapshot> {
+  const { approval } = await verifiedApproval(env, request)
+  const result = await env.CONVERSATION.getByName(approval.key).captureRepositorySource(request)
+  if (!result) throw denied()
+  return result
+}
+
+/** Read the original source snapshot and plaintext patch for a trusted host.
+ * This does not sign a check, accept the result or authorize publication. */
+export async function readApprovedRepositorySource(env: Env, request: RecoveryRequest): Promise<RepositorySourceEvidence> {
+  const { approval } = await verifiedApproval(env, request)
+  const result = await env.CONVERSATION.getByName(approval.key).readRepositorySource(request)
   if (!result) throw denied()
   return result
 }

@@ -73,7 +73,7 @@ export async function readWork(storage: Reader, source: Source) {
     digest(binding), digest(source.approval),
   ])
   const identity = { assignment, approvalSHA256, bindingSHA256, criteria: source.approval.criteriaSHA256, base: binding.baseCommit }
-  return { session, turn, identity, status, objectiveRevision: source.approval.objectiveRevision }
+  return { session, turn, binding, identity, status, objectiveRevision: source.approval.objectiveRevision }
 }
 
 export function parsePin(identity: Awaited<ReturnType<typeof readWork>>["identity"], saved: unknown) {
