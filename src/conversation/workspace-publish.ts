@@ -381,10 +381,7 @@ async function resolveDraftRejection(deps: WorkspacePublishDeps, history: Entry[
       error: "GitHub's earlier response could not establish a refusal. Check for the original pull request before starting another publication.",
     }, 409)
   }
-  if (await observeRemote(binding, token) !== revision.commit) return reply({
-    requestID, code: "WORKSPACE_DRAFT_RESOLUTION_BLOCKED",
-    error: "The pushed branch could not be verified at the original commit. Inspect GitHub for changes before resolving this attempt.",
-  }, 409)
+  if (await observeRemote(binding, token) !== revision.commit) return draftResolutionHeadBlocked(requestID)
   const verified = await checkDraftRecovery({
     repository: binding.repository, branch: binding.workingBranch, baseBranch: binding.baseBranch, commit: revision.commit, token,
   }).catch(() => "competing" as const)
@@ -393,8 +390,16 @@ async function resolveDraftRejection(deps: WorkspacePublishDeps, history: Entry[
     error: "The pull request history could not rule out a competing or prior pull request. Check GitHub and reconcile the original request.",
   }, 409)
   if (verified !== "clear") return confirmAndFinish(deps, history, intent, token)
+  if (await observeRemote(binding, token) !== revision.commit) return draftResolutionHeadBlocked(requestID)
   await record(deps.storage, history, { input, binding, stage: "rejection-resolved" })
   return rejectionResolved(requestID)
+}
+
+function draftResolutionHeadBlocked(requestID: string): Response {
+  return reply({
+    requestID, code: "WORKSPACE_DRAFT_RESOLUTION_BLOCKED",
+    error: "The pushed branch could not be verified at the original commit. Inspect GitHub for changes before resolving this attempt.",
+  }, 409)
 }
 
 async function reconcile(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {

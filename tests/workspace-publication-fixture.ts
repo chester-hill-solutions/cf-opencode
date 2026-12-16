@@ -98,7 +98,7 @@ export function fixture() {
     return patch?.[1] && request.method === "PATCH" ? patchEvidence(request, patch[1], options) : undefined
   }
 
-  type LookupOptions = { failDraftLookup?: boolean; disconnectAfterMatch?: boolean }
+  type LookupOptions = { failDraftLookup?: boolean; disconnectAfterMatch?: boolean; moveDuringDraftHistory?: boolean }
 
   function findDraft(url: URL, options: LookupOptions) {
     actions.push("find draft")
@@ -106,7 +106,9 @@ export function fixture() {
     if (options.disconnectAfterMatch && remote.pull) remote.offline = true
     expect(url.searchParams.get("head")).toBe(`${owner}:${binding.workingBranch}`)
     const known = remote.pull ? [remote.pull] : []
-    return Response.json(url.searchParams.get("state") === "all" ? [...known, ...remote.history] : known)
+    if (url.searchParams.get("state") !== "all") return Response.json(known)
+    if (options.moveDuringDraftHistory) remote.head = moved
+    return Response.json([...known, ...remote.history])
   }
 
   function github(options: LookupOptions & { rejectDraft?: 403 | 422; loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {

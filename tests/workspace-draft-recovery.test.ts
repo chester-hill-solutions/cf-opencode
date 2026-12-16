@@ -61,6 +61,20 @@ describe("confirmed draft creation rejection", () => {
     })
   }
 
+  test("retains the rejected attempt if the remote branch moves during the pull history read", async () => {
+    const f = fixture()
+    f.github({ rejectDraft: 403 })
+    await expectCode(await publish(f.deps()), 409, "WORKSPACE_DRAFT_CREATION_REJECTED")
+    f.github({ moveDuringDraftHistory: true })
+
+    const resolved = await publish(f.deps(), { requestID, resolveDraftRejection: true })
+    await expectCode(resolved, 409, "WORKSPACE_DRAFT_RESOLUTION_BLOCKED")
+    expect(f.remote.head).toBe(moved)
+    expect(await (await status(f.deps())).json()).toMatchObject({ pending: { requestID, draftRejection: 403 }, publication: null })
+    expect(f.controlBodies).toHaveLength(1)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+  })
+
   test("a matching draft found during resolution recovers the original receipt", async () => {
     const f = fixture()
     f.github({ rejectDraft: 403 })
