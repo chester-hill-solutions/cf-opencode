@@ -84,6 +84,7 @@ function membership() {
     } }
     if (path === "/api/agent/models") return { json: { models: [] } }
     if (path === "/api/agent/integrations") return { json: { data: [] } }
+    if (path === "/api/agent/connections/github" || path === "/api/agent/connections/github/code") return { json: { revision: "fixture", connection: null } }
     if (path === "/api/usage") return { json: { date: "2026-12-12", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 2 } }
     if (path === "/api/conversations") return { json: { conversations: [] } }
     if (path === "/api/work-run-transfers/results") return { json: { results: [] } }

@@ -159,6 +159,8 @@ async function intercept(context: BrowserContext) {
     "POST /api/auth/sign-in/email": signInOwner,
     "POST /api/auth/sign-out": route => { state.signedIn = false; return route.fulfill({ json: {} }) },
     ["GET " + AGENT_PREFERENCES_PATH]: preferences,
+    "GET /api/agent/connections/github": route => route.fulfill({ json: { revision: "fixture", connection: null } }),
+    "GET /api/agent/connections/github/code": route => route.fulfill({ json: { revision: "fixture", connection: null } }),
     ["PUT " + AGENT_PREFERENCES_PATH]: preferences,
     ...providerFixtures(state),
     "GET /api/work-run-transfers/results": route => route.fulfill({ json: { results: [] } }),

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import type { Page, Route } from "playwright"
 import { githubAppAuthorize } from "../src/github-app"
-import { githubConnectionPath, githubStartPath, type GithubConnection } from "../src/agent-github-contract"
+import { githubCodePath, githubConnectionPath, githubStartPath, type GithubConnection } from "../src/agent-github-contract"
 
 const repository = "https://github.com/test/project"
 const token = "github_pat_" + "notasecret".repeat(7)
@@ -19,8 +19,10 @@ export function githubFixture() {
     current = { revision: crypto.randomUUID(), connection: { login: current.connection ? "second" : "first", resource: "test/project" } }
     return route.fulfill({ json: current })
   }
+  const code = { revision: "initial", connection: null as { login: string; resource: string; verifiedAt: number } | null }
   return {
     ["GET " + githubConnectionPath]: (route: Route) => route.fulfill({ json: current }),
+    ["GET " + githubCodePath]: (route: Route) => route.fulfill({ json: code }),
     ["PUT " + githubConnectionPath]: save,
     ["POST " + githubConnectionPath]: (route: Route) => {
       assert.deepEqual(route.request().postDataJSON(), { expectedRevision: current.revision })
