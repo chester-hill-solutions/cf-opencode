@@ -1,9 +1,11 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { beforeAll, expect, it, vi } from "vitest"
+import type { ConversationQuota } from "../src/conversation/quota"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
+import { quotaRefusal } from "../src/tenancy-quota-contract"
 import { admitTurn, newTurn, turnDigest, TURN_KEY_LIMIT, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
@@ -205,6 +207,83 @@ it.each([false, true])("keeps usage unknown on pruned operator abandonment (veri
     const state = await new ConversationStore(runtime.storage).get()
     expect(state.queue).toEqual([])
     expect(state.budgetReservation).toBeUndefined()
+    expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
+  })
+})
+
+async function stopKeyedTurnForQuota(name: string, verified: boolean, partial: boolean) {
+  return runInDurableObject(env.CONVERSATION.getByName(name), async (instance, runtime) => {
+    const dispatch = await beginKeyedDispatch(runtime, verified, "private-session", Date.now() - 5_000)
+    const store = new ConversationStore(runtime.storage)
+    if (partial) await store.appendEvent({ type: "assistant", turnID: dispatch.id, text: "private partial" })
+    const container = { running: true, async destroy() { this.running = false }, async setInactivityTimeout() {} }
+    Object.defineProperty(Reflect.get(instance, "ctx") as object, "container", { configurable: true, value: container })
+    const quota = Reflect.get(instance, "quota") as ConversationQuota
+    await quota.stopLeaseForQuota(quotaRefusal({ limit: "containers", scope: "tenant", used: 2, max: 1 }))
+    expect(container.running).toBe(false)
+    expect(await store.getTurn(dispatch.id)).toMatchObject({ blocked: { code: "quota_exceeded", state: "stopped" } })
+    return dispatch
+  })
+}
+
+it.each([
+  { verified: false, partial: false },
+  { verified: false, partial: true },
+  { verified: true, partial: true },
+])("replays a quota stop through pruning (verified=$verified, partial=$partial)", async ({ verified, partial }) => {
+  const conversation = "quota-replay-" + verified + "-" + partial
+  const name = defaultConversationKey(conversation)
+  const stub = () => env.CONVERSATION.getByName(name)
+  const { id, reservationID, conversationID, date } = await stopKeyedTurnForQuota(name, verified, partial)
+  const read = (suffix: "" | "/reply") => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(name)}/turns/${id}${suffix}`, {
+    headers: { authorization: "Bearer " + tenantToken },
+  })
+  const expected = {
+    id, state: verified ? "cancelled" : "failed",
+    cancellation: { requested: verified, observedStop: verified, settled: false },
+  }
+  const output = { available: partial, replay: partial ? "retained" : "expired" }
+  const restart = () => expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+  await restart()
+  const detail = await (await read("")).json()
+  expect(await (await read("/reply")).json()).toEqual({ ...output, reply: partial ? "private partial" : "" })
+  const retained = await (await request(conversation, "/replay")).json()
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await fillHistory(store, TURN_RETENTION_COUNT - 1, false)
+    await store.beginTurn(newTurn({ state: "completed", delivery: "queue", digest: "sweep" }))
+    expect(await store.getTurn(id)).toBeUndefined()
+    const receipts = await runtime.storage.list({ prefix: "submissionReceipt:" })
+    expect([...receipts.values()]).toMatchObject([{ id }])
+    expect(JSON.stringify([...receipts])).not.toMatch(/private|reservationID|sessionID|blocked|quota_exceeded/)
+  })
+  await restart()
+  expect((await read("/reply")).status).toBe(404)
+  for (const suffix of ["/replay", ""] as const) {
+    const response = await request(conversation, suffix)
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body).toMatchObject({ replayed: true, duplicate: true, turn: { ...expected, accounting: { state: "unknown" } } })
+    expect(JSON.stringify(body)).not.toMatch(/private|reservationID|sessionID|blocked|quota_exceeded/)
+    if (verified) expect(body).not.toHaveProperty("turn.failureReason")
+    else expect(body).toHaveProperty("turn.failureReason", "quota_stopped")
+    const conflict = await request(conversation, suffix, "changed payload")
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict", turnID: id })
+  }
+  expect(detail).toMatchObject({ turn: { output, blocked: { code: "quota_exceeded", state: "stopped" } } })
+  expect(retained).toMatchObject({ replayed: true, duplicate: true })
+  for (const body of [detail, retained]) {
+    expect(body).toMatchObject({ turn: { ...expected, accounting: { state: "held" } } })
+    if (verified) expect(body).not.toHaveProperty("turn.failureReason")
+    else expect(body).toHaveProperty("turn.failureReason", "quota_stopped")
+  }
+  const ledger = await settings().fetch("https://settings/usage/cutover?" + new URLSearchParams({ conversationID, reservationID }))
+  expect(await ledger.json()).toMatchObject({ rows: [], holds: [{ reservationID, costUSD: 0.1 }] })
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const state = await new ConversationStore(runtime.storage).get()
+    expect(state).toMatchObject({ phase: "idle", budgetReservation: { reservationID, date, dispatched: true }, queue: [] })
+    expect(state.turnID).toBeUndefined()
     expect(state.turns).toHaveLength(TURN_RETENTION_COUNT)
   })
 })

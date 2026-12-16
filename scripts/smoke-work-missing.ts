@@ -5,16 +5,20 @@ import { workTurnPath } from "../src/work-turn-link"
 type Observe = (page: Page, base: string, responses: Map<string, object>) => Promise<string[]>
 type Capture = (page: Page, label: string) => Promise<void>
 
-const lost = "The runtime lost this session."
+const notices = {
+  session_missing: "The runtime lost this session.",
+  quota_stopped: "A quota limit stopped this run.",
+}
+type Cause = keyof typeof notices
 const text = "Recorded part of the earlier task."
 const replyPath = "/turns/current/reply"
 const partialPath = "/turns/partial/reply"
 
-function sessionTurns() {
+function sessionTurns(failureReason: Cause) {
   const startedAt = "2026-11-24T00:00:00Z"
   const current = { id: "current", sessionID: "lost", startedAt, acceptedAt: startedAt, state: "running", queuePosition: null,
     accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false } }
-  const missing = { ...current, state: "failed", failureReason: "session_missing" }
+  const missing = { ...current, state: "failed", failureReason }
   const historical = { ...missing, accounting: { state: "unknown" } }
   const previous = { ...historical, id: "partial", sessionID: "earlier" }
   const next = { ...current, id: "next-b", sessionID: "replacement" }
@@ -32,20 +36,22 @@ function sessionTurns() {
   }
 }
 
-async function expectLost(row: Locator, held: boolean) {
+async function expectFailure(row: Locator, reason: Cause, held: boolean) {
   assert.equal(await row.page().getByText("Invalid Date", { exact: true }).count(), 0)
   const body = await row.innerText()
-  assert(body.includes(lost), body)
+  assert(body.includes(notices[reason]), body)
   assert.equal(body.includes("Usage hold active"), held)
   assert.equal(body.includes("Final usage unavailable."), !held)
-  assert.doesNotMatch(body, /session_missing|stop turn|stop confirmed|lease released|retry|resume work|operator closed|usage settled|no reply was recorded/i)
+  assert.doesNotMatch(body, /session_missing|quota_stopped|stop turn|stop confirmed|lease released|retry|resume work|operator closed|usage settled|no reply was recorded/i)
 }
 
-export async function verifyMissingReply(page: Page, counts: object, observe: Observe, capture: Capture) {
+export async function verifyInterruptedReply(page: Page, counts: object, reason: Cause,
+  { observe, capture }: { observe: Observe; capture: Capture }) {
+  const prefix = reason.replace("_", "-")
   const origin = new URL(page.url()).origin
   const conversation = "tenant:fixture:agent:primary:work-" + crypto.randomUUID()
   const base = "/api/conversations/" + encodeURIComponent(conversation)
-  const { responses, missing, successor } = sessionTurns()
+  const { responses, missing, successor } = sessionTurns(reason)
   const gate = Promise.withResolvers<void>()
   await page.route(origin + base + "/events", async route => {
     await gate.promise
@@ -64,8 +70,8 @@ export async function verifyMissingReply(page: Page, counts: object, observe: Ob
     assert.deepEqual(reads, [replyPath, "/events"])
     responses.set("/turns", missing)
     await unavailable.waitFor()
-    await capture(page, "session-missing")
-    await expectLost(row, true)
+    await capture(page, prefix)
+    await expectFailure(row, reason, true)
     assert(await refresh.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
     assert.equal(await page.getByRole("button", { name: "Stop turn" }).count(), 0)
     await Promise.all([page.waitForResponse(origin + base + replyPath), page.keyboard.press("Enter")])
@@ -75,23 +81,23 @@ export async function verifyMissingReply(page: Page, counts: object, observe: Ob
   }
   await page.reload()
   await unavailable.waitFor()
-  await expectLost(row, true)
+  await expectFailure(row, reason, true)
   responses.set("/turns", successor)
   await page.reload()
   await unavailable.waitFor()
-  await expectLost(row, false)
+  await expectFailure(row, reason, false)
   const turn = (id: string) => page.locator(".work-turn").filter({ has: page.getByText(id, { exact: true }) })
   const previous = turn("partial")
   await previous.locator("summary").press("Enter")
   await previous.getByText(text, { exact: true }).waitFor()
-  await expectLost(previous, false)
+  await expectFailure(previous, reason, false)
   assert.equal(await row.getByText(text).count(), 0)
   const next = turn("next-b")
   assert.equal(await page.getByRole("button", { name: "Stop turn" }).count(), 1)
   assert(await next.getByRole("button", { name: "Stop turn" }).isVisible())
   assert(await next.getByText("Usage hold active").isVisible())
-  assert.doesNotMatch(await next.innerText(), /lost this session|Final usage unavailable|earlier task|No reply/i)
-  await capture(page, "session-missing-successor")
+  assert.doesNotMatch(await next.innerText(), /lost this session|quota limit|Final usage unavailable|earlier task|No reply/i)
+  await capture(page, prefix + "-successor")
   assert.deepEqual(reads, [replyPath, "/events", replyPath, replyPath, replyPath, replyPath, partialPath])
   assert.deepEqual(counts, { dispatch: 0, lookup: 0 })
 }

@@ -22,6 +22,7 @@ const failureLabels: Record<NonNullable<ListedTurn["failureReason"]>, string> = 
   turn_timed_out: "The run timed out.",
   operator_abandoned: "An operator closed this turn.",
   session_missing: "The runtime lost this session.",
+  quota_stopped: "A quota limit stopped this run.",
 }
 
 export function turnNotice({ state, admissionFailure, failureReason, cancellation }: ListedTurn) {

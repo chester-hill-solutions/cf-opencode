@@ -55,8 +55,16 @@ export const workAttentionLabel: Record<WorkAttention, string> = {
 
 type Milestone = Omit<WorkProgress, "turnID">
 
+/** Only the turn's own confirmed stop or its compact receipt carries this evidence. */
+export function quotaStopped(turn: TurnRecord): boolean {
+  if (turn.state !== "failed" && turn.state !== "cancelled") return false
+  if (turn.state === "cancelled" && !(turn.cancellation?.verified && turn.cancellation.observedStop)) return false
+  if (turn.blocked) return turn.blocked.code === "quota_exceeded" && turn.blocked.state === "stopped"
+  return "quotaStopReceipt" in turn && turn.quotaStopReceipt === "quota_stopped"
+}
+
 function cancelledProgress(turn: TurnRecord, stopped: boolean) {
-  if (stopped && turn.failureReason === "session_missing") return "stop_confirmed"
+  if (stopped && (turn.failureReason === "session_missing" || quotaStopped(turn))) return "stop_confirmed"
   if (!turn.cancellation?.settled) return "cancelled"
   if (!stopped) return turn.startedAt === undefined ? "removed_from_queue" : "cancelled"
   return turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned" ? "stop_confirmed" : "stop_settled"

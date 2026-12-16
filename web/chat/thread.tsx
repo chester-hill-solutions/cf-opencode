@@ -66,7 +66,7 @@ function Loading({ text }: { text: string }) {
 }
 
 function uncertainOutput(reason: ListedTurn["failureReason"]) {
-  return reason === "operator_abandoned" || reason === "session_missing"
+  return reason === "operator_abandoned" || reason === "session_missing" || reason === "quota_stopped"
 }
 
 function EmptyReply({ replay, settling, failureReason }: { replay: string; settling: boolean; failureReason: ListedTurn["failureReason"] }) {
@@ -99,7 +99,7 @@ function Reply({ turn, conversation, settling, failureReason }: {
 
 function progressDetail(turn: ListedTurn, { failureReason, notice }: ReturnType<typeof turnNotice>) {
   if (!uncertainOutput(failureReason)) return ""
-  const held = failureReason === "session_missing" && turn.accounting.state === "held"
+  const held = failureReason !== "operator_abandoned" && turn.accounting.state === "held"
   return ". " + notice + (held ? " Usage hold active" : "")
 }
 

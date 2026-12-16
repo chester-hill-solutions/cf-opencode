@@ -6,6 +6,7 @@ import type { SlackAccessRequester } from "./conversation/requests"
 import type { QuotaBlock } from "./tenancy-quota-contract"
 import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
 import { isTerminalTurn, type TurnState } from "./turn-policy"
+import { quotaStopped } from "./work-progress"
 
 export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDigest, TURN_KEY_WINDOW_MS, type TurnState } from "./turn-policy"
 
@@ -17,7 +18,7 @@ export { isTerminalTurn, reconcileLostQueueTurn, TERMINAL_TURN_STATES, turnDiges
  */
 
 export type AdmissionFailure = "session_start_retry_limit" | "queue_entry_lost" | "model_unavailable"
-export type TurnFailureReason = "execution_failed" | "turn_timed_out" | "operator_abandoned" | "session_missing"
+export type TurnFailureReason = "execution_failed" | "turn_timed_out" | "operator_abandoned" | "session_missing" | "quota_stopped"
 
 export interface TurnConfiguration {
   settingsVersion?: number
@@ -229,10 +230,15 @@ function iso(value: number | undefined): string | undefined {
 }
 
 /** Closing a hold is not proof of final usage, including a separate broker charge. */
+function usageUnknown(turn: TurnRecord) {
+  return turn.repositoryUsageUnknown || quotaStopped(turn) ||
+    turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing"
+}
+
 function turnAccounting(turn: TurnRecord, activeReservationID?: string): PublicTurn["accounting"]["state"] {
   const held = Boolean(turn.reservationID && activeReservationID && turn.reservationID === activeReservationID)
   if (held || turn.githubReview?.held) return "held"
-  if (turn.repositoryUsageUnknown || turn.failureReason === "operator_abandoned" || turn.failureReason === "session_missing") return "unknown"
+  if (usageUnknown(turn)) return "unknown"
   return isTerminalTurn(turn.state) ? "settled" : "unknown"
 }
 
@@ -340,7 +346,7 @@ function executionFailure(turn: TurnRecord): Pick<PublicTurn, "failureReason"> {
   const { failureReason } = turn
   if (failureReason === "execution_failed" || failureReason === "turn_timed_out" ||
     failureReason === "operator_abandoned" || failureReason === "session_missing") return { failureReason }
-  return {}
+  return quotaStopped(turn) ? { failureReason: "quota_stopped" } : {}
 }
 
 function confirmedEmptyFailure(turn: TurnRecord, reply: unknown, reason: TurnFailureReason | undefined) {
@@ -352,7 +358,7 @@ export function turnOutput(turn: TurnRecord, reply: unknown) {
   if (reply !== undefined && typeof reply !== "string") return { available: false, replay: "expired" as const }
   if (reply) return { available: true, replay: "retained" as const }
   const reason = executionFailure(turn).failureReason
-  if (reason === "session_missing" || (turn.state === "unknown" && turn.finishedAt !== undefined)) {
+  if (quotaStopped(turn) || reason === "session_missing" || (turn.state === "unknown" && turn.finishedAt !== undefined)) {
     return { available: false, replay: "expired" as const }
   }
   return { available: false, replay: turn.startedAt && !confirmedEmptyFailure(turn, reply, reason) ? "expired" as const : "none" as const }

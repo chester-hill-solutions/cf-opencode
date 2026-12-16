@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Browser, type Page, type Route } from "playwright"
 import { admittedRequest, recentCreator, verifyRecentRequests } from "./smoke-recent-requests"
-import { verifyMissingReply } from "./smoke-work-missing"
+import { verifyInterruptedReply } from "./smoke-work-missing"
 import { TURN_KEY_WINDOW_MS } from "../src/turn-policy"
 import { workSubmissionScope } from "../web/workspace/work-submissions"
 import { workTurnPath } from "../src/work-turn-link"
@@ -755,8 +755,9 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
 })
 try {
-  await scenario("missing session preserves holds and reply ownership", [],
-    (page, fixture) => verifyMissingReply(page, fixture.counts, observeReplies, capture), 320)
+  for (const [reason, name] of [["session_missing", "missing session"], ["quota_stopped", "quota stop"]] as const)
+    await scenario(name + " preserves holds and reply ownership", [],
+      (page, fixture) => verifyInterruptedReply(page, fixture.counts, reason, { observe: observeReplies, capture }), 320)
   await scenario("operator closure preserves uncertain and partial replies", [], abandonedReply, 320)
   await scenario("open reply follows settlement without moving focus", [], settlingReply, 320)
   for (const width of [320, 1280]) await scenario("failed and live replies at " + width, [], failedReplies, width)
