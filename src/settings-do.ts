@@ -47,6 +47,7 @@ import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
 import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
+import { readAlertCheckBody } from "./alert-check-body"
 import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
 import {
   mirrorSettingsQuotaUsage,
@@ -296,12 +297,7 @@ export class Settings extends DurableObject<Env> {
     // Alert evaluation: the cron passes today's counters and spend; the DO
     // remembers the high-water mark so each new value is reported once.
     if (url.pathname === "/alerts/check" && request.method === "POST") {
-      const body = (await request.json()) as {
-        metrics?: Record<string, number>
-        spendUSD?: number
-        budgetUSD?: number
-        leases?: { cap: number; active: number }
-      }
+      const body = await readAlertCheckBody(request)
       const date = new Date().toISOString().slice(0, 10)
       const prefix = `alertMark:${date}:`
       const marks: Record<string, number> = {}

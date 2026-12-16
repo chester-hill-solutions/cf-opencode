@@ -8,7 +8,20 @@ import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, parseSourceRestoreFailure, sourceCheckpointSHA256,
   type CheckpointFailure, type SourceCheckpointError, type SourceCheckpointReceipt, type SourceCheckpointStatus,
   type SourceRestoreFailureCode, type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
+import { quotaRefusalResponse, type QuotaRefusal } from "../tenancy-quota-contract"
 import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
+
+export interface SourceCaptureResult {
+  saved: boolean
+  refusal?: QuotaRefusal
+}
+
+class SourceQuotaRefusedError extends Error {
+  constructor(readonly refusal: QuotaRefusal) {
+    super(refusal.error)
+    this.name = "SourceQuotaRefusedError"
+  }
+}
 
 const noStore = { "cache-control": "no-store" }
 const downloadPath = `${WORKSPACE_SOURCE_CHECKPOINT}/patch`
@@ -103,21 +116,25 @@ export class ConversationSourceCheckpoint {
   constructor(private readonly ports: SourcePorts) {}
 
   capture(control = this.ports.control): Promise<boolean> {
+    return this.captureResult(control).then((result) => result.saved)
+  }
+
+  captureResult(control = this.ports.control): Promise<SourceCaptureResult> {
     const run = this.tail.then(() => this.captureCurrent(control))
-    this.tail = run.catch(() => undefined)
+    this.tail = run.then(() => undefined, () => undefined)
     return run
   }
 
-  private async captureCurrent(control: SourcePorts["control"]): Promise<boolean> {
+  private async captureCurrent(control: SourcePorts["control"]): Promise<SourceCaptureResult> {
     const previous = await this.ports.store.get()
-    if (previous.workspaceRepository?.status !== "bound") return false
+    if (previous.workspaceRepository?.status !== "bound") return { saved: false }
     try {
       const binding = parseWorkspaceRepositoryReceipt(previous.workspaceRepository)
       const bytes = await this.readRuntimePatch(binding, await control())
-      return await this.publish(binding, bytes, matchingSource(previous))
+      return { saved: await this.publish(binding, bytes, matchingSource(previous)) }
     } catch (error) {
       await this.ports.store.patch({ sourceCheckpointFailure: checkpointFailure("source", error) })
-      return false
+      return { saved: false, ...(error instanceof SourceQuotaRefusedError ? { refusal: error.refusal } : {}) }
     }
   }
 
@@ -137,7 +154,7 @@ export class ConversationSourceCheckpoint {
     if (!quota) return undefined
     const reservation = await quota.reserve(key, bytes)
     if (reservation.kind === "skipped") return undefined
-    if (reservation.kind === "refused") throw new Error("quota exceeded: storage")
+    if (reservation.kind === "refused") throw new SourceQuotaRefusedError(reservation.refusal)
     if (reservation.kind === "unavailable") throw new Error("storage quota authority unavailable: " + reservation.reason)
     return reservation.handle
   }
@@ -182,11 +199,22 @@ export class ConversationSourceCheckpoint {
     return true
   }
 
-  async request(request: Request, captureWarm: () => Promise<boolean>): Promise<Response> {
+  private async captureFailure(captureWarm: () => Promise<boolean | SourceCaptureResult>): Promise<Response | undefined> {
+    const outcome: SourceCaptureResult = await captureWarm().then(
+      (value): SourceCaptureResult => typeof value === "boolean" ? { saved: value } : value,
+      (): SourceCaptureResult => ({ saved: false }),
+    )
+    if (outcome.refusal) return quotaRefusalResponse(outcome.refusal)
+    if (!outcome.saved) return sourceCheckpointError("source_checkpoint_unavailable", 409, sourceCheckpointStatus(await this.ports.store.get()))
+    return undefined
+  }
+
+  async request(request: Request, captureWarm: () => Promise<boolean | SourceCaptureResult>): Promise<Response> {
     const url = new URL(request.url)
     if (request.method === "GET" && url.pathname === downloadPath) return this.download(url.searchParams.get("sha256"))
-    if (request.method === "POST" && url.pathname === WORKSPACE_SOURCE_CHECKPOINT && !await captureWarm().catch(() => false)) {
-      return sourceCheckpointError("source_checkpoint_unavailable", 409, sourceCheckpointStatus(await this.ports.store.get()))
+    if (request.method === "POST" && url.pathname === WORKSPACE_SOURCE_CHECKPOINT) {
+      const failure = await this.captureFailure(captureWarm)
+      if (failure) return failure
     }
     if ((request.method !== "GET" && request.method !== "POST") || url.pathname !== WORKSPACE_SOURCE_CHECKPOINT) {
       return new Response(null, { status: 405, headers: { ...noStore, allow: url.pathname === downloadPath ? "GET" : "GET, POST" } })

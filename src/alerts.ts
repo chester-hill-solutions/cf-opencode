@@ -4,12 +4,12 @@
  */
 
 export interface AlertInput {
-  metrics: Record<string, number>
-  spendUSD: number
-  budgetUSD: number
-  leases: { cap: number; active: number }
+  metrics?: Record<string, number>
+  spendUSD?: number
+  budgetUSD?: number
+  leases?: { cap: number; active: number }
   /** Highest counter (or spend) already alerted today, by alert name. */
-  marks: Record<string, number>
+  marks?: Record<string, number>
 }
 
 export interface Alert {
@@ -44,23 +44,40 @@ const COUNTERS: Array<[string, string, Alert["severity"]]> = [
   ["quota.lease.stop_failed", "Quota stop could not be confirmed", "escalation"],
 ]
 
+interface NormalizedAlertInput {
+  metrics: Record<string, number>
+  marks: Record<string, number>
+  spendUSD: number
+  budgetUSD: number
+}
+
+function normalizeAlertInput(input: AlertInput): NormalizedAlertInput {
+  return {
+    metrics: input.metrics ?? {},
+    marks: input.marks ?? {},
+    spendUSD: input.spendUSD ?? 0,
+    budgetUSD: input.budgetUSD ?? 0,
+  }
+}
+
 export function evaluateAlerts(input: AlertInput): Alert[] {
+  const { metrics, marks, spendUSD, budgetUSD } = normalizeAlertInput(input)
   const alerts: Alert[] = []
   for (const [name, label, severity] of COUNTERS) {
-    const value = input.metrics[name] ?? 0
-    if (value > (input.marks[name] ?? 0)) {
+    const value = metrics[name] ?? 0
+    if (value > (marks[name] ?? 0)) {
       alerts.push({ name, message: `${label}: ${value} today`, value, severity })
     }
   }
 
   // Warn once per new high-water mark at 80% of the daily budget.
-  if (input.budgetUSD > 0) {
-    const threshold = input.budgetUSD * 0.8
-    if (input.spendUSD >= threshold && input.spendUSD > (input.marks.budget ?? 0)) {
+  if (budgetUSD > 0) {
+    const threshold = budgetUSD * 0.8
+    if (spendUSD >= threshold && spendUSD > (marks.budget ?? 0)) {
       alerts.push({
         name: "budget",
-        message: `Daily spend $${input.spendUSD.toFixed(4)} of $${input.budgetUSD}`,
-        value: input.spendUSD,
+        message: `Daily spend $${spendUSD.toFixed(4)} of $${budgetUSD}`,
+        value: spendUSD,
         severity: "escalation",
       })
     }

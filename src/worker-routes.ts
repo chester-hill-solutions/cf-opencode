@@ -52,7 +52,7 @@ export function alertsRoute(
   request: Request,
 ): Promise<Response> | undefined {
   if (parts[1] !== "alerts") return undefined
-  if (request.method === "GET") return settings("/alerts")
+  if (request.method === "GET") return settings(`/alerts${url.search}`)
   if (request.method === "DELETE") return settings(`/alerts${url.search}`, undefined, "DELETE")
   return undefined
 }

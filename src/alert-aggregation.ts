@@ -37,6 +37,8 @@ export interface AlertAggregationDeps {
   settings?: (agent: AgentRef) => SettingsHandle
   /** Agent reads in flight at once; defaults to {@link ALERT_SOURCE_CONCURRENCY}. */
   concurrency?: number
+  /** UTC day to read from each Settings DO; omitted means the DO's today. */
+  date?: string
 }
 
 /** One Settings DO that could not be read; its values are absent, never zero. */
@@ -125,10 +127,14 @@ async function settingsJson<T>(handle: SettingsHandle, path: string): Promise<T>
   return await response.json() as T
 }
 
+function metricsPath(date: string | undefined): string {
+  return date === undefined ? "/metrics" : `/metrics?date=${encodeURIComponent(date)}`
+}
+
 /** One DO's alert inputs; any unreadable field fails the whole source. */
-async function readSource(handle: SettingsHandle): Promise<SourceValues> {
+async function readSource(handle: SettingsHandle, date?: string): Promise<SourceValues> {
   const [metrics, usage, settings] = await Promise.all([
-    settingsJson<{ metrics?: unknown }>(handle, "/metrics"),
+    settingsJson<{ metrics?: unknown }>(handle, metricsPath(date)),
     settingsJson<{ costUSD?: unknown }>(handle, "/usage/today"),
     settingsJson<{ dailyBudgetUSD?: unknown }>(handle, "/get"),
   ])
@@ -165,7 +171,7 @@ async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): P
   const reads = await mapLimited<AgentRef, AgentRead>(agents, concurrency, async (agent) => {
     const settings = agentSettingsName(agent)
     try {
-      return { agent, settings, values: await readSource(settingsFor(agent)) }
+      return { agent, settings, values: await readSource(settingsFor(agent), deps.date) }
     } catch (error) {
       return { agent, settings, error: errorText(error) }
     }
@@ -209,7 +215,7 @@ export async function metricsApiRoute(env: AlertSourceEnv, url: URL): Promise<Re
   if (!env.TENANCY) return settingsDo(env, `/metrics${url.search}`)
   const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
   try {
-    const sources = await collectAlertSources(env)
+    const sources = await collectAlertSources(env, { date })
     return Response.json({ date, metrics: sources.metrics, sources: sources.sources.length,
       rejectedAgents: sources.rejectedAgents, failures: sources.failures })
   } catch (error) {
