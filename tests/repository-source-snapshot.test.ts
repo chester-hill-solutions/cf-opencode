@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { captureWorkspaceSource } from "../workspace-source-checkpoint"
 import { patchGit } from "../workspace-patch"
-import { parseWorkspacePatch } from "../src/workspace-patch"
+import { parseWorkspacePatch, workspacePatchHeader } from "../src/workspace-patch"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { sourceCheckpointSHA256 } from "../src/workspace-source-checkpoint"
 import {
@@ -80,6 +80,10 @@ it("captures the exact uncommitted source, reproduces its verified tree on a cle
   expect(await repositorySourceWorkspaceDigest({ ...snapshot, tree: "0".repeat(40) })).not.toBe(snapshot.workspace)
   const stale = { ...input, binding: { ...workspaceRepository, baseCommit: "f".repeat(40) } }
   await expect(describeRepositorySource(stale, bytes, patchSHA)).rejects.toThrow()
-  await expect(describeRepositorySource(input, bytes.subarray(0, bytes.byteLength - 1), patchSHA)).rejects.toThrow()
+  const truncated = bytes.slice(0, -1)
+  await expect(describeRepositorySource(input, truncated, await sourceCheckpointSHA256(truncated))).rejects.toThrow()
+  const legacy = new Uint8Array(await new Blob([workspacePatchHeader(repository, revision), diff]).arrayBuffer())
+  expect(parseWorkspacePatch(legacy, repository).revision).toEqual(revision)
+  await expect(describeRepositorySource(input, legacy, await sourceCheckpointSHA256(legacy))).rejects.toThrow()
   await expect(describeRepositorySource(input, bytes, "0".repeat(64))).rejects.toThrow()
 })

@@ -33,7 +33,7 @@ export function repositorySourceWorkspaceDigest(input: SourceFacts) {
 export async function describeRepositorySource(
   { binding, ...identity }: RepositorySourceBinding, bytes: Uint8Array<ArrayBuffer>, expectedSHA256: string,
 ) {
-  const { revision } = parseWorkspacePatch(bytes, binding.repository)
+  const { revision } = parseWorkspacePatch(bytes, binding.repository, { requireDiffBytes: true })
   const patch = await sourceCheckpointSHA256(bytes)
   if (revision.base !== binding.baseCommit || patch !== expectedSHA256) throw new Error("Repository source changed")
   const facts = {
