@@ -37,7 +37,6 @@ function ports(overrides: Partial<Parameters<typeof handleAgentTool>[2]> = {}) {
     controlToken: TOKEN,
     binding: async () => binding,
     token: async () => "synthetic-github-token",
-    publish: async (_request: Request) => Response.json({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } }),
     notify: async () => true,
     useWarm: async <T>(task: () => Promise<T>) => task(),
     control: () => ({ fetch: async () => Response.json({ committed: true, commit: "deadbeef" }) }),
@@ -93,10 +92,20 @@ describe("agent tool authentication", () => {
     expect((await handleAgentTool(get, "/agent/triage", ports())).status).toBe(405)
   })
 
-  test("forwards a publish request to the workspace publisher", async () => {
-    const response = await handleAgentTool(request({ requestID: "4e9e3d2a-1b0a-4a5b-8c9d-2f3e4d5c6b7a" }), "/agent/publish", ports())
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } })
+  test("retires agent publication even when the old client provides an exact revision", async () => {
+    const original = globalThis.fetch
+    let effects = 0
+    globalThis.fetch = (async () => { effects++; throw new Error("Unexpected external call") }) as typeof fetch
+    try {
+      const response = await handleAgentTool(request({
+        requestID: "4e9e3d2a-1b0a-4a5b-8c9d-2f3e4d5c6b7a",
+        revision: { bindingID: binding.bindingID, base: SHA, commit: "1".repeat(40), tree: "2".repeat(40), remoteHead: null },
+        body: "x".repeat(4_001),
+      }), "/agent/publish", ports())
+      expect(response.status).toBe(409)
+      expect(await response.json()).toMatchObject({ code: "WORKSPACE_PUBLICATION_REVIEW_REQUIRED", error: expect.stringContaining("Review in Work") })
+      expect(effects).toBe(0)
+    } finally { globalThis.fetch = original }
   })
 })
 
@@ -134,29 +143,19 @@ describe("triage publishing", () => {
     expect(posted).not.toContain("<!-- issue-triage:v1 -->")
   })
 
-  test("forwards a commit to the warm control port and marks agent publish", async () => {
+  test("forwards a commit to the warm control port and returns the exact local revision", async () => {
     const commits: string[] = []
-    let publishHeader: string | null = null
     const commit = await handleAgentTool(request({ message: "Fix the write", paths: ["app/a.ts"] }), "/agent/commit", ports({
       control: () => ({
         fetch: async (_input: string, init?: RequestInit) => {
           commits.push(String(init?.body))
-          return Response.json({ committed: true, commit: "0123456789abcdef" })
+          return Response.json({ committed: true, commit: SHA, tree: "2".repeat(40) })
         },
       }),
     }))
     expect(commit.status).toBe(200)
-    expect(await commit.json()).toMatchObject({ committed: true })
+    expect(await commit.json()).toEqual({ committed: true, commit: SHA, tree: "2".repeat(40) })
     expect(commits[0]).toContain("app/a.ts")
-
-    const published = await handleAgentTool(request({ requestID: "4e9e3d2a-1b0a-4a5b-8c9d-2f3e4d5c6b7a" }), "/agent/publish", ports({
-      publish: async (input: Request) => {
-        publishHeader = input.headers.get("x-aboiteau-agent-publish")
-        return Response.json({ publication: { pullRequest: { url: "https://github.com/acme/widget/pull/9", number: 9 } } })
-      },
-    }))
-    expect(published.status).toBe(200)
-    expect(publishHeader).toBe("1")
   })
 
   test("delivers an explicit code-chat message and refuses an empty one", async () => {

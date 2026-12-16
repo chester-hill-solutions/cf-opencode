@@ -33,7 +33,7 @@ const mutations = [
   ["src/conversation/job-descriptors.ts", 'fn: "turnObserve"', 'fn: "later"', "job:turn:observe/later"],
   ["src/conversation/workspace-file-tools.ts", 'head: "workspace_head"', 'new: "workspace_new", head: "workspace_head"', "tool:workspace_new"],
   ["src/conversation/native-check-tools.ts", 'prefix + "_start"', 'prefix + "_restart"', "tool:native_writer_restart"],
-  ["runtime/opencode/agent-capabilities/server.ts", 'name: "publish_workspace"', 'name: "preview_workspace"', "tool:preview_workspace"],
+  ["runtime/opencode/agent-capabilities/server.ts", 'name: "commit_workspace"', 'name: "preview_workspace"', "tool:preview_workspace"],
   ["src/workspace-features.ts", "pinnedStarts: env.", "newCapability: true, pinnedStarts: env.", "rollout:newCapability"],
   ["README.md", "GET /api/agent/models", "GET /api/agent/models\nGET /api/agent/new", "GET:/api/agent/new"],
 ] as const

@@ -12,6 +12,7 @@ export type StaleEffect = "possible" | "branch_verified" | "pull_request_verifie
 export type TerminalResult =
   | { stage: "completed"; receipt: PublicationReceipt; evidence?: ReviewEvidenceSummary }
   | { stage: "stale"; effect?: StaleEffect }
+  | { stage: "rejection-resolved" }
 
 type Outcome = TerminalResult & {
   schemaVersion: 1
@@ -47,6 +48,7 @@ const identity = ["schemaVersion", "requestID", "bindingDigest", "requestDigest"
 const isHash = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)
 
 function validResult(value: Outcome) {
+  if (value.stage === "rejection-resolved") return onlyKeys(value, [...identity, "stage"])
   if (value.stage === "stale") {
     return onlyKeys(value, [...identity, "stage", "effect"]) &&
       [undefined, "possible", "branch_verified", "pull_request_verified"].includes(value.effect)

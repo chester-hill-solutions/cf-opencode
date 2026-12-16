@@ -75,14 +75,12 @@ Report each issue number, the branch, the tests run, and anything you had to lea
 If no issue qualifies, reply "no eligible issue" and change nothing.
 ```
 
-### Draft PRs from the rule (landed)
+### Draft PR review handoff
 
 `commit_workspace` commits only the paths the agent lists, with a bounded
-message, as the agent user. `publish_workspace` then pushes the branch and opens
-a draft pull request, using the container's control token instead of the master
-token. The agent's publish marks itself so the operator idle guard does not
-refuse it; the branch, bound checkout and receipt checks still apply. It does
-not merge, deploy, close an issue, or comment outside the triage marker.
+message, as the agent user. The agent hands the exact local commit and tree to
+the reviewer. When the turn ends, the authorized reviewer verifies that
+revision in Work Review and can publish it as a draft pull request.
 
 ## Acceptance
 
