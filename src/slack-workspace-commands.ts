@@ -3,7 +3,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
-import { parseWorkspaceRevision } from "./workspace-revision"
+import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./workspace-revision"
 import type { SlackWorkspaceReview } from "./workspace-review"
 
 /** Callbacks delegate to the same guarded services as the authenticated HTTP API. */
@@ -13,14 +13,17 @@ export interface SlackWorkspaceCommandServices {
   repository(request: Request): Promise<Response>
   publish?(input: PublicationRequest): Promise<Response>
   publishStatus?(): Promise<Response>
-  publishReviewed?(requestID: string): Promise<Response>
+  publishReviewed?(requestID: string, scope: SlackPublicationScope): Promise<Response>
+  prepareReviewed?(requestID: string, scope: SlackPublicationScope, expected: { bindingID: string; base: string; commit: string; tree: string }): Promise<Response>
+  publicationScope?(): SlackPublicationScope
   publishRequestID?(): Promise<string>
   review?(): Promise<SlackWorkspaceReview>
   check(argv: string[], target?: WorkspaceCheckRequest["target"]): Promise<string>
   checks(): Promise<string>
 }
+export interface SlackPublicationScope { actor: string; team: string; channel: string; thread: string }
 
-const PUBLISH_USAGE = "Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+const PUBLISH_USAGE = "Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Use `!publish` to preview and `!publish confirm <id>` to publish that exact revision. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
 const REPO_USAGE = "To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
 const CARRY_WORK = "You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`."
 
@@ -84,10 +87,8 @@ async function checkControl(name: string, rawArgs: string, services: SlackWorksp
   return services.check(argv, baseOption ? "bound_base" : undefined)
 }
 
-function shortCommit(value: string): string { return mrkdwnEscape(value.slice(0, 7)) }
-
-function reviewCheckLine(checks: SlackWorkspaceReview["review"]["checks"], commit: string): string {
-  const matched = checks.filter(check => check.commit === commit)
+function reviewCheckLine(checks: SlackWorkspaceReview["review"]["checks"], commit: string, tree: string): string {
+  const matched = checks.filter(check => check.commit === commit && check.tree === tree)
   if (!matched.length) return "Checks: none recorded for this commit (unverified)."
   const described = matched.map(check => `${mrkdwnEscape(check.argv.join(" "))}: ${mrkdwnEscape(check.result?.outcome ?? check.status)}`)
   return `Checks for this commit: ${described.join("; ")}.`
@@ -100,57 +101,78 @@ function alreadyPublishedLine(review: SlackWorkspaceReview, commit: string): str
   return url ? `This reviewed revision was already published: <${mrkdwnEscape(url)}|draft pull request>.` : "This reviewed revision was already published. Use `!publish status` for details."
 }
 
-/** Show the server-resolved reviewed revision, its checks and verification gaps (R2-9.8a). */
+type ReviewedRevision = Omit<WorkspaceRevisionSelection, "remoteHead">
+const PUBLISH_UNAVAILABLE = "Publishing is unavailable here. No push or pull request was attempted."
+const PUBLISH_UNCONFIRMED = "Publication could not be confirmed. Use `!publish status` to check for a pending request."
+
 async function publishPreview(services: SlackWorkspaceCommandServices): Promise<string> {
-  if (!services.review) return "Publishing is unavailable here. No push or pull request was attempted."
-  let review: SlackWorkspaceReview
-  try { review = await services.review() } catch { return "The reviewed revision could not be read. No push or pull request was attempted." }
-  const pending = review.publication?.pending
-  if (pending) return `Publication ${pending.requestID} is pending. Use \`!publish retry ${pending.requestID}\` to resume it.`
-  const { repository, head, checks, coverage } = review.review
-  if (!repository) return "No repository is bound in this thread, so there is no reviewed revision to publish. Register one with `!repo`, or use the explicit form. " + PUBLISH_USAGE
-  if (!head) return "The reviewed checkout head could not be verified yet, so there is nothing to publish. Continue work in Work, then try `!publish` again. " + PUBLISH_USAGE
-  const published = alreadyPublishedLine(review, head.commit)
+  if (!services.review) return PUBLISH_UNAVAILABLE
+  let summary: SlackWorkspaceReview
+  try { summary = await services.review() }
+  catch { return "The reviewed revision could not be read. No push or pull request was attempted." }
+  const pending = summary.publication?.pending
+  if (pending) return "Publication " + pending.requestID + " is pending. Use `!publish retry " + pending.requestID + "` to resume it."
+  const { repository, head, checks, coverage } = summary.review
+  if (!repository) return "No repository is bound in this thread, so there is no reviewed revision to publish. " + PUBLISH_USAGE
+  if (!repository.baseCommit || !head) return "The reviewed checkout head could not be verified yet. Open Review in Work and try `!publish` again."
+  const published = alreadyPublishedLine(summary, head.commit)
   if (published) return published
-  const gaps = Object.entries(coverage).map(([name, value]) => `${name}: ${value}`).join("; ")
-  const lines = [
-    "Reviewed revision in this thread:",
-    `Repository: ${mrkdwnEscape(repository.repository)}`,
-    `Base branch \`${mrkdwnEscape(repository.baseBranch)}\` at \`${repository.baseCommit ? shortCommit(repository.baseCommit) : "pending"}\`; candidate \`${shortCommit(head.commit)}\` (tree \`${shortCommit(head.tree)}\`, working branch \`${mrkdwnEscape(repository.workingBranch)}\`).`,
-    reviewCheckLine(checks, head.commit),
-    `Verification gaps: ${gaps}.`,
-  ]
-  lines.push(head.commit === repository.baseCommit
-    ? "Candidate equals the base commit; there is nothing to publish."
-    : "Reply `!publish now` to publish this exact reviewed revision as a draft pull request. The selection and remote head are resolved and fenced again at publish time; a moved head or remote is reported stale.")
-  return lines.join("\n")
+  const expected = { bindingID: repository.bindingID, base: repository.baseCommit, commit: head.commit, tree: head.tree }
+  const gaps = Object.entries(coverage).map(([name, value]) => name + ": " + value).join("; ")
+  return [
+    "Reviewed revision in this thread",
+    "Repository: " + mrkdwnEscape(repository.repository),
+    "Base branch `" + mrkdwnEscape(repository.baseBranch) + "`; working branch `" + mrkdwnEscape(repository.workingBranch) + "`.",
+    `Candidate commit \`${head.commit}\` with tree \`${head.tree}\`.`,
+    reviewCheckLine(checks, head.commit, head.tree),
+    "Verification gaps: " + gaps + ".",
+    expected.commit === expected.base ? "Candidate equals the base commit; there is nothing to publish." : await confirmationInstructions(services, expected),
+  ].join("\n")
 }
 
-/** Publish the server-resolved reviewed selection; the publish operation re-fences it. */
-async function publishNow(services: SlackWorkspaceCommandServices): Promise<string> {
-  if (!services.publishReviewed || !services.publishRequestID) return "Publishing is unavailable here. No push or pull request was attempted."
-  let response: Response
-  try { response = await services.publishReviewed(await services.publishRequestID()) }
-  catch { return "Publication could not be confirmed. Use `!publish status` to check for a pending request." }
-  return describePublication(response)
+function matchesPreview(frozen: WorkspaceRevisionSelection, shown: ReviewedRevision): boolean {
+  return frozen.bindingID === shown.bindingID && frozen.base === shown.base && frozen.commit === shown.commit && frozen.tree === shown.tree
 }
 
-/** Preview or publish the reviewed revision, push an explicit one, or resume a frozen publication. */
+async function confirmationInstructions(services: SlackWorkspaceCommandServices, expected: ReviewedRevision): Promise<string> {
+  const { prepareReviewed, publishRequestID, publicationScope } = services
+  if (!prepareReviewed || !publishRequestID || !publicationScope) return PUBLISH_UNAVAILABLE
+  try {
+    const response = await prepareReviewed(await publishRequestID(), publicationScope(), expected)
+    const value = await response.json() as { error?: unknown; code?: unknown; requestID?: unknown; confirmationID?: unknown; revision?: unknown }
+    if (!response.ok) return publicationRefusal(value)
+    const selection = parseWorkspaceRevision(value.revision)
+    if (typeof value.confirmationID !== "string" || !WORKSPACE_UUID.test(value.confirmationID) || !matchesPreview(selection, expected)) {
+      return "The reviewed revision changed while preparing confirmation. Refresh Review before publishing."
+    }
+    return [
+      "Binding `" + selection.bindingID + "`, base `" + selection.base + "`, remote `" + (selection.remoteHead ?? "none") + "`.",
+      "Reply `!publish confirm " + value.confirmationID + "` within 10 minutes to publish this exact reviewed revision.",
+    ].join("\n")
+  } catch { return "The revision could not be frozen for confirmation. No push or pull request was attempted." }
+}
+
+async function confirmPreview(args: string, services: SlackWorkspaceCommandServices): Promise<string> {
+  const id = /^confirm\s+(\S+)$/.exec(args)?.[1]
+  const { publishReviewed, publicationScope } = services
+  if (!id || !WORKSPACE_UUID.test(id) || !publishReviewed || !publicationScope) return PUBLISH_USAGE
+  try { return await describePublication(await publishReviewed(id, publicationScope())) }
+  catch { return PUBLISH_UNCONFIRMED }
+}
+
 async function publishControl(rawArgs: string, services: SlackWorkspaceCommandServices): Promise<string> {
-  if (!services.publish || !services.publishRequestID) return "Publishing is unavailable here. No push or pull request was attempted."
+  if (!services.publish || !services.publishRequestID) return PUBLISH_UNAVAILABLE
   const args = decodeSlackCommandEntities(rawArgs).trim()
   if (args === "status") return publishStatus(services)
   if (args === "") return publishPreview(services)
-  if (args === "now") return publishNow(services)
-  let response: Response
+  if (args === "now") return "Bare `now` is preview-only. Use `!publish` to review the exact candidate, then confirm its ID."
+  if (/^confirm(?:\s|$)/.test(args)) return confirmPreview(args, services)
   try {
     const selected = parseSlackPublication(args)
     if (!selected) return PUBLISH_USAGE
-    response = await services.publish({ requestID: selected.requestID ?? await services.publishRequestID(), ...selected })
-  } catch {
-    return "Publication could not be confirmed. Use `!publish status` to check for a pending request."
-  }
-  return describePublication(response)
+    const publication = await services.publish({ requestID: selected.requestID ?? await services.publishRequestID(), ...selected })
+    return await describePublication(publication)
+  } catch { return PUBLISH_UNCONFIRMED }
 }
 
 function parseSlackPublication(args: string): Omit<PublicationRequest, "requestID"> & { requestID?: string } | undefined {
