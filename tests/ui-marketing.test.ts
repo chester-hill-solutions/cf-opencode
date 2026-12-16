@@ -17,6 +17,13 @@ test("the static homepage offers setup, self-hosting and a scoped harness withou
   for (const [, fragment] of main.matchAll(/href="#([^"]+)"/g)) expect(main).toContain(`id="${fragment}"`)
 })
 
+test("the static homepage distinguishes GitHub metadata from an agent's code and publish access", () => {
+  const controls = home.match(/<dt>Keep publication separate<\/dt>\s*<dd>([^<]+)<\/dd>/)?.[1] ?? ""
+  expect(controls).toContain("Connecting GitHub for metadata in Settings doesn’t grant code access.")
+  expect(controls).toContain("separate code and publish connection for that agent")
+  expect(controls).toContain("You can review a patch without publishing it.")
+})
+
 test("homepage sharing and canonical links point to the configured deployment", () => {
   const configured = read("wrangler.jsonc").match(/"APP_ORIGIN"\s*:\s*"([^"]+)"/)
   if (!configured?.[1]) throw new Error("Missing APP_ORIGIN")
