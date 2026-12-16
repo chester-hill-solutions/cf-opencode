@@ -50,6 +50,14 @@ incurred a charge.
 trusted owner, agent and objective ID. Settings identifies the original
 conversation. Neither lookup needs a branch credential or the old session.
 
+For the private result, the trusted host calls
+[`readApprovedRepositoryResult`](../../src/provider-channel/repository-admission.ts)
+with the verified identity and objective. The original Conversation checks
+its own identity against the claimed approval before reading storage. It
+rechecks the owner and approval after reading the usage ledger. This internal
+call does not authenticate a browser session or produce a signed result.
+The rehearsal still supplies the original evidence.
+
 - [Work status](../../test/repository-cold-recovery.test.ts) returns a
   turn ID and state. A `running` record can outlive the process. A
   `closed` turn can have failed. When Work is `unresolved`, reconcile

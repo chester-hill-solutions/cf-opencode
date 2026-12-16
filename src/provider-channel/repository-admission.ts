@@ -1,3 +1,4 @@
+import type { Env } from "../env"
 import { approvalSchema, type RepositoryApproval } from "../objective-repository"
 import { parseConversationKey, type AgentRef } from "../tenancy"
 import { ownerIdentity } from "../workspace-owner-identity"
@@ -6,6 +7,7 @@ import { newTurn } from "../turns"
 import { sameWorkspaceRepositorySelection, type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { admissionKey, approvalFor, approvalStore, readApproval, repositoryStatus, sameApproval } from "./repository-approval"
 import { denied, repositoryGrant, type RepositoryHost } from "./repository-broker-authority"
+import type { RepositoryResult } from "./repository-result"
 import { brokerState } from "./repository-turn"
 
 export type { RepositoryApproval }
@@ -87,20 +89,34 @@ function inScope(approval: RepositoryApproval, agent: AgentRef, objectiveID: str
 
 export type RecoveryRequest = { agent: AgentRef; userID: string; objectiveID: string }
 
-export async function recoveryContext(host: RecoveryHost, { agent, userID, objectiveID }: RecoveryRequest) {
-  const owner = await ownerIdentity(host.env, agent)
+async function verifiedApproval(env: Env, { agent, userID, objectiveID }: RecoveryRequest) {
+  const owner = await ownerIdentity(env, agent)
   if (!owner || owner.userID !== userID) throw denied()
-  const { repository, record } = await readApproval(host, agent, userID, objectiveID)
+  const { repository, record } = await readApproval({ env }, agent, userID, objectiveID)
   if (!repository?.claimed || repository.approval.ownerHash !== owner.hash) throw denied()
   if (!inScope(repository.approval, agent, objectiveID)) throw denied()
-  const storage = host.storageFor(repository.approval.key)
+  return { approval: repository.approval, record, owner }
+}
+
+export async function recoveryContext(host: RecoveryHost, request: RecoveryRequest) {
+  const { approval, record, owner } = await verifiedApproval(host.env, request)
+  const storage = host.storageFor(approval.key)
   const confirm = async () => {
-    const latest = await readApproval(host, agent, userID, objectiveID)
-    if (!latest.repository?.claimed || !sameApproval(latest.repository.approval, repository.approval)) throw denied()
-    if ((await ownerIdentity(host.env, agent))?.hash !== owner.hash) throw denied()
+    const latest = await readApproval(host, request.agent, request.userID, request.objectiveID)
+    if (!latest.repository?.claimed || !sameApproval(latest.repository.approval, approval)) throw denied()
+    if ((await ownerIdentity(host.env, request.agent))?.hash !== owner.hash) throw denied()
     return latest.record.current.revision
   }
-  return { approval: repository.approval, record, storage, confirm }
+  return { approval, record, storage, confirm }
+}
+
+/** Resolve only the verified approval key. The internal conversation RPC
+ * rechecks all owner, approval and scope authority before reading receipts. */
+export async function readApprovedRepositoryResult(env: Env, request: RecoveryRequest): Promise<RepositoryResult> {
+  const { approval } = await verifiedApproval(env, request)
+  const result = await env.CONVERSATION.getByName(approval.key).readRepositoryResult(request)
+  if (!result) throw denied()
+  return result
 }
 
 /** Read-only recovery via the original owner and goal. A receipt grants
