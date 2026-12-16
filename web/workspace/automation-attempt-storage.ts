@@ -43,7 +43,8 @@ export function writeStoredAutomationAttempt(recoveryScope: string, attempt: Sto
     if (sessionStorage.key(index)?.startsWith(prefix)) saved++
   }
   if (saved >= maximum) throw new Error("This tab has too many saved automation requests.")
-  sessionStorage.setItem(key(recoveryScope, attempt.conversation), JSON.stringify(attempt))
+  try { sessionStorage.setItem(key(recoveryScope, attempt.conversation), JSON.stringify(attempt)) }
+  catch { throw new Error("This tab could not save run recovery. The run was not started.") }
 }
 
 export function clearStoredAutomationAttempt(recoveryScope: string, conversation: string, requestID: string) {

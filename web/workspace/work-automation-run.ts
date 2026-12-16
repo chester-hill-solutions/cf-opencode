@@ -17,7 +17,7 @@ interface RecoveryActions {
   reportNotice(message: string): void
 }
 
-const unavailable = "This tab could not read saved run recovery. A run can start after recovery is available."
+const unavailable = "This tab could not read saved run recovery. Reload Work before starting a run."
 
 function savedAttempt({ recoveryScope, conversation }: RecoverySource) {
   try {
@@ -77,7 +77,11 @@ export function useAutomationRunRecovery(source: RecoverySource, status: Automat
       clear(recoveryScope, current)
       return
     }
-    if (stillMatches(current, status)) setRetryID(current.requestID)
+    if (!stillMatches(current, status)) {
+      actions.reportNotice("Work could not confirm the previous run for this schedule.")
+      return
+    }
+    setRetryID(current.requestID)
     actions.reportNotice("Work could not confirm the previous run. Retrying can start the saved work if the original request never arrived.")
   })
 

@@ -215,7 +215,7 @@ async function storageUnavailable(page: Page, data: Fixture) {
     }
   })
   await button(page, "Run now").click()
-  await page.getByText("Storage is unavailable", { exact: true }).waitFor()
+  await page.getByText("This tab could not save run recovery. The run was not started.", { exact: true }).waitFor()
   assert.equal(data.admissions.length, 0)
 }
 
