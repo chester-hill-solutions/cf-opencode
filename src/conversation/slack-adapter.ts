@@ -13,7 +13,7 @@ import type { SlackAccessRequester, SlackEventRequest } from "./requests"
 import type { TurnObservation } from "../turn-observation"
 import { admissionFailureGuidance, conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
-import type { ConversationAdmissions } from "./admissions"
+import { isBusyPhase, ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
 import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationControlPlane, SlackFormRequest } from "./control-plane"
 import type { ConversationRuntimeUpgrades } from "./runtime-upgrades"
@@ -29,7 +29,6 @@ import { parseModelRef, type Env } from "../env"
 import { checkSlackImageModel, downloadSlackImage, formatSlackImageModelSuggestions, type ImageModelCheck, type SlackImageAttachment } from "../slack-images"
 import { parseSlackCommand } from "../slack-command-format"
 import { handleSlackCommand } from "../slack-commands"
-import { isBusyPhase } from "./admissions"
 import { personalMemoryUser, renderMemoryContext, scopedMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
@@ -60,7 +59,8 @@ export interface ConversationSlackAdapterOptions {
   store: ConversationStore
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   admissions: Pick<ConversationAdmissions,
-    "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active">
+    "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active" |
+    "generation" | "startStreamIfCurrent">
   budget: { acquire(): Promise<Exclude<BudgetReservationResult, { kind: "quota_refused" | "quota_unavailable" }>> } & {
     markDispatched(reservation: BudgetReservation, baseline: string | undefined, turn: TurnRecord): Promise<boolean>
   }
@@ -94,7 +94,7 @@ export interface ConversationSlackAdapterOptions {
   /** Team and user memory; absent when the harness has no memory store wired. */
   memory?: MemoryServices
   usageToday(): Promise<{ date: string; costUSD: number; reservedUSD: number; input: number; output: number; historicalUsageUnreconciled?: boolean; unknownReconciliationCount?: number }>
-  deliver(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
+  deliver(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
   waitUntil(promise: Promise<unknown>): void
   conversationKey(): string
   env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID" | "WORKSPACE_STATUS_ORIGIN" | "WORKSPACE_STATUS_PROVIDERS">
@@ -289,6 +289,7 @@ export class ConversationSlackAdapter {
       return Response.json({ ok: true, queued: accepted, queueResult: this.safeQueueResult(queued) })
     }
 
+    const generation = this.options.admissions.generation
     if (hasImage) {
       try {
         sessionID = await this.options.sessions.ensure(text, "slack", target)
@@ -369,32 +370,53 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prepared.immediate, "accepted", metadata)))) {
+    const turn = await slackTurn(prepared.immediate, "accepted", metadata)
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, turn))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
       return this.refuseSlackTurn(target, input.eventID, "⚠️ Could not persist dispatch state. No prompt was sent; please retry shortly.")
     }
+    const owner = { sessionID, generation, turnID: turn.id, reservationID: reservation.reservation.reservationID, reservationDate: reservation.reservation.date }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prepared.immediate, id: dispatchPromptID(reservation.reservation.reservationID),
+        sessionID, text: prepared.immediate, id: dispatchPromptID(owner.reservationID),
         delivery: "queue",
-        metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
+        metadata: this.options.startup?.(sessionID, owner.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
       }))
     } catch (error) {
       imageAttachment = undefined
-      await this.options.admissions.recordAccepted(baseline, "ambiguous")
-      if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
-      await this.options.deliver({ type: "error", message: `prompt dispatch outcome is unknown; reservation retained: ${this.errorMessage(error)}` }).catch(() => {})
+      if (await this.recordSlackDispatch(owner, baseline, input.eventID, "ambiguous")) await this.ambiguousNotice(owner, error)
       return Response.json({ ok: true, unconfirmed: true })
     }
     imageAttachment = undefined
-    await this.options.admissions.recordAccepted(baseline, "acknowledged")
-    if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
-    const settings = await this.options.settings().catch(() => undefined)
-    if (settings?.streaming) this.options.waitUntil(this.options.turnExecution.startStream(sessionID))
+    if (await this.recordSlackDispatch(owner, baseline, input.eventID, "acknowledged")) {
+      await this.startSlackStream(owner, sessionID)
+    }
     return Response.json({ ok: true, sessionID })
+  }
+
+  private async startSlackStream(owner: AcceptedDispatch, sessionID: string) {
+    const settings = await this.options.settings().catch(() => undefined)
+    if (settings?.streaming) await this.options.admissions.startStreamIfCurrent(owner, () => this.options.waitUntil(this.options.turnExecution.startStream(sessionID)))
+  }
+
+  private async recordSlackDispatch(
+    owner: AcceptedDispatch, baseline: string | undefined, eventID: string | undefined, outcome: "ambiguous" | "acknowledged",
+  ) {
+    const recorded = await this.options.admissions.recordAccepted(baseline, outcome, owner)
+    // Delivery may have reached the provider even if another turn now owns the conversation.
+    if (eventID) await this.options.store.markTombstone(eventID).catch(() => {})
+    return recorded !== false
+  }
+
+  private async ambiguousNotice(owner: AcceptedDispatch, error: unknown) {
+    const slackOwner = (state: ConversationState) => ownsDispatchNotice(state, owner)
+    if (!slackOwner(await this.options.store.get())) return
+    await this.options.deliver({
+      type: "error", turnID: owner.turnID, message: `prompt dispatch outcome is unknown; reservation retained: ${this.errorMessage(error)}`,
+    }, { slackOwner }).catch(() => {})
   }
 
   private async refuseSlackTurn(target: SlackTarget, eventID: string | undefined, message: string): Promise<Response> {

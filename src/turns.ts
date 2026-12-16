@@ -608,6 +608,8 @@ export function dispatchConversationTurn(
   return {
     ...tracked,
     phase: "admitting",
+    // The previous dispatch's closure must not suppress this dispatch's observation.
+    closedTurn: undefined,
     admissionID: undefined,
     admissionStartedAt: undefined,
     budgetReservation: { ...reservation, dispatched: true },

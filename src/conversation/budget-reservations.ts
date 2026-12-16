@@ -1,5 +1,6 @@
 import { ConversationStore, type BudgetReservation, type ConversationState, type KeyValueStorage } from "../state"
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
+import { errorMessage } from "./error-message"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 import { recoveryOwner } from "../recovery"
 import type { DispatchTurnOptions } from "../turns"
@@ -60,15 +61,6 @@ export interface ConversationBudgetReservationsOptions {
   jobs(storage: KeyValueStorage): BudgetReservationJobsPort
   beforeDispatch(): Promise<void>
   quota?: BudgetQuotaPort
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
-  }
 }
 
 function finiteBudgetValue(value: unknown): number {
