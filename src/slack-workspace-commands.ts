@@ -3,7 +3,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
-import { isDraftRejectionStatus } from "./workspace-publication-contract"
+import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus } from "./workspace-publication-contract"
 import { parseWorkspaceRevision } from "./workspace-revision"
 import type { SlackWorkspaceReview } from "./workspace-review"
 
@@ -216,16 +216,18 @@ function publicationEvidenceLine(pullUrl: unknown, requestID: unknown, evidence:
 
 /** The Slack reply for a publish response. */
 async function describePublication(response: Response): Promise<string> {
-  const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; requestID?: unknown; evidence?: unknown; publication?: { requestID?: unknown; branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown; draft?: unknown } } }
+  const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; requestID?: unknown; evidence?: unknown; draftRejectionResolved?: unknown; publication?: { requestID?: unknown; branch?: unknown; commit?: unknown; pullRequest?: { number?: unknown; url?: unknown; draft?: unknown } } }
   if (!response.ok) return publicationRefusal(body)
-  const pull = body.publication?.pullRequest
-  if (!pull || typeof pull.url !== "string" || typeof pull.number !== "number") {
+  if (body.draftRejectionResolved === true) return DRAFT_REJECTION_RESOLVED
+  const publication = body.publication
+  const pull = publication?.pullRequest
+  if (!publication || !pull || typeof pull.url !== "string" || typeof pull.number !== "number") {
     return "The push completed but the pull request could not be verified. Inspect `!repo` before retrying."
   }
-  const branch = publicationField(body.publication?.branch)
-  const commit = publicationField(body.publication?.commit)
+  const branch = publicationField(publication.branch)
+  const commit = publicationField(publication.commit)
   const label = pull.draft === true ? "Draft pull request" : "Pull request"
-  const evidence = publicationEvidenceLine(pull.url, body.publication?.requestID, body.evidence)
+  const evidence = publicationEvidenceLine(pull.url, publication.requestID, body.evidence)
   return `${label} #${pull.number}: ${pull.url}\nBranch \`${branch}\`, commit \`${commit}\`. Check results are available separately.${evidence}`
 }
 
