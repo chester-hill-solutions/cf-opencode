@@ -40,6 +40,12 @@ beforeAll(() => {
       if (url.pathname.includes("/conflict/")) {
         return Response.json({ error: "idempotency_conflict", turnID: "turn_1" }, { status: 409 })
       }
+      if (url.pathname.includes("/limited/")) {
+        return Response.json(
+          { error: { code: "RATE_LIMITED", message: "Too many requests, please try again later." } },
+          { status: 429, headers: { "retry-after": "60" } },
+        )
+      }
       if (url.pathname.endsWith(`${WORKSPACE_SOURCE_CHECKPOINT}/patch`)) {
         const sha256 = await sourceCheckpointSHA256(patch)
         return new Response(patch, { headers: { "x-aboiteau-source-sha256": sha256 } })
@@ -89,6 +95,14 @@ describe("reference client", () => {
     expect(failed).toBeInstanceOf(CliError)
     expect(failed.status).toBe(409)
     expect(failed.code).toBe("idempotency_conflict")
+  })
+
+  test("surfaces nested contract error codes and Retry-After", async () => {
+    const failed = await api().submit("limited", { text: "x" }).catch((error: unknown) => error) as CliError
+    expect(failed).toBeInstanceOf(CliError)
+    expect(failed.status).toBe(429)
+    expect(failed.code).toBe("RATE_LIMITED")
+    expect(failed.retryAfter).toBe("60")
   })
 
   test("run requires credentials and a conversation", async () => {

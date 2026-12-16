@@ -251,6 +251,8 @@ describe("remaining G1 offline qualification suites", () => {
         activeTurnPresent: true, activeTurnState: "running",
         queuedTurnState: "cancelled", queuedTurnCleared: true,
         noQueuedTurnsRemaining: true, queueDepth: 0,
+        queuedSubmitAttempts: 1, queuedSubmitRateLimited: false,
+        queuedSubmitRetryAfter: null, queuedSubmitWaitMs: 0, queuedSubmitCode: "",
       })
       const firstSubmit = queuedCancelRequests.indexOf("POST messages")
       const activeStatus = queuedCancelRequests.findIndex((entry, index) => index > firstSubmit && entry.startsWith("GET turns/"))
@@ -288,6 +290,70 @@ describe("remaining G1 offline qualification suites", () => {
       expect(cancel?.observed.queuedTurnCleared).toBe(true)
       expect(cancel?.observed.noQueuedTurnsRemaining).toBe(true)
       expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("G1-C retries a rate_limited queued submit respecting Retry-After with diagnostics", async () => {
+    const harness = await setup()
+    let queuedMessageCalls = 0
+    harness.deployment.override = (request, url) => {
+      const parts = url.pathname.split("/").filter(Boolean)
+      if (parts[0] !== "api" || parts[1] !== "conversations" || parts[3] !== "messages") return undefined
+      let key: string
+      try { key = decodeURIComponent(parts[2] ?? "") } catch { return undefined }
+      if (!key.endsWith("-queued-cancel")) return undefined
+      queuedMessageCalls += 1
+      if (queuedMessageCalls === 2) {
+        return Response.json(
+          { error: { code: "RATE_LIMITED", message: "Too many requests, please try again later." } },
+          { status: 429, headers: { "retry-after": "1", "ratelimit-limit": "60", "ratelimit-remaining": "0" } },
+        )
+      }
+      return undefined
+    }
+    try {
+      const output = await runG1C(harness.ctx)
+      expectAllPass(output)
+      const cancel = output.checks.find(c => c.checkID === "g1-c.cancel.reconnect_parity")
+      expect(cancel?.observed).toMatchObject({
+        queuedStatus: 202, queuedCancelStatus: 202, queuedClearedOnly: true,
+        queuedSubmitAttempts: 2, queuedSubmitRateLimited: true,
+        queuedSubmitRetryAfter: "1", queuedSubmitWaitMs: 1_000, queuedSubmitCode: "",
+      })
+      expect(queuedMessageCalls).toBe(3)
+      expectReceipt(output, harness)
+    } finally { harness.stop() }
+  })
+
+  test("G1-C does not retry or mask quota_exceeded 429 diagnostics", async () => {
+    const harness = await setup()
+    let queuedMessageCalls = 0
+    harness.deployment.override = (request, url) => {
+      const parts = url.pathname.split("/").filter(Boolean)
+      if (parts[0] !== "api" || parts[1] !== "conversations" || parts[3] !== "messages") return undefined
+      let key: string
+      try { key = decodeURIComponent(parts[2] ?? "") } catch { return undefined }
+      if (!key.endsWith("-queued-cancel")) return undefined
+      queuedMessageCalls += 1
+      if (queuedMessageCalls === 2) {
+        return Response.json(
+          { ok: false, error: "quota exceeded: containers", code: "quota_exceeded",
+            quota: { limit: "containers", scope: "tenant", used: 4, max: 4 } },
+          { status: 429 },
+        )
+      }
+      return undefined
+    }
+    try {
+      const output = await runG1C(harness.ctx)
+      const cancel = output.checks.find(c => c.checkID === "g1-c.cancel.reconnect_parity")
+      expect(cancel?.pass).toBe(false)
+      expect(cancel?.observed).toMatchObject({
+        queuedStatus: 429, queuedCancelStatus: 404, queuedClearedOnly: false,
+        queuedSubmitAttempts: 1, queuedSubmitRateLimited: false,
+        queuedSubmitRetryAfter: null, queuedSubmitWaitMs: 0, queuedSubmitCode: "quota_exceeded",
+      })
+      expect(queuedMessageCalls).toBe(2)
     } finally { harness.stop() }
   })
 

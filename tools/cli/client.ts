@@ -15,9 +15,26 @@ export interface CliConfig {
 }
 
 export class CliError extends Error {
-  constructor(readonly status: number, readonly code: string) {
+  constructor(readonly status: number, readonly code: string, readonly retryAfter?: string | null) {
     super(`${status} ${code}`)
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function nestedErrorCode(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  return nonEmptyString((value as { code?: unknown }).code)
+}
+
+function contractErrorCode(payload: unknown): string {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return "request_failed"
+  const record = payload as { code?: unknown; error?: unknown }
+  const direct = nonEmptyString(record.code) ?? nonEmptyString(record.error)
+  if (direct !== undefined) return direct
+  return nestedErrorCode(record.error) ?? "request_failed"
 }
 
 export type Delivery = "queue" | "steer" | "interrupt"
@@ -49,8 +66,8 @@ export function client(config: CliConfig) {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
-    const payload = await response.json().catch(() => undefined) as { error?: string } | undefined
-    if (!response.ok) throw new CliError(response.status, payload?.error ?? "request_failed")
+    const payload = await response.json().catch(() => undefined) as unknown
+    if (!response.ok) throw new CliError(response.status, contractErrorCode(payload), response.headers.get("retry-after"))
     return payload
   }
   const conversation = (key: string, suffix = "") =>
@@ -63,8 +80,8 @@ export function client(config: CliConfig) {
       headers: { authorization: `Bearer ${config.token}` }, signal: AbortSignal.timeout(15_000), redirect: "error",
     })
     if (!response.ok) {
-      const payload = await response.json().catch(() => undefined) as { error?: string } | undefined
-      throw new CliError(response.status, payload?.error ?? "request_failed")
+      const payload = await response.json().catch(() => undefined) as unknown
+      throw new CliError(response.status, contractErrorCode(payload), response.headers.get("retry-after"))
     }
     const bytes = new Uint8Array(await readBoundedResponseBytes(response, SOURCE_PATCH_LIMIT, 10_000))
     const sha256 = await sourceCheckpointSHA256(bytes)

@@ -168,6 +168,13 @@ G1-C only on disposable staging:
    deleted by teardown. G1/G1-C stay open until the deployed receipt is
    reviewed.
 
+G1-C paces message submissions to avoid exhausting the staging API rate limit
+and retries only the Worker `RATE_LIMITED` 429 response with bounded attempts
+honoring `Retry-After`; quota/admission 429s are never retried or masked.
+Queued-submit diagnostics (`queuedSubmitAttempts`, `queuedSubmitRateLimited`,
+`queuedSubmitRetryAfter`, `queuedSubmitWaitMs`, `queuedSubmitCode`) are recorded
+per check.
+
 Deployed G1-C residuals are explicit in the receipt: expired-cursor SSE reset
 needs a pruned event log (input >200 events) and is recorded as
 `resetFrames` residual rather than claimed on a fresh log; unreadable-questions
