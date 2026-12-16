@@ -1,6 +1,6 @@
 import { resolve } from "node:path"
 import {
-  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, arrayCount, asRecord, at, booleanField, hasText, mcpPayload, or,
+  CheckRecorder, MCP_ACCEPT_HEADERS, all, any, arrayCount, asRecord, at, booleanField, hasText, mcpPayload, numberField, or,
   resolveSeams, responseLeaks, stringField, waitForPoll, type SuiteContext, type SuiteOutput,
 } from "./runner"
 import { createNeutralClient } from "./neutral-client"
@@ -300,6 +300,71 @@ async function interactionsParityCheck(ctx: SuiteContext, recorder: CheckRecorde
   })
 }
 
+async function queuedCancelParity(ctx: SuiteContext, neutral: NeutralClient, queuedConv: string) {
+  const active = await neutral.submit(queuedConv, { text: ctx.fixture.markers.a1 + " active " + G1C_PROMPT_HOLD, delivery: "queue" })
+  const activeID = turnFromBody(active.json).id
+  const activePoll = await waitForTurn(ctx, neutral, { conv: queuedConv, turnID: or(activeID, "missing") },
+    turn => stringField(turn, "state") === "running" && hasText(stringField(turn, "runtimeGeneration")))
+  const queued = await neutral.submit(queuedConv, { text: ctx.fixture.markers.a1 + " queued " + G1C_PROMPT_HOLD, delivery: "queue" })
+  const queuedID = turnFromBody(queued.json).id
+  const cancelQueued = await neutral.cancel(queuedConv, or(queuedID, "missing"))
+  const queuedCancellation = cancellationOf(cancelQueued.json)
+  const remaining = await neutral.turns(queuedConv)
+  const remainingTurns = at(remaining.json, "turns")
+  const remainingRecords = Array.isArray(remainingTurns) ? remainingTurns.map(item => asRecord(item)) : []
+  const activeRecord = remainingRecords.find(item => stringField(item, "id") === activeID)
+  const activeTurnState = stringField(activeRecord, "state")
+  const activeTurnPresent = activeRecord !== undefined && activeTurnState === "running"
+  const queuedTurn = remainingRecords.find(item => stringField(item, "id") === queuedID)
+  const queuedTurnState = stringField(queuedTurn, "state")
+  const queuedTurnCancellation = cancellationOf(queuedTurn)
+  const queuedTurnCancelled = queuedTurnState === "cancelled" &&
+    booleanField(queuedTurnCancellation, "settled") === true
+  const queuedTurnCleared = queuedTurn === undefined || queuedTurnCancelled
+  const noQueuedRemaining = remainingRecords.every(item => stringField(item, "state") !== "queued")
+  const queueDepth = numberField(remaining.json, "queueDepth")
+  const queuedCleared = booleanField(queuedCancellation, "queuedCleared") === true
+  const queuedCancelObservedStop = booleanField(queuedCancellation, "observedStop") === true
+  const queuedCancelSettled = booleanField(queuedCancellation, "settled") === true
+  const queuedClearedOnly = all(activePoll.done, active.status === 200, queued.status === 202, cancelQueued.status === 202,
+    queuedCleared, booleanField(queuedCancellation, "observedStop") === false, queuedCancelSettled,
+    activeTurnPresent, queuedTurnCleared, noQueuedRemaining, queueDepth === 0)
+  return {
+    pass: queuedClearedOnly,
+    observed: {
+      activeObservedRunning: activePoll.done, activeSubmitStatus: active.status,
+      queuedStatus: queued.status, queuedCancelStatus: cancelQueued.status,
+      queuedCleared, queuedCancelObservedStop, queuedCancelSettled,
+      activeTurnPresent, activeTurnState: or(activeTurnState, "missing"),
+      queuedTurnState: or(queuedTurnState, "absent"), queuedTurnCleared, noQueuedTurnsRemaining: noQueuedRemaining,
+      queueDepth: or(queueDepth, -1),
+    },
+  }
+}
+
+async function sseResumeParity(neutral: NeutralClient, conv: string) {
+  const initialEvents = await neutral.events(conv)
+  const initialIds = initialEvents.events.map(event => event.id).filter((id): id is string => id !== undefined)
+  const cursor = initialIds[0]
+  const resumed = cursor === undefined ? { status: 0, events: [], text: "" } : await neutral.events(conv, cursor)
+  const expired = await neutral.events(conv, "expired")
+  const resumedIds = resumed.events.map(event => event.id).filter((id): id is string => id !== undefined)
+  const expectedResumed = initialIds.filter(id => cursor !== undefined && Number(id) > Number(cursor))
+  const resetFrame = expired.events.some(event => event.event === "reset")
+  const sseResumed = all(initialEvents.status === 200, initialIds.length > 0, resumed.status === 200,
+    cursor !== undefined && !resumedIds.includes(cursor),
+    resumedIds.every(id => Number(id) > Number(cursor)),
+    expectedResumed.every(id => resumedIds.includes(id)), expired.status === 200)
+  return {
+    pass: sseResumed,
+    observed: {
+      sseResumed, resetFrames: resetFrame,
+      frames: initialEvents.events.length + resumed.events.length + expired.events.length,
+      text: resumed.text,
+    },
+  }
+}
+
 async function cancelReconnectCheck(ctx: SuiteContext, recorder: CheckRecorder): Promise<void> {
   const { fixture, client } = ctx
   const token = fixture.keys.tenantA.token
@@ -324,41 +389,13 @@ async function cancelReconnectCheck(ctx: SuiteContext, recorder: CheckRecorder):
     const cancellationUnsettled = booleanField(afterCancel, "settled") === false
     const holdRetained = all(afterAccounting === "held", cancellationUnsettled)
     const queuedConv = uniqueConversation(ctx, "queued-cancel")
-    const active = await neutral.submit(queuedConv, { text: fixture.markers.a1 + " active " + G1C_PROMPT_HOLD, delivery: "queue" })
-    const queued = await neutral.submit(queuedConv, { text: fixture.markers.a1 + " queued " + G1C_PROMPT_HOLD, delivery: "queue" })
-    const activeID = turnFromBody(active.json).id
-    const queuedID = turnFromBody(queued.json).id
-    const cancelQueued = await neutral.cancel(queuedConv, or(queuedID, "missing"))
-    const queuedCancellation = cancellationOf(cancelQueued.json)
-    const remaining = await neutral.turns(queuedConv)
-    const remainingTurns = at(remaining.json, "turns")
-    const remainingRecords = Array.isArray(remainingTurns) ? remainingTurns.map(item => asRecord(item)) : []
-    const activePresent = remainingRecords.some(item => stringField(item, "id") === activeID)
-    const queuedTurn = remainingRecords.find(item => stringField(item, "id") === queuedID)
-    const queuedStateCancelled = stringField(queuedTurn, "state") === "cancelled"
-    const noQueuedRemaining = remainingRecords.every(item => stringField(item, "state") !== "queued")
-    const queuedClearedOnly = all(queued.status === 202, cancelQueued.status === 202,
-      booleanField(queuedCancellation, "queuedCleared") === true,
-      booleanField(queuedCancellation, "observedStop") === false,
-      booleanField(queuedCancellation, "settled") === true,
-      activePresent, queuedStateCancelled, noQueuedRemaining)
-    const initialEvents = await neutral.events(conv)
-    const initialIds = initialEvents.events.map(event => event.id).filter((id): id is string => id !== undefined)
-    const cursor = initialIds[0]
-    const resumed = cursor === undefined ? { status: 0, events: [], text: "" } : await neutral.events(conv, cursor)
-    const expired = await neutral.events(conv, "expired")
-    const resumedIds = resumed.events.map(event => event.id).filter((id): id is string => id !== undefined)
-    const expectedResumed = initialIds.filter(id => cursor !== undefined && Number(id) > Number(cursor))
-    const resetFrame = expired.events.some(event => event.event === "reset")
-    const sseResumed = all(initialEvents.status === 200, initialIds.length > 0, resumed.status === 200,
-      cursor !== undefined && !resumedIds.includes(cursor),
-      resumedIds.every(id => Number(id) > Number(cursor)),
-      expectedResumed.every(id => resumedIds.includes(id)), expired.status === 200)
+    const queuedCancel = await queuedCancelParity(ctx, neutral, queuedConv)
+    const sse = await sseResumeParity(neutral, conv)
     const restartedClient = createNeutralClient({ baseUrl: client.baseUrl, token })
     const reconnected = await restartedClient.status(conv, turnID)
     const sameIdentity = all(reconnected.status === 200, turnFromBody(reconnected.json).id === turnID)
     const pass = all(cancelRequested, cancelNotImmediate, cancellationObservedStop, holdRetained,
-      queuedClearedOnly, sseResumed, sameIdentity)
+      queuedCancel.pass, sse.pass, sameIdentity)
     await cleanupConversation(ctx, queuedConv)
     return {
       pass,
@@ -366,12 +403,13 @@ async function cancelReconnectCheck(ctx: SuiteContext, recorder: CheckRecorder):
         expected: "cancel active observes stop with held unsettled accounting; queued cancel clears only queued entry; SSE resumes by cursor; restart keeps identity",
         residual: "timeout policy never claims provider stopped; no paid inference; expired-cursor reset needs a pruned event log, so resetFrames is residual not required on a fresh log",
         cancelStatus: 202, cancellationRequested: cancelRequested, cancellationObservedStop,
-        cancellationSettled: cancellationUnsettled, holdRetained, leaseReleased: false, queuedClearedOnly,
-        sseResumed, resetFrames: resetFrame, sameTurnIdentity: sameIdentity,
+        cancellationSettled: cancellationUnsettled, holdRetained, leaseReleased: false, queuedClearedOnly: queuedCancel.pass,
+        ...queuedCancel.observed,
+        sseResumed: sse.pass, resetFrames: sse.observed.resetFrames, sameTurnIdentity: sameIdentity,
         timeoutStatus: "observe_and_alert_not_provider_stop",
-        secretsAbsent: all(!responseLeaks(afterTurn ?? {}, ctx), !responseLeaks(resumed.text, ctx)),
+        secretsAbsent: all(!responseLeaks(afterTurn ?? {}, ctx), !responseLeaks(sse.observed.text, ctx)),
       },
-      counts: { frames: initialEvents.events.length + resumed.events.length + expired.events.length, requests: 9, turns: 2 },
+      counts: { frames: sse.observed.frames, requests: 9, turns: 2 },
     }
   })
 }
