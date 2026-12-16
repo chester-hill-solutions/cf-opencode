@@ -70,6 +70,16 @@ describe("git egress proxy", () => {
     expect(refused.status).toBe(401)
   })
 
+  test("accepts a case-insensitive Basic auth scheme from real git clients", async () => {
+    const { scope, token } = await createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch")
+    for (const scheme of ["basic", "BASIC", "bAsIc"]) {
+      const response = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token, {
+        headers: { authorization: scheme + " " + btoa("x-access-token:" + token) },
+      }), scope, { credential: async () => REAL, fetch: async () => new Response("ok") })
+      expect(response.status).toBe(200)
+    }
+  })
+
   test("rejects CONNECT/TRACE and non-basic auth", async () => {
     const { scope, token } = await createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch")
     const ports = { credential: async () => REAL, fetch: async () => new Response("ok") }
