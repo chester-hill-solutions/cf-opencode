@@ -7,6 +7,7 @@ import {
   G1C_SYNTHETIC_MODEL_REF, G1C_SYNTHETIC_PROVIDER_ENV, G1C_SYNTHETIC_PROVIDER_MODE,
   g1cSyntheticProviderMode,
 } from "../../src/g1c-synthetic"
+import { r1_7StagingVars } from "./egress-fixture-contract"
 
 export class StagingDeployError extends Error {
   readonly code: string
@@ -168,6 +169,8 @@ function parseWorkerVars(env: Record<string, string | undefined>, origin: string
   if (forbidden.some(name => Object.hasOwn(vars, name))) throw new PreflightError("legacy_secret_present")
   if (vars.CONTAINER_INSTANCE_PROFILE !== imageProfile) throw new PreflightError("invalid_worker_config")
   assertSyntheticStagingModel(vars)
+  const filter = (env.G1_SUITE_FILTER ?? "").split(",").map(item => item.trim()).filter(Boolean)
+  if (filter.length === 0 || filter.includes("r1-7")) Object.assign(vars, r1_7StagingVars(origin))
   return vars
 }
 

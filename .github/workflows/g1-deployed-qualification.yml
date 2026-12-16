@@ -117,6 +117,15 @@ jobs:
         if: ${{ !inputs.teardown_only }}
         run: bun scripts/g1-qualification/staging-deploy.ts --deploy
 
+      - name: Deploy disposable R1-7 egress fixture
+        if: ${{ !inputs.teardown_only && (inputs.suite_filter == '' || contains(inputs.suite_filter, 'r1-7')) }}
+        run: |
+          set -euo pipefail
+          OUT=$(bun scripts/g1-qualification/egress-fixture-deploy.ts --deploy)
+          echo "$OUT"
+          FIXTURE_URL=$(printf '%s' "$OUT" | node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); if (!d.ok || typeof d.fixtureURL !== "string" || !d.fixtureURL) process.exit(1); process.stdout.write(d.fixtureURL)')
+          echo "G1_EGRESS_FIXTURE_URL=$FIXTURE_URL" >> "$GITHUB_ENV"
+
       - name: Verify deployed staging preflight
         if: ${{ !inputs.teardown_only }}
         run: bun scripts/g1-qualification/preflight.ts
@@ -126,6 +135,14 @@ jobs:
         env:
           G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
         run: bun scripts/g1-qualification/run.ts
+
+      - name: Cleanup disposable R1-7 egress fixture
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/g1-qualification/preflight.ts --repo-only >/dev/null
+          bun scripts/g1-qualification/egress-fixture-deploy.ts --teardown
 
       - name: Cleanup disposable staging resources
         if: ${{ always() }}
