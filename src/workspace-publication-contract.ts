@@ -7,6 +7,14 @@ export class WorkspacePublicationError extends Error {
   }
 }
 
+export type DraftRejectionStatus = 403 | 422
+
+export function isDraftRejectionStatus(value: unknown): value is DraftRejectionStatus {
+  return value === 403 || value === 422
+}
+
+export const DRAFT_REJECTION_RESOLVED = "The failed publication attempt ended. The pushed branch remains on GitHub. Refresh Review and approve the exact revision before starting another publication."
+
 const publicationBlocks = {
   WORKSPACE_BUSY: "Wait for work and settlement to finish, then refresh Review before publishing.",
   GITHUB_CREDENTIAL_UNAVAILABLE: "GitHub publishing is unavailable for this agent. Ask your operator about GitHub access, then refresh Review.",

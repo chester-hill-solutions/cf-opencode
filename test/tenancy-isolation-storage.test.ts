@@ -250,6 +250,7 @@ describe("R1-9 checkpoint, recovery and workspace isolation", () => {
       ["GET", "workspace/repository", undefined],
       ["PUT", "workspace/repository", { repository: "https://github.com/example/steal", baseBranch: "main", workingBranch: "task/steal" }],
       ["POST", "workspace/publish", { requestID: crypto.randomUUID() }],
+      ["POST", "workspace/publish", { requestID: crypto.randomUUID(), resolveDraftRejection: true }],
       ["POST", "workspace/review/restore", {}],
       ["POST", "workspace-access/migrate", undefined],
       ["GET", "recovery", undefined],

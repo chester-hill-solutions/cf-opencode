@@ -8,7 +8,7 @@ import { useSession } from "../shared/session"
 import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { errorMessage } from "./work-data"
 import {
-  alreadyPublished, definitivePublicationRefusal, publishWork, readPublicationAttempt, readPublicationStatus, replacePublicationAttempt,
+  alreadyPublished, definitivePublicationRefusal, publishWork, readPublicationAttempt, readPublicationStatus, replacePublicationAttempt, resolveRejectedDraft,
   reviewedPublicationSelection, type PublicationAttempt,
 } from "./work-publication-data"
 
@@ -19,7 +19,7 @@ interface PublicationSource {
 }
 
 type Observation = Awaited<ReturnType<typeof readPublicationStatus>>
-type PublishMode = "new" | "local" | "server"
+type PublishMode = "new" | "local" | "server" | "resolve"
 const unavailable: Observation = { blockReason: null, selection: null, pending: null, publication: null, evidence: null }
 
 function savedPublication({ scope, conversation }: PublicationSource) {
@@ -101,6 +101,7 @@ function usePublish(source: PublicationSource, version: number) {
   const { saved, save, finish } = useSavedPublication(source)
   const [pending, setPending] = useState<PublishMode | null>(null)
   const [error, setError] = useState("")
+  const [resolution, setResolution] = useState("")
   const sending = useRef(false)
 
   const finishLocal = useCallback((identity: Pick<PublicationReceipt, "requestID" | "commit">) => {
@@ -114,6 +115,7 @@ function usePublish(source: PublicationSource, version: number) {
     sending.current = true
     setPending(mode)
     setError("")
+    setResolution("")
     try {
       if (mode === "new") save(attempt)
       await send(attempt, mode)
@@ -127,7 +129,15 @@ function usePublish(source: PublicationSource, version: number) {
 
   async function send(attempt: PublicationAttempt, mode: PublishMode) {
     try {
-      const { publication, evidence } = await publishWork(token, conversation, attempt, mode === "server")
+      const result = mode === "resolve" ? await resolveRejectedDraft(token, conversation, attempt)
+        : await publishWork(token, conversation, attempt, mode === "server")
+      if (typeof result.resolved === "string") {
+        update((current) => ({ ...current, selection: null, pending: null }))
+        finishLocal({ requestID: attempt.requestID, commit: attempt.revision.commit })
+        setResolution(result.resolved)
+        return
+      }
+      const { publication, evidence } = result
       update((current) => ({ ...current, selection: null, pending: null, publication, evidence }))
       finishLocal(publication)
     } catch (cause) {
@@ -141,7 +151,7 @@ function usePublish(source: PublicationSource, version: number) {
     }
   }
 
-  return { observation, saved, pending, error, execute }
+  return { observation, saved, pending, error, resolution, execute }
 }
 
 function SlackPublishCommand({ selection }: { selection: WorkspaceRevisionSelection }) {
@@ -181,6 +191,7 @@ function recoveryAttempt(status: Observation, saved: PublicationAttempt | null) 
 }
 
 function publicationAction(review: WorkspaceReview, current: Observation, saved: PublicationAttempt | null) {
+  if (current.pending?.draftRejection) return { kind: "resolve" as const, attempt: current.pending }
   const recovery = recoveryAttempt(current, saved)
   if (recovery) return { kind: "retry" as const, ...recovery }
   const selection = reviewedPublicationSelection(review, current.selection)
@@ -196,7 +207,9 @@ function PublicationControls({ review, current, state, slackConnected, onFinishe
   const action = publicationAction(review, current, saved.attempt)
   if (!action) return null
   const retry = action.kind === "retry"
-  const disabled = !observation?.value || Boolean(current.blockReason) || (!retry && Boolean(saved.error))
+  const disabled = publicationActionDisabled(action.kind, observation?.value, current.blockReason, saved.error)
+  if (action.kind === "resolve") return <RejectedDraftControl attempt={action.attempt} disabled={disabled}
+    pending={pending !== null} onResolve={async () => { await execute(action.attempt, "resolve"); onFinished() }} />
 
   const confirm = async () => {
     if (disabled) return
@@ -217,6 +230,24 @@ function PublicationControls({ review, current, state, slackConnected, onFinishe
   )
 }
 
+function publicationActionDisabled(kind: "publish" | "retry" | "resolve", observation: Observation | null | undefined, blockReason: string | null, savedError: string) {
+  return !observation || Boolean(blockReason) || (kind === "publish" && Boolean(savedError))
+}
+
+function RejectedDraftControl({ attempt, disabled, pending, onResolve }: {
+  attempt: PublicationAttempt; disabled: boolean; pending: boolean; onResolve(): Promise<void>;
+}) {
+  return (
+    <div className="work-summary-status">
+      <p>The branch was pushed to GitHub at commit <code>{attempt.revision.commit}</code>. GitHub refused the draft pull request.</p>
+      <p>End this attempt to review a new publication. The pushed branch will stay on GitHub.</p>
+      <Button variant="outline" isDisabled={disabled} pending={pending} pendingLabel="Checking GitHub…" onPress={() => void onResolve()}>
+        End failed publication attempt
+      </Button>
+    </div>
+  )
+}
+
 function publicationError({ observation, saved, error }: ReturnType<typeof usePublish>) {
   return observation?.error || saved.error || (observation?.value?.blockReason ? null : error)
 }
@@ -232,16 +263,21 @@ function PublicationFeedback({ review, state }: { review: WorkspaceReview; state
   const current = observation?.value
   const message = publicationError(state)
   if (message) return <p role="alert" className="field-error">{message}</p>
+  if (state.resolution) return <p role="status" className="connection-note">{state.resolution}</p>
   if (!observation) return <p role="status" className="connection-note">Reading publication status…</p>
   if (current?.blockReason) return (
     <p role="status" className="connection-note">
       {current.blockReason}<GithubAccessLink missing={current.missingGithub} />{review.head && " You can still use Download patch to share these changes."}
     </p>
   )
-  if (current && !recoveryAttempt(current, saved.attempt) && !reviewedPublicationSelection(review, current.selection)) {
+  if (needsReviewRefresh(review, current, saved.attempt)) {
     return <p className="connection-note">Refresh Review when the current checkout and GitHub branch can be verified.</p>
   }
   return null
+}
+
+function needsReviewRefresh(review: WorkspaceReview, current: Observation | null | undefined, attempt: PublicationAttempt | null) {
+  return current && !recoveryAttempt(current, attempt) && !reviewedPublicationSelection(review, current.selection)
 }
 
 export function WorkPublication({ review, version, slackConnected, ...source }: PublicationSource & {

@@ -1,4 +1,4 @@
-import { publicationBlockReason, type PublicationBlock } from "../workspace-publication-contract"
+import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus, publicationBlockReason, type DraftRejectionStatus, type PublicationBlock } from "../workspace-publication-contract"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { WorkspaceRevisionSelection } from "../workspace-revision"
@@ -6,7 +6,7 @@ import type { WorkspacePublicationReview, WorkspaceReviewCheck } from "../worksp
 import type { ConversationRuntimeAccess } from "./runtime-access"
 import type { ContainerPort } from "../opencode"
 import {
-  ensureDraftPullRequest, parsePublicationReceipt, parsePublicationRequest, readWorkspaceRemoteHead,
+  checkDraftRecovery, DraftCreateRejected, ensureDraftPullRequest, parsePublicationReceipt, parsePublicationRequest, readWorkspaceRemoteHead,
   upsertPullRequestComment, type PublicationReceipt, type PublicationRequest,
 } from "../workspace-publication"
 import {
@@ -15,7 +15,7 @@ import {
 } from "../workspace-review-evidence"
 
 import {
-  bindingDigest, isPublicationOutcome, OUTCOME_PREFIX, publicationOutcome, requestDigest, type StaleEffect,
+  bindingDigest, isPublicationOutcome, OUTCOME_PREFIX, publicationOutcome, requestDigest, type StaleEffect, type TerminalResult,
 } from "./publication-outcome"
 
 export const PUBLICATION_KEY = "workspacePublication"
@@ -32,12 +32,14 @@ interface PublicationIntent {
 }
 type PendingIntent = PublicationIntent & (
   { stage: "prepared" | "attempting" } |
-  { stage: "pushed"; draft?: "ready" | "attempted" | "matched" }
+  { stage: "pushed"; draft?: "ready" | "attempted" | "matched"; draftRejection?: DraftRejectionStatus }
 )
-type Entry = PendingIntent | PublicationIntent & (
+type TerminalEntry = PublicationIntent & (
   { stage: "stale"; effect?: StaleEffect } |
+  { stage: "rejection-resolved" } |
   { stage: "completed"; receipt: PublicationReceipt }
 )
+type Entry = PendingIntent | TerminalEntry
 
 export interface PublicationStorage {
   get<T>(key: string): Promise<T | undefined>
@@ -72,7 +74,9 @@ export function isRetainedPublicationMetadata(key: string, value: unknown): bool
 }
 
 function isPublicationEntry(entry: Entry): boolean {
-  if (!["prepared", "attempting", "pushed", "stale", "completed"].includes(entry.stage)) return false
+  if (!["prepared", "attempting", "pushed", "stale", "completed", "rejection-resolved"].includes(entry.stage)) return false
+  if (entry.stage === "pushed" && entry.draftRejection !== undefined &&
+    (entry.draft !== "attempted" || !isDraftRejectionStatus(entry.draftRejection))) return false
   const input = parsePublicationRequest(entry.input)
   const binding = parseWorkspaceRepositoryReceipt(entry.binding)
   if (input.revision?.bindingID !== binding.bindingID || input.revision.base !== binding.baseCommit) return false
@@ -104,6 +108,9 @@ export async function workspacePublishRoute(request: Request, deps: WorkspacePub
   let input: PublicationRequest
   try { input = parsePublicationRequest(await request.json()) }
   catch { return reply({ error: "Publication metadata is invalid.", code: "INVALID_PUBLICATION" }, 400) }
+  if (input.resolveDraftRejection && request.headers.get("x-aboiteau-agent-publish") === "1") {
+    return reply({ error: "End the failed attempt in Work Review.", code: "WORKSPACE_REVIEW_REQUIRED" }, 403)
+  }
   return deps.withLock(() => publish(deps, input))
 }
 
@@ -135,7 +142,7 @@ function sameBinding(entry: PublicationIntent, binding: WorkspaceRepositoryRecei
   return JSON.stringify(entry.binding) === JSON.stringify(binding)
 }
 
-function running(entry: Entry): boolean {
+function running(entry: Entry): entry is PendingIntent {
   return entry.stage === "prepared" || entry.stage === "attempting" || entry.stage === "pushed"
 }
 
@@ -179,11 +186,17 @@ export async function readWorkspacePublicationReview(
   const publication = completed?.stage === "completed" ? completed.receipt : legacy && legacyMatches(legacy, binding) ? legacy : null
   const evidence = publication ? await evidenceSummary(storage, binding, publication).catch(() => null) : null
   return {
-    pending: active ? { requestID: active.input.requestID, revision: active.input.revision } : null,
+    pending: active ? pendingReview(active) : null,
     publication,
     evidence,
     stale: latest?.stage === "stale" ? { requestID: latest.input.requestID, revision: latest.input.revision } : null,
   }
+}
+
+function pendingReview(entry: Entry) {
+  const { requestID, revision } = entry.input
+  const draftRejection = entry.stage === "pushed" ? entry.draftRejection : undefined
+  return { requestID, revision, ...(draftRejection ? { draftRejection } : {}) }
 }
 
 async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, token?: string): Promise<WorkspaceRevisionSelection | null> {
@@ -201,6 +214,17 @@ function pending(requestID: string, restoreUnavailable = false): Response {
     code: "WORKSPACE_PUBLICATION_PENDING", requestID,
   }, 503)
 }
+function rejectionResolved(requestID: string): Response {
+  return reply({ requestID, draftRejectionResolved: true, message: DRAFT_REJECTION_RESOLVED })
+}
+
+function unresolvedDraftRejection(requestID: string, status: DraftRejectionStatus): Response {
+  return reply({
+    requestID, code: "WORKSPACE_DRAFT_CREATION_REJECTED", draftRejection: status,
+    error: "The branch was pushed, but GitHub refused the draft pull request (HTTP " + status + "). End the failed attempt in Work Review to start a fresh review. The pushed branch will stay on GitHub.",
+  }, 409)
+}
+
 function stale(requestID: string, effect?: StaleEffect): Response {
   const error = effect === "pull_request_verified" ? "The pull request was verified, then the branch changed. Inspect the pull request on GitHub before publishing again." :
     effect === "branch_verified" ? "The reviewed remote head was verified but the branch has since changed. Inspect GitHub before starting a new publication." :
@@ -237,6 +261,7 @@ async function replayOutcome(storage: PublicationStorage, binding: WorkspaceRepo
     if (outcome.bindingDigest !== await bindingDigest(binding)) return conflict(input.requestID)
     if (!resumeOnly(input) && outcome.requestDigest !== await requestDigest(input)) return conflict(input.requestID)
     if (outcome.stage === "stale") return stale(input.requestID, outcome.effect)
+    if (outcome.stage === "rejection-resolved") return rejectionResolved(input.requestID)
     if (!legacyMatches(outcome.receipt, binding)) return historyUnavailable()
     return reply({ publication: outcome.receipt, evidence: outcome.evidence })
   } catch { return historyUnavailable() }
@@ -250,8 +275,15 @@ async function publish(deps: WorkspacePublishDeps, input: PublicationRequest, re
   if (prior) return sameBinding(prior, binding) ? resume(deps, history, prior, input) : conflict(input.requestID)
   const archived = await replayOutcome(deps.storage, binding, input)
   if (archived) return archived
+  return publishUnrecorded({ deps, history, binding, input, resolveSelection })
+}
+
+async function publishUnrecorded({ deps, history, binding, input, resolveSelection }: {
+  deps: WorkspacePublishDeps; history: Entry[]; binding: WorkspaceRepositoryReceipt; input: PublicationRequest; resolveSelection: boolean;
+}) {
   const legacy = await legacyReceipt(deps.storage)
   if (legacy?.requestID === input.requestID) return replayLegacy(legacy, binding, input)
+  if (input.resolveDraftRejection) return reviewRequired()
   if (resolveSelection) return resolveNewSelection(deps, binding, input.requestID)
   return start(deps, history, binding, input)
 }
@@ -287,19 +319,23 @@ async function record(storage: PublicationStorage, history: Entry[], next: Entry
 // result first so an interrupted write leaves the original journal authoritative.
 async function reserveSlot(storage: PublicationStorage, history: Entry[]) {
   if (history.length < HISTORY_LIMIT) return history
-  const entry = [...history].reverse().find(item => !running(item))
+  const entry = [...history].reverse().find((item): item is TerminalEntry => !running(item))
   if (!entry) return historyUnavailable("All eight publication slots are pending. Check GitHub and resolve a pending publication with its original request ID before starting another.")
-  if (entry.stage !== "completed" && entry.stage !== "stale") return historyUnavailable()
   try {
-    const result = entry.stage === "completed"
-      ? { stage: entry.stage, receipt: entry.receipt, evidence: await evidenceSummary(storage, entry.binding, entry.receipt) ?? undefined }
-      : { stage: entry.stage, effect: entry.effect }
+    const result = await archivedResult(storage, entry)
     const outcome = await publicationOutcome(entry.binding, entry.input, result)
     const key = OUTCOME_PREFIX + entry.input.requestID
     if (!isPublicationOutcome(key, outcome)) return historyUnavailable()
     await storage.put(key, outcome)
     return history.filter(item => item !== entry)
   } catch { return historyUnavailable() }
+}
+
+async function archivedResult(storage: PublicationStorage, entry: TerminalEntry): Promise<TerminalResult> {
+  if (entry.stage === "completed") {
+    return { stage: entry.stage, receipt: entry.receipt, evidence: await evidenceSummary(storage, entry.binding, entry.receipt) ?? undefined }
+  }
+  return entry.stage === "stale" ? { stage: entry.stage, effect: entry.effect } : { stage: entry.stage }
 }
 
 async function start(
@@ -330,9 +366,35 @@ async function resume(
   if (!matchesRequest(prior.input, input)) return conflict(input.requestID)
   if (prior.stage === "completed") return completedPublication(deps, prior.binding, prior.input.revision, prior.receipt)
   if (prior.stage === "stale") return stale(input.requestID, prior.effect)
+  if (prior.stage === "rejection-resolved") return rejectionResolved(input.requestID)
   const token = await readyToken(deps, prior.binding)
   if (token instanceof Response) return token
-  return reconcile(deps, history, prior, token)
+  return input.resolveDraftRejection ? resolveDraftRejection(deps, history, prior, token) : reconcile(deps, history, prior, token)
+}
+
+async function resolveDraftRejection(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {
+  const { input, binding } = intent
+  const { requestID, revision } = input
+  if (intent.stage !== "pushed" || intent.draft !== "attempted" || !isDraftRejectionStatus(intent.draftRejection)) {
+    return reply({
+      requestID, code: "WORKSPACE_PUBLICATION_PENDING",
+      error: "GitHub's earlier response could not establish a refusal. Check for the original pull request before starting another publication.",
+    }, 409)
+  }
+  if (await observeRemote(binding, token) !== revision.commit) return reply({
+    requestID, code: "WORKSPACE_DRAFT_RESOLUTION_BLOCKED",
+    error: "The pushed branch could not be verified at the original commit. Inspect GitHub for changes before resolving this attempt.",
+  }, 409)
+  const verified = await checkDraftRecovery({
+    repository: binding.repository, branch: binding.workingBranch, baseBranch: binding.baseBranch, commit: revision.commit, token,
+  }).catch(() => "competing" as const)
+  if (verified === "competing") return reply({
+    requestID, code: "WORKSPACE_DRAFT_RESOLUTION_BLOCKED",
+    error: "The pull request history could not rule out a competing or prior pull request. Check GitHub and reconcile the original request.",
+  }, 409)
+  if (verified !== "clear") return confirmAndFinish(deps, history, intent, token)
+  await record(deps.storage, history, { input, binding, stage: "rejection-resolved" })
+  return rejectionResolved(requestID)
 }
 
 async function reconcile(deps: WorkspacePublishDeps, history: Entry[], intent: PendingIntent, token: string) {
@@ -389,8 +451,14 @@ async function classifyControlPush(response: Response, commit: string) {
 
 class MissingDraft extends Error {}
 
-function draftFailure(error: unknown, requestID: string) {
+async function draftFailure(deps: WorkspacePublishDeps, history: Entry[], intent: Extract<PendingIntent, { stage: "pushed" }>, error: unknown) {
+  const { requestID } = intent.input
+  if (error instanceof DraftCreateRejected) {
+    await record(deps.storage, history, { ...intent, draft: "attempted", draftRejection: error.status })
+    return unresolvedDraftRejection(requestID, error.status)
+  }
   if (!(error instanceof MissingDraft)) return pending(requestID)
+  if (intent.draftRejection) return unresolvedDraftRejection(requestID, intent.draftRejection)
   return reply({
     error: "No matching open pull request was found. Check GitHub for a closed, merged or missing pull request. Retry the same request ID only when a matching pull request is open.",
     code: "WORKSPACE_PUBLICATION_PENDING", requestID,
@@ -423,13 +491,12 @@ async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], in
   const { revision, requestID } = input
   // Older pushed rows do not prove whether a create reached GitHub. They can
   // still reconcile an exact open pull, but absence cannot authorize a POST.
-  const draft = intent.stage === "pushed" ? intent.draft : "ready"
-  const pushed = { input, binding, stage: "pushed", draft } as const
+  const pushed = intent.stage === "pushed" ? intent : { input, binding, stage: "pushed", draft: "ready" } as const
   await record(deps.storage, history, pushed)
   const remote = await observeRemote(binding, token)
   if (remote === undefined) return pending(requestID)
   if (remote !== revision.commit) return finishStale(deps.storage, history, intent, "branch_verified")
-  const pullRequest = await resolveDraft(deps, history, pushed, token).catch((error: unknown) => draftFailure(error, requestID))
+  const pullRequest = await resolveDraft(deps, history, pushed, token).catch((error: unknown) => draftFailure(deps, history, pushed, error))
   if (pullRequest instanceof Response) return pullRequest
   const confirmed = await observeRemote(binding, token)
   if (confirmed === undefined) return pending(requestID)

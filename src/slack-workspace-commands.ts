@@ -3,6 +3,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
+import { isDraftRejectionStatus } from "./workspace-publication-contract"
 import { parseWorkspaceRevision } from "./workspace-revision"
 import type { SlackWorkspaceReview } from "./workspace-review"
 
@@ -21,6 +22,7 @@ export interface SlackWorkspaceCommandServices {
 }
 
 const PUBLISH_USAGE = "Copy the reviewed revision from Work, then use `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`. Or use `!publish` in this thread to preview the server-resolved reviewed revision and `!publish now` to publish it as a draft pull request. Use `!publish status` to find a pending request and `!publish retry <requestID>` to resume it."
+const DRAFT_REJECTION = "The branch was pushed, but GitHub refused the draft pull request. End the failed attempt in Work Review. The pushed branch will stay on GitHub."
 const REPO_USAGE = "To register an optional root repository before work starts, use `!repo https://github.com/owner/repo main aboiteau/task-123`. Use `!repo` to inspect this workspace."
 const CARRY_WORK = "You can explicitly ask me to check out a repository in a new subfolder, copy only chosen files, preserve originals, exclude workspace/runtime metadata, and ask before overwriting conflicts. A private repository needs its root binding (`!repo`), because my own Git commands carry no credential. That checkout does not change the registered root repository or make the subfolder eligible for `!check`."
 
@@ -100,13 +102,18 @@ function alreadyPublishedLine(review: SlackWorkspaceReview, commit: string): str
   return url ? `This reviewed revision was already published: <${mrkdwnEscape(url)}|draft pull request>.` : "This reviewed revision was already published. Use `!publish status` for details."
 }
 
+function pendingPublicationLine(pending: NonNullable<NonNullable<SlackWorkspaceReview["publication"]>["pending"]>): string {
+  if (pending.draftRejection) return DRAFT_REJECTION
+  return `Publication ${pending.requestID} is pending. Use \`!publish retry ${pending.requestID}\` to resume it.`
+}
+
 /** Show the server-resolved reviewed revision, its checks and verification gaps (R2-9.8a). */
 async function publishPreview(services: SlackWorkspaceCommandServices): Promise<string> {
   if (!services.review) return "Publishing is unavailable here. No push or pull request was attempted."
   let review: SlackWorkspaceReview
   try { review = await services.review() } catch { return "The reviewed revision could not be read. No push or pull request was attempted." }
   const pending = review.publication?.pending
-  if (pending) return `Publication ${pending.requestID} is pending. Use \`!publish retry ${pending.requestID}\` to resume it.`
+  if (pending) return pendingPublicationLine(pending)
   const { repository, head, checks, coverage } = review.review
   if (!repository) return "No repository is bound in this thread, so there is no reviewed revision to publish. Register one with `!repo`, or use the explicit form. " + PUBLISH_USAGE
   if (!head) return "The reviewed checkout head could not be verified yet, so there is nothing to publish. Continue work in Work, then try `!publish` again. " + PUBLISH_USAGE
@@ -168,7 +175,8 @@ function parseSlackPublication(args: string): Omit<PublicationRequest, "requestI
 async function publishStatus(services: SlackWorkspaceCommandServices): Promise<string> {
   const response = await services.publishStatus?.()
   if (!response?.ok) return "Publication status is unavailable."
-  const details = await response.json() as { pending?: { requestID?: unknown }; publication?: unknown }
+  const details = await response.json() as { pending?: { requestID?: unknown; draftRejection?: unknown }; publication?: unknown }
+  if (isDraftRejectionStatus(details.pending?.draftRejection)) return DRAFT_REJECTION
   const id = details.pending?.requestID
   if (typeof id === "string" && WORKSPACE_UUID.test(id)) return `Publication is pending. Use \`!publish retry ${id}\` to resume it.`
   if (details.publication) return describePublication(Response.json(details))
@@ -223,6 +231,7 @@ async function describePublication(response: Response): Promise<string> {
 
 function publicationRefusal(body: { error?: unknown; code?: unknown; requestID?: unknown }): string {
   const reason = typeof body.error === "string" ? body.error : "Publication was refused."
+  if (body.code === "WORKSPACE_DRAFT_CREATION_REJECTED" || body.code === "WORKSPACE_DRAFT_RESOLUTION_BLOCKED") return reason
   if (body.code === "WORKSPACE_PUBLICATION_PENDING" && typeof body.requestID === "string" && WORKSPACE_UUID.test(body.requestID)) {
     return `${reason} Use \`!publish retry ${body.requestID}\`.`
   }
