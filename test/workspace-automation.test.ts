@@ -174,6 +174,30 @@ describe("workspace automation Worker API", () => {
     expect(expired.runs[0]?.turnHistoryPath).toBeUndefined()
   })
 
+  it("projects the stopped turn without changing its admitted automation receipt after restart", async () => {
+    const key = defaultConversationKey("automation:stop-after-admission")
+    const stub = env.CONVERSATION.getByName(key)
+    expect((await save(key, await profile(key), {})).status).toBe(200)
+    const started = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+    expect(started.status).toBe(200)
+    const accepted = await started.json<{ run: { runID: string; turnID: string } }>()
+    const { run: { turnID } } = accepted
+
+    const stopped = await SELF.fetch(origin + "/api/conversations/" + encodeURIComponent(key) + "/turns/" + turnID + "/cancel", {
+      method: "POST", headers, body: "{}",
+    })
+    expect(stopped.status).toBe(202)
+    expect(await stopped.json()).toMatchObject({ ok: true, cancellation: { queuedCleared: true, settled: true } })
+    await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+
+    const history = await (await api(key, "automation")).json()
+    expect(history).toMatchObject({ runs: [{ ...accepted.run, status: "queued", executionState: "cancelled",
+      turnHistoryPath: "/workspace/?conversation=" + encodeURIComponent(key) + "&turn=" + turnID }] })
+    const duplicate = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+    expect(await duplicate.json()).toEqual(accepted)
+    expect(await (await api(key, "automation")).json()).toEqual(history)
+  })
+
   it("blocks an occurrence after scope changes and retires the rule on workspace discard", async () => {
     const key = defaultConversationKey("automation:discard-scope")
     const fixedNow = futureAnchor().at
