@@ -79,7 +79,7 @@ for (const scale of [999, 1000]) test("independently checks the exported patch f
     }
     expect(result.check).toEqual({ assignment: plan.assignment, criteria, checker, workspace,
       patch: result.patch, tree, signature, completed: true, pass: scale === 1000 })
-    expect(result.workspace).toBe(workspace)
+    expect(result.workspace).toBe(evidence.snapshot.workspace)
     expect(result.patch).toBe(evidence.snapshot.patch)
     expect(result.tree).toBe(evidence.snapshot.tree)
     expect(result.checker).toBe(checker)
@@ -112,6 +112,16 @@ test("declines a fresh assignment outside the independent check's coverage", () 
     await expect(inspectPatch({ scratch, plan, initial: before, captured, evidence, checker })).rejects.toThrow("Unsupported criteria")
     const changed = { ...plan, goal: digest("Replace the consumer") }
     await expect(inspectPatch({ scratch, plan: changed, initial: before, captured, evidence, checker })).rejects.toThrow("Unsupported goal")
+  }))
+
+test("refuses a checker pin that differs from the checker on disk", () =>
+  fixture(async (scratch, root, branch) => {
+    const plan = reviewPlan(branch, receiptFor(branch))
+    const initial = await capture(root, branch)
+    const { captured, evidence } = await evidenceFor(root, plan)
+    await expect(inspectPatch({
+      scratch, plan, initial, captured, evidence, checker: digest("previous checker"),
+    })).rejects.toThrow("Checker changed")
   }))
 
 test("observes workspace drift between capture and independent review", () =>

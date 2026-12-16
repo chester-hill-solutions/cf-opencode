@@ -186,8 +186,10 @@ export async function inspectPatch(input: PatchInspection) {
     const pass = contract.toString() === '{"unit":"mill","scale":1000}\n'
     await capture(join(scratch, "checkout"), plan.branch)
     const workspace = await currentWorkspace(scratch, binding)
+    const observedChecker = await freezeChecker()
+    assert.equal(observedChecker, checker, "Checker changed")
     return {
-      tree: revision.tree, workspace, patch: patchSHA, checker,
+      tree: revision.tree, workspace, patch: patchSHA, checker: observedChecker,
       check: { assignment: plan.assignment, criteria, checker, tree: revision.tree, workspace: evidence.snapshot.workspace, patch: patchSHA, pass },
     }
   } finally {
@@ -208,7 +210,6 @@ export async function independentChecker() {
     async inspect(input: CheckerInspection) {
       const { completed } = input
       const proof = await inspectPatch({ ...input, checker })
-      assert.equal(proof.checker, checker, "Checker changed")
       const { assignment, criteria, tree, workspace, patch, pass } = proof.check
       const message = JSON.stringify(["repository-check-v1", assignment, criteria, checker, tree, workspace, patch, pass, completed])
       const signature = sign(null, Buffer.from(message), pair.privateKey).toString("hex")
