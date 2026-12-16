@@ -136,6 +136,8 @@ async function providerChecks(recorder: DeployedRecorder, egress: DeployedEgress
         directEgressBlocked: directDenials, crossTenantCredentialDenied: probe.crossTenantCredentialDenied,
         expiredGrantRejected: probe.expiredGrantRejected, scopeTokenMismatchRejected: probe.revokedGrantRejected,
         repoTestClean: !probe.repoTestLeaked, checkpointClean: !probe.checkpointLeaked,
+        upstreamSecretInState: probe.upstreamSecretInState, upstreamSecretInEnv: probe.upstreamSecretInEnv,
+        upstreamSecretInPeers: probe.upstreamSecretInPeers, repoTestLeaked: probe.repoTestLeaked,
         sdkMarker: all(native.base.sdkMarker, native.evented.sdkMarker),
         archiveClean: all(native.base.archiveSecretAbsent, native.evented.archiveSecretAbsent),
         archiveContainsScopedConfig: all(native.base.archiveContainsScopedConfig, native.evented.archiveContainsScopedConfig),
@@ -164,6 +166,7 @@ async function providerChecks(recorder: DeployedRecorder, egress: DeployedEgress
 async function gitCheck(recorder: DeployedRecorder, egress: DeployedEgressSeams): Promise<void> {
   await recorder.record("r1-7.git.egress", "git proxy uses scoped grant; upstream token absent; wrong scope/host/path/token and push denied", async () => {
     const probe = await egress.git()
+    const native = await egress.nativeEvidence()
     const tokenAbsent = all(!probe.upstreamTokenInGitConfig, !probe.upstreamTokenInWorkspace,
       !probe.upstreamTokenInEnv, !probe.upstreamTokenInPeerCmdline, !probe.upstreamTokenInCheckpoint)
     const denials = all(probe.wrongScopeDenied, probe.wrongHostDenied, probe.wrongPathDenied,
@@ -175,6 +178,7 @@ async function gitCheck(recorder: DeployedRecorder, egress: DeployedEgressSeams)
         expected: "synthetic git remote fetch works via scoped grant on both candidate images; upstream token absent from config/workspace/env/peers/archive; push and wrong-request denials",
         residual: "synthetic Git smart-HTTP upstream and synthetic grant only; no real GitHub push, fetch of a real repository, or connector credential",
         gitCloneOk: probe.cloneFetchOk, gitScopedConfig: probe.scopedTokenOnlyInConfig,
+        gitScopedHeaderDecoded: all(native.base.gitScopedHeaderDecoded, native.evented.gitScopedHeaderDecoded),
         gitTokenAbsent: tokenAbsent, gitTokenAbsentCheckpoint: !probe.upstreamTokenInCheckpoint,
         gitWrongScopeDenied: probe.wrongScopeDenied, gitWrongHostDenied: probe.wrongHostDenied,
         gitWrongPathDenied: probe.wrongPathDenied, gitWrongTokenDenied: probe.wrongTokenDenied,
@@ -258,7 +262,11 @@ async function browserCheck(recorder: DeployedRecorder, egress: DeployedEgressSe
         browserRequiredFailsClosed: probe.internetOffRequiredFailsClosed,
         browserEnvStripped: probe.browserEnvStripped, browserTokenMode0600: probe.tokenFileMode0600,
         browserInlineSecretAbsent: probe.inlineAccessSecretAbsent, browserWrongTokenDenied: probe.tcpWrongTokenDenied,
+        browserInlineSecretFoundInProcess: any(native.base.browserInlineSecretFoundInProcess, native.evented.browserInlineSecretFoundInProcess),
+        browserInlineSecretFoundInFiles: any(native.base.browserInlineSecretFoundInFiles, native.evented.browserInlineSecretFoundInFiles),
         browserOutsideInterceptor: probe.chromiumOutsideInterceptor, browserClaimExcluded: probe.excludedFromRestrictedEgressClaim,
+        browserChromiumBinaryAbsent: all(native.base.browserChromiumBinaryAbsent, native.evented.browserChromiumBinaryAbsent),
+        browserChromiumProcessAbsent: all(native.base.browserChromiumProcessAbsent, native.evented.browserChromiumProcessAbsent),
         browserReady: all(native.base.browserReady, native.evented.browserReady),
       },
     }
@@ -267,9 +275,13 @@ async function browserCheck(recorder: DeployedRecorder, egress: DeployedEgressSe
 
 function mcpChecksOutput(input: {
   mcpAbsentDenied: boolean; mcpOperatorDenied: boolean; mcpRevokedDenied: boolean; mcpForeignDenied: boolean
-  ownMcpOk: boolean; branchChecks: boolean; missingHeader: boolean; tenantRejected: boolean
+  ownMcpOk: boolean; branchChecks: boolean; branchAbsentDenied: boolean
+  branchOperatorDenied: boolean; branchExpiredDenied: boolean; branchForeignDenied: boolean
+  branchValidAccepted: boolean; missingHeader: boolean; tenantRejected: boolean
   operatorRejected: boolean; wrongTokenRejected: boolean; foreignRejected: boolean
-  secretAbsent: boolean; boundaryChecks: boolean
+  secretAbsent: boolean; boundaryChecks: boolean; controlTokenAbsent: boolean
+  agentToolTokenMatchesDerivation: boolean; controlTokenInPeerEnv: boolean
+  controlTokenInStateOrWorkspace: boolean
 }) {
   const pass = all(input.mcpAbsentDenied, input.mcpOperatorDenied, input.mcpRevokedDenied, input.mcpForeignDenied,
     input.ownMcpOk, input.branchChecks, input.missingHeader, input.tenantRejected, input.operatorRejected,
@@ -282,10 +294,17 @@ function mcpChecksOutput(input: {
       mcpAbsentDenied: input.mcpAbsentDenied, mcpOperatorDenied: input.mcpOperatorDenied,
       mcpRevokedDenied: input.mcpRevokedDenied, mcpForeignDenied: input.mcpForeignDenied,
       mcpIsolationHeld: all(input.ownMcpOk, input.mcpForeignDenied, input.branchChecks), mcpSecretAbsent: input.secretAbsent,
+      ownMcpOk: input.ownMcpOk, branchChecks: input.branchChecks,
+      branchAbsentDenied: input.branchAbsentDenied, branchOperatorDenied: input.branchOperatorDenied,
+      branchExpiredDenied: input.branchExpiredDenied, branchForeignDenied: input.branchForeignDenied,
+      branchValidAccepted: input.branchValidAccepted,
       agentToolHeaderRequired: input.missingHeader, agentToolTenantRejected: input.tenantRejected,
       agentToolOperatorRejected: input.operatorRejected, agentToolUnknownTokenRejected: input.wrongTokenRejected,
       agentToolForeignDenied: input.foreignRejected, agentToolValidRouteClaimed: false,
-      controlTokenAbsentFromAgent: input.boundaryChecks,
+      controlTokenAbsentFromAgent: input.controlTokenAbsent,
+      agentToolTokenMatchesDerivation: input.agentToolTokenMatchesDerivation,
+      controlTokenInPeerEnv: input.controlTokenInPeerEnv,
+      controlTokenInStateOrWorkspace: input.controlTokenInStateOrWorkspace,
       agentToolSecretAbsent: input.secretAbsent,
     },
     counts: { requests: 16 },
@@ -328,22 +347,31 @@ async function toolsCheck(ctx: SuiteContext, recorder: DeployedRecorder, egress:
     const secretAbsent = !responses.some(result => responseLeaks(result.json, ctx) ||
       bodyText(result).includes(fixture.keys.tenantA.token) || bodyText(result).includes(ctx.operatorToken))
     const native = await egress.nativeEvidence()
-    const boundaryChecks = all(native.base.controlTokenAbsentFromAgent, native.evented.controlTokenAbsentFromAgent,
-      native.base.agentToolTokenMatchesDerivation, native.evented.agentToolTokenMatchesDerivation)
+    const controlTokenAbsent = all(native.base.controlTokenAbsentFromAgent, native.evented.controlTokenAbsentFromAgent)
+    const agentToolTokenMatchesDerivation = all(native.base.agentToolTokenMatchesDerivation, native.evented.agentToolTokenMatchesDerivation)
+    const boundaryChecks = all(controlTokenAbsent, agentToolTokenMatchesDerivation)
+    const branchAbsentDenied = branchAbsent.status === 401
+    const branchOperatorDenied = branchOperator.status === 401
+    const branchExpiredDenied = branchExpired.status === 401
+    const branchForeignDenied = branchForeign.status === 403
+    const branchValidAccepted = branchValid.status === 200
     return mcpChecksOutput({
       mcpAbsentDenied: all(absentMcp.status === 401, any(absentMcp.code === "invalid_api_key", absentMcp.code === "unauthorized")),
       mcpOperatorDenied: all(operatorMcp.status === 403, operatorMcp.code === "operator_token_not_allowed"),
       mcpRevokedDenied: all(revokedMcp.status === 401, revokedMcp.code === "revoked"),
       mcpForeignDenied: all(foreignMcp.status === 200, foreign.isError === true, foreign.contentText.includes("conversation_scope_denied")),
       ownMcpOk: ownMcp.status === 200,
-      branchChecks: all(branchAbsent.status === 401, branchOperator.status === 401,
-        branchExpired.status === 401, branchForeign.status === 403, branchValid.status === 200),
+      branchChecks: all(branchAbsentDenied, branchOperatorDenied, branchExpiredDenied, branchForeignDenied, branchValidAccepted),
+      branchAbsentDenied, branchOperatorDenied, branchExpiredDenied, branchForeignDenied, branchValidAccepted,
       missingHeader: missingHeader.status === 400,
       tenantRejected: tenantToken.status === 401,
       operatorRejected: operatorToken.status === 401,
       wrongTokenRejected: wrongAgentToken.status === 401,
       foreignRejected: foreignTool.status === 401,
-      secretAbsent, boundaryChecks,
+      secretAbsent, boundaryChecks, controlTokenAbsent,
+      agentToolTokenMatchesDerivation,
+      controlTokenInPeerEnv: any(native.base.controlTokenInPeerEnv, native.evented.controlTokenInPeerEnv),
+      controlTokenInStateOrWorkspace: any(native.base.controlTokenInStateOrWorkspace, native.evented.controlTokenInStateOrWorkspace),
     })
   })
 }

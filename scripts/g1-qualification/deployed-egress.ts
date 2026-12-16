@@ -47,7 +47,11 @@ export interface DeployedNativeEvidence {
     image: string; profile: string; commit: string; sourceHashMatch: boolean; pathObserved: boolean
     browserReady: boolean; sdkMarker: boolean; archiveSecretAbsent: boolean; archiveContainsScopedConfig: boolean
     expiredGrantRejected: boolean; scopeTokenMismatchRejected: boolean; upstreamUnavailable: boolean
-    restoredProxyHealthy: boolean; controlTokenAbsentFromAgent: boolean; agentToolTokenMatchesDerivation: boolean
+    restoredProxyHealthy: boolean; gitScopedHeaderDecoded: boolean
+    browserInlineSecretFoundInProcess: boolean; browserInlineSecretFoundInFiles: boolean
+    browserChromiumBinaryAbsent: boolean; browserChromiumProcessAbsent: boolean
+    controlTokenAbsentFromAgent: boolean; controlTokenInPeerEnv: boolean
+    controlTokenInStateOrWorkspace: boolean; agentToolTokenMatchesDerivation: boolean
   }
   evented: DeployedNativeEvidence["base"]
   trusted: {
@@ -232,7 +236,14 @@ export class DeployedEgress implements DeployedEgressSeams {
         scopeTokenMismatchRejected: bool(receipt.scopeTokenMismatchRejected),
         upstreamUnavailable: bool(receipt.upstreamUnavailable),
         restoredProxyHealthy: bool(receipt.restoredProxyHealthy),
+        gitScopedHeaderDecoded: bool(probe.git.scopedHeaderDecoded),
+        browserInlineSecretFoundInProcess: bool(probe.browser.inlineSecretFoundInProcess),
+        browserInlineSecretFoundInFiles: bool(probe.browser.inlineSecretFoundInFiles),
+        browserChromiumBinaryAbsent: bool(probe.browser.chromiumBinaryAbsent),
+        browserChromiumProcessAbsent: bool(probe.browser.chromiumProcessAbsent),
         controlTokenAbsentFromAgent: bool(probe.boundary.controlTokenAbsentFromAgent),
+        controlTokenInPeerEnv: bool(probe.boundary.controlTokenInPeerEnv),
+        controlTokenInStateOrWorkspace: bool(probe.boundary.controlTokenInStateOrWorkspace),
         agentToolTokenMatchesDerivation: bool(probe.boundary.agentToolTokenMatchesDerivation),
       }
     }

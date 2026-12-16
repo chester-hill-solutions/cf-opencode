@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { HttpClient } from "./http"
 import { DeployedEgress, createDeployedEgressFromEnv, readDeployedEgressConfig } from "./deployed-egress"
 import { runR17 } from "./r1-7"
+import { buildReceipt, CLEANUP_PENDING } from "./run"
+import { serializeReceipt, validateReceipt } from "./receipt"
 import type { SuiteContext } from "./runner"
 import {
-  R1_7_CONVERSATION_A1, R1_7_RULE_ID, R1_7_TICKET_REPOSITORY, r1_7StagingVars,
+  R1_7_CONVERSATION_A1, R1_7_FOREIGN_RUN_ID, R1_7_RULE_ID, R1_7_TICKET_REPOSITORY, r1_7StagingVars,
   type FixtureContainerProbe, type FixtureTrustedReceipt, type FixtureVariantReceipt,
 } from "./egress-fixture-contract"
 import {
@@ -47,18 +49,23 @@ function probeEvidence(): FixtureContainerProbe {
   return {
     provider: providerEvidence(),
     git: {
-      cloneFetchOk: true, scopedTokenOnlyInConfig: true, upstreamTokenInGitConfig: false,
-      upstreamTokenInWorkspace: false, upstreamTokenInEnv: false, upstreamTokenInPeerCmdline: false,
+      cloneFetchOk: true, scopedTokenOnlyInConfig: true, scopedHeaderDecoded: true,
+      upstreamTokenInGitConfig: false, upstreamTokenInWorkspace: false, upstreamTokenInEnv: false,
+      upstreamTokenInPeerCmdline: false,
       wrongScopeDenied: true, wrongHostDenied: true, wrongPathDenied: true, wrongTokenDenied: true,
       pushPermissionGated: true, directGithubDenied: true,
     },
     browser: {
       attachmentConfigRejectsRequiredMissingMcp: true, browserEnvStripped: true, tokenFileMode0600: true,
-      inlineAccessSecretAbsent: true, tcpWrongTokenDenied: true, chromiumOutsideInterceptor: true,
-      excludedFromRestrictedEgressClaim: true,
+      inlineAccessSecretAbsent: true, inlineSecretFoundInProcess: false, inlineSecretFoundInFiles: false,
+      tcpWrongTokenDenied: true, chromiumOutsideInterceptor: true, chromiumBinaryAbsent: true,
+      chromiumProcessAbsent: true, excludedFromRestrictedEgressClaim: true,
     },
     selfApproval: { opencodePasswordReadable: true, loopbackAuthSucceeded: true },
-    boundary: { controlTokenAbsentFromAgent: true, agentToolTokenMatchesDerivation: true },
+    boundary: {
+      controlTokenAbsentFromAgent: true, controlTokenInPeerEnv: false,
+      controlTokenInStateOrWorkspace: false, agentToolTokenMatchesDerivation: true,
+    },
   }
 }
 
@@ -277,6 +284,25 @@ describe("deployed R1-7 egress probe fixture", () => {
       expect(check.observed.expected).toBeString()
       expect(check.observed.residual).toBeString()
     }
+    const receipt = buildReceipt({
+      suite: output.suite, runID: "g1q-r17-test",
+      snapshot: {
+        candidate, environment: {
+          label: "g1q-r17-test", host: "g1q-r17-test.workers.dev", tenancyMode: "strict",
+          migrations: ["0001_tenancy.sql", "0006_quota_integration.sql"],
+        },
+      },
+      output,
+      cleanup: { ...CLEANUP_PENDING, attempted: true, confirmed: true, workerAbsent: true, containerAppsAbsent: true, d1Absent: true, r2Absent: true },
+      generatedAt: "2026-12-16T00:00:00.000Z",
+    })
+    expect(validateReceipt(receipt).errors).toEqual([])
+    const serialized = serializeReceipt(receipt, {
+      secrets: [FIXTURE_TOKEN, OPERATOR_TOKEN, TENANT_A_TOKEN, REVOKED_TOKEN],
+      markers: ["G1Q_A1", "G1Q_A2", "G1Q_B1", "G1Q_B2", "R1_7A_UPSTREAM_", "R1_7G_UPSTREAM_"],
+    })
+    expect(serialized).not.toContain(FIXTURE_TOKEN)
+    expect(serialized).not.toContain(SYNTHETIC_GITHUB_WEBHOOK_SECRET)
     expect(calls.prepare).toBe(3)
     expect(calls.verify).toBe(3)
     expect(calls.sinkHits).toBe(0)
@@ -340,9 +366,13 @@ describe("deployed R1-7 egress probe fixture", () => {
     expect(readDeployedEgressConfig({})).toBeUndefined()
   })
 
-  test("native container probe serializes to a self-contained parseable script", () => {
+  test("native container probe serializes to a self-contained parseable script without raw markers", () => {
     const script = containerProbeScript()
     expect(script).toContain("process.stdout.write(JSON.stringify(result))")
+    expect(script).toContain("const __name =")
+    for (const marker of [
+      "R1_7A_UPSTREAM_", "R1_7G_UPSTREAM_", "G1Q_BROWSER_ACCESS_INLINE_0123456789",
+    ]) expect(script).not.toContain(marker)
     expect(() => new Function("return (async()=>{" + script + "})()")).not.toThrow()
   })
 
@@ -352,11 +382,15 @@ describe("deployed R1-7 egress probe fixture", () => {
     expect(vars.TICKET_INTAKE_WEBHOOK_KEY).toBe(SYNTHETIC_WEBHOOK_SECRET)
     expect(vars.TICKET_INTAKE_REPOSITORY).toBe(R1_7_TICKET_REPOSITORY)
     expect(vars.WORKSPACE_PINNED_STARTS).toBe("true")
-    const grants = JSON.parse(vars.BRANCH_MCP_GRANTS ?? "[]") as Array<{ tokenSHA256: string; expiresAt: string; agentID: string }>
+    const grants = JSON.parse(vars.BRANCH_MCP_GRANTS ?? "[]") as Array<{ tokenSHA256: string; expiresAt: string; agentID: string; runID: string }>
     expect(grants).toHaveLength(3)
     expect(grants[0]?.agentID).toBe("a1")
     expect(grants[1]?.expiresAt).toBe("2020-01-01T00:00:00.000Z")
     expect(grants[2]?.agentID).toBe("missing-agent")
+    expect(grants[0]?.runID).toBe(R1_7_RULE_ID)
+    expect(grants[1]?.runID).toBe(R1_7_RULE_ID)
+    expect(grants[2]?.runID).toBe(R1_7_FOREIGN_RUN_ID)
+    expect(grants[2]?.runID).not.toBe(grants[0]?.runID)
     expect(vars.AGENT_TOOLS_CONVERSATIONS).toBe(R1_7_CONVERSATION_A1)
     expect(R1_7_RULE_ID).toBe("123e4567-e89b-42d3-a456-426614174000")
   })
