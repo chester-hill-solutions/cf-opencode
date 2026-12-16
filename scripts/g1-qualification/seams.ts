@@ -99,6 +99,7 @@ export interface LifecycleTurnReceipt {
   sessionID?: string
   state?: string
   code?: string
+  reason?: string
 }
 
 export interface LifecycleCheckpointRemoval {

@@ -5,7 +5,7 @@ import type {
   LifecycleCheckpointRemoval, LifecycleSeams, LifecycleTurnInput, LifecycleTurnReceipt,
 } from "./seams"
 import { CfCliR2Mutation, type CfStorageCommand } from "./deployed-lifecycle-storage"
-import { G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
+import { safeLifecycleToken, safeResponseDiagnostic } from "./lifecycle-mutation"
 
 export interface DeployedLifecycleOptions {
   client: HttpClient
@@ -89,6 +89,8 @@ function settledObservation(turn: HttpResult, list: HttpResult): SettleObservati
   const active = stringField(listing, "activeTurnID")
   const queueDepth = numberField(listing, "queueDepth") ?? 0
   const sessionID = stringField(listing, "sessionID") ?? stringField(view, "sessionID")
+  const reason = safeLifecycleToken(stringField(view, "admissionFailure")) ??
+    safeLifecycleToken(stringField(view, "failureReason"))
   const done = all(terminalState(state), phase === "idle", active === undefined, queueDepth === 0)
   return {
     done,
@@ -96,6 +98,7 @@ function settledObservation(turn: HttpResult, list: HttpResult): SettleObservati
       ...(stringField(view, "id") ? { turnID: stringField(view, "id") } : {}),
       ...(sessionID ? { sessionID } : {}),
       ...(state ? { state } : {}),
+      ...(reason ? { reason } : {}),
     },
   }
 }
@@ -110,9 +113,17 @@ async function waitSettledTurn(deps: SettleDeps, key: string, token: string, sta
       deps.client.get(conversationPath(deps.fixture, key, "turns"), { token }),
     ])
     const observation = settledObservation(turn, list)
-    if (observation.done) return { ...start, ...observation.receipt, status: start.status }
+    if (observation.done) {
+      const receipt = { ...start, ...observation.receipt, status: start.status }
+      if (observation.receipt.state === "completed") return receipt
+      const state = safeLifecycleToken(observation.receipt.state) ?? "failed"
+      return { ...receipt, code: state === "failed" ? "turn_failed" : `turn_${state}` }
+    }
     if (Date.now() - startedAt >= deps.maxWaitMs) {
-      return { ...start, ...observation.receipt, status: start.status, code: "turn_settle_timeout" }
+      return {
+        ...start, ...observation.receipt, status: start.status,
+        code: "turn_settle_timeout", reason: "timeout",
+      }
     }
     await sleep(deps.pollMs)
   }
@@ -121,16 +132,19 @@ async function waitSettledTurn(deps: SettleDeps, key: string, token: string, sta
 async function settleIdleTurn(
   deps: SettleDeps, key: string, input: LifecycleTurnInput,
 ): Promise<LifecycleTurnReceipt> {
+  // Use the staging-configured default model (preflight pins it to the #642
+  // zero-inference synthetic fixture) so no external or paid provider is called
+  // and the normal immediate-admission path matches G1-C parity coverage.
   const post = await deps.client.post(conversationPath(deps.fixture, key, "messages"), {
-    text: input.text, delivery: "queue", model: G1C_SYNTHETIC_MODEL_REF,
-    idempotencyKey: input.idempotencyKey,
+    text: input.text, delivery: "queue", idempotencyKey: input.idempotencyKey,
   }, { token: input.token })
   const turn = asRecord(at(post.json, "turn"))
   const turnID = stringField(turn, "id")
   if ((post.status !== 200 && post.status !== 202) || !turnID) {
+    const diagnostic = safeResponseDiagnostic(post, "turn_start")
     return {
       status: post.status, ...(turnID ? { turnID } : {}),
-      code: post.code ?? "turn_start_failed",
+      code: post.code ?? diagnostic.code, reason: diagnostic.reason,
     }
   }
   const start: LifecycleTurnReceipt = { status: post.status, turnID }

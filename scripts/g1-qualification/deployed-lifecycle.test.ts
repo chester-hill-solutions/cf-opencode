@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { createDeployedLifecycle } from "./deployed-lifecycle"
 import { CfCliR2Mutation, r2ObjectDeleteArgs, r2ObjectsListArgs } from "./deployed-lifecycle-storage"
 import { HttpClient } from "./http"
-import { checkpointRecorded, historyPreserved, turnAccepted, turnView } from "./lifecycle-mutation"
-import { G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
+import {
+  checkpointRecorded, historyPreserved, safeErrorReason, safeResponseDiagnostic, turnAccepted, turnView,
+} from "./lifecycle-mutation"
 import type { SuiteContext } from "./runner"
 
 const fixture = {
@@ -43,9 +44,51 @@ describe("deployed lifecycle mutation seams", () => {
     })
     expect(result).toEqual({ status: 202, turnID: "turn_settled", sessionID: "ses_one", state: "completed" })
     expect(bodies).toHaveLength(1)
-    expect(await (bodies[0] as Promise<unknown>)).toMatchObject({
-      model: G1C_SYNTHETIC_MODEL_REF, delivery: "queue", idempotencyKey: "g1q-test-settle",
+    const body = await (bodies[0] as Promise<Record<string, unknown>>)
+    expect(body).toMatchObject({ delivery: "queue", idempotencyKey: "g1q-test-settle" })
+    // Uses the staging-configured default (preflight pins it to the #642 fixture model).
+    expect(body).not.toHaveProperty("model")
+  })
+
+  test("fails fast with bounded diagnostics when a settled turn did not complete", async () => {
+    const client = fakeHttp(request => {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/messages")) {
+        return Response.json({ ok: true, queued: true, turn: { id: "turn_failed" } }, { status: 202 })
+      }
+      if (url.pathname.endsWith("/turns/turn_failed")) {
+        return Response.json({ turn: {
+          id: "turn_failed", state: "failed", admissionFailure: "model_unavailable",
+          recovery: { available: false, fromTurnID: null, restored: false },
+        } })
+      }
+      return Response.json({ phase: "idle", activeTurnID: null, queueDepth: 0, turns: [] })
     })
+    const lifecycle = createDeployedLifecycle({ client, operatorToken: "operator", fixture, pollMs: 1 })
+    const result = await lifecycle.settleIdleTurn?.("tenant:ta:agent:a1:CG1A1:test", {
+      token: "tenant", text: "marker", idempotencyKey: "g1q-test-failed",
+    })
+    expect(result).toMatchObject({
+      code: "turn_failed", reason: "model_unavailable", state: "failed", turnID: "turn_failed",
+    })
+  })
+
+  test("maps failure responses to allowlisted tokens without raw bodies", () => {
+    const diagnostic = safeResponseDiagnostic({
+      status: 503, ok: false, headers: {}, latencyMs: 1, attempts: 1,
+      json: { ok: false, error: "checkpoint failed; not recycling" },
+    }, "recycle_restart")
+    expect(diagnostic).toEqual({
+      status: 503, code: "http_503", reason: "checkpoint_failed", stage: "recycle_restart",
+    })
+    const unresolved = safeResponseDiagnostic({
+      status: 409, ok: false, headers: {}, latencyMs: 1, attempts: 1,
+      json: { ok: false, error: "conversation has unresolved work; wait for it to settle before reset or delete" },
+    }, "recycle_stop")
+    expect(unresolved).toEqual({
+      status: 409, code: "http_409", reason: "unresolved_work", stage: "recycle_stop",
+    })
+    expect(safeErrorReason(new Error("idle_close_timeout"))).toBe("timeout")
   })
 
   test("reports a bounded settle timeout instead of hanging", async () => {

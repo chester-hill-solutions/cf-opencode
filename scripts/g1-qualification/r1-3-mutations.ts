@@ -4,12 +4,13 @@ import {
 } from "./runner"
 import type { HttpResult } from "./http"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
-import { G1C_PROMPT_COMPLETE, G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
+import { G1C_PROMPT_COMPLETE } from "../../src/g1c-synthetic"
 import {
   checkpointRecorded, deleteConversation, historyPreserved, leaseForTarget, readDebug,
-  readRecovery, readTurn, readTurns, startActiveTurn, startLifecycleTurn, stopIdleConversation, turnAccepted,
-  turnFromResult, turnIDsFromTurns, turnView, turnsActiveTurnID, turnsCheckpointAt, turnsPhase, turnsQueueDepth,
-  turnsSessionID, type DebugView, type MutationTarget, type TurnStart, type TurnView,
+  readRecovery, readTurn, readTurns, safeErrorReason, safeResponseDiagnostic, startActiveTurn, startLifecycleTurn,
+  stopIdleConversation, stopIdleConversationOutcome, turnAccepted, turnFromResult, turnIDsFromTurns, turnView,
+  turnsActiveTurnID, turnsCheckpointAt, turnsPhase, turnsQueueDepth, turnsSessionID, type DebugView,
+  type MutationTarget, type SafeDiagnostic, type TurnStart, type TurnView,
 } from "./lifecycle-mutation"
 
 async function prepareMutationQuota(ctx: SuiteContext): Promise<void> {
@@ -30,6 +31,28 @@ function failureObservation(status: number, code: string | undefined, extra: Rec
   return { pass: false, observed: { status, code: or(code, "turn_start_failed"), ...extra } }
 }
 
+function turnFailure(start: TurnStart, stage: string) {
+  return failureObservation(start.status, start.code, {
+    ...(start.reason ? { reason: start.reason } : {}), stage,
+  })
+}
+
+function diagnosticObservation(start: TurnStart, stage: string) {
+  if (!startAccepted(start) || !start.turnID) return turnFailure(start, stage)
+  return undefined
+}
+
+async function warmLifecycleTurn(ctx: SuiteContext, target: MutationTarget, suffix: string): Promise<{
+  warm?: TurnStart
+  failure?: ReturnType<typeof turnFailure>
+}> {
+  if (!ctx.lifecycle?.settleIdleTurn) return {}
+  const warm = await startLifecycleTurn(ctx, target, suffix)
+  const failure = diagnosticObservation(warm, suffix)
+  if (failure) return { failure }
+  return { warm }
+}
+
 function stringEquals(value: string | undefined, expected: string | undefined): boolean {
   return typeof value === "string" && value === expected
 }
@@ -44,11 +67,16 @@ function startAccepted(start: TurnStart): boolean {
   return all(turnAccepted(start), start.turnID !== undefined)
 }
 
+function failureDiagnostics(diagnostic: SafeDiagnostic | undefined): Record<string, string> {
+  if (!diagnostic) return {}
+  return { reason: diagnostic.reason, ...(diagnostic.stage ? { stage: diagnostic.stage } : {}) }
+}
+
 async function startIsolationObservation(ctx: SuiteContext, target: MutationTarget) {
   const before = await readDebug(ctx, target.key)
   const beforeRunning = booleanField(before.body, "containerRunning")
   const started = await startActiveTurn(ctx, target, "start")
-  if (started.status !== 200 || !started.turnID) return failureObservation(started.status, started.code)
+  if (started.status !== 200 || !started.turnID) return turnFailure(started, "start_isolation_turn")
   const seams = resolveSeams(ctx)
   const poll = await waitForPoll(seams, seams.turnWaitMaxMs, seams.turnWaitPollMs, async () => {
     const [debug, lease] = await Promise.all([readDebug(ctx, target.key), leaseForTarget(ctx, target)])
@@ -147,6 +175,7 @@ async function activeInspectionObservation(ctx: SuiteContext, target: MutationTa
 interface RecycleScan {
   started: TurnStart
   recycled: { status: number; code?: string; ok: boolean; json?: unknown }
+  recycleDiagnostic?: SafeDiagnostic
   before: DebugView
   after: DebugView
   historyBefore: string[]
@@ -182,10 +211,13 @@ function recycleEvaluation(scan: RecycleScan) {
     generationChanged, checkpointOk, booleanField(scan.after.body, "containerRunning") === true,
     startModeAfter === "image", booleanField(scan.after.body, "snapshot") === false,
     scan.view.recoveryReadable, turnSessionMatched, !scan.leaked)
+  const failure = recycleCompleted ? undefined : scan.recycleDiagnostic
   return {
     pass,
     observed: {
-      status: scan.recycled.status, code: or(scan.recycled.code, ""), recycled: recycleCompleted,
+      status: scan.recycled.status,
+      code: recycleCompleted ? or(scan.recycled.code, "") : or(failure?.code, or(scan.recycled.code, "")),
+      ...failureDiagnostics(failure), recycled: recycleCompleted,
       startModeBefore: or(stringField(scan.before.body, "startMode"), ""), startModeAfter: or(startModeAfter, ""),
       restoredAfterRestart: scan.view.recoveryRestored, restored: scan.view.recoveryRestored,
       sameSession, sameTurnHistory: historyOk, turnHistoryPreserved: historyOk,
@@ -198,7 +230,8 @@ function recycleEvaluation(scan: RecycleScan) {
 
 async function recycleRestartObservation(ctx: SuiteContext, target: MutationTarget) {
   const started = await startLifecycleTurn(ctx, target, "recycle-start")
-  if (!startAccepted(started) || !started.turnID) return failureObservation(started.status, started.code)
+  const startFailure = diagnosticObservation(started, "recycle_start")
+  if (startFailure) return startFailure
   const before = await readDebug(ctx, target.key)
   const turnsBefore = await readTurns(ctx, target)
   const original = {
@@ -210,22 +243,27 @@ async function recycleRestartObservation(ctx: SuiteContext, target: MutationTarg
   const recycled = await ctx.client.post(conversationPath(ctx.fixture, target.key, "recycle?restart=1"), {}, {
     token: target.token,
   })
+  const recycleDiagnostic = restartCycleCompleted({ status: recycled.status, json: recycled.json })
+    ? undefined : safeResponseDiagnostic(recycled, "recycle_restart")
   const turnsAfterRecycle = await readTurns(ctx, target)
   const atRecycle = {
     historyAfterRecycle: turnIDsFromTurns(turnsAfterRecycle),
     sessionAfterRecycle: turnsSessionID(turnsAfterRecycle),
     checkpointAfterRecycle: turnsCheckpointAt(turnsAfterRecycle),
   }
-  let warm: TurnStart | undefined
-  if (ctx.lifecycle?.settleIdleTurn) warm = await startLifecycleTurn(ctx, target, "recycle-warm")
-  if (warm && !startAccepted(warm)) return failureObservation(warm.status, warm.code)
+  const warmed = await warmLifecycleTurn(ctx, target, "recycle_warm")
+  if (warmed.failure) return warmed.failure
+  const warm = warmed.warm
   const [after, turnsAfter] = await Promise.all([readDebug(ctx, target.key), readTurns(ctx, target)])
   const historyAfter = turnIDsFromTurns(turnsAfter)
-  const view = turnView(await readTurn(ctx, target, warm?.turnID ?? started.turnID))
+  const viewTurnID = warm?.turnID ?? started.turnID
+  if (!viewTurnID) return failureObservation(0, "turn_id_missing")
+  const view = turnView(await readTurn(ctx, target, viewTurnID))
   return recycleEvaluation({
     started, before, after, view,
-    recycled: { status: recycled.status, ...(recycled.code ? { code: recycled.code } : {}),
+    recycled: { status: recycled.status, code: recycled.code,
       ok: booleanField(recycled.json, "ok") === true, json: recycled.json },
+    recycleDiagnostic,
     ...original, ...atRecycle, historyAfter,
     sessionAfter: turnsSessionID(turnsAfter),
     genAfter: stringField(after.body, "runtimeGeneration"),
@@ -239,6 +277,8 @@ interface ColdScan {
   before: DebugView
   after: DebugView
   recycle: { status: number; code?: string; json?: unknown }
+  recycleDiagnostic?: SafeDiagnostic
+  invalidateDiagnostic?: SafeDiagnostic
   checkpointBefore?: number
   checkpointAfterRecycle?: number
   genBefore?: string
@@ -258,14 +298,20 @@ function invalidateAcceptable(status: number, error: string): boolean {
 function coldRestoreResult(scan: ColdScan) {
   const generationChanged = all(typeof scan.genBefore === "string", typeof scan.genAfter === "string",
     scan.genBefore !== scan.genAfter)
+  const cycleCompleted = restartCycleCompleted(scan.recycle)
   const pass = all(scan.invalidateAcceptable, scan.snapshotInvalidated,
-    restartCycleCompleted(scan.recycle), scan.cold, scan.sameSession, scan.historyOk,
+    cycleCompleted, scan.cold, scan.sameSession, scan.historyOk,
     typeof scan.checkpointAfterRecycle === "number", generationChanged, scan.view?.recoveryReadable === true,
     !scan.leaked)
+  const failure = cycleCompleted ? (scan.invalidateAcceptable ? undefined : scan.invalidateDiagnostic)
+    : scan.recycleDiagnostic
   return {
     pass,
     observed: {
-      status: scan.recycle.status, code: or(scan.recycle.code, ""), snapshotInvalidated: scan.snapshotInvalidated,
+      status: scan.recycle.status,
+      code: pass ? or(scan.recycle.code, "") : or(failure?.code, or(scan.recycle.code, "")),
+      ...(pass ? {} : failureDiagnostics(failure)),
+      snapshotInvalidated: scan.snapshotInvalidated,
       coldRestoreObserved: scan.cold, startModeBefore: or(stringField(scan.before.body, "startMode"), ""),
       startModeAfter: or(scan.startMode, ""), restoredAfterRestart: or(scan.view?.recoveryRestored, false),
       restored: or(scan.view?.recoveryRestored, false), sameSession: scan.sameSession,
@@ -294,12 +340,15 @@ async function coldRestoreObservation(ctx: SuiteContext, target: MutationTarget)
   const recycle = await ctx.client.post(conversationPath(ctx.fixture, target.key, "recycle?restart=1"), {}, {
     token: target.token,
   })
+  const recycleDiagnostic = restartCycleCompleted({ status: recycle.status, json: recycle.json })
+    ? undefined : safeResponseDiagnostic(recycle, "cold_restore_recycle")
+  const invalidateDiagnostic = accepted ? undefined : safeResponseDiagnostic(invalidate, "snapshot_invalidate")
   const turnsAfterRecycle = await readTurns(ctx, target)
   const checkpointAfterRecycle = turnsCheckpointAt(turnsAfterRecycle)
   const sessionAfterRecycle = turnsSessionID(turnsAfterRecycle)
-  let warm: TurnStart | undefined
-  if (ctx.lifecycle?.settleIdleTurn) warm = await startLifecycleTurn(ctx, target, "cold-warm")
-  if (warm && !startAccepted(warm)) return failureObservation(warm.status, warm.code)
+  const warmed = await warmLifecycleTurn(ctx, target, "cold_warm")
+  if (warmed.failure) return warmed.failure
+  const warm = warmed.warm
   const [after, turnsAfter] = await Promise.all([readDebug(ctx, target.key), readTurns(ctx, target)])
   const historyAfter = turnIDsFromTurns(turnsAfter)
   const sessionAfter = turnsSessionID(turnsAfter)
@@ -309,6 +358,7 @@ async function coldRestoreObservation(ctx: SuiteContext, target: MutationTarget)
   const result = coldRestoreResult({
     invalidateAcceptable: accepted, snapshotInvalidated, before, after,
     recycle: { status: recycle.status, code: recycle.code, json: recycle.json },
+    recycleDiagnostic, invalidateDiagnostic,
     checkpointBefore, checkpointAfterRecycle, genBefore, genAfter: stringField(after.body, "runtimeGeneration"),
     startMode,
     cold: all(startMode === "image", booleanField(after.body, "snapshot") === false,
@@ -354,12 +404,6 @@ async function missingCheckpointOffline(ctx: SuiteContext, target: MutationTarge
   }
 }
 
-async function ensureConversationStopped(ctx: SuiteContext, target: MutationTarget): Promise<boolean> {
-  const debug = await readDebug(ctx, target.key)
-  if (booleanField(debug.body, "containerRunning") !== true) return true
-  return stopIdleConversation(ctx, target)
-}
-
 function restoreFailureProbe(recovery: { json?: unknown }, turn: { json?: unknown }) {
   const local = asRecord(at(recovery.json, "local"))
   const head = asRecord(at(local, "queue", "head"))
@@ -374,13 +418,16 @@ function restoreFailureProbe(recovery: { json?: unknown }, turn: { json?: unknow
 async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarget) {
   const remove = ctx.lifecycle?.removeCheckpointArchives
   if (!remove) return { pass: false, observed: { status: 0, code: "checkpoint_removal_seam_unavailable" } }
-  const stopped = await ensureConversationStopped(ctx, target)
-  if (!stopped) {
+  const stop = await stopIdleConversationOutcome(ctx, target)
+  if (!stop.stopped) {
     return {
       pass: false,
       observed: {
-        status: 0, code: "conversation_stop_failed", checkpointScoped: false,
-        missingCheckpointVisible: false, failVisible: false, noStateLoss: true, restored: false,
+        status: stop.status, code: "conversation_stop_failed",
+        reason: or(stop.reason, "stop_failed"), stage: or(stop.stage, "recycle_stop"),
+        containerRunning: stop.containerRunning === true, leaseRetained: stop.leaseRetained === true,
+        checkpointScoped: false, missingCheckpointVisible: false, failVisible: false,
+        noStateLoss: true, restored: false,
       },
     }
   }
@@ -390,7 +437,8 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
     return {
       pass: false,
       observed: {
-        status: 0, code: or(removal.code, "checkpoint_archive_missing"), checkpointScoped: false,
+        status: 0, code: or(removal.code, "checkpoint_archive_missing"), reason: "archive_removal_failed",
+        stage: "checkpoint_removal", checkpointScoped: false,
         missingCheckpointVisible: false, failVisible: false, noStateLoss: true, restored: false,
       },
     }
@@ -400,11 +448,18 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
   const sessionBefore = turnsSessionID(turnsBefore)
   const post = await ctx.client.post(conversationPath(ctx.fixture, target.key, "messages"), {
     text: `${ctx.fixture.markers.a1} ${G1C_PROMPT_COMPLETE}`, delivery: "queue",
-    model: G1C_SYNTHETIC_MODEL_REF, idempotencyKey: `g1q-${ctx.runID}-missing-restore`,
+    idempotencyKey: `g1q-${ctx.runID}-missing-restore`,
   }, { token: target.token })
   const turnID = turnFromResult(post).id
   if (!any(post.status === 202, post.status === 200) || !turnID) {
-    return { pass: false, observed: { status: post.status, code: or(post.code, "restore_turn_start_failed"), checkpointScoped: true } }
+    const diagnostic = safeResponseDiagnostic(post, "missing_restore_start")
+    return {
+      pass: false,
+      observed: {
+        status: post.status, code: or(post.code, or(diagnostic.code, "restore_turn_start_failed")),
+        ...failureDiagnostics(diagnostic), checkpointScoped: true,
+      },
+    }
   }
   const seams = resolveSeams(ctx)
   const poll = await waitForPoll(seams, Math.max(seams.turnWaitMaxMs, 120_000), seams.turnWaitPollMs, async () => {
@@ -436,16 +491,39 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
   }
 }
 
+async function idleCloseTimeoutObservation(ctx: SuiteContext, target: MutationTarget, error: unknown) {
+  const reason = safeErrorReason(error)
+  const [debug, lease, turns] = await Promise.all([
+    readDebug(ctx, target.key), leaseForTarget(ctx, target), readTurns(ctx, target),
+  ])
+  const timeout = reason === "timeout"
+  return {
+    pass: false,
+    observed: {
+      status: debug.result.status, code: timeout ? "idle_close_timeout" : "idle_close_failed",
+      reason, stage: "idle_close", phase: or(turnsPhase(turns), ""),
+      containerRunning: booleanField(debug.body, "containerRunning") === true, leaseRetained: lease.held,
+      checkpointBefore: or(turnsCheckpointAt(turns), -1),
+      secretsAbsent: !responseLeaks(debug.result.json, ctx),
+    },
+  }
+}
+
 async function idleCloseObservation(ctx: SuiteContext, target: MutationTarget) {
   if (!ctx.lifecycle) return { pass: false, observed: { code: "lifecycle_seam_unavailable" } }
   const started = await startLifecycleTurn(ctx, target, "idle-start")
-  if (!startAccepted(started) || !started.turnID) return failureObservation(started.status, started.code)
+  const startFailure = diagnosticObservation(started, "idle_start")
+  if (startFailure) return startFailure
   const turnsBefore = await readTurns(ctx, target)
   const historyBefore = turnIDsFromTurns(turnsBefore)
   const checkpointBefore = turnsCheckpointAt(turnsBefore)
   const sessionBefore = turnsSessionID(turnsBefore)
   const leaseBefore = await leaseForTarget(ctx, target)
-  await ctx.lifecycle.idleClose(target.key)
+  try {
+    await ctx.lifecycle.idleClose(target.key)
+  } catch (error) {
+    return idleCloseTimeoutObservation(ctx, target, error)
+  }
   const [after, leaseAfter, turns] = await Promise.all([
     readDebug(ctx, target.key), leaseForTarget(ctx, target), readTurns(ctx, target),
   ])
@@ -455,6 +533,8 @@ async function idleCloseObservation(ctx: SuiteContext, target: MutationTarget) {
   const sameSession = stringEquals(sessionBefore, turnsSessionID(turns))
   const historyOk = historyPreserved(historyBefore, turnIDsFromTurns(turns))
   const resumed = await startLifecycleTurn(ctx, target, "idle-resume")
+  const resumeFailure = diagnosticObservation(resumed, "idle_resume")
+  if (resumeFailure) return resumeFailure
   const [resumedDebug, turnsResumed, resumedLease] = await Promise.all([
     readDebug(ctx, target.key), readTurns(ctx, target), leaseForTarget(ctx, target),
   ])
@@ -528,7 +608,7 @@ async function concurrentScan(ctx: SuiteContext, targetA: MutationTarget, target
 
 async function concurrentObservation(ctx: SuiteContext, targetA: MutationTarget, targetB: MutationTarget) {
   const startB = await startActiveTurn(ctx, targetB, "concurrent-b")
-  if (startB.status !== 200 || !startB.turnID) return failureObservation(startB.status, startB.code)
+  if (startB.status !== 200 || !startB.turnID) return turnFailure(startB, "concurrent_start")
   const scan = await concurrentScan(ctx, targetA, targetB)
   if (!scan || !scan.activeA || !scan.activeB) {
     return { pass: false, observed: { status: 0, code: "concurrent_active_state_timeout", runtimeGenerationPresent: false } }

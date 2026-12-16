@@ -16,7 +16,88 @@ export interface TurnStart {
   turnID?: string
   sessionID?: string
   code?: string
+  reason?: string
   state?: string
+}
+
+export interface SafeDiagnostic {
+  status: number
+  code: string
+  reason: string
+  stage?: string
+}
+
+export interface StopOutcome {
+  stopped: boolean
+  status: number
+  code?: string
+  reason?: string
+  stage?: string
+  containerRunning?: boolean
+  leaseRetained?: boolean
+}
+
+const SAFE_ERROR_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/checkpoint failed|not recycling/i, "checkpoint_failed"],
+  [/stream did not drain/i, "stream_not_drained"],
+  [/container stop was not confirmed/i, "stop_not_confirmed"],
+  [/lease release is pending/i, "lease_release_pending"],
+  [/conversation has unresolved work/i, "unresolved_work"],
+  [/runtime upgrade is pending/i, "runtime_upgrade_pending"],
+  [/workspace cleanup pending/i, "workspace_cleanup_pending"],
+  [/final reply delivery is pending/i, "final_reply_pending"],
+  [/provider repair pending/i, "provider_repair_pending"],
+  [/check execution or delivery is unresolved/i, "check_execution_unresolved"],
+  [/lifecycle jobs are sealed/i, "lifecycle_jobs_sealed"],
+  [/container idle close is pending/i, "idle_close_pending"],
+  [/checkpoint manifest .* missing/i, "checkpoint_archive_missing"],
+  [/model.*unavailable/i, "model_unavailable"],
+  [/not found/i, "not_found"],
+  [/unauthorized|operator token required/i, "unauthorized"],
+]
+
+export function safeLifecycleToken(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim().toLowerCase()
+  return /^[a-z0-9_.-]{1,80}$/.test(trimmed) ? trimmed : undefined
+}
+
+function diagnosticCode(result: HttpResult, body: Record<string, unknown> | undefined): string {
+  const token = safeLifecycleToken(result.code) ?? safeLifecycleToken(body?.code)
+  if (token) return token
+  if (result.status >= 400 || result.status === 0) return `http_${result.status}`
+  return ""
+}
+
+function diagnosticReason(result: HttpResult, body: Record<string, unknown> | undefined): string {
+  const errorText = stringField(body, "error") ?? ""
+  const mapped = SAFE_ERROR_REASONS.find(([pattern]) => pattern.test(errorText))?.[1]
+  if (mapped) return mapped
+  const token = safeLifecycleToken(body?.code) ?? safeLifecycleToken(result.error)
+  if (token) return token
+  if (result.status === 0) return "transport_error"
+  if (result.status >= 400) return `http_${result.status}`
+  return "unknown"
+}
+
+export function safeResponseDiagnostic(result: HttpResult, stage?: string): SafeDiagnostic {
+  const body = asRecord(result.json)
+  const safeStage = safeLifecycleToken(stage)
+  return {
+    status: result.status, code: diagnosticCode(result, body), reason: diagnosticReason(result, body),
+    ...(safeStage ? { stage: safeStage } : {}),
+  }
+}
+
+export function safeErrorReason(error: unknown): string {
+  if (typeof error !== "object" || error === null) return "exception"
+  const record = error as { code?: unknown; message?: unknown }
+  const code = safeLifecycleToken(record.code)
+  if (code) return ["idle_close_timeout", "lease_renewal_timeout", "lease_renewal_no_active_lease"].includes(code)
+    ? "timeout" : code
+  const message = safeLifecycleToken(record.message)
+  if (message) return ["idle_close_timeout", "lease_renewal_timeout"].includes(message) ? "timeout" : message
+  return "exception"
 }
 
 export interface DebugView {
@@ -66,10 +147,12 @@ export async function startActiveTurn(ctx: SuiteContext, target: MutationTarget,
     idempotencyKey: `g1q-${ctx.runID}-${suffix}`,
   }, { token: target.token })
   const turn = turnFromResult(result)
+  const failure = result.status === 200 || result.status === 202 ? undefined : safeResponseDiagnostic(result, "turn_start")
   return {
     status: result.status, ...(turn.id ? { turnID: turn.id } : {}),
     ...(turn.sessionID ? { sessionID: turn.sessionID } : {}),
-    ...(result.code ? { code: result.code } : {}),
+    ...(result.code ? { code: result.code } : failure?.code ? { code: failure.code } : {}),
+    ...(failure?.reason ? { reason: failure.reason } : {}),
   }
 }
 
@@ -183,19 +266,44 @@ export function checkpointRecorded(before: number | undefined, after: number | u
   return before === undefined || after >= before
 }
 
-export async function stopIdleConversation(ctx: SuiteContext, target: MutationTarget, maxWaitMs = 30_000): Promise<boolean> {
+export async function stopIdleConversationOutcome(
+  ctx: SuiteContext, target: MutationTarget, maxWaitMs = 30_000,
+): Promise<StopOutcome> {
+  const [initialDebug, initialLease] = await Promise.all([readDebug(ctx, target.key), leaseForTarget(ctx, target)])
+  const runningNow = booleanField(initialDebug.body, "containerRunning")
+  if (runningNow !== true && !initialLease.held) {
+    return { stopped: true, status: initialDebug.result.status, stage: "already_stopped" }
+  }
   const started = await ctx.client.post(conversationPath(ctx.fixture, target.key, "recycle?restart=0"), {}, {
     token: target.token,
   })
-  if (started.status !== 200) return false
+  if (started.status !== 200) {
+    const diagnostic = safeResponseDiagnostic(started, "recycle_stop")
+    return {
+      stopped: false, status: diagnostic.status, code: diagnostic.code, reason: diagnostic.reason,
+      ...(diagnostic.stage ? { stage: diagnostic.stage } : {}),
+      containerRunning: runningNow === true, leaseRetained: initialLease.held,
+    }
+  }
   const seams = resolveSeams(ctx)
   const poll = await waitForPoll(seams, Math.min(maxWaitMs, seams.turnWaitMaxMs), seams.turnWaitPollMs, async () => {
     const [debug, lease] = await Promise.all([readDebug(ctx, target.key), leaseForTarget(ctx, target)])
     const running = booleanField(debug.body, "containerRunning")
-    const done = debug.result.status === 200 && running === false && !lease.held
+    const done = all(debug.result.status === 200, running === false, !lease.held)
     return { done, value: done }
   })
-  return poll.done
+  if (poll.done) return { stopped: true, status: started.status, stage: "stopped" }
+  const [endDebug, endLease] = await Promise.all([readDebug(ctx, target.key), leaseForTarget(ctx, target)])
+  const endRunning = booleanField(endDebug.body, "containerRunning") === true
+  return {
+    stopped: false, status: started.status, code: "stop_timeout",
+    reason: endRunning ? "container_still_running" : "lease_still_held", stage: "stop_poll",
+    containerRunning: endRunning, leaseRetained: endLease.held,
+  }
+}
+
+export async function stopIdleConversation(ctx: SuiteContext, target: MutationTarget, maxWaitMs = 30_000): Promise<boolean> {
+  return (await stopIdleConversationOutcome(ctx, target, maxWaitMs)).stopped
 }
 
 export async function deleteConversation(ctx: SuiteContext, target: MutationTarget): Promise<HttpResult> {
