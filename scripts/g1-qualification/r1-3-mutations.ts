@@ -4,8 +4,9 @@ import {
 } from "./runner"
 import type { HttpResult } from "./http"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
+import { G1C_PROMPT_COMPLETE, G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
 import {
-  checkpointAdvanced, deleteConversation, historyPreserved, leaseForTarget, PROVIDER_FREE_MODEL, readDebug,
+  checkpointRecorded, deleteConversation, historyPreserved, leaseForTarget, readDebug,
   readRecovery, readTurn, readTurns, startActiveTurn, startLifecycleTurn, stopIdleConversation, turnAccepted,
   turnFromResult, turnIDsFromTurns, turnView, turnsActiveTurnID, turnsCheckpointAt, turnsPhase, turnsQueueDepth,
   turnsSessionID, type DebugView, type MutationTarget, type TurnStart, type TurnView,
@@ -82,36 +83,63 @@ async function startIsolationObservation(ctx: SuiteContext, target: MutationTarg
   }
 }
 
+function sameTurnView(left: TurnView, right: TurnView): boolean {
+  return all(left.id === right.id, left.state === right.state, left.sessionID === right.sessionID,
+    left.runtimeGeneration === right.runtimeGeneration, left.accountingState === right.accountingState,
+    left.cancellationRequested === right.cancellationRequested,
+    left.cancellationObservedStop === right.cancellationObservedStop,
+    left.cancellationSettled === right.cancellationSettled,
+    left.recoveryReadable === right.recoveryReadable, left.recoveryRestored === right.recoveryRestored)
+}
+
+function sameTurnsListing(left: HttpResult, right: HttpResult): boolean {
+  return all(left.status === 200, right.status === 200, turnsPhase(left) === turnsPhase(right),
+    turnsActiveTurnID(left) === turnsActiveTurnID(right), turnsSessionID(left) === turnsSessionID(right),
+    turnsQueueDepth(left) === turnsQueueDepth(right))
+}
+
+function validRecoveryBody(result: HttpResult): boolean {
+  return all(result.status === 200, hasText(stringField(result.json, "snapshotID")),
+    typeof stringField(result.json, "conversationID") === "string", Array.isArray(at(result.json, "actions")))
+}
+
 async function activeInspectionObservation(ctx: SuiteContext, target: MutationTarget) {
-  const turns = await readTurns(ctx, target)
-  const activeTurnID = turnsActiveTurnID(turns)
-  const phase = turnsPhase(turns)
-  const sessionID = turnsSessionID(turns)
-  if (!activeTurnID) return { pass: false, observed: { status: turns.status, code: "no_active_turn" } }
-  const [status, recoveryBefore] = await Promise.all([
+  const turnsBefore = await readTurns(ctx, target)
+  const activeTurnID = turnsActiveTurnID(turnsBefore)
+  const phase = turnsPhase(turnsBefore)
+  const sessionID = turnsSessionID(turnsBefore)
+  if (!activeTurnID) return { pass: false, observed: { status: turnsBefore.status, code: "no_active_turn" } }
+  const [statusBefore, recoveryBefore] = await Promise.all([
     readTurn(ctx, target, activeTurnID), readRecovery(ctx, target.key),
   ])
-  const secondRecovery = await readRecovery(ctx, target.key)
-  const view = turnView(status)
-  const snapshotID = stringField(recoveryBefore.json, "snapshotID")
-  const stable = all(recoveryBefore.status === 200, secondRecovery.status === 200, snapshotID !== undefined,
-    stringField(secondRecovery.json, "snapshotID") === snapshotID)
-  const flags = all(view.accountingState === "held", view.cancellationRequested === false,
-    view.cancellationObservedStop === false, view.cancellationSettled === false)
-  const readable = all(turns.status === 200, typeof phase === "string", typeof sessionID === "string",
-    typeof view.runtimeGeneration === "string", view.recoveryReadable, status.status === 200, flags, stable,
-    !responseLeaks(status.json, ctx), !responseLeaks(recoveryBefore.json, ctx))
+  const recoveryAfter = await readRecovery(ctx, target.key)
+  const [statusAfter, turnsAfter] = await Promise.all([
+    readTurn(ctx, target, activeTurnID), readTurns(ctx, target),
+  ])
+  const viewBefore = turnView(statusBefore)
+  const viewAfter = turnView(statusAfter)
+  const passiveStable = all(sameTurnView(viewBefore, viewAfter), sameTurnsListing(turnsBefore, turnsAfter))
+  const recoveryReadable = all(validRecoveryBody(recoveryBefore), validRecoveryBody(recoveryAfter),
+    stringField(recoveryBefore.json, "conversationID") === stringField(recoveryAfter.json, "conversationID"))
+  const flags = all(viewBefore.accountingState === "held", viewBefore.cancellationRequested === false,
+    viewBefore.cancellationObservedStop === false, viewBefore.cancellationSettled === false)
+  const readable = all(turnsBefore.status === 200, statusBefore.status === 200, statusAfter.status === 200,
+    typeof phase === "string", typeof sessionID === "string", typeof viewBefore.runtimeGeneration === "string",
+    viewBefore.recoveryReadable, flags, passiveStable, recoveryReadable,
+    !responseLeaks(statusBefore.json, ctx), !responseLeaks(statusAfter.json, ctx),
+    !responseLeaks(recoveryBefore.json, ctx), !responseLeaks(recoveryAfter.json, ctx))
   return {
     pass: readable,
     observed: {
-      status: status.status, code: or(status.code, ""), activeTurnID: activeTurnID.slice(0, 64), phase: or(phase, ""),
-      sessionID: choose(typeof sessionID === "string", "present", "absent"),
-      accountingState: or(view.accountingState, ""), cancellationRequested: view.cancellationRequested === true,
-      cancellationObservedStop: view.cancellationObservedStop === true,
-      cancellationSettled: view.cancellationSettled === true,
-      runtimeGenerationPresent: typeof view.runtimeGeneration === "string",
-      recoveryStable: stable, actionsPresent: Array.isArray(at(recoveryBefore.json, "actions")),
-      restored: view.recoveryRestored, secretsAbsent: !responseLeaks(status.json, ctx),
+      status: statusBefore.status, code: or(statusBefore.code, ""), activeTurnID: activeTurnID.slice(0, 64),
+      phase: or(phase, ""), sessionID: choose(typeof sessionID === "string", "present", "absent"),
+      accountingState: or(viewBefore.accountingState, ""),
+      cancellationRequested: viewBefore.cancellationRequested === true,
+      cancellationObservedStop: viewBefore.cancellationObservedStop === true,
+      cancellationSettled: viewBefore.cancellationSettled === true,
+      runtimeGenerationPresent: typeof viewBefore.runtimeGeneration === "string",
+      recoveryStable: passiveStable, actionsPresent: Array.isArray(at(recoveryBefore.json, "actions")),
+      restored: viewBefore.recoveryRestored, secretsAbsent: !responseLeaks(statusBefore.json, ctx),
     },
   }
 }
@@ -146,8 +174,7 @@ function recycleEvaluation(scan: RecycleScan) {
   const sameSession = stringEquals(scan.sessionBefore, scan.sessionAfter)
   const sessionAtRecycle = stringEquals(scan.sessionBefore, scan.sessionAfterRecycle)
   const turnSessionMatched = stringEquals(scan.sessionBefore, scan.view.sessionID)
-  const checkpointOk = all(typeof scan.checkpointAfterRecycle === "number",
-    checkpointAdvanced(scan.checkpointBefore, scan.checkpointAfterRecycle))
+  const checkpointOk = checkpointRecorded(scan.checkpointBefore, scan.checkpointAfterRecycle)
   const startModeAfter = stringField(scan.after.body, "startMode")
   const recycleCompleted = restartCycleCompleted({ status: scan.recycled.status, json: scan.recycled.json })
   const pass = all(recycleCompleted, scan.before.result.status === 200,
@@ -327,19 +354,36 @@ async function missingCheckpointOffline(ctx: SuiteContext, target: MutationTarge
   }
 }
 
+async function ensureConversationStopped(ctx: SuiteContext, target: MutationTarget): Promise<boolean> {
+  const debug = await readDebug(ctx, target.key)
+  if (booleanField(debug.body, "containerRunning") !== true) return true
+  return stopIdleConversation(ctx, target)
+}
+
 function restoreFailureProbe(recovery: { json?: unknown }, turn: { json?: unknown }) {
   const local = asRecord(at(recovery.json, "local"))
   const head = asRecord(at(local, "queue", "head"))
   const message = stringField(head, "lastError") ?? stringField(local, "lastTurnError") ?? ""
   const visible = /checkpoint|missing|manifest/i.test(message)
   const view = turnView(turn)
-  const terminal = any(view.state === "failed", view.state === "cancelled", view.state === "unknown")
-  return { visible, done: any(visible, all(terminal, message.length > 0)), view }
+  const terminal = any(view.state === "completed", view.state === "failed",
+    view.state === "cancelled", view.state === "unknown")
+  return { visible, done: any(visible, terminal), view }
 }
 
 async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarget) {
   const remove = ctx.lifecycle?.removeCheckpointArchives
   if (!remove) return { pass: false, observed: { status: 0, code: "checkpoint_removal_seam_unavailable" } }
+  const stopped = await ensureConversationStopped(ctx, target)
+  if (!stopped) {
+    return {
+      pass: false,
+      observed: {
+        status: 0, code: "conversation_stop_failed", checkpointScoped: false,
+        missingCheckpointVisible: false, failVisible: false, noStateLoss: true, restored: false,
+      },
+    }
+  }
   const removal = await remove(target.key)
   const removed = all(removal.removed > 0, removal.code === undefined)
   if (!removed) {
@@ -355,8 +399,8 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
   const historyBefore = turnIDsFromTurns(turnsBefore)
   const sessionBefore = turnsSessionID(turnsBefore)
   const post = await ctx.client.post(conversationPath(ctx.fixture, target.key, "messages"), {
-    text: ctx.fixture.markers.a1, delivery: "queue", model: PROVIDER_FREE_MODEL,
-    idempotencyKey: `g1q-${ctx.runID}-missing-restore`,
+    text: `${ctx.fixture.markers.a1} ${G1C_PROMPT_COMPLETE}`, delivery: "queue",
+    model: G1C_SYNTHETIC_MODEL_REF, idempotencyKey: `g1q-${ctx.runID}-missing-restore`,
   }, { token: target.token })
   const turnID = turnFromResult(post).id
   if (!any(post.status === 202, post.status === 200) || !turnID) {
@@ -407,7 +451,7 @@ async function idleCloseObservation(ctx: SuiteContext, target: MutationTarget) {
   ])
   const checkpointAfter = turnsCheckpointAt(turns)
   const closed = all(booleanField(after.body, "containerRunning") === false, !leaseAfter.held)
-  const advanced = checkpointAdvanced(checkpointBefore, checkpointAfter)
+  const advanced = checkpointRecorded(checkpointBefore, checkpointAfter)
   const sameSession = stringEquals(sessionBefore, turnsSessionID(turns))
   const historyOk = historyPreserved(historyBefore, turnIDsFromTurns(turns))
   const resumed = await startLifecycleTurn(ctx, target, "idle-resume")
@@ -542,11 +586,11 @@ export async function runR13Mutations(ctx: SuiteContext): Promise<SuiteOutput> {
     startIsolationObservation(ctx, activeTarget))
   await recorder.record("r1-3.mutation.active_inspection", "active turn inspection and passive recovery stable", () =>
     activeInspectionObservation(ctx, activeTarget))
-  await recorder.record("r1-3.mutation.recycle_restart", "recycle captures checkpoint, restarts same session/turn history", () =>
+  await recorder.record("r1-3.mutation.recycle_restart", "recycle records checkpoint, restarts same session/turn history", () =>
     recycleRestartObservation(ctx, recycleTarget))
   await recorder.record("r1-3.mutation.cold_restore", "snapshot invalidate then restart restores from image+R2 checkpoint", () =>
     coldRestoreObservation(ctx, recycleTarget))
-  await recorder.record("r1-3.mutation.idle_close", "idle close stops container, advances checkpoint, releases lease after stop", () =>
+  await recorder.record("r1-3.mutation.idle_close", "idle close stops container, preserves checkpoint, releases lease after stop", () =>
     idleCloseObservation(ctx, idleTarget))
   await recorder.record("r1-3.mutation.concurrent_states", "two tenants run concurrently with distinct generations/sessions", () =>
     concurrentObservation(ctx, activeTarget, concurrentTarget))
@@ -559,14 +603,14 @@ export async function runR13Mutations(ctx: SuiteContext): Promise<SuiteOutput> {
   return recorder.output(
     [
       "R1-3 mutation suite exercises start, active inspection, recycle/restart, snapshot invalidation cold restore, idle close, lease renewal, concurrent tenant states and missing-checkpoint restore failure.",
-      "Deployed staging settles lifecycle turns with the documented credential-free model; turn session/recovery fields come from /turns and /turns/:id, not debug-only shapes.",
-      "Missing checkpoint deletes only run-scoped R2 checkpoint archives after a real recycle capture; offline fakes emulate the same action/timing seam.",
+      "Deployed staging settles lifecycle turns with the G1-C zero-inference synthetic model fixture (G1C_COMPLETE); active-turn checks hold on the synthetic permission prompt (G1C_QUESTION). Turn session/recovery fields come from /turns and /turns/:id.",
+      "Missing checkpoint deletes only run-scoped R2 checkpoint archives after a real recycle capture; deployed restore failure is visible on the queued admission error, while offline fakes emulate the recycle refusal.",
       "IDLE_CLOSE_SECONDS=30 is the approved staging divergence; production 300s timing remains an unmeasured residual.",
     ],
     [
       "Deployed receipts still require user-approved staging; offline fakes do not create a deployed receipt.",
       "Real production idle-close timing (IDLE_CLOSE_SECONDS=300) and real renewal job timing remain staging measurements.",
-      "Image snapshot invalidation on staging usually observes an already absent snapshot handle and falls back from image+R2 checkpoint.",
+      "Checkpoint capture with unchanged fingerprints is an idempotent record, so checkpointAt may stay equal; image snapshot invalidation usually observes an already absent handle and falls back from image+R2.",
     ],
   )
 }

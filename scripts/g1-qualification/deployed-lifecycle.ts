@@ -5,6 +5,7 @@ import type {
   LifecycleCheckpointRemoval, LifecycleSeams, LifecycleTurnInput, LifecycleTurnReceipt,
 } from "./seams"
 import { CfCliR2Mutation, type CfStorageCommand } from "./deployed-lifecycle-storage"
+import { G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
 
 export interface DeployedLifecycleOptions {
   client: HttpClient
@@ -121,7 +122,7 @@ async function settleIdleTurn(
   deps: SettleDeps, key: string, input: LifecycleTurnInput,
 ): Promise<LifecycleTurnReceipt> {
   const post = await deps.client.post(conversationPath(deps.fixture, key, "messages"), {
-    text: input.text, delivery: "queue", model: "opencode/deepseek-v4.1-flash-free",
+    text: input.text, delivery: "queue", model: G1C_SYNTHETIC_MODEL_REF,
     idempotencyKey: input.idempotencyKey,
   }, { token: input.token })
   const turn = asRecord(at(post.json, "turn"))
