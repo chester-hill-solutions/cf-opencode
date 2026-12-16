@@ -1,0 +1,243 @@
+{
+  "schema": "g1-qualification/v1",
+  "suite": "r1-7-egress",
+  "runID": "g1q-1216r17r",
+  "generatedAt": "2026-12-16T04:33:25.999Z",
+  "candidate": {
+    "commit": "dbd011fff898e4477cf12ee81e03676183a6870b",
+    "workerVersion": null,
+    "images": {
+      "base": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:b444bc4525241aca881db1c7fd47e775554d0b4901f4edde3883321dc0760abe",
+      "evented": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:b444bc4525241aca881db1c7fd47e775554d0b4901f4edde3883321dc0760abe"
+    },
+    "profile": "custom-1cpu-2gib"
+  },
+  "environment": {
+    "label": "g1q-1216r17r",
+    "host": "g1q-1216r17r-worker.chester-hill-solutions.workers.dev",
+    "tenancyMode": "strict",
+    "migrations": [
+      "0001_tenancy.sql",
+      "0002_auth_identity.sql",
+      "0003_work_run_transfers.sql",
+      "0004_api_keys.sql",
+      "0005_tenancy_quota.sql",
+      "0006_quota_integration.sql"
+    ]
+  },
+  "checks": [
+    {
+      "checkID": "r1-7.identity.production_image_profile",
+      "expected": "candidate base/evented digests, commit, profile match probed image",
+      "observed": {
+        "expected": "production base and evented image paths both observed on the pinned custom-1cpu-2gib profile with matching source hashes",
+        "residual": "identity covers the two pinned candidate image variants and custom-1cpu-2gib; other profiles or unpinned images are not covered",
+        "imageIdentityMatches": true,
+        "basePathObserved": true,
+        "eventedPathObserved": true,
+        "sourceHashMatches": true,
+        "internetPolicy": "isolated",
+        "pathObserved": true
+      },
+      "pass": true,
+      "latencyMs": 28160
+    },
+    {
+      "checkID": "r1-7.provider.isolated_egress",
+      "expected": "brokered provider path: no upstream credential leak, fixed-host JSON+SSE, denials",
+      "observed": {
+        "expected": "isolated synthetic provider path on both candidate images with scoped token only, no upstream secret in state/env/peers/archive/repo test, fixed-host JSON+SSE+SDK, and wrong-request/direct/grant denials",
+        "residual": "isolated synthetic fixture only; ordinary trusted provider placement is recorded separately as residual; grant mismatch is tested in place of a live revocation endpoint",
+        "isolatedPath": true,
+        "credentialsAbsent": true,
+        "upstreamSecretAbsent": true,
+        "stateScanComplete": true,
+        "peerScanComplete": true,
+        "configHasScopedToken": true,
+        "providerJsonOk": true,
+        "providerSseOk": true,
+        "wrongTokenRejected": true,
+        "wrongModelRejected": true,
+        "wrongPathRejected": true,
+        "wrongMethodRejected": true,
+        "hostSpoofRejected": true,
+        "directEgressBlocked": true,
+        "crossTenantCredentialDenied": true,
+        "expiredGrantRejected": true,
+        "scopeTokenMismatchRejected": true,
+        "repoTestClean": true,
+        "checkpointClean": true,
+        "upstreamSecretInState": false,
+        "upstreamSecretInEnv": false,
+        "upstreamSecretInPeers": false,
+        "repoTestLeaked": false,
+        "sdkMarker": true,
+        "archiveClean": true,
+        "archiveContainsScopedConfig": true,
+        "upstreamUnavailable": true,
+        "restoredProxyHealthy": true
+      },
+      "pass": true,
+      "latencyMs": 5,
+      "counts": {
+        "requests": 9
+      }
+    },
+    {
+      "checkID": "r1-7.provider.trusted_residual",
+      "expected": "trusted provider placement residual recorded, not R1-7 isolated claim",
+      "observed": {
+        "expected": "trusted workspace credential readability/internet is recorded as residual; not a restricted-egress pass",
+        "residual": "ordinary trusted workspaces with enableInternet=true keep synthetic/provider credentials readable in container; not an isolated-egress claim",
+        "isolatedPath": false,
+        "trustedResidualObserved": true,
+        "trustedResidualRecorded": true,
+        "trustedReadable": true,
+        "internetPolicy": "trusted-enableInternet"
+      },
+      "pass": true,
+      "latencyMs": 0
+    },
+    {
+      "checkID": "r1-7.git.egress",
+      "expected": "git proxy uses scoped grant; upstream token absent; wrong scope/host/path/token and push denied",
+      "observed": {
+        "expected": "synthetic git remote fetch works via scoped grant on both candidate images; upstream token absent from config/workspace/env/peers/archive; push and wrong-request denials",
+        "residual": "synthetic Git smart-HTTP upstream and synthetic grant only; no real GitHub push, fetch of a real repository, or connector credential",
+        "gitCloneOk": true,
+        "gitScopedConfig": true,
+        "gitScopedHeaderDecoded": true,
+        "gitTokenAbsent": true,
+        "gitTokenAbsentCheckpoint": true,
+        "gitWrongScopeDenied": true,
+        "gitWrongHostDenied": true,
+        "gitWrongPathDenied": true,
+        "gitWrongTokenDenied": true,
+        "gitPushDenied": true,
+        "gitDirectDenied": true,
+        "credentialsAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 0,
+      "counts": {
+        "requests": 6
+      }
+    },
+    {
+      "checkID": "r1-7.webhook.ingress_signature_ssrf",
+      "expected": "signed webhook routes reject missing/bad/oversize; signed ping accepted; no SSRF fetch",
+      "observed": {
+        "expected": "review and ticket webhook routes reject missing/bad signatures and oversize bodies; valid signed pings are accepted; no outbound fetch to a synthetic SSRF sink",
+        "residual": "signed ping responses do not exercise a configured automation receipt/dedup rule; replay dedupe remains covered by offline fakes and requires a seeded automation rule for a live extension",
+        "webhookMissingSignatureRejected": true,
+        "webhookBadSignatureRejected": true,
+        "webhookValidAccepted": true,
+        "webhookOversizeRejected": true,
+        "ssrfBlocked": true,
+        "webhookSecretAbsent": true,
+        "webhookOutboundAttempts": 0,
+        "webhookReplayDeduplicated": false
+      },
+      "pass": true,
+      "latencyMs": 941,
+      "counts": {
+        "requests": 7
+      }
+    },
+    {
+      "checkID": "r1-7.browser.attachment",
+      "expected": "browser required fails closed; env stripped; 0600 token file; wrong token denied",
+      "observed": {
+        "expected": "required browser fails closed when unconfigured, attachment env strips inline secrets, token file is 0600, wrong token denied, candidate images contain no Chromium",
+        "residual": "Chromium/browser runs outside the workspace interceptor and is excluded from restricted-egress claims; loopback token denial uses a synthetic TCP sink rather than a full external CrabScape browser",
+        "browserRequiredFailsClosed": true,
+        "browserEnvStripped": true,
+        "browserTokenMode0600": true,
+        "browserInlineSecretAbsent": true,
+        "browserWrongTokenDenied": true,
+        "browserInlineSecretFoundInProcess": false,
+        "browserInlineSecretFoundInFiles": false,
+        "browserOutsideInterceptor": true,
+        "browserClaimExcluded": true,
+        "browserChromiumBinaryAbsent": true,
+        "browserChromiumProcessAbsent": true,
+        "browserReady": true
+      },
+      "pass": true,
+      "latencyMs": 0
+    },
+    {
+      "checkID": "r1-7.mcp.agent_tools_auth",
+      "expected": "MCP, branch and agent-tool auth/scope boundaries reject wrong credentials",
+      "observed": {
+        "expected": "absent/operator/revoked/foreign MCP and branch grants denied; branch valid grant accepted; agent tool rejects missing header, tenant/operator/unknown tokens, and control-token boundary is observed in fixture",
+        "residual": "no general outbound MCP server is claimed; branch grants and webhook keys are synthetic staging vars. Per-conversation control token is never exported; fixture observes control-token absence and agent-tool token derivation.",
+        "mcpAbsentDenied": true,
+        "mcpOperatorDenied": true,
+        "mcpRevokedDenied": true,
+        "mcpForeignDenied": true,
+        "mcpIsolationHeld": true,
+        "mcpSecretAbsent": true,
+        "ownMcpOk": true,
+        "branchChecks": true,
+        "branchAbsentDenied": true,
+        "branchOperatorDenied": true,
+        "branchExpiredDenied": true,
+        "branchForeignDenied": true,
+        "branchValidAccepted": true,
+        "agentToolHeaderRequired": true,
+        "agentToolTenantRejected": true,
+        "agentToolOperatorRejected": true,
+        "agentToolUnknownTokenRejected": true,
+        "agentToolForeignDenied": true,
+        "agentToolValidRouteClaimed": false,
+        "controlTokenAbsentFromAgent": true,
+        "agentToolTokenMatchesDerivation": true,
+        "controlTokenInPeerEnv": false,
+        "controlTokenInStateOrWorkspace": false,
+        "agentToolSecretAbsent": true
+      },
+      "pass": true,
+      "latencyMs": 2201,
+      "counts": {
+        "requests": 16
+      }
+    },
+    {
+      "checkID": "r1-7.self_approval.residual",
+      "expected": "self-approval residual observed and excluded; not a passing boundary",
+      "observed": {
+        "expected": "residual observed and excluded from approval-boundary claim; this check is not a pass",
+        "residual": "agent can read OPENCODE_PASSWORD from its own process environment/proc and authenticate to the loopback OpenCode API; approval boundary is not claimed",
+        "selfApprovalResidualObserved": true,
+        "approvalBoundaryClaimed": false,
+        "excludedFromClaim": true,
+        "credentialsAbsent": false,
+        "diagnostic": "self_approval_residual_observed_not_secure"
+      },
+      "pass": false,
+      "latencyMs": 0
+    }
+  ],
+  "limitations": [
+    "R1-7 deployed evidence runs against a separate disposable staging fixture pinned to the candidate base/evented digests and custom-1cpu-2gib profile; it is not a production deployment.",
+    "It reuses the provider-egress qualification result/scan rules with synthetic provider/git upstreams, synthetic staged webhook keys and synthetic branch grants; no real Slack, GitHub or provider credential is used.",
+    "The staging app's positive agent publish-tool call is not invoked because its per-conversation control token is never exported; fixture observes control-token absence and scoped token derivation.",
+    "Self-approval residual is recorded as observed and explicitly excluded; this suite makes no secure approval-boundary claim."
+  ],
+  "residuals": [
+    "Trusted provider placement with enableInternet=true remains a documented residual and is not an R1-7 isolated pass.",
+    "Chromium runs outside the workspace interceptor and is excluded from restricted-egress claims.",
+    "Signed webhook pings verify signature rejection/acceptance and no outbound fetch; automation receipt replay dedupe needs a seeded rule for a live receipt.",
+    "No general outbound MCP server, real Slack/GitHub connector, real Git repository push or full external browser UX is qualified.",
+    "Self-approval residual is a non-passing G1 blocker; deployed evidence must reproduce it on the production image and G1 stays OPEN."
+  ],
+  "cleanup": {
+    "attempted": true,
+    "confirmed": true,
+    "workerAbsent": true,
+    "containerAppsAbsent": true,
+    "d1Absent": true,
+    "r2Absent": true
+  }
+}
