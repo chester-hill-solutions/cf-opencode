@@ -109,7 +109,8 @@ export async function workspacePublishRoute(request: Request, deps: WorkspacePub
   return deps.withLock(() => publish(deps, input))
 }
 
-const SLACK_CONFIRMATION = "workspaceReviewedConfirmation"
+const SLACK_CONFIRMATIONS = "workspaceReviewedConfirmations"
+const CONFIRMATION_LIMIT = 8
 const CONFIRMATION_LIFETIME_MS = 10 * 60_000
 const SLACK_ACTOR = /^[A-Z][A-Z0-9]{1,63}$/
 
@@ -149,8 +150,15 @@ async function prepareConfirmation(deps: WorkspacePublishDeps, { requestID, scop
   if (!binding) return reviewRequired()
   const token = await readyToken(deps, binding)
   if (token instanceof Response) return token
-  const existing = await deps.storage.get<ReviewedConfirmation>(SLACK_CONFIRMATION)
-  if (existing?.requestID === requestID) return replayConfirmation(existing, scope, expected, deps.now())
+  const history = await deps.storage.get<ReviewedConfirmation[]>(SLACK_CONFIRMATIONS) ?? []
+  const now = deps.now()
+  const existing = history.find(item => item.requestID === requestID)
+  if (existing) return replayConfirmation(existing, scope, expected, now)
+  const live = history.filter(item => item.expiresAt > now)
+  if (live.length >= CONFIRMATION_LIMIT) return reply({
+    code: "WORKSPACE_CONFIRMATION_LIMIT",
+    error: "This conversation already has eight active previews. Use a confirmation you requested or wait for one to expire.",
+  }, 409)
   const selection = await readSelection(deps, binding, token)
   if (!selection) return reviewRequired()
   if (!sameReviewedRevision(selection, expected) || JSON.stringify(await currentBinding(deps)) !== JSON.stringify(binding)) {
@@ -159,7 +167,7 @@ async function prepareConfirmation(deps: WorkspacePublishDeps, { requestID, scop
   const record: ReviewedConfirmation = {
     requestID, scope, input: { requestID, revision: selection }, expiresAt: deps.now() + CONFIRMATION_LIFETIME_MS,
   }
-  await deps.storage.put(SLACK_CONFIRMATION, record)
+  await deps.storage.put(SLACK_CONFIRMATIONS, [...live, record])
   return confirmationResult(record)
 }
 
@@ -171,8 +179,9 @@ function replayConfirmation(record: ReviewedConfirmation, scope: ReviewedConfirm
 export function confirmWorkspacePublish(deps: WorkspacePublishDeps, requestID: string, scope: ReviewedConfirmationScope): Promise<Response> {
   if (!validScope(scope)) return Promise.resolve(invalidConfirmation())
   return deps.withLock(async () => {
-    const record = await deps.storage.get<ReviewedConfirmation>(SLACK_CONFIRMATION)
-    if (!record || record.requestID !== requestID || record.expiresAt <= deps.now() || !sameScope(record.scope, scope)) return invalidConfirmation()
+    const history = await deps.storage.get<ReviewedConfirmation[]>(SLACK_CONFIRMATIONS) ?? []
+    const record = history.find(item => item.requestID === requestID)
+    if (!record || record.expiresAt <= deps.now() || !sameScope(record.scope, scope)) return invalidConfirmation()
     return publish(deps, record.input)
   })
 }

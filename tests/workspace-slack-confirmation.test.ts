@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation } from "../src/conversation/workspace-publish"
-import { baseCommit, binding, expectCode, fixture, headCommit, otherID, pull, requestID, resetPublicationFetch, revision, tree } from "./workspace-publication-fixture"
+import { baseCommit, binding, expectCode, fixture, headCommit, moved, otherID, pull, requestID, resetPublicationFetch, revision, tree } from "./workspace-publication-fixture"
 
 afterEach(resetPublicationFetch)
 
@@ -52,6 +52,44 @@ describe("Slack publication confirmation", () => {
     expect(replay.status).toBe(200)
     expect(await replay.json()).toEqual(await first.clone().json())
     expect(f.actions).toEqual(actions)
+  })
+
+  test("another preview cannot replace the first actor's confirmation or receipt", async () => {
+    const f = fixture()
+    f.github()
+    f.remote.pull = pull(headCommit)
+    const first = { actor: "U1", team: "T1", channel: "C1", thread: "ts1" }
+    const second = { ...first, actor: "U2" }
+    const deps = f.deps({ reviewHead: async () => ({ commit: headCommit, tree }) })
+    expect((await prepareWorkspacePublishConfirmation(deps, requestID, first, revision)).status).toBe(200)
+    expect((await prepareWorkspacePublishConfirmation(deps, otherID, second, revision)).status).toBe(200)
+    expect((await confirmWorkspacePublish(deps, otherID, first)).status).toBe(409)
+    const published = await confirmWorkspacePublish(deps, requestID, first)
+    expect(published.status).toBe(200)
+    const receipt = await published.json()
+    const successor = f.deps({ reviewHead: async () => ({ commit: moved, tree }) })
+    expect((await prepareWorkspacePublishConfirmation(successor, crypto.randomUUID(), second, { ...revision, commit: moved })).status).toBe(200)
+    const actions = [...f.actions]
+    expect(await (await confirmWorkspacePublish(deps, requestID, first)).json()).toEqual(receipt)
+    expect(f.actions).toEqual(actions)
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
+  test("bounds live previews without evicting valid confirmations", async () => {
+    const f = fixture()
+    f.github()
+    let now = 1_700_000_000_000
+    const scope = { actor: "U1", team: "T1", channel: "C1", thread: "ts1" }
+    const deps = f.deps({ now: () => now, reviewHead: async () => ({ commit: headCommit, tree }) })
+    const requestIDs = [otherID, ...Array.from({ length: 7 }, () => crypto.randomUUID())]
+    for (const id of requestIDs) expect((await prepareWorkspacePublishConfirmation(deps, id, scope, revision)).status).toBe(200)
+    await expectCode(await prepareWorkspacePublishConfirmation(deps, requestID, scope, revision), 409, "WORKSPACE_CONFIRMATION_LIMIT")
+    expect((await prepareWorkspacePublishConfirmation(deps, otherID, scope, revision)).status).toBe(200)
+
+    now += 10 * 60_000
+    expect((await prepareWorkspacePublishConfirmation(deps, requestID, scope, revision)).status).toBe(200)
+    await expectCode(await confirmWorkspacePublish(deps, otherID, scope), 409, "WORKSPACE_CONFIRMATION_EXPIRED")
+    expect(f.controlBodies).toHaveLength(0)
   })
 
   test("a moved checkout refused by runtime is durably stale before any push", async () => {
