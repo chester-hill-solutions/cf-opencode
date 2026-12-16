@@ -32,7 +32,6 @@
  *   GET  /models                     live model catalogue
  */
 
-import { PUBLICATION_COMMIT } from "./src/workspace-publication-contract"
 import { spawn } from "bun"
 import { brokerConfig } from "./src/provider-proxy-config"
 import { gitCloneEnvironment } from "./src/git-clone-env"
@@ -77,7 +76,7 @@ import { logEvent } from "./src/log"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
 import { WorkspacePublishStale, WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRevision } from "./src/workspace-revision"
-import { parseCommitRequest } from "./src/workspace-commit"
+import { committedWorkspaceRevision, parseCommitRequest, workspaceCommitArgs } from "./src/workspace-commit"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
 import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "./src/workspace-check-snapshot"
@@ -261,15 +260,6 @@ async function runCommitGit(args: string[]): Promise<{ code: number; output: str
   } finally { clearTimeout(timer) }
 }
 
-async function committedWorkspaceRevision(): Promise<{ commit: string; tree: string }> {
-  const head = await runCommitGit(["rev-parse", "HEAD"])
-  const commit = head.output.trim()
-  if (head.code !== 0 || !PUBLICATION_COMMIT.test(commit)) return { commit: "", tree: "" }
-  const tree = await runCommitGit(["rev-parse", commit + "^{tree}"])
-  const id = tree.output.trim()
-  return { commit, tree: tree.code === 0 && PUBLICATION_COMMIT.test(id) ? id : "" }
-}
-
 /** Commit only the files the agent named. No amend, all, force or pathspec expansion. */
 function workspaceCommitRoute(request: Request): Promise<Response> {
   const headers = { "cache-control": "no-store" }
@@ -280,9 +270,9 @@ function workspaceCommitRoute(request: Request): Promise<Response> {
     try {
       const added = await runCommitGit(["add", "--", ...parsed.paths])
       if (added.code !== 0) return Response.json({ error: "git add refused the paths", detail: added.output }, { status: 409, headers })
-      const committed = await runCommitGit(["commit", "--no-verify", "-m", parsed.message, "--", ...parsed.paths])
+      const committed = await runCommitGit(workspaceCommitArgs(parsed))
       if (committed.code !== 0) return Response.json({ error: "nothing to commit or the commit was refused", detail: committed.output }, { status: 409, headers })
-      const revision = await committedWorkspaceRevision()
+      const revision = await committedWorkspaceRevision(committed.output, runCommitGit)
       return Response.json({ committed: true, ...revision, paths: parsed.paths }, { headers })
     } catch { return Response.json({ error: "commit unavailable" }, { status: 503, headers }) }
   })

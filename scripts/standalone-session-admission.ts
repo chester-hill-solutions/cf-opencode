@@ -458,7 +458,12 @@ export async function openStandaloneSessionAdmission(
   nativeJobs = await initializeNativeJobs(handle, { options, nativeStorage, store, usage: nativeExecutionUsage,
     admission: task => admissions.withLock(task) })
 
-  const deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop"> = {
+  const deliveryControls: Pick<ConversationDeliveryControls, "lookupControl" | "steer" | "stop"> = {
+    async lookupControl(): Promise<DeliveryControlResult | undefined> {
+      // Standalone has no control receipt store; keyed queue submissions still
+      // proceed to the pipeline's durable turn-key lookup.
+      return undefined
+    },
     async steer(): Promise<DeliveryControlResult> {
       return { ok: false, status: 409, error: "steering is unsupported", delivery: "steer" }
     },
