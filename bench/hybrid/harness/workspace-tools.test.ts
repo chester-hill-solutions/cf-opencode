@@ -1,32 +1,8 @@
 import { expect, test } from "bun:test"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "./workspace-tools"
+import { durableLedger, registeredTools } from "./scoped-tool-fixture"
 
 const baseRevision = "10000000-0000-4000-8000-000000000000"
-
-function durableLedger() {
-  const values = new Map<string, unknown>()
-  return {
-    async transaction<T>(callback: (transaction: {
-      get<V = unknown>(key: string): Promise<V | undefined>
-      put(key: string, value: unknown): Promise<void>
-    }) => Promise<T>): Promise<T> {
-      return callback({
-        get: async <V>(key: string) => structuredClone(values.get(key)) as V | undefined,
-        put: async (key, value) => { values.set(key, structuredClone(value)) },
-      })
-    },
-  }
-}
-
-async function registeredTools(plugin: ReturnType<typeof createWorkspaceToolsPlugin>) {
-  const tools = new Map<string, { execute(input?: unknown, context?: unknown): Promise<{ content: string }> }>()
-  await plugin.setup({
-    tool: {
-      transform: async callback => callback({ add: tool => tools.set(tool.name, tool) }),
-    },
-  })
-  return tools
-}
 
 function getTool(tools: Awaited<ReturnType<typeof registeredTools>>) {
   const tool = tools.get(workspaceToolNames.edit)
