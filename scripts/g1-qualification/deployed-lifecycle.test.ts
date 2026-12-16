@@ -3,8 +3,10 @@ import { createDeployedLifecycle } from "./deployed-lifecycle"
 import { CfCliR2Mutation, r2ObjectDeleteArgs, r2ObjectsListArgs } from "./deployed-lifecycle-storage"
 import { HttpClient } from "./http"
 import {
-  checkpointRecorded, historyPreserved, safeErrorReason, safeResponseDiagnostic, turnAccepted, turnView,
+  checkpointDiagnosticFields, checkpointRecorded, historyPreserved, safeErrorReason, safeResponseDiagnostic,
+  turnAccepted, turnView,
 } from "./lifecycle-mutation"
+import { OBSERVED_KEY_ALLOWLIST } from "./receipt"
 import type { SuiteContext } from "./runner"
 
 const fixture = {
@@ -89,6 +91,16 @@ describe("deployed lifecycle mutation seams", () => {
       status: 409, code: "http_409", reason: "unresolved_work", stage: "recycle_stop",
     })
     expect(safeErrorReason(new Error("idle_close_timeout"))).toBe("timeout")
+    const checkpoint = checkpointDiagnosticFields({
+      status: 200, ok: true, headers: {}, latencyMs: 1, attempts: 1,
+      json: { sourceRecovery: { checkpointPending: true, workspaceFailure: { phase: "state", reason: "quota" } } },
+    })
+    expect(checkpoint).toEqual({
+      checkpointPending: true, checkpointFailurePhase: "state", checkpointFailureReason: "quota",
+    })
+    for (const key of ["checkpointPending", "checkpointFailurePhase", "checkpointFailureReason"]) {
+      expect(OBSERVED_KEY_ALLOWLIST.has(key)).toBe(true)
+    }
   })
 
   test("reports a bounded settle timeout instead of hanging", async () => {

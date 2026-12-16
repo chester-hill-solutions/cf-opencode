@@ -6,7 +6,7 @@ import type { HttpResult } from "./http"
 import { applyQuotaPolicies, baseQuotaPolicySeed, resetQuotaSeed } from "./seed"
 import { G1C_PROMPT_COMPLETE } from "../../src/g1c-synthetic"
 import {
-  checkpointRecorded, deleteConversation, historyPreserved, leaseForTarget, readDebug,
+  checkpointDiagnosticFields, checkpointRecorded, deleteConversation, historyPreserved, leaseForTarget, readDebug,
   readRecovery, readTurn, readTurns, safeErrorReason, safeResponseDiagnostic, startActiveTurn, startLifecycleTurn,
   stopIdleConversation, stopIdleConversationOutcome, turnAccepted, turnFromResult, turnIDsFromTurns, turnView,
   turnsActiveTurnID, turnsCheckpointAt, turnsPhase, turnsQueueDepth, turnsSessionID, type DebugView,
@@ -18,7 +18,9 @@ async function prepareMutationQuota(ctx: SuiteContext): Promise<void> {
   const base = baseQuotaPolicySeed(ctx.fixture.tenants, ctx.fixture.agents)
   await applyQuotaPolicies(ctx.db, {
     ...base,
-    tenants: base.tenants?.map(tenant => ({ ...tenant, maxContainers: 4 })),
+    // Checkpoints archive OpenCode state plus workspace metadata; keep the
+    // mutation fixture free of the small storage-cap test defaults.
+    tenants: base.tenants?.map(tenant => ({ ...tenant, maxContainers: 4, storageBytes: null, storageObjects: null })),
     agents: base.agents?.map(agent => ({ ...agent, maxContainers: 4 })),
   })
 }
@@ -190,6 +192,7 @@ interface RecycleScan {
   genAfter?: string
   view: TurnView
   leaked: boolean
+  checkpointFields?: Record<string, boolean | string>
 }
 
 function recycleEvaluation(scan: RecycleScan) {
@@ -223,7 +226,7 @@ function recycleEvaluation(scan: RecycleScan) {
       sameSession, sameTurnHistory: historyOk, turnHistoryPreserved: historyOk,
       checkpointBefore: or(scan.checkpointBefore, -1), checkpointAfter: or(scan.checkpointAfterRecycle, -1),
       checkpointAdvanced: checkpointOk, runtimeGenerationPresent: generationChanged,
-      turnCount: scan.historyAfter.length, secretsAbsent: !scan.leaked,
+      turnCount: scan.historyAfter.length, ...scan.checkpointFields, secretsAbsent: !scan.leaked,
     },
   }
 }
@@ -268,6 +271,7 @@ async function recycleRestartObservation(ctx: SuiteContext, target: MutationTarg
     sessionAfter: turnsSessionID(turnsAfter),
     genAfter: stringField(after.body, "runtimeGeneration"),
     leaked: responseLeaks(after.result.json, ctx),
+    checkpointFields: checkpointDiagnosticFields(turnsAfter),
   })
 }
 
@@ -289,6 +293,7 @@ interface ColdScan {
   historyOk: boolean
   view?: TurnView
   leaked: boolean
+  checkpointFields?: Record<string, boolean | string>
 }
 
 function invalidateAcceptable(status: number, error: string): boolean {
@@ -318,7 +323,7 @@ function coldRestoreResult(scan: ColdScan) {
       sameTurnHistory: scan.historyOk, turnHistoryPreserved: scan.historyOk,
       checkpointAdvanced: typeof scan.checkpointAfterRecycle === "number",
       checkpointBefore: or(scan.checkpointBefore, -1), checkpointAfter: or(scan.checkpointAfterRecycle, -1),
-      runtimeGenerationPresent: generationChanged, secretsAbsent: !scan.leaked,
+      runtimeGenerationPresent: generationChanged, ...scan.checkpointFields, secretsAbsent: !scan.leaked,
     },
   }
 }
@@ -367,6 +372,7 @@ async function coldRestoreObservation(ctx: SuiteContext, target: MutationTarget)
       sessionBefore === sessionAfterRecycle),
     historyOk: historyPreserved(historyBefore, historyAfter),
     view, leaked: responseLeaks(after.result.json, ctx),
+    checkpointFields: checkpointDiagnosticFields(turnsAfter),
   })
   await stopIdleConversation(ctx, target)
   return result
@@ -420,12 +426,14 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
   if (!remove) return { pass: false, observed: { status: 0, code: "checkpoint_removal_seam_unavailable" } }
   const stop = await stopIdleConversationOutcome(ctx, target)
   if (!stop.stopped) {
+    const turns = await readTurns(ctx, target)
     return {
       pass: false,
       observed: {
         status: stop.status, code: "conversation_stop_failed",
         reason: or(stop.reason, "stop_failed"), stage: or(stop.stage, "recycle_stop"),
         containerRunning: stop.containerRunning === true, leaseRetained: stop.leaseRetained === true,
+        ...checkpointDiagnosticFields(turns),
         checkpointScoped: false, missingCheckpointVisible: false, failVisible: false,
         noStateLoss: true, restored: false,
       },
@@ -485,6 +493,7 @@ async function missingCheckpointDeployed(ctx: SuiteContext, target: MutationTarg
     observed: {
       status: post.status, code: "", checkpointScoped: true, missingCheckpointVisible: visible,
       failVisible: visible, noStateLoss: noLoss, sameTurnHistory: noLoss,
+      ...checkpointDiagnosticFields(turnsAfter),
       sameSession, restored: false,
     },
     ...(poll.polls > 1 ? { counts: { polls: poll.polls } } : {}),
@@ -504,6 +513,7 @@ async function idleCloseTimeoutObservation(ctx: SuiteContext, target: MutationTa
       reason, stage: "idle_close", phase: or(turnsPhase(turns), ""),
       containerRunning: booleanField(debug.body, "containerRunning") === true, leaseRetained: lease.held,
       checkpointBefore: or(turnsCheckpointAt(turns), -1),
+      ...checkpointDiagnosticFields(turns),
       secretsAbsent: !responseLeaks(debug.result.json, ctx),
     },
   }
@@ -549,6 +559,7 @@ async function idleCloseObservation(ctx: SuiteContext, target: MutationTarget) {
     checkpointAfter: or(checkpointAfter, -1), sameSession, sameTurnHistory: historyOk,
     restoredSameSession: resumedSame, leaseBefore: leaseBefore.held,
     startModeAfter: or(stringField(after.body, "startMode"), ""), stopConfirmed: closed,
+    ...checkpointDiagnosticFields(turns),
     secretsAbsent: !responseLeaks(after.result.json, ctx),
   }
   await stopIdleConversation(ctx, target)

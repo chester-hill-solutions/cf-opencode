@@ -89,6 +89,20 @@ export function safeResponseDiagnostic(result: HttpResult, stage?: string): Safe
   }
 }
 
+export function checkpointDiagnosticFields(result: HttpResult): Record<string, boolean | string> {
+  const source = asRecord(at(result.json, "sourceRecovery"))
+  if (!source) return {}
+  const pending = booleanField(source, "checkpointPending")
+  const failure = asRecord(source.workspaceFailure)
+  const phase = safeLifecycleToken(stringField(failure, "phase"))
+  const reason = safeLifecycleToken(stringField(failure, "reason"))
+  return {
+    ...(typeof pending === "boolean" ? { checkpointPending: pending } : {}),
+    ...(phase ? { checkpointFailurePhase: phase } : {}),
+    ...(reason ? { checkpointFailureReason: reason } : {}),
+  }
+}
+
 export function safeErrorReason(error: unknown): string {
   if (typeof error !== "object" || error === null) return "exception"
   const record = error as { code?: unknown; message?: unknown }
