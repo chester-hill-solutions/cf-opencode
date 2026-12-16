@@ -385,3 +385,21 @@ test("publish preview shows the server-reviewed revision and now publishes that 
   expect(await handleSlackWorkspaceCommand("publish", "now", unavailable)).toContain("No push or pull request was attempted")
   expect(publishedIDs).toEqual([requestID])
 })
+
+test("Slack retry reports the original failed publication was resolved in Work", async () => {
+  const { service } = fixture()
+  const requestID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  const requests: unknown[] = []
+  const text = await handleSlackWorkspaceCommand("publish", "retry " + requestID, {
+    ...service,
+    publishRequestID: async () => { throw new Error("Recovery must use the original request ID") },
+    publish: async (input) => {
+      requests.push(input)
+      return Response.json({ requestID, draftRejectionResolved: true })
+    },
+  })
+  expect(requests).toEqual([{ requestID }])
+  expect(text).toContain("The failed publication attempt ended")
+  expect(text).toContain("pushed branch remains on GitHub")
+  expect(text).toContain("Refresh Review")
+})

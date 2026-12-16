@@ -3,7 +3,7 @@ import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./works
 import {
   invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL, PUBLICATION_UUID as UUID,
   publicationBoolean as booleanField, publicationInteger as integerField, publicationString as stringField,
-  WorkspacePublicationError, type PullRequest,
+  isDraftRejectionStatus, WorkspacePublicationError, type DraftRejectionStatus, type PullRequest,
 } from "./workspace-publication-contract"
 
 export { parsePublicationReceipt, WorkspacePublicationError, type PublicationReceipt, type PullRequest } from "./workspace-publication-contract"
@@ -21,6 +21,7 @@ export interface PublicationRequest {
   revision?: WorkspaceRevisionSelection
   title?: string
   body?: string
+  resolveDraftRejection?: true
 }
 
 const MAX_TITLE = 200
@@ -30,14 +31,20 @@ const MAX_BODY = 4000
 export function parsePublicationRequest(value: unknown): PublicationRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
   const body = value as Record<string, unknown>
-  if (Object.keys(body).some((key) => !["requestID", "revision", "title", "body"].includes(key))) invalid()
+  if (Object.keys(body).some((key) => !["requestID", "revision", "title", "body", "resolveDraftRejection"].includes(key))) invalid()
   const request: PublicationRequest = { requestID: stringField(body.requestID, UUID) }
+  if ("resolveDraftRejection" in body) return parseDraftResolution(body, request)
   if (body.revision !== undefined) {
     try { request.revision = parseWorkspaceRevision(body.revision) } catch { invalid() }
   }
   if (body.title !== undefined) request.title = text(body.title, MAX_TITLE, "title")
   if (body.body !== undefined) request.body = text(body.body, MAX_BODY, "body")
   return request
+}
+
+function parseDraftResolution(body: Record<string, unknown>, request: PublicationRequest): PublicationRequest {
+  if (body.resolveDraftRejection !== true || Object.keys(body).length !== 2) invalid()
+  return { ...request, resolveDraftRejection: true }
 }
 
 function text(value: unknown, max: number, field: string): string {
@@ -175,6 +182,65 @@ async function openPullRequest(input: PullLookup): Promise<PullRequest | undefin
   return found.length === 0 ? undefined : githubPull(found[0], input)
 }
 
+export class DraftCreateRejected extends WorkspacePublicationError {
+  constructor(readonly status: DraftRejectionStatus) {
+    super("GITHUB_UNAVAILABLE", "GitHub refused the draft pull request.")
+  }
+}
+
+type RecoveryLookup = {
+  repository: string
+  branch: string
+  baseBranch: string
+  commit: string
+  token: string
+  fetcher?: typeof fetch
+}
+
+/** A competing open pull or a closed pull for the exact revision needs manual reconciliation. */
+export async function checkDraftRecovery(input: RecoveryLookup): Promise<"clear" | "competing" | PullRequest> {
+  const { owner, repo } = repositoryIdentity(input.repository)
+  const fetcher = input.fetcher ?? fetch
+  const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch,
+    expected: { commit: input.commit, baseBranch: input.baseBranch } }
+  const query = new URLSearchParams({ head: owner + ":" + input.branch, state: "all", per_page: "100" })
+  const response = await github(fetcher, input.token, "/repos/" + owner + "/" + repo + "/pulls?" + query)
+  if (!response.ok || response.headers.has("link")) {
+    await response.body?.cancel().catch(() => {})
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub pull request history could not be verified.")
+  }
+  return checkPullHistory(await response.json().catch(() => undefined), lookup)
+}
+
+function checkPullHistory(rows: unknown, lookup: PullLookup): "clear" | "competing" | PullRequest {
+  if (!Array.isArray(rows)) throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned unexpected pull request history.")
+  let matching: PullRequest | undefined
+  for (const row of rows) {
+    const result = checkHistoricalPull(row, lookup)
+    if (!result) continue
+    if (result === "competing" || matching) return "competing"
+    matching = result
+  }
+  return matching ?? "clear"
+}
+
+function checkHistoricalPull(row: unknown, lookup: PullLookup): "competing" | PullRequest | undefined {
+  const raw = referenceRecord(row)
+  const head = referenceRecord(raw.head)
+  const base = referenceRecord(raw.base)
+  if (!plausibleRecoveryHead(head, lookup) || typeof base.ref !== "string") return "competing"
+  const exact = head.sha === lookup.expected?.commit && base.ref === lookup.expected?.baseBranch
+  if (raw.state === "closed") return exact ? "competing" : undefined
+  return raw.state === "open" && exact ? githubPull(raw, lookup) : "competing"
+}
+
+function plausibleRecoveryHead(head: Record<string, unknown>, lookup: PullLookup): boolean {
+  const repository = referenceRecord(head.repo).full_name
+  const fullName = lookup.owner + "/" + lookup.repo
+  return head.ref === lookup.branch && typeof head.sha === "string" && COMMIT.test(head.sha) &&
+    typeof repository === "string" && repository.toLowerCase() === fullName.toLowerCase()
+}
+
 /**
  * Return the open pull request for `branch`, or open a draft one.
  *
@@ -208,10 +274,20 @@ export async function ensureDraftPullRequest(input: {
   })
   if (response.ok) return githubPull(await response.json().catch(() => undefined), lookup)
   await response.body?.cancel().catch(() => {})
-  // A concurrent attempt may have won between the lookup and the create.
-  const raced = await openPullRequest(lookup).catch(() => undefined)
-  if (raced) return raced
-  throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub rejected the pull request (${response.status}).`)
+  return recoverFailedDraftCreate(input, lookup, response.status)
+}
+
+async function recoverFailedDraftCreate(input: Omit<RecoveryLookup, "commit"> & { commit?: string }, lookup: PullLookup, status: number) {
+  // A competing or historical pull means that a refusal alone cannot resolve the attempt.
+  if (input.commit && isDraftRejectionStatus(status)) {
+    const recovery = await checkDraftRecovery({ ...input, commit: input.commit })
+    if (recovery === "clear") throw new DraftCreateRejected(status)
+    if (recovery !== "competing") return recovery
+  } else {
+    const raced = await openPullRequest(lookup).catch(() => undefined)
+    if (raced) return raced
+  }
+  throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub rejected the pull request (" + status + ").")
 }
 export interface PullRequestComment {
   id: number

@@ -799,11 +799,19 @@ Pending requests keep their slots. If all eight are pending, or an outcome
 cannot be saved, the controller refuses to start another publication.
 After an uncertain draft creation, retries look for an open pull request
 matching the original repository, branches and commit. If none is found,
-the operation remains pending. This also applies if GitHub rejected the
-creation or an older journal cannot prove whether it was attempted.
-Check for a closed or merged pull request and reconcile any partial
-effects. Correcting permissions alone does not authorize a second creation.
-Once the matching pull request is open, retry the original ID to verify it.
+the operation stays pending. This includes older requests without a verified
+GitHub refusal. Check for a closed or merged pull request and reconcile any
+partial effects. Once the matching pull request is open, retry the original ID.
+
+If GitHub definitively refused the draft after the branch push was verified,
+Work Review offers **End failed publication attempt**. An authorized API
+caller can POST `{"requestID":"<original UUID>","resolveDraftRejection":true}`
+to the same publication endpoint. The action verifies the original branch
+head and checks for matching or competing pull requests. It recovers an exact
+matching open draft when present. Otherwise, when the history is clear, it
+ends the failed attempt and leaves the pushed branch in place. Refresh Review
+and approve the exact revision before starting another publication. If the
+branch or pull request history is unclear, the original attempt stays pending.
 
 ## Ticket intake (new GitHub issues)
 

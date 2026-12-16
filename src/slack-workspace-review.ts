@@ -69,7 +69,8 @@ function retainedPublication(receipt: PublicationReceipt, repository: string, ev
 function publicationLines(publication: PublicationReview | null, repository: BoundRepository): string[] {
   if (!publication) return ["Publication state is unavailable."]
   const lines: string[] = []
-  if (publication.pending) lines.push(frozenPublication("Pending", publication.pending, repository))
+  if (publication.pending?.draftRejection) lines.push("The branch was pushed, but GitHub refused the draft. End the failed attempt in Work Review; the branch will stay on GitHub.")
+  else if (publication.pending) lines.push(frozenPublication("Pending", publication.pending, repository))
   if (publication.stale) lines.push(frozenPublication("Stale", publication.stale, repository))
   if (publication.publication) lines.push(retainedPublication(publication.publication, repository.repository, publication.evidence))
   return lines.length ? lines : ["No retained publication for this binding."]

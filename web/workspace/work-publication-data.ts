@@ -1,4 +1,4 @@
-import { parsePublicationReceipt, publicationBlockReason, PUBLICATION_COMMIT, PUBLICATION_UUID, type PublicationReceipt } from "../../src/workspace-publication-contract"
+import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus, parsePublicationReceipt, publicationBlockReason, PUBLICATION_COMMIT, PUBLICATION_UUID, type DraftRejectionStatus, type PublicationReceipt } from "../../src/workspace-publication-contract"
 import type { ReviewEvidenceSummary } from "../../src/workspace-review-evidence"
 import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
@@ -14,7 +14,7 @@ interface PublicationStatus {
   missingGithub?: boolean
   blockReason: string | null
   selection: WorkspaceRevisionSelection | null
-  pending: PublicationAttempt | null
+  pending: (PublicationAttempt & { draftRejection?: DraftRejectionStatus }) | null
   publication: PublicationReceipt | null
   evidence: ReviewEvidenceSummary | null
 }
@@ -49,6 +49,13 @@ function parseAttempt(value: unknown): PublicationAttempt {
   return { requestID, revision: parseWorkspaceRevision(revision) }
 }
 
+function parsePending(value: unknown): PublicationStatus["pending"] {
+  if (value === null) return null
+  const { draftRejection } = record(value)
+  const attempt = parseAttempt(value)
+  return isDraftRejectionStatus(draftRejection) ? { ...attempt, draftRejection } : attempt
+}
+
 function publicationPath(key: string): string {
   return `${conversationPath(key)}/workspace/publish`
 }
@@ -60,7 +67,7 @@ export async function readPublicationStatus(token: string, key: string, controll
     ...(blocked === "GITHUB_CREDENTIAL_UNAVAILABLE" ? { missingGithub: true } : {}),
     blockReason: blocked === undefined ? null : publicationBlockReason(blocked),
     selection: selection === null ? null : parseWorkspaceRevision(selection),
-    pending: pending === null ? null : parseAttempt(pending),
+    pending: parsePending(pending),
     publication: publication === null ? null : parsePublicationReceipt(publication),
     evidence: evidence === undefined || evidence === null ? null : parseEvidenceSummary(evidence),
   }
@@ -69,6 +76,19 @@ export async function readPublicationStatus(token: string, key: string, controll
 export async function publishWork(token: string, key: string, attempt: PublicationAttempt, resume: boolean) {
   const body = resume ? { requestID: attempt.requestID } : attempt
   const response = record(await api<unknown>(token, publicationPath(key), { body, signal: AbortSignal.timeout(240_000) }))
+  return publicationResult(response, attempt)
+}
+
+export async function resolveRejectedDraft(token: string, key: string, attempt: PublicationAttempt) {
+  const body = { requestID: attempt.requestID, resolveDraftRejection: true }
+  const response = record(await api<unknown>(token, publicationPath(key), { body, signal: AbortSignal.timeout(120_000) }))
+  return publicationResult(response, attempt)
+}
+
+function publicationResult(response: Record<string, unknown>, attempt: PublicationAttempt) {
+  if (response.draftRejectionResolved === true && response.requestID === attempt.requestID) {
+    return { resolved: DRAFT_REJECTION_RESOLVED }
+  }
   const publication = parsePublicationReceipt(response.publication)
   if (publication.requestID !== attempt.requestID || publication.commit !== attempt.revision.commit) {
     throw new Error("The publication receipt does not match this request.")
