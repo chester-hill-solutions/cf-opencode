@@ -1,0 +1,65 @@
+import { expect, test } from "bun:test"
+import { pythonAvailable, runCountTransform } from "./count-transform"
+
+const supported = pythonAvailable()
+
+test.skipIf(!supported)("the count transform stays in scoped tools and repeats in one isolated job", async () => {
+  const evidence = await runCountTransform()
+
+  expect(evidence.status).toBe("passed")
+  expect(evidence.issue).toBe(479)
+  expect(evidence.relatedIssues).toEqual([468])
+
+  const light = evidence.light as Record<string, unknown>
+  expect(light.count).toBe(42)
+  expect(light.jobStarts).toBe(0)
+  expect(light.processStarts).toBe(0)
+  expect(light.sourceUnchangedBeforeWrite).toBe(true)
+  expect(light.headAfterRead).toBe(light.headBefore)
+  expect(light.writesAfterRead).toBe(light.writesBeforeRead)
+  expect(light.operationsBeforeWrite).toEqual(["workspace-head", "workspace-file"])
+  expect(light.directMutationRejected).toBe(true)
+  expect(light.directMutationWrites).toBe(light.writesBeforeRead)
+  expect(light.directMutationHead).toBe(light.headBefore)
+  expect(light.parentRevision).toBe(light.headBefore)
+  expect(light.approvedRevision).not.toBe(light.headBefore)
+  expect(light.sourceUnchangedAfterWrite).toBe(true)
+  expect(light.patchVerified).toBe(true)
+  expect(light.replayRevision).toBe(light.approvedRevision)
+  expect(light.replayWrites).toBe(light.publishWrites)
+
+  const python = evidence.python as Record<string, unknown>
+  expect(python.count).toBe(42)
+  expect(python.jobStarts).toBe(1)
+  expect(python.processStarts).toBe(1)
+  expect(python.replayJobStarts).toBe(1)
+  expect(python.headUnchanged).toBe(true)
+  expect(python.writesUnchanged).toBe(true)
+  expect(python.argv).toEqual(["-I", "-c", (python.argv as string[])[2]])
+  expect(python.cwdIsScratch).toBe(true)
+  expect(python.scratchRemoved).toBe(true)
+  expect(python.scratchAbsentAfterRecreate).toBe(true)
+  expect(python.recreatedJobStarts).toBe(0)
+  expect(python.originalUnchanged).toBe(true)
+  expect(python.extraInputRejected).toBe(true)
+  expect(python.ungrantedToolAbsent).toBe(true)
+
+  const approval = evidence.approval as Record<string, unknown>
+  expect(approval.queued).toBe("queued")
+  expect(approval.stagedAfterQueue).toBe(1)
+  expect(approval.headAfterQueue).toBe(true)
+  expect(approval.patchBeforeApproval).toBe(true)
+  expect(approval.revokedScratchEmpty).toBe(true)
+  expect(approval.headAfterRevoke).toBe(true)
+  expect(approval.writesAfterRevoke).toBe(true)
+  expect(approval.recreatedStatus).toBe("unknown")
+  expect(approval.headAfterRecreate).toBe(true)
+  expect(approval.writesAfterRecreate).toBe(true)
+  expect(approval.sourceAfterRecreate).toBe(true)
+  expect(approval.observedStatus).toBe("committed")
+  expect(approval.replayRevision).toBe(approval.approvedRevision)
+  expect(approval.publishedOnce).toBe(true)
+  expect(approval.sourceUnchanged).toBe(true)
+  expect(approval.patchVerified).toBe(true)
+  expect(approval.directMutationRejected).toBe(true)
+})
