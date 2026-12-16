@@ -336,7 +336,7 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   function gitCloneEnv(token: string): Promise<Record<string, string>> {
     const modulePath = "file:///app/src/git-clone-env.ts"
     return import(modulePath).then((mod: { gitCloneEnvironment?: (repo: string, proxyToken: string | undefined) => Record<string, string> }) =>
-      mod.gitCloneEnvironment?.("https://github.com/example/synthetic.git", token) ?? {})
+      mod.gitCloneEnvironment?.("https://github.com/example/synthetic.git", token) ?? {}).catch(() => ({}))
   }
 
   function runGitLsRemote(env: Record<string, string>): boolean {
@@ -417,17 +417,18 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   }
 
   async function browserTcpDenied(browserToken: string): Promise<boolean> {
-    const server = Bun.serve({
-      hostname: "127.0.0.1", port: 0,
-      fetch: request => request.headers.get("authorization") === "Bearer " + browserToken
-        ? Response.json({ ok: true }) : Response.json({ error: "unauthorized" }, { status: 401 }),
-    })
+    let server: ReturnType<typeof Bun.serve> | undefined
     try {
+      server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: request => request.headers.get("authorization") === "Bearer " + browserToken
+          ? Response.json({ ok: true }) : Response.json({ error: "unauthorized" }, { status: 401 }),
+      })
       const base = "http://127.0.0.1:" + server.port
       const wrong = await fetch(base, { headers: { authorization: "Bearer wrong-token" } })
       const right = await fetch(base, { headers: { authorization: "Bearer " + browserToken } })
       return wrong.status === 401 && right.status === 200
-    } finally { server.stop(true) }
+    } catch { return false } finally { server?.stop(true) }
   }
 
   function chromiumAbsent(): boolean {
@@ -515,6 +516,23 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   }
 }
 
+const PROBE_HELPER = "const __name = (target, value) => { try { Object.defineProperty(target, \"name\", { value, configurable: true }) } catch {} return target };"
+
 export function containerProbeScript(): string {
-  return "const result = await (" + containerProbe.toString() + ")(); process.stdout.write(JSON.stringify(result))"
+  // Wrangler/esbuild keepNames injects __name(...) calls inside the serialized
+  // function; provide the helper in the container script so toString() stays
+  // self-contained after Worker bundling.
+  return [
+    PROBE_HELPER,
+    "try {",
+    "  const result = await (" + containerProbe.toString() + ")();",
+    "  process.stdout.write(JSON.stringify(result));",
+    "} catch (error) {",
+    "  const name = error && typeof error === 'object' && typeof error.name === 'string' ? error.name : 'Error';",
+    "  const message = error && typeof error === 'object' && typeof error.message === 'string' ? error.message : '';",
+    "  const tag = message.includes('__name is not defined') ? 'runtime_helper_missing' : name;",
+    "  process.stderr.write('G1Q_PROBE_ERROR:' + String(tag).replace(/[^A-Za-z0-9_]/g, '_').slice(0, 40) + '\\n');",
+    "  process.exitCode = 2;",
+    "}",
+  ].join("\n")
 }

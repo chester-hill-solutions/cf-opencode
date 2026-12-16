@@ -19,6 +19,9 @@ import {
   type FixtureTrustedReceipt, type FixtureVariantReceipt, type FixtureWorkerEnv, type FixtureVariant,
 } from "./egress-fixture-contract"
 import { containerProbeScript } from "./egress-fixture-probes"
+import {
+  probeExecFailure, probeFailure, probeOutputFailure, thrownFailureReason, type FixtureErrorDetail,
+} from "./egress-fixture-diagnostics"
 
 const ATTEMPT_KEY = "fixtureAttempted"
 const VERIFY_ATTEMPT_KEY = "fixtureVerificationAttempted"
@@ -37,8 +40,8 @@ const BROWSER_TOKEN_FILE = BROWSER_DIR + "/browser.token"
 
 type Container = NonNullable<DurableObjectState["container"]>
 
-function error(status: number, message: string): Response {
-  return Response.json({ ok: false, error: message }, { status, headers: { "cache-control": "no-store" } })
+function error(status: number, code: string, reason = code): Response {
+  return Response.json({ ok: false, error: code, code, reason }, { status, headers: { "cache-control": "no-store" } })
 }
 
 function hex(bytes: Uint8Array): string {
@@ -244,10 +247,11 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
     const route = this.routeOf(request, url)
-    if (!route) return error(404, "not found")
+    if (!route) return error(404, "fixture_not_found", "route_not_found")
     if (route.action === "sink-hit") return this.sinkHit()
     if (route.action === "sink-count") return this.sinkCount()
     return this.serialize(() => this.dispatch(route.variant, route.action))
+      .catch(() => error(503, "fixture_operation_failed", "serialized_operation_failed"))
   }
 
   private dispatch(variant: FixtureVariant, action: string): Promise<Response> {
@@ -255,7 +259,7 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
       if (action === "cleanup") return this.cleanup()
       if (action === "prepare") return this.prepare(variant)
       return this.verify(variant)
-    } catch { return Promise.resolve(error(503, "fixture operation failed")) }
+    } catch { return Promise.resolve(error(503, "fixture_operation_failed", "dispatch_exception")) }
   }
 
   private async sinkHit(): Promise<Response> {
@@ -293,23 +297,27 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
 
   private async prepare(variant: FixtureVariant): Promise<Response> {
     if (await this.ctx.storage.get(RECEIPT_KEY) || await this.ctx.storage.get(ATTEMPT_KEY)) {
-      return error(409, "preparation is one-shot; clean up and use a fresh fixture")
+      return error(409, "fixture_prepare_one_shot", "already_attempted")
     }
     const config = configFromEnv(this.env)
     if (!config || !this.env.OPERATOR_TOKEN || await this.ctx.storage.get(CONTROL_TOKEN_KEY)) {
-      return error(409, "fresh pinned candidate runtime and synthetic secrets are required")
+      return error(409, "fixture_prepare_config_invalid", "candidate_or_secrets_invalid")
     }
-    if (!await this.claim(ATTEMPT_KEY)) return error(409, "fixture attempt is already claimed")
+    if (!await this.claim(ATTEMPT_KEY)) return error(409, "fixture_prepare_one_shot", "claim_conflict")
     await this.ctx.storage.setAlarm(Date.now() + 30 * 60_000)
     try {
       return variant === "trusted" ? await this.prepareTrusted(config) : await this.prepareIsolated(variant, config)
-    } catch { return error(503, "fixture preparation failed; cleanup is required") }
+    } catch (failure) {
+      return error(503, "fixture_prepare_failed", thrownFailureReason("prepare_" + variant, failure))
+    }
   }
 
   private async prepareIsolated(variant: "base" | "evented", config: NonNullable<ReturnType<typeof configFromEnv>>): Promise<Response> {
     const container = this.ctx.container
     const image = variant === "base" ? config.base : config.evented
-    if (!container || container.running) return error(409, "fresh container is required")
+    if (!container || container.running) {
+      return error(409, "fixture_prepare_container_unavailable", "prepare_" + variant + "_container_invalid")
+    }
     const providerGrant = await createProviderProxyGrant(fixtureDoName(variant), R1_7_PROVIDER_MODEL)
     const gitGrant = await createGitProxyGrant(fixtureDoName(variant), "fetch")
     const controlToken = hex(crypto.getRandomValues(new Uint8Array(32)))
@@ -347,19 +355,27 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
   }): Promise<Response> {
     const { variant, image, config, providerGrant, controlToken } = input
     const container = this.ctx.container
-    if (!container) return error(503, "container unavailable")
+    if (!container) return error(503, "fixture_prepare_container_unavailable", "prepare_" + variant + "_container_missing")
     const healthy = await this.waitHealthy(container, 120_000)
-    if (!healthy) return error(503, "pinned control server did not become ready; cleanup is required")
-    if (!await this.installBrowserFixture(container)) return error(503, "browser fixture setup failed")
+    if (!healthy) return error(503, "fixture_prepare_not_ready", "prepare_" + variant + "_control_not_ready")
+    if (!await this.installBrowserFixture(container)) {
+      return error(503, "fixture_prepare_browser_setup_failed", "prepare_" + variant + "_browser_fixture_failed")
+    }
     const configured = await this.controlFetch(container, controlToken, "/configure", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ workspaceRepo: "", model: providerProxyConfig(R1_7_PROVIDER_MODEL, providerGrant.token).model }),
     })
     await configured.body?.cancel()
-    if (!configured.ok) return error(503, "fixed runtime configuration failed")
-    if (!await this.mergeProviderConfig(container)) return error(503, "fixed scoped provider configuration failed")
+    if (!configured.ok) {
+      return error(503, "fixture_prepare_configure_failed", "prepare_" + variant + "_configure_http_" + configured.status)
+    }
+    if (!await this.mergeProviderConfig(container)) {
+      return error(503, "fixture_prepare_provider_config_failed", "prepare_" + variant + "_provider_config_failed")
+    }
     const started = await this.controlFetch(container, controlToken, "/start", { method: "POST" })
-    if (!await successfulStartProof(started)) return error(503, "pinned OpenCode runtime did not start")
+    if (!await successfulStartProof(started)) {
+      return error(503, "fixture_prepare_start_failed", "prepare_" + variant + "_start_rejected")
+    }
     await container.setInactivityTimeout(300_000)
     const sourceHashMatch = await this.measureSourceHashes(container, config)
     const browserReady = await this.browserReady(container, controlToken)
@@ -376,7 +392,9 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
 
   private async prepareTrusted(config: NonNullable<ReturnType<typeof configFromEnv>>): Promise<Response> {
     const container = this.ctx.container
-    if (!container || container.running) return error(409, "fresh container is required")
+    if (!container || container.running) {
+      return error(409, "fixture_prepare_container_unavailable", "prepare_trusted_container_invalid")
+    }
     const controlToken = hex(crypto.getRandomValues(new Uint8Array(32)))
     await this.ctx.storage.put(CONTROL_TOKEN_KEY, controlToken)
     await container.start({
@@ -387,7 +405,7 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
       },
     })
     const healthy = await this.waitHealthy(container, 120_000)
-    if (!healthy) return error(503, "trusted control server did not become ready")
+    if (!healthy) return error(503, "fixture_prepare_not_ready", "prepare_trusted_control_not_ready")
     const dir = "/var/lib/aboiteau/state/config/opencode"
     const program = [
       "const fs=require('node:fs');",
@@ -397,7 +415,9 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
       "fs.chownSync(p,1001,1001);fs.chmodSync(p,0o660);",
       "fs.chownSync(" + JSON.stringify(dir) + ",1001,1001);",
     ].join("")
-    if (!await this.execRoot(container, ["bun", "-e", program])) return error(503, "trusted credential fixture setup failed")
+    if (!await this.execRoot(container, ["bun", "-e", program])) {
+      return error(503, "fixture_prepare_trusted_setup_failed", "prepare_trusted_credential_setup_failed")
+    }
     const started = await container.exec(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST",
       "-H", "authorization: Bearer " + controlToken, "http://127.0.0.1:4001/start"], {
       user: "0:0", signal: AbortSignal.timeout(30_000),
@@ -416,18 +436,27 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
   }
 
   private async verify(variant: FixtureVariant): Promise<Response> {
-    if (await this.ctx.storage.get(VERIFY_ATTEMPT_KEY)) return error(409, "verification is one-shot; cleanup and use a fresh fixture")
+    if (await this.ctx.storage.get(VERIFY_ATTEMPT_KEY)) return error(409, "fixture_verify_one_shot", "already_verified")
     const receipt = await this.ctx.storage.get<FixtureVariantReceipt | FixtureTrustedReceipt>(RECEIPT_KEY)
-    if (!receipt?.prepared) return error(409, "prepare must succeed first")
-    if (!await this.claim(VERIFY_ATTEMPT_KEY)) return error(409, "verification was already attempted")
-    if (variant === "trusted") return this.verifyTrusted(receipt as FixtureTrustedReceipt)
+    if (!receipt?.prepared) return error(409, "fixture_verify_prepare_required", "receipt_not_prepared")
+    if (!await this.claim(VERIFY_ATTEMPT_KEY)) return error(409, "fixture_verify_one_shot", "claim_conflict")
+    if (variant === "trusted") {
+      try { return await this.verifyTrusted(receipt as FixtureTrustedReceipt) }
+      catch (failure) {
+        return error(503, "fixture_verify_trusted_failed", thrownFailureReason("verify_trusted", failure))
+      }
+    }
     try { return await this.verifyIsolated(variant, receipt as FixtureVariantReceipt) }
-    catch { return error(503, "fixture verification failed; cleanup is required") }
+    catch (failure) {
+      return error(503, "fixture_verify_failed", thrownFailureReason("verify_" + variant, failure))
+    }
   }
 
   private async verifyTrusted(receipt: FixtureTrustedReceipt): Promise<Response> {
     const container = this.ctx.container
-    if (!container?.running) return error(409, "prepared container is unavailable")
+    if (!container?.running) {
+      return error(409, "fixture_verify_runtime_unavailable", "verify_trusted_container_missing")
+    }
     const script = "const fs=require('node:fs');const p='/var/lib/aboiteau/state/config/opencode/trusted-provider.json';" +
       "let readable=false;try{readable=fs.readFileSync(p,'utf8').includes(process.env.EXPECTED_CREDENTIAL)}catch{};" +
       "process.stdout.write(JSON.stringify({readable}))"
@@ -436,7 +465,13 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
       signal: AbortSignal.timeout(30_000),
     })
     const output = await proc.output()
-    const parsed = JSON.parse(new TextDecoder().decode(output.stdout)) as { readable?: unknown }
+    const exitCode = await proc.exitCode
+    if (exitCode !== 0 || output.stdout.byteLength > 1024) {
+      return error(503, "fixture_verify_trusted_failed", "verify_trusted_probe_exit_" + (exitCode === 0 ? "0" : "nonzero"))
+    }
+    let parsed: { readable?: unknown }
+    try { parsed = JSON.parse(new TextDecoder().decode(output.stdout)) as { readable?: unknown } }
+    catch { return error(503, "fixture_verify_trusted_failed", "verify_trusted_probe_invalid_json") }
     const completed = { ...receipt, verified: true, credentialReadableInContainer: parsed.readable === true,
       residualRecorded: receipt.browserRequiredFailsClosed && receipt.sourceHashMatch }
     await this.ctx.storage.put(RECEIPT_KEY, completed)
@@ -449,38 +484,57 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
     const gitGrant = await this.ctx.storage.get<{ scope: GitProxyScope; token: string }>(GIT_GRANT_KEY)
     const controlToken = await this.ctx.storage.get<string>(CONTROL_TOKEN_KEY)
     const browserToken = await this.ctx.storage.get<string>(BROWSER_TOKEN_KEY)
-    if (!container?.running || !grant || !gitGrant || !controlToken || !browserToken) return error(409, "prepared runtime unavailable")
-    const probe = await this.runContainerProbe({ container, providerToken: grant.token, gitToken: gitGrant.token, browserToken, controlToken })
-    if (!probe) return error(503, "fixed native egress probe failed")
+    if (!container?.running || !grant || !gitGrant || !controlToken || !browserToken) {
+      return error(409, "fixture_verify_runtime_unavailable", "verify_" + variant + "_runtime_missing")
+    }
+    const probeResult = await this.runContainerProbe({
+      container, variant, providerToken: grant.token, gitToken: gitGrant.token, browserToken, controlToken,
+    })
+    if (!probeResult.probe) {
+      const failure = probeResult.failure ?? {
+        code: "fixture_verify_probe_exec_failed", reason: "verify_" + variant + "_probe_missing",
+      }
+      return error(503, failure.code, failure.reason)
+    }
     const sdkMarker = await this.sdkMarker(container, controlToken)
     const rebind = await this.verifyReboundFailures(container, grant)
     const archive = await this.archiveEvidence(container, grant.token, controlToken)
-    const completed: FixtureVariantReceipt = { ...receipt, verified: true, probe, sdkMarker, ...rebind, ...archive }
+    const completed: FixtureVariantReceipt = {
+      ...receipt, verified: true, probe: probeResult.probe, sdkMarker, ...rebind, ...archive,
+    }
     await this.ctx.storage.put(RECEIPT_KEY, completed)
     return Response.json({ ok: true, receipt: completed })
   }
 
   private async runContainerProbe(input: {
-    container: Container; providerToken: string; gitToken: string; browserToken: string; controlToken: string
-  }): Promise<FixtureContainerProbe | undefined> {
-    const process = await input.container.exec(["bun", "-e", containerProbeScript()], {
-      cwd: "/workspace", user: "1001:1001",
-      env: {
-        PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/var/lib/aboiteau/state",
-        PROVIDER_PROXY_TOKEN: input.providerToken, PROVIDER_PROXY_MODEL: R1_7_PROVIDER_MODEL,
-        GIT_PROXY_TOKEN: input.gitToken, BROWSER_TOKEN_FILE, BROWSER_TOKEN: input.browserToken,
-        EXPECTED_AGENT_TOOL_TOKEN: agentToolToken(input.controlToken), EXPECTED_CONTROL_TOKEN: input.controlToken,
-      },
-      signal: AbortSignal.timeout(120_000),
-    })
-    const output = await process.output()
-    if (output.stdout.byteLength > MAX_PROBE_BYTES || await process.exitCode !== 0) return undefined
-    let parsed: unknown
-    try { parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(output.stdout)) as unknown }
-    catch { return undefined }
-    const probe = parsed as FixtureContainerProbe
-    if (!probe || typeof probe !== "object" || !providerQualificationEvidence(probe.provider)) return undefined
-    return probe
+    container: Container; variant: "base" | "evented"; providerToken: string; gitToken: string
+    browserToken: string; controlToken: string
+  }): Promise<{ probe?: FixtureContainerProbe; failure?: FixtureErrorDetail }> {
+    try {
+      const process = await input.container.exec(["bun", "-e", containerProbeScript()], {
+        cwd: "/workspace", user: "1001:1001",
+        env: {
+          PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/var/lib/aboiteau/state",
+          PROVIDER_PROXY_TOKEN: input.providerToken, PROVIDER_PROXY_MODEL: R1_7_PROVIDER_MODEL,
+          GIT_PROXY_TOKEN: input.gitToken, BROWSER_TOKEN_FILE, BROWSER_TOKEN: input.browserToken,
+          EXPECTED_AGENT_TOOL_TOKEN: agentToolToken(input.controlToken), EXPECTED_CONTROL_TOKEN: input.controlToken,
+        },
+        signal: AbortSignal.timeout(120_000),
+      })
+      const [output, exitCode] = await Promise.all([process.output(), process.exitCode])
+      const stderr = new TextDecoder().decode(new Uint8Array(output.stderr).slice(0, 4096))
+      if (exitCode !== 0 || output.stdout.byteLength > MAX_PROBE_BYTES) {
+        return { failure: probeFailure(input.variant, exitCode, output.stdout.byteLength, stderr) }
+      }
+      let parsed: unknown
+      try { parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(output.stdout)) as unknown }
+      catch { return { failure: probeOutputFailure(input.variant, "invalid_json") } }
+      const probe = parsed as FixtureContainerProbe
+      if (!probe || typeof probe !== "object" || !providerQualificationEvidence(probe.provider)) {
+        return { failure: probeOutputFailure(input.variant, "invalid_shape") }
+      }
+      return { probe }
+    } catch (failure) { return { failure: probeExecFailure(input.variant, failure) } }
   }
 
   private async sdkMarker(container: Container, controlToken: string): Promise<boolean> {
@@ -673,7 +727,7 @@ export class EgressFixtureDo extends DurableObject<FixtureWorkerEnv> {
 
   private async cleanup(): Promise<Response> {
     const stopped = await this.stopAndForget()
-    if (!stopped) return error(503, "container cleanup was not confirmed")
+    if (!stopped) return error(503, "fixture_cleanup_failed", "container_stop_unconfirmed")
     return Response.json({ ok: true, stage: "cleaned", runtimeStopped: true, grantForgotten: true })
   }
 
@@ -710,26 +764,34 @@ function doFor(env: FixtureWorkerEnv, name: string): DurableObjectStub {
   return env.CONVERSATION.getByName(name)
 }
 
+async function sinkHit(env: FixtureWorkerEnv): Promise<Response> {
+  const hit = await doFor(env, "R1-7-SINK").fetch("https://fixture/sink/hit", { method: "POST" })
+  await hit.body?.cancel()
+  return Response.json({ ok: true })
+}
+
+function operatorAuthorized(request: Request, env: FixtureWorkerEnv): boolean {
+  return Boolean(env.OPERATOR_TOKEN) &&
+    bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN ?? "")
+}
+
 export default {
   async fetch(request: Request, env: FixtureWorkerEnv): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === "/ssrf-sink") {
-      const sink = doFor(env, "R1-7-SINK")
-      const hit = await sink.fetch("https://fixture/sink/hit", { method: "POST" })
-      await hit.body?.cancel()
-      return Response.json({ ok: true })
-    }
-    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) {
-      return error(401, "unauthorized")
+    if (url.pathname === "/ssrf-sink") return sinkHit(env)
+    if (!operatorAuthorized(request, env)) {
+      return error(401, "fixture_unauthorized", "operator_token_rejected")
     }
     if (url.pathname === "/sink/count" && request.method === "GET") {
       return doFor(env, "R1-7-SINK").fetch("https://fixture/sink/count", { method: "GET" })
     }
     const route = request.method === "POST" ? variantRoute(url.pathname) : undefined
-    if (!route || url.search) return error(404, "not found")
+    if (!route || url.search) return error(404, "fixture_not_found", "route_not_found")
     const target = doFor(env, fixtureDoName(route.variant))
-    return target.fetch(new Request("https://fixture" + url.pathname, {
-      method: "POST", headers: { "x-qualification-key": route.variant },
-    }))
+    try {
+      return await target.fetch(new Request("https://fixture" + url.pathname, {
+        method: "POST", headers: { "x-qualification-key": route.variant },
+      }))
+    } catch { return error(503, "fixture_operation_failed", "worker_forward_failed") }
   },
 }

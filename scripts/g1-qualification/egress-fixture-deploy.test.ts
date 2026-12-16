@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { readStagingDeployConfig } from "./staging-config"
 import {
   FIXTURE_ARTIFACT_DIR, planFixture, renderFixtureCloudflareConfig, renderFixtureSecrets,
   runFixtureDeploy, runFixtureTeardown,
 } from "./egress-fixture-deploy"
-import { FakeCfRunner, FakeStagingFiles, STAGING_IMAGES, STAGING_RUN_ID } from "./staging-fakes"
+import { FakeCfRunner, FakeStagingFiles, STAGING_IMAGES, STAGING_RUN_ID, stagingEnv } from "./staging-fakes"
 
 const root = resolve(import.meta.dir, "../..")
 
@@ -83,6 +85,33 @@ describe("R1-7 disposable staging fixture deploy", () => {
     expect(teardown).toEqual({ ok: true, workerAbsent: true, containerAppsAbsent: true })
     expect(runner.workers.has(plan.workerName)).toBe(false)
     expect(runner.containers.get(plan.containerName) ?? []).toEqual([])
+  })
+
+  test("staging config auto-merges R1-7 vars only for R1-7 runs and workflow deploys/tears down fixture", () => {
+    const all = readStagingDeployConfig(stagingEnv({ G1_SUITE_FILTER: "" }))
+    expect(all.workerVars.WORKSPACE_PINNED_STARTS).toBe("true")
+    expect(all.workerVars.GITHUB_REVIEW_WEBHOOK_KEY).toBeString()
+    expect(all.workerVars.BRANCH_MCP_GRANTS).toBeString()
+    const r17 = readStagingDeployConfig(stagingEnv({ G1_SUITE_FILTER: "core,r1-7" }))
+    expect(r17.workerVars.WORKSPACE_PINNED_STARTS).toBe("true")
+    const core = readStagingDeployConfig(stagingEnv({ G1_SUITE_FILTER: "core" }))
+    expect(core.workerVars.WORKSPACE_PINNED_STARTS).toBeUndefined()
+    expect(core.workerVars.BRANCH_MCP_GRANTS).toBeUndefined()
+
+    const workflow = readFileSync(resolve(root, ".github/workflows/g1-deployed-qualification.yml"), "utf8")
+    expect(workflow).toContain("Deploy disposable R1-7 egress fixture")
+    expect(workflow).toContain("bun scripts/g1-qualification/egress-fixture-deploy.ts --deploy")
+    expect(workflow).toContain("G1_EGRESS_FIXTURE_URL=")
+    expect(workflow).toContain("Cleanup disposable R1-7 egress fixture")
+    expect(workflow).toContain("bun scripts/g1-qualification/egress-fixture-deploy.ts --teardown")
+    const deployAt = workflow.indexOf("Deploy disposable R1-7 egress fixture")
+    const runAt = workflow.indexOf("Run deployed G1 qualification suites")
+    const cleanupAt = workflow.indexOf("Cleanup disposable R1-7 egress fixture")
+    expect(deployAt).toBeGreaterThan(-1)
+    expect(runAt).toBeGreaterThan(deployAt)
+    expect(cleanupAt).toBeGreaterThan(runAt)
+    const cleanupBlock = workflow.slice(cleanupAt)
+    expect(cleanupBlock).toContain("if: $" + "{{ always() }}")
   })
 
   test("teardown refuses production names and unapproved shared production account", async () => {

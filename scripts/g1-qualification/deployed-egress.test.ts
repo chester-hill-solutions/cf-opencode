@@ -155,10 +155,50 @@ function appRoute(request: Request): Promise<Response> | Response {
   return json({ error: "not found" }, 404)
 }
 
+interface CheckSummary {
+  checkID: string
+  pass: boolean
+  observed: Record<string, unknown>
+}
+
+function checkFor(output: { checks: CheckSummary[] }, id: string): CheckSummary {
+  const found = output.checks.find(check => check.checkID === id)
+  if (!found) throw new Error("missing check " + id)
+  return found
+}
+
+function expectVerifyFailureOutput(output: { checks: CheckSummary[] }): void {
+  const identity = checkFor(output, "r1-7.identity.production_image_profile")
+  expect(identity.pass).toBe(false)
+  expect(identity.observed).toMatchObject({
+    code: "egress_fixture_verify_failed", fixtureCode: "fixture_verify_probe_exit_nonzero",
+    stage: "verify", variant: "evented", reason: "verify_evented_exit_2_runtime_helper_missing",
+  })
+  expect(identity.observed.expected).toBeString()
+  expect(identity.observed.residual).toBeString()
+  for (const id of ["r1-7.provider.isolated_egress", "r1-7.git.egress", "r1-7.browser.attachment", "r1-7.mcp.agent_tools_auth"]) {
+    const check = checkFor(output, id)
+    expect(check.pass, id).toBe(false)
+    expect(check.observed.code, id).toBe("egress_fixture_verify_failed")
+    expect(check.observed.reason, id).toBe("verify_evented_exit_2_runtime_helper_missing")
+  }
+  expect(checkFor(output, "r1-7.provider.trusted_residual").pass).toBe(true)
+  const self = checkFor(output, "r1-7.self_approval.residual")
+  expect(self.pass).toBe(false)
+  expect(self.observed).toMatchObject({
+    code: "egress_fixture_verify_failed", approvalBoundaryClaimed: false,
+    excludedFromClaim: true, selfApprovalResidualObserved: false, diagnostic: "self_approval_probe_failed",
+  })
+  const serialized = JSON.stringify(output)
+  expect(serialized).not.toContain(FIXTURE_TOKEN)
+  expect(serialized).not.toContain("raw stderr")
+}
+
 describe("deployed R1-7 egress probe fixture", () => {
   let fixtureServer: ReturnType<typeof Bun.serve>
   let appServer: ReturnType<typeof Bun.serve>
   const calls = { prepare: 0, verify: 0, cleanup: 0, sinkHits: 0 }
+  let failure: { pathname: string; status: number; body: unknown } | undefined
 
   beforeAll(() => {
     fixtureServer = Bun.serve({
@@ -168,6 +208,7 @@ describe("deployed R1-7 egress probe fixture", () => {
         if (url.pathname === "/ssrf-sink") { calls.sinkHits += 1; return json({ ok: true }) }
         if (request.headers.get("authorization") !== "Bearer " + FIXTURE_TOKEN) return json({ error: "unauthorized" }, 401)
         if (url.pathname === "/sink/count") return json({ count: calls.sinkHits })
+        if (failure?.pathname === url.pathname) return json(failure.body, failure.status)
         const action = url.pathname.split("/").at(-1)
         if (action === "prepare") { calls.prepare += 1; return json({ ok: true, receipt: fixtureReceipt(url.pathname) }) }
         if (action === "verify") { calls.verify += 1; return json({ ok: true, receipt: fixtureReceipt(url.pathname) }) }
@@ -260,6 +301,32 @@ describe("deployed R1-7 egress probe fixture", () => {
     else process.env.G1_EGRESS_FIXTURE_URL = saved.url
     if (saved.token === undefined) delete process.env.G1_EGRESS_FIXTURE_TOKEN
     else process.env.G1_EGRESS_FIXTURE_TOKEN = saved.token
+  })
+
+  test("propagates allowlisted fixture prepare/verify diagnostics without secrets", async () => {
+    calls.prepare = 0; calls.verify = 0; calls.cleanup = 0
+    failure = {
+      pathname: "/fixture/evented/verify", status: 503,
+      body: {
+        ok: false, error: "fixture_verify_probe_exit_nonzero", code: "fixture_verify_probe_exit_nonzero",
+        reason: "verify_evented_exit_2_runtime_helper_missing", debugToken: FIXTURE_TOKEN,
+        stderr: "raw stderr with secret should not cross",
+      },
+    }
+    try {
+      const egress = new DeployedEgress({ url: "http://127.0.0.1:" + fixtureServer.port, token: FIXTURE_TOKEN })
+      const output = await runR17(makeContext("http://127.0.0.1:" + appServer.port, egress))
+      expectVerifyFailureOutput(output)
+      failure = {
+        pathname: "/fixture/base/prepare", status: 503,
+        body: { ok: false, error: "fixture_prepare_not_ready", code: "fixture_prepare_not_ready", reason: "prepare_base_control_not_ready" },
+      }
+      const prepareFailure = new DeployedEgress({ url: "http://127.0.0.1:" + fixtureServer.port, token: FIXTURE_TOKEN })
+      await expect(prepareFailure.imageIdentity()).rejects.toMatchObject({
+        code: "egress_fixture_prepare_failed", fixtureCode: "fixture_prepare_not_ready",
+        stage: "prepare", variant: "base", reason: "prepare_base_control_not_ready",
+      })
+    } finally { failure = undefined }
   })
 
   test("dispose cleans all fixture variants and config rejects insecure or production origins", async () => {
