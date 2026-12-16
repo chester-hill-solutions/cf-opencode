@@ -46,6 +46,8 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   /** Dedicated private peer credential for WORKSPACE_IMPORTER; never a public API token. */
   WORKSPACE_IMPORTER_PEER_TOKEN?: string
   OPENCODE_MODEL: string
+  /** Disposable staging only: exact "g1c-v1" loads the zero-inference G1-C model fixture. */
+  G1_SYNTHETIC_PROVIDER?: string
   POLL_SECONDS: string
   /** Exact DO key allowed to select the isolated event-retention canary image. */
   EVENTED_CANARY_KEY?: string

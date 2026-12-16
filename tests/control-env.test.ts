@@ -97,6 +97,15 @@ describe("buildOpencodeEnv", () => {
     expect(env.HARNESS_FEEDBACK_WEBHOOK_SECRET).toBeUndefined()
   })
 
+  test("forwards the synthetic G1-C fixture flag only in its exact staging mode", () => {
+    const enabled = buildOpencodeEnv({ G1_SYNTHETIC_PROVIDER: "g1c-v1" }, "pw", readiness)
+    expect(enabled.G1_SYNTHETIC_PROVIDER).toBe("g1c-v1")
+    const off = buildOpencodeEnv({ G1_SYNTHETIC_PROVIDER: "off" }, "pw", readiness)
+    expect(off.G1_SYNTHETIC_PROVIDER).toBeUndefined()
+    const unset = buildOpencodeEnv({}, "pw", readiness)
+    expect(unset.G1_SYNTHETIC_PROVIDER).toBeUndefined()
+  })
+
   test("omits stale browser attachment paths when disabled", () => {
     const env = buildOpencodeEnv({ CRAB_BROWSER_MCP: "/browser", CRAB_BROWSER_TOKEN_FILE: "/token" }, "pw", readiness)
     expect(Object.keys(env).filter(name => name.startsWith("CRAB_BROWSER_"))).toEqual([])

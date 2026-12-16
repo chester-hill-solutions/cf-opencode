@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url"
 import type { ServerOptions } from "@opencode/server/options"
 import { browserMcpConfigured } from "../../src/browser-mcp.ts"
 import { FEEDBACK_INSPECTION_INSTRUCTIONS, HARNESS_FEEDBACK_AGENT } from "../../src/harness-feedback-contract.ts"
+import { g1cSyntheticProviderEnabled } from "../../src/g1c-synthetic.ts"
 
 export type RuntimeEnvironment = Record<string, string | undefined>
 
@@ -82,20 +83,21 @@ function pluginModes(env: RuntimeEnvironment) {
     inspection: env.WORKSPACE === "/workspace",
     capabilities: Boolean((env.ABOITEAU_ORIGIN && env.ABOITEAU_CONVERSATION && env.ABOITEAU_TOOL_TOKEN) || env.ABOITEAU_WORKSPACE_STATUS_TOKEN),
     secrets: env.SECRET_INTAKE === "1" && Boolean(env.VAULT_MASTER_KEY || env.VAULT_MASTER_KEY_FILE),
+    synthetic: g1cSyntheticProviderEnabled(env),
   }
 }
 
 function configContent(env: RuntimeEnvironment): string | undefined {
-  const { reporting, investigation, inspection, capabilities, secrets } = pluginModes(env)
+  const { reporting, investigation, inspection, capabilities, secrets, synthetic } = pluginModes(env)
   // The feedback investigator stays narrow: no browser, no shell.
   const browser = !investigation && browserMcpConfigured(env)
-  const enabled = { reporting, investigation, inspection, capabilities, secrets }
+  const enabled = { reporting, investigation, inspection, capabilities, secrets, synthetic }
   if (!Object.values(enabled).some(Boolean) && !browser) return env.OPENCODE_CONFIG_CONTENT
   const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { plugins?: unknown[]; agents?: Record<string, unknown>; experimental?: Record<string, unknown> }
   // OpenCode checks this limit before creating a child through either its
   // native tool or scheduler. Reapply it above restored and project config.
   if (inspection) content.experimental = { ...content.experimental, subagent_depth: 0 }
-  const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, secrets, browser }) }
+  const configured = { ...content, ...bundledPlugins(content.plugins, { inspection, reporting: reporting && !investigation, capabilities, secrets, browser, synthetic }) }
   if (investigation) return JSON.stringify({
     ...configured, default_agent: HARNESS_FEEDBACK_AGENT,
     agents: { ...content.agents, [HARNESS_FEEDBACK_AGENT]: {
@@ -126,7 +128,7 @@ function mergeProjectConfig(paths: RuntimePaths, content: string): void {
   } catch { return }
 }
 
-function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; secrets: boolean; browser: boolean }) {
+function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; secrets: boolean; browser: boolean; synthetic: boolean }) {
   const plugins = [...(existing ?? [])]
   // The pinned 2.4.2 loader ignores absolute file paths. It resolves server.ts
   // inside each configured directory through the plugin host.
@@ -136,6 +138,7 @@ function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: bo
   if (modes.capabilities) plugins.push(fileURLToPath(new URL("agent-capabilities", import.meta.url)))
   if (modes.secrets) plugins.push(fileURLToPath(new URL("secret-request", import.meta.url)))
   if (modes.browser) plugins.push(fileURLToPath(new URL("crab-browser", import.meta.url)))
+  if (modes.synthetic) plugins.push(fileURLToPath(new URL("g1c-fixture", import.meta.url)))
   return plugins.length ? { plugins } : {}
 }
 

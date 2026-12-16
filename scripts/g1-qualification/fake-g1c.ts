@@ -30,9 +30,10 @@ export class FakeG1CBackend {
 
   private sseResponse(lastEventId: string | null): Response {
     const encoder = new TextEncoder()
-    let frames = ['id: 1\nevent: turn\ndata: {"seq":1,"status":"running"}\n\n']
-    if (lastEventId === "expired") frames = ['event: reset\ndata: {"reason":"cursor_expired"}\n\n']
-    if (lastEventId === "1") frames = ['id: 2\nevent: turn\ndata: {"seq":2,"status":"completed"}\n\n']
+    const cursor = Number(lastEventId ?? "0") || 0
+    const frames = cursor === 1
+      ? ['id: 2\nevent: turn\ndata: {"seq":2,"status":"completed"}\n\n']
+      : ['id: 1\nevent: turn\ndata: {"seq":1,"status":"running"}\n\n']
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         for (const frame of frames) controller.enqueue(encoder.encode(frame))
@@ -74,7 +75,7 @@ export class FakeG1CBackend {
     const join = suffix.join("/")
     if (join === "messages") return this.messageRoute(request, convKey, conversation)
     if (suffix[0] === "questions") return this.questionAnswer(request, convKey, suffix)
-    if (suffix[0] === "turns" && suffix[2] === "cancel") return this.cancelTurn(conversation, convKey, suffix)
+    if (suffix[0] === "turns" && suffix[2] === "cancel") return this.cancelTurn(conversation, suffix)
     return undefined
   }
 
@@ -91,6 +92,9 @@ export class FakeG1CBackend {
     const turnID = decodeURIComponent(suffix[1] ?? "")
     const turn = conversation.turns.find(item => item.id === turnID)
     if (!turn) return json({ error: "unknown_turn" }, 404)
+    if (turn.cancellation.requested && !turn.cancellation.observedStop && !turn.cancellation.settled) {
+      turn.cancellation = { ...turn.cancellation, observedStop: true }
+    }
     return json({ turn: this.deployment.turnView(turn) })
   }
 
@@ -115,30 +119,29 @@ export class FakeG1CBackend {
     return json({ ok: true })
   }
 
-  private cancelTurn(conversation: FakeConversation, convKey: string, suffix: string[]): Response {
+  private cancelTurn(conversation: FakeConversation, suffix: string[]): Response {
     const turnID = decodeURIComponent(suffix[1] ?? "")
     const turn = conversation.turns.find(item => item.id === turnID)
     if (!turn) return json({ ok: false, code: "unknown_turn" }, 404)
     if (turn.state === "queued") return this.cancelQueued(conversation, turnID)
-    turn.cancellation = { requested: true, observedStop: true, settled: false }
-    if (turn.state === "running" || turn.state === "accepted") turn.state = "cancelled"
-    if (conversation.activeTurnID === turnID) this.releaseActive(conversation, convKey)
-    return json({ ok: true, status: 202, turn: this.deployment.turnView(turn),
-      cancellation: { requested: true, queuedCleared: false, observedStop: true, settled: false } }, 202)
-  }
-
-  private cancelQueued(conversation: FakeConversation, turnID: string): Response {
-    conversation.turns = conversation.turns.filter(item => item.id !== turnID)
-    conversation.queueDepth = Math.max(0, conversation.queueDepth - 1)
-    return json({ ok: true, status: 202, cancellation: {
-      requested: true, queuedCleared: true, observedStop: false, settled: true,
+    turn.cancellation = { requested: true, observedStop: false, settled: false }
+    return json({ ok: true, cancellation: {
+      requested: true, queuedCleared: false, observedStop: false, settled: false,
     } }, 202)
   }
 
-  private releaseActive(conversation: FakeConversation, convKey: string): void {
-    conversation.activeTurnID = null
-    conversation.phase = "idle"
-    this.deployment.db.leases = this.deployment.db.leases.filter(lease => lease.lease_id !== "fake-" + convKey)
+  private cancelQueued(conversation: FakeConversation, turnID: string): Response {
+    const queued = conversation.turns.find(item => item.id === turnID)
+    if (queued) {
+      queued.state = "cancelled"
+      queued.finishedAt = Date.now()
+      queued.cancellation = { requested: true, observedStop: false, settled: true }
+    }
+    conversation.queueDepth = Math.max(0, conversation.queueDepth - 1)
+    if (!conversation.activeTurnID && conversation.queueDepth === 0) conversation.phase = "idle"
+    return json({ ok: true, cancellation: {
+      requested: true, queuedCleared: true, observedStop: false, settled: true,
+    } }, 202)
   }
 
   private messageInput(raw: unknown): { text: string; delivery: string; idem: string | undefined; digest: string } {
@@ -173,13 +176,15 @@ export class FakeG1CBackend {
     const active = conversation.activeTurnID ? conversation.turns.find(item => item.id === conversation.activeTurnID) : undefined
     if (!active) return json({ ok: false, code: "no_active_turn", error: "no active turn to control" }, 409)
     if (delivery === "steer") return json({ ok: true, status: 200, delivery, outcome: "acknowledged" })
+    active.cancellation = { requested: true, observedStop: false, settled: false }
     const followUp = this.newTurn(conversation, "queued", false)
     conversation.turns.push(followUp)
     conversation.queueDepth += 1
+    conversation.phase = "queued"
     return json({
       ok: true, status: 200, delivery, outcome: "acknowledged",
-      cancellation: { requested: true, queuedCleared: false, observedStop: true, settled: true },
-      turn: this.deployment.turnView(followUp),
+      stopRequested: true, observedStop: null, settled: false, turnID: active.id,
+      queue: { id: "q-" + followUp.id, position: 1, depth: conversation.queueDepth },
     })
   }
 

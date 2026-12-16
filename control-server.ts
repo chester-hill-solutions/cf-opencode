@@ -62,6 +62,7 @@ import {
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
 import { browserMcpEnvironment } from "./src/browser-mcp"
+import { g1cSyntheticContainerEnvironment } from "./src/g1c-synthetic"
 import { BROWSER_TUNNEL_ENV, browserTunnelFromEnv, startBrowserTunnel, type BrowserTunnel } from "./src/browser-tunnel"
 import {
   browserAttachmentConfig,
@@ -958,6 +959,7 @@ export function buildOpencodeEnv(
     ...browserMcpEnvironment(source),
     ...opencodeAgentToolEnvironment(source),
     ...opencodeWorkspaceStatusEnvironment(source),
+    ...g1cSyntheticContainerEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG
   if (source.TERM) env.TERM = source.TERM

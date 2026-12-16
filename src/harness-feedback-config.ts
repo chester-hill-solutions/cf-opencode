@@ -3,13 +3,14 @@ import { browserContainerEnvironment, type BrowserContainerSource } from "./brow
 import { isBranchConversation, KEY_PATTERN } from "./conversation-key"
 import type { Env } from "./env"
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WORK_PREFIX } from "./harness-feedback-contract"
+import { g1cSyntheticContainerEnvironment } from "./g1c-synthetic"
 import { parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { WorkspacePreflightFeedback } from "./workspace-preflight"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
   "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "OPERATOR_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
-  "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN">
+  "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN" | "G1_SYNTHETIC_PROVIDER">
 
 export function feedbackRepository(env: FeedbackEnv) {
   const slug = env.HARNESS_FEEDBACK_REPOSITORY
@@ -64,6 +65,7 @@ export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerS
     ...agentToolEnvironment(env, key, controlToken),
     ...workspaceStatusEnvironment(env, key, controlToken),
     ...(isBranchConversation(key) ? {} : browserContainerEnvironment(env)),
+    ...g1cSyntheticContainerEnvironment(env),
     ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}),
   }
 }

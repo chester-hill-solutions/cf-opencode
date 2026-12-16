@@ -116,6 +116,7 @@ COPY workspace-composite.ts ./workspace-composite.ts
 COPY --from=runtime-deps /app/runtime/opencode/ ./runtime/opencode/
 COPY runtime/opencode/server.ts runtime/opencode/options.ts ./runtime/opencode/
 COPY runtime/opencode/startup/server.ts runtime/opencode/startup/brief.ts ./runtime/opencode/startup/
+COPY runtime/opencode/g1c-fixture/server.ts ./runtime/opencode/g1c-fixture/
 COPY runtime/opencode/harness-feedback ./runtime/opencode/harness-feedback
 COPY runtime/opencode/agent-capabilities ./runtime/opencode/agent-capabilities
 COPY runtime/opencode/repository-inspection/server.ts runtime/opencode/repository-inspection/files.ts ./runtime/opencode/repository-inspection/
