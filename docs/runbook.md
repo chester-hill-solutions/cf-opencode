@@ -776,6 +776,15 @@ curl -X POST https://<worker>/api/conversations/<tenant-namespaced-key>/workspac
 
 In an authorized Slack channel, copy the command from Review or use
 `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`.
+In a configured workspace thread, `!publish` displays the reviewed binding,
+base, candidate commit/tree, checks and verification gaps, then freezes that
+exact selection. Reply `!publish confirm <id>` in the same thread within ten
+minutes to publish it as a draft pull request. A moved checkout or remote makes
+the confirmation stale; refresh Review and preview again. Bare `!publish now`
+does not publish. Confirmation is limited to the signed actor and Slack scope
+that requested the preview. Up to eight previews can be active in a
+conversation at once. A later preview preserves each earlier confirmation
+until it expires.
 The publication operation requires an idle, bound workspace and restores a
 cold checkout when needed. It verifies the selected commit and tree and allows
 only creation of the expected absent branch or a fast-forward from the expected

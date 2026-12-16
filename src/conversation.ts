@@ -79,7 +79,7 @@ import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./work
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readGitHubCredential, writeCredential } from "./credential-read"
-import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
+import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, publishFromReadyRuntime, workspacePublishRoute, type ReviewedConfirmationScope, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
 import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
@@ -488,7 +488,7 @@ export class Conversation extends DurableObject<Env> {
         repository: request => this.workspaceRepository(request),
         publish: (input) => this.workspacePublish(new Request("https://conversation/workspace/publish", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })),
         publishStatus: () => this.workspacePublish(new Request("https://conversation/workspace/publish")),
-        publishReviewed: (requestID) => this.workspacePublishReviewed(requestID),
+        prepareReviewed: (id, scope, expected) => this.workspacePublishPrepare(id, scope, expected), publishReviewed: (id, scope) => this.workspacePublishConfirm(id, scope),
         workspace: request => this.workspaceLifecycle.fetch(request),
         check: async (argv, target, eventID, checkTarget) => {
           try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
@@ -864,8 +864,8 @@ export class Conversation extends DurableObject<Env> {
       preparePush: () => installPushGitEgress(this.ctx, this.ctx.container, this.key || this.ctx.id.name || this.ctx.id.toString()),
       now: () => Date.now() }
   }
-  /** Server-resolved reviewed publish for Slack `!publish now` (R2-9.8a). */
-  private async workspacePublishReviewed(requestID: string): Promise<Response> { return workspacePublishReviewedSelection(this.publishDeps(), requestID) }
+  private async workspacePublishPrepare(requestID: string, scope: ReviewedConfirmationScope, expected: { bindingID: string; base: string; commit: string; tree: string }): Promise<Response> { return prepareWorkspacePublishConfirmation(this.publishDeps(), requestID, scope, expected) }
+  private async workspacePublishConfirm(requestID: string, scope: ReviewedConfirmationScope): Promise<Response> { return confirmWorkspacePublish(this.publishDeps(), requestID, scope) }
   private createGitHubReviewAutomation(): GitHubReviewAutomation {
     return new GitHubReviewAutomation({
       env: this.env, id: this.ctx.id.toString(), storage: this.ctx.storage, store: this.store,

@@ -111,7 +111,11 @@ export function fixture() {
     return Response.json([...known, ...remote.history])
   }
 
-  function github(options: LookupOptions & { rejectDraft?: 403 | 422; loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
+  function github(options: LookupOptions & { rejectDraft?: 403 | 422; expectedTitle?: string; expectedBody?: string; loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
+    const expectedMetadata = {
+      title: options.expectedTitle ?? input.title,
+      ...(options.expectedBody === undefined ? {} : { body: options.expectedBody }),
+    }
     globalThis.fetch = Object.assign(async (target: Request | string | URL, init?: RequestInit) => {
       const request = target instanceof Request ? target : new Request(String(target), init)
       const url = new URL(request.url)
@@ -125,7 +129,7 @@ export function fixture() {
       expect(url.pathname).toBe(`/repos/${owner}/callcaster/pulls`)
       if (request.method === "GET") return findDraft(url, options)
       actions.push("create draft")
-      expect(await request.json()).toMatchObject({ title: input.title, head: binding.workingBranch, base: binding.baseBranch, draft: true })
+      expect(await request.json()).toMatchObject({ ...expectedMetadata, head: binding.workingBranch, base: binding.baseBranch, draft: true })
       if (!remote.head) throw new Error("Draft creation requires a pushed branch")
       if (options.rejectDraft) return Response.json({ message: "synthetic provider diagnostic" }, { status: options.rejectDraft })
       remote.pull = pull(remote.head)

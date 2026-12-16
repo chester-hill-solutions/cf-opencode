@@ -7,7 +7,7 @@ import type { ConversationRuntimeAccess } from "./runtime-access"
 import type { ContainerPort } from "../opencode"
 import {
   checkDraftRecovery, DraftCreateRejected, ensureDraftPullRequest, parsePublicationReceipt, parsePublicationRequest, readWorkspaceRemoteHead,
-  upsertPullRequestComment, type PublicationReceipt, type PublicationRequest,
+  upsertPullRequestComment, WorkspacePublicationError, type PublicationReceipt, type PublicationRequest,
 } from "../workspace-publication"
 import {
   composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord, reviewEvidenceMarker,
@@ -59,6 +59,8 @@ export interface WorkspacePublishDeps {
   preparePush?(): Promise<string | undefined>
   now(): number
 }
+export interface ReviewedConfirmationScope { actor: string; team: string; channel: string; thread: string }
+interface ReviewedConfirmation { requestID: string; scope: ReviewedConfirmationScope; input: ReviewedRequest; expiresAt: number }
 
 /** A discarded workspace can bind again while publication history stays scoped to its old binding. */
 export function isRetainedPublicationMetadata(key: string, value: unknown): boolean {
@@ -107,29 +109,91 @@ export async function workspacePublishRoute(request: Request, deps: WorkspacePub
   }
   let input: PublicationRequest
   try { input = parsePublicationRequest(await request.json()) }
-  catch { return reply({ error: "Publication metadata is invalid.", code: "INVALID_PUBLICATION" }, 400) }
+  catch (error) {
+    const message = error instanceof WorkspacePublicationError ? error.message : "Publication metadata is invalid."
+    return reply({ error: message, code: "INVALID_PUBLICATION" }, 400)
+  }
   if (input.resolveDraftRejection && request.headers.get("x-aboiteau-agent-publish") === "1") {
     return reply({ error: "End the failed attempt in Work Review.", code: "WORKSPACE_REVIEW_REQUIRED" }, 403)
   }
   return deps.withLock(() => publish(deps, input))
 }
 
-/**
- * Publish the currently reviewed selection resolved server-side (R2-9.8a):
- * the bound head and remote head are read at action time and publish()
- * re-fences binding, remote head and request identity, so a moved head or
- * remote surfaces as stale instead of publishing the wrong revision.
- */
-export async function workspacePublishReviewedSelection(deps: WorkspacePublishDeps, requestID: string): Promise<Response> {
-  return deps.withLock(() => publish(deps, { requestID }, true))
+const SLACK_CONFIRMATIONS = "workspaceReviewedConfirmations"
+const CONFIRMATION_LIMIT = 8
+const CONFIRMATION_LIFETIME_MS = 10 * 60_000
+const SLACK_ACTOR = /^[A-Z][A-Z0-9]{1,63}$/
+
+type ConfirmedRevision = Omit<WorkspaceRevisionSelection, "remoteHead">
+type ConfirmationRequest = { requestID: string; scope: ReviewedConfirmationScope; expected: ConfirmedRevision }
+
+function sameScope(left: ReviewedConfirmationScope, right: ReviewedConfirmationScope): boolean {
+  return left.actor === right.actor && left.team === right.team && left.channel === right.channel && left.thread === right.thread
 }
 
-async function resolveNewSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, requestID: string) {
+function validScope({ actor, team, channel, thread }: ReviewedConfirmationScope): boolean {
+  return [actor, team, channel].every(id => SLACK_ACTOR.test(id)) && thread.length > 0 && thread.length <= 256
+}
+
+function sameReviewedRevision(selection: WorkspaceRevisionSelection, expected: ConfirmedRevision): boolean {
+  return selection.bindingID === expected.bindingID && selection.base === expected.base &&
+    selection.commit === expected.commit && selection.tree === expected.tree
+}
+
+function confirmationResult({ requestID, input, expiresAt }: ReviewedConfirmation): Response {
+  return reply({ confirmationID: requestID, revision: input.revision, expiresAt })
+}
+
+function invalidConfirmation(): Response {
+  return reply({ error: "Confirmation is missing or expired. Run Slack publication preview again.", code: "WORKSPACE_CONFIRMATION_EXPIRED" }, 409)
+}
+
+export function prepareWorkspacePublishConfirmation(
+  deps: WorkspacePublishDeps, requestID: string, scope: ReviewedConfirmationScope, expected: ConfirmedRevision,
+): Promise<Response> {
+  if (!validScope(scope)) return Promise.resolve(invalidConfirmation())
+  return deps.withLock(() => prepareConfirmation(deps, { requestID, scope, expected }))
+}
+
+async function prepareConfirmation(deps: WorkspacePublishDeps, { requestID, scope, expected }: ConfirmationRequest): Promise<Response> {
+  const binding = await currentBinding(deps)
+  if (!binding) return reviewRequired()
   const token = await readyToken(deps, binding)
   if (token instanceof Response) return token
+  const history = await deps.storage.get<ReviewedConfirmation[]>(SLACK_CONFIRMATIONS) ?? []
+  const now = deps.now()
+  const existing = history.find(item => item.requestID === requestID)
+  if (existing) return replayConfirmation(existing, scope, expected, now)
+  const live = history.filter(item => item.expiresAt > now)
+  if (live.length >= CONFIRMATION_LIMIT) return reply({
+    code: "WORKSPACE_CONFIRMATION_LIMIT",
+    error: "This conversation already has eight active previews. Use a confirmation you requested or wait for one to expire.",
+  }, 409)
   const selection = await readSelection(deps, binding, token)
   if (!selection) return reviewRequired()
-  return publish(deps, { requestID, revision: selection })
+  if (!sameReviewedRevision(selection, expected) || JSON.stringify(await currentBinding(deps)) !== JSON.stringify(binding)) {
+    return stale(requestID)
+  }
+  const record: ReviewedConfirmation = {
+    requestID, scope, input: { requestID, revision: selection }, expiresAt: deps.now() + CONFIRMATION_LIFETIME_MS,
+  }
+  await deps.storage.put(SLACK_CONFIRMATIONS, [...live, record])
+  return confirmationResult(record)
+}
+
+function replayConfirmation(record: ReviewedConfirmation, scope: ReviewedConfirmationScope, expected: ConfirmedRevision, now: number): Response {
+  if (!sameScope(record.scope, scope) || !sameReviewedRevision(record.input.revision, expected)) return conflict(record.requestID)
+  return record.expiresAt <= now ? invalidConfirmation() : confirmationResult(record)
+}
+
+export function confirmWorkspacePublish(deps: WorkspacePublishDeps, requestID: string, scope: ReviewedConfirmationScope): Promise<Response> {
+  if (!validScope(scope)) return Promise.resolve(invalidConfirmation())
+  return deps.withLock(async () => {
+    const history = await deps.storage.get<ReviewedConfirmation[]>(SLACK_CONFIRMATIONS) ?? []
+    const record = history.find(item => item.requestID === requestID)
+    if (!record || record.expiresAt <= deps.now() || !sameScope(record.scope, scope)) return invalidConfirmation()
+    return publish(deps, record.input)
+  })
 }
 
 async function currentBinding(deps: WorkspacePublishDeps): Promise<WorkspaceRepositoryReceipt | null> {
@@ -267,7 +331,7 @@ async function replayOutcome(storage: PublicationStorage, binding: WorkspaceRepo
   } catch { return historyUnavailable() }
 }
 
-async function publish(deps: WorkspacePublishDeps, input: PublicationRequest, resolveSelection = false): Promise<Response> {
+async function publish(deps: WorkspacePublishDeps, input: PublicationRequest): Promise<Response> {
   const binding = await currentBinding(deps)
   if (!binding) return reply({ error: "Publish a reviewed revision from a materialized repository binding.", code: "WORKSPACE_NOT_BOUND" }, 409)
   const history = await deps.storage.get<Entry[]>(JOURNAL) ?? []
@@ -275,16 +339,13 @@ async function publish(deps: WorkspacePublishDeps, input: PublicationRequest, re
   if (prior) return sameBinding(prior, binding) ? resume(deps, history, prior, input) : conflict(input.requestID)
   const archived = await replayOutcome(deps.storage, binding, input)
   if (archived) return archived
-  return publishUnrecorded({ deps, history, binding, input, resolveSelection })
+  return publishUnrecorded(deps, history, binding, input)
 }
 
-async function publishUnrecorded({ deps, history, binding, input, resolveSelection }: {
-  deps: WorkspacePublishDeps; history: Entry[]; binding: WorkspaceRepositoryReceipt; input: PublicationRequest; resolveSelection: boolean;
-}) {
+async function publishUnrecorded(deps: WorkspacePublishDeps, history: Entry[], binding: WorkspaceRepositoryReceipt, input: PublicationRequest) {
   const legacy = await legacyReceipt(deps.storage)
   if (legacy?.requestID === input.requestID) return replayLegacy(legacy, binding, input)
   if (input.resolveDraftRejection) return reviewRequired()
-  if (resolveSelection) return resolveNewSelection(deps, binding, input.requestID)
   return start(deps, history, binding, input)
 }
 
