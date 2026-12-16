@@ -211,7 +211,9 @@ async function main(): Promise<void> {
     candidate: snapshot.candidate,
     ...(r2Bucket ? { r2: new CfCliR2Probe(r2Bucket) } : {}),
     browserSession: createDeployedBrowserSession({ baseUrl: env.target.url, db }),
-    lifecycle: createDeployedLifecycle({ client, operatorToken: env.operatorToken, fixture }),
+    lifecycle: createDeployedLifecycle({
+      client, operatorToken: env.operatorToken, fixture, ...(r2Bucket ? { r2Bucket } : {}),
+    }),
   }
   const outputs = await runAllSuites(ctx)
   const dir = process.env.G1_RECEIPT_DIR || resolve(root, ".wrangler/g1-receipts")
