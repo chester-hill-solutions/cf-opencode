@@ -1,9 +1,18 @@
 # Connect GitHub to an agent
 
-A workspace owner can check whether GitHub still grants access to the
-metadata for one repository. The owner signs in to Aboiteau as usual.
-Connecting GitHub does not sign the person in, match an email, create a
-membership, grant code access, select a checkout, run work, push, or publish.
+A workspace owner can manage two separate GitHub connections for one agent.
+Each connection requires an active workspace owner session and live
+revalidation of the agent selection and role.
+
+| Connection | Consent | Stored as | Used for |
+| --- | --- | --- | --- |
+| Metadata-only | GitHub App installation or fine-grained token with Metadata: Read | `connection.github` in the isolated connection broker | Repository metadata checks only |
+| Code and publish | Fine-grained token with Contents: Read and write for one repository | `github.token` in the agent's encrypted Settings vault plus code-connection metadata | Workspace checkout/fetch, branch sync, reviewed draft pull requests, GitHub Actions evidence and review automation |
+
+Metadata access never grants code or publish access. Workspace operations
+read only the code/publish connection, and only when its recorded repository
+matches the workspace's bound repository. Absence, replacement and
+disconnection fail closed; there is no global fallback in strict tenancy.
 
 ## Operator setup
 
@@ -34,6 +43,27 @@ The existing session, tenancy and encrypted vault configuration must work.
 No App private key or installation token is needed. The legacy onboarding
 OAuth bindings do not enable this flow. Incomplete registration hides the
 GitHub App option. A fine-grained personal token remains a separate choice.
+
+## Code and publish connection
+
+This is a separate consent from metadata access. In Settings, choose the
+agent and create a fine-grained GitHub token for exactly one repository with
+**Repository permissions → Contents: Read and write**. Metadata read is
+included automatically by GitHub. The owner pastes the token into the code
+and publish section; the broker verifies the account, the exact repository and
+write access, then stores the token encrypted in the agent's vault. The token
+is never returned to the browser, assistant, workspace or logs.
+
+Connect, replace, check and disconnect all require the workspace owner role
+(`github.read` for status and `github.manage` for mutations), CSRF and a live
+session binding. Replacing or disconnecting affects later clone/fetch, sync,
+publication, Actions and review operations for that agent only; another
+agent's connection is untouched. Before every use the Worker requires the
+connection's repository to match the workspace's bound repository.
+
+The pre-tenant onboarding OAuth/token routes write the global Settings DO and
+are kept only for onboarding compatibility. Strict-tenancy Work conversations
+never read that global credential.
 
 ## Owner setup
 
@@ -68,14 +98,21 @@ authorization. The check examines up to five pages of 100 installations and
 five pages of 100 repositories. It fails closed if it cannot establish the
 match within these bounds.
 
-Disconnecting removes the local connection. Separately, the person can
+Disconnecting a metadata connection removes the local metadata grant;
+disconnecting code and publish access removes the local code credential for
+that agent so later workspace operations refuse with
+`GITHUB_CREDENTIAL_UNAVAILABLE` or the git proxy's credential-unavailable
+response. Separately, the person can
 [revoke GitHub authorization](https://docs.github.com/en/apps/using-github-apps/reviewing-and-revoking-authorization-of-github-apps).
 An installation administrator can [change repository access or uninstall the App](https://docs.github.com/en/apps/using-github-apps/reviewing-and-modifying-installed-github-apps).
 Those GitHub actions can also affect other authorized connections.
 
 ## Isolated checks
 
-Run `bun test tests/github-app.test.ts` and
+Run `bun test tests/github-app.test.ts tests/ui-github-access.test.ts` and
 `bun run test:workers test/auth-foundation.test.ts` with synthetic fixtures.
-These checks do not require real keys or send traffic to GitHub. Registration
-and a real owner consent check are separate release steps.
+These checks cover metadata and code/publish consent, encrypted agent storage,
+exact-repository use, two-agent isolation, revocation and replay refusal. They
+do not require real keys or send traffic to GitHub. Registration, a disposable
+private-repository draft-PR fixture and a real owner consent check remain
+separate release steps.

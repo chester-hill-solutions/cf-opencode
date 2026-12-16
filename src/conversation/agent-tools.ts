@@ -36,7 +36,7 @@ export function isAgentToolPath(path: string): boolean {
 export interface AgentToolPorts {
   controlToken: string | undefined
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-  token: () => Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
   publish: (request: Request) => Promise<Response>
   /** Best-effort delivery to the team's code channel. */
   notify: (text: string) => Promise<boolean>
@@ -265,7 +265,7 @@ async function publishTriage(request: Request, ports: AgentToolPorts): Promise<R
   if (typeof input === "string") return reply({ error: input }, 400)
   const binding = await ports.binding()
   if (!binding || binding.repository !== input.repository) return reply({ error: "repository is not bound to this conversation" }, 409)
-  const token = await ports.token()
+  const token = await ports.token(binding.repository)
   if (!token) return reply({ error: "GitHub credential is unavailable" }, 503)
   const ref = input.ref ?? binding.baseCommit
   if (!ref) return reply({ error: "the workspace has no base commit" }, 409)

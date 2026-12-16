@@ -11,7 +11,7 @@ export interface GitHubReviewRunnerOptions {
   accounting: GitHubReviewAccounting
   lock<T>(task: () => Promise<T>): Promise<T>
   scope(): Promise<ReviewScope | undefined>
-  token(): Promise<string | undefined>
+  token(repository: string): Promise<string | undefined>
   configuration(): GitHubReviewProviderConfig | undefined
   providerCredential(): Promise<string | undefined>
   fetchProvider(request: Request): Promise<Response>
@@ -43,7 +43,7 @@ export class GitHubReviewRunner {
     if (!await this.isCurrent(run)) return this.finish(run, { kind: "blocked", reason: "admission_denied" }, "rule_or_scope_changed")
 
     const intent = { conversationID: this.options.conversationID, task: run.rule.task, rule: run.rule, event: run.event }
-    const github = { token: await this.options.token() }
+    const github = { token: await this.options.token(run.rule.scope.repository) }
     const admission: Admission = { recheck: (source) => recheckGitHubReviewSource(intent, source, github) }
     const outcome = await runGitHubReviewReport(intent, {
       github,

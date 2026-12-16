@@ -1,8 +1,9 @@
 import { githubAccountLogin, inspectGitHubRepository } from "@chester-hill-solutions/credential-catalog"
 import { createCredentialOperation, type Vault } from "@chester-hill-solutions/vault/core"
 import {
-  currentGithubAccess, githubBrokerPrefix, githubBrokerURL, githubResponse, type GithubCommand, type GithubConnection,
+  currentGithubAccess, githubBrokerPrefix, githubBrokerURL, githubCodeBrokerURL, githubRefusal, githubResponse, type GithubCommand, type GithubConnection,
 } from "./agent-github"
+import { handleGithubCodeCommand } from "./agent-github-code-broker"
 import { beginGithubFlow, clearGithubFlow, finishGithubFlow, type GithubAppBinding } from "./agent-github-flow"
 import { githubApp, githubAppSelected } from "./github-app"
 import type { Env } from "./env"
@@ -36,16 +37,6 @@ async function authorized({ env, agent, command }: Broker) {
   return currentGithubAccess(env, agent, command)
 }
 
-function refused(reason: string) {
-  switch (reason) {
-    case "unauthorized": return githubResponse(422, { error: "GitHub did not accept this token." })
-    case "not_found":
-    case "insufficient_scope": return githubResponse(424, { error: "GitHub did not confirm repository access." })
-    case "rate_limited": return githubResponse(429, { error: "GitHub rate limit reached." })
-    default: return unavailable()
-  }
-}
-
 async function inspectGrant(env: Env, saved: Stored, token: string) {
   const { connection, binding } = saved
   const refused = { ok: false, reason: "insufficient_scope" } as const
@@ -73,7 +64,7 @@ async function inspect(broker: Broker, vault: Vault, saved: Stored, resource: st
   const result = await operation(request)
   if (!result.ok) return result.reason === "denied" ? stale() : unavailable()
   if (!await current()) return stale()
-  if (!result.value.ok) return refused(result.value.reason)
+  if (!result.value.ok) return githubRefusal(result.value.reason)
   return githubResponse(200, { revision, accessible: true })
 }
 
@@ -129,18 +120,20 @@ function mutate(broker: Broker, saved: Stored, vault: Vault) {
 
 export async function githubBroker(request: Request, ctx: DurableObjectState, env: Env): Promise<Response> {
   const agent = settingsAgent(ctx.id.name?.slice(githubBrokerPrefix.length))
-  if (!agent || request.method !== "POST" || request.url !== githubBrokerURL) return denied()
+  if (!agent || request.method !== "POST" || (request.url !== githubBrokerURL && request.url !== githubCodeBrokerURL)) return denied()
   try {
     const command = await request.json<GithubCommand>()
+    if (command.scope === "code") return await handleGithubCodeCommand({ env, agent, workspaceId: agentVaultWorkspace(agent), command }, request.url)
+    if (request.url !== githubBrokerURL) return denied()
     return await handle({ env, storage: ctx.storage, agent, workspaceId: agentVaultWorkspace(agent), command })
   } catch { return unavailable() }
 }
 
 async function replace(broker: Broker, revision: string, { token, resource }: Extract<GithubCommand["action"], { method: "PUT" }>) {
   const account = await githubAccountLogin(token)
-  if (!account.ok) return refused(account.reason)
+  if (!account.ok) return githubRefusal(account.reason)
   if (!await authorized(broker) || (await metadata(broker.storage)).revision !== revision) return stale()
   const repository = await inspectGitHubRepository(token, resource)
-  if (!repository.ok) return refused(repository.reason)
+  if (!repository.ok) return githubRefusal(repository.reason)
   return commit(broker, revision, { connection: { login: account.login, resource }, token })
 }

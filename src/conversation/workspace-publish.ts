@@ -52,7 +52,7 @@ export interface WorkspacePublishDeps {
   reviewHead?(binding: WorkspaceRepositoryReceipt): Promise<{ commit: string; tree: string } | null>
   reviewChecks?(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewCheck[]>
   evidenceFetcher?: typeof fetch
-  token(): Promise<string | undefined>
+  token(repository: string): Promise<string | undefined>
   /** Install a push-scope git interceptor and return its scoped gpx_ grant. */
   preparePush?(): Promise<string | undefined>
   now(): number
@@ -118,7 +118,7 @@ export async function workspacePublishReviewedSelection(deps: WorkspacePublishDe
 }
 
 async function resolveNewSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, requestID: string) {
-  const token = await readyToken(deps)
+  const token = await readyToken(deps, binding)
   if (token instanceof Response) return token
   const selection = await readSelection(deps, binding, token)
   if (!selection) return reviewRequired()
@@ -156,7 +156,7 @@ async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   const binding = await currentBinding(deps)
   if (!binding) return reply({ selection: null, pending: null, publication: null })
   const [{ pending, publication, evidence }, token] = await Promise.all([
-    readWorkspacePublicationReview(deps.storage, binding), deps.token(),
+    readWorkspacePublicationReview(deps.storage, binding), deps.token(binding.repository),
   ])
   // Public Git refs can be observed even when this agent cannot push.
   const [selection, idle] = await Promise.all([pending ? null : readSelection(deps, binding, token), deps.idle()])
@@ -266,9 +266,9 @@ function publicationAccess(idle: boolean, token?: string): { blocked: Publicatio
   return { token }
 }
 
-async function readyToken(deps: WorkspacePublishDeps): Promise<string | Response> {
+async function readyToken(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt): Promise<string | Response> {
   const idle = await deps.idle()
-  const access = publicationAccess(idle, idle ? await deps.token() : undefined)
+  const access = publicationAccess(idle, idle ? await deps.token(binding.repository) : undefined)
   if (access.blocked) return reply({ code: access.blocked, error: publicationBlockReason(access.blocked) }, 409)
   return access.token
 }
@@ -313,7 +313,7 @@ async function start(
   if (revision.commit === revision.base) {
     return reply({ error: "The reviewed commit equals the repository base.", code: "WORKSPACE_NOTHING_TO_PUBLISH" }, 409)
   }
-  const token = await readyToken(deps)
+  const token = await readyToken(deps, binding)
   if (token instanceof Response) return token
   const remote = await observeRemote(binding, token)
   if (remote === undefined) return reply({ error: "The remote working branch could not be verified. Retry the same request.", code: "GITHUB_UNAVAILABLE" }, 502)
@@ -330,7 +330,7 @@ async function resume(
   if (!matchesRequest(prior.input, input)) return conflict(input.requestID)
   if (prior.stage === "completed") return completedPublication(deps, prior.binding, prior.input.revision, prior.receipt)
   if (prior.stage === "stale") return stale(input.requestID, prior.effect)
-  const token = await readyToken(deps)
+  const token = await readyToken(deps, prior.binding)
   if (token instanceof Response) return token
   return reconcile(deps, history, prior, token)
 }
@@ -558,7 +558,7 @@ async function completedPublication(
   if (existing?.delivery === "delivered" && existing.commit === revision.commit && existing.tree === revision.tree) {
     return reply({ publication: receipt, evidence: summarizeReviewEvidence(existing) })
   }
-  const token = await deps.token().catch(() => undefined)
+  const token = await deps.token(binding.repository).catch(() => undefined)
   if (!token) {
     const pending = existing ?? await composeEvidence(deps, binding, revision, receipt)
     if (!existing) await saveEvidenceRecord(deps.storage, records, pending).catch(() => {})

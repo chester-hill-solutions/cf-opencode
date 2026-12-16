@@ -1,8 +1,8 @@
 import { z } from "zod"
-import { readCredential } from "../credential-read"
+import { readGitHubCredential } from "../credential-read"
 import { readGitHubWorkflowRuns } from "../github-workflow-runs"
 import type { ConversationStore } from "../state"
-import { GITHUB_TOKEN_KEY, type SettingsHandle } from "../vault"
+import type { SettingsHandle } from "../vault"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_REVISION_LIMIT, workspaceGitHubCIObservationSchema, workspaceGitHubCIRunURL,
   type WorkspaceGitHubCIObservation, type WorkspaceGitHubCIReview, type WorkspaceGitHubCIRun } from "../workspace-github-ci"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
@@ -104,7 +104,7 @@ export class WorkspaceGitHubCI {
 
   private async query({ binding, revision, settings }: RefreshScope): Promise<Response> {
     const { repositoryID, runs, truncated } = await readGitHubWorkflowRuns({ repository: binding.repository, commit: revision.commit,
-      token: await readCredential(settings, GITHUB_TOKEN_KEY) })
+      token: await readGitHubCredential(settings, binding.repository) })
     const observation = { commit: revision.commit, tree: revision.tree, runs, truncated, observedAt: Date.now() }
     return this.ports.admission(async () => {
       if (!sameBinding((await this.ports.store.get()).workspaceRepository, binding)) return changed()

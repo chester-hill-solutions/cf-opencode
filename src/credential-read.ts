@@ -11,7 +11,7 @@
  * agent-scoped one, never the legacy global DO.
  */
 import { logEvent } from "./log"
-import type { SettingsHandle } from "./vault"
+import { GITHUB_TOKEN_KEY, type SettingsHandle } from "./vault"
 
 /** Decrypt one stored credential through a Settings DO. */
 export async function readCredential(
@@ -61,4 +61,33 @@ export async function writeCredential(
   if (response.ok) return
   logEvent("credential.write.failed", { key, status: response.status })
   throw new Error("The vault did not accept the credential.")
+}
+
+/**
+ * Decrypt the agent's code/publish credential only when it was connected for
+ * this exact repository. Absence, replacement and revocation all fail closed.
+ */
+export async function readGitHubCredential(
+  settings: SettingsHandle,
+  repository: string,
+): Promise<string | undefined> {
+  if (!repository) return undefined
+  try {
+    const res = await settings.fetch("https://settings/github/code/credential", {
+      method: "POST",
+      body: JSON.stringify({ repository }),
+    })
+    if (!res.ok) {
+      if (res.status !== 404) logEvent("credential.read.failed", { key: GITHUB_TOKEN_KEY, status: res.status })
+      return undefined
+    }
+    const body = (await res.json()) as { token?: string | null }
+    return typeof body.token === "string" && body.token ? body.token : undefined
+  } catch (error) {
+    logEvent("credential.read.failed", {
+      key: GITHUB_TOKEN_KEY,
+      reason: error instanceof Error ? error.message : "unavailable",
+    })
+    return undefined
+  }
 }

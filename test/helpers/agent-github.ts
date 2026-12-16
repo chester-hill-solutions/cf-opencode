@@ -1,7 +1,8 @@
 import { registerAppConnectionTests } from "./agent-github-app"
+import { registerGithubCodeTests } from "./agent-github-code"
 import { runInDurableObject } from "cloudflare:test"
 import { describe, expect, it, vi } from "vitest"
-import { githubBrokerPrefix, githubConnectionPath, type GithubConnection } from "../../src/agent-github"
+import { githubBrokerPrefix, githubCodePath, githubConnectionPath, type GithubConnection } from "../../src/agent-github"
 import { revokeAuthBinding } from "../../src/auth-session"
 import type { Env } from "../../src/env"
 import type { AgentRef } from "../../src/tenancy"
@@ -100,6 +101,7 @@ async function lifecycle(env: Env, app: Client, github: ReturnType<typeof fakeGi
 export function registerGithubTests(environment: () => Env, login: () => Promise<Owner>, signIn: Parameters<typeof registerAppConnectionTests>[2]) {
   const env = environment()
   registerAppConnectionTests(env, login, signIn)
+  registerGithubCodeTests(environment, login)
   describe("agent GitHub broker", () => {
     it("checks only the selected repository, replaces atomically and revokes without revealing a secret", async () => {
       const app = await client(env, await login())
@@ -151,6 +153,7 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
         for (const method of ["GET", "POST", "PUT", "DELETE"]) {
           const body = method === "GET" ? undefined : { expectedRevision: saved.revision }
           expect((await admin.call(view, path, body, method)).status).toBe(403)
+          expect((await admin.call(view, githubCodePath, body, method)).status).toBe(403)
         }
         expect(github.calls).toHaveLength(2)
       } finally { vi.unstubAllGlobals() }

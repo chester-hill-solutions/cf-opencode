@@ -224,7 +224,7 @@ function publicationError({ observation, saved, error }: ReturnType<typeof usePu
 function GithubAccessLink({ missing }: { missing?: boolean }) {
   const session = useSession()
   if (!missing || session.status !== "signed-in" || !hasWorkspacePermission(activeAgent(session.session)?.role, "github.inspect")) return null
-  return <> <a href="/settings/#github" target="_blank" rel="noopener noreferrer">Check GitHub access in Settings</a> (read-only, opens a new tab).</>
+  return <> <a href="/settings/#github" target="_blank" rel="noopener noreferrer">Check GitHub access in Settings</a> (opens a new tab).</>
 }
 
 function PublicationFeedback({ review, state }: { review: WorkspaceReview; state: ReturnType<typeof usePublish> }) {

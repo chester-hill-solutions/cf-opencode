@@ -6,13 +6,14 @@ import { readPublication } from "../src/conversation/workspace-publish"
 import worker from "../src/index"
 import { slackWorkspacePublishRequestID } from "../src/slack-workspace-commands"
 import { ConversationStore } from "../src/state"
-import { DEFAULT_AGENT, GITHUB_TOKEN_KEY } from "../src/vault"
+import { DEFAULT_AGENT } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
 import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { putGithubCodeCredential } from "./helpers/github-code-credential"
 
 const channel = "CPUBLISHFIXTURE"
 const thread = "1700000000.000001"
@@ -86,10 +87,7 @@ it("publishes once from a signed authorized Slack command without admitting a tu
   const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   const github = mockWorkspacePublication({ ...selection, token })
   const ports = await runInDurableObject(conversation, (instance, state) => prepare(instance, state, github.remote))
-  const savedToken = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
-    method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
-  })
-  expect(savedToken.status).toBe(200)
+  await putGithubCodeCredential(env, DEFAULT_AGENT, selection.repository, token)
 
   const eventID = "Ev-signed-publish"
   expect(await dispatch("UOTHER", "Ev-denied-publish")).toBe(200)

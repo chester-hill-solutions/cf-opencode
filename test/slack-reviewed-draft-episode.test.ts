@@ -5,7 +5,7 @@ import { ConversationSlackAdapter, type SlackEventRequest } from "../src/convers
 import worker from "../src/index"
 import { readPublication } from "../src/conversation/workspace-publish"
 import { ConversationStore } from "../src/state"
-import { DEFAULT_AGENT, GITHUB_TOKEN_KEY } from "../src/vault"
+import { DEFAULT_AGENT } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
@@ -20,6 +20,7 @@ import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { completeReviewedCheck, reviewedCheckConfiguration } from "./helpers/slack-reviewed-checks"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { putGithubCodeCredential } from "./helpers/github-code-credential"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { usageLogResponse } from "./helpers/usage-log"
 
@@ -234,10 +235,7 @@ async function setup() {
 
     await attach(instance)
   })
-  const saved = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
-    method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
-  })
-  expect(saved.status).toBe(200)
+  await putGithubCodeCredential(env, DEFAULT_AGENT, selection.repository, token)
   async function snapshot(parentCommit: string): Promise<WorkspaceCheckSnapshot> {
     if (!workspaceBinding) throw new Error("Synthetic workspace repository is not bound")
     currentSnapshot = await buildWorkspaceRevisionSnapshot(workspaceBinding, parentCommit, crypto.randomUUID(), [...workingFiles.values()])

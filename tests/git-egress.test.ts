@@ -15,10 +15,12 @@ describe("git egress proxy", () => {
   test("injects the agent token for a fetch grant and strips container metadata", async () => {
     const { scope, token } = await createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch")
     let seen: Request | undefined
+    let requestedRepository = ""
     const response = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token), scope, {
-      credential: async () => REAL,
+      credential: async repository => { requestedRepository = repository; return REAL },
       fetch: async (outbound) => { seen = outbound; return new Response("refs", { headers: { "set-cookie": "x", authorization: "leak" } }) },
     })
+    expect(requestedRepository).toBe("acme/repo")
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("refs")
     expect(response.headers.has("set-cookie")).toBe(false)

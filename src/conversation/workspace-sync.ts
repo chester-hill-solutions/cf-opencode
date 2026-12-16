@@ -21,7 +21,7 @@ interface SyncOptions {
   warm: () => boolean
   head: (binding: WorkspaceRepositoryReceipt) => Promise<WorkspaceReviewHead | null>
   control: (init: RequestInit) => Promise<Response>
-  token: () => Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
   schedule: (at: number) => Promise<void>
   cancel: () => Promise<void>
 }
@@ -113,7 +113,7 @@ export class ConversationWorkspaceSync {
   private async sync(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceSyncOutcome> {
     const head = await this.options.head(binding)
     if (!head) return "unavailable"
-    const token = await this.options.token()
+    const token = await this.options.token(binding.repository)
     const target = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token })
     if (target === null) return "no-branch"
     if (head.commit === target) return "current"

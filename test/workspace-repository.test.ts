@@ -11,6 +11,7 @@ import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { agentSettingsName, GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { putGithubCodeCredential } from "./helpers/github-code-credential"
 import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, sourceRestoreFailureDetail, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
@@ -417,7 +418,7 @@ describe("opt-in workspace repository API", () => {
     const agent = { tenantID: "review", agentID: "mine" }
     const save = async (name: string) => {
       const response = await env.SETTINGS.getByName(name).fetch("https://settings/secrets/put", {
-        method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: "synthetic-publish-fixture" }),
+        method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: "synthetic_publish_fixture" }),
       })
       expect(response.status).toBe(200)
     }
@@ -436,7 +437,7 @@ describe("opt-in workspace repository API", () => {
       }))
       expect(denied.status).toBe(409)
       expect(await denied.json()).toMatchObject({ code: "GITHUB_CREDENTIAL_UNAVAILABLE" })
-      await save(agentSettingsName(agent))
+      await putGithubCodeCredential(env, agent, selection.repository, "synthetic_publish_fixture")
       expect(await status()).toEqual({ selection: null, pending: null, publication: null })
       expect(runtime.calls).toEqual([])
     })
@@ -447,10 +448,7 @@ describe("opt-in workspace repository API", () => {
     { label: "wrong base", receipt: "wrong-base" as const, expectedStatus: 503 },
   ])("handles a $label restored binding for publication without starting a model turn or hold", async ({ label, receipt: restoreReceipt, expectedStatus }) => {
     const token = `gho_${"a".repeat(36)}`
-    const saved = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/secrets/put", {
-      method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
-    })
-    expect(saved.status).toBe(200)
+    await putGithubCodeCredential(env, { tenantID: "default", agentID: "default" }, selection.repository, token)
     await runInDurableObject(env.CONVERSATION.getByName(`repository-cold-publish-${expectedStatus}`), async (instance, state) => {
       const { parts, receipt, store } = await seedBoundArchives(instance, state)
       const revision = { bindingID: receipt.bindingID, base: receipt.baseCommit, commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }

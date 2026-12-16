@@ -1,4 +1,4 @@
-import { githubStartPath } from "./agent-github-contract"
+import { githubCodePath, githubStartPath } from "./agent-github-contract"
 import { objectiveRoute } from "./objective-route"
 import { recentRequestRoute } from "./recent-request-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
@@ -238,12 +238,13 @@ function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspa
 }
 
 function githubOperation(pathname: string, method: string) {
-  return pathname === githubConnectionPath || (method === "POST" && pathname === githubStartPath)
+  return pathname === githubConnectionPath || pathname === githubCodePath || (method === "POST" && pathname === githubStartPath)
 }
 
 function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
   if (!["GET", "POST", "PUT", "DELETE"].includes(request.method)) return denied()
-  const permission = githubPermission(new URL(request.url).pathname === githubStartPath ? "START" : request.method)
+  const pathname = new URL(request.url).pathname
+  const permission = githubPermission(pathname === githubStartPath ? "START" : request.method, pathname === githubCodePath ? "code" : "metadata")
   if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()
   return agentGithub(request, env, actor, workspace)
 }

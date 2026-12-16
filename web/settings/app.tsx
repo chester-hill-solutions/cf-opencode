@@ -161,6 +161,10 @@ function Preferences({ email }: { email: string }) {
   return <ManagedPreferences email={email} />
 }
 
+function isGithubDirty(edit?: GithubEdit) {
+  return edit === "token" || edit === "disconnect" || edit === "code" || edit === "code-disconnect"
+}
+
 function ManagedPreferences({ email }: { email: string }) {
   const [nameDirty, setNameDirty] = useState(false)
   const [scheduleDirty, setScheduleDirty] = useState(false)
@@ -168,7 +172,7 @@ function ManagedPreferences({ email }: { email: string }) {
   const [slackDirty, setSlackDirty] = useState(false)
   const [keyDirty, setKeyDirty] = useState(false)
   const [githubEdit, setGithubEdit] = useState<GithubEdit>()
-  const githubDirty = githubEdit === "token" || githubEdit === "disconnect"
+  const githubDirty = isGithubDirty(githubEdit)
   const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty || githubDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
@@ -235,7 +239,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
           </div>
           <Section section={sections[0]}>
             <Account email={email} />
-            <AgentSwitcher disabled={github.switchingBlocked || githubEdit === "app"} dirty={dirty} onPendingChange={setSwitching} />
+            <AgentSwitcher disabled={github.switchingBlocked || githubEdit === "app" || githubEdit === "code"} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
           <Section section={sections[1]} description="Workspace roles apply to all agents. Slack access is separate.">
             <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />

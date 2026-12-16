@@ -2,8 +2,8 @@ import { z } from "zod"
 import type { Env } from "../env"
 import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
-import { readCredential } from "../credential-read"
-import { DEFAULT_AGENT, GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
+import { readGitHubCredential } from "../credential-read"
+import { DEFAULT_AGENT, conversationSettings } from "../vault"
 import { modelCredential } from "../provider-channel/keys"
 import { parseConversationKey } from "../tenancy"
 import { readGitHubReviewRepository } from "../github-review-source"
@@ -60,7 +60,7 @@ export class GitHubReviewAutomation {
     this.runner = new GitHubReviewRunner({
       conversationID: id, journal: this.journal,
       accounting: new GitHubReviewAccounting(id, { fetch: (input, init) => this.settings().fetch(input, init) }),
-      lock: options.lock, scope: () => this.scope(), token: () => this.token(),
+      lock: options.lock, scope: () => this.scope(), token: repository => this.token(repository),
       configuration: () => this.providerConfig(), providerCredential: () => this.providerCredential(),
       fetchProvider: (request) => fetch(request), now: () => Date.now(),
     })
@@ -78,7 +78,7 @@ export class GitHubReviewAutomation {
 
   private settings() { return conversationSettings(this.options.env, this.options.key()) }
 
-  private token() { return readCredential(this.settings(), GITHUB_TOKEN_KEY) }
+  private token(repository: string) { return readGitHubCredential(this.settings(), repository) }
 
   private async scope(): Promise<ReviewScope | undefined> {
     const scope = await this.options.scope()
@@ -148,7 +148,7 @@ export class GitHubReviewAutomation {
 
   private async buildRule(input: RuleInput, scope: ReviewScope, previous: ReviewSettings | null): Promise<ReviewSettings | Response> {
     const existing = sameReviewScope(previous?.scope, scope) ? previous : null
-    const repositoryID = existing?.repositoryID ?? (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token() }).catch(() => null))?.repositoryID
+    const repositoryID = existing?.repositoryID ?? (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token(scope.repository) }).catch(() => null))?.repositoryID
     if (!repositoryID) return reply({ error: "The bound GitHub repository could not be verified" }, 503)
     return {
       ruleID: existing?.ruleID ?? crypto.randomUUID(), revision: (input.expectedRevision ?? 0) + 1,

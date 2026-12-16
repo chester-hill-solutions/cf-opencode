@@ -4,15 +4,17 @@ import type { AuthorizedWorkspace } from "./workspace-authorization"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import type { AgentRef } from "./tenancy"
-import { githubCallbackPath, githubStartPath } from "./agent-github-contract"
+import { githubCallbackPath, githubCodePath, githubStartPath } from "./agent-github-contract"
 import { agentSettingsName } from "./vault"
 import { hasWorkspacePermission } from "./workspace-permissions"
 import { parseWorkspaceRepositoryURL } from "./workspace-repository"
 
-export { githubConnectionPath } from "./agent-github-contract"
-export type { GithubConnection } from "./agent-github-contract"
+export { githubConnectionPath, githubCodePath } from "./agent-github-contract"
+export type { GithubConnection, GithubCodeConnection } from "./agent-github-contract"
 export const githubBrokerPrefix = "github-connection:"
 export const githubBrokerURL = "https://settings/github/connection"
+export const githubCodeBrokerURL = "https://settings/github/code-connection"
+export type GithubScope = "metadata" | "code"
 
 type Session = Extract<AuthActor, { kind: "session" }>
 export interface GithubAuthority {
@@ -28,9 +30,9 @@ type Action = { method: "GET" }
   | { method: "CALLBACK"; state: string; code: string | null; cancelled?: boolean }
   | { method: "PUT"; expectedRevision: string; resource: string; token: string }
   | { method: "POST" | "DELETE"; expectedRevision: string }
-export type GithubCommand = { authority: GithubAuthority; action: Action }
+export type GithubCommand = { authority: GithubAuthority; scope: GithubScope; action: Action }
 
-export function githubPermission(method: string) {
+function metadataGithubPermission(method: string) {
   switch (method) {
     case "GET": return "github.read"
     case "CALLBACK":
@@ -42,23 +44,51 @@ export function githubPermission(method: string) {
   }
 }
 
+function codeGithubPermission(method: string) {
+  if (method === "GET") return "github.read"
+  return ["PUT", "POST", "DELETE"].includes(method) ? "github.manage" : undefined
+}
+
+export function githubPermission(method: string, scope: GithubScope = "metadata") {
+  return scope === "code" ? codeGithubPermission(method) : metadataGithubPermission(method)
+}
+
 export function githubResponse(status: number, body: object) {
   return Response.json(body, { status, headers: { "cache-control": "private, no-store" } })
 }
 
-async function readAction(request: Request): Promise<Action | undefined> {
-  const method = new URL(request.url).pathname === githubStartPath ? "START" : request.method
-  if (method === "GET") return { method }
-  const value = await readBoundedJsonResponse(new Response(request.body), 2048, 5000).catch(() => null)
-  if (!value || typeof value !== "object" || Array.isArray(value)) return
-  return parseAction(method, value as Record<string, unknown>)
+export function githubRefusal(reason: string) {
+  switch (reason) {
+    case "unauthorized": return githubResponse(422, { error: "GitHub did not accept this token." })
+    case "not_found":
+    case "insufficient_scope": return githubResponse(424, { error: "GitHub did not confirm repository access." })
+    case "rate_limited": return githubResponse(429, { error: "GitHub rate limit reached." })
+    default: return githubResponse(503, { error: "GitHub connection unavailable." })
+  }
 }
 
-function parseAction(method: string, value: Record<string, unknown>): Action | undefined {
+async function readAction(request: Request, scope: GithubScope): Promise<Action | undefined> {
+  const pathname = new URL(request.url).pathname
+  if (scope === "code" && pathname !== githubCodePath) return
+  const method = scope === "metadata" && pathname === githubStartPath ? "START" : request.method
+  if (method === "GET") return request.method === "GET" ? { method } : undefined
+  const value = await readBoundedJsonResponse(new Response(request.body), 2048, 5000).catch(() => null)
+  if (!value || typeof value !== "object" || Array.isArray(value)) return
+  return parseAction(method, value as Record<string, unknown>, scope)
+}
+
+function parseAction(method: string, value: Record<string, unknown>, scope: GithubScope): Action | undefined {
   const { expectedRevision } = value
   if (typeof expectedRevision !== "string" || !/^(?:initial|[a-f0-9-]{36})$/.test(expectedRevision)) return
-  if ((method === "POST" || method === "DELETE") && Object.keys(value).length === 1) return { method, expectedRevision }
-  return parseTarget(method, value, expectedRevision)
+  const keys = Object.keys(value).length
+  if (method === "POST" || method === "DELETE") return keys === 1 ? { method, expectedRevision } : undefined
+  return scope === "code" ? parseCodePut(method, value, expectedRevision, keys) : parseTarget(method, value, expectedRevision)
+}
+
+function parseCodePut(method: string, value: Record<string, unknown>, expectedRevision: string, keys: number): Action | undefined {
+  if (method !== "PUT" || keys !== 3) return
+  const resource = target(value.repository)
+  return resource ? replacement(value.token, resource, expectedRevision) : undefined
 }
 
 function parseTarget(method: string, value: Record<string, unknown>, expectedRevision: string): Action | undefined {
@@ -83,27 +113,29 @@ function replacement(token: unknown, resource: string, expectedRevision: string)
 }
 
 export async function agentGithub(request: Request, env: Env, actor: Session, { agent, agentScope }: AuthorizedWorkspace) {
+  const pathname = new URL(request.url).pathname
+  const scope: GithubScope = pathname === githubCodePath ? "code" : "metadata"
   if (!actor.binding || new URL(request.url).search) return githubResponse(400, { error: "Invalid request" })
-  const action = await readAction(request)
+  const action = await readAction(request, scope)
   if (!action) return githubResponse(400, { error: "Check the GitHub repository and fine-grained token." })
   if (action.method === "START" && new URL(request.url).origin !== env.APP_ORIGIN) return githubResponse(403, { error: "Use the configured app origin." })
-  return send(env, actor, { agent, agentScope }, action)
+  return send(env, actor, { agent, agentScope }, { scope, action })
 }
 
 function send(env: Env, { sessionID, userID, binding }: Session,
-  { agent, agentScope }: Pick<AuthorizedWorkspace, "agent" | "agentScope">, action: Action) {
+  { agent, agentScope }: Pick<AuthorizedWorkspace, "agent" | "agentScope">, command: Pick<GithubCommand, "scope" | "action">) {
   if (!binding) return githubResponse(403, { error: "Missing session." })
   const home = { tenantID: binding.tenantID, agentID: binding.agentID }
   const authority = { userID, sessionID, home, agentScope, expiresAt: Date.now() + 30_000 }
-  return env.SETTINGS.getByName(githubBrokerPrefix + agentSettingsName(agent)).fetch(githubBrokerURL, {
-    method: "POST", body: JSON.stringify({ action, authority } satisfies GithubCommand),
+  return env.SETTINGS.getByName(githubBrokerPrefix + agentSettingsName(agent)).fetch(command.scope === "code" ? githubCodeBrokerURL : githubBrokerURL, {
+    method: "POST", body: JSON.stringify({ ...command, authority } satisfies GithubCommand),
   })
 }
 
 /** Re-read the live session, binding and workspace role. Never forward cookies
  * to the broker or use a role captured before provider I/O. */
-export async function currentGithubAccess(env: Env, agent: AgentRef, { authority, action }: GithubCommand) {
-  const permission = githubPermission(action.method)
+export async function currentGithubAccess(env: Env, agent: AgentRef, { authority, action, scope }: GithubCommand) {
+  const permission = githubPermission(action.method, scope)
   const { userID, sessionID, agentScope, expiresAt } = authority
   if (!permission || !validExpiry(expiresAt)) return false
   const identity = await liveSession(env, authority)
@@ -162,7 +194,7 @@ async function finish(request: Request, env: Env, url: URL) {
   if (!auth.ok || auth.actor.kind !== "session") return back("stale")
   const { active, agentScope, role } = await getActiveAccess(env, auth.actor)
   if (!active || !hasWorkspacePermission(role, "github.manage")) return back("stale")
-  const response = await send(env, auth.actor, { agent: active, agentScope }, action)
+  const response = await send(env, auth.actor, { agent: active, agentScope }, { scope: "metadata", action })
   return withSessionCookies(callbackResponse(response.status), auth.actor)
 }
 
