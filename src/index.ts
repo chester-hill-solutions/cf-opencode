@@ -25,6 +25,7 @@ import { workRunTransferRoute } from "./work-run-transfer-route"
 import { pinnedStartRefusal } from "./workspace-features"
 import { withApiAccess, type ApiAccess } from "./request-middleware"
 import { indexBrowserBranch } from "./browser-work-scope"
+import { WORKSPACE_BROWSER_CHECK_HEADER } from "./workspace-check-request"
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
@@ -147,10 +148,15 @@ function accountRoute(request: Request, env: Env, url: URL) {
     githubCallback(request, env, url) ?? workRunTransferRoute(request, env, url.pathname)
 }
 
-function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
+function isBrowserCheckForward(method: string, suffix: string[], browser: boolean): boolean {
+  return browser && method === "POST" && suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "checks"
+}
+
+function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean, browserCheck = false): Record<string, string> {
   const headers: Record<string, string> = {}
   if (method !== "GET" && method !== "HEAD") headers["content-type"] = "application/json"
   if (kind === "review" && githubCI) headers[WORKSPACE_GITHUB_CI_AUTHORITY_HEADER] = "1"
+  if (browserCheck) headers[WORKSPACE_BROWSER_CHECK_HEADER] = "1"
   return headers
 }
 
@@ -315,7 +321,7 @@ async function handleApi(
   if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
     // The DO applies operation-specific schemas and tighter payload limits.
     const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
-      method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI), body: request.body,
+      method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI, isBrowserCheckForward(request.method, suffix, browser)), body: request.body,
     })
     if (suffix[1] === "automation" && request.method === "PUT" && response.ok) recordConversation()
     return response

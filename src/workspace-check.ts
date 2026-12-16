@@ -1,6 +1,8 @@
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
 
 /** Requested execution is immutable. Server records never claim that it ran. */
+export const DEFAULT_WORKSPACE_CHECK_ARGV = ["bun", "--no-env-file", "--no-install", "test"] as const
+
 export interface WorkspaceCheckRequest {
   requestID: string
   expectedBindingID: string

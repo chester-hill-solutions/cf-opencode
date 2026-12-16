@@ -452,6 +452,18 @@ parameters. The export requires the warm checkout to match that revision and
 verifies the committed changes against the expected tree. Patch data is limited
 to 4 MiB. Refresh the review if the revision has moved.
 
+Work Review can request a fresh committed-only check with
+`POST /api/conversations/:key/workspace/checks`. A signed-in browser sends
+`idempotencyKey`, the observed `bindingID`, `commit`, `tree` and a bounded
+JSON argv array. The server verifies the binding and warm head, chooses the
+collector image and timeout and pins the revision; browser input cannot supply
+collector settings or a base-check target. Reusing the same key returns the
+same queued execution without duplicating it. Cold, busy, stale and
+collector-unavailable requests are refused with distinct codes and next steps.
+The response carries the exported `workspaceCheck` and queued `execution`; the
+check appears in Review as it progresses from queued to claimed and then shows
+a result only after a verified receipt.
+
 To request a revision, send feedback to the existing conversation with
 `POST /api/conversations/:key/messages`. Include `text`, a stable
 `idempotencyKey`, and `revision` containing `bindingID`, `base`, `commit`,

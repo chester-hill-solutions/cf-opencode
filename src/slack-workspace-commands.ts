@@ -1,6 +1,6 @@
 import { parseWorkspaceProfile, parseWorkspaceDiscardRecord, WORKSPACE_UUID, type WorkspaceProfile } from "./workspace-profile"
 import { mrkdwnEscape } from "./adapters/slack"
-import { parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
+import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, type WorkspaceCheckRequest } from "./workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
 import { parseWorkspaceRevision } from "./workspace-revision"
@@ -79,7 +79,7 @@ async function checkControl(name: string, rawArgs: string, services: SlackWorksp
   const command = baseOption ? args.slice(baseOption[0].length) : args
   let argv: string[]
   try {
-    argv = command ? parseWorkspaceCheckArgv(JSON.parse(command)) : ["bun", "--no-env-file", "--no-install", "test"]
+    argv = command ? parseWorkspaceCheckArgv(JSON.parse(command)) : [...DEFAULT_WORKSPACE_CHECK_ARGV]
   } catch { return 'Use `!check` for Bun tests, or an explicit JSON argv array such as `!check ["bun","test","test/example.test.ts"]`. Add `--base` after `!check` to check the bound base commit. No check was requested.' }
   return services.check(argv, baseOption ? "bound_base" : undefined)
 }

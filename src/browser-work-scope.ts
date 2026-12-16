@@ -34,7 +34,7 @@ const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
   ],
   POST: [
     /^messages(?:\/replay)?$/, /^questions\/[^/]+$/, /^turns\/[^/]+\/cancel$/,
-    /^workspace\/(?:discard|sync|publish|review\/(?:restore|github-ci))$/,
+    /^workspace\/(?:checks|discard|sync|publish|review\/(?:restore|github-ci))$/,
     /^workspace\/automation\/(?:preview|run|github\/preview|slack-destination\/verify)$/,
   ],
   DELETE: [/^workspace\/automation$/],

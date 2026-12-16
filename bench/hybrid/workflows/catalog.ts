@@ -212,7 +212,7 @@ export const flows: Flow[] = [
     "Inspect !workspace and !status. Recheck the receipt with the stable discard request ID and original profile revision.",
     "No new work during cleanup. A stale Slack discard must never discard a successor workspace", approval),
   flow("check", "Request or inspect repository checks", "native", "native",
-    "admission:workspace/checks/project-setup admission:workspace/review/github-ci forward:@/workspace/checks prefix:/api/check-collector/ browser:POST:workspace/review/github-ci slack:check slack:checks POST:@/native-check/grant/revoke",
+    "admission:workspace/checks/project-setup admission:workspace/review/github-ci forward:@/workspace/checks prefix:/api/check-collector/ browser:POST:workspace/checks browser:POST:workspace/review/github-ci slack:check slack:checks POST:@/native-check/grant/revoke",
     "start, refresh or revoke a check", "Verify exact revision and job state", "Never accept a report for another revision", { ...approval, budget: held }),
   flow("review", "Inspect the exact revision and evaluate checks", "review", "scoped",
     "forward:@/workspace/review cli:review cli:source-checkpoint browser:GET:workspace/review browser:GET:workspace/review/patch browser:GET:workspace/review/changes browser:GET:workspace/review/summary browser:GET:workspace/review/source-checkpoint/patch slack:review",

@@ -735,7 +735,7 @@ export class ConversationWorkspaceChecks {
   }
 
   /** Selects committed metadata from an already warm, idle, bound checkout. */
-  async currentHead(target?: WorkspaceCheckRequest["target"]): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string }> {
+  async currentHead(target?: WorkspaceCheckRequest["target"]): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string; tree: string }> {
     return this.options.admission(async () => {
       const state = await this.options.store.get()
       const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
@@ -743,7 +743,7 @@ export class ConversationWorkspaceChecks {
       if (!this.options.isWarm()) throw new CheckError(409, "WORKSPACE_CHECK_RUNTIME_NOT_WARM")
       return this.options.usage(() => this.options.useWarmRuntime(async () => {
         const head = await this.readHead(binding, { target })
-        return { binding, commit: head.commit }
+        return { binding, commit: head.commit, tree: head.tree }
       }))
     })
   }

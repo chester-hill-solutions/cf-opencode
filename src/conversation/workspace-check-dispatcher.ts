@@ -7,6 +7,9 @@ import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
 import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../workspace-check"
+import type { BrowserWorkspaceCheckRequest } from "../workspace-check-request"
+import { CheckError } from "./workspace-check-source"
+import { WorkspaceRepositoryValidationError } from "../workspace-repository"
 import {
   CHECK_UUID, parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorClaimRequest,
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
@@ -33,14 +36,14 @@ function receiptUsageSample(row: WorkspaceCheckExecution): NativeExecutionSample
 function machineUsagePinMatches(row: WorkspaceCheckExecution, receipt: NonNullable<WorkspaceCheckExecution["receipt"]>, evidence: NonNullable<WorkspaceCheckExecution["receipt"]>["machineExecution"]): boolean {
   return Boolean(evidence && row.machineIdentitySHA256 && row.machinePlatform && evidence.machineIdentitySHA256 === row.machineIdentitySHA256 && receipt.platform === row.machinePlatform)
 }
-class DispatchError extends Error { constructor(readonly code: string, readonly status = 409) { super(code) } }
+export class WorkspaceCheckDispatcherError extends Error { constructor(readonly code: string, readonly status = 409) { super(code) } }
 async function digest(value: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : new Uint8Array(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("")
 }
 function bytes(value: string): Uint8Array { return Uint8Array.from(atob(value), char => char.charCodeAt(0)) }
 async function bounded<T>(operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DispatchError("CHECK_STORAGE_TIMEOUT", 503)), 30_000) })]) }
+  try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new WorkspaceCheckDispatcherError("CHECK_STORAGE_TIMEOUT", 503)), 30_000) })]) }
   finally { if (timer) clearTimeout(timer) }
 }
 function unresolved(execution: WorkspaceCheckExecution): boolean {
@@ -51,10 +54,10 @@ function matchesExportedRequest(intent: WorkspaceCheckIntent | undefined, reques
     !isWorkspaceProjectSetupArgv(intent.argv) && intent.binding.bindingID === request.expectedBindingID && request.imageID === config.imageID && request.timeoutMs === config.timeoutMs)
 }
 function verifyPriorExecution(prior: WorkspaceCheckExecution, intent: WorkspaceCheckIntent, request: WorkspaceCheckRequest, target: SlackTarget | null): WorkspaceCheckExecution {
-  if (JSON.stringify(prior.target) !== JSON.stringify(target)) throw new DispatchError("CHECK_TARGET_CONFLICT")
+  if (JSON.stringify(prior.target) !== JSON.stringify(target)) throw new WorkspaceCheckDispatcherError("CHECK_TARGET_CONFLICT")
   if (prior.receipt && (!sameWorkspaceCheckRequest(prior.receipt.request, request) ||
     prior.receipt.binding.bindingID !== intent.binding.bindingID || prior.receipt.treeOID !== intent.source?.treeOID ||
-    prior.receipt.sourceSHA256 !== intent.source?.sourceSHA256)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+    prior.receipt.sourceSHA256 !== intent.source?.sourceSHA256)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
   return prior
 }
 type CompletionReceiptInput = { receipt: NonNullable<WorkspaceCheckExecution["receipt"]>; intent: WorkspaceCheckIntent | undefined; row: WorkspaceCheckExecution; platform: string; now: number }
@@ -150,7 +153,7 @@ export class ConversationWorkspaceCheckDispatcher {
     return this.options.admission(async () => {
       const intent = await this.options.checks.get(request.requestID)
       const config = this.options.config()
-      if (!matchesExportedRequest(intent, request, config)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+      if (!matchesExportedRequest(intent, request, config)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
       await this.authorizeTurn(intent)
       // Register discovery before the row becomes claimable by the external runner.
       await this.options.register()
@@ -172,7 +175,7 @@ export class ConversationWorkspaceCheckDispatcher {
 
   private async authorizeTurn(intent: WorkspaceCheckIntent) {
     if (intent.target === "bound_base" && !await this.options.checks.currentBindingMatches(intent.binding)) {
-      throw new DispatchError("CHECK_BASE_BINDING_STALE")
+      throw new WorkspaceCheckDispatcherError("CHECK_BASE_BINDING_STALE")
     }
     const owner = await this.options.checks.turnOwner(intent.requestID)
     if (!owner) return
@@ -180,15 +183,15 @@ export class ConversationWorkspaceCheckDispatcher {
     let allowed: string[] | undefined
     try { allowed = await this.options.turnCommand?.(owner, intent.requestID, intent.binding) }
     catch (error) {
-      if (error instanceof OperatorNativeCheckGrantDenied) throw new DispatchError("CHECK_TURN_GRANT_REVOKED", 403)
+      if (error instanceof OperatorNativeCheckGrantDenied) throw new WorkspaceCheckDispatcherError("CHECK_TURN_GRANT_REVOKED", 403)
       throw error
     }
-    if (!allowed || JSON.stringify(allowed) !== JSON.stringify(intent.argv)) throw new DispatchError("CHECK_TURN_GRANT_REVOKED", 403)
+    if (!allowed || JSON.stringify(allowed) !== JSON.stringify(intent.argv)) throw new WorkspaceCheckDispatcherError("CHECK_TURN_GRANT_REVOKED", 403)
   }
 
   private async claimIntent(id: string) {
     const intent = await this.options.checks.get(id)
-    if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
+    if (!intent || intent.status !== "exported") throw new WorkspaceCheckDispatcherError("CHECK_SOURCE_UNAVAILABLE", 503)
     await this.authorizeTurn(intent)
     return intent
   }
@@ -196,7 +199,7 @@ export class ConversationWorkspaceCheckDispatcher {
   private async claimQueuedIntent(id: string): Promise<WorkspaceCheckIntent | undefined> {
     try { return await this.claimIntent(id) }
     catch (error) {
-      if (!(error instanceof DispatchError) || !["CHECK_TURN_GRANT_REVOKED", "CHECK_BASE_BINDING_STALE"].includes(error.code)) throw error
+      if (!(error instanceof WorkspaceCheckDispatcherError) || !["CHECK_TURN_GRANT_REVOKED", "CHECK_BASE_BINDING_STALE"].includes(error.code)) throw error
       await this.recordQueuedNotStarted(await this.get(id))
       await this.options.storage.delete(this.key(id))
       return undefined
@@ -207,7 +210,7 @@ export class ConversationWorkspaceCheckDispatcher {
     argvValue: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: WorkspaceCheckRequest["target"],
   ): Promise<string> {
     const argv = parseWorkspaceCheckArgv(argvValue), { imageID, timeoutMs } = this.options.config()
-    if (!eventID || eventID.length > 512) throw new DispatchError("CHECK_EVENT_ID_REQUIRED", 400)
+    if (!eventID || eventID.length > 512) throw new WorkspaceCheckDispatcherError("CHECK_EVENT_ID_REQUIRED", 400)
     const requestID = await workspaceCheckRequestID(this.options.key(), eventID)
     const intent = await this.ensureQueueSource({ requestID, argv, imageID, timeoutMs, ...(checkTarget ? { target: checkTarget } : {}) })
     const execution = await this.enqueueVerifiedExported(workspaceCheckRequestFrom(intent), target)
@@ -215,16 +218,68 @@ export class ConversationWorkspaceCheckDispatcher {
     return `Check ${execution.requestID} ${execution.status}. This checks ${scope} only. Working edits and test or configuration behavior remain unverified.`
   }
 
-  private async ensureQueueSource(input: Omit<WorkspaceCheckRequest, "expectedBindingID" | "commitOID">): Promise<WorkspaceCheckIntent> {
+  private matchesBrowserRequest(prior: WorkspaceCheckIntent, input: BrowserWorkspaceCheckRequest, argv: string[]): boolean {
+    return prior.target === undefined && prior.binding.bindingID === input.bindingID && prior.commitOID === input.commit &&
+      JSON.stringify(prior.argv) === JSON.stringify(argv) && (prior.source === null || prior.source.treeOID === input.tree)
+  }
+
+  private async pinnedBrowserRevision(input: BrowserWorkspaceCheckRequest) {
+    const revision = await this.currentRevision()
+    if (revision.binding.bindingID !== input.bindingID || revision.commit !== input.commit || revision.tree !== input.tree) {
+      throw new WorkspaceCheckDispatcherError("WORKSPACE_CHECK_REVISION_STALE", 409)
+    }
+    return { binding: revision.binding, commit: revision.commit }
+  }
+
+  /** Browser checks add only argv and an idempotency key to the shared queue path. */
+  async queueBrowserCheck(input: BrowserWorkspaceCheckRequest): Promise<{ intent: WorkspaceCheckIntent; execution: WorkspaceCheckExecution; replayed: boolean }> {
+    const argv = parseWorkspaceCheckArgv(input.argv)
+    const requestID = await workspaceCheckRequestID(this.options.key(), `browser:${input.idempotencyKey}`)
+    const prior = await this.options.checks.get(requestID)
+    if (prior && !this.matchesBrowserRequest(prior, input, argv)) {
+      throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
+    }
+    if (prior) {
+      const existing = await this.get(requestID)
+      if (existing) {
+        const verified = verifyPriorExecution(existing, prior, workspaceCheckRequestFrom(prior), null)
+        return { intent: prior, execution: verified, replayed: true }
+      }
+    }
+    const config = this.collectorConfig()
+    const selected = prior ? undefined : await this.pinnedBrowserRevision(input)
+    try {
+      const intent = await this.ensureQueueSource({ requestID, argv, imageID: config.imageID, timeoutMs: config.timeoutMs }, selected)
+      const execution = await this.enqueueVerifiedExported(workspaceCheckRequestFrom(intent), null)
+      return { intent, execution, replayed: Boolean(prior) }
+    } catch (error) {
+      if (error instanceof CheckError) throw new WorkspaceCheckDispatcherError(error.code, error.status)
+      throw error
+    }
+  }
+
+  private collectorConfig() {
+    try { return this.options.config() } catch { throw new WorkspaceCheckDispatcherError("CHECK_COLLECTOR_UNAVAILABLE", 503) }
+  }
+
+  private async currentRevision(): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string; tree: string }> {
+    try { return await this.options.checks.currentHead() } catch (error) {
+      if (error instanceof CheckError) throw new WorkspaceCheckDispatcherError(error.code, error.status)
+      if (error instanceof WorkspaceRepositoryValidationError) throw new WorkspaceCheckDispatcherError("WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY", 409)
+      throw error
+    }
+  }
+
+  private async ensureQueueSource(input: Omit<WorkspaceCheckRequest, "expectedBindingID" | "commitOID">, selectedInput?: { binding: WorkspaceCheckIntent["binding"]; commit: string }): Promise<WorkspaceCheckIntent> {
     const prior = await this.options.checks.get(input.requestID)
-    const selected = prior ? { binding: prior.binding, commit: prior.commitOID } : await this.options.checks.currentHead(input.target)
+    const selected = prior ? { binding: prior.binding, commit: prior.commitOID } : selectedInput ?? await this.options.checks.currentHead(input.target)
     const request = { ...input, expectedBindingID: selected.binding.bindingID, commitOID: selected.commit }
-    if (prior && !sameWorkspaceCheckRequest(prior, request)) throw new DispatchError("CHECK_REQUEST_CONFLICT")
+    if (prior && !sameWorkspaceCheckRequest(prior, request)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
     if (prior?.status === "exported") return prior
     const exported = await this.options.checks.create(request)
-    if (!exported.ok) throw new DispatchError("CHECK_EXPORT_REFUSED", exported.status)
+    if (!exported.ok) throw new WorkspaceCheckDispatcherError("CHECK_EXPORT_REFUSED", exported.status)
     const intent = await this.options.checks.get(input.requestID)
-    if (!intent || intent.status !== "exported") throw new DispatchError("CHECK_EXPORT_UNAVAILABLE", 503)
+    if (!intent || intent.status !== "exported") throw new WorkspaceCheckDispatcherError("CHECK_EXPORT_UNAVAILABLE", 503)
     return intent
   }
 
@@ -237,7 +292,7 @@ export class ConversationWorkspaceCheckDispatcher {
 
   private async claim(request: WorkspaceCheckCollectorClaimRequest): Promise<unknown> {
     const config = this.options.config()
-    if (request.collectorID !== config.collectorID) throw new DispatchError("CHECK_COLLECTOR_MISMATCH", 403)
+    if (request.collectorID !== config.collectorID) throw new WorkspaceCheckDispatcherError("CHECK_COLLECTOR_MISMATCH", 403)
     return this.options.admission(async () => {
       const rows = await this.rows()
       const prior = rows.find(row => row.attempt?.collectorID === request.collectorID && row.attempt.claimRequestID === request.claimRequestID)
@@ -245,8 +300,8 @@ export class ConversationWorkspaceCheckDispatcher {
       let intent: WorkspaceCheckIntent | undefined
       if (prior) { row = prior; intent = await this.claimIntent(prior.requestID) }
       else {
-        if (request.imageID !== config.imageID) throw new DispatchError("CHECK_COLLECTOR_MISMATCH", 403)
-        if (rows.some(unresolved)) throw new DispatchError("CHECK_ATTEMPT_UNRESOLVED")
+        if (request.imageID !== config.imageID) throw new WorkspaceCheckDispatcherError("CHECK_COLLECTOR_MISMATCH", 403)
+        if (rows.some(unresolved)) throw new WorkspaceCheckDispatcherError("CHECK_ATTEMPT_UNRESOLVED")
         let next: WorkspaceCheckExecution | undefined
         for (const queued of rows.filter(row => row.status === "queued").sort((a, b) => a.queuedAt - b.queuedAt)) {
           const candidate = await this.claimQueuedIntent(queued.requestID)
@@ -258,14 +313,14 @@ export class ConversationWorkspaceCheckDispatcher {
         // Persist before releasing an execution authorization to an external host.
         await this.options.storage.put(this.key(row.requestID), row)
       }
-      if (!intent) throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
+      if (!intent) throw new WorkspaceCheckDispatcherError("CHECK_SOURCE_UNAVAILABLE", 503)
       return parseWorkspaceCheckCollectorClaim({ ...request, attemptID: row.attempt!.attemptID, conversationKey: this.options.key(), workspaceCheck: intent })
     })
   }
 
   private async attempt(id: string): Promise<WorkspaceCheckExecution> {
     const row = (await this.rows()).find(row => row.attempt?.attemptID === id)
-    if (!row || row.attempt?.collectorID !== this.options.config().collectorID) throw new DispatchError("CHECK_ATTEMPT_NOT_FOUND", 404)
+    if (!row || row.attempt?.collectorID !== this.options.config().collectorID) throw new WorkspaceCheckDispatcherError("CHECK_ATTEMPT_NOT_FOUND", 404)
     return row
   }
 
@@ -274,35 +329,35 @@ export class ConversationWorkspaceCheckDispatcher {
     const completionSHA256 = await digest(JSON.stringify(completion))
     return this.options.admission(async () => {
       const row = await this.attempt(id), intent = await this.options.checks.get(row.requestID)
-      if (completion.attemptID !== id || completion.collectorID !== row.attempt!.collectorID || completion.claimRequestID !== row.attempt!.claimRequestID) throw new DispatchError("CHECK_ATTEMPT_CONFLICT")
+      if (completion.attemptID !== id || completion.collectorID !== row.attempt!.collectorID || completion.claimRequestID !== row.attempt!.claimRequestID) throw new WorkspaceCheckDispatcherError("CHECK_ATTEMPT_CONFLICT")
       if (row.status === "completed") {
-        if (row.completionSHA256 !== completionSHA256) throw new DispatchError("CHECK_COMPLETION_CONFLICT")
+        if (row.completionSHA256 !== completionSHA256) throw new WorkspaceCheckDispatcherError("CHECK_COMPLETION_CONFLICT")
         await this.recordReceiptUsage(row)
         // Republish a missing wake safely; this never re-authorizes Docker execution.
         if (row.notification.status === "pending") await this.options.schedule(Date.now())
         return row
       }
-      if (row.cleanupReconciledAt !== null) throw new DispatchError("CHECK_ATTEMPT_RECONCILED")
+      if (row.cleanupReconciledAt !== null) throw new WorkspaceCheckDispatcherError("CHECK_ATTEMPT_RECONCILED")
       const receipt = completion.receipt
       const expectedPlatform = row.machinePlatform ?? this.options.config().platform
-      if (!completionReceiptMatches({ receipt, intent, row, platform: expectedPlatform, now: Date.now() })) throw new DispatchError("CHECK_RECEIPT_CONFLICT")
+      if (!completionReceiptMatches({ receipt, intent, row, platform: expectedPlatform, now: Date.now() })) throw new WorkspaceCheckDispatcherError("CHECK_RECEIPT_CONFLICT")
       this.validateMachineEvidence(row, receipt)
       for (const name of ["stdout", "stderr"] as const) {
         const captured = bytes(completion.logs[`${name}Base64`])
-        if (captured.length !== receipt.logs[name].capturedBytes || await digest(captured) !== receipt.logs[name].sha256) throw new DispatchError("CHECK_LOG_CONFLICT")
+        if (captured.length !== receipt.logs[name].capturedBytes || await digest(captured) !== receipt.logs[name].sha256) throw new WorkspaceCheckDispatcherError("CHECK_LOG_CONFLICT")
       }
       const key = await this.options.checkpoints.cryptoKey()
-      if (!key) throw new DispatchError("CHECK_ENCRYPTION_REQUIRED", 503)
+      if (!key) throw new WorkspaceCheckDispatcherError("CHECK_ENCRYPTION_REQUIRED", 503)
       const logJSON = JSON.stringify(completion.logs), logsSHA256 = await digest(logJSON)
       const logKey = `workspaces/${this.options.id}/checks/${row.requestID}/${id}.logs.json`
       const existing = await bounded(this.options.bucket.get(logKey))
       if (existing) {
         if (existing.customMetadata?.encrypted !== "1" || existing.customMetadata.completionSHA256 !== completionSHA256 || existing.size > 200_000) {
           try { void existing.body.cancel().catch(() => {}) } catch {}
-          throw new DispatchError("CHECK_LOG_UNAVAILABLE", 503)
+          throw new WorkspaceCheckDispatcherError("CHECK_LOG_UNAVAILABLE", 503)
         }
         const clear = await this.options.checkpoints.decryptBody(existing.body, true, existing.customMetadata)
-        if (await digest(await readWorkspaceCheckBytes(clear, 180_000)) !== logsSHA256) throw new DispatchError("CHECK_LOG_UNAVAILABLE", 503)
+        if (await digest(await readWorkspaceCheckBytes(clear, 180_000)) !== logsSHA256) throw new WorkspaceCheckDispatcherError("CHECK_LOG_UNAVAILABLE", 503)
       } else {
         const cipher = await encryptBytes(encoder.encode(logJSON), key)
         await bounded(this.options.bucket.put(logKey, cipher, { customMetadata: archiveMetadata({ encrypted: "1", kind: "workspace-check-logs", completionSHA256 }, await this.options.checkpoints.keyId()) }))
@@ -343,7 +398,7 @@ export class ConversationWorkspaceCheckDispatcher {
     if (!row.machineIdentitySHA256 && !row.machinePlatform) return
     const evidence = receipt.machineExecution
     if (!row.machineIdentitySHA256 || !row.machinePlatform || evidence.machineIdentitySHA256 !== row.machineIdentitySHA256 || receipt.platform !== row.machinePlatform) {
-      throw new DispatchError("CHECK_MACHINE_EVIDENCE_CONFLICT")
+      throw new WorkspaceCheckDispatcherError("CHECK_MACHINE_EVIDENCE_CONFLICT")
     }
   }
 
@@ -353,8 +408,8 @@ export class ConversationWorkspaceCheckDispatcher {
       typeof raw.collectorID !== "string" || !CHECK_UUID.test(raw.collectorID) || typeof raw.claimRequestID !== "string" || !CHECK_UUID.test(raw.claimRequestID)) throw new WorkspaceCheckDispatchError()
     return this.options.admission(async () => {
       const row = await this.attempt(id)
-      if (row.attempt!.collectorID !== raw.collectorID || row.attempt!.claimRequestID !== raw.claimRequestID) throw new DispatchError("CHECK_ATTEMPT_CONFLICT")
-      if (!unresolved(row) && row.cleanupReconciledAt === null) throw new DispatchError("CHECK_NOT_UNRESOLVED")
+      if (row.attempt!.collectorID !== raw.collectorID || row.attempt!.claimRequestID !== raw.claimRequestID) throw new WorkspaceCheckDispatcherError("CHECK_ATTEMPT_CONFLICT")
+      if (!unresolved(row) && row.cleanupReconciledAt === null) throw new WorkspaceCheckDispatcherError("CHECK_NOT_UNRESOLVED")
       const next = parseWorkspaceCheckExecution({ ...row, cleanupReconciledAt: row.cleanupReconciledAt ?? Date.now() })
       await this.options.storage.put(this.key(row.requestID), next)
       return next
@@ -368,7 +423,7 @@ export class ConversationWorkspaceCheckDispatcher {
       if (path === "/pending" && request.method === "GET") {
         const pending = await Promise.all((await this.rows()).filter(row => row.status === "queued" || unresolved(row)).map(async row => {
           const intent = await this.options.checks.get(row.requestID)
-          if (!intent) throw new DispatchError("CHECK_SOURCE_UNAVAILABLE", 503)
+          if (!intent) throw new WorkspaceCheckDispatcherError("CHECK_SOURCE_UNAVAILABLE", 503)
           return {
           conversationKey: this.options.key(), requestID: row.requestID, imageID: intent.imageID, queuedAt: row.queuedAt,
           status: row.status === "queued" ? "queued" : "claimed", attemptID: row.attempt?.attemptID ?? null,
@@ -378,7 +433,7 @@ export class ConversationWorkspaceCheckDispatcher {
       }
       if (path === "/claim" && request.method === "POST") return response({ claim: await this.claim(parseWorkspaceCheckCollectorClaimRequest(await request.json())) })
       const match = /^\/attempts\/([a-f0-9-]+)\/(source|freshness|complete|reconcile)$/.exec(path)
-      if (!match || !CHECK_UUID.test(match[1]!)) throw new DispatchError("CHECK_ROUTE_NOT_FOUND", 404)
+      if (!match || !CHECK_UUID.test(match[1]!)) throw new WorkspaceCheckDispatcherError("CHECK_ROUTE_NOT_FOUND", 404)
       const id = match[1]!, operation = match[2]!
       if (operation === "complete" || operation === "reconcile") {
         if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
@@ -388,8 +443,8 @@ export class ConversationWorkspaceCheckDispatcher {
       if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
       return await this.readAttempt(id, operation)
     } catch (error) {
-      const status = error instanceof DispatchError ? error.status : error instanceof WorkspaceCheckDispatchError || error instanceof WorkspaceCheckValidationError || error instanceof SyntaxError ? 400 : 503
-      return response({ error: "Workspace check collector operation could not be completed.", code: error instanceof DispatchError ? error.code : "CHECK_COLLECTOR_UNAVAILABLE" }, status)
+      const status = error instanceof WorkspaceCheckDispatcherError ? error.status : error instanceof WorkspaceCheckDispatchError || error instanceof WorkspaceCheckValidationError || error instanceof SyntaxError ? 400 : 503
+      return response({ error: "Workspace check collector operation could not be completed.", code: error instanceof WorkspaceCheckDispatcherError ? error.code : "CHECK_COLLECTOR_UNAVAILABLE" }, status)
     }
   }
 

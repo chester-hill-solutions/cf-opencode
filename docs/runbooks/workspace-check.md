@@ -168,6 +168,14 @@ and timeout. The queue freezes the current committed input; a pass describes
 that committed tree only. Working edits, baseline comparison and test/config
 review remain unverified. A cold or busy workspace refuses a new export.
 
+In browser Work, open Review for a bound workspace and use **Request check**.
+The request is bound to the observed commit and tree. The server chooses the
+collector image and timeout and returns a distinct refusal when the workspace is
+cold, busy, stale or the collector is unavailable. A queued or claimed check
+does not show a result until the collector's verified receipt is retained.
+Retries of the same request reuse its idempotency key and do not duplicate the
+check.
+
 The runner uses its own host-only `CHECK_COLLECTOR_TOKEN`, distinct from the API
 token, plus a fixed collector UUID and immutable checker image ID. A durable
 global owner allows one unresolved attempt. Its private journal survives process
