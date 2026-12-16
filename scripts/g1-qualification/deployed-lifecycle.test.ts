@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { createDeployedLifecycle } from "./deployed-lifecycle"
 import { CfCliR2Mutation, r2ObjectDeleteArgs, r2ObjectsListArgs } from "./deployed-lifecycle-storage"
 import { HttpClient } from "./http"
-import { checkpointAdvanced, historyPreserved, turnView } from "./lifecycle-mutation"
+import { checkpointRecorded, historyPreserved, turnAccepted, turnView } from "./lifecycle-mutation"
+import { G1C_SYNTHETIC_MODEL_REF } from "../../src/g1c-synthetic"
 import type { SuiteContext } from "./runner"
 
 const fixture = {
@@ -43,7 +44,7 @@ describe("deployed lifecycle mutation seams", () => {
     expect(result).toEqual({ status: 202, turnID: "turn_settled", sessionID: "ses_one", state: "completed" })
     expect(bodies).toHaveLength(1)
     expect(await (bodies[0] as Promise<unknown>)).toMatchObject({
-      model: "opencode/deepseek-v4.1-flash-free", delivery: "queue", idempotencyKey: "g1q-test-settle",
+      model: G1C_SYNTHETIC_MODEL_REF, delivery: "queue", idempotencyKey: "g1q-test-settle",
     })
   })
 
@@ -66,6 +67,8 @@ describe("deployed lifecycle mutation seams", () => {
     })
     expect(result?.code).toBe("turn_settle_timeout")
     expect(result?.state).toBe("running")
+    expect(turnAccepted({ status: 202, turnID: "turn_slow", code: "turn_settle_timeout" })).toBe(false)
+    expect(turnAccepted({ status: 200, turnID: "turn_done" })).toBe(true)
   })
 
   test("removes conversation checkpoint archives with the pinned cf CLI shape", async () => {
@@ -114,8 +117,9 @@ describe("deployed lifecycle mutation seams", () => {
   test("turn history and turn status helpers use public /turns shapes", () => {
     expect(historyPreserved(["turn_b", "turn_a"], ["turn_c", "turn_b", "turn_a"])).toBe(true)
     expect(historyPreserved(["turn_b", "turn_a"], ["turn_c", "turn_a"])).toBe(false)
-    expect(checkpointAdvanced(undefined, 10)).toBe(true)
-    expect(checkpointAdvanced(10, 10)).toBe(false)
+    expect(checkpointRecorded(undefined, 10)).toBe(true)
+    expect(checkpointRecorded(10, 10)).toBe(true)
+    expect(checkpointRecorded(10, 9)).toBe(false)
     const view = turnView({ json: { turn: {
       id: "turn_a", state: "running", sessionID: "ses_a", runtimeGeneration: "gen_a",
       accounting: { state: "held" }, cancellation: { requested: false, observedStop: false, settled: false },

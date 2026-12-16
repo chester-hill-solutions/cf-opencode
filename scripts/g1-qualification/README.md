@@ -18,7 +18,7 @@ requires user-approved, disposable staging resources.
 | `r1-8.ts` | R1-8 caps (agent/tenant/account), limits/usage projection, typed 429/503 fail-closed, queued blocked state, and lease renewal stop through an injectable timing seam. |
 | `r1-8-extended.ts` | R1-8 storage bytes/objects refusal before R2 commit, container-minute ceiling, USD admission ceiling and unknown-cost blocker, queue retry metadata, unconfirmed lease-stop retention, legacy lease cutover, quota alert evaluation (delivery gap recorded). |
 | `r1-3.ts` | Passive R1-3 lifecycle inspection reads (turns, turn status, recovery, debug, runtime isolation, operator leases/limits) with secret/marker leak scan. |
-| `r1-3-mutations.ts` | Mutating R1-3 lifecycle via injectable action/timing seams: start/active inspection, recycle/restart, snapshot invalidation cold restore, visible missing-checkpoint failure, idle close, lease renewal and concurrent tenant states. |
+| `r1-3-mutations.ts` | Mutating R1-3 lifecycle via injectable action/timing seams and deployed product APIs: start/active inspection, recycle/restart, snapshot invalidation cold restore, visible missing-checkpoint restore failure, idle close, lease renewal and concurrent tenant states. Deployed turns use the G1-C zero-inference synthetic fixture (G1C_QUESTION holds active turns; G1C_COMPLETE settles lifecycle turns); offline fakes emulate the lifecycle directly. |
 | `r1-7.ts` | Broader R1-7 egress/credential coverage with explicit expected/residual fields: production image/profile identity, isolated vs trusted provider placement, git egress, webhook signatures/SSRF, browser attachment, MCP/agent-tool auth and the non-passing self-approval residual. Reuses `scripts/provider-egress-qualification` fixture/result/scan rules. |
 | `g1-c.ts` / `neutral-client.ts` | G1-C client parity against fake backends offline or the staging zero-inference synthetic model fixture: neutral HTTP/SSE (no server imports), CLI subprocess and MCP tool calls for submit/idempotency, status/runtime, pending permission questions/answers, cancel/observed-stop/hold, queued cancellation, SSE resume and restart identity. Expired-cursor reset on a fresh log and deployed unreadable-questions 503 are recorded residuals, not false passes. Work/browser and Slack phases remain gated manual follow-ups. |
 | `seams.ts` / `fake-egress.ts` / `fake-extensions.ts` | Injectable platform/R2/egress/lifecycle probes and offline loopback fake HTTP/SSE provider, git, browser, webhook, MCP, quota and storage backends (split across `fake-admin.ts`, `fake-browser.ts`, `fake-g1c.ts`, `fake-lifecycle.ts`, `fake-webhooks.ts`). |
@@ -108,8 +108,10 @@ refused unless `G1_APPROVAL_SHARED_ACCOUNT=approved`.
   source-checkpoint capture and deployed resolver-outage/fault injection remain
   explicit residuals; local R1-9 matrix tests cover the underlying boundaries.
 - R1-3 mutating actions and idle-close/lease-renewal triggers are injectable
-  seams offline; production `IDLE_CLOSE_SECONDS=300`, real renewal job timing
-  and real container image+R2 cold restore remain staging measurements.
+  seams offline and drive real product APIs on deployed staging through the
+  #642 zero-inference synthetic model fixture (no external/paid model calls).
+  Production `IDLE_CLOSE_SECONDS=300`, real renewal job timing and real
+  container image+R2 cold restore remain staging measurements.
 - R1-7 offline coverage uses synthetic loopback provider/git/browser fixtures
   and reusable `scripts/provider-egress-qualification` scan/result rules. The
   self-approval check intentionally reports `pass: false` with

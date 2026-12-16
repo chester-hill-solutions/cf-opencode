@@ -3,9 +3,7 @@ import {
   waitForPoll, type SuiteContext,
 } from "./runner"
 import type { HttpResult } from "./http"
-
-/** Provider-free model documented for credential-free qualification runs. */
-export const PROVIDER_FREE_MODEL = "opencode/deepseek-v4.1-flash-free"
+import { G1C_PROMPT_COMPLETE, G1C_PROMPT_QUESTION } from "../../src/g1c-synthetic"
 
 export interface MutationTarget {
   key: string
@@ -64,7 +62,8 @@ export async function readLeases(ctx: SuiteContext): Promise<HttpResult> {
 
 export async function startActiveTurn(ctx: SuiteContext, target: MutationTarget, suffix: string): Promise<TurnStart> {
   const result = await ctx.client.post(conversationPath(ctx.fixture, target.key, "messages"), {
-    text: ctx.fixture.markers.a1, delivery: "queue", idempotencyKey: `g1q-${ctx.runID}-${suffix}`,
+    text: `${ctx.fixture.markers.a1} ${G1C_PROMPT_QUESTION}`, delivery: "queue",
+    idempotencyKey: `g1q-${ctx.runID}-${suffix}`,
   }, { token: target.token })
   const turn = turnFromResult(result)
   return {
@@ -75,20 +74,21 @@ export async function startActiveTurn(ctx: SuiteContext, target: MutationTarget,
 }
 
 /**
- * Start one turn for a lifecycle mutation. Deployed staging uses its real
- * provider-free model seam so the turn settles idle without a paid or synthetic
- * provider; offline fakes emulate the lifecycle directly with a normal turn.
+ * Start one turn for a lifecycle mutation. Deployed staging uses its deterministic
+ * staging synthetic-model fixture seam so the turn settles idle; offline fakes
+ * emulate the lifecycle directly with a normal turn.
  */
 export async function startLifecycleTurn(ctx: SuiteContext, target: MutationTarget, suffix: string): Promise<TurnStart> {
   const settle = ctx.lifecycle?.settleIdleTurn
   if (!settle) return startActiveTurn(ctx, target, suffix)
   return settle(target.key, {
-    token: target.token, text: ctx.fixture.markers.a1, idempotencyKey: `g1q-${ctx.runID}-${suffix}`,
+    token: target.token, text: `${ctx.fixture.markers.a1} ${G1C_PROMPT_COMPLETE}`,
+    idempotencyKey: `g1q-${ctx.runID}-${suffix}`,
   })
 }
 
 export function turnAccepted(start: TurnStart): boolean {
-  return start.turnID !== undefined && (start.status === 200 || start.status === 202)
+  return start.turnID !== undefined && (start.status === 200 || start.status === 202) && start.code === undefined
 }
 
 export function turnIDsFromTurns(result: HttpResult): string[] {
@@ -177,9 +177,10 @@ export async function leaseForTarget(ctx: SuiteContext, target: MutationTarget):
   }
 }
 
-export function checkpointAdvanced(before: number | undefined, after: number | undefined): boolean {
+/** Checkpoint capture dedupes unchanged archives, so an equal timestamp is a complete record. */
+export function checkpointRecorded(before: number | undefined, after: number | undefined): boolean {
   if (typeof after !== "number") return false
-  return before === undefined || after > before
+  return before === undefined || after >= before
 }
 
 export async function stopIdleConversation(ctx: SuiteContext, target: MutationTarget, maxWaitMs = 30_000): Promise<boolean> {
