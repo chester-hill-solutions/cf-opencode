@@ -87,11 +87,19 @@ import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
 import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
+import { recoverConversationRepositoryResult, type RepositoryResult } from "./provider-channel/repository-result"
+import type { RecoveryRequest } from "./provider-channel/repository-admission"
 
 type UnknownRecord = Record<string, unknown>
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** Parse a request body as JSON, or return the shared 400 response. */
+async function jsonBody(request: Request): Promise<unknown> {
+  try { return await request.json() }
+  catch { return Response.json({ error: "valid JSON is required" }, { status: 400 }) }
 }
 
 const CONTROL_PORT = 4001
@@ -741,12 +749,8 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/context") return this.onContext()
     if (url.pathname === "/accounting/cutover" && request.method === "GET") return this.accountingCutover.preview()
     if (url.pathname === "/accounting/cutover" && request.method === "POST") {
-      let parsed: unknown
-      try {
-        parsed = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
+      const parsed = await jsonBody(request)
+      if (parsed instanceof Response) return parsed
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
         typeof (parsed as Record<string, unknown>).expectedPlanID !== "string" ||
         !/^[a-f0-9]{64}$/.test((parsed as Record<string, string>).expectedPlanID)) {
@@ -760,24 +764,16 @@ export class Conversation extends DurableObject<Env> {
       return this.reconciliation.preview(kind)
     }
     if (url.pathname === "/accounting/reconciliation" && request.method === "POST") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
+      const body = await jsonBody(request)
+      if (body instanceof Response) return body
       const parsed = parseOperatorReconciliationProposal(body)
       if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
       return this.reconciliation.apply(parsed.value)
     }
     if (url.pathname === "/runtime/upgrade" && request.method === "GET") return this.runtimeUpgrades.preview()
     if (url.pathname === "/runtime/upgrade" && request.method === "POST") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
+      const body = await jsonBody(request)
+      if (body instanceof Response) return body
       if (!isRecord(body) || Object.keys(body).length !== 1 ||
         typeof body.expectedPlanID !== "string" || !/^[a-f0-9]{64}$/.test(body.expectedPlanID)) {
         return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
@@ -786,12 +782,8 @@ export class Conversation extends DurableObject<Env> {
     }
     if (url.pathname === "/recovery" && request.method === "GET") return this.recoveryActions.inspect()
     if (url.pathname === "/recovery" && request.method === "POST") {
-      let parsed: unknown
-      try {
-        parsed = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
+      const parsed = await jsonBody(request)
+      if (parsed instanceof Response) return parsed
       const recovery = recoveryRequest(parsed)
       if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
       return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
@@ -1137,6 +1129,14 @@ export class Conversation extends DurableObject<Env> {
     await this.eventStream.publish(stamped, seq)
     if (options.slack === false) return
     await this.slackAdapter.deliverToSlack(stamped, options.slackOwner)
+  }
+
+  /** Keep storage errors and authorization failures private to the host.
+   * An unavailable result never authorizes a retry. */
+  async readRepositoryResult(request: RecoveryRequest): Promise<RepositoryResult | null> {
+    return recoverConversationRepositoryResult({
+      env: this.env, id: this.ctx.id, storage: this.ctx.storage,
+    }, request).catch(() => null)
   }
 
   // -------------------------------------------------------------- reply pump

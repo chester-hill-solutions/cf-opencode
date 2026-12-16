@@ -65,14 +65,17 @@ export async function reviewPlan(host: RepositoryHost, store: ConversationStore,
 
 type Plan = Awaited<ReturnType<typeof reviewPlan>>
 
-function completeEvidence({ assignment, criteria }: Inputs, { checker, workspace, patch }: Output) {
-  return [assignment, criteria, checker, workspace, patch].every(s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s))
+const gitOID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/
+
+function completeEvidence({ assignment, criteria }: Inputs, { checker, workspace, patch, tree }: Output) {
+  return [assignment, criteria, checker, workspace, patch].every(s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s)) &&
+    typeof tree === "string" && gitOID.test(tree)
 }
 
 function freshness(plan: Inputs, proof: Proof, check: NonNullable<Proof["check"]>) {
   const inputs = ({ assignment, criteria, checker }: Inputs & { checker: string }) =>
     [{ id: "assignment", revision: assignment }, { id: "criteria", revision: criteria }, { id: "checker", revision: checker }]
-  const output = ({ workspace, patch }: Output) => ({ id: "change", revision: JSON.stringify([workspace, patch]) })
+  const output = ({ tree, workspace, patch }: Output) => ({ id: "change", revision: JSON.stringify([tree, workspace, patch]) })
   const match = assessObjectiveEvidence({
     facts: [...inputs({ ...plan, checker: proof.checker }).map(input => ({ kind: "input" as const, ...input })),
       { kind: "output", ...output(proof) }],
@@ -100,6 +103,7 @@ function assessCheck(plan: Inputs, proof: Proof) {
   const { check } = proof
   if (!check || typeof check.pass !== "boolean") return "unverified"
   if (!completeEvidence(plan, proof) || !completeEvidence(check, check)) return "unverified"
+  if (typeof check.completed !== "boolean" || check.completed !== proof.completed) return "unverified"
   return freshness(plan, proof, check)
 }
 

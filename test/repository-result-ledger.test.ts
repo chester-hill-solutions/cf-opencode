@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest"
 // @ts-expect-error SQL text fixture loaded by Vite
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { confirmedRepositoryCosts } from "../src/provider-channel/repository-result-ledger"
-import { hashOperatorQuiescence } from "../src/operator-reconciliation"
+import { hashOperatorQuiescence, operatorOwnerKey, operatorReceiptKey } from "../src/operator-reconciliation"
 import { readSession, recoverRepositoryCall, type Session } from "../src/provider-channel/repository-broker-calls"
 import { reservationRetirementKey } from "../src/settings-reservations"
 import { agentSettingsName } from "../src/vault"
@@ -109,7 +109,9 @@ it("preserves an unknown liability after release and refuses a missing, altered 
   await runInDurableObject(settings(), (_, { storage }) => storage.put(key, { ...hold, costUSD: 0.266 }))
   const res = await settings().fetch("https://settings/usage/release", { method: "POST", body: JSON.stringify(hold) })
   expect(res.ok).toBe(true)
+  const before = await records()
   expect(await costs(session)).toEqual({ ...expected, heldUSD: 0 })
+  expect(await records()).toEqual(before)
 })
 
 it.each([false, true])("does not infer a native charge from an operator decision (unknown=%s)", async unknown => {
@@ -128,14 +130,27 @@ it.each([false, true])("does not infer a native charge from an operator decision
   const decision = unknown
     ? { kind: "acknowledged_unknown", usageDate: null, actualCostUSD: null, input: null, output: null, acceptUnknownRisk: true }
     : { kind: "observed_actual", usageDate: date, actualCostUSD: 0.01, input: 12, output: 5, assistantMessageID: "observed" }
+  const receiptID = crypto.randomUUID()
   const body = JSON.stringify({
-    ...owner, ...decision, originDate: date, receiptID: crypto.randomUUID(), expectedLedgerSnapshotID: snapshotID,
+    ...owner, ...decision, originDate: date, receiptID, expectedLedgerSnapshotID: snapshotID,
     expectedLocalSnapshotID: "a".repeat(64), quiescence, quiescenceDigest: await hashOperatorQuiescence(quiescence),
     evidenceReference: "fixture", evidenceSHA256: "e".repeat(64), operator: "tester", approvalReference: "test",
   })
   expect((await settings().fetch(route, { method: "POST", body })).ok).toBe(true)
   expect((await recoverRepositoryCall(host))?.phase).toBe("reconciled")
   const current = await readSession(host)
-  if (unknown) expect(await costs(current)).toEqual({ ...pending, heldUSD: 0 })
-  else await expect(costs(current)).rejects.toThrow(unavailable)
+  if (!unknown) {
+    await expect(costs(current)).rejects.toThrow(unavailable)
+    return
+  }
+  expect(await costs(current)).toEqual({ ...pending, heldUSD: 0 })
+  const evidence = await records()
+  for (const key of [operatorOwnerKey(conversationID, reservationID), operatorReceiptKey(receiptID)]) {
+    const original = evidence.get(key)
+    if (original === undefined) throw new Error("Missing operator evidence")
+    await runInDurableObject(settings(), (_, { storage }) => storage.delete(key))
+    await expect(costs(current)).rejects.toThrow(unavailable)
+    await runInDurableObject(settings(), (_, { storage }) => storage.put(key, original))
+  }
+  expect(await costs(current)).toEqual({ ...pending, heldUSD: 0 })
 })

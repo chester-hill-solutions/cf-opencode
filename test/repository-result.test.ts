@@ -4,6 +4,7 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest"
 // @ts-expect-error SQL fixture loaded as raw text
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { sha256Hex } from "../src/control-auth"
+import { readApprovedRepositoryResult } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
@@ -147,6 +148,37 @@ it("recovers one exact result concurrently without dispatch, publication or a ne
   expect(receipt.knownUSD).toBe(receipt.costUSD)
   expect(JSON.stringify(receipt)).not.toMatch(/credential|signature|sessionID|userID|approvalID|synthetic output|fixture-only-/)
   expect(JSON.stringify(receipt)).not.toContain(f.key)
+  await unchanged()
+})
+
+it("recovers the exact original receipt through the approved conversation RPC after restart", async () => {
+  const f = await fixture()
+  await f.capture()
+  const original = await f.finish()
+  const { request, unchanged } = await restart(f)
+  expect(await readApprovedRepositoryResult(env, request)).toEqual(original)
+  expect(await env.CONVERSATION.getByName(f.key).readRepositoryResult(request)).toEqual(original)
+  await unchanged()
+})
+
+it("refuses another owner, revoked verification and a different conversation RPC", async () => {
+  const f = await fixture()
+  await f.capture()
+  await f.finish()
+  const { request, unchanged } = await restart(f)
+  await expect(readApprovedRepositoryResult(env, { ...request, userID: "peer" })).rejects.toThrow(denied)
+  const set = (n: number) => db.prepare('UPDATE "user" SET email_verified=? WHERE id=?').bind(n, request.userID).run()
+  try {
+    await set(0)
+    await expect(readApprovedRepositoryResult(env, request)).rejects.toThrow(denied)
+  } finally {
+    await set(1)
+  }
+  const other = env.CONVERSATION.getByName(f.key + "-other")
+  // A copy of the original records is not authority to serve the result.
+  const rows = await runInDurableObject(env.CONVERSATION.getByName(f.key), (_, ctx) => ctx.storage.list())
+  await runInDurableObject(other, (_, ctx) => ctx.storage.put(Object.fromEntries(rows)))
+  expect(await other.readRepositoryResult(request)).toBeNull()
   await unchanged()
 })
 

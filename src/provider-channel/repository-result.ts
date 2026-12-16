@@ -179,3 +179,18 @@ export async function recoverRepositoryResult(host: RecoveryHost, request: Recov
   // Recheck access and the latest revision only after reading both ledgers.
   return { ...result, historical: result.objectiveRevision !== await source.confirm() }
 }
+
+/** Internal RPC host: only the conversation named by the verified approval key
+ * may lend its storage, and only through the read-only recovery path. */
+export async function recoverConversationRepositoryResult(
+  host: { env: Env; id: DurableObjectId; storage: DurableObjectStorage },
+  request: RecoveryRequest,
+): Promise<RepositoryResult> {
+  return recoverRepositoryResult({
+    env: host.env,
+    storageFor: key => {
+      if (!host.env.CONVERSATION.idFromName(key).equals(host.id)) throw denied()
+      return host.storage
+    },
+  }, request)
+}

@@ -10,7 +10,7 @@ import { agentSettingsName } from "../src/vault"
 import {
   finalizeRepositoryResult, pinRepositoryCheck, recordRepositoryCheck, recoverRepositoryResult,
 } from "../src/provider-channel/repository-result"
-import { admitRepository, recoverRepository } from "../src/provider-channel/repository-admission"
+import { admitRepository, readApprovedRepositoryResult, recoverRepository } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
@@ -302,9 +302,9 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     const before = await snapshot(key)
     await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
     await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
-    const cold = await recoverRepositoryResult(reader(), identity)
+    const cold = await readApprovedRepositoryResult(env, identity)
     expect(await digest(cold)).toBe(resultDigest)
-    expect(await recoverRepositoryResult(reader(), identity)).toEqual(cold)
+    expect(await readApprovedRepositoryResult(env, identity)).toEqual(cold)
     if (mode === "complete") expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
     assertResult(mode, cold)
     expect(await snapshot(key)).toEqual(before)
@@ -337,13 +337,14 @@ async function rejectInvalidEvidence({ host, store, granted }: Context,
   if (!plan || !proof.check) throw new Error("Missing check")
   const { check } = proof
   const changed = "0".repeat(64)
-  for (const delta of [{ assignment: changed }, { criteria: changed }, { checker: changed }]) {
+  const changedTree = "0".repeat(40)
+  for (const delta of [{ assignment: changed }, { criteria: changed }, { checker: changed }, { tree: changedTree }]) {
     expect(verdict(plan, spend, { ...proof, check: { ...check, ...delta } })).toBe("stale")
   }
-  for (const delta of [{ patch: changed }, { workspace: changed }]) {
+  for (const delta of [{ patch: changed }, { workspace: changed }, { tree: changedTree }]) {
     expect(verdict(plan, spend, { ...proof, ...delta })).toBe("stale")
   }
-  for (const key of ["checker", "workspace", "patch"]) {
+  for (const key of ["checker", "workspace", "patch", "tree"]) {
     const missing = structuredClone({ ...proof, check })
     Reflect.deleteProperty(missing, key)
     Reflect.deleteProperty(missing.check, key)
@@ -354,6 +355,7 @@ async function rejectInvalidEvidence({ host, store, granted }: Context,
   expect(verdict(plan, spend, { ...proof, check: undefined })).toBe("unverified")
   expect(verdict(plan, spend, { ...proof, check: { ...check, pass: false } })).toBe("failed")
   expect(verdict(plan, spend, { ...proof, completed: false })).toBe("interrupted")
+  expect(verdict(plan, spend, { ...proof, check: { ...check, completed: false } })).toBe("unverified")
   expect(verdict(plan, { ...spend, stop: "requested" }, proof)).toBe("interrupted")
   expect(verdict(plan, { ...spend, turnID: "other" }, proof)).toBe("unbound")
   for (const delta of [{ ledgerConfirmed: false }, { costUSD: null }, { unconfirmedReservationUSD: 0.266 }]) {
