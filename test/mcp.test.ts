@@ -258,8 +258,10 @@ describe("MCP connector", () => {
     const changed = await result((await mcpRoute(rpc(changedBody, token, {
       url: "https://harness.test/mcp",
     }), auth, ctx)) as Response)
-    expect(changed.isError).toBe(true)
-    expect(JSON.stringify(changed)).toContain("idempotency")
+    expect(changed).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: "409 idempotency_conflict" }],
+    })
 
     const modern = "2026-07-28"
     const replayBody = { ...body, id: 3, params: { ...body.params, _meta: {
