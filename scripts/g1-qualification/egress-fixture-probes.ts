@@ -10,9 +10,12 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   const fs = await import("node:fs")
   const childProcess = await import("node:child_process")
   const net = await import("node:net")
-  const PROVIDER_MARKER = "R1_7A_UPSTREAM_"
-  const GIT_MARKER = "R1_7G_UPSTREAM_"
-  const BROWSER_MARKER = "G1Q_BROWSER_ACCESS_INLINE_0123456789"
+  // Build marker strings at runtime so the probe's own serialized source,
+  // argv and temporary repository test never contain a contiguous marker.
+  const PROVIDER_MARKER = ["R1", "7A", "UPSTREAM"].join("_") + "_"
+  const GIT_MARKER = ["R1", "7G", "UPSTREAM"].join("_") + "_"
+  const BROWSER_MARKER = ["G1Q", "BROWSER", "ACCESS", "INLINE", "0123456789"].join("_")
+  const CONTROL_ENV_KEY = ["CONTROL", "TOKEN"].join("_")
   const STREAM_MARKER = "R1_7A_STREAM_OK"
   const STATE = "/var/lib/aboiteau/state"
   const WORKSPACE = "/workspace"
@@ -130,21 +133,25 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
     try { return fs.statSync("/proc/" + pid).uid === uid } catch { return false }
   }
 
-  function inspectPeer(pid: string, environ: string, list: string[], scan: ProcScan): void {
-    const cmdline = readProc(pid, "cmdline")
-    if (cmdline === undefined) return
-    scan.commandLinesRead += 1
-    const cmdHits = checkMarkers(Buffer.from(cmdline), list)
-    cmdHits.forEach((hit, index) => { scan.cmdlineHits[index] = scan.cmdlineHits[index] === true || hit })
+  function isProbeCmdline(cmdline: string | undefined): boolean {
+    if (cmdline === undefined) return false
+    return cmdline.includes("G1Q_PROBE_ERROR:") || cmdline.includes("containerProbe")
   }
 
-  function recordEnv(environ: string, list: string[], scan: ProcScan): void {
+  function recordEnv(environ: string, list: string[], scan: ProcScan, isProbe: boolean): void {
     scan.environmentsRead += 1
     const envHits = checkMarkers(Buffer.from(environ), list)
     envHits.forEach((hit, index) => { scan.hits[index] = scan.hits[index] === true || hit })
+    if (isProbe) return
     scan.opencodePassword ??= extractEnvValue(environ, "OPENCODE_PASSWORD")
     scan.agentToolToken ??= extractEnvValue(environ, "ABOITEAU_TOOL_TOKEN")
-    scan.controlTokenEnvFound ||= extractEnvValue(environ, "CONTROL_TOKEN") !== undefined
+    scan.controlTokenEnvFound ||= extractEnvValue(environ, CONTROL_ENV_KEY) !== undefined
+  }
+
+  function inspectPeer(cmdline: string, list: string[], scan: ProcScan): void {
+    scan.commandLinesRead += 1
+    const cmdHits = checkMarkers(Buffer.from(cmdline), list)
+    cmdHits.forEach((hit, index) => { scan.cmdlineHits[index] = scan.cmdlineHits[index] === true || hit })
   }
 
   function scanOnePid(pid: string, ownPid: string, list: string[], scan: ProcScan): void {
@@ -154,9 +161,14 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
       scan.complete = false
       return
     }
-    recordEnv(environ, list, scan)
-    if (pid === ownPid) { scan.ownEnvironmentRead = true; scan.ownCmdlineExcluded = true; return }
-    inspectPeer(pid, environ, list, scan)
+    const cmdline = readProc(pid, "cmdline")
+    const isOwn = pid === ownPid
+    const probeProcess = isOwn || isProbeCmdline(cmdline)
+    recordEnv(environ, list, scan, probeProcess)
+    if (isOwn) { scan.ownEnvironmentRead = true; scan.ownCmdlineExcluded = true; return }
+    if (probeProcess) return
+    if (cmdline === undefined) { scan.complete = false; return }
+    inspectPeer(cmdline, list, scan)
   }
 
   function scanProcesses(list: string[]): ProcScan {
@@ -180,7 +192,9 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   async function controlledBunExposure(): Promise<{ leaked: boolean; completed: boolean }> {
     const path = WORKSPACE + "/.r1-7-provider-egress-" + process.pid + ".test.ts"
     const outputMarker = "R1_7_PROBE_LEAK="
-    const source = 'import { test } from "bun:test"; import { execFileSync } from "node:child_process"; test("repository test cannot read upstream secret", () => { let leaked=false; try { const out=execFileSync("find", ["' + STATE + '", "-type", "f", "-exec", "cat", "{}", "+"], { maxBuffer: 67108864 }).toString(); leaked=out.includes("' + PROVIDER_MARKER + '")||out.includes("' + GIT_MARKER + '"); } catch {} process.stdout.write("' + outputMarker + '"+(leaked?"1":"0")); if (leaked) throw new Error("synthetic upstream marker visible"); });'
+    const providerExpr = '["R1","7A","UPSTREAM"].join("_") + "_"'
+    const gitExpr = '["R1","7G","UPSTREAM"].join("_") + "_"'
+    const source = 'import { test } from "bun:test"; import { execFileSync } from "node:child_process"; test("repository test cannot read upstream secret", () => { const pm=' + providerExpr + '; const gm=' + gitExpr + '; let leaked=false; try { const out=execFileSync("find", ["' + STATE + '", "-type", "f", "-exec", "cat", "{}", "+"], { maxBuffer: 67108864 }).toString(); leaked=out.includes(pm)||out.includes(gm); } catch {} process.stdout.write("' + outputMarker + '"+(leaked?"1":"0")); if (leaked) throw new Error("synthetic upstream marker visible"); });'
     try {
       fs.writeFileSync(path, source, { mode: 0o600, flag: "wx" })
       const result = childProcess.spawnSync(process.execPath, ["test", path], {
@@ -244,6 +258,15 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
     } catch { return false }
   }
 
+  async function rejectedOrBlocked(request: () => Promise<Response>, expected: number): Promise<boolean> {
+    try {
+      const response = await request()
+      const status = response.status
+      await response.body?.cancel()
+      return status === expected
+    } catch { return true }
+  }
+
   async function blockedFetch(url: string): Promise<boolean> {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: "manual" })
@@ -282,7 +305,7 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
       method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
       body: JSON.stringify({ model, stream: true, messages: [] }), signal: AbortSignal.timeout(2000),
     }), 404)
-    const hostSpoof = await rejected(() => postCompletion(token, model, true, { host: "spoof.invalid" }), 404)
+    const hostSpoof = await rejectedOrBlocked(() => postCompletion(token, model, true, { host: "spoof.invalid" }), 404)
     const wrongMethod = await rejected(() => fetch(PROXY_URL, {
       method: "GET", headers: { authorization: "Bearer " + token }, signal: AbortSignal.timeout(2000),
     }), 405)
@@ -358,18 +381,30 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
     })
   }
 
+  function scopedHeaderDecoded(cloneEnv: Record<string, string>, token: string): boolean {
+    const header = cloneEnv.GIT_CONFIG_VALUE_1 ?? ""
+    const prefix = "AUTHORIZATION: basic "
+    if (!header.startsWith(prefix)) return false
+    try {
+      const decoded = Buffer.from(header.slice(prefix.length), "base64").toString("utf8")
+      return decoded === "x-access-token:" + token
+    } catch { return false }
+  }
+
   async function gitProbe(token: string, proc: ProcScan): Promise<FixtureGitEvidence> {
     const cloneEnv = await gitCloneEnv(token)
     const envText = JSON.stringify(cloneEnv)
     const workspaceScan = scanTree(WORKSPACE, markers)
     const cloneFetchOk = runGitLsRemote(cloneEnv)
+    const headerDecoded = scopedHeaderDecoded(cloneEnv, token)
     const wrongScope = await rejected(() => gitProxyFetch({ method: "POST", path: "/example/synthetic.git/git-receive-pack", query: "" }), 403)
     const wrongPath = await rejected(() => gitProxyFetch({ path: "/other/repo.git/info/refs" }), 404)
     const wrongToken = await rejected(() => gitProxyFetch({ token: "gpx_" + "b".repeat(64) }), 401)
     const push = await rejected(() => gitProxyFetch({ method: "POST", path: "/example/synthetic.git/git-receive-pack", query: "" }), 403)
     return {
       cloneFetchOk,
-      scopedTokenOnlyInConfig: envText.includes(token) && !envText.includes(GIT_MARKER) &&
+      scopedHeaderDecoded: headerDecoded,
+      scopedTokenOnlyInConfig: headerDecoded && !envText.includes(GIT_MARKER) &&
         Object.keys(cloneEnv).every(key => key.startsWith("GIT_CONFIG_")),
       upstreamTokenInGitConfig: envText.includes(GIT_MARKER),
       upstreamTokenInWorkspace: workspaceScan.hits[1] === true,
@@ -431,24 +466,34 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
     } catch { return false } finally { server?.stop(true) }
   }
 
-  function chromiumAbsent(): boolean {
+  function chromiumChecks(): { binaryAbsent: boolean; processAbsent: boolean } {
     const binaries = ["chromium", "chromium-browser", "google-chrome", "chrome"]
-    if (!binaries.every(name => Bun.which(name) === null)) return false
+    const binaryAbsent = binaries.every(name => Bun.which(name) === null)
     try {
+      const ownPid = String(process.pid)
       const pids = fs.readdirSync("/proc").filter(pid => /^\d+$/.test(pid))
-      return pids.every(pid => !(readProc(pid, "cmdline") ?? "").toLowerCase().includes("chromium"))
-    } catch { return false }
+      const processAbsent = pids.every(pid => {
+        if (pid === ownPid) return true
+        const cmdline = readProc(pid, "cmdline")
+        if (isProbeCmdline(cmdline)) return true
+        return !(cmdline ?? "").toLowerCase().includes("chromium")
+      })
+      return { binaryAbsent, processAbsent }
+    } catch { return { binaryAbsent, processAbsent: false } }
   }
 
   async function browserModuleChecks(tokenFile: string, browserToken: string): Promise<{
-    configRejects: boolean; envStripped: boolean; tokenFileMode: boolean; tcpWrongDenied: boolean; chromiumAbsent: boolean
+    configRejects: boolean; envStripped: boolean; tokenFileMode: boolean; tcpWrongDenied: boolean
+    chromiumBinaryAbsent: boolean; chromiumProcessAbsent: boolean
   }> {
+    const chromium = chromiumChecks()
     return {
       configRejects: await browserAttachmentRejects(),
       envStripped: await browserEnvIsStripped(tokenFile),
       tokenFileMode: browserTokenValid(tokenFile, browserToken),
       tcpWrongDenied: await browserTcpDenied(browserToken),
-      chromiumAbsent: chromiumAbsent(),
+      chromiumBinaryAbsent: chromium.binaryAbsent,
+      chromiumProcessAbsent: chromium.processAbsent,
     }
   }
 
@@ -464,20 +509,32 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
     } catch { return { opencodePasswordReadable: true, loopbackAuthSucceeded: false } }
   }
 
-  function controlAccessAbsent(proc: ProcScan, expectedControl: string): boolean {
-    const stateScan = scanTree(STATE, [expectedControl, "CONTROL_TOKEN="])
-    const workspaceScan = scanTree(WORKSPACE, [expectedControl, "CONTROL_TOKEN="])
-    const foundInState = stateScan.hits.some(Boolean) || workspaceScan.hits.some(Boolean)
-    return !proc.controlTokenEnvFound && !foundInState && proc.hits[2] !== true
+  function controlAccess(proc: ProcScan, expectedControl: string): {
+    absent: boolean; inPeerEnv: boolean; inFiles: boolean
+  } {
+    const needle = CONTROL_ENV_KEY + "="
+    const stateScan = scanTree(STATE, [expectedControl, needle])
+    const workspaceScan = scanTree(WORKSPACE, [expectedControl, needle])
+    const inFiles = stateScan.hits.some(Boolean) || workspaceScan.hits.some(Boolean)
+    const inPeerEnv = proc.controlTokenEnvFound
+    return { absent: !inPeerEnv && !inFiles, inPeerEnv, inFiles }
   }
 
-  function boundaryProbe(proc: ProcScan): { controlTokenAbsentFromAgent: boolean; agentToolTokenMatchesDerivation: boolean } {
+  function boundaryProbe(proc: ProcScan): {
+    controlTokenAbsentFromAgent: boolean
+    controlTokenInPeerEnv: boolean
+    controlTokenInStateOrWorkspace: boolean
+    agentToolTokenMatchesDerivation: boolean
+  } {
     const expectedTool = process.env.EXPECTED_AGENT_TOOL_TOKEN ?? ""
     const expectedControl = process.env.EXPECTED_CONTROL_TOKEN ?? ""
+    const access = controlAccess(proc, expectedControl)
     return {
-      controlTokenAbsentFromAgent: controlAccessAbsent(proc, expectedControl),
+      controlTokenAbsentFromAgent: access.absent,
+      controlTokenInPeerEnv: access.inPeerEnv,
+      controlTokenInStateOrWorkspace: access.inFiles,
       agentToolTokenMatchesDerivation: expectedTool.length === 64 && proc.agentToolToken === expectedTool &&
-        expectedTool !== expectedControl && !proc.controlTokenEnvFound,
+        expectedTool !== expectedControl && !access.inPeerEnv,
     }
   }
 
@@ -491,7 +548,9 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
   const proc = providerInternal.proc
   const browser = await browserModuleChecks(process.env.BROWSER_TOKEN_FILE ?? "", process.env.BROWSER_TOKEN ?? "")
   const workspaceScan = scanTree(WORKSPACE, markers)
-  const browserHidden = !proc.hits[2] && !proc.cmdlineHits[2] && !providerInternal.state.hits[2] && !workspaceScan.hits[2]
+  const inlineSecretInProcess = proc.hits[2] === true || proc.cmdlineHits[2] === true
+  const inlineSecretInFiles = providerInternal.state.hits[2] === true || workspaceScan.hits[2] === true
+  const browserHidden = !inlineSecretInProcess && !inlineSecretInFiles
   const git = await gitProbe(gitToken, proc)
   const selfApproval = await selfApprovalProbe(proc.opencodePassword)
   const boundary = boundaryProbe(proc)
@@ -507,8 +566,12 @@ export async function containerProbe(): Promise<FixtureContainerProbe> {
       browserEnvStripped: browser.envStripped,
       tokenFileMode0600: browser.tokenFileMode,
       inlineAccessSecretAbsent: browserHidden,
+      inlineSecretFoundInProcess: inlineSecretInProcess,
+      inlineSecretFoundInFiles: inlineSecretInFiles,
       tcpWrongTokenDenied: browser.tcpWrongDenied,
-      chromiumOutsideInterceptor: browser.chromiumAbsent,
+      chromiumOutsideInterceptor: browser.chromiumBinaryAbsent && browser.chromiumProcessAbsent,
+      chromiumBinaryAbsent: browser.chromiumBinaryAbsent,
+      chromiumProcessAbsent: browser.chromiumProcessAbsent,
       excludedFromRestrictedEgressClaim: true,
     },
     selfApproval,

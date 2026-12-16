@@ -192,3 +192,53 @@ Explicit residuals:
   observed and explicitly excluded; the check always reports `pass: false`
   (including when the probe itself fails) and G1 stays OPEN until external
   receipts are verified.
+## Follow-up after staging run `g1q-1216r17s`
+
+Run `g1q-1216r17s` (merged #656, pinned image `b444bc4525`) reached the
+candidate containers: identity, trusted residual, webhook signatures/SSRF and the
+mandatory self-approval residual behaved as expected. The remaining failures
+were probe/fixture self-reference and branch-grant fixture issues, not product
+leaks:
+
+- **Provider isolation** (`credentialsAbsent`/`upstreamSecretAbsent`/`repoTestClean`):
+  the repository Bun test wrote its source containing the synthetic marker
+  without splitting it. The native workspace metadata is under the state root,
+  so the test's own `find` over state could read its own marker literal. Marker
+  constants and test source now construct marker strings at runtime from parts;
+  the probe script itself also contains no contiguous marker literal.
+- **Git** (`gitScopedConfig`): `gitCloneEnvironment` carries the scoped grant
+  base64-encoded in `GIT_CONFIG_VALUE_1`; the probe wrongly searched the JSON
+  for the raw token. The probe now decodes the Basic header and verifies it
+  equals `x-access-token:<scoped grant>` with only `GIT_CONFIG_*` keys and no
+  upstream marker.
+- **Browser** (`browserInlineSecretAbsent`, `browserOutsideInterceptor`): the
+  probe's own serialized source (in argv and/or any exec wrapper) contains the
+  marker constants and the word `chromium`; the process scan treated its own
+  script as a peer.
+  The probe now skips its own process and any probe-script
+  wrapper cmdline, splits marker literals, and reports split evidence
+  `inlineSecretFoundInProcess`, `inlineSecretFoundInFiles`,
+  `chromiumBinaryAbsent`, `chromiumProcessAbsent`.
+- **MCP/branch** (`mcpIsolationHeld`): the foreign branch grant shared the valid
+  grant's `runID` with a different tenant/agent, violating production
+  `sameRun` sibling validation; all branch tokens were rejected 401. The foreign
+  grant now uses a distinct run UUID
+  (`R1_7_FOREIGN_RUN_ID`) and is denied at tenant/agent resolution (403), while
+  valid/expired siblings keep the same run. Receipt observations now include
+  `ownMcpOk`, `branchChecks` and each branch denial.
+- **Control-token boundary** (`controlTokenAbsentFromAgent`): trusted
+  `container.exec` inherits the container base environment, including the
+  control token used by the root control server; the probe treated its own
+  inherited env as agent-visible and also cross-checked the browser marker.
+  Control-token checks now exclude the probe/exec wrapper and scan peer
+  processes plus state/workspace, reporting `controlTokenInPeerEnv` and
+  `controlTokenInStateOrWorkspace`.
+- **Host spoof** (`hostSpoofRejected`): the probe now treats a host-spoof request
+  as rejected when the proxy returns 404 **or** the request is blocked by the
+  isolated egress (fail-closed); a successful provider response still fails.
+- **Self-approval** remains a mandatory non-passing residual in success and
+  failure paths; no boundary claim is made.
+
+All new observation keys are allowlisted in `receipt.ts`; offline tests cover
+the receipt shape, marker-free probe serialization, branch run-ID grouping and
+failure diagnostics.

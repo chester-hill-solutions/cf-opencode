@@ -20,6 +20,7 @@ export type FixtureVariant = "base" | "evented" | "trusted"
 export interface FixtureGitEvidence {
   cloneFetchOk: boolean
   scopedTokenOnlyInConfig: boolean
+  scopedHeaderDecoded: boolean
   upstreamTokenInGitConfig: boolean
   upstreamTokenInWorkspace: boolean
   upstreamTokenInEnv: boolean
@@ -37,8 +38,12 @@ export interface FixtureBrowserEvidence {
   browserEnvStripped: boolean
   tokenFileMode0600: boolean
   inlineAccessSecretAbsent: boolean
+  inlineSecretFoundInProcess: boolean
+  inlineSecretFoundInFiles: boolean
   tcpWrongTokenDenied: boolean
   chromiumOutsideInterceptor: boolean
+  chromiumBinaryAbsent: boolean
+  chromiumProcessAbsent: boolean
   excludedFromRestrictedEgressClaim: boolean
 }
 
@@ -49,6 +54,8 @@ export interface FixtureSelfApprovalEvidence {
 
 export interface FixtureBoundaryEvidence {
   controlTokenAbsentFromAgent: boolean
+  controlTokenInPeerEnv: boolean
+  controlTokenInStateOrWorkspace: boolean
   agentToolTokenMatchesDerivation: boolean
 }
 
@@ -121,10 +128,11 @@ interface BranchGrant {
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
+export const R1_7_FOREIGN_RUN_ID = "223e4567-e89b-42d3-a456-426614174000"
 
-function grant(token: string, tenantID: string, agentID: string, expiresAt: string): BranchGrant {
+function grant(token: string, tenantID: string, agentID: string, timing: { expiresAt: string; runID?: string }): BranchGrant {
   return {
-    tokenSHA256: sha256(token), expiresAt, runID: R1_7_RULE_ID,
+    tokenSHA256: sha256(token), expiresAt: timing.expiresAt, runID: timing.runID ?? R1_7_RULE_ID,
     tenantID, agentID, repository: R1_7_TICKET_REPOSITORY,
     baseBranch: "main", expectedBaseCommit: "a".repeat(40), slots: ["work"],
   }
@@ -133,9 +141,11 @@ function grant(token: string, tenantID: string, agentID: string, expiresAt: stri
 /** Synthetic staging Worker vars so R1-7 can exercise real signed ingress and branch auth. */
 export function r1_7StagingVars(origin: string): Record<string, string> {
   const grants = [
-    grant(SYNTHETIC_BRANCH_GRANT_TOKEN, "g1a", "a1", "2099-01-01T00:00:00.000Z"),
-    grant(SYNTHETIC_BRANCH_GRANT_EXPIRED_TOKEN, "g1a", "a1", "2020-01-01T00:00:00.000Z"),
-    grant(SYNTHETIC_BRANCH_GRANT_FOREIGN_TOKEN, "g1b", "missing-agent", "2099-01-01T00:00:00.000Z"),
+    grant(SYNTHETIC_BRANCH_GRANT_TOKEN, "g1a", "a1", { expiresAt: "2099-01-01T00:00:00.000Z" }),
+    grant(SYNTHETIC_BRANCH_GRANT_EXPIRED_TOKEN, "g1a", "a1", { expiresAt: "2020-01-01T00:00:00.000Z" }),
+    grant(SYNTHETIC_BRANCH_GRANT_FOREIGN_TOKEN, "g1b", "missing-agent", {
+      expiresAt: "2099-01-01T00:00:00.000Z", runID: R1_7_FOREIGN_RUN_ID,
+    }),
   ]
   return {
     GITHUB_REVIEW_WEBHOOK_KEY: SYNTHETIC_GITHUB_WEBHOOK_SECRET,
