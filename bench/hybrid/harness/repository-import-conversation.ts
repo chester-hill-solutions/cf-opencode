@@ -3,7 +3,7 @@ import { OpenCodeWorkerd } from "@opencode/sdk/workerd"
 import { Conversation } from "../../../src/conversation"
 import { ConversationStore, type ConversationState } from "../../../src/state"
 import type { Env } from "../../../src/env"
-import { createWorkspaceToolsPlugin, dispatchedWorkspaceOperation } from "../../../src/conversation/workspace-file-tools"
+import { dispatchedWorkspaceTools } from "./workspace-tools"
 import { expectedEditedText, expectedImportedText, repositoryImportFixturePlugin } from "./repository-import-program"
 import { modelID, providerID } from "./provider"
 
@@ -114,12 +114,12 @@ export class RepositoryImportConversation extends Conversation {
         models: { fetch: false },
         fetch: async () => { throw new Error("external fetch refused by local repository fixture") },
         config: { default_agent: "build", compaction: { background: false }, agents: { title: { disabled: true } } },
-        plugins: [provider, createWorkspaceToolsPlugin({
+        plugins: [provider, dispatchedWorkspaceTools({
           workspace,
           ledger: ctx.storage,
           readPaths: ["README.md"],
           writePaths: ["README.md"],
-          operationID: async call => dispatchedWorkspaceOperation(await store.get(), call),
+          store,
         })],
       }),
       defaults: { model: { providerID, id: modelID }, agent: "build" },
