@@ -67,8 +67,65 @@ bun --no-env-file --no-install bench/hybrid/runner/run.ts
   not imply empty OS caches. No idle, restored-cache, fault percentiles,
   operator, cost or promotion claim.
 
-## Measurement status
+## Decision and measured evidence · 2026-12-16
 
-The timings at 9c11b09 are superseded. Bun included base64 conversion in
-operation time and the old cleanup grace began after supervisor completion.
-Re-measure from this corrected freeze before using the comparison.
+**Retain the TypeScript baseline.** Go merits further Linux measurement for
+process startup and resource use. It had lower whole-pair wall p50 and p95,
+CPU and RSS here, while Bun had the lower immediate-reuse median. Pair p95
+reversed direction between runs. These shared-host samples cannot establish
+a stable tail advantage or isolate language speed. A second binary would
+also require per-target builds, wire compatibility and independent upgrades.
+
+[Raw samples](../../../docs/evidence/hybrid-runner-488.json) from
+[frozen code](https://github.com/chester-hill-solutions/cf-opencode/commit/2a2ace47c8744e1dbe493b741a272466f0b259b1)
+supersede 9c11b09, which timed Bun encoding and allowed a fresh cleanup
+window after completion. Same 96 inputs and order, no retries. SHA-256:
+`0b4ac755d4f83f3c3bdabed2bce93384660d31eb1f71b0b2c4cddbf63484331c`.
+
+| Successful pairs (30 per arm), p50 / p95 | Bun 1.4.4 | Go 1.25.6 |
+|---|---:|---:|
+| First operation, ms | 4.474 / 44.342 | 4.653 / 15.139 |
+| Immediate reuse, ms | 3.765 / 4.781 | 4.300 / 7.514 |
+| Whole pair wall, ms | 30.555 / 69.927 | 13.386 / 35.887 |
+| Whole pair CPU, ms | 31.668 / 37.446 | 12.099 / 18.171 |
+| Peak RSS, MiB | 28.656 / 28.766 | 5.781 / 6.047 |
+
+All 18 tree observations met the 1,500 ms bound. Maximum `stopMs` for
+Bun / Go: deadline 62.799 / 72.368, cancellation 7.020 / 5.799, cancellation
+after owner loss 6.685 / 6.562. These include observation overhead.
+
+Bun's slowest first operation took 503.934 ms (maximum pair 528.203 ms).
+It remains in the data. Host scheduling and filesystem caches were not
+controlled. Hardware: shared Apple M1 Pro, Darwin arm64, macOS 27.2.1,
+8 logical CPUs, 16 GiB. Shell limits: 1,048,576 descriptors, 2,666 processes,
+8,176 KiB stack, core files disabled, CPU time and virtual memory unlimited.
+No CPU quota, memory isolation or descriptor-leak test. A 10 s outer
+supervisor timeout is a harness backstop, not a resource sandbox.
+
+| Fault, three trials per arm | Observed on both |
+|---|---|
+| Nonzero | Exit 7, exact binary prefixes, no completion marker |
+| Flood | 1,048,577 bytes detected, 65,536 retained, group stopped |
+| Deadline | Timeout reported, leader and leaf absent |
+| Withdrawal | Live child and leaf before cancellation, both absent afterward |
+| Reply loss | Recover the sealed result with one original completion effect |
+| Owner loss | Replacement reports `unknown` both before and after teardown; no relaunch |
+
+Zero unexpected failures. Each arm recorded 78 payload starts, 63 completion
+effects and 9 observed descendant exits. The six unknown results across both
+arms remain unresolved: no fabricated exit code or resource sample. The
+harness, not the replacement controller, sends cancellation after owner
+loss. The private claim prevents a second dispatch in these cases; no spend
+ledger, usage settlement, hostile process, escaping process group, power loss
+or production collector was exercised.
+
+The installed Bun executable was 88,660,864 bytes; Go built the combined
+supervisor/payload in 3.841 s (3,166,050 bytes). Both arms need that synthetic
+payload. These are not incremental deployment sizes. The same source also
+cross-compiled once with `GOTOOLCHAIN=local GO111MODULE=off GOPROXY=off
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o <private-output>
+bench/hybrid/runner/supervisor.go` (3,312,574 bytes, SHA-256
+`8c70ca4ec8d181a4299998984847570c1c2a3472469fe8059541f833ca5b4afd`).
+**Linux execution is pending.** Require matched Linux supervision and resource
+limits, #483/#484 adapter conformance, accounting, deployment/rollback and
+the separate #468 task and fault protocol before any selection.
