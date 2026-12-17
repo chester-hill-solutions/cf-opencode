@@ -1,8 +1,9 @@
+import { approvalRefusal, dispatchApproval } from "./permission-dispatch"
 import {
   ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest,
   type RepositoryInspectionGrant, type RepositoryInspectionUse, type RepositoryPermissionSummary,
 } from "../repository-inspection"
-import type { ConversationState, ConversationStore } from "../state"
+import type { ConversationState, ConversationStore, KeyValueStorage } from "../state"
 import type { makeClient } from "../opencode"
 import { browserQuestionTurn } from "./browser-questions"
 import { turnByID } from "../turns"
@@ -14,6 +15,7 @@ const grantLifetimeMs = 30 * 60_000
 const maxAuditedReads = 200
 
 interface InspectionPorts {
+  storage: KeyValueStorage
   store: Pick<ConversationStore, "get" | "transitionTurn" | "clearPermission">
   withClient<T>(task: (client: Client) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
   withAdmissionLock<T>(task: () => Promise<T>): Promise<T>
@@ -54,6 +56,10 @@ export class ConversationRepositoryInspection {
       const state = await this.ports.store.get()
       const current = inspectionOwner(state, owner)
       if (!current || state.pending[requestID] !== owner.sessionID) return refusal("not_pending")
+      // Do not mint a grant from a stale or unresolved ordinary approval.
+      const blocked = await approvalRefusal(this.ports.storage, state, { sessionID: owner.sessionID, requestID })
+      if (blocked === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+      if (blocked) return refusal("not_pending")
       return this.ports.withClient(async client => {
         const request = await client.permission.get({ sessionID: owner.sessionID, requestID })
         if (request.id !== requestID || request.sessionID !== owner.sessionID) return refusal("not_pending")
@@ -78,7 +84,9 @@ export class ConversationRepositoryInspection {
     const now = Date.now()
     const prior = activeGrant(scope.prior, scope.bindingID, owner.sessionID, now)
     const grant = prior ?? { bindingID: scope.bindingID, sessionID: owner.sessionID, grantedAt: now, expiresAt: now + grantLifetimeMs, uses: scope.prior?.uses ?? [] }
-    return await this.reply(client, owner, request, grant) ? new Response(null, { status: 204 }) : refusal("repository_inspection_limit")
+    const result = await this.reply(client, owner, request, grant)
+    if (result === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+    return result === true ? new Response(null, { status: 204 }) : refusal("repository_inspection_limit")
   }
 
   async apply(owner: Owner, request: RepositoryPermissionSummary): Promise<boolean> {
@@ -90,11 +98,11 @@ export class ConversationRepositoryInspection {
       if (!current || state.pending[request.id] !== owner.sessionID) return false
       const grant = activeGrant(current.turn.repositoryInspection, current.binding.bindingID, owner.sessionID, Date.now())
       if (!grant) return false
-      return this.ports.withClient(client => this.reply(client, owner, request, grant), false)
+      return (await this.ports.withClient(client => this.reply(client, owner, request, grant), false)) === true
     })
   }
 
-  private async reply(client: Client, owner: Owner, request: RepositoryPermissionSummary, grant: RepositoryInspectionGrant): Promise<boolean> {
+  private async reply(client: Client, owner: Owner, request: RepositoryPermissionSummary, grant: RepositoryInspectionGrant): Promise<boolean | "unknown" | "blocked"> {
     const use = authorizeUse(grant, request)
     if (!use) return false
     if (use.acknowledgedAt !== undefined) return true
@@ -103,7 +111,9 @@ export class ConversationRepositoryInspection {
     const state = await this.ports.store.get()
     const current = inspectionOwner(state, owner)
     if (current?.binding.bindingID !== grant.bindingID || state.pending[request.id] !== owner.sessionID || grant.expiresAt <= Date.now()) return false
-    await client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "once" })
+    const outcome = await dispatchApproval(this.ports.storage, state, { sessionID: owner.sessionID, requestID: request.id },
+      () => client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "once" }))
+    if (outcome !== "sent") return outcome
     await this.ports.store.transitionTurn(owner.turnID, { repositoryInspection: {
       ...grant, uses: uses.map(item => item.requestID === request.id ? { ...item, acknowledgedAt: Date.now() } : item),
     } })

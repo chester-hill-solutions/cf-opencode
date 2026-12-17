@@ -1,3 +1,4 @@
+import { fencePendingApprovals, INTERRUPT_INTENT_KEY } from "./permission-dispatch"
 import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/repository-turn"
 import type { ConversationEvent } from "../events"
 import { ConversationStore, type ConversationState, type KeyValueStorage, type QueuedMessage, type SlackTarget } from "../state"
@@ -74,8 +75,6 @@ type QueueWrite =
   | { kind: "cleared" }
   /** A bare interrupt only targets the active turn. */
   | { kind: "unchanged" }
-
-const INTERRUPT_INTENT_KEY = "interruptIntent"
 
 interface DeliveryJobScheduler {
   schedule(kind: "turn:observe" | "admission:retry", at: number, payload: {
@@ -318,6 +317,7 @@ export class ConversationDeliveryControls {
       if (options.turnID && !marked) {
         return { ok: false, result: failure("interrupt", 409, "cannot_target") }
       }
+      await fencePendingApprovals(storage, await store.get())
       await this.persistInterrupt(target, storage)
       if (options.identity && queueWrite.kind === "queued") {
         const { status: _status, ...original } = target

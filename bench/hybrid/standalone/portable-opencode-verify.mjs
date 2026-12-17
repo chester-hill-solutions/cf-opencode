@@ -23,8 +23,8 @@ if (mode !== undefined && mode !== "--product" && mode !== "--native-writer" && 
 const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
 const productMode = mode === "--product" || nativeWriterMode
-if (productMode) console.log = (...args) => console.error(...args)
 const eventMode = binaryPath === "--event-contract"
+if (productMode || eventMode) console.log = (...args) => console.error(...args)
 const contract = eventMode ? await import("./event-contract.mjs") : undefined
 if (eventMode && process.argv.length !== 3) throw new Error("Usage: portable-opencode-verify.mjs --event-contract")
 const versions = contract?.preflight()
@@ -692,7 +692,8 @@ async function sourceManifest() {
     "runtime/stow/workspace-writers.mjs",
   ]
   const paths = eventMode ? [
-    ...launch, "bench/hybrid/standalone/event-contract.mjs", "scripts/portability/packages.ts",
+    ...launch, "src/conversation/control-plane.ts", "src/conversation/delivery-controls.ts", "src/conversation/permission-dispatch.ts",
+    "bench/hybrid/standalone/event-contract.mjs", "scripts/portability/packages.ts",
     "scripts/portability/matrix.json", "src/usage.ts", "bun.lock", "bench/hybrid/harness/bun.lock",
   ] : productMode ? await (await import("./product-source.mjs")).productManifestPaths(repo, base) : base
   return Object.fromEntries(await Promise.all(paths.map(async path => [
