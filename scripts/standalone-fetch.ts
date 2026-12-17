@@ -129,8 +129,10 @@ export async function openStandaloneFetch(host: Host) {
     return actor ? actor.dispatch(request, suffix) : denied(404)
   }
   return {
-    fetch: (request: Request) => routeFetch(request, url => dispatch(request, url), trace,
-      url => trustedRequest(request, origin, url) ? undefined : denied(403)),
+    fetch: (request: Request) => routeFetch(request, url => dispatch(request, url), {
+      trace,
+      preflight: url => trustedRequest(request, origin, url) ? undefined : denied(403),
+    }),
     close,
     // Trusted delivery only, never exposed as an HTTP operation.
     delivery: (key: string) => actors.get(key)?.event,

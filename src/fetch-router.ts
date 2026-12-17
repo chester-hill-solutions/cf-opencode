@@ -1,17 +1,29 @@
 export type RequestTrace = { requestID: string; status: number }
 
+interface FetchPolicy {
+  trace?(entry: RequestTrace): void
+  preflight?(url: URL): Response | undefined
+  /** Preserve typed failures owned by the host without serializing them to clients. */
+  propagate?(error: unknown): boolean
+}
+
+function traceRequest(policy: FetchPolicy, entry: RequestTrace) {
+  try { policy.trace?.(entry) } catch { /* Diagnostics are best effort. */ }
+}
+
 /** Host-neutral ingress. Never trust a caller's correlation ID or log the URL, body or exception. */
 export async function routeFetch(request: Request, dispatch: (url: URL) => Promise<Response>,
-  trace?: (entry: RequestTrace) => void, preflight?: (url: URL) => Response | undefined): Promise<Response> {
+  policy: FetchPolicy = {}): Promise<Response> {
   const requestID = crypto.randomUUID()
   let response: Response
   try {
     const url = new URL(request.url)
-    response = preflight?.(url) ?? (url.pathname === "/health" ? new Response("ok") : await dispatch(url))
-  } catch {
+    response = policy.preflight?.(url) ?? (url.pathname === "/health" ? new Response("ok") : await dispatch(url))
+  } catch (error) {
+    if (policy.propagate?.(error)) throw error
     response = Response.json({ error: "request unavailable" }, { status: 503, headers: { "cache-control": "no-store" } })
   }
-  try { trace?.({ requestID, status: response.status }) } catch { /* Diagnostics are best effort. */ }
+  traceRequest(policy, { requestID, status: response.status })
   if (response.status === 101) return response
   const result = new Response(response.body, response)
   result.headers.set("x-request-id", requestID)

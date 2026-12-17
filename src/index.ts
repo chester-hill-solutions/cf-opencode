@@ -9,7 +9,7 @@ import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
-import { metricsApiRoute } from "./alert-aggregation"
+import { AlertSourceLimitError, metricsApiRoute } from "./alert-aggregation"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -69,8 +69,10 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 /** Decode and validate path segments before forwarding them to the container. */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return routeFetch(request, url => workerIngress(request, env, ctx, url),
-      ({ requestID }) => annotate({ "request.id": requestID }))
+    return routeFetch(request, url => workerIngress(request, env, ctx, url), {
+      trace: ({ requestID }) => annotate({ "request.id": requestID }),
+      propagate: error => error instanceof AlertSourceLimitError,
+    })
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
