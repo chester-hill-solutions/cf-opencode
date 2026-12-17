@@ -106,8 +106,8 @@ async function snapshot(client, sessionID, after = 0) {
   return rows
 }
 
-async function submit(client, location, scenario) {
-  const id = scenario === "replay" ? promptID : "msg_fixture463" + scenario
+async function submit(client, location, scenario, controlled = false) {
+  const id = scenario === "replay" ? promptID : "msg_fixture463" + (controlled ? "controlled" : "") + scenario
   const { id: sessionID } = await client.session.create({ location, title: "Offline replay",
     model: { providerID: "portable-opencode-fixture", id: "bounded-workspace" } })
   assert.deepEqual(await client.session.context({ sessionID }), [])
@@ -157,9 +157,47 @@ async function replayCase(client, location, providerState, calls) {
   return { request, rows, history, cursor, sequence, usage }
 }
 
-async function permissionCase(client, location, scenario, calls) {
+// Only the tracing adapter requires Workers in this isolated Bun process.
+async function controller(client, sessionID, requestID) {
+  const { ConversationControlPlane } = await import("../../../src/conversation/control-plane.ts")
+  const { ConversationDeliveryControls } = await import("../../../src/conversation/delivery-controls.ts")
+  const { ConversationAdmissions } = await import("../../../src/conversation/admissions.ts")
+  const { ConversationStore } = await import("../../../src/state.ts")
+  const { newTurn } = await import("../../../src/turns.ts")
+  const data = new Map()
+  const storage = {
+    get: async key => structuredClone(data.get(key)),
+    put: async (key, value) => { data.set(key, structuredClone(value)) },
+    delete: async key => data.delete(key),
+    transaction: task => task(storage),
+  }
+  const store = new ConversationStore(storage)
+  const turn = newTurn({ delivery: "queue", digest: "fixture", state: "running" })
+  await store.patch({ phase: "running", turnID: turn.id, turns: [turn], sessionID, pending: { [requestID]: sessionID } })
+  const admissions = new ConversationAdmissions({ store, storage, jobs: () => ({}) })
+  const withLock = task => admissions.withLock(task)
+  const controls = new ConversationDeliveryControls({
+    storage, store, withLock, unavailable: async () => false, admitting: () => false,
+    runtimeAvailable: () => true, schedule: async () => {},
+    interrupt: id => client.session.interrupt({ sessionID: id, resume: false }),
+  })
+  const plane = new ConversationControlPlane({
+    storage, store, withAdmissionLock: withLock, hasPendingRuntimeUpgrade: async () => false,
+    withClient: task => task(client),
+  })
+  return {
+    async stop() {
+      const result = await controls.stop(undefined, { turnID: turn.id })
+      assert.equal(result.outcome, "acknowledged")
+      assert.equal((await store.getTurn(turn.id)).cancellation.requested, true)
+    },
+    reply: decision => plane.onPermission({ sessionID, requestID, decision }),
+  }
+}
+
+async function permissionCase(client, location, scenario, calls, controlled = false) {
   const initial = await calls()
-  const request = await submit(client, location, scenario)
+  const request = await submit(client, location, scenario, controlled)
   const { sessionID } = request
   const pending = () => client.permission.list({ sessionID })
   const permission = await until(async () => (await pending())[0])
@@ -174,7 +212,10 @@ async function permissionCase(client, location, scenario, calls) {
   const cursor = atPermission.at(-1).seq
   assert.deepEqual(atPermission.at(-1), { type: "log.synced", aggregateID: sessionID, seq: cursor })
   assert.equal(cursor, start.length + tool.length)
-  if (scenario === "approve") await allow()
+  const boundary = controlled && await controller(client, sessionID, permission.id)
+  if (boundary && scenario === "approve") assert.equal((await boundary.reply("once")).status, 200)
+  else if (boundary) await boundary.stop()
+  else if (scenario === "approve") await allow()
   else await client.session.interrupt({ sessionID, resume: false })
   await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(20_000) })
   const rows = [...atPermission.slice(0, -1), ...await snapshot(client, sessionID, cursor)]
@@ -197,6 +238,21 @@ async function permissionCase(client, location, scenario, calls) {
   assert.equal(rows.at(-2).data.reason, "user")
   assert.equal(await calls(), before)
   assert.equal((await pending())[0]?.id, permission.id, "recheck pinned cancellation behavior")
+  if (boundary) {
+    const decision = scenario === "deny" ? "reject" : "once"
+    const response = await boundary.reply(decision)
+    if (decision === "once") {
+      assert.equal(response.status, 409)
+      assert.deepEqual(await response.json(), { error: "not_pending" })
+      assert.equal((await pending())[0]?.id, permission.id)
+    } else {
+      assert.equal(response.status, 200)
+      assert.deepEqual(await pending(), [])
+    }
+    assert.deepEqual(await snapshot(client, sessionID), rows)
+    assert.equal(await calls(), before)
+    return { ...await evidence(), decision, status: response.status }
+  }
   if (scenario === "deny") {
     await client.permission.reply({ sessionID, requestID: permission.id, decision: "reject" })
     assert.deepEqual(await pending(), [])
@@ -241,17 +297,25 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
   const approval = await permissionCase(resumed, location, "approve", calls)
   const cancellation = await permissionCase(resumed, location, "cancel", calls)
   const denial = await permissionCase(resumed, location, "deny", calls)
+  Bun.plugin({ name: "offline-tracing", setup(build) {
+    build.module("cloudflare:workers", () => ({ loader: "object", exports: { tracing: { getActiveSpan: () => undefined } } }))
+  } })
+  const controlled = []
+  for (const scenario of ["approve", "cancel", "deny"]) {
+    controlled.push(await permissionCase(resumed, location, scenario, calls, true))
+  }
+  assert.deepEqual(controlled.map(proof => proof.effects), [1, 0, 0])
   await stopServer()
   const reopened = await startServer()
   await waitForFixtureModel(reopened, location)
-  for (const proof of [approval, cancellation, denial]) {
+  for (const proof of [approval, cancellation, denial, ...controlled]) {
     const rows = await snapshot(reopened, proof.sessionID)
     assert.deepEqual(checkLog(rows, proof), proof.sequence)
     assert.deepEqual(usageProof(rows, proof.sessionID), proof.usage)
     assert.deepEqual(await snapshot(reopened, proof.sessionID, proof.cursor), rows.slice(proof.cursor))
     assert.deepEqual(await reopened.permission.list({ sessionID: proof.sessionID }), [])
   }
-  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\naccepted\n")
+  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\naccepted\naccepted\napproved\ncontinuation\naccepted\naccepted\n")
   return {
     schemaVersion: 1, mismatchedSDK: "2.4.3 rejected before startup", compatibility: "blocked",
     launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
@@ -260,6 +324,6 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
     native: { replay: { ...request, cursor, sequence, usage, messageIDs: history.map(message => message.id),
       providerAcceptances: 1, observationWindow: "prompt submission through post-restart suffix read",
       historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
-      approval, cancellation, denial },
+      approval, cancellation, denial, controlled },
   }
 }

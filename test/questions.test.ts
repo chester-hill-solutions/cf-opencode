@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
+import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
+import { newTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
 import { projectQuestions } from "../src/questions"
 import type { Form } from "../src/slack-forms"
@@ -231,6 +233,71 @@ describe("POST /questions/:id", () => {
     expect(result.replies).toBe(1)
   })
 
+  it("keeps a stopped request fenced across ambiguous interrupt, eviction and same-session reuse", async () => {
+    const stub = () => env.CONVERSATION.getByName("questions:cancelled")
+    const sessionID = "ses_cancel"
+    const replies: string[] = []
+    const client = { permission: {
+      get: async ({ requestID }: { requestID: string }) => ({ id: requestID, sessionID, action: "shell" }),
+      reply: async ({ requestID }: { requestID: string }) => { replies.push(requestID) },
+    } } as unknown as Client
+    await runInDurableObject(stub(), async (_instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const turn = newTurn({ state: "running", delivery: "queue", digest: "fixture" })
+      await store.patch({ sessionID, phase: "running", turnID: turn.id, turns: [turn], pending: { old: sessionID } })
+      const delivery = new ConversationDeliveryControls({
+        storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
+        runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
+        interrupt: async () => { throw new Error("lost interrupt acknowledgement") },
+        schedule: async () => {}, event: async () => {}, steer: async () => {},
+      })
+      expect(await delivery.cancel(turn.id)).toMatchObject({ ok: false, status: 502 })
+      // The first click comes only on the next turn, after pruning and eviction.
+      await store.syncPermissions(sessionID, ["old", "duringStop"])
+      await store.syncPermissions(sessionID, [])
+    })
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    await runInDurableObject(stub(), async (_instance, runtime) => {
+      const next = newTurn({ state: "running", delivery: "queue", digest: "next" })
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ turnID: next.id, turns: [next] })
+      await store.syncPermissions(sessionID, ["old", "duringStop", "fresh"])
+      const control = controlPlane(runtime, client)
+      expect((await control.onPermission({ sessionID, requestID: "old", decision: "always" })).status).toBe(409)
+      expect((await control.onPermission({ sessionID, requestID: "duringStop", decision: "once" })).status).toBe(409)
+      expect((await control.onPermission({ sessionID, requestID: "fresh", decision: "once" })).status).toBe(200)
+    })
+    expect(replies).toEqual(["fresh"])
+  })
+
+  it.each([
+    { runStartedAt: 20, reservationID: "original" },
+    { runStartedAt: 10, reservationID: "next" },
+  ])("limits a legacy stop to its run and reservation: $runStartedAt/$reservationID", async ({ runStartedAt, reservationID }) => {
+    const stub = env.CONVERSATION.getByName("questions:legacy-stop-" + reservationID)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const sessionID = "ses_legacy"
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ phase: "running", sessionID, runStartedAt: 10,
+        budgetReservation: { reservationID: "original", dispatched: true } })
+      await runtime.storage.put("interruptIntent", {
+        sessionID, runStartedAt: 10, reservationID: "original", requestedAt: 12, status: "acknowledged",
+      })
+      await store.syncPermissions(sessionID, ["old"])
+      const next = newTurn({ state: "running", delivery: "queue", digest: "next" })
+      await store.patch({ turnID: next.id, turns: [next], runStartedAt, budgetReservation: { reservationID, dispatched: true } })
+      await store.syncPermissions(sessionID, ["old", "fresh"])
+      const replies: string[] = []
+      const control = controlPlane(runtime, { permission: {
+        get: async ({ requestID }: { requestID: string }) => ({ id: requestID, sessionID, action: "shell" }),
+        reply: async ({ requestID }: { requestID: string }) => { replies.push(requestID) },
+      } } as unknown as Client)
+      expect((await control.answerQuestion("old", { turnID: next.id, decision: "once" })).status).toBe(409)
+      expect((await control.answerQuestion("fresh", { turnID: next.id, decision: "once" })).status).toBe(204)
+      expect(replies).toEqual(["fresh"])
+    })
+  })
+
   it("checks the live decision before retry after an acknowledgement was lost and the owner restarted", async () => {
     const key = "questions:lost-answer"
     const sessionID = "ses_retry"
@@ -238,10 +305,11 @@ describe("POST /questions/:id", () => {
     const stub = () => env.CONVERSATION.getByName(key)
     let replies = 0
     let readable = true
+    let stillListed = true
     const client = { permission: {
       async get() {
         if (!readable) throw new Error("Synthetic disconnect")
-        if (replies) throw Object.assign(new Error("Already answered"), { _tag: "PermissionNotFoundError", requestID })
+        if (replies && !stillListed) throw Object.assign(new Error("Already answered"), { _tag: "PermissionNotFoundError", requestID })
         return { id: requestID, sessionID, action: "shell" }
       },
       async reply() {
@@ -260,6 +328,20 @@ describe("POST /questions/:id", () => {
     }))
     expect(await answer()).toEqual({ status: 503, pending: sessionID })
     await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    // Neither stop-time synchronization nor a live GET after restart can
+    // turn an unresolved dispatch into a known refusal or a safe retry.
+    await runInDurableObject(stub(), async (_instance, runtime) => {
+      await runtime.storage.put("interruptIntent", {
+        sessionID, turnID: "turn_1", runStartedAt: null, reservationID: null, requestedAt: 12, status: "ambiguous",
+      })
+      await new ConversationStore(runtime.storage).syncPermissions(sessionID, [requestID])
+      const control = controlPlane(runtime, client)
+      const response = await control.onPermission({ requestID, sessionID, decision: "always" })
+      expect(response.status).toBe(503)
+      expect(await response.json()).toEqual({ error: "permission_dispatch_unknown" })
+      expect(replies).toBe(1)
+    })
+    stillListed = false
     readable = false
     expect(await answer()).toEqual({ status: 503, pending: sessionID })
     readable = true

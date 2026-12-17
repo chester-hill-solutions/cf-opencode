@@ -1,3 +1,4 @@
+import { dispatchApproval } from "./permission-dispatch"
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
@@ -460,7 +461,17 @@ export class ConversationControlPlane {
         if (blocked) return blocked
         // A bare reject would end the turn instead of reporting a denied tool result.
         const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
-        await client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
+        const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
+        if (decision === "reject") {
+          await send()
+          return undefined
+        }
+        const outcome = await dispatchApproval(this.options.storage, await this.options.store.get(), { sessionID, requestID }, send)
+        if (outcome === "blocked") return questionConflict("not_pending")
+        if (outcome === "unknown") {
+          this.emitPermissionTelemetry("permission.reply.failed", "failed", "dispatch_unknown")
+          return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+        }
         return undefined
       }, false)
     } catch (error) {
