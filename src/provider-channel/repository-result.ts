@@ -151,7 +151,7 @@ async function saveResult(txn: DurableObjectTransaction, work: Work, final: Awai
   if (status === "verified-local" || status === "failed") await complete(txn, work, status === "failed")
   if (raw === undefined) await txn.put(checkKey, final.check)
   await txn.put(resultKey, final.seal)
-  if (selection) return recordSelection(txn, final.seal, selection)
+  return selection ? recordSelection(txn, final.seal, selection) : undefined
 }
 
 /** Read authoritative charges outside Work. The sealed broker snapshot
