@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers"
 import { OpenCodeWorkerd } from "@opencode/sdk/workerd"
-import { OpenCodeHarness } from "agents/harness/opencode"
+import { OpenCodeHarness, type OpenCodeLogEvent } from "agents/harness/opencode"
 import { Lifecycle } from "agents/lifecycle"
 import { turnDigest } from "../../../src/turns"
 import type { MessageInfo } from "../../../src/messages"
@@ -17,6 +17,7 @@ const accountingPrompt = "Use CodeMode to read both scoped synthetic values and 
 
 export class Probe extends DurableObject<Bindings> {
   private readonly instance = crypto.randomUUID()
+  private cut?: { accepted: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> }
   private readonly harness = new OpenCodeHarness({
     opencode: ({ storage }) => OpenCodeWorkerd.create({
       storage, models: { fetch: false },
@@ -30,7 +31,13 @@ export class Probe extends DurableObject<Bindings> {
       }, async key => {
         await this.increment(`synthetic${key}`, 1)
         return key === "alpha" ? "alpha-7" : "beta-11"
-      }, () => this.increment("modelCalls", 2))],
+      }, async () => {
+        await this.increment("modelCalls", 2)
+        if (this.cut) {
+          this.cut.accepted.resolve()
+          await this.cut.release.promise
+        }
+      })],
     }),
     defaults: { model: { providerID, id: modelID }, agent: "build" },
   })
@@ -46,13 +53,23 @@ export class Probe extends DurableObject<Bindings> {
   }
 
   async fetch(request: Request) {
-    const pathname = new URL(request.url).pathname
-    if (request.method !== "POST" || !["/submit", "/submit-codemode", "/accounting/start", "/accounting/reconcile"].includes(pathname)) return new Response(null, { status: 404 })
+    const { pathname, searchParams } = new URL(request.url)
+    if (request.method !== "POST" || !["/drop", "/resume", "/submit", "/submit-codemode", "/accounting/start", "/accounting/reconcile"].includes(pathname)) return new Response(null, { status: 404 })
     if (this.ctx.container) throw new Error("probe requires a host without a task VM binding")
     await this.lifecycle.start()
     await this.ensureFixture()
     if (pathname === "/accounting/start") return this.startAccounting()
     if (pathname === "/accounting/reconcile") return this.reconcileAccounting()
+    if (pathname === "/resume") {
+      const after = Number(searchParams.get("after"))
+      if (!Number.isSafeInteger(after) || after <= 0) return new Response(null, { status: 400 })
+      const session = this.harness.session("ses_root")
+      const { rows, usage } = await collectSession(session, { after })
+      return Response.json({ instance: this.instance, rows, usage,
+        history: await messageIDs(session), modelCalls: await this.ctx.storage.get("modelCalls"),
+        toolReads: await this.ctx.storage.get("toolReads") })
+    }
+    if (pathname === "/drop") this.cut = { accepted: Promise.withResolvers(), release: Promise.withResolvers() }
     return this.submitScenario(pathname === "/submit-codemode")
   }
 
@@ -67,10 +84,21 @@ export class Probe extends DurableObject<Bindings> {
       ? "Use CodeMode to read both scoped synthetic values and return them joined with a colon."
       : "Read the fixture and return its exact value."
     const receipt = await this.harness.submit(prompt, { operationId })
-    const result = await this.harness.wait(operationId, { signal: AbortSignal.timeout(30000) })
     const session = this.harness.session(receipt.session)
-    const { events, usage } = await collectSession(session, receipt.session, codemode)
-    return Response.json({ instance: this.instance, receipt, result, events, usage,
+    let prefix
+    if (this.cut) {
+      try {
+        await this.cut.accepted.promise
+        prefix = (await collectSession(session, { after: 0, follow: true })).rows
+      } finally {
+        this.cut.release.resolve()
+        this.cut = undefined
+      }
+    }
+    const result = await this.harness.wait(operationId, { signal: AbortSignal.timeout(30000) })
+    const { events, usage, rows } = await collectSession(session, { codemode, after: prefix ? 0 : undefined })
+    const replay = prefix && { prefix, full: rows, history: await messageIDs(session) }
+    return Response.json({ instance: this.instance, receipt, result, events, usage, replay,
       fixture: await this.ctx.storage.get("fixture"), modelCalls: await this.ctx.storage.get("modelCalls"),
       toolReads: await this.ctx.storage.get("toolReads"),
       syntheticAlpha: await this.ctx.storage.get("syntheticalpha"),
@@ -148,16 +176,43 @@ export class Probe extends DurableObject<Bindings> {
   }
 }
 
-async function collectSession(session: ReturnType<OpenCodeHarness["session"]>, sessionID: string, codemode: boolean) {
-  const events = [], usage = []
-  for await (const event of session.log()) {
-    if (event.type === "log.synced") continue
-    events.push({ id: event.id, seq: event.durable.seq, type: event.type,
-      ...(codemode && event.type.startsWith("session.tool.") ? { detail: event } : {}) })
-    const report = durableUsageEvent(event, sessionID)
+type Session = ReturnType<OpenCodeHarness["session"]>
+
+async function messageIDs(session: Session) {
+  return (await session.history()).map(message => ({ type: message.type, id: message.id }))
+}
+
+function identityEnvelope({ type, id, durable, data }: Exclude<OpenCodeLogEvent, { type: "log.synced" }>) {
+  return { type, id, durable, data: {
+    sessionID: "sessionID" in data ? data.sessionID : undefined,
+    inboxID: "inboxID" in data ? data.inboxID : undefined,
+    assistantMessageID: "assistantMessageID" in data ? data.assistantMessageID : undefined,
+  } }
+}
+
+// Keep only the identity envelope for replay. Use the SDK's actual watermark.
+async function collectSession(session: Session, options: { after?: number; follow?: boolean; codemode?: boolean }) {
+  const { after, follow, codemode } = options
+  const events = [], rows = [], usage = []
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])
+  for await (const event of session.log({ after, follow, signal })) {
+    if (event.type === "log.synced") {
+      rows.push(event)
+      if (follow) controller.abort()
+      break
+    }
+    const report = durableUsageEvent(event, session.id)
     if (report) usage.push(report)
+    const { type, id, durable } = event
+    events.push({ id, seq: durable.seq, type,
+      ...(codemode && type.startsWith("session.tool.") ? { detail: event } : {}) })
+    if (after !== undefined) {
+      rows.push(identityEnvelope(event))
+      if (rows.length > 32) throw new Error("unexpected replay length")
+    }
   }
-  return { events, usage }
+  return { events, rows, usage }
 }
 
 export default {
@@ -170,7 +225,7 @@ export default {
 
 export { Settings } from "../../../src/settings-do"
 
-async function settingsJSON(settings: Pick<Settings, "fetch">, path: string) {
+async function settingsJSON(settings: Pick<DurableObjectStub<Settings>, "fetch">, path: string) {
   const response = await settings.fetch(`https://settings${path}`)
   if (!response.ok) throw new Error(`Settings ${path} returned ${response.status}`)
   return response.json()

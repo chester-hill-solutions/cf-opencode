@@ -1,3 +1,4 @@
+import { start } from "./contender"
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
@@ -13,47 +14,6 @@ async function fixture(check: (root: string) => Promise<void>) {
     await check(root)
   } finally {
     rmSync(root, { recursive: true, force: true })
-  }
-}
-
-async function* messages(stream: ReadableStream<Uint8Array>) {
-  let pending = ""
-  for await (const chunk of stream) {
-    const lines = (pending + Buffer.from(chunk).toString()).split("\n")
-    pending = lines.pop() ?? ""
-    for (const line of lines) yield JSON.parse(line)
-  }
-  if (pending) throw new Error("Incomplete child message")
-}
-
-function start(root: string, stage: string) {
-  const processUnderTest = Bun.spawn([process.execPath, import.meta.dir + "/controller-child.ts", stage], {
-    cwd: root, env: { JOURNAL_MARKER: readFileSync(root + "/marker", "utf8") },
-    stdin: "ignore", stdout: "pipe", stderr: "ignore",
-  })
-  const replies = messages(processUnderTest.stdout)
-  let expired = false
-  const deadline = setTimeout(() => {
-    expired = true
-    processUnderTest.kill("SIGKILL")
-  }, 15_000)
-  return {
-    async next() {
-      const event = await replies.next()
-      if (event.done) throw new Error("Missing " + stage + " signal")
-      return event.value
-    },
-    async refused() {
-      expect(await processUnderTest.exited).toBe(1)
-      expect((await replies.next()).done).toBe(true)
-    },
-    async stop() {
-      clearTimeout(deadline)
-      if (processUnderTest.exitCode === null && !processUnderTest.signalCode) processUnderTest.kill("SIGKILL")
-      await processUnderTest.exited
-      if (expired) throw new Error("Timed out at " + stage)
-      return processUnderTest.signalCode
-    },
   }
 }
 

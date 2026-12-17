@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs"
+import { appendFileSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../scripts/standalone-conversation-storage"
 import { openStandaloneSessionAdmission } from "../../../scripts/standalone-session-admission"
@@ -34,7 +34,11 @@ function openFixture(directory: string, interrupt = false) {
     openCode: {
       async createSession() { return { id: "ses_fixture" } },
       async getSession(id) { return { id } },
-      async context() { return [] },
+      async context(sessionID) {
+        if (mode !== "receipt") return []
+        const id = readFileSync(join(directory, "accepted"), "utf8").trim()
+        return [{ type: "user", sessionID, id }]
+      },
       async prompt(_sessionID, _text, { id }) {
         // The mock accepts outside SQLite before returning its receipt.
         appendFileSync(join(directory, "accepted"), id + "\n")
@@ -57,7 +61,7 @@ function openFixture(directory: string, interrupt = false) {
     },
     async beforeDispatch() {},
     recovery: {
-      active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: pending,
+      active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: async () => mode === "maintenance",
       providerRepairPending: pending, workspacePending: pending, upgradePending: pending,
     },
     delivery: {
@@ -75,8 +79,8 @@ if (mode === "commit") await commitQueue(directory)
 else {
   const host = await openFixture(directory, mode === "accept")
   try {
-    // One timer tick, without an incoming message or connected client.
-    const progressed = await host.wakeOnce()
+    // Opening the host alone must discover the wake. No manual tick or request.
+    const progressed = await host.startup
     console.log(JSON.stringify({ progressed, dispatch: (await host.status()).dispatch }))
   } finally {
     await host.close()

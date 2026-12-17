@@ -5,8 +5,17 @@ import {
   type ConversationJobKind, type ConversationJobPayload,
 } from "../src/conversation/job-descriptors"
 
-const kinds = ["recovery:wake", "admission:retry", "turn:observe"] as const
-type SessionJobKind = typeof kinds[number]
+// #487 owns lifecycle handlers. A new descriptor must be classified before it builds.
+export const sessionJobCapabilities = {
+  "turn:observe": true, "admission:retry": true, "recovery:wake": true,
+  "checkpoint:retry": false, "legacy:bootstrap": false, "lease:renew": false, "container:idle": false,
+  "check:notify": false, "reply:deliver": false, "workspace:sync": false, "automation:run": false,
+  "github-review:run": false, "harness-feedback:verify": false,
+} as const satisfies Record<ConversationJobKind, boolean>
+
+type SessionJobKind = { [K in ConversationJobKind]: typeof sessionJobCapabilities[K] extends true ? K : never }[ConversationJobKind]
+const kinds = (Object.keys(sessionJobCapabilities) as ConversationJobKind[])
+  .filter((kind): kind is SessionJobKind => sessionJobCapabilities[kind])
 type JobStorage = KeyValueStorage & Partial<Pick<ConversationTransactionStorage, "transaction">>
 
 export interface StandaloneSessionWake {
@@ -57,17 +66,19 @@ export function standaloneSessionJobs(storage: JobStorage) {
     await tx.put(key, { version: 1, kind, fn, token: crypto.randomUUID(), time, payload: { ...payload, dueAt: time } })
   })
 
+  const pending = () => write(async tx => {
+    const rows = await Promise.all(kinds.map(kind => getWake(tx, kind)))
+    return rows.filter(row => row !== undefined).sort((a, b) => a.time - b.time)
+  })
+
   return {
     schedule,
+    pending,
+    current: (wake: StandaloneSessionWake) => write(async tx => (await getWake(tx, wake.kind))?.token === wake.token),
     observe: (at: number, payload: ConversationJobPayload) => schedule("turn:observe", at, payload),
     async cancelQueuedAdmission() { await storage.delete(jobKey("admission:retry")) },
     /** Reading a wake never consumes it. A replacement or restart can discover the same owner. */
-    next(): Promise<StandaloneSessionWake | undefined> {
-      return write(async tx => {
-        const rows = await Promise.all(kinds.map(kind => getWake(tx, kind)))
-        return rows.filter(row => row !== undefined).sort((a, b) => a.time - b.time)[0]
-      })
-    },
+    async next(): Promise<StandaloneSessionWake | undefined> { return (await pending())[0] },
     /** A completed handler cannot remove a wake that another transaction scheduled in the meantime. */
     acknowledge(kind: SessionJobKind, token: string): Promise<boolean> {
       return write(async tx => {

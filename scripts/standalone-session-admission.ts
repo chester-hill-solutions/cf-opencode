@@ -6,7 +6,7 @@ import type { ConversationDeliveryControls, DeliveryControlResult } from "../src
 import { ConversationMessagePipeline } from "../src/conversation/message-pipeline"
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
-import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
+import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission, unresolvedDispatch } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import {
   openStandaloneConversationStorage,
@@ -36,13 +36,11 @@ import { CHECK_UUID } from "../src/workspace-check-dispatch"
 
 /** Look at the durable wake table at the product poll cadence. */
 const WAKE_INTERVAL_MS = 1_000
-/** A turn that still owes provider work keeps its wake at the observation cadence. */
-const OBSERVE_RETRY_MS = 2_000
 
 export interface StandaloneOpenCodeAdmissionPort {
   createSession(input: { directory: string; title: string }): Promise<{ id: string }>
   getSession(sessionID: string): Promise<{ id: string }>
-  context(sessionID: string): Promise<unknown[]>
+  context(sessionID: string, options?: { signal: AbortSignal }): Promise<unknown[]>
   /** Must submit with the stable OpenCode user-message id `msg_${operationID}`. */
   prompt(sessionID: string, text: string, input: { delivery: "queue"; id: string }): Promise<unknown>
 }
@@ -102,9 +100,11 @@ export interface StandaloneSessionAdmission {
   observe(): Promise<boolean>
   /** Run the earliest due durable wake, if any. The host calls this on a timer. */
   wakeOnce(): Promise<boolean>
+  /** The no-client sweep started when this authorized conversation opened. */
+  readonly startup: Promise<boolean>
   /** Stop the wake timer and wait for an in-flight wake; reopening starts it again. */
   suspendWakes(): Promise<void>
-  status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number; dispatch?: UnknownDispatch }>
+  status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number; dispatch?: ReturnType<typeof unresolvedDispatch> }>
   close(): Promise<void>
 }
 
@@ -339,47 +339,6 @@ async function lookupActiveToolOwner(
   } catch { return undefined }
 }
 
-interface UnknownDispatch {
-  outcome: "unknown"
-  operationID: string
-  action: "reconcile-before-retry"
-}
-
-function unresolvedDispatch(state: ConversationState): UnknownDispatch | undefined {
-  if (state.phase !== "admitting" || !state.sessionID) return
-  const operationID = state.budgetReservation?.reservationID
-  const turn = state.turns?.find(candidate => candidate.id === state.turnID)
-  if (!operationID || !activeDispatchedOwner(state, state.sessionID, operationID, turn)) return
-  return { outcome: "unknown", operationID, action: "reconcile-before-retry" }
-}
-
-// A crash after the dispatch marker can leave an admitting turn without a
-// receipt. Only its own token may renew observation; never submit the prompt.
-async function prepareObservation(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
-  return storage.transaction(async tx => {
-    const jobs = standaloneSessionJobs(tx)
-    if ((await jobs.next())?.token !== due.token) return "stale"
-    if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return "stale"
-    const state = await new ConversationStore(tx).get()
-    const owner = {
-      sessionID: state.sessionID,
-      reservationID: state.budgetReservation?.reservationID,
-      reservationDate: state.budgetReservation?.date,
-    }
-    if (!sameConversationJobOwner(due.payload, owner)) {
-      await jobs.acknowledge(due.kind, due.token)
-      return "stale"
-    }
-    if (unresolvedDispatch(state)) {
-      await jobs.observe(Date.now() + OBSERVE_RETRY_MS, { ...owner, reason: "dispatch-outcome-unknown" })
-      return "unknown"
-    }
-    if (hasDispatchedObservationOwner(state)) return "observe"
-    await jobs.acknowledge(due.kind, due.token)
-    return "stale"
-  })
-}
-
 function hasDispatchedObservationOwner(state: ConversationState): boolean {
   const reservationID = state.budgetReservation?.reservationID
   if (!state.turnID || !state.sessionID || !reservationID) return false
@@ -549,8 +508,13 @@ export async function openStandaloneSessionAdmission(
   const observationWake = async (due: StandaloneSessionWake): Promise<boolean> => {
     if (!observer) return false
     if (due.kind === "turn:observe") {
-      const decision = await prepareObservation(storage, due)
-      if (decision !== "observe") return decision === "unknown"
+      if (admissions.active) return false
+      const decision = await prepareObservation(storage, due, (id, signal) => options.openCode.context(id, { signal }), shutdown.signal)
+      if (decision !== "observe") return decision !== "stale"
+      if (!await hasPersistedObservationOwner(storage, store)) {
+        await sessionJobs.acknowledge(due.kind, due.token)
+        return false
+      }
     }
     // Stale-admission recovery belongs to a dispatcher, not to observation.
     if (due.kind === "recovery:wake" && !(await store.get()).budgetReservation?.dispatched) return false
@@ -565,33 +529,46 @@ export async function openStandaloneSessionAdmission(
     return progressed
   }
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
-    if (due.kind === "admission:retry") {
-      // A retry that still owes work schedules its own replacement wake, so
-      // this token is consumed either way.
-      await admissions.drainQueue()
-      await sessionJobs.acknowledge(due.kind, due.token)
-      return true
-    }
+    if (due.kind === "admission:retry") return retryAdmission(storage, due, () => admissions.drainQueue())
     // A dispatched turn's recovery wake asks for the same reconciliation as
     // observation; standalone has no separate stale-admission recovery yet.
     if (due.kind !== "turn:observe" && due.kind !== "recovery:wake") return false
     return observationWake(due)
   }
+  const shutdown = new AbortController()
+  const canDispatch = (due: StandaloneSessionWake) => storage.transaction(async tx => {
+    if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return false
+    if (await tx.get("lifecycleJobsSealed")) return false
+    return standaloneSessionJobs(tx).current(due)
+  })
   let waking = false
-  let wakesEnabled = Boolean(observer)
-  const wakeOnce = async (): Promise<boolean> => {
-    if (!wakesEnabled || waking) return false
-    const due = await sessionJobs.next()
-    if (!due || due.time > Date.now()) return false
+  async function scanWakes(sweep: boolean): Promise<boolean> {
+    if (!observer || shutdown.signal.aborted || waking) return false
     waking = true
-    try { return await dispatchWake(due) } finally { waking = false }
+    try {
+      const pending = await sessionJobs.pending()
+      let progressed = false
+      for (const due of pending) {
+        if (due.time > Date.now() || shutdown.signal.aborted) break
+        if (!await canDispatch(due)) continue
+        if (await dispatchWake(due)) progressed = true
+        if (!sweep) break
+      }
+      return progressed
+    } finally {
+      waking = false
+    }
   }
-  const wakeTimer = wakesEnabled
-    ? setInterval(() => { void wakeOnce().catch(() => {}) }, WAKE_INTERVAL_MS)
+  const wakeOnce = () => scanWakes(false)
+  const startup = scanWakes(true)
+  // The timer retries failed startup reads; callers can also await startup.
+  void startup.catch(() => {})
+  const wakeTimer = observer
+    ? setInterval(() => { void scanWakes(true).catch(() => {}) }, WAKE_INTERVAL_MS)
     : undefined
   wakeTimer?.unref?.()
   async function suspendWakes(): Promise<void> {
-    wakesEnabled = false
+    shutdown.abort()
     if (wakeTimer) clearInterval(wakeTimer)
     const deadline = Date.now() + 10_000
     while (waking && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
@@ -644,6 +621,7 @@ export async function openStandaloneSessionAdmission(
     },
     observe,
     wakeOnce,
+    startup,
     suspendWakes,
     async status() {
       const { state, dispatch } = await storage.transaction(async tx => {

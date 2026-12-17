@@ -13,6 +13,13 @@ test("the verifier rejects a mismatched SDK before allocating or launching the s
     graph.allowed["@opencode/sdk"] = "2.4.3"
     process.argv = [process.execPath, "portable-opencode-verify.mjs", "--event-contract"]
     await expect(import(verifier)).rejects.toThrow(/@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+    const lightLaunch = spyOn(Bun, "spawnSync").mockImplementation(() => { throw new Error("unexpected light launch") })
+    try {
+      expect(lightReplay).toThrow(/@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+      expect(lightLaunch).not.toHaveBeenCalled()
+    } finally {
+      lightLaunch.mockRestore()
+    }
     expect(launch).not.toHaveBeenCalled()
   } finally {
     launch.mockRestore()
@@ -27,7 +34,7 @@ test("pinned native stream replay is distinct from the blocked late approval", (
     "bench/hybrid/standalone/portable-opencode-verify.mjs", "--event-contract"], { timeout: 150_000 })
   expect(run.exitCode, run.stderr.toString()).toBe(0)
   const receipt = JSON.parse(run.stdout.toString())
-  const { replay, cancellation, approval } = receipt.native
+  const { replay, cancellation, approval, denial } = receipt.native
   expect(receipt.platform.os).toBe(process.platform)
   expect(receipt.platform.arch).toBe(process.arch)
   expect(receipt.launchMode).toBe("direct host process")
@@ -36,6 +43,13 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   expect(replay.providerAcceptances).toBe(1)
   expect(replay.usage[0].assistantMessageID).toBe(replay.messageIDs[1])
   expect(approval.usage).toHaveLength(2)
+  expect(approval.actions).toEqual(["accepted", "approved", "continuation"])
+  expect(approval.effects).toBe(1)
+  expect(cancellation.actions).toEqual(["accepted", "approved"])
+  expect(cancellation.effects).toBe(1)
+  expect(denial.actions).toEqual(["accepted"])
+  expect(denial.effects).toBe(0)
+  expect(denial.sequence.at(-1).type).toBe("session.execution.interrupted")
   expect(cancellation.compatibility).toBe("blocked")
   expect(cancellation.lateCallback).toBe(true)
   expect(cancellation.sequence.at(-1).type).toBe("session.execution.interrupted")
@@ -53,8 +67,45 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   rows[replay.cursor].durable.aggregateID = "foreign"
   expect(() => checkLog([...rows, sync], replay)).toThrow()
   console.log(JSON.stringify({
-    platform: receipt.platform, launch: receipt.launch, mode: receipt.launchMode, linuxImage: receipt.linuxImage.status,
+    modeID: "native", versions: receipt.versions, platform: receipt.platform, launch: receipt.launch, mode: receipt.launchMode, linuxImage: receipt.linuxImage.status,
     cursor: replay.cursor, terminal: replay.sequence.at(-1).seq, providerAcceptances: replay.providerAcceptances,
+    effects: { approval: approval.effects, lateApproval: cancellation.effects, rejection: denial.effects },
     observationWindow: replay.observationWindow, cancellation: cancellation.compatibility, lateCallback: cancellation.lateCallback,
   }))
+}, 160_000)
+
+function lightReplay() {
+  const versions = preflight()["bench/hybrid/harness"]
+  const run = Bun.spawnSync(["node", "bench/hybrid/harness/verify.mjs", "bench/hybrid/harness", "--event-contract"],
+    { timeout: 150_000 })
+  expect(run.exitCode, run.stderr.toString()).toBe(0)
+  return { versions, ...JSON.parse(run.stdout.toString()) }
+}
+
+test("light workerd resumes a dropped log after eviction without another submission", () => {
+  const { versions, prefix, cursor, full, suffix, receipt, history, usage, modelCalls, toolReads } = lightReplay()
+  const id = "msg_aboiteau-hybrid-receipt-probe"
+  const sessionID = receipt.session
+  const request = { id, sessionID, scenario: "light" }
+  expect(cursor).toBe(5)
+  expect(prefix.at(-1)).toEqual({ type: "log.synced", aggregateID: sessionID, seq: cursor })
+  const rows = [...prefix.slice(0, -1), ...suffix]
+  expect(rows).toEqual(full)
+  const sequence = checkLog(rows, request)
+  expect(history).toEqual([
+    { type: "user", id },
+    { type: "assistant", id: usage[0].assistantMessageID },
+    { type: "assistant", id: usage[1].assistantMessageID },
+    { type: "idle", id: expect.any(String) },
+  ])
+  for (const report of usage) {
+    expect(rows[report.seq - 1].id).toBe(report.sourceID)
+    expect(report.costUSD).toBe(0)
+  }
+  expect(() => checkLog(rows.toSpliced(cursor, 1), request)).toThrow("missing event")
+  const drift = structuredClone(rows)
+  drift[cursor].durable.version++
+  expect(() => checkLog(drift, request)).toThrow("unsupported durable version")
+  console.log(JSON.stringify({ modeID: "light", launch: "workerd", versions, id, sessionID, history,
+    cursor, sequence, modelCalls, toolReads, usage, cancellation: "not exercised" }))
 }, 160_000)
