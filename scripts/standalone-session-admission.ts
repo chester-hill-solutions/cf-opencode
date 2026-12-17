@@ -414,6 +414,15 @@ async function createSessionHost(
   const { storage, nativeStorage, nativeExecutionUsage } = createNativeStoragePorts(handle)
   const store = new AdmissionStore(storage)
   let closed = false
+  // A remote read may resume after retirement. Check this activation at
+  // dispatch, without an await between the check and the Settings call.
+  // Requests already sent still need their normal receipt reconciliation.
+  const settings: SettingsHandle = {
+    async fetch(input, init) {
+      if (closed) throw new Error("Standalone conversation is closed")
+      return options.settings.fetch(input, init)
+    },
+  }
   const deliver = async (event: ConversationEvent) => { if (!closed) await options.delivery.event(event) }
   const count = async (name: string) => { if (!closed) await options.delivery.count(name) }
   const prompt = async (sessionID: string, text: string, operationID: string) => {
@@ -466,7 +475,7 @@ async function createSessionHost(
     conversationID: options.conversationID,
     storage,
     store,
-    settings: () => options.settings,
+    settings: () => settings,
     jobs,
     beforeDispatch: options.beforeDispatch,
   }
@@ -475,7 +484,7 @@ async function createSessionHost(
     conversationID: options.conversationID,
     storage,
     store,
-    settings: options.settings,
+    settings,
     client: options.observation.client,
     verifyWorkspace: options.observation.verifyWorkspace,
     guards: {
@@ -584,7 +593,7 @@ async function createSessionHost(
     return progressed
   }
   const usage = new ConversationUsage({
-    conversationID: options.conversationID, store, settings: options.settings,
+    conversationID: options.conversationID, store, settings,
     async withClient() { throw new Error("Reservation recovery is ledger-only") },
   })
   async function reservedDispatchBlocked() {

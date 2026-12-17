@@ -1,0 +1,136 @@
+import { expect, test } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
+import { standaloneSessionJobs, type StandaloneSessionWake } from "../scripts/standalone-session-jobs"
+import { prepareObservation, unresolvedDispatch } from "../scripts/standalone-session-recovery"
+import { assertNoAccountingWrite, qualificationLedger } from "../test/helpers/qualification-ledger"
+import type { ReleaseUsageInput } from "../src/settings-reservations"
+import { ConversationStore } from "../src/state"
+import type { TurnRecord } from "../src/turns"
+import { input, responseReader, sessionRequest } from "./fixtures/fetch-session"
+import { accepted, launch, token } from "./fixtures/port-host"
+
+async function interrupt(directory: string, mode: "submit" | "interrupt") {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install",
+    join(import.meta.dir, "fixtures/port-host.ts"), directory, mode], { env: {}, stderr: "inherit", stdout: "ignore" })
+  const timeout = setTimeout(() => child.kill("SIGTERM"), 15_000)
+  try {
+    await child.exited
+    expect(child.signalCode).toBe("SIGKILL")
+  } finally { clearTimeout(timeout) }
+}
+
+async function reconnect(events: Response) {
+  const stream = responseReader(events)
+  let text = ""
+  try {
+    while (!text.includes(": connected")) {
+      const chunk = await stream.read()
+      if (chunk.done) throw new Error("Missing reconnect")
+      text += new TextDecoder().decode(chunk.value)
+    }
+  } finally { await stream.cancel() }
+  return text
+}
+
+type Scope = Awaited<ReturnType<typeof launch>>["scopes"][number]
+
+async function waitForOutcome(store: ConversationStore, actor: Scope["actor"], mode: "unknown" | "settle") {
+  const deadline = Date.now() + 15_000
+  while (Date.now() < deadline) {
+    const state = await store.get()
+    if (mode === "settle" && state.turns?.[0]?.state === "completed" && !state.budgetReservation) return state
+    if (mode === "unknown" && unresolvedDispatch(state)) {
+      const jobs = await actor.transaction(tx => standaloneSessionJobs(tx).pending())
+      if (jobs.some(job => job.payload.reason === "dispatch-outcome-unknown")) return state
+    }
+    await Bun.sleep(50)
+  }
+  throw new Error("No autonomous " + mode + " outcome: " + JSON.stringify(await store.get()))
+}
+
+for (const mode of ["settle", "unknown"] as const) {
+  test("private Fetch: committed queue → process loss → autonomous " + mode + " → reconnect", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "port-join-"))
+    let host
+    try {
+      await provisionStandaloneConversationStorage(directory)
+      await interrupt(directory, "submit")
+      for (const tenant of ["default", "second"]) {
+        expect(await Bun.file(accepted(directory, tenant)).exists()).toBe(false)
+      }
+      if (mode === "unknown") await interrupt(directory, "interrupt")
+      const current = host = await launch(directory, mode)
+      // Read-only witnesses. Neither actor gets traffic until both outcomes exist.
+      const outcomes = await Promise.all(current.scopes.map(async scope => {
+        const { tenant, actor } = scope
+        const { turn, wake } = JSON.parse(await readFile(join(directory, tenant + ".receipt"), "utf8")) as {
+          turn: TurnRecord; wake: StandaloneSessionWake
+        }
+        const store = new ConversationStore(actor.storage)
+        const state = await waitForOutcome(store, actor, mode)
+        expect(state.turns).toHaveLength(1)
+        expect(state.turns?.[0]).toMatchObject({ id: turn.id, digest: turn.digest })
+        const owner = JSON.parse(await readFile(join(directory, tenant + ".reserved"), "utf8")) as ReleaseUsageInput
+        const operation = owner.reservationID
+        expect(owner.conversationID).toBe(scope.address)
+        expect(state.turns?.[0]?.reservationID).toBe(operation)
+        const observation = JSON.parse(await readFile(join(directory, tenant + ".observation"), "utf8")) as StandaloneSessionWake
+        expect(observation.payload.reservationID).toBe(operation)
+        expect(await readFile(accepted(directory, tenant), "utf8")).toBe("msg_" + operation + "\n")
+        if (mode === "unknown") {
+          expect(unresolvedDispatch(state)).toMatchObject({ operationID: operation, outcome: "unknown" })
+        } else {
+          expect((await store.readTurnOutput(turn.id))?.reply).toBe(tenant + " final")
+        }
+        return { ...scope, turn, wake, operation, owner, observation }
+      }))
+      expect(new Set(outcomes.map(o => o.turn.id)).size).toBe(2)
+      expect(new Set(outcomes.map(o => o.operation)).size).toBe(2)
+      for (const { tenant, actor, ledger, turn, wake, operation, owner, observation } of outcomes) {
+        const other = tenant === "default" ? "second" : "default"
+        const send = (action: string, body?: unknown) =>
+          current.fetch(sessionRequest(tenant, token(tenant), action, { body, headers: { "last-event-id": "0" } }))
+        expect((await current.fetch(sessionRequest(tenant, token(other), "turns/" + turn.id))).status).toBe(401)
+        const rows = () => ledger.transaction(tx => tx.list({ limit: 1000 }))
+        const inventory = await rows()
+        const phase = mode === "settle" ? "settled" : "held"
+        qualificationLedger(inventory, owner, phase, observation.payload.sessionID)
+        expect(Date.now()).toBeGreaterThanOrEqual(observation.time)
+        const delayed = prepareObservation({ ...actor.storage, transaction: actor.transaction }, observation,
+          async sessionID => [{ sessionID, type: "user", id: "msg_" + operation }], new AbortController().signal)
+        const late = actor.transaction(async tx => {
+          const jobs = standaloneSessionJobs(tx)
+          const before = await jobs.pending()
+          expect(await jobs.acknowledge(wake.kind, wake.token)).toBe(false)
+          expect(await jobs.pending()).toEqual(before)
+        })
+        const [replay, retry, events] = await Promise.all([send("messages/replay", input), send("messages", input), send("events"), late])
+        for (const response of [replay, retry]) {
+          expect(await response.json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
+        }
+        expect(await delayed).toBe("stale")
+        assertNoAccountingWrite(inventory, await rows())
+        expect(await (await send("turns/" + turn.id)).json()).toMatchObject({
+          turn: { id: turn.id, accounting: { state: phase } },
+        })
+        const text = await reconnect(events)
+        expect(text).not.toContain(other + " final")
+        if (mode === "settle") {
+          expect(text.match(/event: settled/g)).toHaveLength(1)
+          expect(text).toContain(turn.id)
+          expect(text).toContain(tenant + " final")
+        } else {
+          expect(text).not.toContain("event: settled")
+        }
+        expect(await readFile(accepted(directory, tenant), "utf8")).toBe("msg_" + operation + "\n")
+        expect(await readFile(join(directory, tenant + ".reserved"), "utf8")).toBe(JSON.stringify(owner) + "\n")
+      }
+    } finally {
+      await host?.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  }, 35_000)
+}

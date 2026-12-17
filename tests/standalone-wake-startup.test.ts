@@ -1,0 +1,432 @@
+import { expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
+import { openStandaloneFetch } from "../scripts/standalone-fetch"
+import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
+import { prepareObservation } from "../scripts/standalone-session-recovery"
+import { verifySessionOwner } from "../src/conversation/session-owner"
+import { makeClient } from "../src/opencode"
+import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
+import { assertNoAccountingWrite, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { usageLogResponse } from "../test/helpers/usage-log"
+import { ConversationStore } from "../src/state"
+import { conversationKey } from "../src/tenancy"
+import { newTurn, turnDigest } from "../src/turns"
+import { agentSettingsName, type SettingsHandle } from "../src/vault"
+import { input, localName, origin } from "./fixtures/fetch-session"
+
+const sessionID = "ses_shared"
+const pending = async () => false
+function unexpected(): never { throw new Error("Receipt recovery needs only session history") }
+
+async function seed(directory: string, tenantID: string) {
+  const agent = { tenantID, agentID: "default" }
+  const key = conversationKey(agent, localName)
+  const ledger = await openStandaloneConversationStorage(directory, key)
+  const reservationID = "operation-" + tenantID
+  const date = "2026-12-17"
+  const turn = newTurn({ delivery: "queue", digest: "synthetic", state: "dispatched" })
+  try {
+    await verifySessionOwner(ledger, true)
+    const wake = await ledger.transaction(async tx => {
+      await new ConversationStore(tx).patch({
+        phase: "admitting", sessionID, turnID: turn.id, runStartedAt: 1,
+        budgetReservation: { reservationID, date, dispatched: true },
+        turns: [{ ...turn, startedAt: 1, sessionID, reservationID, runtimeGeneration: "original" }],
+      })
+      const jobs = standaloneSessionJobs(tx)
+      await jobs.observe(0, { sessionID, reservationID, reservationDate: date })
+      return jobs.next()
+    })
+    if (!wake) throw new Error("Missing committed observation")
+    return { agent, key, wake, turnID: turn.id, receipt: { type: "user", sessionID, id: `msg_${reservationID}` } }
+  } finally {
+    await ledger.close()
+  }
+}
+
+type Seed = Awaited<ReturnType<typeof seed>>
+
+function binding(directory: string, { agent }: Pick<Seed, "agent">, context: (id: string) => Promise<unknown[]>) {
+  return {
+    agent, localName, developerToken: "fixture-" + agent.tenantID,
+    session: {
+      stateDirectory: directory, workspaceDirectory: directory,
+      observation: { client: unexpected, verifyWorkspace: unexpected },
+      openCode: { createSession: unexpected, getSession: unexpected, context, prompt: unexpected },
+      beforeDispatch: unexpected,
+      recovery: { active: () => false, pumping: () => false, pendingUpgrade: pending,
+        providerRepairPending: pending, workspacePending: pending, upgradePending: pending },
+    },
+  }
+}
+
+async function inspect(directory: string, seed: Pick<Seed, "turnID" | "key">) {
+  const ledger = await openStandaloneConversationStorage(directory, seed.key)
+  try {
+    return await ledger.transaction(async tx => {
+      const turn = await new ConversationStore(tx).getTurn(seed.turnID)
+      return { state: turn?.state, wake: await standaloneSessionJobs(tx).next() }
+    })
+  } finally {
+    await ledger.close()
+  }
+}
+
+async function acknowledgeOriginal(directory: string, { key, wake }: Seed) {
+  const ledger = await openStandaloneConversationStorage(directory, key)
+  try {
+    return await ledger.transaction(tx => standaloneSessionJobs(tx).acknowledge(wake.kind, wake.token))
+  } finally {
+    await ledger.close()
+  }
+}
+
+test("Fetch startup discovers unopened bound wakes without requests and fences the pre-restart token", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "fetch-wakes-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "second")
+    const settings = new Map([a, b].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const reads: string[] = []
+    const first = binding(directory, a, async id => {
+      reads.push("first:" + id)
+      return [b.receipt] // Same local name and session ID, wrong operation.
+    })
+    const second = binding(directory, b, async id => {
+      reads.push("second:" + id)
+      return [b.receipt]
+    })
+    // Hold a real receipt completion across the owner change. Only A has been opened.
+    const old = await openStandaloneConversationStorage(directory, a.key)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const late = prepareObservation({ ...old.storage, transaction: old.transaction }, a.wake, async () => {
+      entered.resolve()
+      await release.promise
+      return [a.receipt]
+    }, new AbortController().signal)
+    try {
+      await entered.promise
+      // A Settings handle and durable data alone must not authorize B.
+      const initial = await openStandaloneFetch({ origin, bindings: [first], settings })
+      await initial.close()
+      expect(reads).toEqual(["first:" + sessionID])
+      expect(await inspect(directory, b)).toEqual({ state: "dispatched", wake: b.wake })
+      const deferred = await inspect(directory, a)
+      expect(deferred).toMatchObject({ state: "dispatched", wake: { payload: { reason: "dispatch-outcome-unknown" } } })
+
+      const restarted = await openStandaloneFetch({ origin, bindings: [first, second], settings })
+      try {
+        expect(reads).toEqual(["first:" + sessionID, "second:" + sessionID])
+        release.resolve()
+        expect(await late).toBe("stale")
+        expect(await inspect(directory, a)).toEqual(deferred)
+        const recovered = await inspect(directory, b)
+        expect(recovered).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
+        expect(await acknowledgeOriginal(directory, b)).toBe(false)
+        expect(await inspect(directory, b)).toEqual(recovered)
+      } finally {
+        await restarted.close()
+      }
+    } finally {
+      release.resolve()
+      await late.finally(() => old.close())
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a blocked receipt leaves a startup slot for another tenant to commit and advance", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-barrier-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "second")
+    const c = await seed(directory, "third")
+    const settings = new Map([a, b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const advanced = Promise.withResolvers<void>()
+    const first = binding(directory, a, async () => {
+      entered.resolve()
+      await release.promise
+      return [a.receipt]
+    })
+    const second = binding(directory, b, async () => {
+      await entered.promise
+      return [b.receipt]
+    })
+    const third = binding(directory, c, async () => {
+      advanced.resolve()
+      return [c.receipt]
+    })
+    const opening = openStandaloneFetch({ origin, bindings: [first, second, third], settings })
+    try {
+      // With two slots C can start only once B commits. A still owns its original wake.
+      await Promise.race([advanced.promise, opening])
+      expect(await inspect(directory, a)).toEqual({ state: "dispatched", wake: a.wake })
+      expect(await inspect(directory, b)).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
+    } finally {
+      release.resolve()
+      await (await opening).close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15_000)
+
+test("startup validates all bindings first and retires partial opens before rejecting", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-partial-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "second")
+    const c = await seed(directory, "third")
+    const settings = new Map([a, b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const first = binding(directory, a, async () => [a.receipt])
+    const second = binding(directory, b, async () => [b.receipt])
+    const third = binding(directory, c, async () => [c.receipt])
+    const options = { origin, settings, bindings: [first, second, third] }
+    await expect(openStandaloneFetch({ ...options, bindings: [...options.bindings, first] }))
+      .rejects.toThrow("Duplicate conversation")
+    expect(await inspect(directory, a)).toEqual({ state: "dispatched", wake: a.wake })
+
+    const ledger = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await ledger.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+      await expect(openStandaloneFetch(options)).rejects.toThrow("Invalid standalone session job")
+      await ledger.storage.put("sessionJob:turn:observe", c.wake)
+    } finally {
+      await ledger.close()
+    }
+    // Each open creates fresh delivery ports; a leaked owner rejects different bindings.
+    const reopened = await openStandaloneFetch(options)
+    await reopened.close()
+    for (const seed of [a, b, c]) expect((await inspect(directory, seed)).state).toBe("running")
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+async function queueTurn(directory: string) {
+  const agent = { tenantID: "stalled", agentID: "default" }
+  const key = conversationKey(agent, localName)
+  const ledger = await openStandaloneConversationStorage(directory, key)
+  try {
+    await verifySessionOwner(ledger, true)
+    const queueID = "queued"
+    const digest = await turnDigest({ text: input.text, delivery: "queue" })
+    const turn = newTurn({ delivery: "queue", digest, state: "queued", queueID })
+    await ledger.transaction(async tx => {
+      const store = new ConversationStore(tx)
+      await store.beginTurn(turn, { key: input.idempotencyKey })
+      await store.enqueue({
+        id: queueID, turnID: turn.id, ...input, source: "http",
+        attempts: 0, enqueuedAt: turn.acceptedAt, nextAttemptAt: turn.acceptedAt,
+      })
+      await standaloneSessionJobs(tx).schedule("admission:retry", turn.acceptedAt, { queueID })
+    })
+    return { agent, key, turnID: turn.id }
+  } finally {
+    await ledger.close()
+  }
+}
+
+test("failed startup retires a stalled prompt before its reply and never dispatches twice", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-retire-"))
+  const accepted = Promise.withResolvers<void>()
+  const reply = Promise.withResolvers<void>()
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "ready")
+    const b = await queueTurn(directory)
+    const c = await seed(directory, "broken")
+    const prompts: string[] = []
+    const settings = new Map<string, SettingsHandle>([a, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    settings.set(agentSettingsName(b.agent), {
+      async fetch(url, init) {
+        if (url !== "https://settings/usage/reserve" || typeof init?.body !== "string") return unexpected()
+        const { reservationID } = JSON.parse(init.body)
+        return Response.json({ ok: true, reservationID, date: "2026-12-17" })
+      },
+    })
+    // C gets a slot only after A completes, which in turn waits for B's external acceptance.
+    const first = binding(directory, a, async () => { await accepted.promise; return [a.receipt] })
+    const base = binding(directory, b, async () => [])
+    const second = {
+      ...base,
+      session: {
+        ...base.session, async beforeDispatch() {},
+        openCode: {
+          ...base.session.openCode,
+          async createSession() { return { id: sessionID } },
+          async prompt(_id: string, _text: string, options: { id: string }) {
+            prompts.push(options.id)
+            accepted.resolve()
+            await reply.promise
+            return { accepted: true }
+          },
+        },
+      },
+    }
+    const third = binding(directory, c, async () => [c.receipt])
+    const options = { origin, settings, bindings: [first, second, third] }
+    const ledger = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await ledger.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+      // Watchdog only: the failed sibling must reject before the prompt returns.
+      let expired = false
+      const watchdog = setTimeout(() => { expired = true; reply.resolve() }, 5_000)
+      try {
+        await expect(openStandaloneFetch(options)).rejects.toThrow("Invalid standalone session job")
+        expect(expired).toBe(false)
+      } finally {
+        clearTimeout(watchdog)
+      }
+      await ledger.storage.put("sessionJob:turn:observe", c.wake)
+    } finally {
+      await ledger.close()
+    }
+    expect((await inspect(directory, a)).state).toBe("running")
+    const before = await inspect(directory, b)
+    expect(before).toMatchObject({ state: "dispatched", wake: { kind: "turn:observe" } })
+    if (!before.wake) throw new Error("Missing prompt observation")
+    expect(prompts).toEqual(["msg_" + before.wake.payload.reservationID])
+    const observation = await openStandaloneConversationStorage(directory, b.key)
+    try {
+      const { payload } = before.wake
+      await observation.transaction(tx => standaloneSessionJobs(tx).observe(0, payload))
+    } finally {
+      await observation.close()
+    }
+    const reopened = await openStandaloneFetch(options)
+    try {
+      const replacement = await inspect(directory, b)
+      expect(replacement).toMatchObject({ state: "dispatched", wake: { payload: { reason: "dispatch-outcome-unknown" } } })
+      expect(replacement.wake?.token).not.toBe(before.wake.token)
+      reply.resolve()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(await inspect(directory, b)).toEqual(replacement)
+      expect(prompts).toHaveLength(1)
+    } finally {
+      await reopened.close()
+    }
+  } finally {
+    reply.resolve()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 10_000)
+
+function usageReader() {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const drained = Promise.withResolvers<void>()
+  const messages = [
+    { id: "user", type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "answer", type: "assistant", finish: "stop", cost: 0.01,
+      tokens: { input: 2, output: 1 }, content: [{ type: "text", text: "final" }] },
+  ]
+  const client = makeClient(async url => {
+    const path = new URL(url instanceof Request ? url.url : url).pathname
+    if (path.endsWith("/permission")) return Response.json({ data: [] })
+    if (path.endsWith("/context")) return Response.json({ data: messages })
+    if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
+    throw new Error("Unexpected observation")
+  })
+  const log = client.experimental.session.log
+  client.experimental.session.log = async function* (...args) {
+    try {
+      for await (const item of log(...args)) {
+        if (item.type === "session.step.ended") {
+          entered.resolve()
+          await release.promise
+        }
+        yield item
+      }
+    } finally { drained.resolve() }
+  }
+  return { entered: entered.promise, release: release.resolve, drained: drained.promise, client: () => client }
+}
+
+async function usageScope(directory: string, a: Seed) {
+  const ledger = await openStandaloneConversationStorage(directory, agentSettingsName(a.agent))
+  const rows = () => ledger.transaction(tx => tx.list({ limit: 1000 }))
+  const requests: string[] = []
+  const settings: SettingsHandle = {
+    async fetch(url, init) {
+      const request = new Request(String(url), init)
+      requests.push(request.method + " " + new URL(request.url).pathname)
+      return await handleSettingsAccountingRequest(request, {
+        transaction: run => ledger.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+      }, {}) ?? unexpected()
+    },
+  }
+  await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+  const reservationID = a.wake.payload.reservationID
+  if (!reservationID) throw new Error("Missing reservation")
+  const grant = await settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID: a.key, reservationID, costUSD: 0.1 }),
+  })
+  const { date } = await grant.json() as { date: string }
+  const owner = { conversationID: a.key, reservationID, date }
+  qualificationLedger(await rows(), owner, "held")
+  const actor = await openStandaloneConversationStorage(directory, a.key)
+  try {
+    const store = new ConversationStore(actor.storage)
+    await store.patch({ phase: "running", runStartedAt: Date.now(), budgetReservation: { reservationID, date, dispatched: true } })
+    await store.transitionTurn(a.turnID, { state: "running" })
+    await actor.transaction(tx => standaloneSessionJobs(tx).observe(0, { ...a.wake.payload, reservationDate: date }))
+  } finally { await actor.close() }
+  return { rows, owner, settings, requests, close: () => ledger.close() }
+}
+
+test("a retired usage reader cannot report after sibling failure and replacement settlement", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-usage-"))
+  const retired = usageReader()
+  const live = usageReader()
+  let scope
+  let reopened
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "usage")
+    const b = await seed(directory, "barrier")
+    const c = await seed(directory, "broken")
+    scope = await usageScope(directory, a)
+    const settings = new Map<string, SettingsHandle>([b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    settings.set(agentSettingsName(a.agent), scope.settings)
+    const base = binding(directory, a, unexpected)
+    const reader = (client: typeof retired.client) => ({
+      ...base, session: { ...base.session, observation: { client, verifyWorkspace: async () => true } },
+    })
+    // The third slot cannot fail until the first reader has a priced step in hand.
+    const barrier = binding(directory, b, async () => { await retired.entered; return [b.receipt] })
+    const broken = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await broken.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+    } finally { await broken.close() }
+    const bindings = [reader(retired.client), barrier, binding(directory, c, unexpected)]
+    await expect(openStandaloneFetch({ origin, settings, bindings })).rejects.toThrow("Invalid standalone session job")
+    live.release()
+    reopened = await openStandaloneFetch({ origin, settings, bindings: [reader(live.client)] })
+    await live.drained
+    expect(scope.requests.filter(request => request === "POST /usage")).toHaveLength(1)
+    const before = await scope.rows()
+    qualificationLedger(before, scope.owner, "settled", sessionID)
+    scope.requests.length = 0
+    retired.release()
+    await retired.drained
+    expect(scope.requests).toEqual([])
+    assertNoAccountingWrite(before, await scope.rows())
+  } finally {
+    retired.release()
+    live.release()
+    await reopened?.close()
+    await scope?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15_000)

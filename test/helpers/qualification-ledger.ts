@@ -1,0 +1,175 @@
+import { isDeepStrictEqual } from "node:util"
+import { reservationRetirementKey, type ReleaseUsageInput } from "../../src/settings-reservations"
+import { ConversationUsage } from "../../src/conversation/usage"
+import { ConversationStore, type KeyValueStorage } from "../../src/state"
+import { UnknownUsagePriceError } from "../../src/usage"
+import { agentSettingsName, type SettingsHandle } from "../../src/vault"
+import { conversationKey } from "../../src/tenancy"
+import { localName } from "../../tests/fixtures/fetch-session"
+
+type Phase = "held" | "reported" | "settled"
+const amounts = { costUSD: 0.01, input: 2, output: 1 }
+const message = { sessionID: "ses_fixture", assistantMessageID: "answer" }
+const sourceID = "evt_answer"
+
+function accountingRows(rows: ReadonlyMap<string, unknown>) {
+  return new Map([...rows].filter(([key]) => /^(usage|reservation|operator)[:-]/.test(key)))
+}
+
+// A rejected stale completion must not even refresh a timestamp.
+export function assertNoAccountingWrite(before: ReadonlyMap<string, unknown>, after: ReadonlyMap<string, unknown>) {
+  if (!accountingRows(before).size || before.size >= 1000 || after.size >= 1000 ||
+      !isDeepStrictEqual(accountingRows(before), accountingRows(after))) throw new Error("Unverified or changed Settings inventory")
+}
+
+// Dedicated synthetic scope only. Compare identities before redacting; never
+// print a diff containing keys, request data or arbitrary stored values.
+export function qualificationLedger(
+  rows: ReadonlyMap<string, unknown> | undefined,
+  owner: ReleaseUsageInput,
+  phase: Phase,
+  sessionID = message.sessionID,
+) {
+  if (!rows || rows.size >= 1000) throw new Error("Missing or incomplete Settings inventory")
+  const { conversationID, reservationID, date } = owner
+  const accounting = accountingRows(rows)
+  function check(key: string, expected: object, clock?: string) {
+    const row = accounting.get(key)
+    if (!row || typeof row !== "object") throw new Error(`Missing Settings evidence: ${phase}`)
+    const fields: Record<string, unknown> = { ...row }
+    if (clock) {
+      if (!Number.isSafeInteger(fields[clock]) || Number(fields[clock]) <= 0) throw new Error("Invalid Settings timestamp")
+      delete fields[clock]
+    }
+    if (!isDeepStrictEqual(fields, expected)) throw new Error(`Unexpected Settings evidence: ${phase}`)
+    accounting.delete(key)
+  }
+  if (phase === "settled") {
+    check(reservationRetirementKey(conversationID, reservationID), { ...owner, reason: "released", released: true }, "retiredAt")
+  } else {
+    check(`reservation:${conversationID}`, { ...owner, costUSD: 0.1 })
+  }
+  if (phase !== "held") {
+    check(`usage-source:${JSON.stringify([conversationID, sessionID, sourceID])}`, {
+      ...amounts, date, assistantMessageID: message.assistantMessageID, sourceKind: "native",
+    }, "updatedAt")
+    check(`usage:${date}:${conversationID}`, { ...amounts, sourced: true }, "updatedAt")
+  }
+  if (accounting.size) throw new Error(`Extra Settings evidence: ${phase}`)
+  return { date, phase, heldUSD: phase === "settled" ? 0 : 0.1, costUSD: phase === "held" ? null : amounts.costUSD }
+}
+
+interface Authority {
+  conversationID: string
+  settings: SettingsHandle
+  rows(): Promise<Map<string, unknown>>
+  withStorage(run: (storage: KeyValueStorage) => Promise<void>): Promise<void>
+  restart(): Promise<void>
+}
+
+async function post(actor: Authority, suffix: string, body: object, status = 200) {
+  const response = await actor.settings.fetch("https://settings/usage" + suffix, {
+    method: "POST", body: JSON.stringify(body),
+  })
+  if (response.status !== status) throw new Error(`Unexpected Settings status: ${response.status}`)
+  return response
+}
+
+async function reserve(actor: Authority) {
+  const reservationID = "original-operation"
+  const { conversationID } = actor
+  const response = await post(actor, "/reserve", { conversationID, reservationID, costUSD: 0.1 })
+  const grant = await response.json() as { date: string; reservationID: string; ok: boolean }
+  if (grant.ok !== true || grant.reservationID !== reservationID || !/^\d{4}-\d\d-\d\d$/.test(grant.date)) {
+    throw new Error("Invalid Settings grant")
+  }
+  const owner = { conversationID, reservationID, date: grant.date }
+  qualificationLedger(await actor.rows(), owner, "held")
+  return owner
+}
+
+type ReplayMode = "unknown" | "lost" | "retry"
+
+async function verifyReplay(usage: ConversationUsage, store: ConversationStore, mode: ReplayMode, lost: Error) {
+  try {
+    await usage.refresh(message.sessionID)
+    if (mode !== "retry") throw new Error("Unexpected acknowledgement")
+  } catch (error) {
+    if (mode === "retry") throw error
+    if (mode === "lost" ? error !== lost : !(error instanceof UnknownUsagePriceError)) throw error
+  }
+  await verifyCursor(store, mode)
+}
+
+async function verifyCursor(store: ConversationStore, mode: ReplayMode) {
+  const state = await store.get()
+  if (mode !== "retry") {
+    if (state.usageCursor || !state.usageError) throw new Error("Uncertain usage advanced")
+    return
+  }
+  if (state.usageCursor?.seq !== 3 || state.usageTerminal?.assistantMessageID !== message.assistantMessageID ||
+      state.usageError) throw new Error("Missing terminal acknowledgement")
+}
+
+function replay(actor: Authority, date: string, mode: ReplayMode) {
+  return actor.withStorage(async storage => {
+    const store = new ConversationStore(storage)
+    const { sessionID } = message
+    if (mode !== "retry") await store.patch({ sessionID })
+    const lost = new Error("Dropped usage acknowledgement")
+    const usage = new ConversationUsage({
+      conversationID: actor.conversationID, store,
+      settings: {
+        async fetch(input, init) {
+          const response = await actor.settings.fetch(input, init)
+          if (mode === "lost" && input === "https://settings/usage" && response.ok) throw lost
+          return response
+        },
+      },
+      withClient: run => run({ experimental: { session: {
+        async *log({ after }) {
+          if (after !== 0) throw new Error("Unacknowledged usage skipped")
+          const fence = (seq: number) => ({ aggregateID: sessionID, seq })
+          yield { id: "start", type: "session.execution.started", durable: fence(1), data: { sessionID } }
+          yield {
+            id: sourceID, type: "session.step.ended", durable: fence(2), created: Date.parse(date),
+            data: { ...message, tokens: { input: 2, output: 1 }, cost: mode === "unknown" ? undefined : 0.01 },
+          }
+          yield { id: "end", type: "session.execution.succeeded", durable: fence(3), data: { sessionID } }
+          yield { type: "log.synced", ...fence(3) }
+        },
+      } } }),
+    })
+    await verifyReplay(usage, store, mode, lost)
+  })
+}
+
+// Adapter qualification only. Generation fencing belongs before /usage: the
+// Settings report has no generation. A duplicate is not proof of that fence.
+export async function exerciseAccounting(open: (name: string, key: string) => Promise<Authority>) {
+  const connect = (tenantID: string) => {
+    const agent = { tenantID, agentID: "default" }
+    return open(agentSettingsName(agent), conversationKey(agent, localName))
+  }
+  const first = await connect("oracle-a")
+  const other = await connect("oracle-b")
+  const owner = await reserve(first)
+  const pending = await reserve(other)
+  await replay(other, pending.date, "unknown")
+  await replay(first, owner.date, "lost")
+  await first.restart()
+  qualificationLedger(await first.rows(), owner, "reported")
+  await replay(first, owner.date, "retry")
+  const before = await first.rows()
+  await post(first, "/release", { ...owner, date: "2000-01-01" }, 409)
+  assertNoAccountingWrite(before, await first.rows())
+  qualificationLedger(before, owner, "reported")
+  await post(first, "/release", owner)
+  await post(first, "", { conversationID: owner.conversationID, date: owner.date, sourceID, ...message, ...amounts })
+  await post(first, "/release", owner)
+  await other.restart()
+  return [
+    qualificationLedger(await first.rows(), owner, "settled"),
+    qualificationLedger(await other.rows(), pending, "held"),
+  ]
+}

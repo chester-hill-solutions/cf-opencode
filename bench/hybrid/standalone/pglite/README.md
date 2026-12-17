@@ -459,6 +459,40 @@ calls to reject within one second (one active, zero waiting). Reopen to
 check the new pair, sibling isolation, both backfilled rows and no-op
 replay. Also reject a symlink at the database path and an unknown revision.
 
+### Misplaced cluster regression (#457)
+
+On 4d7a55d, moving a closed, valid `db` under a second private root with
+its own matching parent marker admitted the callback: `PG_VERSION` alone
+did not identify the database. The fixture now stores its marker inside
+Postgres at bootstrap. Reopen checks that marker and the supported revision
+sequence before calling the owner. The test moves the cluster back, checks
+the generation-2 pair, then adds revision 3 and requires refusal on reopen
+as well as during migration. This guards callback admission, not engine
+startup: PGlite opens the directory before the SQL checks.
+
+Replay on Linux with the pinned dependencies:
+
+```sh
+bun --no-env-file --no-install test bench/hybrid/standalone/pglite/commit-pair.test.ts
+```
+
+2026-12-17, macOS arm64, Bun 1.4.4, PGlite 0.6.3: four comparison cases
+passed; Linux race skipped. In temporary copies with Darwin's `/private/tmp`
+normalized and Perl `flock(STDIN,6)` in place of util-linux, the misplaced
+cluster reached the callback before the fix; the revised race passed 29
+assertions including two actual SIGKILLs. The journal suite initially had
+eight child exits before the kill barrier (Darwin path guard); normalizing
+the child path gave 12/12 passes. These are local smoke results only.
+
+Calling only the existing `processLoss` loop with the same temporary child
+path normalization matched the parent oracle in all six cases: no pair
+before commit, exactly pair 1 after acknowledgement and during the next
+transaction, in both startup modes. A later combined comparison, ledger,
+conversation and register run had 22 passes, one Linux skip and a PGlite
+KV failure (errno 51, ENOSPC; 169 MiB free after cleanup). Stopped there.
+This incidental error is not a controlled capacity experiment. After restoring disk headroom the storage owner reran the combined checks:
+23 passed, Linux race skipped. The unmodified owner race still needs Linux CI.
+
 These are fixed synthetic transitions under a cooperative process lock.
 They do not qualify arbitrary path replacement, agent isolation, legacy
 SQLite import, a production admission queue or durability across machine

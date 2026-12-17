@@ -104,9 +104,16 @@ function closeIdle(payload: ConversationJobPayload, state: LifecycleSnapshot): D
   return { action: "claim", run: work => work.idleClose(payload) }
 }
 
+function exactMarkerFields(marker: LegacyAlarmMigration) {
+  if (typeof marker !== "object" || Array.isArray(marker)) return false
+  const keys = Object.keys(marker)
+  return keys.length === 4 && keys.every(key => ["version", "scheduled", "consumed", "dueAt"].includes(key))
+}
+
 function bootstrap(state: LifecycleSnapshot, time: number): Decision {
   const marker = state.migration
-  if (!marker || marker.version !== 1 || marker.scheduled !== true || marker.consumed !== false || marker.dueAt !== time) {
+  if (!marker || !exactMarkerFields(marker) || marker.version !== 1 ||
+    marker.scheduled !== true || marker.consumed !== false || marker.dueAt !== time) {
     return { action: "stale" }
   }
   return {

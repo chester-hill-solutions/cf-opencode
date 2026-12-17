@@ -59,6 +59,14 @@ for (const sealed of [true, false]) {
     expect(prepareLifecycleJob(job, { ...state, receipt: "unresolved" })).toEqual({ action: "reconcile" })
   })
 
+  test("v1 refuses extra or inherited marker fields (sealed=" + sealed + ")", () => {
+    const extra = { ...state.migration, extra: true }
+    const inherited = Object.assign(Object.create({ version: 1 }), { scheduled: true, consumed: false, dueAt: 100, extra: true })
+    for (const migration of [extra, inherited]) {
+      expect(prepareLifecycleJob(job, { ...state, migration })).toEqual({ action: "stale" })
+    }
+  })
+
   test("v1 consumption requires a current due wake and matching marker (sealed=" + sealed + ")", () => {
     expect(prepareLifecycleJob(job, { ...state, now: 99 })).toEqual({ action: "defer", rescheduleAt: 100 })
     for (const change of [

@@ -65,6 +65,7 @@ function bind(binding: Binding, settings: Host["settings"]) {
     async open() {
       const actor = await openFetchHost(binding.session, key, authority)
       return {
+        startup: actor.startup,
         close: actor.close,
         event: actor.event,
         async dispatch(request: Request, suffix: string[]) {
@@ -113,13 +114,33 @@ export async function openStandaloneFetch(host: Host) {
   async function close() {
     const opened = [...actors.values()]
     actors.clear()
-    await Promise.all(opened.map(actor => actor.close()))
+    const results = await Promise.allSettled(opened.map(actor => actor.close(!!failure)))
+    const rejected = results.find(result => result.status === "rejected")
+    if (rejected) throw rejected.reason
   }
-  try {
-    for (const binding of bindings) actors.set(binding.key, await binding.open())
-  } catch (error) {
+  // Join local acquisition, never a sibling's external recovery on failure.
+  // Register each close handle before waiting for startup in either slot.
+  const remaining = bindings.values()
+  const cancelled = Promise.withResolvers<void>()
+  let failure: { error: unknown } | undefined
+  async function start() {
+    while (!failure) {
+      const next = remaining.next()
+      if (next.done) return
+      try {
+        const actor = await next.value.open()
+        actors.set(next.value.key, actor)
+        await Promise.race([actor.startup, cancelled.promise])
+      } catch (error) {
+        failure ??= { error }
+        cancelled.resolve()
+      }
+    }
+  }
+  await Promise.all([start(), start()])
+  if (failure) {
     await close()
-    throw error
+    throw failure.error
   }
   async function dispatch(request: Request, url: URL) {
     const [, api, resource, raw, ...suffix] = url.pathname.split("/")
