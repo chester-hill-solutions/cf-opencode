@@ -1,0 +1,41 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	ocsp_stapling off
+	log {
+		output discard
+	}
+}
+
+https://localhost:8443 {
+	bind 127.0.0.1
+	tls /etc/aboiteau/tls/localhost.crt /etc/aboiteau/tls/localhost.key
+
+	# Reject client address claims before Caddy adds its own proxy headers.
+	@claimed header Forwarded *
+	@chain header X-Forwarded-For *
+	@real header X-Real-IP *
+	@edge header CF-Connecting-IP *
+	@foreign {
+		header Origin *
+		not header Origin https://localhost:8443
+	}
+	route {
+		respond @claimed 403
+		respond @chain 403
+		respond @real 403
+		respond @edge 403
+		respond @foreign 403
+		reverse_proxy 127.0.0.1:8787 {
+			header_up Host 127.0.0.1:8787
+			header_up Origin ^https://localhost:8443$ http://127.0.0.1:8787
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Forwarded
+			header_up -X-Real-IP
+			header_up -CF-Connecting-IP
+		}
+	}
+}

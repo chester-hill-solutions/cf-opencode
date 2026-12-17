@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import matrix from "./matrix.json"
 
 export interface Graph {
   root: string
@@ -12,7 +13,19 @@ export interface Graph {
   assets: Record<string, string>
 }
 
-export const graphs: Graph[] = JSON.parse(readFileSync(join(import.meta.dir, "matrix.json"), "utf8"))
+function pins(values: Record<string, unknown>): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [name, value] of Object.entries(values)) {
+    if (typeof value !== "string") throw new Error("Invalid package matrix pin")
+    result[name] = value
+  }
+  return result
+}
+
+// Embed the reviewed pins when the verifier is compiled for a checkout-free host.
+export const graphs: Graph[] = matrix.map(({ allowed, assets, ...graph }) => ({
+  ...graph, allowed: pins(allowed), assets: pins(assets),
+}))
 const stow = "@chester-hill-solutions/stow-s3"
 
 function input(path: string) {

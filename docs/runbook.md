@@ -4,6 +4,89 @@
 
 Operational notes for the Cloudflare deployment with strict tenant routing.
 
+## Private offline installation rehearsal (#475)
+
+Use a disposable, unprivileged Linux x64 or arm64 glibc host with egress
+blocked. This fixture serves loopback health and exercises private SQLite
+state. It has **no tenants or accounts**. Stop the foreground process before
+installing, checking, switching or rolling back. Keep an approved copy of
+each release outside the install root. Never reuse production state.
+
+### Build and verify
+
+On a matching isolated builder use trusted Bun 1.4.5, `readelf`, `cc`, the
+reviewed source revision and its frozen dependency cache. Start with empty
+output paths under a private directory. No network fetch is required.
+
+```sh
+umask 077
+work=$(mktemp -d)
+first=$work/first
+next=$work/next
+bun install --offline --frozen-lockfile --ignore-scripts
+bun --no-env-file --no-install scripts/standalone-install/build.ts "$first" 0.1.0
+bun --no-env-file --no-install scripts/standalone-install/build.ts "$next" 0.1.1
+bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" offline
+bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" loopback
+```
+
+The two fixture versions use the same source and state format. The first
+rehearsal uses the [socket-denial guard](../scripts/portability/offline-network.c)
+for each install, check and switch, with fresh working, home and cache
+directories. The second additionally starts and stops the executable on
+127.0.0.1:8787; reserve that port in an isolated loopback-only environment.
+Both run sequentially against two empty roots, verify executable digests and
+check the SQLite inode and maintenance cursor after each change.
+
+`manifest.json` covers every payload file. `components.json` records the
+builder Bun digest, SQLite version and bundled package versions/licenses.
+Verify the release source, manifest digest **and payload** against an
+independently authenticated build receipt before running even the installer.
+Self-verification detects corruption, not a substituted publisher. Keep this
+fixture private pending third-party notice review and Linux qualification.
+
+### Operate without a checkout
+
+Transfer both verified trees intact (including executable modes). Set
+`first`, `next` and `root` to absolute paths under a trusted private parent.
+Use a new empty 0700 root. The executable embeds Bun and the package matrix.
+
+```sh
+"$first/bin/aboiteau" install "$root" "$first"
+"$first/bin/aboiteau" install "$root" "$first"   # changed: false
+app=$root/current/bin/aboiteau
+"$app" inspect "$root"
+"$app" check "$root"
+STATE_DIRECTORY="$root/state" "$app"             # foreground; stop with Ctrl-C
+"$next/bin/aboiteau" install "$root" "$next"
+"$app" check "$root"                            # recovered: true
+"$app" rollback "$root"
+"$app" check "$root"                            # previous executable, same state
+```
+
+`inspect` is read-only. On failure check the reported layout, ownership,
+manifest and state version before retrying. Never delete an interrupted
+`.release-lock` automatically. Preserve it and the installation for operator
+review. Keep directories and executables 0700, state files 0600. There are
+no service credentials. A missing database must be investigated, not reset.
+`check` performs in-process health, a local synthetic signup limit (429
+before sending to the discard-only EmailSender), and a maintenance transaction.
+It does not exercise Better Auth. UTC midnight maintenance expires one health
+sample; the persisted cursor coalesces downtime into one catch-up at startup.
+The foreground service rechecks every minute. No jobs or turns are dispatched.
+
+While running, `curl --noproxy '*' http://127.0.0.1:8787/health` returns `ok`.
+Only the exact authority is accepted; no client address claims are trusted.
+Inspect local stdout for generated request IDs and HTTP status only. See the
+[staged systemd and TLS policy](../deploy/standalone/README.md) for the
+separate service layout. Do not install those templates during rehearsal.
+
+Outbound services: none. No account creation, real email, provider calls,
+telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,
+cloudflared or browser handover. The [pin inventory](../scripts/portability/matrix.json)
+records separate probe assets, not installed services. This does not qualify
+#452 restart/charge, #462, #465, #467, #456 authority or #194 handover.
+
 ## Deploy
 
 Before release, record the serving Worker version, paired image digests and
