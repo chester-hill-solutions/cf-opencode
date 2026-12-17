@@ -3,6 +3,7 @@ import { ConversationStore } from "../state"
 import { recoveryContext, type RecoveryHost, type RecoveryRequest } from "./repository-admission"
 import { approvalFor, approvalStore, sameApproval } from "./repository-approval"
 import { callLimit, denied, envelopeUSD, repositoryGrant, type RepositoryHost } from "./repository-broker-authority"
+import { recordedSelection, recordSelection, type RepositorySelection } from "./repository-continuity"
 import { confirmedRepositoryCosts } from "./repository-result-ledger"
 import {
   checkKey, digest, observation, parse, parsePin, pinKey, readWork, resultKey, verifyCheck,
@@ -113,11 +114,12 @@ async function ledger(env: Env, session: Session) {
   return confirmedRepositoryCosts(env, session.actor, session).catch(() => { throw denied() })
 }
 
-function report(work: Work & { pin: Pin }, source: Source, costs: Costs, final: Awaited<ReturnType<typeof evidence>>) {
+function report(work: Work & { pin: Pin }, source: Source, costs: Costs, final: Awaited<ReturnType<typeof evidence>> & { locator?: RepositorySelection }) {
   const { objectiveRevision } = work
   const summary = project(work, costs, source.record.current.revision !== objectiveRevision, final.check)
+  const { locator } = final
   const { tree, workspace, patch } = final.seal.proof
-  return { ...summary, objectiveRevision, status: final.seal.status, tree, workspace, patch }
+  return { ...summary, objectiveRevision, status: final.seal.status, tree, workspace, patch, ...(locator && { recordedSelection: locator }) }
 }
 
 function pending(work: Work & { pin: Pin }, source: Source, costs: Costs, checked: boolean) {
@@ -127,12 +129,29 @@ function pending(work: Work & { pin: Pin }, source: Source, costs: Costs, checke
   return { ...summary, objectiveRevision, status, tree: null, workspace: null, patch: null }
 }
 
-export type RepositoryResult = ReturnType<typeof report> | ReturnType<typeof pending>
+export type RepositoryResult = (ReturnType<typeof report> | ReturnType<typeof pending>) & { recordedSelection?: RepositorySelection }
 
 function verifyStored(work: Work, prior: unknown, seal: Seal) {
   if (!identical(prior, seal)) throw denied()
   if (seal.status === "verified-local" && work.turn.state !== "completed") throw denied()
   if (seal.status === "failed" && work.turn.state !== "failed") throw denied()
+}
+
+async function saveResult(txn: DurableObjectTransaction, work: Work, final: Awaited<ReturnType<typeof evidence>>,
+  input: { prior: unknown; raw: unknown; selection?: RepositorySelection }) {
+  const { prior, raw, selection } = input
+  if (prior !== undefined) {
+    verifyStored(work, prior, final.seal)
+    const locator = await recordedSelection(txn, final.seal)
+    if (selection && !identical(locator, selection)) throw denied()
+    return locator
+  }
+  if (work.status !== "running") throw denied()
+  const { status } = final.seal
+  if (status === "verified-local" || status === "failed") await complete(txn, work, status === "failed")
+  if (raw === undefined) await txn.put(checkKey, final.check)
+  await txn.put(resultKey, final.seal)
+  if (selection) return recordSelection(txn, final.seal, selection)
 }
 
 /** Read authoritative charges outside Work. The sealed broker snapshot
@@ -141,6 +160,7 @@ export async function finalizeRepositoryResult(
   host: RepositoryHost,
   input: RepositoryProof,
   suppliedCheck?: RepositoryCheck,
+  selection?: RepositorySelection,
 ): Promise<RepositoryResult> {
   const proof = parse(observation, input)
   const source = await liveSource(host)
@@ -150,18 +170,11 @@ export async function finalizeRepositoryResult(
   return host.storage.transaction(async txn => {
     const [work, raw, prior] = await Promise.all([pinned(txn, source), txn.get(checkKey), txn.get(resultKey)])
     if (!identical(snapshot.session, work.session)) throw denied()
+    if (selection && raw === undefined && suppliedCheck === undefined) throw denied()
     if (raw === undefined && prior === undefined && suppliedCheck === undefined) return pending(work, source, costs, false)
     const final = await evidence(work, costs, proof, { raw, suppliedCheck, sealed: prior !== undefined })
-    if (prior !== undefined) {
-      verifyStored(work, prior, final.seal)
-    } else {
-      if (work.status !== "running") throw denied()
-      const { status } = final.seal
-      if (status === "verified-local" || status === "failed") await complete(txn, work, status === "failed")
-      if (raw === undefined) await txn.put(checkKey, final.check)
-      await txn.put(resultKey, final.seal)
-    }
-    return report(work, source, costs, final)
+    const locator = await saveResult(txn, work, final, { prior, raw, selection })
+    return report(work, source, costs, { ...final, locator })
   })
 }
 
@@ -181,7 +194,7 @@ async function inspect(host: RecoveryHost, source: Source, storage: Reader) {
   }
   const final = await evidence(work, costs, parse(observation, saved.proof), { raw, sealed: true })
   verifyStored(work, saved, final.seal)
-  return report(work, source, costs, final)
+  return report(work, source, costs, { ...final, locator: await recordedSelection(storage, final.seal) })
 }
 
 /** No live branch token, model, mutable receipt or session object required. */
