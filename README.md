@@ -1,23 +1,36 @@
 # Aboiteau
 
-[Canonical plan](docs/roadmap.md) · [Live work register](TODO.md) · [Contributor rules](AGENTS.md)
+**Give an AI agent a task. Set the rules, track spending and decide which
+changes to keep.**
 
-**Intelligent work you can entrust, verify and own.**
+Aboiteau is an API-first platform for accountable delegation. The
+[web, Slack, CLI and MCP](#surfaces) are
+interfaces to the same work. Each has its own permissions and supported
+actions. Close the client and the conversation, pending questions and
+spending records stay with Aboiteau.
 
-Aboiteau is an operator-owned platform for accountable delegation. It runs
-[OpenCode](https://opencode.ai) in your Cloudflare account. One deployment
-serves one operator: a Workers project, a Slack app, GitHub connections, and the
-tenants and agents that operator defines. Each conversation gets its own
-Durable Object, container and workspace, and outlives the tab that started it.
-Give one agent a goal, set limits and return to the same work after you close the
-tab. You decide whether the evidence supports the result.
+Suppose you ask one agent to [fix a retry bug](#check-the-retry-fix).
+The tests pass when a page request times out. But what if retrying a payment
+charges someone twice? Reopen the same conversation, ask for that test and
+review the revised patch. You choose whether to download it or publish the
+exact commit and tree you reviewed.
 
-Start work from Slack, the browser, the reference CLI or an MCP client. The
-agent gets a workspace, a queue, a daily budget and an approval gate. Nothing
-reaches a remote branch until you review the exact commit and tree and publish
-it. A retry test can pass for a dropped page request — ask whether a payment
-could still be sent twice, inspect the change, request the missing test and
-check the new revision before taking the patch.
+**Where it runs.** The goal is to move your work between hosts without
+losing its history, permissions or spending records. The current deployment
+uses Cloudflare. A [standalone Linux host](docs/roadmap.md#product-work-order)
+that needs no Cloudflare account or services is in development. Installation,
+upgrade and recovery still need end-to-end verification.
+
+**Today**, you can [save a goal](#save-a-goal) with criteria and a spending
+ceiling without starting a run. On eligible deployments, the creator can
+authorize one text response and record a reasoned verdict once usage settles.
+Coding uses a separate Work request.
+
+**What we're building toward:** a reviewer should be able to pick up the
+[original Objective](docs/objectives.md) after the agent is gone, recover
+the exact workspace revision, check each criterion and see what the work
+cost. A passing check is evidence. An authorized reviewer decides whether
+the result meets the goal. [Track the work](docs/roadmap.md#product-work-order).
 
 | I want to… | Start here |
 | --- | --- |
@@ -30,6 +43,10 @@ check the new revision before taking the patch.
 | Use a coding harness over MCP | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
 
 ## What it is
+
+Aboiteau runs [OpenCode](https://opencode.ai) for execution and uses Stow
+for the active workspace. The architecture below describes the current Cloudflare
+host. One operator manages the deployment and its integrations.
 
 - **A conversation is a Durable Object.** Queue, session, approvals, turn
   records, idempotency keys and budget holds live in its SQLite storage. The DO
@@ -292,7 +309,7 @@ orders, reconnects and offline recovery.
 
 ## How work survives a restart
 
-Each conversation has a Cloudflare Durable Object for the queue, session and
+On Cloudflare, each conversation has a Durable Object for the queue, session and
 approval state. A container runs OpenCode against a native Stow workspace.
 After a turn settles, Aboiteau checkpoints files and OpenCode state to R2.
 A cold container can restore the last successful checkpoint. Changes since
@@ -888,7 +905,7 @@ operator API for deployment administration and keep its bearer token out of the 
 
 ## Deploy (Workers Builds, no local Docker)
 
-This repository targets an existing Cloudflare account. To self-host, start
+These instructions cover the Cloudflare deployment. Start
 with a separate staging deployment. The frontend preview alone cannot run
 agents. Install the [local dependencies](#local-development) before the checks.
 
@@ -1000,6 +1017,8 @@ with public internet disabled. Production provisioning, credential migration and
 Git/package egress remain gated in R1-7a/R1-7.
 
 ## Roadmap
+
+[Contributor rules](AGENTS.md) · [Live work register](TODO.md)
 
 The [Aboiteau master plan](docs/roadmap.md) owns product direction, release gates
 and acceptance criteria. Follow its [delivery order](docs/roadmap.md#product-work-order).
