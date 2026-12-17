@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import { memoryServices } from "../src/conversation/memory-port"
+import { memoryServices, renderMemoryContext, scopedMemoryContext } from "../src/conversation/memory-port"
+import { conversationKey } from "../src/tenancy"
+import { conversationSettings } from "../src/vault"
 import {
   MEMORY_ENTRY_CHARS,
   MEMORY_ENTRY_LIMIT,
@@ -175,6 +177,34 @@ describe("memory route", () => {
 })
 
 describe("memory through the Settings DO", () => {
+  it("isolates fresh prompt context and deletion across agents and tenants sharing a Slack user ID", async () => {
+    const owner = (tenantID: string, agentID: string) => {
+      const key = conversationKey({ tenantID, agentID }, "D454:dm")
+      return memoryServices(() => conversationSettings(env, key))
+    }
+    const active = owner("north", "one")
+    const others = [owner("north", "two"), owner("south", "one")]
+    const note = await active.remember("user", "north-one-personal", "U1")
+    if (!note.ok) throw new Error("missing owner note")
+    const selection = { scope: "user", index: 1, expectedId: note.entry.id } as const
+    for (const other of others) {
+      expect(await other.remember("team", "foreign-team")).toMatchObject({ ok: true })
+      expect(await other.remember("user", "foreign-user", "U1")).toMatchObject({ ok: true })
+      expect(await other.forget(selection, "U1")).toMatchObject({ ok: false })
+      const prompt = renderMemoryContext(await scopedMemoryContext(other, "U1"))
+      expect(prompt).toContain("foreign-team")
+      expect(prompt).toContain("foreign-user")
+      expect(prompt).not.toContain("north-one-personal")
+    }
+    const before = renderMemoryContext(await scopedMemoryContext(active, "U1"))
+    expect(before).toContain("north-one-personal")
+    expect(before).not.toContain("foreign-")
+    expect(await active.forget(selection, "U1")).toMatchObject({ ok: true })
+    const fresh = owner("north", "one")
+    expect(renderMemoryContext(await scopedMemoryContext(fresh, "U1"))).not.toContain("<memory ")
+    for (const other of others) expect((await other.context("U1")).user).toMatchObject([{ text: "foreign-user" }])
+  })
+
   it("rejects shifted positions, replays and foreign IDs through the memory port", async () => {
     const settings = env.SETTINGS.getByName("memory-confirmation")
     const memory = memoryServices(() => settings)
