@@ -4,7 +4,7 @@ import { readApprovedRepositoryResult, readApprovedRepositorySource, type Recove
 import { denied } from "./repository-broker-authority"
 import type { RepositoryResult } from "./repository-result"
 import { digest, parse, type Reader } from "./repository-result-proof"
-import type { RepositorySourceSnapshot } from "./repository-source-snapshot"
+import type { RepositorySourceEvidence, RepositorySourceSnapshot } from "./repository-source-snapshot"
 
 export const selectionKey = "repository-selection:v1"
 const selection = z.strictObject({ operationID: z.string(), parentRevision: z.uuidv4(), revisionID: z.uuidv4() })
@@ -36,9 +36,7 @@ type Reconstruction = RepositorySelection & {
   status: "committed" | "unknown" | "conflict"
   check: { checker: string; pass: boolean }
 }
-type Reconstruct = (input: {
-  selection: RepositorySelection; snapshot: RepositorySourceSnapshot; patch: Uint8Array
-}) => Promise<Reconstruction>
+type Reconstruct = (input: Omit<RepositorySourceEvidence, "historical"> & { selection: RepositorySelection }) => Promise<Reconstruction>
 
 function matchesSource(result: RepositoryResult, snapshot: RepositorySourceSnapshot) {
   const fields = ["turnID", "objectiveID", "objectiveRevision", "criteria", "assignment", "base", "tree", "workspace", "patch"] as const
@@ -57,9 +55,9 @@ export async function readRepositoryContinuity(env: Env, request: RecoveryReques
   const result = await readApprovedRepositoryResult(env, request)
   const selection = result.recordedSelection
   if (!selection || result.historical || result.check === "missing") throw denied()
-  const { snapshot, patch, historical } = await readApprovedRepositorySource(env, request)
+  const { snapshot, binding, patch, historical } = await readApprovedRepositorySource(env, request)
   if (historical || !matchesSource(result, snapshot)) throw denied()
-  const observed = await reconstruct({ selection: { ...selection }, snapshot, patch })
+  const observed = await reconstruct({ selection: { ...selection }, snapshot, binding, patch })
   if (!matchesOperation(result, selection, observed)) throw denied()
   // Recheck owner, approval, original seal and settlement after external I/O.
   const current = await readApprovedRepositoryResult(env, request)

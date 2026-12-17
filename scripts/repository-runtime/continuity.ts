@@ -1,13 +1,17 @@
 import { strict as assert } from "node:assert"
-import { lstat, mkdir, readFile } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { openObjectiveStow, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
+import { digest } from "../../integrations/harness/objective-git"
+import { orders } from "../../integrations/harness/objective-spec"
+import { openObjectiveReader, openObjectiveStow, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
 import type { RepositorySourceSnapshot } from "../../src/provider-channel/repository-source-snapshot"
 import type { SourceReviewPlan } from "./check"
 import { verifyStowSource } from "./stow-source"
 
 type Selection = Omit<Outcome, "status">
-export type Recovery = { snapshot: RepositorySourceSnapshot; selection: Selection; patch: string }
+export type Recovery = Pick<SourceReviewPlan, "tenantID" | "agentID"> & {
+  binding: SourceReviewPlan["repository"]; snapshot: RepositorySourceSnapshot; selection: Selection; patch: string
+}
 
 // Only the two paths of the fixed pilot. The checker independently rejects
 // unexpected entries; never follow a symlink into the host when importing.
@@ -81,9 +85,7 @@ async function interruptedEdit(store: Store, operationID: string, parent: string
 
 // The runtime has no Stow grant. Derive the operation from the approved
 // pre-launch turn and the single patch call verified in the durable log.
-export async function openContinuity(run: string, plan: SourceReviewPlan, completed: boolean) {
-  const root = join(run, "stow")
-  await mkdir(root)
+export async function openContinuity(run: string, root: string, plan: SourceReviewPlan, completed: boolean) {
   const store = await openObjectiveStow(root)
   const operationID = plan.turnID + ":patch_contract"
   const parent = await store.seed(await files(join(run, "source"))).catch(async error => {
@@ -107,7 +109,23 @@ export async function openContinuity(run: string, plan: SourceReviewPlan, comple
       return selection
     },
     advance: () => moveHead(store, operationID),
-    async recover({ snapshot, selection, patch }: Recovery) {
+  }
+}
+
+// Reopen from disk without a launch, signer, checkout or edit handle.
+// readWork already requires this fixed pilot goal on the approved revision.
+export async function openRecovery(root: string) {
+  const store = await openObjectiveReader(root)
+  return {
+    close: store.close,
+    async recover({ tenantID, agentID, binding, snapshot, selection, patch }: Recovery) {
+      const plan = {
+        tenantID, agentID, repository: binding, goal: digest(orders.contract.goal),
+        runID: snapshot.objectiveID, branch: snapshot.branch, assignment: snapshot.assignment,
+        criteria: snapshot.criteria, objectiveRevision: snapshot.objectiveRevision,
+        turnID: snapshot.turnID, approvalSHA256: snapshot.approvalSHA256,
+      }
+      const operationID = snapshot.turnID + ":patch_contract"
       const before = await store.writes()
       const head = await store.head()
       const outcome = await store.lookup(operationID)
@@ -118,7 +136,7 @@ export async function openContinuity(run: string, plan: SourceReviewPlan, comple
       assert.equal(selected.revisionID, selection.revisionID)
       assert.equal(selected.parentRevision, base.revisionID)
       const check = await verifyStowSource({
-        plan, completed, patch: Uint8Array.from(Buffer.from(patch, "base64")),
+        plan, patch: Uint8Array.from(Buffer.from(patch, "base64")),
       }, snapshot, base, selected)
       assert.equal(await store.head(), head)
       return { ...outcome, head, check, recoveryWrites: await store.writes() - before }

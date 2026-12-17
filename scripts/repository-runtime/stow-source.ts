@@ -8,14 +8,14 @@ import { describeRepositorySource, type RepositorySourceSnapshot } from "../../s
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import { buildWorkspaceRevisionSnapshot } from "../../src/workspace-revision-snapshot"
 import { captureWorkspaceSource } from "../../workspace-source-checkpoint"
-import { capture, independentChecker, type SourceReviewPlan } from "./check"
+import { capture, freezeChecker, inspectPatch, type SourceReviewPlan } from "./check"
 
 type File = { path: string; mode: number; data: Uint8Array }
 type Revision = { revisionID: string; parentRevision: string | null; files: File[] }
 
 // The operation witness pins the IDs. Compare trees, not synthetic Stow
 // commit IDs: Git source checkpoints use a different commit envelope.
-type Review = { plan: SourceReviewPlan; patch: Uint8Array<ArrayBuffer>; completed: boolean }
+type Review = { plan: SourceReviewPlan; patch: Uint8Array<ArrayBuffer> }
 export async function verifyStowSource(
   input: WorkspaceRepositoryReceipt | Review, snapshot: RepositorySourceSnapshot, parent: Revision, selected: Revision,
 ) {
@@ -64,9 +64,8 @@ export async function verifyStowSource(
     if (review) {
       // A fresh checker compares the decrypted patch with the reconstruction.
       // Its local observation never replaces the originally pinned signature.
-      const checker = await independentChecker()
-      const result = await checker.inspect({
-        scratch, plan: review.plan, completed: review.completed, captured: patch,
+      const result = await inspectPatch({
+        scratch, plan: review.plan, checker: await freezeChecker(), captured: patch,
         initial: await capture(workspace, binding.workingBranch),
         evidence: { snapshot, patch: review.patch, historical: false },
       })

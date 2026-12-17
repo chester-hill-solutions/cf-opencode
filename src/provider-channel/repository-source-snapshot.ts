@@ -44,4 +44,9 @@ export async function describeRepositorySource(
 
 export type RepositorySourceSnapshot = Awaited<ReturnType<typeof describeRepositorySource>>
 export type RetainedSource = { snapshot: RepositorySourceSnapshot; blob: StoredSourceCheckpoint }
-export type RepositorySourceEvidence = { snapshot: RepositorySourceSnapshot; patch: Uint8Array<ArrayBuffer>; historical: boolean }
+export type RepositorySourceEvidence = {
+  snapshot: RepositorySourceSnapshot
+  binding: WorkspaceRepositoryReceipt
+  patch: Uint8Array<ArrayBuffer>
+  historical: boolean
+}

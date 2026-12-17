@@ -175,8 +175,8 @@ also withholds intermediate ancestry after HEAD moves: the answer stays
 unknown until the chain is available, and neither read repairs the intent.
 The lost-provider-response case retains the terminal edit receipt.
 
-This is a transaction rollback followed by service restart, not loss of
-the entire host: the trusted adapter still holds the original review plan.
+This is a transaction rollback followed by service restart. The trusted
+adapter retains the review plan until the original result is sealed.
 Separately, roll back the first Work result transaction and lose the
 caller's reply after commit.
 Before any finalizer retry, evict Conversation and Settings, advance Stow
@@ -185,10 +185,16 @@ The [host](continuity.ts) also stages a readable losing edit. Reject it,
 a different committed operation and a substituted parent or revision.
 Withholding intermediate ancestry must give `unknown` with either a pending
 intent or a terminal receipt. Count Stow PUTs separately from the intentional
-competing writes.
+competing writes. Then close the writer, discard its launch plan and delete
+the entire OpenCode run directory, including the checkout. Reopen only the
+existing Stow data and intent ledger. Missing state must not provision a
+replacement. The private source RPC supplies the credential-free binding
+checked against the original pin. The reader derives the operation from
+the verified turn and rebuilds the fixed pilot review from the authorized
+tenant and agent, retained snapshot and binding. It needs no new prompt.
 The owner lookup must revalidate the claimed approval and retained patch,
 select the committed ledger result and reconstruct the selected tree
-without writing to Stow or reissuing authority. A fresh independent checker
+without writing to Stow or reissuing authority. An unsigned inspection
 compares the retained patch against a clean reconstruction from the selected
 Stow files and modes. Its observation must agree with the original pinned
 check; it cannot replace the signature or grant acceptance. The later HEAD is not the
@@ -201,7 +207,7 @@ contains the original result and selection, never the decrypted patch.
 The pinned signature covers Git evidence, not Stow IDs. The trusted adapter
 and signer are still local; the loopback supplies the adapter, not a caller
 credential. No deployed host wiring, public coding route, acceptance,
-distributed atomicity or power-loss recovery is established.
+distributed atomicity or whole-host power-loss recovery is established.
 
 The [checker](check.ts) covers one fixed request to change contract.json to
 mills, with one criterion that a dollar equals 1000 mills. It pins that text
