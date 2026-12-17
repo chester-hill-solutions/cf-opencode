@@ -36,7 +36,9 @@ const nativeProgram = `${workspaceProgram.trim().replace(/return JSON.stringify\
   const resultFile = JSON.parse(await tools.workspace_read_file({revisionID:native.publishedRevision,path:"native-result.txt"}));
   return JSON.stringify({base:head.revisionID,revisionID:edit.revisionID,text:verified.text,receipt,native,resultFile});
 `
-const program = eventState ? "return await tools.approved_read({})"
+const receipt = process.env.PORTABLE_RECEIPT
+const program = receipt ? `return await tools.workspace_edit_result({candidateRevision:${JSON.stringify(receipt)}})`
+  : eventState ? "return await tools.approved_read({})"
   : process.env.PORTABLE_NATIVE_WRITER === "1" ? nativeProgram : workspaceProgram
 
 function textParts(text: string) {
