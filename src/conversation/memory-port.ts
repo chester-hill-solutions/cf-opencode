@@ -1,4 +1,4 @@
-import { renderMemory, type MemoryEntry, type MemoryScope } from "../memory"
+import { renderMemory, type MemoryEntry, type MemoryScope, type MemorySelection } from "../memory"
 import { SOUL } from "../soul"
 import type { SlackEventRequest } from "./requests"
 
@@ -20,7 +20,7 @@ export type MemoryWrite =
 export interface MemoryServices {
   context(user?: string): Promise<MemoryContext>
   remember(scope: MemoryScope, text: string, user?: string): Promise<MemoryWrite>
-  forget(scope: MemoryScope, index: number, user?: string): Promise<MemoryWrite>
+  forget(selection: MemorySelection, user?: string): Promise<MemoryWrite>
 }
 
 /** An author in a channel is not a private audience. Check the reply destination too. */
@@ -52,8 +52,8 @@ export function memoryServices(settings: () => Stub): MemoryServices {
     remember(scope, text, user) {
       return write(settings, { action: "remember", scope, text, ...(user ? { user, by: user } : {}) })
     },
-    forget(scope, index, user) {
-      return write(settings, { action: "forget", scope, index, ...(user ? { user } : {}) })
+    forget({ scope, index, expectedId }, user) {
+      return write(settings, { action: "forget", scope, index, expectedId, ...(user ? { user } : {}) })
     },
   }
 }

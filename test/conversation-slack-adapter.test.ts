@@ -194,11 +194,11 @@ describe("ConversationSlackAdapter delivery controls", () => {
     const remember = vi.fn(async () => ({ ok: true, entry }))
     const forget = vi.fn(async () => ({ ok: true, entry }))
     const f = fixture({ memory: { context, remember, forget } })
-    for (const text of ["!memory", "!remember personal-marker", "!forget 1"]) {
+    for (const text of ["!memory", "!remember personal-marker", "!forget 1", "!forget 1 confirm u1"]) {
       const input = event(text, text)
       await f.adapter.onEvent({ ...input, event: { ...input.event, user: "U1", channel_type } })
     }
-    expect(f.replies).toHaveLength(3)
+    expect(f.replies).toHaveLength(4)
     expect(f.replies[0]).toContain("team-marker")
     expect(f.replies.join(" ")).not.toContain("personal-marker")
     expect(context).toHaveBeenCalledWith(undefined)
@@ -218,10 +218,10 @@ describe("ConversationSlackAdapter delivery controls", () => {
       type: "message", channel: "D1", channel_type: "im", user: "U1", ts: "2.0", thread_ts: "1.0",
     }
     delete message[missing]
-    for (const [i, text] of ["!memory", "!remember personal-marker", "!forget 1", "hello"].entries()) {
+    for (const [i, text] of ["!memory", "!remember personal-marker", "!forget 1", "!forget 1 confirm u1", "hello"].entries()) {
       await f.adapter.onEvent({ eventID: "event-" + i, event: { ...message, text } })
     }
-    expect(f.replies).toHaveLength(3)
+    expect(f.replies).toHaveLength(4)
     expect(f.replies[0]).toContain("team-marker")
     expect(f.replies.join(" ")).not.toContain("personal-marker")
     expect(remember).not.toHaveBeenCalled()
@@ -233,7 +233,7 @@ describe("ConversationSlackAdapter delivery controls", () => {
   })
 
   test("binds personal commands to the sender and matching DM destination", async () => {
-    const entry = { id: "u1", text: "personal-marker", at: 1 }
+    const entry = { id: crypto.randomUUID(), text: "personal-marker", at: 1 }
     const context = vi.fn(async () => ({ team: [], user: [entry] }))
     const remember = vi.fn(async () => ({ ok: true, entry }))
     const forget = vi.fn(async () => ({ ok: true, entry }))
@@ -244,10 +244,17 @@ describe("ConversationSlackAdapter delivery controls", () => {
     for (const text of ["!remember personal-marker", "!memory", "!forget 1"]) {
       await f.adapter.handleControl(text, input, { channel: "D1" })
     }
+    expect(forget).not.toHaveBeenCalled()
+    const command = f.replies.at(-1)?.match(/`(!forget [^`]+)`/)?.[1]
+    expect(command).toBe(`!forget 1 confirm ${entry.id}`)
     expect(context).toHaveBeenLastCalledWith("U1")
+    context.mockClear()
+    await f.adapter.handleControl(command ?? "", input, { channel: "D1" })
+    expect(context).not.toHaveBeenCalled()
     expect(remember).toHaveBeenCalledWith("user", entry.text, "U1")
-    expect(forget).toHaveBeenCalledWith("user", 1, "U1")
-    expect(f.replies.slice(1).filter(text => text.includes(entry.text))).toHaveLength(3)
+    expect(forget).toHaveBeenCalledTimes(1)
+    expect(forget).toHaveBeenCalledWith({ scope: "user", index: 1, expectedId: entry.id }, "U1")
+    expect(f.replies.slice(1).filter(text => text.includes(entry.text))).toHaveLength(4)
   })
 
   test("puts soul, then team, then user memory ahead of the DM as quoted data", async () => {

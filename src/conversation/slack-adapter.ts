@@ -142,7 +142,7 @@ export class ConversationSlackAdapter {
         personal: Boolean(personalUser),
         context: () => scopedMemoryContext(memory, personalUser),
         remember: (scope, text) => memory.remember(scope, text, input.event.user),
-        forget: (scope, index) => memory.forget(scope, index, input.event.user),
+        forget: selection => memory.forget(selection, personalUser),
       } } : {}),
     })
   }

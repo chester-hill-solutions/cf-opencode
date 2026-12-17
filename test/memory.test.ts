@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { memoryServices } from "../src/conversation/memory-port"
 import {
   MEMORY_ENTRY_CHARS,
   MEMORY_ENTRY_LIMIT,
@@ -39,7 +40,7 @@ describe("memory entries", () => {
     const unavailable: MemoryStorage = { ...s, async get() { throw failure } }
 
     await expect(add(unavailable, "another note")).rejects.toBe(failure)
-    await expect(forgetMemory(unavailable, { scope: "team", index: 1 })).rejects.toBe(failure)
+    await expect(forgetMemory(unavailable, { scope: "team", index: 1, expectedId: team.id })).rejects.toBe(failure)
     expect(s.map.get(MEMORY_KEY)).toBe(before)
     expect(await readMemory(s)).toEqual({ team: [team], users: { U1: [personal] } })
   })
@@ -87,15 +88,16 @@ describe("memory entries", () => {
     await expect(add(s, "-----BEGIN OPENSSH PRIVATE KEY-----")).rejects.toThrow(/credential/i)
   })
 
-  it("forgets by the 1-based position shown to the user", async () => {
+  it("forgets only the confirmed note at the displayed position", async () => {
     const s = storage()
-    await add(s, "first")
+    const first = await add(s, "first")
     await add(s, "second")
-    const removed = await forgetMemory(s, { scope: "user", user: "U1", index: 1 })
+    const selection = { scope: "user", user: "U1", index: 1, expectedId: first.id } as const
+    const removed = await forgetMemory(s, selection)
     expect(removed?.text).toBe("first")
     const store = await readMemory(s)
     expect(store.users.U1?.map((entry) => entry.text)).toEqual(["second"])
-    expect(await forgetMemory(s, { scope: "user", user: "U1", index: 9 })).toBeUndefined()
+    expect(await forgetMemory(s, selection)).toBeUndefined()
   })
 
   it("requires a user id for personal notes", async () => {
@@ -147,8 +149,22 @@ describe("memory route", () => {
   })
 
   it("returns 404 for a forget that matches nothing", async () => {
-    const response = await memoryRoute(storage(), post({ action: "forget", scope: "team", index: 3 }))
+    const response = await memoryRoute(storage(), post({ action: "forget", scope: "team", index: 3, expectedId: "gone" }))
     expect(response.status).toBe(404)
+  })
+
+  it("refuses legacy positional requests and unknown actions without changing storage", async () => {
+    const s = storage()
+    const note = await add(s, "one", { scope: "team" })
+    const before = s.map.get(MEMORY_KEY)
+    const target = { action: "forget", scope: "team", index: 1 }
+    for (const body of [target, { ...target, expectedId: "" }, { ...target, expectedId: 1 }]) {
+      const response = await memoryRoute(s, post(body))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining("!memory") })
+    }
+    expect((await memoryRoute(s, post({ ...target, action: "other", expectedId: note.id }))).status).toBe(400)
+    expect(s.map.get(MEMORY_KEY)).toBe(before)
   })
 
   it("keeps the stored shape under one key", async () => {
@@ -159,6 +175,31 @@ describe("memory route", () => {
 })
 
 describe("memory through the Settings DO", () => {
+  it("rejects shifted positions, replays and foreign IDs through the memory port", async () => {
+    const settings = env.SETTINGS.getByName("memory-confirmation")
+    const memory = memoryServices(() => settings)
+    for (const text of ["A", "B", "C"]) await memory.remember("team", text)
+    await memory.remember("user", "private", "U1")
+    await memory.remember("user", "other", "U2")
+    const { team, user } = await memory.context("U1")
+    const [a, b, c] = team
+    const [personal] = user
+    if (!a || !b || !c || !personal) throw new Error("missing fixture notes")
+    const first = { scope: "team", index: 1, expectedId: a.id } as const
+    const stale = { scope: "team", index: 2, expectedId: b.id } as const
+    const refused = { ok: false, error: expect.stringContaining("!memory") }
+    expect(await memory.forget(first)).toEqual({ ok: true, entry: a })
+    expect(await memory.forget(stale)).toEqual(refused)
+    expect(await memory.forget(first)).toEqual(refused)
+    expect(await memory.forget({ ...first, expectedId: personal.id })).toEqual(refused)
+    const own = { scope: "user", index: 1, expectedId: personal.id } as const
+    expect(await memory.forget(own, "U2")).toEqual(refused)
+    expect(await memory.context("U1")).toEqual({ team: [b, c], user: [personal] })
+    expect((await memory.context("U2")).user).toMatchObject([{ text: "other" }])
+    expect(await memory.forget(own, "U1")).toEqual({ ok: true, entry: personal })
+    expect(await memory.context("U1")).toEqual({ team: [b, c], user: [] })
+  })
+
   it("retains both scopes across concurrent requests", async () => {
     const settings = env.SETTINGS.getByName("memory-parallel-requests")
     const url = "https://settings/memory?user=U1"
@@ -175,10 +216,10 @@ describe("memory through the Settings DO", () => {
   it("preserves overlapping mutations within one Settings event", async () => {
     const settings = env.SETTINGS.getByName("memory-parallel-mutations")
     await runInDurableObject(settings, async (_, { storage }) => {
-      await add(storage, "old", { scope: "team" })
+      const old = await add(storage, "old", { scope: "team" })
       const [entry, removed] = await Promise.all([
         add(storage, "personal"),
-        forgetMemory(storage, { scope: "team", index: 1 }),
+        forgetMemory(storage, { scope: "team", index: 1, expectedId: old.id }),
       ])
       expect(removed?.text).toBe("old")
       expect(await readMemory(storage)).toEqual({ team: [], users: { U1: [entry] } })
