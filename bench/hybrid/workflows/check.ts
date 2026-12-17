@@ -1,3 +1,4 @@
+import { evidenceMatrix } from "./matrix"
 import ts from "typescript"
 import { conversationCapability } from "../../../src/api-key-scope"
 import { API_KEY_CAPABILITIES } from "../../../src/api-keys"
@@ -283,9 +284,16 @@ export function qualify(report: ReturnType<typeof inventory>) {
     ". First gap: " + first + ". Use --json for owners, evidence and blockers.")
 }
 
-function main(args: string[]) {
-  if (args.some(arg => !["--json", "--qualify"].includes(arg))) throw new Error("Use --json or --qualify")
+async function main(args: string[]) {
+  if (args.some(arg => !["--json", "--qualify", "--matrix"].includes(arg))) throw new Error("Use --json, --matrix or --qualify")
   const report = inventory()
+  if (args.includes("--matrix")) {
+    const matrix = await evidenceMatrix(report)
+    console.log(JSON.stringify(matrix, null, 2))
+    if (matrix.sourceReviewRequired) throw new Error("Review failed, missing or altered local evidence")
+    if (args.includes("--qualify")) throw new Error("Blocked #468: " + matrix.matched.reason)
+    return
+  }
   console.log(args.includes("--json") ? JSON.stringify(report, null, 2) :
     report.registrations.length + " source entries, " + report.workflows.length + " workflows, " + report.evidence.length +
     " check references. No tests executed. Current and standalone profiles blocked. Use --json for details.")
@@ -294,7 +302,7 @@ function main(args: string[]) {
 
 if (import.meta.main) {
   try {
-    main(Bun.argv.slice(2))
+    await main(Bun.argv.slice(2))
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Workflow check failed")
     process.exitCode = 1

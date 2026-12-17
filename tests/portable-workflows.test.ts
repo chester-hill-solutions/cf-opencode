@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { evidenceMatrix } from "../bench/hybrid/workflows/matrix"
 import { flows, proofs } from "../bench/hybrid/workflows/catalog"
 import { inventory, qualify } from "../bench/hybrid/workflows/check"
 import { read, type Read } from "../bench/hybrid/workflows/discover"
@@ -318,4 +319,84 @@ test("refusals cannot supply positive host evidence", () => {
 test("a refused preference write alone cannot witness an authorized update", () => {
   const assertion = "expect(written.status).toBe(200)"
   expect(() => inventory(flows, change(proofs.preferences.file, assertion, ""))).toThrow("Stale proof preferences")
+})
+
+test("local observations never fill matched Linux strata or imply zero cost", async () => {
+  const report = inventory()
+  const matrix = await evidenceMatrix(report)
+  expect(matrix.sourceReviewRequired).toBe(false)
+  expect(matrix.protocol).toMatchObject({ status: "not-measured", executionEligible: false })
+  expect(matrix.inventory.workflows.map(row => row.id)).toEqual(report.workflows.map(row => row.id))
+  for (const row of matrix.inventory.workflows) {
+    expect(row.current.blockers).toContain(477)
+    expect(row.standalone.blockers).toContain(456)
+  }
+  const { local, matched } = matrix
+  expect(local.light.findings[0]?.status).toBe("pass")
+  expect(local.mixed.findings.map(row => [row.criterion, row.status])).toEqual([
+    ["mixed.starts", "pass"], ["mixed.ack", "pass"], ["mixed.readback", "pass"],
+    ["mixed.spend", "blocked"], ["mixed.eviction", "blocked"],
+  ])
+  expect(local.native.findings.map(row => row.status)).toEqual(["fail", "pass"])
+  expect(matched).toMatchObject({ hybrid: "blocked", allNative: "blocked", independentNativeQualification: "not-assessed" })
+  expect(matched.metrics.find(row => row.name === "cost")).toMatchObject({ status: "blocked", value: null })
+  expect(matched.metrics.find(row => row.name === "restoreMsAndOutcome")?.value).toBeNull()
+  expect([...matched.metrics, ...matched.gates, ...matched.decisions].every(row => row.status === "blocked")).toBe(true)
+  expect(matched.schedule.every(row => row.matchedRows === 0 && row.failures === null && row.status === "blocked")).toBe(true)
+  for (const arm of ["all-native", "hybrid"]) {
+    const slots = matched.schedule.filter(row => row.arm === arm)
+    expect(slots.filter(row => row.minimum === 3 && !row.stratum.includes("fault"))).toHaveLength(6)
+    expect(slots.filter(row => row.minimum === 3 && row.stratum.includes("fault"))).toHaveLength(4)
+    for (const stratum of ["fresh", "warm.60s", "warm.300s", "restoredCold", "emptyCache", "idleStorage.300s"]) {
+      expect(slots.find(row => row.stratum === stratum)?.minimum).toBe(30)
+    }
+  }
+  expect(JSON.stringify(matrix)).not.toContain("/private/")
+})
+
+test("missing, altered or substituted mixed evidence cannot taint the independent native result", async () => {
+  const report = inventory()
+  const { local } = await evidenceMatrix(report)
+  const path = local.mixed.path
+  const missing = await evidenceMatrix(report, file => {
+    if (file === path) throw new Error("not available")
+    return read(file)
+  })
+  expect(missing.local.mixed.integrity).toBe("blocked")
+  expect(missing.sourceReviewRequired).toBe(true)
+  expect(missing.local.native).toEqual(local.native)
+  const raw = read(path)
+  for (const replace of [
+    change(path, '"sameCompletedReceipt": true', '"sameCompletedReceipt": false'),
+    change(path, '"newVMStarts": 0', '"newVMStarts": 1'),
+    change(path, '"unsupported-active-reference-blocker"', '"passed"'),
+    change(path, '"accelerator": "hvf"', '"accelerator": "kvm"'),
+    change(path, raw, read("docs/evidence/hybrid-compute-488.json")),
+  ]) {
+    const changed = await evidenceMatrix(report, replace)
+    expect(changed.sourceReviewRequired).toBe(true)
+    expect(changed.local.mixed).toMatchObject({ integrity: "fail", findings: [] })
+    expect(changed.local.native).toEqual(local.native)
+    expect(changed.matched.status).toBe("blocked")
+  }
+})
+
+test("the comparison refuses a weakened acceptance protocol or erased historical failure", async () => {
+  const report = inventory()
+  const path = report.benchmark.protocol
+  for (const token of ["300 uninterrupted idle seconds", "24 attempts", "Unknown category stays null", "executionEligible"]) {
+    await expect(evidenceMatrix(report, change(path, token, "omitted"))).rejects.toThrow("Review changed #468")
+  }
+  const { local } = await evidenceMatrix(report)
+  const altered = await evidenceMatrix(report, change(local.native.path, '"outcome": "failed"', '"outcome": "passed"'))
+  expect(altered.local.native.integrity).toBe("fail")
+  expect(altered.sourceReviewRequired).toBe(true)
+  expect(altered.local.mixed).toEqual(local.mixed)
+})
+
+test("matrix qualification keeps the blocked report and returns nonzero", () => {
+  const run = Bun.spawnSync([process.execPath, "bench/hybrid/workflows/check.ts", "--matrix", "--qualify"])
+  expect(run.exitCode).toBe(1)
+  expect(JSON.parse(run.stdout.toString()).matched.status).toBe("blocked")
+  expect(run.stderr.toString()).toContain("Blocked #468")
 })
