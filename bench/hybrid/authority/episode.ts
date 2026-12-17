@@ -39,12 +39,13 @@ export async function fixture() {
   }
   const trusted: Trusted = {
     facts, pin, director: "director", authorizer: "owner", approver: "approver", reviewer: "reviewer",
+    events: { instruction: "initial", approval: "approve", steer: "later", review: "review", rationaleRef: "decision-a", verdict: "accept" },
     output: fixtureDigest("output"), check: fixtureDigest("check"), steer: "editor",
   }
   const rows: Episode = [{
     pin, instruction: { event: "initial", principal: trusted.director },
     grant: {
-      authority: trusted.authorizer, policy: facts.policyRevision, decision: evaluation.fingerprint,
+      authority: trusted.authorizer, policy: facts.policyRevision, outcome: "allow", decision: evaluation.fingerprint,
       parent: "parent", child: "child", audience: facts.intent.audience, scope: "dispatch", depth: 1,
       expiresAt: facts.grant.expiresAt, resource: facts.parent.expectedBaseCommit,
     },

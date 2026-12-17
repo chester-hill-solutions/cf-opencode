@@ -5,6 +5,8 @@ import { fixture } from "../bench/hybrid/authority/episode"
 type Edit = (item: Episode[0], current: Trusted) => void
 const denials: [string, Edit][] = [
   ["forged director", item => { item.instruction.principal = "other" }],
+  ["substituted direction", item => { item.instruction.event = "different" }],
+  ["substituted approval", item => { item.approval.event = "different" }],
   ["model claims approval", item => { item.approval.principal = item.actor }],
   ["actor swap", item => { item.actor = "other" }],
   ["forged authorizer", item => { item.grant.authority = "other" }],
@@ -63,6 +65,14 @@ test("same original intent only dispatches once, uncertain effects stay unresolv
   const pending = request(prior)
   pending.result.effect = "unknown"
   expect(await evaluate({ status: "retained", prior: pending })).toBe("reconcile")
+  const unpriced = structuredClone(prior)
+  unpriced.result.usage = "unknown"
+  unpriced.result.review = null
+  expect(await evaluate({ status: "retained", prior: unpriced })).toBe("reconcile")
+  const forged = structuredClone(prior)
+  forged.result.review = null
+  forged.result.output = "a".repeat(64)
+  await expect(evaluate({ status: "retained", prior: forged })).rejects.toThrow("Unverified result")
   const delayed = structuredClone(prior)
   delayed.result.callback.generation = "stale"
   await expect(evaluate({ status: "retained", prior: delayed })).rejects.toThrow("Conflicting retry")
@@ -71,6 +81,10 @@ test("same original intent only dispatches once, uncertain effects stay unresolv
 })
 
 const invalid: [string, (rows: Episode) => void][] = [
+  ["foreign unrelated attempt", ([, , other]) => { other.tenant = "other" }],
+  ["alias of original attempt", ([item, , other]) => { other.attempt = item.pin.attempt }],
+  ["substituted steer", ([, later]) => { later.event = "other" }],
+  ["substituted rationale", ([item]) => { if (item.result.review) item.result.review.rationaleRef = "other" }],
   ["approval reused for steering", ([item, later]) => { later.event = item.approval.event }],
   ["review reused for steering", ([item, later]) => { if (item.result.review) later.event = item.result.review.event }],
   ["stale callback", ([item]) => { item.result.callback.generation = "late" }],
@@ -125,10 +139,23 @@ test("a refusal identifies the reviewer but establishes no acceptance", async ()
   const { rows, history, access } = await fixture()
   if (!rows[0].result.review) throw new Error("Missing review")
   rows[0].result.review.verdict = "refuse"
+  history.trusted.events.verdict = "refuse"
   history.anchor = checkpoint(rows)
   expect(await inspect(rows, history, access, "inspect")).toMatchObject({
     historicalVerdict: "refuse", attribution: { reviewer: "fixture-reviewer", acceptor: "unknown" },
   })
+  rows[0].result.review.verdict = "accept"
+  history.anchor = checkpoint(rows)
+  await expect(inspect(rows, history, access, "inspect")).rejects.toThrow("Reviewer mismatch")
+})
+
+test("a malformed retention label or private payload cannot reach the export", async () => {
+  const { rows, history, access } = await fixture()
+  const permission = { ...access, export: true }
+  const malformed = Object.assign({}, permission, { content: "private-marker" })
+  await expect(inspect(rows, history, malformed, "export")).rejects.toThrow(/^Access denied$/)
+  Object.assign(rows[0].instruction, { prompt: "private-marker" })
+  await expect(inspect(rows, history, permission, "export")).rejects.toThrow(/^Invalid episode$/)
 })
 
 test("an unresolved attempt has no implicit reviewer or settlement", async () => {

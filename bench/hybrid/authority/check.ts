@@ -7,9 +7,15 @@ export async function report() {
   const issues = [502, 134, 482, 483, 467, 476].map(id => "https://github.com/chester-hill-solutions/cf-opencode/issues/" + id)
   return {
     currentHost: {
-      qualified: false, evidence: "Run the Worker experiment separately",
+      qualified: false, evidence: "Separate episodes; this CLI runs neither Worker nor private host",
       command: "bun run test:workers test/portable-authority.test.ts test/slack-reviewed-draft-episode.test.ts",
-      unresolved: ["director", "authorizer", "executor", "acceptor", "grant revision", "observed effect", "usage"],
+      coding: {
+        command: "bun --no-env-file scripts/smoke-repository-runtime.ts",
+        records: ["source snapshot metadata", "checker pin", "signed check", "result seal"],
+        readerLimit: "historical signed patch observation only", currentByteAvailability: "unknown",
+        limits: "Synthetic owner and provider; no authenticated four-role history, steer join or publication",
+      },
+      unresolved: ["director", "authorizer", "executor", "acceptor", "grant revision", "observed effect and usage on the steered turn"],
     },
     reference, issues,
   }
