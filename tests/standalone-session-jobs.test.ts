@@ -460,6 +460,7 @@ test("failed opens and startup sweeps release the key, and retired hosts cannot 
   try {
     expect(await runFixture(directory, "cleanup")).toEqual({
       missing: true, failed: true, conflict: true, shared: true, retired: 503, idle: "idle",
+      failedLive: false, suspendedLive: true, closingLive: false,
     })
   } finally {
     await rm(directory, { recursive: true, force: true })

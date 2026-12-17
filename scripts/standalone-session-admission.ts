@@ -90,6 +90,8 @@ export interface StandaloneToolOwner {
 }
 
 export interface StandaloneSessionAdmission {
+  /** Synchronous lifetime check for this activation, including automatic startup retirement. */
+  isLive(): boolean
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
@@ -639,6 +641,7 @@ async function createSessionHost(
     if (!observer || shutdown.signal.aborted || waking) return Promise.resolve(false)
     waking = runWakes(scan).catch(error => {
       if (closed) return false
+      if (scan === "startup") closed = true
       throw error
     }).finally(() => { waking = undefined })
     return waking
@@ -662,6 +665,7 @@ async function createSessionHost(
     finally { clearTimeout(timer) }
   }
   return {
+    isLive: () => !closed,
     async message(input) {
       if (closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
