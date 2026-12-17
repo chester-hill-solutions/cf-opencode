@@ -53,3 +53,45 @@ New files, unsupported dispatch syntax, provider-managed Better Auth internals, 
 ## Comparison boundary
 
 [Hybrid acceptance](../acceptance.json) remains `not-measured`, `executionEligible: false`. The state-only path needs no inference or new native executor. Scoped edits can contribute to light or mixed episodes; a check can occur in mixed or native work. The hybrid protocol requires zero task starts for light and one each for mixed and native, matched against all-native on equivalent inputs. The #479 compatibility fixture and #480 package checks are inputs, not measurements. #488 owns backend selection. #468 still requires matched Linux repetitions, correctness and fault cases, startup, resource and cost evidence. [Roadmap gates](../../../docs/roadmap.md#hybrid-execution) remain open.
+
+## #468 offline evidence matrix
+
+From the repository root with frozen dependencies installed:
+
+```sh
+bun --no-env-file --no-install bench/hybrid/workflows/check.ts --matrix
+bun --no-env-file --no-install bench/hybrid/workflows/check.ts --matrix --qualify
+```
+
+The first command emits JSON and exits 0 when the inventory and historical
+sources check out. The second emits the same JSON and **exits 1**: no matched
+Linux run is available. Neither command starts a benchmark. The CLI accepts
+no supplied result, host override or qualification switch that can grant a pass.
+
+- `local` reports historical **pass**, **fail** or **blocked** observations.
+  Each group links to one pinned repository summary by path and SHA-256.
+  Missing files block the group and changed bytes fail integrity; either
+  makes the command exit nonzero. The pins detect drift, not authenticity.
+  A historical failed checker is retained alongside the corrected check.
+  Collector recovery, forced restart and the unsupported active eviction are
+  distinct. A settlement label cannot establish one reconciled spend record.
+- `inventory.workflows` projects every #482 workflow, including disabled and
+  proposed paths, with owners and both profiles' evidence and issue blockers.
+  Neither profile identifies a comparison arm. A partial witness cannot fill
+  a matched attempt.
+- `matched` projects the [acceptance protocol](../acceptance.json) without
+  changing its hash. `schedule` expands the minimum obligations across both
+  arms: 36 ordinary and 24 fault attempts (fault numbers follow the protocol
+  order), plus separate fresh, warm after 60 and 300 seconds, restored cold,
+  empty-cache and persistent-storage idle strata. No attempt IDs are invented.
+  Zero eligible rows means unknown failures and costs, not zero failures or
+  free execution. Local guest runs and #488 immediate reuse do not establish
+  a matched host, idle allocation, recovery, upgrade or rollback. An all-native
+  comparison arm is distinct from independent native qualification.
+
+The next missing input is an approved, immutable paired Linux manifest and
+complete attempt ledger after #464, #466 and #467. A future reader must verify
+the protocol and fixture digests, hardware, arm order, every scheduled success
+and failure, receipt identity, usage and cost boundaries before applying the
+decision rules. The R0-23 reader uses different arms, tasks and faults. This
+view neither imports those rows nor authenticates future measurements.
