@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll } from "vitest"
-import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from "@modelcontextprotocol/server"
 import { mcpRoute } from "../src/mcp"
 import type { Env } from "../src/env"
@@ -225,11 +225,7 @@ describe("MCP connector", () => {
   it("returns a credential-free Work URL for the exact submission and its replay", async () => {
     const token = await issueKey()
     const conv = conversation("mcp:linked-work.1")
-    const stub = env.CONVERSATION.getByName(conv)
-    await runInDurableObject(stub, async (_instance, state) => state.storage.put("state", {
-      phase: "running", sessionID: "ses_mcp_link",
-      budgetReservation: { reservationID: "mcp-link-hold", date: "2026-11-25", dispatched: true },
-    }))
+    await seedBusyConversation(conv)
     const auth = runtime()
     const body = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
       name: "submit", arguments: {
@@ -275,9 +271,7 @@ describe("MCP connector", () => {
       replayed: true, turn: { id, state: "queued" },
       workURL: `https://alternate.test/workspace/?conversation=${encodeURIComponent(conv)}&turn=${id}`,
     })
-    const state = await runInDurableObject(stub, async (_instance, context) =>
-      context.storage.get<{ queue: { turnID: string }[] }>("state"))
-    expect(state?.queue.map(entry => entry.turnID)).toEqual([id])
+    expect((await retainedIDs(conv)).queue).toEqual([id])
 
     const link = new URL(String(first.structuredContent.workURL))
     const selected = readWorkTurnLink(link.search)
@@ -290,4 +284,61 @@ describe("MCP connector", () => {
     expect(operatorDenied.status).toBe(403)
     expect(await operatorDenied.json()).toMatchObject({ code: "operator_token_not_allowed" })
   }, 15_000)
+
+  it("recovers a lost MCP acknowledgement over read-only HTTP after eviction and reauthorizes the same turn", async () => {
+    const conv = conversation("mcp:lost-ack")
+    await seedBusyConversation(conv)
+    const original = await issueKeyRecord(["conversations:submit", "conversations:read"])
+    const input = { text: "synthetic work", idempotencyKey: "lost-ack", workOrder: { acceptanceCriteria: "tests pass" } }
+    const tool = (token: string, name: string, args: object) => mcpRoute(rpc({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { conversation: conv, ...args } },
+    }, token), runtime(), ctx) as Promise<Response>
+    const replay = (token: string) => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(conv)}/messages/replay`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(input),
+    })
+
+    // Lose the acknowledgement. Only the test oracle sees the durable ID before lookup.
+    await (await tool(original.token, "submit", input)).arrayBuffer()
+    const before = await retainedIDs(conv)
+    expect(before.queue).toEqual([expect.stringMatching(/^turn_/)])
+    expect(before.turns).toEqual(before.queue)
+    await evictDurableObject(env.CONVERSATION.getByName(conv))
+
+    const reader = await issueKey(["conversations:read"])
+    const recovered = await replay(reader)
+    expect(recovered.status).toBe(200)
+    const receipt = await recovered.json<{ turn: { id: string } }>()
+    expect(receipt).toMatchObject({ replayed: true, turn: { id: before.queue?.[0], state: "queued" } })
+    const turn = receipt.turn.id
+    const status = await result(await tool(reader, "status", { turn }))
+    expect(status.structuredContent).toMatchObject({ turn: { id: turn, state: "queued" } })
+    const retry = await result(await tool(original.token, "submit", input))
+    expect(retry.structuredContent).toMatchObject({ replayed: true, turn: { id: turn } })
+
+    await revokeApiKey(db(), { actorID: "operator:test", scope: tenantScope, capabilities: allCaps },
+      { tenantID: TENANT, id: original.apiKey.id })
+    for (const denied of [await replay(original.token), await tool(original.token, "status", { turn }),
+      await tool(original.token, "submit", input)]) {
+      expect(denied.status).toBe(401)
+      const refusal = await denied.json()
+      expect(refusal).toMatchObject({ code: "revoked" })
+      expect(JSON.stringify(refusal)).not.toContain(turn)
+    }
+    expect(await retainedIDs(conv)).toEqual(before)
+  }, 15_000)
 })
+
+async function seedBusyConversation(conv: string) {
+  await runInDurableObject(env.CONVERSATION.getByName(conv), (_instance, context) => context.storage.put("state", {
+    phase: "running", sessionID: "ses_busy",
+    budgetReservation: { reservationID: "busy-hold", date: "2026-12-17", dispatched: true },
+  }))
+}
+
+function retainedIDs(conv: string) {
+  return runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, context) => {
+    const state = await context.storage.get<{ queue: { turnID: string }[]; turns: { id: string }[] }>("state")
+    return { queue: state?.queue.map(item => item.turnID), turns: state?.turns.map(turn => turn.id) }
+  })
+}
