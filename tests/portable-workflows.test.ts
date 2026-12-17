@@ -13,6 +13,8 @@ function change(file: string, token: string, replacement: string): Read {
 }
 
 const mutations = [
+  ["src/branch-status-app.ts", 'server.registerResource("branch-status"', 'server.registerResource("unreviewed"', "resource:unreviewed"],
+  ["src/workspace-team-route.ts", '"GET members":', '"GET guests": "guests", "GET members":', "GET:/api/workspace/guests"],
   ["src/slack-workspace-commands.ts", 'if (args === "discard")', 'if (args === "erase")', "slack:workspace:erase"],
   ["src/conversation/native-check-tools.ts", '"native_writer"', '"new_writer"', "tool:new_writer_start"],
   ["src/index.ts", 'if (parts[1] === "health"', 'if (parts[1] === "health" && request.method === "DELETE") return healthCheck(env); if (parts[1] === "health"', "DELETE:/api/health"],
@@ -54,7 +56,7 @@ test("registration and provenance are independent of the qualification decision"
   expect(known.get("POST:/api/conversations/:key/native-check/grant/revoke")?.workflow).toBe("check")
   expect(known.get("rollout:pinnedStarts")?.status).toBe("disabled")
   expect(known.has("GET:/api/alerts") && known.has("DELETE:/api/alerts")).toBe(true)
-  expect(report.workflows.find(row => row.id === "lookup")).toMatchObject({ required: true, status: "proposed" })
+  expect(report.workflows.find(row => row.id === "lookup")).toMatchObject({ required: true, status: "current" })
   expect(report.workflows.find(row => row.id === "replay")?.profiles).toMatchObject({
     current: { evidence: "partial synthetic" }, standalone: { evidence: "missing" },
   })
@@ -94,7 +96,7 @@ test("missing checks, disabled tests and comments cannot stand in for executable
 })
 
 test("unimplemented paths are mandatory and documented flags must still exist", () => {
-  expect(() => inventory(flows.filter(row => row.id !== "lookup"))).toThrow("Missing proposed path lookup")
+  expect(() => inventory(flows.filter(row => row.id !== "interactive"))).toThrow("Missing proposed path interactive")
   expect(() => inventory(flows, path => read(path).replaceAll("WORKSPACE_PINNED_STARTS", "OTHER_FLAG"))).toThrow("Stale flag")
 })
 
@@ -103,6 +105,7 @@ test("branch MCP and its tools require explicit rollout, even for reads", () => 
   const branch = report.registrations.filter(entry => entry.workflow === "branch")
   expect(branch.map(entry => entry.id)).toContain("entry:/mcp/branches")
   expect(branch.map(entry => entry.id)).toContain("mcp:read_branch")
+  expect(branch.map(entry => entry.id)).toContain("resource:branch-status")
   expect(branch.every(entry => entry.status === "disabled")).toBe(true)
   expect(report.workflows.find(row => row.id === "branch")?.status).toBe("disabled")
   expect(() => inventory(flows, change("src/branch-mcp.ts", 'env.WORKSPACE_PINNED_STARTS !== "true"', "false"))).toThrow("Review branch")
@@ -130,4 +133,100 @@ test("provider keys scope models, retrieval and cancellation independently", () 
   expect(() => inventory(flows, change(file, '"/v1/models/" + grant.alias', '"/v1/catalog/" + grant.alias'))).toThrow('Unmapped provider model alias')
   expect(() => inventory(flows, change(file, "\\/responses\\/", "\\/other\\/"))).toThrow("Unmapped provider response route")
   expect(() => inventory(flows, change(file, "\\/cancel", "\\/stop"))).toThrow("Unmapped provider response route")
+})
+
+const delegatedMutations = [
+  ["src/conversation.ts", "target.channel === env.CHECK_SLACK_CHANNEL_ID", "true"],
+  ["src/slack-workspace-commands.ts", 'args === "now"', 'args === "bypass"'],
+  ["src/work-run-transfer-route.ts", 'action === "claim"', 'action === "export"'],
+  ["src/objective-route.ts", "(dispatch|result|review|settle)", "(dispatch|result|review|settle|approve)"],
+  ["src/onboarding.ts", 'parts[3] === "oauth"', 'parts[3] === "other"'],
+  ["src/conversation/automations.ts", 'if (path === "/workspace/automation/index")', 'if (path === "/workspace/automation/extra") return this.indexSummary(); if (path === "/workspace/automation/index")'],
+  ["src/conversation/github-review-automation.ts", "`${RULE_PATH}/connection`", "`${RULE_PATH}/extra`"],
+  ["src/conversation/workspace-checks.ts", 'operation !== "freshness"', 'operation !== "freshness" && operation !== "other"'],
+  ["src/conversation/workspace-sync.ts", 'request.method === "PUT"', 'request.method === "PATCH"'],
+  ["src/conversation/source-checkpoint.ts", "`${WORKSPACE_SOURCE_CHECKPOINT}/patch`", "`${WORKSPACE_SOURCE_CHECKPOINT}/raw`"],
+  ["src/workspace-check-collector.ts", "source|freshness|complete|reconcile", "source|freshness|complete|reconcile|other"],
+  ["src/index.ts", 'url.searchParams.get("lookup")', 'url.searchParams.get("repeat")'],
+  ["src/api-key-scope.ts", '"messages/replay": "conversations:read"', '"messages/replay": "conversations:submit"'],
+  ["src/workspace-permissions.ts", '["work.use", "usage.read"]', '["work.use", "usage.read", "members.manage"]'],
+  ["src/workspace-features.ts", "raw === undefined || flags?.nameSuggestions === true", "true"],
+] as const
+
+for (const [file, token, replacement] of delegatedMutations) {
+  test("reject unreviewed dispatch or authority in " + file, () => {
+    expect(() => inventory(flows, change(file, token, replacement))).toThrow("Unreviewed routing or permissions in " + file)
+  })
+}
+
+test("method leaves, permission classes and receipts stay distinct from submission", () => {
+  const report = inventory()
+  const routes = new Map(report.registrations.map(entry => [entry.id, entry]))
+  const workspace = "/api/conversations/:key/workspace/"
+  expect(routes.get("GET:/api/recent-requests")?.workflow).toBe("lookup")
+  expect(routes.get("POST:" + workspace + "automation/run?lookup=1")?.workflow).toBe("occurrence")
+  expect(routes.get("POST:" + workspace + "automation/run")?.workflow).toBe("trigger")
+  expect(routes.get("GET:" + workspace + "checks/:id/freshness")?.workflow).toBe("check")
+  expect(routes.get("GET:/api/objectives/:id/result")?.workflow).toBe("goal")
+  expect(routes.get("POST:/api/work-run-transfers/offers/:id/claim")?.workflow).toBe("transfer")
+  expect(report.documentation["PUT:" + workspace + "automation/github/review"]).toBe("PUT:" + workspace + "automation/github/review")
+})
+
+test("scoped API keys and browser team roles remain separate", () => {
+  const report = inventory()
+  const routes = new Map(report.registrations.map(entry => [entry.id, entry]))
+  expect(routes.get("POST:/api/conversations/:key/messages/replay")?.apiKeyCapability).toBe("conversations:read")
+  expect(routes.get("delivery:http:queue")?.apiKeyCapability).toBe("conversations:submit")
+  expect(routes.get("delivery:mcp:steer")?.apiKeyCapability).toBe("conversations:control")
+  expect(routes.get("GET:/api/conversations/:key/recovery")?.apiKeyCapability).toBeUndefined()
+  expect(report.permissions.workspace.member).not.toContain("members.manage")
+  expect(report.permissions.workspace.admin).toContain("members.manage")
+})
+
+test("the two profiles have independent blockers and the installed lookup suite", () => {
+  const report = inventory()
+  expect(report.evidence.find(item => item.key === "recent")?.command).toBe("bun run test:workers test/auth-foundation.test.ts")
+  expect(report.workflows.every(row => row.profiles.current.blockers.includes(477))).toBe(true)
+  expect(report.workflows.find(row => row.id === "jobs")?.profiles.standalone.blockers).toContain(487)
+  expect(report.workflows.find(row => row.id === "jobs")?.profiles.current.blockers).not.toContain(487)
+})
+
+test("an injected registered capability cannot borrow another workflow's oracle", () => {
+  const load = change("src/mcp.ts", 'mcp.registerTool("submit"', 'mcp.registerTool("fixture_without_oracle", {}, async () => ({})); mcp.registerTool("submit"')
+  const rows = structuredClone(flows)
+  const model = rows.find(row => row.id === "settings")
+  if (!model) throw new Error("Missing settings")
+  const entries = ["mcp:fixture_without_oracle"]
+  expect(() => inventory([...rows, { ...model, entries, id: "fixture" }], load)).toThrow("Missing reviewed oracle fixture")
+  model.entries.push(...entries)
+  expect(() => inventory(rows, load)).toThrow("Changed obligation settings")
+})
+
+test("removing a gap or changing a negative to a placeholder does not qualify a workflow", () => {
+  for (const patch of [{ gaps: [] }, { negative: "optional" }]) {
+    const rows = flows.map(row => row.id === "native" ? { ...row, ...patch } : row)
+    expect(() => inventory(rows)).toThrow("Changed obligation native")
+  }
+})
+
+test("a dead lookup helper or missing revocation assertion is not a check", () => {
+  const { recent } = proofs
+  expect(() => inventory(flows, change(recent.suite, "registerRecentRequests(authEnv", "// registerRecentRequests(authEnv"))).toThrow("Stale lookup suite")
+  const assertion = 'expect(await inFlight.json()).not.toHaveProperty("requests")'
+  expect(() => inventory(flows, change(recent.file, assertion, "// " + assertion))).toThrow("Stale lookup suite")
+})
+
+test("a retired caller cannot inherit the reviewed publication path", () => {
+  const { registrations } = inventory()
+  expect(registrations.find(item => item.id === "POST:/api/agent/publish")).toMatchObject({ workflow: "agentPublish", status: "disabled" })
+  expect(registrations.find(item => item.id === "POST:/api/conversations/:key/workspace/publish")).toMatchObject({ workflow: "publish", status: "current" })
+})
+
+test("empty inventories and self-declared host results cannot qualify", () => {
+  const report = inventory()
+  expect(() => qualify({ ...report, workflows: [] })).toThrow("Incomplete qualification inventory")
+  const row = report.workflows.find(item => item.id === "files")
+  if (!row) throw new Error("Missing files")
+  row.profiles.current = { evidence: "verified", blockers: [] }
+  expect(() => qualify(report)).toThrow("Unsupported qualification claim files")
 })

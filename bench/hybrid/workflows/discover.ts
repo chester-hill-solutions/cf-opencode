@@ -1,4 +1,5 @@
 import ts from "typescript"
+import { delegated } from "./delegated"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
@@ -247,9 +248,12 @@ export function discover(load: Read = read) {
     if (ts.isCaseClause(node) && node.parent.parent.expression.getText() === "command") add("cli:" + literal(node.expression), node)
     if (ts.isBinaryExpression(node) && node.left.getText() === "command") add("cli:" + literal(node.right), node)
   })
-  for (const file of ["src/mcp.ts", "src/branch-mcp.ts"]) {
+  for (const file of ["src/mcp.ts", "src/branch-mcp.ts", "src/branch-status-app.ts"]) {
     scan(file, (node, add) => {
-      if (ts.isCallExpression(node) && node.expression.getText().endsWith(".registerTool")) add("mcp:" + literal(node.arguments[0]), node)
+      if (!ts.isCallExpression(node)) return
+      if (node.expression.getText().endsWith(".registerTool")) add("mcp:" + literal(node.arguments[0]), node)
+      if (node.expression.getText().endsWith(".registerResource")) add("resource:" + literal(node.arguments[0]), node)
+      if (node.expression.getText().endsWith(".registerPrompt")) add("prompt:" + literal(node.arguments[0]), node)
     })
   }
   scan("scripts/build-ui.ts", (node, add) => {
@@ -341,7 +345,14 @@ export function discover(load: Read = read) {
     if (ts.isTemplateExpression(node) && node.head.text === "https://conversation/turns/") add("GET:/api/conversations/:key/turns/:id", node)
     if (ts.isTemplateExpression(node) && node.templateSpans[0]?.literal.text === "/reply") add("GET:/api/conversations/:key/turns/:id/reply", node)
   })
-  return found
+  scan("src/agent-name-route.ts", (node, add) => {
+    if (ts.isStringLiteral(node) && /^[A-Z]+ \/api\//.test(node.text)) add(node.text.replace(" ", ":"), node)
+  })
+  scan("src/workspace-team-route.ts", (node, add) => {
+    if (!ts.isVariableDeclaration(node) || node.name.getText() !== "actions") return
+    for (const action of keys(node.initializer)) add(action.name.replace(" ", ":/api/workspace/"), action.node)
+  })
+  return found.concat(delegated(load))
 }
 
 // Only the bounded, anchored grammar of browserPaths. A new pattern form needs review.

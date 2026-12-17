@@ -1,9 +1,21 @@
 import ts from "typescript"
+import { conversationCapability } from "../../../src/api-key-scope"
+import { API_KEY_CAPABILITIES } from "../../../src/api-keys"
+import { workspacePermissions } from "../../../src/workspace-permissions"
+import { routingSignatures } from "./delegated"
+import baseline from "./baseline.json"
 import { flows, owners, proofs, type Evidence, type Flow, type Proof } from "./catalog"
 import { discover, read, type Read, type Entry } from "./discover"
 
 // Independent obligations. Deleting a binding and its proof together must fail.
 const required = {
+  retired: ["agentPublish", "denial", "expect(effects).toBe(0)"],
+  memory: ["memory", "current", 'expect(store.users.U1?.map((entry) => entry.text)).toEqual(["I prefer terse replies"])'],
+  recent: ["lookup", "current", "expect(await ledger()).toEqual(paid)"],
+  isolation: ["lookup", "denial", "await peerIsolation(environment(), await login(), await login(), await login())"],
+  authority: ["steer", "denial", 'expect(() => inspectRetained({ submission, control: { ...control, director: "invented" } }, selected)).toThrow("invalid")'],
+  cleanup: ["delete", "current", "expect(result.deleteStatus).toBe(409)"],
+  browserReplay: ["replay", "denial", "assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })"],
   caption: ["attachments", "current", 'expect(retried.calls.filter((call) => call.path.endsWith("/prompt"))).toHaveLength(0)'],
   unsupported: ["attachments", "denial", "expect(result.state?.budgetReservation).toBeUndefined()"],
   replay: ["replay", "current", "expect(runtimeBorrows).toBe(0)"],
@@ -38,18 +50,36 @@ function hasCheck(source: ts.SourceFile, proof: Proof, assertion: string) {
   return matches(source)
 }
 
+function checkLookupSuite(source: string, ast: ts.SourceFile) {
+  const suite = ts.createSourceFile("suite.ts", source, ts.ScriptTarget.Latest, true)
+  if (!contains(suite, "registerRecentRequests(authEnv, boundSession, signIn)") ||
+      !contains(ast, "registerRecovery(environment, login, signIn)") ||
+      !contains(ast, "await checkSelections(env, member, owner, revoke)") ||
+      !contains(ast, "expect(sdk.count()).toBe(1)") ||
+      !contains(ast, 'expect(await inFlight.json()).not.toHaveProperty("requests")')) throw new Error("Stale lookup suite")
+}
+
+const canonical: Record<Evidence, Proof> = proofs
+
+function proofCommand(proof: Proof) {
+  const file = proof.suite ?? proof.file
+  const runner = file.startsWith("scripts/") ? "bun --no-env-file" : file.startsWith("tests/") ? "bun test" : "bun run test:workers"
+  return runner + " " + file
+}
+
 function witnesses(rows: Flow[], load: Read, checks: Partial<Record<Evidence, Proof>>) {
   return Object.entries(required).map(([key, [id, host, assertion]]) => {
     const proof = checks[key as Evidence]
     if (!proof?.scope.trim() || rows.find(row => row.id === id)?.[host] !== key) throw new Error("Missing proof " + key)
     const ast = ts.createSourceFile(proof.file, load(proof.file), ts.ScriptTarget.Latest, true)
     if (!hasCheck(ast, proof, assertion)) throw new Error("Stale proof " + key)
-    const runner = proof.file.startsWith("scripts/") ? "bun --no-env-file" : proof.file.startsWith("tests/") ? "bun test" : "bun run test:workers"
-    return { key, ...proof, assertion, command: runner + " " + proof.file }
+    if (proof.suite !== canonical[key as Evidence].suite) throw new Error("Changed proof suite " + key)
+    if (proof.suite) checkLookupSuite(load(proof.suite), ast)
+    return { key, ...proof, assertion, command: proofCommand(proof) }
   })
 }
 
-const planned = new Map([["delegate", 134], ["handover", 194], ["media", 470], ["lookup", 442]])
+const planned = new Map([["delegate", 134], ["handover", 194], ["media", 470], ["interactive", 486], ["privateResult", 695]])
 const fields = ["id", "outcome", "mode", "inputs", "approval", "effects", "budget", "timeout", "retry", "failure",
   "negative", "director", "authorizer", "executor", "reviewer", "parent", "record"] as const
 
@@ -92,34 +122,46 @@ function checkPlans(rows: Flow[]) {
   }
 }
 
+function keyCapability(id: string) {
+  const delivery = /^delivery:(?:http|mcp):(.+)$/.exec(id)
+  if (delivery) return conversationCapability("POST", ["messages"], delivery[1])
+  if (id === "GET:/api/conversations") return "conversations:read"
+  if (["GET:/api/usage", "GET:/api/limits"].includes(id)) return "usage:read"
+  if (["mcp:cancel", "mcp:answer"].includes(id)) return "conversations:control"
+  if (/^mcp:(status|read|wait|questions|preview_github_review)$/.test(id)) return "conversations:read"
+  return conversationKeyCapability(id)
+}
+
+function conversationKeyCapability(id: string) {
+  const match = /^([A-Z]+):\/api\/conversations\/:key(?:\/([^?]+))?/.exec(id)
+  if (!match?.[1]) return undefined
+  const path = match[2] ?? ""
+  if (/^(?:debug|recovery|accounting|runtime\/upgrade|workspace\/checks\/project-setup)(?:\/|$)/.test(path)) return undefined
+  return conversationCapability(match[1], path.split("/"))
+}
+
 function bind(entries: Entry[], assignments: Map<string, string>) {
   const result = entries.map(entry => {
     const workflow = assignments.get(entry.id)
     if (!workflow) throw new Error("Unmapped or duplicate " + entry.id + " in " + entry.file)
     assignments.delete(entry.id)
     // Evaluate only the repository default. No deployment is queried.
-    const status = workflow === "branch" ? "disabled" : "current"
-    return { ...entry, workflow, status }
+    const status = disposition(workflow)
+    return { ...entry, workflow, status, apiKeyCapability: keyCapability(entry.id) }
   })
   if (assignments.size) throw new Error("Stale registration " + assignments.keys().next().value)
   return result
 }
 
-const delegated = new Map([
-  ["GET:/api/agent/models", "boundary:/api/agent/"],
-  ["PUT:/api/agent/preferences", "boundary:/api/agent/"],
-  ["PUT:/api/conversations/:key/workspace/automation/github/review", "forward:/api/conversations/:key/workspace/automation"],
-])
-
 function documented(entries: Entry[], load: Read) {
   const known = new Set(entries.map(entry => entry.id))
   const routes = new Map<string, string>()
-  for (const match of load("README.md").matchAll(/\b(GET|HEAD|DELETE|PATCH|PUT|POST)\s+(\/api\/[\w:/-]+)/g)) {
+  const docs = load("README.md") + "\n" + load("docs/runbooks/api-keys.md")
+  for (const match of docs.matchAll(/\b(GET|HEAD|DELETE|PATCH|PUT|POST)\s+(\/api\/[\w:/-]+)/g)) {
     const id = match[1] + ":" + match[2]
-    const target = id.replace(":/api/conversations/:key/", ":")
-    const registration = known.has(id) ? id : delegated.get(id) ?? "browser:" + target
-    if (!known.has(registration)) throw new Error("Undocumented mapping for " + id)
-    routes.set(id, registration)
+    const route = id.replace(":tenantID", ":id").replace(":keyID", ":key")
+    if (!known.has(route)) throw new Error("Undocumented mapping for " + id)
+    routes.set(id, route)
   }
   const runbook = load("docs/runbook.md")
   const source = load("src/workspace-features.ts")
@@ -133,7 +175,30 @@ function documented(entries: Entry[], load: Read) {
 
 function disposition(id: string) {
   if (planned.has(id)) return "proposed"
-  return id === "branch" ? "disabled" : "current"
+  return id === "branch" || id === "agentPublish" ? "disabled" : "current"
+}
+
+// This freeze is independent of the catalogue: dropping a row, moving a leaf
+// to an easier workflow or stripping its blockers must not erase an obligation.
+function checkBaseline(rows: Flow[], load: Read) {
+  const expected = new Map(Object.entries(baseline.obligations))
+  for (const row of rows) {
+    const obligation = expected.get(row.id)
+    if (!obligation) throw new Error("Missing reviewed oracle " + row.id)
+    if (obligation !== obligationKey(row)) throw new Error("Changed obligation " + row.id)
+    expected.delete(row.id)
+  }
+  if (expected.size) throw new Error("Missing workflow " + expected.keys().next().value)
+  const signatures = routingSignatures(load)
+  if (Object.keys(signatures).length !== Object.keys(baseline.routing).length) throw new Error("Changed routing inventory")
+  for (const [file, signature] of Object.entries(baseline.routing)) {
+    if (signatures[file] !== signature) throw new Error("Unreviewed routing or permissions in " + file)
+  }
+}
+
+export function obligationKey(row: Flow) {
+  const values = [row.owner, row.authorizer, row.mode, row.outcome, row.negative, row.gaps, [...row.entries].sort()]
+  return new Bun.CryptoHasher("sha256").update(JSON.stringify(values)).digest("hex").slice(0, 24)
 }
 
 export function inventory(rows = flows, load: Read = read, checks: Partial<Record<Evidence, Proof>> = proofs) {
@@ -141,23 +206,47 @@ export function inventory(rows = flows, load: Read = read, checks: Partial<Recor
   const registrations = reconcile(rows, entries)
   const documentation = documented(entries, load)
   const evidence = witnesses(rows, load, checks)
+  checkBaseline(rows, load)
   const workflows = rows.map(row => ({
     ...row, required: true, status: disposition(row.id),
+    oracle: { positive: row.outcome, negative: row.negative, authority: row.record, responsible: row.owner },
+    requiredCapabilities: [row.mode, row.authorizer, row.approval],
     profiles: {
-      current: { evidence: row.current ? "partial synthetic" : "missing", blockers: [482, ...row.gaps] },
-      standalone: { evidence: row.candidate ? "partial synthetic" : "missing", blockers: [482, 456, ...row.gaps] },
+      current: { evidence: row.current ? "partial synthetic" : "missing", blockers: [...new Set([477, ...row.gaps.filter(issue => issue !== 458 && issue !== 487)])] },
+      standalone: { evidence: row.candidate ? "partial synthetic" : "missing", blockers: [...new Set([477, 456, ...row.gaps])] },
     },
   }))
-  return { registrations, documentation, evidence, workflows }
+  const conditions = {
+    branch: "WORKSPACE_PINNED_STARTS=true and tenant rollout",
+    agentPublish: "Retired; authorized requests receive 409",
+    "rollout:nameSuggestions": "Enabled unless restricted by WORKSPACE_FEATURE_FLAGS",
+    "slack:review": "CHECK_SLACK_CHANNEL_ID or allowlisted review-only access via SLACK_ALLOWED_CHANNELS",
+    "slack:workspace": "CHECK_SLACK_CHANNEL_ID required for workspace changes, checks and publication",
+    "prefix:/api/auth/": "Better Auth provider-owned endpoints beyond the enumerated application routes require #477 review",
+  }
+  const permissions = {
+    apiKey: API_KEY_CAPABILITIES,
+    workspace: Object.fromEntries((["member", "legacy", "admin", "owner"] as const).map(role => [role, workspacePermissions(role)])),
+  }
+  return { basis: baseline.basis, registrations, documentation, evidence, workflows, permissions, conditions,
+    benchmark: { protocol: "bench/hybrid/acceptance.json", issue: 468, measuredHere: false },
+    qualification: { issue: 477, current: "Workers", standalone: "Bun/PGlite", verifiedHere: false },
+  }
 }
 
 export function qualify(report: ReturnType<typeof inventory>) {
+  const expected = new Set(Object.keys(baseline.obligations))
+  for (const row of report.workflows) {
+    if (!expected.delete(row.id)) throw new Error("Unrecognized or repeated workflow " + row.id)
+  }
+  if (expected.size) throw new Error("Incomplete qualification inventory")
   const blocked = { current: 0, standalone: 0 }
   let first = ""
   for (const row of report.workflows) {
     for (const profile of ["current", "standalone"] as const) {
       const status = row.profiles[profile]
-      if (!status.blockers.length && status.evidence === "verified") continue
+      // There is no verifier for host receipts in this source inventory.
+      if (!status.blockers.length || status.evidence === "verified") throw new Error("Unsupported qualification claim " + row.id)
       blocked[profile]++
       first ||= row.outcome + " (" + status.evidence + " evidence, " + status.blockers.map(id => "#" + id).join(", ") + ")"
     }
