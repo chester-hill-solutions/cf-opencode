@@ -138,7 +138,10 @@ bound branch access. [decideObjectiveAuthority](../../src/objective-authority.ts
 narrows parent/child operations for the same subject and actor. The
 [authority check](../../src/objective-authority-check.ts) has no production
 call site in `src` at this revision. Do not infer general delegated issuance
-from it. The repository broker rechecks the binding before send; native
+from it. The [local grant](../../integrations/harness/objective-client-access.ts)
+has a zero-dollar budget and cannot authorize paid inference. Only tests and
+their helpers call [prepareRepositoryBroker](../../src/provider-channel/repository-broker.ts).
+That fixture rechecks the binding before send; native
 `OperatorNativeCheckGrants.assertWritePublication` enforces a different
 boundary. Neither the shared bearer nor a control acknowledgement identifies
 all four roles in the [retained evidence](causal-accountability.md).

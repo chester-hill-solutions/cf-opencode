@@ -1810,9 +1810,9 @@ identifiers, not a competing queue. No release or qualification gate changes.
 | Order and accountable owner | Consolidated work and exit test |
 | --- | --- |
 | P0 first · WP-01 + Workspace | Extend [#695](https://github.com/chester-hill-solutions/cf-opencode/issues/695) recovery with [#464](https://github.com/chester-hill-solutions/cf-opencode/issues/464) and [#485](https://github.com/chester-hill-solutions/cf-opencode/issues/485) evidence. Bind the approved revision to the original turn, operation, Stow parent and selected revision, and independently reconstructed Git base, tree and patch digest. Reopen after lost acknowledgement and head movement. Refuse a substituted revision even when bytes match. A01–04. |
-| P0 in parallel · WP-04 + Control Plane | Use [#134](https://github.com/chester-hill-solutions/cf-opencode/issues/134) for delegated identity, [#463](https://github.com/chester-hill-solutions/cf-opencode/issues/463) for late effects, [#467](https://github.com/chester-hill-solutions/cf-opencode/issues/467) for broker enforcement and [#459](https://github.com/chester-hill-solutions/cf-opencode/issues/459) for settlement. Record who directed, authorized and executed the operation, the policy revision and placement, and denial at the effect boundary. Require zero unauthorized writes or sends and reconcile the original hold across restart, cancellation and tenant changes. A05–07, A14. |
+| P0 in parallel · WP-04 + Control Plane | Use [#134](https://github.com/chester-hill-solutions/cf-opencode/issues/134) for delegated identity, [#463](https://github.com/chester-hill-solutions/cf-opencode/issues/463) for late effects, [#467](https://github.com/chester-hill-solutions/cf-opencode/issues/467) for broker enforcement and [#459](https://github.com/chester-hill-solutions/cf-opencode/issues/459) for settlement. Record who directed, authorized and executed the operation, the policy revision and placement, and denial at the effect boundary. Require zero unauthorized writes or sends and reconcile the original hold across restart, cancellation and tenant changes. Reconcile every attempt including failures, retain unknown liabilities and reject duplicate charges. A05–07, A11, A14. |
 | P0 decision · WP-08 + WP-09 | Use WP-08-PROOF and WP-08-CODE for **independent coding acceptance**, distinct from #695 read-only recovery and later optional outcome review. Exercise one authorized acceptance and one refusal against pinned criteria and exact bytes. A failed or missing criterion, self-approval, changed evidence or revoked verifier must prevent acceptance. Preserve prior decisions as historical. A09–10, A13. |
-| P1 · Evaluation + Portability | Use G0 and [#476](https://github.com/chester-hill-solutions/cf-opencode/issues/476) for cost per accepted outcome and authorized, offline verification (A11–12). Use WP-12-SWAP for model replacement (A08), then one independent adapter (A15) through [#483](https://github.com/chester-hill-solutions/cf-opencode/issues/483) and #134. Keep these distinct from two-host parity (#477) and full exit (#478). |
+| P1 · Evaluation + Portability | Use G0 and [#476](https://github.com/chester-hill-solutions/cf-opencode/issues/476) for comparative cost per accepted outcome and authorized offline verification (A11–12). Use WP-12-SWAP for model replacement (A08), then assess one independent executor (A15). [#483](https://github.com/chester-hill-solutions/cf-opencode/issues/483) and #134 supply prerequisites, not permission to resume stopped work. Keep these distinct from two-host parity (#477) and full exit (#478). |
 | Later · existing owners | Preserve required PORT safety, installation and matched qualification work. Do not make backend ranking (#488), memory expansion (#454), broader dispatch (#487) or administration prerequisites for the first private proof. Keep optional expansion behind demand and existing gates. |
 
 **One synthetic episode, not a new task engine.** Start with the #532
@@ -1830,8 +1830,10 @@ successor claim under the same Objective: distinct attempt ID, explicit
 consent, no wider scope, unchanged criteria and policy for this test, a
 separate reservation and no replay of the first effect. A changed policy
 requires new review. Do not relax v1, impersonate the creator, or infer a
-new grant from a model change. Hold the harness fixed for A08; hold policy
-and task fixed for A15. Refuse unsupported capabilities before dispatch.
+new grant from a model change. Hold the harness fixed for A08. For A15 hold the model, task, policy and
+criteria fixed. Require an independent executor, not a different OpenCode
+host or client. Select an adapter only after WP-12 caller conformance,
+license and maintenance review. Refuse unsupported capabilities before dispatch.
 
 **Evidence for each A-ID.** Record source revision, command, fixture and
 build identity, tenant scope, Objective ID and revision, criteria digest,
