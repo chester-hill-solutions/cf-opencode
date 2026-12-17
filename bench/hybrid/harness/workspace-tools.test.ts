@@ -130,7 +130,7 @@ test("caches a proven conflict only from a zero-write inspection receipt", async
   expect(editCalls).toBe(1)
 })
 
-test("another bounded program observes a queued edit through host replacement without resubmission", async () => {
+test.each(["conflict", "queued", "unknown"])("discard wins over a delayed %s inspection across host replacement", async delayedStatus => {
   const calls: string[] = []
   const newer = "20000000-0000-4000-8000-000000000000"
   let released = false
@@ -146,6 +146,10 @@ test("another bounded program observes a queued edit through host replacement wi
       if (calls.length === 3) {
         started.resolve()
         await pending.promise
+        if (delayedStatus === "unknown") throw new Error("Inspection unavailable")
+        if (delayedStatus === "queued") return Response.json({ observed: {
+          status: "queued", parentRevision: baseRevision, headRevision: baseRevision, candidateRevision: payload.revisionID, writes: 0,
+        } })
       }
       return Response.json({ observed: { status: released ? "conflict" : "queued",
         parentRevision: baseRevision, headRevision: released ? newer : baseRevision,
@@ -188,4 +192,45 @@ test("another bounded program observes a queued edit through host replacement wi
   expect(JSON.parse((await discard.execute(handle, later)).content)).toEqual(discarded)
   expect(JSON.parse((await getTool(first).execute(input, context)).content)).toEqual(discarded)
   expect(calls).toEqual(["workspace-edit", "workspace-inspect", "workspace-inspect", "workspace-inspect"])
+})
+
+test.each(["cancelled", "replacement", "new operation"])("discard refuses %s while waiting for the ledger", async scenario => {
+  const ledger = durableLedger()
+  let operation = "original"
+  let turn = "first"
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const tools = await registeredTools(createWorkspaceToolsPlugin({
+    ledger, operationID: async () => operation,
+    ...(scenario === "new operation" ? {} : { editTurnID: async () => {
+      if (turn === "cancelled") throw new Error("Owner cancelled")
+      return turn
+    } }),
+    workspace: { async fetch(request) {
+      const { candidate } = await request.json() as { candidate: string }
+      return Response.json({ status: "conflict", candidateRevision: candidate, parentRevision: baseRevision,
+        headRevision: "20000000-0000-4000-8000-000000000000" })
+    } },
+  }))
+  const call = { sessionID: "session", messageID: "message", id: "edit" }
+  const input = { expectedRevision: baseRevision, edits: [{ path: "src/index.ts", text: "keep" }] }
+  const conflict = JSON.parse((await getTool(tools).execute(input, call)).content)
+  expect(conflict.status).toBe("conflict")
+  const discard = tools.get(workspaceToolNames.discard)
+  if (!discard) throw new Error("Missing discard tool")
+  const transaction = ledger.transaction
+  ledger.transaction = async callback => {
+    started.resolve()
+    await resume.promise
+    return transaction(callback)
+  }
+  const pending = discard.execute({ candidateRevision: conflict.candidateRevision }, { ...call, id: "discard" })
+  await started.promise
+  if (scenario === "new operation") operation = "successor"
+  else turn = scenario
+  resume.resolve()
+  await expect(pending).rejects.toThrow(/changed|cancelled/)
+  operation = "original"
+  turn = "first"
+  expect(JSON.parse((await getTool(tools).execute(input, call)).content)).toEqual(conflict)
 })

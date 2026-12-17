@@ -43,14 +43,15 @@ function history(operationID: string, assistant = "msg_1") {
 }
 
 async function register(stub: DurableObjectStub, target: ReturnType<typeof workspace>,
-  messages: ReturnType<typeof history>, onClaim?: () => Promise<void>) {
+  messages: ReturnType<typeof history>, hooks: { onClaim?: () => Promise<void>; beforeLedger?: () => Promise<void> } = {}) {
   const paths = ["a.txt", "b.txt"]
   const plugin = dispatchedWorkspaceTools({
     workspace: target, readPaths: paths, writePaths: paths,
     ledger: { transaction: async callback => {
+      await hooks.beforeLedger?.()
       const value = await runInDurableObject(stub, (_, ctx) => ctx.storage.transaction(callback))
-      await onClaim?.()
-      onClaim = undefined
+      await hooks.onClaim?.()
+      hooks.onClaim = undefined
       return value
     } },
     store: { get: () => runInDurableObject(stub, (_, ctx) => new ConversationStore(ctx.storage).get()) },
@@ -164,7 +165,7 @@ it.each(callbacks)("scoped edit callback: %s", async (scenario, refusal) => {
     if (scenario === "during claim") await cancel()
     if (scenario === "rebound turn") await patch({ turnID: rebound.id, turns: [rebound] })
   }
-  const invoke = await register(stub, workspace(api, actions), messages, afterClaim)
+  const invoke = await register(stub, workspace(api, actions), messages, { onClaim: afterClaim })
   const delayed = () => invoke(workspaceToolNames.edit, "call_A", edit(origin, "a.txt"))
   if (scenario === "cancelled") await cancel()
   const next = runningTurn(crypto.randomUUID())
@@ -195,4 +196,39 @@ it.each(callbacks)("scoped edit callback: %s", async (scenario, refusal) => {
       expect(snapshot.intents[0]?.result).toBeUndefined()
     } else expect(snapshot.intents).toEqual([])
   }
+})
+
+it.each(["cancel", "replace", "retain"])("checks the live owner inside conflict discard: %s", async scenario => {
+  const id = crypto.randomUUID(), origin = crypto.randomUUID()
+  const stub = env.CONVERSATION.getByName(id)
+  const api = workspaceObjects(`light-test/${id}/`)
+  const actions: string[] = []
+  await createWorkspace(api, [], origin)
+  const first = runningTurn(id)
+  const dispatch = (turn: typeof first) => runInDurableObject(stub, (_, ctx) =>
+    new ConversationStore(ctx.storage).patch({ sessionID, phase: "running", turnID: turn.id, turns: [turn],
+      budgetReservation: { reservationID: id, dispatched: true } }))
+  await dispatch(first)
+  const target = workspace(api, actions)
+  const invoke = await register(stub, target, history(id))
+  const winner = await invoke(workspaceToolNames.edit, "winner", edit(origin, "a.txt"))
+  const conflict = await invoke(workspaceToolNames.edit, "loser", edit(origin, "b.txt"))
+  if (conflict.status !== "conflict" || typeof conflict.candidateRevision !== "string") throw new Error("Expected conflict")
+  const handle = { candidateRevision: conflict.candidateRevision }
+  const original = await readWorkspaceRevision(api, handle.candidateRevision)
+  const discard = await register(stub, target, history(id), { async beforeLedger() {
+    if (scenario === "replace") await dispatch({ ...first, id: "replacement" })
+    if (scenario === "cancel") {
+      const cancelled = { ...first, cancellation: { requested: true, observedStop: false, settled: false } }
+      await dispatch(cancelled)
+    }
+  } })
+  const pending = discard(workspaceToolNames.discard, "discard", handle)
+  const expected = scenario === "retain" ? { ...conflict, status: "discarded" } : conflict
+  if (scenario === "retain") expect(await pending).toEqual(expected)
+  else await expect(pending).rejects.toThrow(scenario === "cancel" ? revoked : "Workspace edit turn changed")
+  expect(await invoke(workspaceToolNames.editResult, "observe", handle)).toEqual(expected)
+  expect(await readWorkspaceRevision(api, handle.candidateRevision)).toEqual(original)
+  expect(await readWorkspaceHead(api)).toEqual({ revisionID: winner.revisionID })
+  expect(actions).toEqual(["workspace-edit", "workspace-edit"])
 })

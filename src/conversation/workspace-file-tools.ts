@@ -31,8 +31,8 @@ export interface WorkspaceToolsPluginOptions {
   ledger: WorkspaceToolLedger
   /** Resolves to the persisted dispatched reservation/operation identifier. */
   operationID: (call: ToolIdentity) => Promise<string>
-  /** Embedded hosts recheck prompt ownership before claiming and before sending an edit. */
-  editTurnID?: (call: ToolIdentity, operationID: string) => Promise<string>
+  /** Embedded hosts check prompt ownership and read live dispatch state from the discard transaction when supplied. */
+  editTurnID?: (call: ToolIdentity, operationID: string, tx?: Pick<LedgerTransaction, "get">) => Promise<string>
 }
 
 type ToolIdentity = { sessionID: string; messageID: string; callID: string }
@@ -55,6 +55,7 @@ type Intent = {
   inputDigest: string
   candidateID: string
   expectedRevision: string
+  turnID?: string
   discarded?: true
   result?: EditResult
 }
@@ -195,14 +196,13 @@ async function claimIntent(ledger: WorkspaceToolLedger, key: string, proposed: I
 }
 
 async function saveResult(ledger: WorkspaceToolLedger, key: string, intent: Intent, result: EditResult): Promise<EditResult> {
-  if (!terminal(result)) return result
   return ledger.transaction(async transaction => {
     const current = await transaction.get<unknown>(key)
     if (!sameIntent(current, intent) || current.candidateID !== intent.candidateID) throw new Error("workspace tool intent changed during publication")
     // A delayed inspection must not overwrite a terminal decision.
     const saved = savedResult(current)
     if (saved) return saved
-    await transaction.put(key, { ...current, result })
+    if (terminal(result)) await transaction.put(key, { ...current, result })
     return result
   })
 }
@@ -305,6 +305,7 @@ async function resolveEdit(
     ...identity,
     inputDigest,
     candidateID: crypto.randomUUID(),
+    ...(turnID ? { turnID } : {}),
     expectedRevision: input.expectedRevision,
   }
   const claimed = await claimIntent(options.ledger, key, proposed)
@@ -331,13 +332,27 @@ function toolText(value: unknown): string {
   return JSON.stringify(value)
 }
 
+async function discardConflict(options: WorkspaceToolsPluginOptions, tx: LedgerTransaction, intent: Intent,
+  { call, turnID, key }: { call: ToolIdentity; turnID?: string; key: string }) {
+  if (validateResult(intent.result, intent)?.status !== "conflict") throw new Error("Inspect a confirmed conflict before discarding")
+  if (options.editTurnID) {
+    const active = await options.editTurnID(call, intent.operationID, tx)
+    if (!active || active !== turnID || active !== intent.turnID) throw new Error("Workspace edit turn changed")
+  } else if (intent.turnID || await options.operationID(call) !== intent.operationID) {
+    throw new Error("Workspace edit operation changed")
+  }
+  const discarded: Intent = { ...intent, discarded: true }
+  await tx.put(key, discarded)
+  return discarded
+}
+
 async function editReceipt(options: WorkspaceToolsPluginOptions, raw: unknown, context: unknown, discard = false) {
   if (!record(raw) || !hasExactKeys(raw, "candidateRevision")) throw new TypeError("workspace edit result requires a candidate revision")
   const candidate = checkedRevision(raw.candidateRevision, "candidate revision")
   const call = openCodeToolIdentity(context)
   const { sessionID } = call
   const operationID = boundedID(await options.operationID(call), "operation id")
-  if (discard) await options.editTurnID?.(call, operationID)
+  const turnID = discard ? await options.editTurnID?.(call, operationID) : undefined
   const receipt = await options.ledger.transaction(async tx => {
     const key = await tx.get<string>(editHandleKey(operationID, sessionID, candidate))
     if (!key) throw new Error("No edit receipt for this operation")
@@ -346,9 +361,7 @@ async function editReceipt(options: WorkspaceToolsPluginOptions, raw: unknown, c
       throw new Error("No edit receipt for this operation")
     }
     if (discard && !intent.discarded) {
-      if (validateResult(intent.result, intent)?.status !== "conflict") throw new Error("Inspect a confirmed conflict before discarding")
-      intent.discarded = true
-      await tx.put(key, intent)
+      return { key, intent: await discardConflict(options, tx, intent, { call, turnID, key }) }
     }
     return { key, intent }
   })
