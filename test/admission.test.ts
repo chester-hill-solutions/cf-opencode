@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
+import type { ConversationAdmissions } from "../src/conversation/admissions"
+import { ConversationStore } from "../src/state"
+import { newTurn, turnDigest } from "../src/turns"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
@@ -112,7 +115,10 @@ describe("simultaneous admissions", () => {
       const fake = fakeContainer()
       instance.transport = fake.transport
       const { slackAdapter } = instance as unknown as { slackAdapter: { slack: () => Promise<unknown> } }
-      slackAdapter.slack = async () => ({ ok: true, messages: [] })
+      slackAdapter.slack = async () => ({ ok: true, messages: [
+        { ts: "0.9", user: "U1", text: "<@UOLD> !remember revoked-dm" },
+        { ts: "0.8", user: "U1", text: "<@UOLD> valid context" },
+      ] })
       const dm = async (text: string, ts: string) => (await instance.fetch(new Request("https://conversation/slack", {
         method: "POST", body: JSON.stringify({ eventID: "event-" + ts,
           event: { type: "message", user: "U1", channel: "D454", channel_type: "im", ts, text } }),
@@ -120,7 +126,8 @@ describe("simultaneous admissions", () => {
       expect(await dm("first turn", "1")).toMatchObject({ ok: true, sessionID: "ses_1" })
       expect(fake.prompts[0]).toContain("owner-454")
       expect(fake.prompts[0]).toContain("shared-454")
-      expect(fake.prompts[0]).not.toContain("foreign-454")
+      expect(fake.prompts[0]).toContain("valid context")
+      expect(fake.prompts[0]).not.toMatch(/foreign-454|revoked-dm/)
       expect(await dm("follow up", "2")).toMatchObject({ queued: true })
       const stored = await runtime.storage.get<{ queue: { text: string }[] }>("state")
       const queued = stored?.queue[0]?.text
@@ -134,7 +141,33 @@ describe("simultaneous admissions", () => {
       await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
       expect(fake.prompts[1]).toContain("follow up")
       expect(fake.prompts[1]).not.toMatch(/(?:owner|shared|foreign)-454/)
-      expect(queued).not.toMatch(/(?:owner|shared|foreign)-454/)
+      expect(queued).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
+    })
+  })
+
+  it("preserves a legacy Slack queue payload and its original digest across eviction and dispatch", async () => {
+    const stub = () => env.CONVERSATION.getByName("DOLD:dm")
+    const text = '<memory scope="user">\n- legacy-454 café\n</memory>\n\nold request'
+    const digest = "2c60ded8bb130a01553a113da0ebd942"
+    expect(await turnDigest({ text, delivery: "queue" })).toBe(digest)
+    const turn = newTurn({ state: "queued", delivery: "queue", digest })
+    await runInDurableObject(stub(), async instance => {
+      const admissions: ConversationAdmissions = Reflect.get(instance, "admissions")
+      Reflect.get(instance, "slackAdapter").slack = async () => ({ ok: true })
+      expect(await admissions.enqueue(text, { channel: "DOLD" }, { turn })).toMatchObject({ kind: "enqueued" })
+    })
+    await evictDurableObject(stub())
+    await runInDurableObject(stub(), async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      expect((await store.get()).queue?.[0]).toMatchObject({ text, turnID: turn.id })
+      expect((await store.getTurn(turn.id))?.digest).toBe(digest)
+      const fake = fakeContainer()
+      instance.transport = fake.transport
+      Reflect.get(instance, "slackAdapter").slack = async () => ({ ok: true })
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      expect(fake.prompts).toHaveLength(1)
+      expect(JSON.parse(fake.prompts[0] ?? "{}")).toMatchObject({ text })
+      expect((await store.getTurn(turn.id))?.digest).toBe(digest)
     })
   })
 

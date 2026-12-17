@@ -204,6 +204,20 @@ async function withRetrieval(check: (f: Retrieval) => Promise<void>, options: { 
   }, options.legacy ? null : selected, options.queued)
 }
 
+it.each([false, true])("filters prior bot commands in scoped history with no current ID (queued: %s)", async queued => {
+  await withRetrieval(async f => {
+    expect(f.env.SLACK_BOT_USER_ID).toBeUndefined()
+    const ts = queued ? f.ts : message.ts
+    f.history.mockResolvedValueOnce(Response.json({ ok: true, messages: [
+      { ...message, ts, text: "<@UPREVIOUS> !remember team revoked-history" },
+      { ...message, ts, text: "<@UPREVIOUS> ordinary context" },
+    ] }))
+    const output = await f.read()
+    expect(output).toContain("ordinary context")
+    expect(output).not.toContain("revoked-history")
+  }, { queued })
+})
+
 it("retrieves a lost channel window before acknowledgement once, even across competing calls and reload", async () => {
   await withRetrieval(async f => {
     expect(JSON.stringify(f.runtime.rows)).toContain("use slack_history once")

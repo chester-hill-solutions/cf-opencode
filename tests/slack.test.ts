@@ -109,6 +109,21 @@ describe("formatSlackHistory", () => {
     expect(formatSlackHistory(rows, channel)).toEqual({ text: "someone: ordinary message", partial: false })
   })
 
+  test.each(["", "UNEW"])("ignores historical command mentions with current bot %s", botUserId => {
+    const rows = [
+      { ts: "9.5", text: "<@UOLD> !remember team removed-marker" },
+      { ts: "9.6", text: "<@UOLD|previous>\n!REMEMBER personal-marker" },
+      { ts: "9.7", text: "<@UOLD> <@UOTHER> !forget 1 confirm private-id" },
+      { ts: "9.8", text: "<@UOLD> please explain !remember" },
+      { ts: "9.9", text: "<@UOLD> !remembered yesterday" },
+    ]
+    for (const scope of [channel, thread]) {
+      expect(formatSlackHistory(rows, { ...scope, botUserId })).toEqual({
+        text: "someone: <@UOLD> please explain !remember\nsomeone: <@UOLD> !remembered yesterday", partial: false,
+      })
+    }
+  })
+
   test("compares seconds and fractions exactly, excluding equivalent timestamps and later messages", () => {
     const rows = [
       { ts: "9.999", text: "first" },

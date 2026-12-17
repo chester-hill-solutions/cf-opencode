@@ -182,15 +182,16 @@ function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackH
     if (!earlier(row.ts, scope.excludeTs)) return
     if (!priorEdit(row.edited, row.ts, scope.excludeTs)) return { partial: true }
   }
-  const text = historyText(row.text, botUserId)
+  const text = historyText(row.text)
   if (!text) return
   return { text: text.slice(0, 500), partial: text.length > 500 }
 }
 
-function historyText(raw: string | undefined, botUserId: string) {
+function historyText(raw: string | undefined) {
   const text = raw?.replace(/\s+/g, " ").trim()
-  // A prior command can contain the entire note even after it was forgotten.
-  if (!text || /^!(?:remember|forget|memory)(?:\s|$)/i.test(stripSlackMention(text, botUserId))) return
+  // Old commands may address a previous installation. Only skip mentions
+  // at the start of a command; preserve ordinary mentions and quoted prose.
+  if (!text || /^(?:<@[a-z0-9]+(?:\|[^<>]+)?>\s*)*!(?:remember|forget|memory)(?:\s|$)/i.test(text)) return
   return text
 }
 

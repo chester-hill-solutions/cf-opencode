@@ -29,15 +29,21 @@ async function model(request) {
   assert.equal(body.model, channelModel)
   assert.deepEqual(body.tools.map(tool => tool.function.name), ["slack_history"])
   assert.equal(body.messages.filter(m => m.role === "user").length, 1)
+  const prompt = body.messages.find(m => m.role === "user").content
+  const serialized = JSON.stringify(body)
+  assert.ok(!/revoked-history|synthetic-personal-note/.test(serialized), "private history or DM marker")
+  if (current.name === "queued") assert.ok(!serialized.includes("synthetic-team-note"), "queued note after restart")
+  else assert.ok(JSON.stringify(prompt).includes("synthetic-team-note"), "immediate team context missing")
   const last = body.messages.at(-1)
   const first = ++current.calls === 1
   assert.ok(current.calls <= 2)
   assert.equal(last.role, first ? "user" : "tool")
   for (const item of cases) {
-    if (first || item !== current) assert.ok(!JSON.stringify(body).includes(item.marker), "stale Slack disclosure")
+    if (first || item !== current) assert.ok(!serialized.includes(item.marker), "stale Slack disclosure")
   }
   if (first) {
-    assert.match(last.content, /Slack history was unavailable/)
+    if (["direct", "queued"].includes(current.name)) assert.match(last.content, /ordinary context/)
+    else assert.match(last.content, /Slack history was unavailable/)
     return stream(true)
   }
   if (current.name === "direct") await resume.promise
@@ -58,11 +64,16 @@ async function history(request) {
   assert.deepEqual(body, direct ? { channel, latest: thread, inclusive: false, limit: 20 } : { channel, ts: thread, limit: 60 })
   const item = direct ? cases[0] : current === cases[0] ? cases[1] : current
   assert.ok(++item.reads <= 2, "duplicate history read")
-  if (item.reads === 1) return Response.json({ ok: false })
+  const ts = direct ? "1709999999.000001" : thread
+  const command = { ts, user: "UOTHER", text: "<@UPREVIOUS> !remember team revoked-history" }
+  if (item.reads === 1) {
+    if (!["direct", "queued"].includes(item.name)) return Response.json({ ok: false })
+    return Response.json({ ok: true, messages: [command, { ts, user: "UOTHER", text: "<@UPREVIOUS> ordinary context" }] })
+  }
   if (item.name === "queued") comparison = await get("compare")
   if (item.name === "retry") return new Response(null, { status: 429, headers: { "retry-after": "0.01" } })
   return Response.json({ ok: true, messages: [
-    { ts: direct ? "1709999999.000001" : thread, user: "UOTHER", text: item.marker },
+    command, { ts, user: "UOTHER", text: item.marker },
     { channel: "COTHER", thread_ts: "1.1", ts: "1.1", user: "UOTHER", text: "wrong thread" },
   ] })
 }
