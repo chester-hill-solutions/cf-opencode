@@ -206,6 +206,32 @@ describe("ConversationSlackAdapter delivery controls", () => {
     expect(forget).not.toHaveBeenCalled()
   })
 
+  test.each(["user", "channel_type"] as const)("keeps a DM-shaped message team-only without %s", async missing => {
+    const entry = { id: "u1", text: "personal-marker", at: 1 }
+    const context = vi.fn(async () => ({ team: [{ ...entry, text: "team-marker" }], user: [entry] }))
+    const remember = vi.fn(async () => ({ ok: true, entry }))
+    const forget = vi.fn(async () => ({ ok: true, entry }))
+    const f = fixture({ memory: { context, remember, forget } })
+    // Admit the thread even without channel_type so an ignored event cannot pass.
+    f.setState({ phase: "idle", queue: [], slackEngaged: true })
+    const message: SlackEventRequest["event"] = {
+      type: "message", channel: "D1", channel_type: "im", user: "U1", ts: "2.0", thread_ts: "1.0",
+    }
+    delete message[missing]
+    for (const [i, text] of ["!memory", "!remember personal-marker", "!forget 1", "hello"].entries()) {
+      await f.adapter.onEvent({ eventID: "event-" + i, event: { ...message, text } })
+    }
+    expect(f.replies).toHaveLength(3)
+    expect(f.replies[0]).toContain("team-marker")
+    expect(f.replies.join(" ")).not.toContain("personal-marker")
+    expect(remember).not.toHaveBeenCalled()
+    expect(forget).not.toHaveBeenCalled()
+    expect(context.mock.calls).toEqual([[undefined], [undefined]])
+    const prompt = f.calls.find(([action]) => action === "prompt")?.[1]
+    expect(prompt).toMatchObject({ text: expect.stringContaining("team-marker") })
+    expect(prompt).toMatchObject({ text: expect.not.stringContaining("personal-marker") })
+  })
+
   test("binds personal commands to the sender and matching DM destination", async () => {
     const entry = { id: "u1", text: "personal-marker", at: 1 }
     const context = vi.fn(async () => ({ team: [], user: [entry] }))
