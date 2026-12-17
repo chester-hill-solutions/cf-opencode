@@ -1,4 +1,4 @@
-import { OpenCodeWorkerd } from "@opencode/sdk/workerd"
+import { OpenCodeWorkerd } from "../../runtime/opencode/workerd"
 import { OpenCodeHarness } from "agents/harness/opencode"
 import { ACCOUNTING_POLICY_CONFIG } from "../accounting-policy"
 import type { Env } from "../env"

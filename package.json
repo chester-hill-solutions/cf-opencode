@@ -62,7 +62,6 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@modelcontextprotocol/server": "2.4.0",
     "@opencode/client": "2.4.2",
-    "@opencode/sdk": "2.4.2",
     "agents": "0.34.1",
     "better-auth": "1.7.30",
     "cookie": "^1.0.0",
@@ -104,9 +103,6 @@
     "wrangler": "^4.169.0"
   },
   "overrides": {
-    "@effect/platform-node": "4.1.0",
-    "@effect/platform-node-shared": "4.1.0",
-    "effect": "4.1.0",
     "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
     "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
     "@chester-hill-solutions/encoding": "./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",

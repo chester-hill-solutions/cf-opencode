@@ -4,7 +4,7 @@
     "owner": "Worker adapter",
     "policy": "worker",
     "entry": "src/index.ts",
-    "lockSha256": "f3aa36a37d533ef83444387746d0527d57cdaf2e98a92ea04a64e869e201909f",
+    "lockSha256": "2d4d5074d98055fc51812800e7387871e9db83aa35fe83fe0fbd3d16b6ba9acf",
     "allowed": {
       "@aboiteau/ui": "0.1.0",
       "@better-auth/drizzle-adapter": "1.7.30",
@@ -34,12 +34,13 @@
     "owner": "Isolated executor",
     "policy": "guest",
     "entry": "runtime/opencode/server.ts",
-    "lockSha256": "117526b8eebe909f588e5e8bfd3a7497a84377b31f7f786525e9cea131e178c1",
+    "lockSha256": "1d0d6a6154957b620adef1294316b3d811d40fd34737fc2087b23cc2d37fe3c5",
     "allowed": {
       "@effect/platform-node": "4.1.0",
       "@effect/platform-node-shared": "4.1.0",
       "@opencode/plugin": "2.4.2",
       "@opencode/schema": "2.4.2",
+      "@opencode/sdk": "2.4.2",
       "@opencode/server": "2.4.2",
       "@opencode/util": "2.4.2",
       "effect": "4.1.0"
