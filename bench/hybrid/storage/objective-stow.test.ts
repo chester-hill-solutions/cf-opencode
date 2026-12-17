@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger"
 import { openObjectiveStow } from "./objective-stow.mjs"
 
 const operation = "approved-turn:patch_contract"
@@ -10,11 +11,11 @@ const files = [
   { path: "contract.json", mode: 0o644, data: new TextEncoder().encode('{"mills":1000}\n') },
 ]
 
-async function fixture(run: (store: Awaited<ReturnType<typeof openObjectiveStow>>) => Promise<void>) {
+async function fixture(run: (store: Awaited<ReturnType<typeof openObjectiveStow>>, root: string) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "objective-stow-"))
   try {
     const store = await openObjectiveStow(root)
-    try { await run(store) } finally { await store.close() }
+    try { await run(store, root) } finally { await store.close() }
   } finally { await rm(root, { recursive: true, force: true }) }
 }
 
@@ -66,4 +67,28 @@ test("missing intermediate ancestry cannot turn a stored receipt into evidence o
     expect((await store.lookup(operation)).status).toBe("committed")
     expect((await store.lookup("loser")).status).toBe("conflict")
     expect(await store.writes()).toBe(before)
+  }), 20_000)
+
+test("a retired receipt writer leaves the published edit pending and readable without repair", () =>
+  fixture(async (store, root) => {
+    const base = await store.seed(files)
+    await expect(store.edit(operation, base.revisionID, [files[0]], () => false)).rejects.toThrow("owner retired")
+    const selected = await store.head()
+    expect(selected).not.toBe(base.revisionID)
+    const middle = await store.advance()
+    await store.advance()
+    const writes = await store.writes()
+    await store.restart()
+    const ledger = await openStandaloneWorkspaceLedger(join(root, "objective-owner"))
+    try {
+      const pending = () => ledger.transaction(tx => tx.get("objective-edit:v1:" + operation))
+      const before = await pending()
+      expect(before).toMatchObject({ operationID: operation, revisionID: selected, status: "unknown" })
+      expect((await store.lookup(operation, { withholdRevision: middle })).status).toBe("unknown")
+      expect(await store.lookup(operation)).toEqual({
+        operationID: operation, parentRevision: base.revisionID, revisionID: selected, status: "committed",
+      })
+      expect(await pending()).toEqual(before)
+      expect(await store.writes()).toBe(writes)
+    } finally { await ledger.close() }
   }), 20_000)

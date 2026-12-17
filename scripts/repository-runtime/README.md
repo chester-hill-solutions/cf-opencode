@@ -165,15 +165,26 @@ Work records that locator with a digest of the original seal in the same
 transaction. A retry cannot attach or replace a selection. That transaction
 does not include the prior Stow write or any provider send.
 
-Roll back the first result transaction, then lose the caller's reply after
-commit. Stow has already recorded a terminal outcome: this does **not**
-simulate a crash between publication and persistence of the edit receipt.
+In the 1000 and 999 cases, retire the SQLite receipt writer after Stow
+publishes the edit. The ledger's pre-commit fence rolls back the terminal
+update, leaving the original intent. Restart native Stow and reopen the
+ledger. Look up the operation derived from the approved turn, require a
+committed outcome and read that revision without another PUT. The
+[pending-intent control](../../bench/hybrid/storage/objective-stow.test.ts)
+also withholds intermediate ancestry after HEAD moves: the answer stays
+unknown until the chain is available, and neither read repairs the intent.
+The lost-provider-response case retains the terminal edit receipt.
+
+This is a transaction rollback followed by service restart, not loss of
+the entire host: the trusted adapter still holds the original review plan.
+Separately, roll back the first Work result transaction and lose the
+caller's reply after commit.
 Before any finalizer retry, evict Conversation and Settings, advance Stow
 HEAD with identical files and reopen the service and SQLite edit ledger.
 The [host](continuity.ts) also stages a readable losing edit. Reject it,
 a different committed operation and a substituted parent or revision.
-Withholding intermediate ancestry must give `unknown` even when the
-terminal receipt exists. Count Stow PUTs separately from the intentional
+Withholding intermediate ancestry must give `unknown` with either a pending
+intent or a terminal receipt. Count Stow PUTs separately from the intentional
 competing writes.
 The owner lookup must revalidate the claimed approval and retained patch,
 select the committed ledger result and reconstruct the selected tree

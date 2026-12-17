@@ -8,7 +8,7 @@ export type Outcome = {
 }
 export function openObjectiveStow(root: string): Promise<{
   seed(files: File[]): Promise<Revision>
-  edit(operationID: string, parentRevision: string, files: File[]): Promise<Revision>
+  edit(operationID: string, parentRevision: string, files: File[], receiptCurrent?: () => boolean): Promise<Revision>
   advance(): Promise<string>
   head(): Promise<string>
   restart(): Promise<void>
