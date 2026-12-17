@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
-import { PGlite } from "@electric-sql/pglite"
+import { PGlite, type Transaction } from "@electric-sql/pglite"
 import { acquire } from "./journal/controller"
 import { attemptPair, initializePair, scope, type Transition } from "./pair-store"
 import { pair } from "./snapshot/store"
@@ -17,18 +17,33 @@ export async function locked<T>(root: string, marker: string, bootstrap: boolean
     if (!valid) throw new Error("Wrong database path")
     lock.check()
     const db = await PGlite.create(path, { relaxedDurability: false })
-    try { return await run(db) } finally { await db.close() }
+    try {
+      if (bootstrap) {
+        await db.exec("CREATE TABLE fixture(marker text PRIMARY KEY)")
+        await db.query("INSERT INTO fixture VALUES ($1)", [marker])
+      } else {
+        const { rows } = await db.query<{ marker: string }>("SELECT marker FROM fixture")
+        if (rows.length !== 1 || rows[0]?.marker !== marker) throw new Error("Wrong fixture")
+        await revision(db)
+      }
+      return await run(db)
+    } finally { await db.close() }
   } finally {
     lock.release()
   }
 }
 
+async function revision(db: PGlite | Transaction) {
+  const { rows } = await db.query<{ version: number }>("SELECT version FROM revisions ORDER BY version")
+  const versions = rows.map(row => row.version).join(",")
+  if (versions === "1,2") return 2
+  if (versions === "1") return 1
+  throw new Error("Unsupported schema")
+}
+
 export async function migrate(db: PGlite, staged?: () => void) {
   return db.transaction(async tx => {
-    const { rows } = await tx.query<{ version: number }>("SELECT version FROM revisions ORDER BY version")
-    const versions = rows.map(row => row.version).join(",")
-    if (versions === "1,2") return false
-    if (versions !== "1") throw new Error("Unsupported schema")
+    if (await revision(tx) === 2) return false
     await tx.exec(`
       CREATE TABLE migrated(scope text PRIMARY KEY REFERENCES owners);
       INSERT INTO migrated SELECT scope FROM owners;

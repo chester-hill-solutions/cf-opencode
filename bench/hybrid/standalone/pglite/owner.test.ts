@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import type { PGlite } from "@electric-sql/pglite"
 import { start } from "./journal/contender"
 import { admission, locked, migrate } from "./owner"
@@ -109,6 +109,17 @@ test.skipIf(process.platform !== "linux")("PGlite: one writer, interrupted upgra
     const original = await race(root, marker)
     await interrupt(root)
     await locked(root, marker, false, db => recover(db, original))
+    // A valid cluster in another private root still has a regular PG_VERSION.
+    const wrong = mkdtempSync("/tmp/port-journal-")
+    const foreign = crypto.randomUUID()
+    try {
+      writeFileSync(wrong + "/marker", foreign, { flag: "wx", mode: 0o600 })
+      renameSync(root + "/db", wrong + "/db")
+      await expect(locked(wrong, foreign, false, async () => {
+        throw new Error("Admitted a misplaced cluster")
+      })).rejects.toThrow("Wrong fixture")
+      renameSync(wrong + "/db", root + "/db")
+    } finally { rmSync(wrong, { recursive: true, force: true }) }
     await locked(root, marker, false, async db => {
       await verifyPair(db, 2, pair(-2))
       expect(await migrate(db)).toBe(false)
@@ -117,5 +128,8 @@ test.skipIf(process.platform !== "linux")("PGlite: one writer, interrupted upgra
       await expect(migrate(db)).rejects.toThrow("Unsupported schema")
       await verifyPair(db, 2, pair(-2))
     })
+    await expect(locked(root, marker, false, async () => {
+      throw new Error("Admitted an incompatible schema")
+    })).rejects.toThrow("Unsupported schema")
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 90_000)
