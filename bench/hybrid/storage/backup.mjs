@@ -1,4 +1,4 @@
-import { WORKSPACE_VERSION, workspaceBackupKeySet, workspaceRestoreKeySet } from "./workspace.mjs"
+import { WORKSPACE_VERSION, WRITER_UUID, workspaceBackupKeySet, workspaceRestoreKeySet } from "./workspace.mjs"
 
 const FORMAT = "aboiteau-logical-object-set"
 const VERSION = 1
@@ -195,8 +195,11 @@ export async function exportWorkspaceObjects(api, revisionID) {
 }
 
 /** Restore only into a newly created empty fixture, verifying all content before publishing `head`. */
-export async function restoreObjects(api, snapshot, { headKey = HEAD_KEY, validateBeforeHead } = {}) {
-  keyValue(headKey)
+export async function restoreObjects(api, snapshot) {
+  return restoreObjectSet(api, snapshot, HEAD_KEY)
+}
+
+async function restoreObjectSet(api, snapshot, headKey, validateBeforeHead) {
   if (!isRecord(snapshot) || snapshot.format !== FORMAT || snapshot.version !== VERSION || !Array.isArray(snapshot.objects)) {
     invalid("unsupported snapshot format")
   }
@@ -215,6 +218,9 @@ export async function restoreObjects(api, snapshot, { headKey = HEAD_KEY, valida
   if (new Set(objects.map((value) => value.key)).size !== objects.length) invalid("snapshot contains duplicate keys")
   enforceLimits(objects.map(({ key, data, contentType, metadata }) => ({ key, data: encode(data), ...(contentType === undefined ? {} : { contentType }), ...(metadata === undefined ? {} : { metadata }) })))
 
+  if (headKey !== WORKSPACE_HEAD_KEY && objects.some(value => value.key === WORKSPACE_HEAD_KEY)) {
+    invalid("workspace head requires checkpoint-verified restore")
+  }
   await api.create()
   if ((await listed(api)).length !== 0) invalid("destination is not empty")
 
@@ -231,8 +237,9 @@ export async function restoreObjects(api, snapshot, { headKey = HEAD_KEY, valida
   return { restoredObjects: objects.length, restoredBytes: objects.reduce((sum, value) => sum + value.data.byteLength, 0) }
 }
 
-/** Restore a workspace object set only after its full named ancestry validates in the private destination. */
-export async function restoreWorkspaceObjects(api, snapshot) {
+/** The trusted caller retains the committed revision independently of the archive. */
+export async function restoreWorkspaceObjects(api, snapshot, expectedRevisionID) {
+  if (typeof expectedRevisionID !== "string" || !WRITER_UUID.test(expectedRevisionID)) invalid("expected workspace checkpoint is required")
   if (!isRecord(snapshot) || !Array.isArray(snapshot.objects)) invalid("workspace snapshot is malformed")
   const heads = snapshot.objects.filter(value => isRecord(value) && value.key === WORKSPACE_HEAD_KEY)
   if (heads.length !== 1) invalid("workspace snapshot must contain exactly one head")
@@ -241,14 +248,12 @@ export async function restoreWorkspaceObjects(api, snapshot) {
   try { head = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(headBytes)) } catch { invalid("workspace head is malformed") }
   if (!isRecord(head) || Object.keys(head).length !== 2 || head.schemaVersion !== WORKSPACE_VERSION ||
     typeof head.revisionID !== "string" || !/^[0-9a-f-]{36}$/i.test(head.revisionID)) invalid("workspace head is unsupported")
+  if (head.revisionID !== expectedRevisionID) invalid("workspace head differs from expected checkpoint")
   const snapshotKeys = snapshot.objects.map(value => keyValue(value.key)).sort()
   if (new Set(snapshotKeys).size !== snapshotKeys.length) invalid("workspace snapshot contains duplicate keys")
-  return restoreObjects(api, snapshot, {
-    headKey: WORKSPACE_HEAD_KEY,
-    validateBeforeHead: async destination => {
-      const expected = await workspaceRestoreKeySet(destination, head.revisionID)
-      if (JSON.stringify(expected.keys) !== JSON.stringify(snapshotKeys)) invalid("workspace ancestry key set differs from the selected revision")
-    },
+  return restoreObjectSet(api, snapshot, WORKSPACE_HEAD_KEY, async destination => {
+    const expected = await workspaceRestoreKeySet(destination, expectedRevisionID)
+    if (JSON.stringify(expected.keys) !== JSON.stringify(snapshotKeys)) invalid("workspace ancestry key set differs from the selected revision")
   })
 }
 

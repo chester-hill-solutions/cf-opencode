@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { exportWorkspaceObjects, restoreWorkspaceObjects } from "./backup.mjs"
+import { workspacePhase } from "./workspace-api.mjs"
+import { exportWorkspaceObjects, restoreObjects, restoreWorkspaceObjects } from "./backup.mjs"
 import {
   applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision, readWorkspaceWriters,
   reserveNativeWorkspaceWriter,
@@ -77,7 +78,7 @@ test("exports a named immutable ancestry while an editor advances live head and 
   assert.equal(snapshot.objects.some(value => value.key === `workspace/revisions/${advance.revisionID}`), false)
 
   const destination = memoryApi()
-  await restoreWorkspaceObjects(destination, snapshot)
+  await restoreWorkspaceObjects(destination, snapshot, selected.revisionID)
   assert.deepEqual(await exportWorkspaceObjects(destination, selected.revisionID), snapshot)
   assert.deepEqual(await readWorkspaceHead(destination), { revisionID: selected.revisionID })
   const restored = await readWorkspaceRevision(destination, selected.revisionID)
@@ -102,7 +103,7 @@ test("backup exports only committed named content while a writer and candidate r
   const headRecord = JSON.parse(decoder.decode(Uint8Array.from(atob(snapshot.objects.find(value => value.key === HEAD).data), char => char.charCodeAt(0))))
   assert.deepEqual(Object.keys(headRecord).sort(), ["revisionID", "schemaVersion"], "backup captures committed content, not live writer authority")
   const destination = memoryApi()
-  await restoreWorkspaceObjects(destination, snapshot)
+  await restoreWorkspaceObjects(destination, snapshot, base.revisionID)
   const restoredWriters = await readWorkspaceWriters(destination)
   assert.equal(restoredWriters.owner, null)
   assert.deepEqual(restoredWriters.queue, [])
@@ -122,13 +123,38 @@ test("interrupted or corrupt restore leaves the staged destination without a pub
       return interruptedDestination.put(...args)
     },
   }
-  await assert.rejects(restoreWorkspaceObjects(interrupted, snapshot), /interrupted before head/)
+  await assert.rejects(restoreWorkspaceObjects(interrupted, snapshot, selected.revisionID), /interrupted before head/)
   assert.equal(interruptedDestination.objects.has(HEAD), false)
 
   const corrupt = structuredClone(snapshot)
   const blob = corrupt.objects.find(value => value.key.startsWith("workspace/blobs/"))
   blob.data = `${blob.data.slice(0, -4)}AAAA`
   const corruptDestination = memoryApi()
-  await assert.rejects(restoreWorkspaceObjects(corruptDestination, corrupt))
+  await assert.rejects(restoreWorkspaceObjects(corruptDestination, corrupt, selected.revisionID))
   assert.equal(corruptDestination.objects.has(HEAD), false)
+})
+
+test("only the independently retained checkpoint may publish a workspace head", async () => {
+  const { source, base, selected } = await fixture()
+  const before = source.writeCount()
+  const { revisionID: expectedRevisionID } = await readWorkspaceHead(source)
+  const stale = await exportWorkspaceObjects(source, base.revisionID)
+  const current = await exportWorkspaceObjects(source, selected.revisionID)
+  const destination = memoryApi()
+  let creates = 0
+  const create = destination.create
+  destination.create = async () => { creates++; await create() }
+
+  await assert.rejects(workspacePhase(destination, "workspace-restore", { snapshot: stale, expectedRevisionID }), /differs from expected checkpoint/)
+  await assert.rejects(workspacePhase(destination, "workspace-restore", { snapshot: current }), /checkpoint is required/)
+  await assert.rejects(restoreObjects(destination, stale), /checkpoint-verified restore/)
+  assert.equal(creates, 0)
+  assert.equal(destination.writeCount(), 0)
+  assert.equal(destination.objects.has(HEAD), false)
+
+  await workspacePhase(destination, "workspace-restore", { snapshot: current, expectedRevisionID })
+  assert.deepEqual(await readWorkspaceHead(destination), { revisionID: selected.revisionID })
+  assert.deepEqual(await exportWorkspaceObjects(destination, expectedRevisionID), current)
+  assert.deepEqual(await exportWorkspaceObjects(source, base.revisionID), stale)
+  assert.equal(source.writeCount(), before)
 })

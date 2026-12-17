@@ -39,7 +39,7 @@ export async function workspacePhase(api, name, payload) {
     case "workspace-export":
       return exportWorkspaceObjects(api, payload.revisionID)
     case "workspace-restore":
-      return restoreWorkspaceObjects(api, payload.snapshot)
+      return restoreWorkspaceObjects(api, payload.snapshot, payload.expectedRevisionID)
     case "workspace-restore-interrupted": {
       let puts = 0
       const interrupted = {
@@ -52,7 +52,7 @@ export async function workspacePhase(api, name, payload) {
         },
       }
       try {
-        await restoreWorkspaceObjects(interrupted, payload.snapshot)
+        await restoreWorkspaceObjects(interrupted, payload.snapshot, payload.expectedRevisionID)
         return { status: "unexpected_success", headPublished: true, attemptedPuts: puts }
       } catch {
         let headPublished = false

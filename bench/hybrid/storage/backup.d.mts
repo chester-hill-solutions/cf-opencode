@@ -6,4 +6,4 @@ interface RestoreDestination extends WorkspaceObjectAPI {
 }
 
 export function exportWorkspaceObjects(api: WorkspaceObjectAPI, revisionID: string): Promise<unknown>
-export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown): Promise<{ restoredObjects: number; restoredBytes: number }>
+export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown, expectedRevisionID: string): Promise<{ restoredObjects: number; restoredBytes: number }>

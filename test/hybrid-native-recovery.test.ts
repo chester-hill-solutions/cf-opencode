@@ -193,7 +193,7 @@ async function restoreWinner(fixture: Workspace, winner: string, excluded: strin
       const page = await env.CHECKPOINTS.list({ prefix })
       return { keys: page.objects.map(row => row.key.slice(prefix.length)), truncated: page.truncated }
     },
-  }, JSON.parse(JSON.stringify(snapshot)))
+  }, JSON.parse(JSON.stringify(snapshot)), winner)
   expect(await readWorkspaceHead(destination)).toEqual({ revisionID: winner })
   for (const id of excluded) await expect(readWorkspaceRevision(destination, id)).rejects.toMatchObject({ status: 404 })
   const source = fixture.checkSource(destination)
