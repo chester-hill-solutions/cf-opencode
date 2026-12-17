@@ -9,6 +9,7 @@ import { handleSettingsAccountingRequest } from "../../src/settings-usage-ledger
 import { ConversationStore } from "../../src/state"
 import { conversationKey } from "../../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
+import { qualificationLedger } from "../../test/helpers/qualification-ledger"
 import { usageLogResponse } from "../../test/helpers/usage-log"
 import { input, localName, origin, sessionRequest } from "./fetch-session"
 
@@ -31,13 +32,16 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     settings.set(name, {
       async fetch(url, init) {
         const request = new Request(String(url), init)
-        if (new URL(request.url).pathname === "/usage/reserve") {
-          const { reservationID } = await request.clone().json() as { reservationID: string }
-          appendFileSync(join(directory, tenant + ".reserved"), reservationID + "\n")
-        }
-        return await handleSettingsAccountingRequest(request, {
+        const response = await handleSettingsAccountingRequest(request, {
           transaction: run => ledger.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
         }, {}) ?? new Response(null, { status: 404 })
+        if (new URL(request.url).pathname === "/usage/reserve") {
+          const { reservationID, date } = await response.clone().json() as { reservationID: string; date: string }
+          const owner = { reservationID, date, conversationID: address }
+          qualificationLedger(await ledger.transaction(tx => tx.list({ limit: 1000 })), owner, "held")
+          appendFileSync(join(directory, tenant + ".reserved"), JSON.stringify(owner) + "\n")
+        }
+        return response
       },
     })
     // Maintenance clears between immediate claim and the queue fallback.
@@ -62,6 +66,9 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
         async prompt(id: string, text: string, options: { id: string }) {
           assert.equal(id, sessionID)
           assert.equal(text, input.text)
+          const observation = await actor.transaction(async tx => (await standaloneSessionJobs(tx).pending()).find(job => job.kind === "turn:observe"))
+          assert(observation && options.id === "msg_" + observation.payload.reservationID)
+          appendFileSync(join(directory, tenant + ".observation"), JSON.stringify(observation))
           appendFileSync(accepted(directory, tenant), options.id + "\n")
           if (mode === "interrupt" && import.meta.main) {
             if (++interrupted === 2) process.kill(process.pid, "SIGKILL")
