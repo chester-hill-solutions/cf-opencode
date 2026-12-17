@@ -74,6 +74,69 @@ HYBRID_CHECK_IMAGE="$image_id" HYBRID_CHECK_VM=1 HYBRID_RESTART_HARNESS=1 sh ben
 HYBRID_CHECK_IMAGE="$image_id" HYBRID_CHECK_VM=1 HYBRID_LOSE_CHECK_ACK=1 sh bench/hybrid/run-local.sh mixed
 ```
 
+## Independent edit-owner recovery (#464)
+
+[Local synthetic receipt](../../docs/evidence/hybrid-owner-recovery-464.json).
+From the repository root with frozen root dependencies and both locked
+Stow packages (client and platform binary) in the Bun cache:
+
+```bash
+(
+  set -eu
+  cd bench/hybrid/storage
+  cache="$HOME/.bun/install/cache"
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  env -i PATH="$PATH" HOME="$scratch" bun --no-env-file install --offline \
+    --frozen-lockfile --ignore-scripts --cache-dir "$cache"
+)
+bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
+bun --no-env-file --no-install test tests/managed-stow-authority.test.ts \
+  tests/managed-stow.test.ts tests/standalone-workspace-ledger.test.ts tests/work-register.test.ts
+```
+
+Run the companion writer controls with both service tests enabled:
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  ABOITEAU_NATIVE_WRITER_STOW=1 ABOITEAU_NATIVE_WRITER_CANCEL_STOW=1 \
+    ABOITEAU_NATIVE_WRITER_CACHE_ROOT="$PWD/bench/hybrid/storage" \
+    ABOITEAU_NATIVE_WRITER_REPORT="$scratch/writer.json" \
+    ABOITEAU_NATIVE_WRITER_CANCEL_REPORT="$scratch/cancel.json" \
+    node --test bench/hybrid/storage/{native-writer-inspection,workspace,workspace-cancel,workspace-release,workspace-check}.test.mjs
+)
+```
+
+The owner fixture exits nonzero on a missed crash or failed assertion.
+Compare outcomes and identity relationships; synthetic revision IDs and
+the winner of the conditional write race can change. Each cut gets a fresh
+root. The tool owner dies by SIGKILL after the candidate manifest PUT,
+after the conditional head PUT, or after the workspace returns a commit
+but before the plugin receives it. A replacement owner retries the same
+call on the live service. For the two published cases the fixture withholds
+a successful inspection reply; the staged case is naturally unresolved.
+The pending SQLite intent must survive unchanged.
+
+With the replacement plugin and ledger still open, kill Stow, reopen the
+same filesystem, verify the managed authority marker and advance the head
+once from a separate client. The result tool must identify the original
+candidate as a conflict, commit or commit respectively without writing.
+Another process replays the terminal receipt without contacting storage.
+The fixture checks exact text and binary bytes, modes, parents, changed
+input and path refusal. It also replays the earlier object race, rejects a
+dropped pagination cursor and keeps incomplete ancestry unknown.
+
+Service generations count process starts. The stale fence belongs to the
+native workspace writer, not the controller. The standalone ledger has no
+workspace disposal hook: pending intent and bytes survive inspection, but
+deletion under an unresolved operation is untested. Temporary-directory
+teardown is fixture hygiene. After #457 and #463, repeat against integrated
+controller ownership, including stale controller handles and a real discard
+request while the outcome is unknown. This fixture uses no VM or model.
+
 ## Standalone native Stow process
 
 The bounded workspace comparison includes five forced service stops on this host. [Recorded process and storage evidence](../../docs/evidence/hybrid-stow-service-2026-12-02.json).
