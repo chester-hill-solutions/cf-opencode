@@ -27,10 +27,16 @@ bun run check:strict-types
 
 The private host only supports configured keys. It does not scan arbitrary
 directories. The [startup barrier](../../tests/standalone-wake-startup.test.ts)
-uses seeded states separately: B reconciles while A waits, a finite partial
-open releases ownership, and a context read held across wake replacement
-returns stale. A stalled sibling during failed startup remains a blocker. Two slots do not guarantee progress if both stall. None of
-these tests establishes a persisted cross-process generation fence. The
+uses seeded states separately: B reconciles while A waits, and a context
+read held across wake replacement returns stale. A stalled prompt during
+sibling startup failure timed out before b796c768. Independent re-review
+accepted the fix for preconfigured SQLite bindings only: register the close
+handle before waiting on remote recovery, retire both ready and pending
+actors on failure, reopen, then release the original prompt. One dispatch;
+the replacement observation survives the late reply. This failure-path
+fixture explicitly advances an observation and is separate from the
+no-traffic process-loss test. Two slots do not guarantee progress if both
+stall. None of these tests establishes a persisted cross-process generation fence. The
 ordinary queue is not a workspace revision, and an interrupted **immediate**
 reservation without durable input remains unresolved.
 
@@ -38,7 +44,9 @@ reservation without durable input remains unresolved.
 
 - **#456 / #457:** [Storage fixture](../../bench/hybrid/standalone/pglite/README.md#misplaced-cluster-regression-457)
   checks cluster identity and supported revisions before owner callbacks.
-  This is separate from SQLite admission. The [reset counterexample](https://github.com/chester-hill-solutions/cf-opencode/issues/456#issuecomment-7679651873)
+  The storage owner's rerun after restoring disk headroom cleared the
+  incidental ENOSPC (23 passed, Linux owner race skipped). The unmodified
+  Linux race still needs CI. This is separate from SQLite admission. The [reset counterexample](https://github.com/chester-hill-solutions/cf-opencode/issues/456#issuecomment-7679651873)
   lost acknowledged pairs on both PGlite NodeFS modes and plain SQLite
   DELETE/FULL. Neither process recovery nor journal smoke tests overturn it.
   No migration of jobs, spending or approvals.
