@@ -98,6 +98,8 @@ export interface StandaloneSessionAdmission {
   isLive(): boolean
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
+  /** Never claims an unowned store or admits a missing request. */
+  replay(input: unknown): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
   /** Serialize an authorized native start against terminal settlement. */
@@ -129,7 +131,7 @@ function createNativeStoragePorts(handle: Awaited<ReturnType<typeof openStandalo
   const getNativeValue = async <T>(key: string | string[]) => {
     if (Array.isArray(key)) {
       const rows = await Promise.all(key.map(async item => [item, await nativeStorage.get<T>(item)] as const))
-      return new Map(rows.filter((row): row is readonly [string, T] => row[1] !== undefined))
+      return new Map(rows.filter((row): row is readonly [string, Awaited<T>] => row[1] !== undefined))
     }
     return nativeStorage.get<T>(key)
   }
@@ -200,10 +202,14 @@ function badRequest(error: string, status = 400): Response {
 }
 
 function ordinaryHttpMessage(value: unknown): MessageRequest | Response {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return badRequest("message must be an object")
-  const input = value as Record<string, unknown>
-  const invalid = invalidOrdinaryMessage(input)
-  if (invalid) return badRequest(invalid)
+  if (!record(value)) return badRequest("message must be an object")
+  const input = value
+  const capability = unsupportedMessageCapability(input)
+  if (capability) return badRequest(capability)
+  if (typeof input.text !== "string" || !input.text.trim()) return badRequest("empty message")
+  if (input.idempotencyKey !== undefined && (typeof input.idempotencyKey !== "string" || !MESSAGE_KEY.test(input.idempotencyKey))) {
+    return badRequest("invalid idempotencyKey")
+  }
   return {
     text: input.text,
     delivery: "queue",
@@ -211,16 +217,6 @@ function ordinaryHttpMessage(value: unknown): MessageRequest | Response {
     ...(typeof input.idempotencyKey === "string" ? { idempotencyKey: input.idempotencyKey } : {}),
     ...(input.nativeCheckGrant !== undefined ? { nativeCheckGrant: parseNativeCheckGrant(input.nativeCheckGrant) } : {}),
   }
-}
-
-function invalidOrdinaryMessage(input: Record<string, unknown>): string | undefined {
-  const capability = unsupportedMessageCapability(input)
-  if (capability) return capability
-  if (typeof input.text !== "string" || !input.text.trim()) return "empty message"
-  if (input.idempotencyKey !== undefined && (typeof input.idempotencyKey !== "string" || !MESSAGE_KEY.test(input.idempotencyKey))) {
-    return "invalid idempotencyKey"
-  }
-  return undefined
 }
 
 function unsupportedMessageCapability(input: Record<string, unknown>): string | undefined {
@@ -249,7 +245,7 @@ function activeAssistantMessage(messages: unknown[], baselineID: string | undefi
 function toolIdentity(value: unknown): { sessionID: string; messageID: string; callID: string } | undefined {
   if (!record(value) || Object.keys(value).sort().join(",") !== "callID,messageID,sessionID") return undefined
   const { sessionID, messageID, callID } = value
-  const valid = (part: unknown) => typeof part === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(part)
+  const valid = (part: unknown): part is string => typeof part === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(part)
   return valid(sessionID) && valid(messageID) && valid(callID) ? { sessionID, messageID, callID } : undefined
 }
 
@@ -496,7 +492,7 @@ async function createSessionHost(
     active: () => options.recovery.active(),
     pumping: () => options.recovery.pumping(),
     pendingUpgrade: () => options.recovery.pendingUpgrade(),
-    pendingMaintenance: () => options.recovery.pendingMaintenance?.(),
+    pendingMaintenance: () => options.recovery.pendingMaintenance?.() ?? Promise.resolve(false),
   }
   admissions = new ConversationAdmissions({
     conversationID: options.conversationID,
@@ -678,6 +674,13 @@ async function createSessionHost(
   }
   return {
     isLive: () => !closed,
+    async replay(input) {
+      if (closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
+        return badRequest("conversation unavailable", 404)
+      }
+      const parsed = ordinaryHttpMessage(input)
+      return parsed instanceof Response ? parsed : pipeline.replay(parsed)
+    },
     async message(input) {
       if (closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
@@ -687,7 +690,7 @@ async function createSessionHost(
         return badRequest("requested native capability is unavailable in this standalone host", 409)
       }
       try {
-        await verifySessionOwner(storage, true)
+        await verifySessionOwner(handle, true)
       } catch {
         return badRequest("standalone conversation ownership is unavailable", 409)
       }

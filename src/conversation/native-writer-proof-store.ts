@@ -19,7 +19,7 @@ function hex(bytes: ArrayBuffer): string {
 }
 
 async function digest(bytes: Uint8Array): Promise<string> {
-  return hex(await crypto.subtle.digest("SHA-256", bytes))
+  return hex(await crypto.subtle.digest("SHA-256", bytes.slice()))
 }
 
 function chunkKey(requestID: string, sha256: string, index: number): string {

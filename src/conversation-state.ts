@@ -53,6 +53,8 @@ export interface AutomationScope {
   bindingID: string | null
 }
 
+export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_unavailable" | "session_unavailable"
+
 export interface AutomationQueueOwner {
   webhookOwner?: string
   runID: string

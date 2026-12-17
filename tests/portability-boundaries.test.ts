@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import ts from "typescript"
-import { admissionDeclarations, declarationSurface, scan } from "../scripts/portability/boundaries"
+import { admissionDeclarations, scan } from "../scripts/portability/boundaries"
 
 const roots: string[] = []
 afterEach(() => {
@@ -120,14 +120,14 @@ test("empty coverage, unresolvable files and computed loaders fail closed", () =
   expect(scan(root, "portable", ["entry.ts"]).errors).toHaveLength(4)
 })
 
-test("admission type exception is pinned to the existing Worker-typed files", () => {
+test("admission rejects private Worker types even in formerly pinned files", () => {
   const pinned = "src/conversation/workspace-checks.ts"
   const entry = "scripts/standalone-session-admission.ts"
   const allowed = fixture({
     [entry]: "import '../src/conversation/workspace-checks'",
     [pinned]: "export type Check = { db: DurableObjectStorage }",
   })
-  expect(scan(allowed, "admission").errors).toEqual([])
+  expect(scan(allowed, "admission").errors[0]).toContain("DurableObjectStorage")
   expect(scan(allowed, "admission", [pinned]).errors[0]).toContain("DurableObjectStorage")
   expect(scan(allowed, "portable", [entry]).errors[0]).toContain("DurableObjectStorage")
 
@@ -142,19 +142,19 @@ test("admission type exception is pinned to the existing Worker-typed files", ()
   expect(errors.some(error => error.includes("cloudflare:workers"))).toBe(true)
 })
 
-test("public admission types cannot re-export a Worker binding through a pinned implementation edge", () => {
+test("public admission types cannot re-export a Worker binding through a private implementation edge", () => {
   const root = fixture({
     "scripts/standalone-session-admission.ts": "export type { Binding } from '../src/conversation/workspace-checks'",
     "src/conversation/workspace-checks.ts": "export type { Binding } from './checkpoints'",
     "src/conversation/checkpoints.ts": "export type Binding = DurableObjectStorage",
   })
-  expect(scan(root, "admission").errors).toEqual([])
+  expect(scan(root, "admission").errors[0]).toContain("DurableObjectStorage")
   const errors = admissionDeclarations(root).errors.join("\n")
   expect(errors).toContain("Worker global DurableObjectStorage")
   expect(errors).toContain("Cannot find name 'DurableObjectStorage'")
 }, 30_000)
 
-test("an allowed erased edge never exempts a runtime import or another Worker global", () => {
+test("erased and runtime edges both reject host bindings", () => {
   const entry = "scripts/standalone-session-admission.ts"
   const source = "src/conversation/workspace-checks.ts"
   const root = fixture({
@@ -162,8 +162,7 @@ test("an allowed erased edge never exempts a runtime import or another Worker gl
     [source]: "export type { Check } from './checkpoints'",
     "src/conversation/checkpoints.ts": "import 'cloudflare:workers'",
   })
-  expect(scan(root, "admission").errors).toEqual([])
-  expect(declarationSurface(root).errors[0]).toContain("cloudflare:workers")
+  expect(scan(root, "admission").errors[0]).toContain("cloudflare:workers")
   writeFileSync(join(root, source), "import './checkpoints'\nexport type Added = D1Database")
   const errors = scan(root, "admission").errors
   expect(errors).toHaveLength(2)

@@ -1,6 +1,6 @@
 import type { ConversationWorkspaceChecks, WorkspaceCheckTurnOwner } from "./workspace-checks"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
-import type { ConversationCheckpoints } from "./checkpoints"
+import type { CheckPersistence } from "./workspace-check-ports"
 import type { SlackTarget } from "../state"
 import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
@@ -81,13 +81,13 @@ export function workspaceCheckRequestID(key: string, eventID: string): Promise<s
   return digest(`${key}\0${eventID}`).then(hash => `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`)
 }
 interface Options {
-  storage: DurableObjectStorage
+  storage: CheckPersistence["storage"]
   id: string
   key(): string
   checks: ConversationWorkspaceChecks
   turnCommand?(owner: WorkspaceCheckTurnOwner, requestID: string, binding: WorkspaceCheckIntent["binding"]): Promise<string[]>
-  bucket: R2Bucket
-  checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
+  bucket: CheckPersistence["bucket"]
+  checkpoints: CheckPersistence["checkpoints"]
   admission<T>(operation: () => Promise<T>): Promise<T>
   config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
   offlineSetupPin?(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined

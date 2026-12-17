@@ -12,7 +12,7 @@ import { emitConversationTelemetry, type ConversationTelemetrySink } from "./tel
 import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRevisionTurn } from "../workspace-revision"
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AdmissionRecovery } from "../recovery"
-import type { AutomationBlock, AutomationQueueOwner } from "./automations"
+import type { AutomationBlock, AutomationQueueOwner } from "../conversation-state"
 import type { WorkOrder } from "../work-order"
 import { queuedSource, type StartupSource } from "./startup-context"
 import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"

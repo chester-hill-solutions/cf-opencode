@@ -68,6 +68,7 @@ for (const graph of graphs) {
 }
 try {
   run(["--no-env-file", "--no-install", "scripts/portability/boundaries.ts"])
+  run(["--no-env-file", "--no-install", "scripts/standalone-fetch.ts"])
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Boundary verification failed")
   failed = true

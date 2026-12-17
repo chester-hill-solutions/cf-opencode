@@ -1,3 +1,4 @@
+import type { CheckRows } from "./workspace-check-ports"
 import type { ConversationStore } from "../state"
 import type { WorkspaceCheckIntent } from "../workspace-check"
 import { parseWorkspaceOfflineSetupReportAck, type WorkspaceOfflineSetupReportAck } from "../workspace-offline-setup-report"
@@ -28,7 +29,7 @@ function sameBinding(state: unknown, intent: WorkspaceCheckIntent): boolean { re
 
 export class WorkspaceProjectSetupReportStore {
   constructor(private readonly options: {
-    storage: DurableObjectStorage; store: Pick<ConversationStore, "get">
+    storage: CheckRows; store: Pick<ConversationStore, "get">
     admission<T>(task: () => Promise<T>): Promise<T>; getIntent(id: string): Promise<WorkspaceCheckIntent | undefined>
   }) {}
 

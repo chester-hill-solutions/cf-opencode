@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { ContainerPort } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import type { TurnRecord } from "../turns"
-import type { ConversationCheckpoints } from "./checkpoints"
+import type { CheckPersistence } from "./workspace-check-ports"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes, encryptedLength, encryptTransform } from "../archive-crypto"
 import {
@@ -83,11 +83,12 @@ export class WorkspacePatchExportError extends Error {
 
 interface WorkspaceChecksOptions {
   id: string
-  storage: DurableObjectStorage
+  storage: CheckPersistence["storage"]
   store: ConversationStore
   settings(): SettingsHandle | undefined
-  bucket: R2Bucket
-  checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
+  fixedLengthStream(bytes: number): ReadableWritablePair<Uint8Array, Uint8Array>
+  bucket: CheckPersistence["bucket"]
+  checkpoints: CheckPersistence["checkpoints"]
   admission<T>(operation: () => Promise<T>): Promise<T>
   usage<T>(operation: () => Promise<T>): Promise<T>
   isWarm(): boolean
@@ -349,7 +350,7 @@ export class ConversationWorkspaceChecks {
     return source
   }
 
-  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: WorkspaceCheckSourceObserver }) {
+  private async readStoredStream(intent: WorkspaceCheckIntent, object: { size: number; etag: string }, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: WorkspaceCheckSourceObserver }) {
     const bytes = Number(metadata.sourceBytes)
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes || encryptedLength(bytes) !== object.size) {
       cancel(body)
@@ -606,7 +607,7 @@ export class ConversationWorkspaceChecks {
       source = value
     }, observer?.stream, observer?.object)
     const customMetadata = await this.sourceMetadata(intent, digest, { sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT, sourceBytes: String(bytes) })
-    const fixed = new FixedLengthStream(encryptedLength(bytes))
+    const fixed = this.options.fixedLengthStream(encryptedLength(bytes))
     const abort = new AbortController()
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
     try {

@@ -6,6 +6,7 @@ import { sourceEdges } from "./edges"
 const entries = {
   worker: ["src/index.ts", "bench/hybrid/harness/worker.ts", "bench/hybrid/storage/worker.js"],
   portable: [
+    "scripts/standalone-fetch.ts",
     "scripts/standalone-workspace-ledger.ts", "scripts/standalone-conversation-storage.ts",
     "src/memory.ts", "src/vault.ts", "scripts/portability/vector/smoke.ts",
     "bench/hybrid/standalone/pglite/probe.ts", "bench/hybrid/standalone/pglite/child.ts",
@@ -16,7 +17,6 @@ const entries = {
     "runtime/opencode/agent-capabilities/server.ts", "runtime/opencode/harness-feedback/server.ts",
     "runtime/opencode/repository-inspection/server.ts", "runtime/opencode/crab-browser/server.ts",
   ],
-  // Mixed adapter until #462 separates the shared Worker contracts.
   admission: ["scripts/standalone-session-admission.ts"] satisfies [string],
 }
 type Profile = keyof typeof entries
@@ -24,27 +24,8 @@ const guidance = {
   worker: "Worker adapter must keep standalone storage in the trusted controller",
   portable: "Portable controller must move Worker bindings behind the Worker adapter",
   guest: "Isolated executor must use a scoped broker instead of host services",
-  admission: "Admission adapter must inject Worker services through a portable runtime port; Worker types stay pinned to the existing files",
+  admission: "Keep Worker bindings out of the admission implementation and declarations",
 }
-
-// Only erased edges in the existing admission entry get this exception.
-// Never skip a value import, even between the same pair of files.
-const conversation = "src/conversation/"
-const mixedTypes = new Map([
-  ["admissions", "automations.ts"],
-  ["message-pipeline", "sessions.ts"],
-  ["session-recheck", "jobs.ts"],
-  ["turn-retry", "jobs.ts"],
-  ["turn-execution", "checkpoints.ts", "control-plane.ts", "workspace-access.ts"],
-  ["workspace-check-dispatcher", "checkpoints.ts", "DurableObjectStorage", "R2Bucket"],
-  ["workspace-checks", "checkpoints.ts", "DurableObjectStorage", "R2Bucket", "R2Object"],
-  ["workspace-github-ci", "DurableObjectStorage"],
-  ["workspace-offline-setup-report-store", "DurableObjectStorage"],
-  ["workspace-project-setup-report-store", "DurableObjectStorage"],
-].map(([file, ...types]) => [
-  conversation + file + ".ts",
-  new Set(types.map(type => type.endsWith(".ts") ? conversation + type : "Worker global " + type)),
-] as const))
 
 const workerOnly = /^(?:Worker global |cloudflare:|@cloudflare\/|agents(?:\/|$)|@chester-hill-solutions\/auth-d1(?:\/|$))/
 const controllerOnly = /(?:^|\/)(?:@electric-sql\/pglite[^/]*|pglite|nodefs|(?:bun|node):sqlite|standalone|private-services?|host-credentials?)(?:[-/.]|$)/i
@@ -96,19 +77,12 @@ function checkoutFile(root: string, path: string) {
   return existsSync(path) && inside(relative(root, realpathSync(path)))
 }
 
-function exceptions(profile: Profile, files: string[], runtimeOnly: boolean) {
-  const mixed = profile === "admission" && files.length === 1 && files[0] === entries.admission[0]
-  return (file: string, edge: { typeOnly: boolean; specifier: string }, target: string | undefined) => {
-    if (edge.typeOnly && runtimeOnly) return true
-    if (edge.typeOnly && mixed && target) return mixedTypes.get(file)?.has(target)
-    // The storage probe stages these two digest-checked assets separately.
-    return profile === "worker" && file === "bench/hybrid/storage/worker.js" &&
-      ["./assets/wasm_exec.js", "./assets/stow-runtime.wasm"].includes(edge.specifier)
-  }
+function stagedAsset(profile: Profile, file: string, specifier: string) {
+  return profile === "worker" && file === "bench/hybrid/storage/worker.js" &&
+    ["./assets/wasm_exec.js", "./assets/stow-runtime.wasm"].includes(specifier)
 }
 
-export function scan(root: string, profile: Profile, files = entries[profile], runtimeOnly = false) {
-  const skipEdge = exceptions(profile, files, runtimeOnly)
+export function scan(root: string, profile: Profile, files = entries[profile]) {
   // Compare against the real root so checkouts under symlinks such as macOS /tmp
   // still resolve their own files as contained.
   const base = checkoutRoot(root)
@@ -124,7 +98,8 @@ export function scan(root: string, profile: Profile, files = entries[profile], r
     count++
     for (const edge of sourceEdges(absolute)) {
       const target = resolveEdge(base, file, edge.specifier)
-      if (skipEdge(file, edge, target)) continue
+      // The storage probe stages these two digest-checked assets separately.
+      if (stagedAsset(profile, file, edge.specifier)) continue
       const location = profile + " " + file + ":" + edge.line + " -> " + safeSpecifier(edge.specifier)
       const next = dependency(target, profile, edge.specifier)
       if (next.error) errors.push(location + " — " + next.error)
@@ -134,22 +109,15 @@ export function scan(root: string, profile: Profile, files = entries[profile], r
   return { errors, count }
 }
 
-// Re-run without the mixed adapter exceptions to report the full source
-// closure, including declarations. This is not a public API certification.
-export function declarationSurface(root: string) {
-  return scan(root, "portable", entries.admission)
-}
-
 // Emit only files reached through the public declarations. Emitting the entire
 // implementation graph would also publish private Worker adapters.
-function emitAdmission(root: string, outDir: string) {
-  const entry = entries.admission[0]
-  const program = ts.createProgram([resolve(root, entry)], {
+function emitPublic(root: string, outDir: string, roots: string[]) {
+  const program = ts.createProgram(roots.map(entry => resolve(root, entry)), {
     ...options, rootDir: root, outDir, declaration: true, emitDeclarationOnly: true,
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, strict: true,
-    types: ["node", "@cloudflare/workers-types"], lib: ["lib.es2022.d.ts"],
+    types: ["bun"],
   })
-  const pending = new Set([entry])
+  const pending = new Set(roots)
   for (const file of pending) {
     const source = program.getSourceFile(resolve(root, file))
     if (!source || source.isDeclarationFile) throw new Error("Missing admission source: " + file)
@@ -162,17 +130,17 @@ function emitAdmission(root: string, outDir: string) {
       if (inside(target)) pending.add(target)
     }
   }
-  return entry.replace(/\.ts$/, ".d.ts")
+  return roots.map(entry => entry.replace(/\.ts$/, ".d.ts"))
 }
 
-export function admissionDeclarations(root: string) {
+export function admissionDeclarations(root: string, roots: string[] = entries.admission) {
   const base = checkoutRoot(root)
   const outDir = mkdtempSync(resolve(base, ".admission-types-"))
   try {
-    const entry = emitAdmission(base, outDir)
-    const report = scan(outDir, "portable", [entry])
+    const emitted = emitPublic(base, outDir, roots)
+    const report = scan(outDir, "portable", emitted)
     // A fresh consumer program: standard libraries and explicit imports only.
-    const consumer = ts.createProgram([resolve(outDir, entry)], {
+    const consumer = ts.createProgram(emitted.map(entry => resolve(outDir, entry)), {
       moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext,
       target: ts.ScriptTarget.ES2022, strict: true, types: [], noEmit: true, skipLibCheck: false,
     })
@@ -193,20 +161,12 @@ export function admissionDeclarations(root: string) {
 if (import.meta.main) {
   for (const profile of Object.keys(entries) as Profile[]) {
     const { errors, count } = scan(process.cwd(), profile)
-    console.log(profile + (profile === "admission" ? " (mixed adapter, bounded exceptions)" : "") +
-      ": " + count + " files, " + errors.length + " violations")
+    console.log(profile + ": " + count + " files, " + errors.length + " violations")
     for (const message of errors) console.error(message)
     if (errors.length) process.exitCode = 1
   }
-  const runtime = scan(process.cwd(), "admission", entries.admission, true)
-  if (runtime.errors.length) process.exitCode = 1
-  console.log("admission runtime: " + runtime.count + " files, " + runtime.errors.length + " violations")
-  const surface = declarationSurface(process.cwd())
-  console.log("admission implementation including private types (diagnostic): " + surface.count +
-    " files, " + surface.errors.length + " portable violations" +
-    (surface.errors.some(error => error.includes(" src/env.ts:")) ? ", including src/env.ts" : ""))
-  const declarations = admissionDeclarations(process.cwd())
-  console.log("admission public declarations: " + declarations.count + " files, " + declarations.errors.length + " violations")
+  const declarations = admissionDeclarations(process.cwd(), [...entries.admission, "scripts/standalone-fetch.ts"])
+  console.log("Fetch and admission public declarations: " + declarations.count + " files, " + declarations.errors.length + " violations")
   for (const error of declarations.errors) console.error(error)
   if (declarations.errors.length) process.exitCode = 1
 }

@@ -14,7 +14,7 @@ import type { Env } from "../env"
 import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest,
   type TurnRecord, type TurnState } from "../turns"
 import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
-import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
+import type { AutomationBlock, AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
 import { AUTOMATION_RUN_LOOKUP_PATH, type AutomationRun, type AutomationStatus } from "../workspace-automation"
 import { GITHUB_REVIEW_PREVIEW_PATH } from "../github-review-preview-contract"
@@ -38,7 +38,7 @@ export interface AutomationWakeFence {
   automationRevision: number
 }
 
-export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_unavailable" | "session_unavailable"
+export type { AutomationBlock } from "../conversation-state"
 
 export interface RunReceipt extends AutomationRun {
   requestID?: string

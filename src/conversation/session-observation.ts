@@ -5,7 +5,7 @@ import { streamBlocked } from "./session-recheck"
 export type SessionPoll = "context" | "permission" | "recheck"
 
 /** Read one chunk at a time, checking ownership before processing its complete frames. */
-export function sessionStreamReader(reader: ReadableStreamDefaultReader<Uint8Array>, storage: KeyValueStorage,
+export function sessionStreamReader(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">, storage: KeyValueStorage,
   owns: () => boolean, action: (message: SseMessage) => (() => void) | undefined) {
   const decoder = new TextDecoder()
   const pending: (() => void)[] = []
