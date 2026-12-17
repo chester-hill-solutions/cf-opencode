@@ -1,0 +1,45 @@
+# Private Linux service contract (#475)
+
+Staging inputs only. The [#751 adapter at 0c65ef7](https://github.com/chester-hill-solutions/cf-opencode/blob/0c65ef78d61a1f594cf89165e2d6d77297927670/scripts/standalone-fetch.ts)
+is a Fetch factory. Its script entry probes health in process and exits.
+**Hold activation until the release supplies and verifies this contract:**
+
+- `/opt/aboiteau/current/bin/aboiteau`, no arguments, foreground, no shell,
+  downloads, automatic `.env` loading or external services. Resolve state from
+  the systemd `STATE_DIRECTORY` (`/var/lib/aboiteau`, also the working
+  directory). Use only locally provisioned bindings and Settings. No credentials
+  in argv, unit text or logs. Empty bindings support health only.
+- Bind HTTP **only** on `127.0.0.1:8787`. Require that exact Host and call
+  `openStandaloneFetch` with `origin: "http://127.0.0.1:8787"`. Pass the
+  original request through its preflight, including on `GET /health` (200
+  `ok`). Never derive the origin or principal from proxy metadata. Preserve
+  bearer auth, SSE streaming and cancellation. Fail startup with nonzero
+  status on errors; on SIGTERM stop accepting, end streams and await `close()`
+  within 30 seconds. Emit only sanitized local diagnostics.
+- Supply a dedicated non-login `aboiteau:aboiteau` account and root-controlled
+  release tree, selector and unit. Use a fresh dedicated state tree (0700,
+  files 0600), never shared with Caddy. `StateDirectory` grants the writable
+  exception to `ProtectSystem=strict`. Require systemd 249+ with cgroup BPF
+  enforcement; the bind rule limits port and family, **not** local address.
+  Verify the actual listener separately. Bun JIT needs executable mappings.
+
+Use the Caddyfile as a complete stock Caddy configuration under a separate
+unprivileged account. Pre-stage an offline certificate chain for DNS SAN
+`localhost` and matching key at the paths shown, root-controlled, key 0640
+readable only by root and Caddy's dedicated group. Provision client trust
+offline and rotate manually. No automatic issuance, HTTP redirect listener,
+OCSP fetch, admin endpoint, access log or remote collector. Runtime proxy
+logs are discarded to exclude paths, query strings and credentials.
+
+Use `https://localhost:8443` over IPv4 loopback. Caddy refuses address claims
+and any supplied Origin other than that exact TLS origin. Only that value is
+translated to the internal origin; absent Origin stays absent. Caddy removes
+its own forwarding headers too. Direct local callers can bypass TLS, so the
+adapter must still reject foreign origins and address claims and enforce its
+own per-credential limits. No client IP is trusted.
+
+Offline check: `bun test tests/standalone-services.test.ts` (include Caddy on
+PATH for adapter validation). Before release, independently verify Linux unit
+loading, permissions, restart, TLS trust, health with and without Origin,
+403 for spoofed headers and foreign Origin, and authenticated SSE through
+the packaged listener. Configuration checks alone cannot establish those.
