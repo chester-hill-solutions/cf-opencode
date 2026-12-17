@@ -17,7 +17,7 @@ const entries = {
     "runtime/opencode/repository-inspection/server.ts", "runtime/opencode/crab-browser/server.ts",
   ],
   // Mixed adapter until #462 separates the shared Worker contracts.
-  admission: ["scripts/standalone-session-admission.ts"],
+  admission: ["scripts/standalone-session-admission.ts"] satisfies [string],
 }
 type Profile = keyof typeof entries
 const guidance = {
