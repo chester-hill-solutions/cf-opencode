@@ -21,10 +21,11 @@ async function execute(request: Request, slot: number): Promise<Receipt> {
   try {
     const result = await run([], { timeoutMs: request.timeoutMs, inputStream })
     const outcome = result.timedOut ? "timeout" : result.outputExceeded ? "overflow" : result.exitCode === 0 ? "complete" : "failed"
+    const elapsedNs = String(process.hrtime.bigint() - started)
     return { request, outcome, exitCode: result.outputExceeded ? null : result.exitCode,
       stdout: { bytes: result.stdoutBytes, data: Buffer.from(result.stdout).toString("base64") },
       stderr: { bytes: result.stderrBytes, data: Buffer.from(result.stderr).toString("base64") },
-      elapsedNs: String(process.hrtime.bigint() - started) }
+      elapsedNs }
   } catch (error) {
     if (error !== cancelled) throw error
     return { request, outcome: "cancel", exitCode: null, stdout: { bytes: 0, data: "" },

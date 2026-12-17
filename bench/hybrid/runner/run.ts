@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { cpus, tmpdir, totalmem } from "node:os"
 import { join } from "node:path"
-import { cancellation, request, revision, sha, type Arm, type Receipt, type Request, type Scenario } from "./contract"
+import { cancellation, request, revision, sha, stopGraceMs, type Arm, type Receipt, type Request, type Scenario } from "./contract"
 import { env, gone, live, markers } from "./controller"
 
 const root = mkdtempSync(join(tmpdir(), "aboiteau-supervision-"))
@@ -50,36 +50,52 @@ function launch(cwd: string, arm: Arm) {
   }
 }
 
-async function control(dir: string, arm: Arm, kind: Case, item: Request) {
+function tree(dir: string) {
+  const pids = ["0.starts", "leaf", "supervisor"].flatMap(name => markers(join(dir, name)))
+  assert.equal(pids.length, 3)
+  return pids
+}
+
+async function cancel(dir: string, arm: Arm, item: Request, lostOwner: boolean) {
   const first = launch(dir, arm)
-  if (kind === "cancel" || kind === "lostOwner") {
-    await waitFile(join(dir, "leaf"))
-    const tree = ["0.starts", "leaf", "supervisor"].flatMap(name => markers(join(dir, name)))
-    assert.equal(tree.length, 3)
-    assert.ok(tree.every(live))
-    if (kind === "lostOwner") {
-      await first.stop()
-      assert.deepEqual(await launch(dir, arm).reply(), { status: "unknown" })
-      assert.ok(tree.every(live))
-      writeFileSync(join(dir, "cancel"), cancellation(item))
-      await gone(tree)
-      assert.deepEqual(await launch(dir, arm).reply(), { status: "unknown" })
-      return "unknown"
-    }
-    writeFileSync(join(dir, "cancel"), cancellation(item))
+  await waitFile(join(dir, "leaf"))
+  const pids = tree(dir)
+  assert.ok(pids.every(live))
+  if (lostOwner) {
+    await first.stop()
+    assert.deepEqual(await launch(dir, arm).reply(), { status: "unknown" })
+    assert.ok(pids.every(live))
   }
+  const requested = performance.now()
+  writeFileSync(join(dir, "cancel"), cancellation(item))
+  if (!lostOwner) await recorded(first, dir)
+  const stopMs = await gone(pids, requested)
+  if (lostOwner) assert.deepEqual(await launch(dir, arm).reply(), { status: "unknown" })
+  return { status: lostOwner ? "unknown" : "recorded", stopMs }
+}
+
+async function recorded(first: ReturnType<typeof launch>, dir: string) {
+  const result = await first.reply()
+  assert.equal(result.status, "recorded")
+  assert.equal(result.digest, sha(readFileSync(join(dir, "receipt"))))
+}
+
+async function control(dir: string, arm: Arm, kind: Case, item: Request) {
+  // Conservative: include controller startup, supervisor launch and reply in the deadline check.
+  const deadline = performance.now() + item.timeoutMs
+  if (kind === "cancel" || kind === "lostOwner") return cancel(dir, arm, item, kind === "lostOwner")
+  const first = launch(dir, arm)
   if (kind === "lostReply") {
     await waitFile(join(dir, "sealed"))
     await first.stop()
     const recovered = await launch(dir, arm).reply()
     assert.equal(recovered.status, "recovered")
     assert.equal(recovered.digest, sha(readFileSync(join(dir, "receipt"))))
-    return "recovered"
+    return { status: "recovered" }
   }
-  const result = await first.reply()
-  assert.equal(result.status, "recorded")
-  assert.equal(result.digest, sha(readFileSync(join(dir, "receipt"))))
-  return "recorded"
+  await recorded(first, dir)
+  if (kind === "timeout") return { status: "recorded", stopMs: await gone(tree(dir), deadline) }
+  return { status: "recorded" }
 }
 
 async function trial(arm: Arm, kind: Case, batch: Request[]) {
@@ -87,7 +103,7 @@ async function trial(arm: Arm, kind: Case, batch: Request[]) {
   linkSync(exe, join(dir, "fixture"))
   writeFileSync(join(dir, "batch.json"), JSON.stringify(batch))
   if (kind === "lostReply") writeFileSync(join(dir, "drop"), "pause")
-  const status = await control(dir, arm, kind, batch[0])
+  const observation = await control(dir, arm, kind, batch[0])
   assert.equal(markers(join(dir, "supervisor")).length, 1)
   const starts = batch.map((_, i) => markers(join(dir, `${i}.starts`)))
   const effects = batch.map((_, i) => markers(join(dir, `${i}.effect`)))
@@ -97,10 +113,10 @@ async function trial(arm: Arm, kind: Case, batch: Request[]) {
   }
   const leaf = markers(join(dir, "leaf"))
   assert.equal(leaf.length, Number(["cancel", "timeout"].includes(batch[0].scenario)))
-  await gone([...starts.flat(), ...leaf])
+  assert.ok(![...starts.flat(), ...leaf].some(live))
   assert.ok(!existsSync(join(dir, "late")))
-  const counts = { status, starts: starts.length, effects: effects.flat().length, descendantsGone: leaf.length }
-  if (status === "unknown") return counts
+  const counts = { ...observation, starts: starts.length, effects: effects.flat().length, descendantsGone: leaf.length }
+  if (observation.status === "unknown") return counts
   const { receipts, ...metrics } = await Bun.file(join(dir, "receipt")).json()
   return { ...counts, ...metrics, operations: receipts.map((r: Receipt) => ({
     elapsedNs: r.elapsedNs, outcome: r.outcome, exitCode: r.exitCode, stdoutBytes: r.stdout.bytes, stderrBytes: r.stderr.bytes,
@@ -141,7 +157,7 @@ try {
     bun: Bun.version, bunBytes: statSync(process.execPath).size, bunSHA256: sha(readFileSync(process.execPath)) }
   const samples = await compare()
   const failures = samples.filter(row => "failure" in row).length
-  console.log(JSON.stringify({ version: 1, scope: "offline supervision only", revision, native, host, manifest, repetitions, failures, samples }))
+  console.log(JSON.stringify({ version: 2, scope: "offline supervision only", stopGraceMs, revision, native, host, manifest, repetitions, failures, samples }))
   if (failures) process.exitCode = 1
 } finally {
   rmSync(root, { recursive: true, force: true })

@@ -2,8 +2,8 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { checkReceipt, request, validateBatch, type Receipt } from "./contract"
-import { env } from "./controller"
+import { checkReceipt, request, stopGraceMs, validateBatch, type Receipt } from "./contract"
+import { env, gone } from "./controller"
 
 test("wire refuses commands, stale versions, unsafe counters and changed resource policy", () => {
   const first = request("complete", 0, "pair")
@@ -48,4 +48,18 @@ test("a restarted controller never treats a changed claim or torn receipt as per
     writeFileSync(join(dir, "receipt"), "{")
     expect(open().stderr.toString()).toContain("SyntaxError")
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("a late timeout or delayed reply cannot restart the termination grace period", async () => {
+  const item = request("timeout", 0, "late")
+  const last = BigInt(item.timeoutMs + stopGraceMs) * 1_000_000n
+  const empty = { bytes: 0, data: "" }
+  const receipt: Receipt = { request: item, outcome: "timeout", exitCode: null, stdout: empty, stderr: empty, elapsedNs: String(last) }
+  checkReceipt(receipt, item)
+  expect(() => checkReceipt({ ...receipt, elapsedNs: String(last + 1n) }, item)).toThrow("late timeout")
+
+  // By the time a delayed controller replies, even an empty PID set is too late.
+  const expired = performance.now() - stopGraceMs - 1
+  await expect(gone([], expired)).rejects.toThrow("termination observation exceeded grace")
+  await expect(gone([process.pid], expired)).rejects.toThrow("termination observation exceeded grace")
 })

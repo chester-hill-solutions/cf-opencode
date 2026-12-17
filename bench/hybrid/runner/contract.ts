@@ -7,6 +7,7 @@ export type Arm = "bun" | "go"
 export const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex")
 export const capture = 65_536
 export const limit = 1_048_576
+export const stopGraceMs = 1500
 const binary = (size: number) => Buffer.from(Uint8Array.from({ length: size }, (_, i) => i % 256))
 const stdout = binary(capture + 1)
 const stderr = binary(257)
@@ -63,6 +64,9 @@ export function checkReceipt(value: Receipt, expected: Request) {
     assert.ok(value.stdout.data === stdout.subarray(0, capture).toString("base64"))
   } else checkFrame(value.stdout, completed ? stdout : Buffer.alloc(0))
   checkFrame(value.stderr, completed ? stderr : Buffer.alloc(0))
-  if (expected.scenario === "timeout") assert.ok(BigInt(value.elapsedNs) >= 490_000_000n)
+  if (expected.scenario === "timeout") {
+    assert.ok(BigInt(value.elapsedNs) >= BigInt(expected.timeoutMs - 10) * 1_000_000n)
+    assert.ok(BigInt(value.elapsedNs) <= BigInt(expected.timeoutMs + stopGraceMs) * 1_000_000n, "late timeout")
+  }
   if (expected.scenario === "cancel") assert.ok(BigInt(value.elapsedNs) < BigInt(expected.timeoutMs) * 1_000_000n)
 }

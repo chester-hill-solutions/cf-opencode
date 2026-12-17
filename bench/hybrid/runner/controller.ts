@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { existsSync, readFileSync } from "node:fs"
 import { durableCreate } from "../../../scripts/workspace-check-docker"
-import { checkReceipt, sha, validateBatch, type Arm, type Receipt, type Request } from "./contract"
+import { checkReceipt, sha, stopGraceMs, validateBatch, type Arm, type Receipt, type Request } from "./contract"
 
 export const env = { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C" }
 
@@ -18,10 +18,13 @@ export function markers(path: string) {
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map(Number) : []
 }
 
-export async function gone(pids: number[]) {
-  const end = performance.now() + 1500
-  while (pids.some(live)) {
-    assert.ok(performance.now() < end, "owned fixture still present")
+// Include time spent waiting for the supervisor, even if every PID is already absent.
+export async function gone(pids: number[], stopAt: number) {
+  for (;;) {
+    const present = pids.some(live)
+    const elapsed = performance.now() - stopAt
+    assert.ok(elapsed <= stopGraceMs, "termination observation exceeded grace")
+    if (!present) return elapsed
     await Bun.sleep(5)
   }
 }
@@ -54,12 +57,13 @@ async function reconcile(arm: Arm) {
     batch.forEach((item, i) => checkReceipt(result.receipts[i], item))
     return { status: "recovered", digest: sha(await Bun.file("receipt").text()) }
   }
+  const deadline = performance.now() + batch[0].timeoutMs
   const result = execute(arm, batch)
   const starts = batch.flatMap((_, i) => markers(`${i}.starts`))
   const leaf = markers("leaf")
   assert.equal(starts.length, batch.length)
   assert.equal(leaf.length, Number(["timeout", "cancel"].includes(batch[0].scenario)))
-  await gone([...starts, ...leaf])
+  await gone([...starts, ...leaf], deadline)
   assert.ok(!existsSync("late"))
   await durableCreate(".", "receipt", JSON.stringify(result))
   if (existsSync("drop")) {
