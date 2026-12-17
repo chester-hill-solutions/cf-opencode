@@ -355,3 +355,49 @@ is acceptable, evaluate supported PostgreSQL behind the same transaction
 boundary. Qualify its WAL flush, storage and restore path with the same
 fault matrix. Until one option is proven, refuse authority migration and
 any fallback to volatile storage.
+
+## Scoped state and wake at COMMIT (#457)
+
+[Independent fixture](commit-pair.test.ts) only. **#456 remains negative: both
+PGlite NodeFS modes lost acknowledged pairs on guest reset.** The existing
+store retains spending, approvals and durable jobs. A clean close and reopen
+tests transaction visibility, not machine-loss durability.
+
+Linux CI runs this fixture in the controller ownership and restore step after
+the portability check installs and verifies the frozen PGlite graph. The step
+prints `bun --version` and runs the pair test in a separate Bun process with
+automatic installation disabled. Use the version in that run's log; the job
+tracks `latest` rather than pinning the package's target.
+
+From the repository root on a trusted host with both locked package caches:
+
+```sh
+bun install --offline --frozen-lockfile --ignore-scripts
+(cd bench/hybrid/standalone/pglite && bun install --offline --frozen-lockfile --ignore-scripts)
+bun --no-env-file --no-install test bench/hybrid/standalone/pglite/commit-pair.test.ts tests/standalone-conversation-storage.test.ts tests/standalone-workspace-ledger.test.ts tests/work-register.test.ts bench/hybrid/standalone/pglite/probe.test.ts
+```
+
+The same observer runs against the existing scoped SQLite ledger through
+`mutateConversation` and fixed SQL in a private disposable PGlite directory
+(`relaxedDurability: false`). Both read generation and stage state and wake
+in one transaction. The callback pauses after reading both writes back.
+Receipt and dispatch **spies** consume only the resolved transaction result.
+They must be silent while held and after rejection. No dispatcher runs.
+
+| Case | Required observation |
+| --- | --- |
+| SQLite commit rejection | A second connection holds a shared read lock through the ledger's 10 s busy timeout. COMMIT fails with `SQLITE_BUSY`. |
+| PGlite commit rejection | An extra fixture row violates an initially deferred foreign key. COMMIT fails with SQLSTATE `23503`. |
+| Reopen after either rejection | Generation 1, neither state nor wake. |
+| Successful repeat | Exact pair returned once and present together on reopen. |
+| Delayed generation 1 request after rotation to 2 | Same current handle rejects the replacement before staging; original pair and generation 2 survive reopen. |
+
+The second scope must remain empty at generation 9 throughout. Generation
+checks are fixture assertions inside the respective transaction callbacks,
+not a product ownership mechanism. This does not exercise competing host
+processes, nested transactions, migrations, crash recovery or real dispatch.
+
+Local run, 2026-12-16: macOS 27.2.1 arm64, Bun 1.4.4 (not the package's
+1.4.5 target), SQLite 3.54.0, locked PGlite 0.6.3. Both comparison arms
+passed; combined command 23 passed, 0 failed, 2 skipped (Linux-only NodeFS
+restart and missing-strace qualification tests).
