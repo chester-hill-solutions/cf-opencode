@@ -34,9 +34,13 @@ export async function coldRestore(source, destination) {
 /** Archive a named workspace revision while its live head advances, then verify cross-host restore. */
 export async function coldRestoreWorkspace(source, destination, interruptedDestination) {
   const advanced = await source("workspace-backup-advance")
-  const { revisionID: expectedRevisionID } = await source("workspace-head", {})
+  // This synthetic runner owns the namespace; bare Stow has no tenant identity.
+  const workspaceID = crypto.randomUUID()
+  const checkpoint = await source("workspace-checkpoint", { workspaceID })
+  assert.equal(checkpoint.workspaceID, workspaceID)
+  const expectedRevisionID = checkpoint.revisionID
   assert.equal(expectedRevisionID, advanced.advancedHead)
-  const snapshot = await source("workspace-export", { revisionID: expectedRevisionID })
+  const snapshot = await source("workspace-export", { workspaceID, revisionID: expectedRevisionID })
   assert.notEqual(advanced.selectedRevision, advanced.advancedHead)
   assert.equal(advanced.sourceWritesDuringBackup, 3, "source writes should belong only to the concurrent editor")
   const headObject = advanced.snapshot.objects.find(object => object.key === "workspace/head")
@@ -52,18 +56,18 @@ export async function coldRestoreWorkspace(source, destination, interruptedDesti
   await assert.rejects(async () => {
     const plaintext = await decryptBytes(damaged, key)
     corruptDestinationCalls++
-    await destination("workspace-restore", { expectedRevisionID, snapshot: JSON.parse(new TextDecoder().decode(plaintext)) })
+    await destination("workspace-restore", { checkpoint, snapshot: JSON.parse(new TextDecoder().decode(plaintext)) })
   }, /authentication/)
   assert.equal(corruptDestinationCalls, 0, "corrupt authenticated backup reached the restore adapter")
 
   const recovered = JSON.parse(new TextDecoder().decode(await decryptBytes(archive, key)))
-  const interrupted = await interruptedDestination("workspace-restore-interrupted", { snapshot: recovered, expectedRevisionID })
+  const interrupted = await interruptedDestination("workspace-restore-interrupted", { snapshot: recovered, checkpoint })
   assert.equal(interrupted.status, "interrupted")
   assert.equal(interrupted.attemptedPuts, 2)
   assert.equal(interrupted.headPublished, false, "interrupted restore exposed a head before verification")
 
-  const restored = await destination("workspace-restore", { snapshot: recovered, expectedRevisionID })
-  const roundTrip = await destination("workspace-export", { revisionID: expectedRevisionID })
+  const restored = await destination("workspace-restore", { snapshot: recovered, checkpoint })
+  const roundTrip = await destination("workspace-export", { workspaceID, revisionID: expectedRevisionID })
   assert.deepEqual(roundTrip, snapshot, "restored object set differs from the named immutable revision")
   const head = await destination("workspace-head", {})
   assert.deepEqual(head, { revisionID: expectedRevisionID })

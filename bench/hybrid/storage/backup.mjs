@@ -1,4 +1,4 @@
-import { WORKSPACE_VERSION, WRITER_UUID, workspaceBackupKeySet, workspaceRestoreKeySet } from "./workspace.mjs"
+import { WORKSPACE_VERSION, WRITER_HASH, WRITER_UUID, digest, jsonBytes, readWorkspaceHead, workspaceBackupKeySet, workspaceRestoreKeySet } from "./workspace.mjs"
 
 const FORMAT = "aboiteau-logical-object-set"
 const VERSION = 1
@@ -175,7 +175,7 @@ export async function exportObjects(api) {
 }
 
 /** Export one verified immutable workspace revision and its ancestors, independent of the live head. */
-export async function exportWorkspaceObjects(api, revisionID) {
+export async function exportWorkspaceObjects(api, revisionID, workspaceID) {
   const selected = await workspaceBackupKeySet(api, revisionID)
   const keys = selected.keys
   const scoped = {
@@ -191,19 +191,41 @@ export async function exportWorkspaceObjects(api, revisionID) {
       return api.get(key)
     },
   }
-  return exportObjects(scoped)
+  const snapshot = await exportObjects(scoped)
+  if (workspaceID === undefined) return snapshot // Unscoped exports are for inspection only.
+  if (typeof workspaceID !== "string" || !WRITER_UUID.test(workspaceID)) invalid("invalid workspace identity")
+  return { ...snapshot, workspaceID }
+}
+
+// Bind exact manifest/blob bytes and metadata, independent of listing and JSON field order.
+function workspaceDigest(workspaceID, revisionID, objects) {
+  const entries = objects.map(({ key, data, contentType, metadata }) => [
+    key, data, contentType ?? null, Object.keys(metadata).sort().map(name => [name, metadata[name]]),
+  ])
+  entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+  return digest(jsonBytes([FORMAT, VERSION, workspaceID, revisionID, entries]))
+}
+
+/** Read the trusted source, never the restore payload. The owner supplies the namespace
+ * and must fence writers and retain the latest checkpoint outside archive custody. */
+export async function readWorkspaceCheckpoint(api, workspaceID) {
+  if (!workspaceID) invalid("workspace identity is required")
+  const { revisionID } = await readWorkspaceHead(api)
+  const { objects } = await exportWorkspaceObjects(api, revisionID, workspaceID)
+  return { workspaceID, revisionID, sha256: await workspaceDigest(workspaceID, revisionID, objects) }
 }
 
 /** Restore only into a newly created empty fixture, verifying all content before publishing `head`. */
 export async function restoreObjects(api, snapshot) {
-  return restoreObjectSet(api, snapshot, HEAD_KEY)
+  return restoreObjectSet(api, snapshot)
 }
 
-async function restoreObjectSet(api, snapshot, headKey, validateBeforeHead) {
+async function restoreObjectSet(api, snapshot, checkpoint) {
+  const headKey = checkpoint ? WORKSPACE_HEAD_KEY : HEAD_KEY
   if (!isRecord(snapshot) || snapshot.format !== FORMAT || snapshot.version !== VERSION || !Array.isArray(snapshot.objects)) {
     invalid("unsupported snapshot format")
   }
-  rejectExtraFields(snapshot, ["format", "version", "objects"], "snapshot has unknown fields")
+  rejectExtraFields(snapshot, checkpoint ? ["format", "version", "objects", "workspaceID"] : ["format", "version", "objects"], "snapshot has unknown fields")
   if (snapshot.objects.length > BACKUP_MAX_OBJECTS) invalid("object count exceeds 16")
   snapshotSize(snapshot.objects.map((value) => {
     if (!isRecord(value)) invalid("object record is malformed")
@@ -216,7 +238,12 @@ async function restoreObjectSet(api, snapshot, headKey, validateBeforeHead) {
   }))
   const objects = snapshot.objects.map((value) => normalizedObject(value, true))
   if (new Set(objects.map((value) => value.key)).size !== objects.length) invalid("snapshot contains duplicate keys")
-  enforceLimits(objects.map(({ key, data, contentType, metadata }) => ({ key, data: encode(data), ...(contentType === undefined ? {} : { contentType }), ...(metadata === undefined ? {} : { metadata }) })))
+  const encoded = objects.map(({ key, data, contentType, metadata }) => ({ key, data: encode(data), contentType, metadata }))
+  enforceLimits(encoded)
+  if (checkpoint) {
+    const { workspaceID, revisionID, sha256 } = checkpoint
+    if (await workspaceDigest(workspaceID, revisionID, encoded) !== sha256) invalid("workspace digest differs from expected checkpoint")
+  }
 
   if (headKey !== WORKSPACE_HEAD_KEY && objects.some(value => value.key === WORKSPACE_HEAD_KEY)) {
     invalid("workspace head requires checkpoint-verified restore")
@@ -231,16 +258,24 @@ async function restoreObjectSet(api, snapshot, headKey, validateBeforeHead) {
     await api.put(value.key, value.data, { ifNoneMatch: "*", contentType: value.contentType, metadata: value.metadata })
   }
   await verifyObjects(api, content)
-  if (head && validateBeforeHead) await validateBeforeHead(api)
+  if (checkpoint) {
+    const expected = await workspaceRestoreKeySet(api, checkpoint.revisionID)
+    const keys = objects.map(value => value.key).sort()
+    if (JSON.stringify(expected.keys) !== JSON.stringify(keys)) invalid("workspace ancestry key set differs from the selected revision")
+  }
   if (head) await api.put(head.key, head.data, { ifNoneMatch: "*", contentType: head.contentType, metadata: head.metadata })
   await verifyObjects(api, head ? [...content, head] : content)
   return { restoredObjects: objects.length, restoredBytes: objects.reduce((sum, value) => sum + value.data.byteLength, 0) }
 }
 
-/** The trusted caller retains the committed revision independently of the archive. */
-export async function restoreWorkspaceObjects(api, snapshot, expectedRevisionID) {
-  if (typeof expectedRevisionID !== "string" || !WRITER_UUID.test(expectedRevisionID)) invalid("expected workspace checkpoint is required")
+/** Compare the caller's independently retained checkpoint before creating any destination. */
+export async function restoreWorkspaceObjects(api, snapshot, checkpoint) {
+  const { workspaceID, revisionID, sha256 } = checkpoint ?? {}
+  if (typeof workspaceID !== "string" || !WRITER_UUID.test(workspaceID) ||
+    typeof revisionID !== "string" || !WRITER_UUID.test(revisionID) ||
+    typeof sha256 !== "string" || !WRITER_HASH.test(sha256)) invalid("expected workspace checkpoint is required")
   if (!isRecord(snapshot) || !Array.isArray(snapshot.objects)) invalid("workspace snapshot is malformed")
+  if (snapshot.workspaceID !== workspaceID) invalid("workspace identity differs from expected checkpoint")
   const heads = snapshot.objects.filter(value => isRecord(value) && value.key === WORKSPACE_HEAD_KEY)
   if (heads.length !== 1) invalid("workspace snapshot must contain exactly one head")
   const headBytes = decode(heads[0].data)
@@ -248,13 +283,8 @@ export async function restoreWorkspaceObjects(api, snapshot, expectedRevisionID)
   try { head = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(headBytes)) } catch { invalid("workspace head is malformed") }
   if (!isRecord(head) || Object.keys(head).length !== 2 || head.schemaVersion !== WORKSPACE_VERSION ||
     typeof head.revisionID !== "string" || !/^[0-9a-f-]{36}$/i.test(head.revisionID)) invalid("workspace head is unsupported")
-  if (head.revisionID !== expectedRevisionID) invalid("workspace head differs from expected checkpoint")
-  const snapshotKeys = snapshot.objects.map(value => keyValue(value.key)).sort()
-  if (new Set(snapshotKeys).size !== snapshotKeys.length) invalid("workspace snapshot contains duplicate keys")
-  return restoreObjectSet(api, snapshot, WORKSPACE_HEAD_KEY, async destination => {
-    const expected = await workspaceRestoreKeySet(destination, expectedRevisionID)
-    if (JSON.stringify(expected.keys) !== JSON.stringify(snapshotKeys)) invalid("workspace ancestry key set differs from the selected revision")
-  })
+  if (head.revisionID !== revisionID) invalid("workspace head differs from expected checkpoint")
+  return restoreObjectSet(api, snapshot, { workspaceID, revisionID, sha256 })
 }
 
 async function verifyObjects(api, expected) {

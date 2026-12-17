@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { workspacePhase } from "./workspace-api.mjs"
-import { exportWorkspaceObjects, restoreObjects, restoreWorkspaceObjects } from "./backup.mjs"
+import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreObjects, restoreWorkspaceObjects } from "./backup.mjs"
 import {
   applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision, readWorkspaceWriters,
   reserveNativeWorkspaceWriter,
 } from "./workspace.mjs"
 
+const workspaceID = crypto.randomUUID()
 const HEAD = "workspace/head"
 const decoder = new TextDecoder()
 
@@ -57,6 +58,7 @@ async function fixture() {
 
 test("exports a named immutable ancestry while an editor advances live head and restores exactly", async () => {
   const { source, base, selected } = await fixture()
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
   const originalGet = source.get.bind(source)
   const beforeExport = source.writeCount()
   let editorStarted = false
@@ -69,7 +71,7 @@ test("exports a named immutable ancestry while an editor advances live head and 
     }
     return value
   }
-  const snapshot = await exportWorkspaceObjects(source, selected.revisionID)
+  const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
   assert.equal(advance.status, "committed")
   assert.equal((await readWorkspaceHead(source)).revisionID, advance.revisionID)
   assert.equal(source.writeCount() - beforeExport, 3, "export must not write; only editor blob, manifest and head should be added")
@@ -78,8 +80,8 @@ test("exports a named immutable ancestry while an editor advances live head and 
   assert.equal(snapshot.objects.some(value => value.key === `workspace/revisions/${advance.revisionID}`), false)
 
   const destination = memoryApi()
-  await restoreWorkspaceObjects(destination, snapshot, selected.revisionID)
-  assert.deepEqual(await exportWorkspaceObjects(destination, selected.revisionID), snapshot)
+  await restoreWorkspaceObjects(destination, snapshot, checkpoint)
+  assert.deepEqual(await exportWorkspaceObjects(destination, selected.revisionID, workspaceID), snapshot)
   assert.deepEqual(await readWorkspaceHead(destination), { revisionID: selected.revisionID })
   const restored = await readWorkspaceRevision(destination, selected.revisionID)
   assert.equal(restored.parentRevision, base.revisionID)
@@ -99,11 +101,12 @@ test("backup exports only committed named content while a writer and candidate r
   assert.equal(queued.status, "queued")
   await assert.rejects(exportWorkspaceObjects(source, queued.candidateRevision), /not reachable from the live committed head/)
 
-  const snapshot = await exportWorkspaceObjects(source, base.revisionID)
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const snapshot = await exportWorkspaceObjects(source, base.revisionID, workspaceID)
   const headRecord = JSON.parse(decoder.decode(Uint8Array.from(atob(snapshot.objects.find(value => value.key === HEAD).data), char => char.charCodeAt(0))))
   assert.deepEqual(Object.keys(headRecord).sort(), ["revisionID", "schemaVersion"], "backup captures committed content, not live writer authority")
   const destination = memoryApi()
-  await restoreWorkspaceObjects(destination, snapshot, base.revisionID)
+  await restoreWorkspaceObjects(destination, snapshot, checkpoint)
   const restoredWriters = await readWorkspaceWriters(destination)
   assert.equal(restoredWriters.owner, null)
   assert.deepEqual(restoredWriters.queue, [])
@@ -112,7 +115,8 @@ test("backup exports only committed named content while a writer and candidate r
 
 test("interrupted or corrupt restore leaves the staged destination without a published head", async () => {
   const { source, selected } = await fixture()
-  const snapshot = await exportWorkspaceObjects(source, selected.revisionID)
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
 
   const interruptedDestination = memoryApi()
   let puts = 0
@@ -123,38 +127,65 @@ test("interrupted or corrupt restore leaves the staged destination without a pub
       return interruptedDestination.put(...args)
     },
   }
-  await assert.rejects(restoreWorkspaceObjects(interrupted, snapshot, selected.revisionID), /interrupted before head/)
+  await assert.rejects(restoreWorkspaceObjects(interrupted, snapshot, checkpoint), /interrupted before head/)
   assert.equal(interruptedDestination.objects.has(HEAD), false)
 
   const corrupt = structuredClone(snapshot)
   const blob = corrupt.objects.find(value => value.key.startsWith("workspace/blobs/"))
   blob.data = `${blob.data.slice(0, -4)}AAAA`
   const corruptDestination = memoryApi()
-  await assert.rejects(restoreWorkspaceObjects(corruptDestination, corrupt, selected.revisionID))
+  await assert.rejects(restoreWorkspaceObjects(corruptDestination, corrupt, checkpoint))
+  assert.equal(corruptDestination.writeCount(), 0)
   assert.equal(corruptDestination.objects.has(HEAD), false)
 })
 
 test("only the independently retained checkpoint may publish a workspace head", async () => {
   const { source, base, selected } = await fixture()
   const before = source.writeCount()
-  const { revisionID: expectedRevisionID } = await readWorkspaceHead(source)
-  const stale = await exportWorkspaceObjects(source, base.revisionID)
-  const current = await exportWorkspaceObjects(source, selected.revisionID)
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const stale = await exportWorkspaceObjects(source, base.revisionID, workspaceID)
+  const current = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
   const destination = memoryApi()
   let creates = 0
   const create = destination.create
   destination.create = async () => { creates++; await create() }
 
-  await assert.rejects(workspacePhase(destination, "workspace-restore", { snapshot: stale, expectedRevisionID }), /differs from expected checkpoint/)
+  await assert.rejects(workspacePhase(destination, "workspace-restore", { snapshot: stale, checkpoint }), /differs from expected checkpoint/)
   await assert.rejects(workspacePhase(destination, "workspace-restore", { snapshot: current }), /checkpoint is required/)
-  await assert.rejects(restoreObjects(destination, stale), /checkpoint-verified restore/)
+  const historical = await exportWorkspaceObjects(source, base.revisionID)
+  await assert.rejects(restoreWorkspaceObjects(destination, historical, checkpoint), /workspace identity/)
+  await assert.rejects(restoreObjects(destination, historical), /checkpoint-verified restore/)
   assert.equal(creates, 0)
   assert.equal(destination.writeCount(), 0)
   assert.equal(destination.objects.has(HEAD), false)
 
-  await workspacePhase(destination, "workspace-restore", { snapshot: current, expectedRevisionID })
+  await workspacePhase(destination, "workspace-restore", { snapshot: current, checkpoint })
   assert.deepEqual(await readWorkspaceHead(destination), { revisionID: selected.revisionID })
-  assert.deepEqual(await exportWorkspaceObjects(destination, expectedRevisionID), current)
-  assert.deepEqual(await exportWorkspaceObjects(source, base.revisionID), stale)
+  assert.deepEqual(await exportWorkspaceObjects(destination, selected.revisionID, workspaceID), current)
+  assert.deepEqual(await exportWorkspaceObjects(source, base.revisionID, workspaceID), stale)
   assert.equal(source.writeCount(), before)
+})
+
+test("same revision UUID cannot substitute another workspace or different committed bytes", async () => {
+  const source = memoryApi()
+  const { revisionID } = await createWorkspace(source, [{ path: "a", data: "original" }])
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const current = await exportWorkspaceObjects(source, revisionID, workspaceID)
+  const other = memoryApi()
+  await createWorkspace(other, [{ path: "a", data: "replaced" }], revisionID)
+  const foreign = await exportWorkspaceObjects(other, revisionID, crypto.randomUUID())
+  const destination = memoryApi()
+  destination.create = async () => assert.fail("refusal must precede destination creation")
+
+  await assert.rejects(restoreWorkspaceObjects(destination, foreign, checkpoint), /workspace identity/)
+  await assert.rejects(restoreWorkspaceObjects(destination, { ...current, workspaceID: foreign.workspaceID }, checkpoint), /workspace identity/)
+  await assert.rejects(restoreWorkspaceObjects(destination, { ...foreign, workspaceID }, checkpoint), /workspace digest/)
+  await assert.rejects(restoreWorkspaceObjects(destination, current, revisionID), /checkpoint is required/)
+  await assert.rejects(restoreWorkspaceObjects(destination, current, { ...checkpoint, sha256: "" }), /checkpoint is required/)
+  assert.equal(destination.writeCount(), 0)
+  assert.equal(destination.objects.has(HEAD), false)
+
+  const good = memoryApi()
+  await restoreWorkspaceObjects(good, { ...current, objects: [...current.objects].reverse() }, checkpoint)
+  assert.deepEqual(await exportWorkspaceObjects(good, revisionID, workspaceID), current)
 })
