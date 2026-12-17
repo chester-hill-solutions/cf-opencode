@@ -5,6 +5,7 @@ import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { ConversationStore } from "../state"
 import { workspaceCheckRequestID, type ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
+import type { NativeToolCall } from "./native-check-tools"
 import type { ConversationWorkspaceChecks, EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "./workspace-checks"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
 import type { EmbeddedNativeWriter } from "./turn-native-writer"
@@ -25,7 +26,7 @@ export interface EmbeddedNativeChecks {
   connect(port: TurnNativeChecks): void
 }
 
-export interface NativeToolCall { sessionID: string; messageID: string; callID: string }
+export type { NativeToolCall } from "./native-check-tools"
 interface Options {
   store: ConversationStore
   checks: ConversationWorkspaceChecks

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import ts from "typescript"
-import { declarationSurface, scan } from "../scripts/portability/boundaries"
+import { admissionDeclarations, declarationSurface, scan } from "../scripts/portability/boundaries"
 
 const roots: string[] = []
 afterEach(() => {
@@ -141,6 +141,18 @@ test("admission type exception is pinned to the existing Worker-typed files", ()
   expect(errors.some(error => error.includes("agents/lifecycle"))).toBe(true)
   expect(errors.some(error => error.includes("cloudflare:workers"))).toBe(true)
 })
+
+test("public admission types cannot re-export a Worker binding through a pinned implementation edge", () => {
+  const root = fixture({
+    "scripts/standalone-session-admission.ts": "export type { Binding } from '../src/conversation/workspace-checks'",
+    "src/conversation/workspace-checks.ts": "export type { Binding } from './checkpoints'",
+    "src/conversation/checkpoints.ts": "export type Binding = DurableObjectStorage",
+  })
+  expect(scan(root, "admission").errors).toEqual([])
+  const errors = admissionDeclarations(root).errors.join("\n")
+  expect(errors).toContain("Worker global DurableObjectStorage")
+  expect(errors).toContain("Cannot find name 'DurableObjectStorage'")
+}, 30_000)
 
 test("an allowed erased edge never exempts a runtime import or another Worker global", () => {
   const entry = "scripts/standalone-session-admission.ts"

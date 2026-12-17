@@ -1,10 +1,22 @@
 import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../workspace-check"
-import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../workspace-check-snapshot"
+import { type WorkspaceCheckSnapshot, WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 
 type Binding = WorkspaceCheckIntent["binding"]
 type Target = WorkspaceCheckRequest["target"]
 export type CheckReadOptions = { signal?: AbortSignal; ancestor?: string; target?: Target }
+
+export interface WorkspaceCheckTurnOwner {
+  turnID: string
+  sessionID: string
+  operationID: string
+  revisionID: string
+}
+
+export interface EmbeddedWorkspaceCheckSource {
+  snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>
+  head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
+}
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 

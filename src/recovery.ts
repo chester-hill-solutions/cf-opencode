@@ -4,6 +4,13 @@ import { isConversationLeaseRecord } from "./conversation/lease-state"
 import { TURN_TIMEOUT_MS } from "./lifecycle"
 import { hasVerifiedStop, transitionedTurn, turnByID } from "./turns"
 
+export interface AdmissionRecovery {
+  active(): boolean
+  pumping(): boolean
+  pendingUpgrade(): Promise<boolean>
+  pendingMaintenance?(): Promise<boolean>
+}
+
 const RECOVERY_ACTIONS = ["retry", "cancel_before_dispatch", "force_stop", "abandon"] as const
 
 export type RecoveryAction = (typeof RECOVERY_ACTIONS)[number]
