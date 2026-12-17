@@ -16,6 +16,7 @@ interface DispatchIdentity {
  */
 export async function slackDispatchAccess(
   env: ActorEnv & TenancyEnv, { key, teamID, user, channel }: DispatchIdentity,
+  phase: "dispatch" | "history" = "dispatch",
 ): Promise<"allowed" | "denied" | "retry"> {
   const actor = { user, channel, team: teamID }
   if (!admitSlackActor(env, actor, teamID)) return "denied"
@@ -25,5 +26,5 @@ export async function slackDispatchAccess(
     return "retry"
   }
   if (resolution.state !== "resolved" || !key.startsWith(agentKeyPrefix(resolution.agent))) return "denied"
-  return slackAccess(env, actor, key, "dispatch")
+  return slackAccess(env, actor, key, phase)
 }

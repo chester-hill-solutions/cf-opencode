@@ -14,6 +14,16 @@ export interface EmbeddedSessionHost {
   /** Verify the workspace revision persisted by the tools before returning success. */
   capture(state: ConversationState): Promise<boolean>
   nativeChecks?: EmbeddedNativeChecks
+  /** In-process only. Never install this through the container agent-tool bridge. */
+  installSlackHistory?: (plugin: import("./slack-retrieval").SlackHistoryPlugin) => void
+}
+
+export const dispatchPromptID = (operationID: string) => `msg_${operationID}`
+
+export function embeddedHistory(host: Pick<EmbeddedSessionHost, "installSlackHistory"> | undefined,
+  storage: DurableObjectStorage, env: import("../env").Env) {
+  if (!host?.installSlackHistory) return
+  return { storage, env, install: host.installSlackHistory.bind(host) }
 }
 
 export type UseSession = <T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean) => Promise<T>
@@ -36,7 +46,7 @@ export function sessionOperations(embedded: EmbeddedSessionHost | undefined, nat
   if (!embedded) return {
     ...native,
     async submit(sessionID, text, operationID, source = "http") {
-      await native.use(client => client.session.prompt({ sessionID, text, delivery: "queue", id: `msg_${operationID}`,
+      await native.use(client => client.session.prompt({ sessionID, text, delivery: "queue", id: dispatchPromptID(operationID),
         metadata: native.metadata(sessionID, operationID, source) }))
     },
   }

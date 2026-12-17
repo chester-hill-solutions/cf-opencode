@@ -65,7 +65,7 @@ import { guardClientRecovery, settleMissingSession } from "./conversation/missin
 import type { SessionPoll } from "./conversation/session-observation"
 import { ConversationScheduler } from "./conversation/scheduler"
 import { ConversationSessions, prepareNativeSession } from "./conversation/sessions"
-import { repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
+import { embeddedHistory, repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
 import { verifySessionOwner } from "./conversation/session-owner"
 import { ConversationSlackAdapter } from "./conversation/slack-adapter"
 import { ConversationProviderOnboarding } from "./conversation/provider-onboarding"
@@ -522,7 +522,7 @@ export class Conversation extends DurableObject<Env> {
       recovery: this.recoveryActions,
       runtimeWarm: this.host.available,
       withWarmClient: this.host.warm,
-      startup,
+      startup, history: embeddedHistory(embedded, ctx.storage, env),
       withClient: this.host.use,
       withUsageLifecycle: (cleanup) => this.withUsageLifecycle(cleanup),
       settings: () => this.settings(),
