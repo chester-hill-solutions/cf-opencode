@@ -253,7 +253,7 @@ export async function releaseUsageHold(
   const { conversationID, reservationID, date } = input
   const key = `reservation:${conversationID}`
   const retiredKey = retirementKey(conversationID, reservationID)
-  const prior = await priorRelease(transaction, retiredKey, conversationID, reservationID)
+  const prior = await priorRelease(transaction, retiredKey, input)
   if (prior) return prior
   const hold = await transaction.get<{ conversationID?: unknown; reservationID?: unknown; date?: unknown }>(key)
   if (hold && !validHold(hold)) return { kind: "unavailable" }
@@ -264,14 +264,16 @@ export async function releaseUsageHold(
 async function priorRelease(
   transaction: SettingsReservationTransaction,
   retiredKey: string,
-  conversationID: string,
-  reservationID: string,
+  { conversationID, reservationID, date }: ReleaseUsageInput,
 ): Promise<ReleaseUsageHoldResult | undefined> {
   const retirement = await transaction.get<ReservationRetirement>(retiredKey)
   if (!retirement) return undefined
   if (!validRetirement(retirement) || retirement.conversationID !== conversationID || retirement.reservationID !== reservationID) {
     return { kind: "unavailable" }
   }
+  // A retry must still identify the original dated hold after retirement.
+  // Absent-hold retirements have no origin date to compare.
+  if (retirement.date !== undefined && retirement.date !== date) return { kind: "owner_conflict" }
   return { kind: "released", retirement, released: retirement.released }
 }
 

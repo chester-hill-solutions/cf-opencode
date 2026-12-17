@@ -1,3 +1,4 @@
+import { observePermissions } from "./conversation/permission-dispatch"
 import { controlConflict } from "./conversation/control-receipts"
 import { writeState, archivedTurn, collectExpired, TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX } from "./turn-receipts"
 import { withRepositorySettlement } from "./provider-channel/repository-turn"
@@ -730,13 +731,12 @@ export class ConversationStore {
     await this.rememberPermissions([requestID], sessionID)
   }
 
-  /** Record several pending permissions with one read and one write. */
   async rememberPermissions(requestIDs: string[], sessionID: string): Promise<void> {
-    if (requestIDs.length === 0) return
-    await this.transact((state) => {
-      const pending = { ...state.pending }
-      for (const requestID of requestIDs) pending[requestID] = sessionID
-      return { next: { ...state, pending }, result: undefined }
+    if (!requestIDs.length) return
+    await this.serial(async () => {
+      const state = await this.read()
+      const added = await observePermissions(this.storage, state, sessionID, requestIDs)
+      await writeState(this.storage, state, { ...state, pending: { ...state.pending, ...added } }, {})
     })
   }
 
@@ -746,21 +746,20 @@ export class ConversationStore {
 
   /** Apply only a successful current-session permission snapshot; prune resolved requests. */
   async syncPermissions(sessionID: string, requestIDs: string[]): Promise<void> {
-    await this.transact((state) => {
-      if (state.sessionID !== sessionID) return { result: undefined }
+    await this.serial(async () => {
+      const state = await this.read()
+      if (state.sessionID !== sessionID) return
+      const pending = await observePermissions(this.storage, state, sessionID, requestIDs)
       if (requestIDs.length === Object.keys(state.pending).length &&
         requestIDs.length === Object.keys(state.permissionNotifications ?? {}).length &&
-        requestIDs.every((id) => state.pending[id] === sessionID && state.permissionNotifications?.[id]?.sessionID === sessionID)) {
-        return { result: undefined }
-      }
-      const pending = Object.fromEntries(requestIDs.map((id) => [id, sessionID]))
+        requestIDs.every((id) => state.pending[id] === sessionID && state.permissionNotifications?.[id]?.sessionID === sessionID)) return
       const permissionNotifications = Object.fromEntries(requestIDs.map((id) => {
         const saved = state.permissionNotifications?.[id]
         return [id, state.pending[id] === sessionID && saved?.sessionID === sessionID ? saved : {
           sessionID, delivered: false, attempts: 0, nextAttemptAt: 0,
         }]
       }))
-      return { next: { ...state, pending, permissionNotifications }, result: undefined }
+      await writeState(this.storage, state, { ...state, pending, permissionNotifications }, {})
     })
   }
 

@@ -107,3 +107,47 @@ effectful integration until cancellation fences pending approvals and late
 callbacks. No upstream pin change is proposed. [Replay discussion](https://github.com/anomalyco/opencode/issues/35015)
 and [CLI persistence discussion](https://github.com/anomalyco/opencode/issues/42839)
 are context; the measured launch is neither stock CLI nor ACP.
+
+
+## Aboiteau stop and approval controls · PORT-5b1-LATE
+
+The same direct-host probe runs three more fresh sessions through
+`ConversationDeliveryControls.stop` and `ConversationControlPlane.onPermission`
+with the shared `ConversationAdmissions` lock. The Bun process uses in-memory
+controller storage, inert scheduling and a no-op Workers trace adapter. The
+client, server, local provider and append counter are the same as above.
+
+| Decision through Aboiteau | Reply | Appends |
+| --- | ---: | ---: |
+| `once` before stop | 200 | 1 |
+| `once` after stop and terminal interruption | 409 | 0 |
+| `reject` after stop and terminal interruption | 200 | 0 |
+
+The blocked request remains listed upstream before restart. The contract
+checks the append log again after restart and suffix reads. The raw controls
+still require **1/1/0**; only `native.controlled` requires **1/0/0**.
+
+Stop records the currently pending session/request pairs in its transaction.
+Permission synchronization also fences requests observed on the stopped turn
+before publishing the snapshot. They stay fenced after pruning and eviction,
+even when the first click is on a later turn in the same session. For legacy
+stop intents without a turn ID, the controller matches the session, reservation
+and run start used by stop admission. A changed reservation or run start allows
+a new request through the usual authorization checks.
+Approval checks the current local owner, stop intent and cancellation even
+when the runtime still offers the request. An approval already sent before
+stop may have executed. A durable pre-send marker makes a missing acknowledgement
+`permission_dispatch_unknown` (503) while still listed, including on a later
+approval attempt. A typed missing request can clear local pending state; it
+does not prove whether an effect happened. The controller never counts an
+unknown as zero. Run the storage and eviction checks with:
+
+```sh
+bun run test:workers test/questions.test.ts test/turn-cancel.test.ts test/permission-reply.test.ts test/repository-inspection.test.ts test/browser-questions.test.ts
+```
+
+This covers controller-mediated replies for known requests. It does not
+revoke a dispatched callback, establish provenance for a request first seen
+on a subsequent turn, or protect a direct runtime caller. Stopped and
+unresolved request markers have no time-based expiry. Reconciliation,
+upstream invalidation, light cancellation and image qualification remain open.

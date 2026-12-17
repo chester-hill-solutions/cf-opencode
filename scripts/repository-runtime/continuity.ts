@@ -85,14 +85,16 @@ export async function openContinuity(run: string, plan: SourceReviewPlan, comple
       assert.equal(selected.parentRevision, parent.revisionID)
       assert.equal(await store.head(), selected.revisionID)
       await verifyStowSource(plan.repository, snapshot, parent, selected)
-      return { operationID, parentRevision: parent.revisionID, revisionID: selected.revisionID }
+      const selection = { operationID, parentRevision: parent.revisionID, revisionID: selected.revisionID }
+      requireSelection(operationID, await store.lookup(operationID), selection)
+      return selection
     },
     advance: () => moveHead(store, operationID),
     async recover({ snapshot, selection, patch }: Recovery) {
       const before = await store.writes()
       const head = await store.head()
-      requireSelection(operationID, await store.lookup(operationID), selection)
-      assert.notEqual(selection.revisionID, head)
+      const outcome = await store.lookup(operationID)
+      requireSelection(operationID, outcome, selection)
       const base = await store.read(selection.parentRevision)
       const selected = await store.read(selection.revisionID)
       assert.equal(base.revisionID, selection.parentRevision)
@@ -102,7 +104,7 @@ export async function openContinuity(run: string, plan: SourceReviewPlan, comple
         plan, completed, patch: Uint8Array.from(Buffer.from(patch, "base64")),
       }, snapshot, base, selected)
       assert.equal(await store.head(), head)
-      return { ...selection, head, check, recoveryWrites: await store.writes() - before }
+      return { ...outcome, head, check, recoveryWrites: await store.writes() - before }
     },
   }
 }

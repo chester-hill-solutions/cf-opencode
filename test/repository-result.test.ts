@@ -9,6 +9,7 @@ import { repositoryBrokerRequest } from "../src/provider-channel/repository-brok
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
 import { recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { finalizeRepositoryResult, pinRepositoryCheck, recordRepositoryCheck, recoverRepositoryResult } from "../src/provider-channel/repository-result"
+import { readRepositoryContinuity } from "../src/provider-channel/repository-continuity"
 import { checkKey, resultKey } from "../src/provider-channel/repository-result-proof"
 import { channelModel } from "../src/provider-channel/types"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
@@ -170,6 +171,31 @@ it("recovers one exact result concurrently without dispatch, publication or a ne
   expect(JSON.stringify(receipt)).not.toMatch(/credential|signature|sessionID|userID|approvalID|synthetic output|fixture-only-/)
   expect(JSON.stringify(receipt)).not.toContain(f.key)
   await unchanged()
+})
+
+it("rolls back a foreign operation and prevents replacing the first selection on replay", async () => {
+  const f = await fixture()
+  const selection = { operationID: f.turnID + ":patch_contract", parentRevision: crypto.randomUUID(), revisionID: crypto.randomUUID() }
+  const seal = (value: typeof selection) => f.withHost(host => finalizeRepositoryResult(host, proof, f.signed, value))
+  await expect(seal({ ...selection, operationID: "other:patch_contract" })).rejects.toThrow(denied)
+  expect(await readApprovedRepositoryResult(env, f.request)).toMatchObject({ check: "missing", tree: null })
+  const first = await seal(selection)
+  expect(first.recordedSelection).toEqual(selection)
+  expect(await seal(selection)).toEqual(first)
+  await expect(seal({ ...selection, revisionID: crypto.randomUUID() })).rejects.toThrow(denied)
+  expect(await f.finish()).toEqual(first)
+})
+
+it("never retrofits a locator onto a sealed result or reconstructs without one", async () => {
+  const f = await fixture()
+  await f.capture()
+  const first = await f.finish()
+  const selection = { operationID: f.turnID + ":patch_contract", parentRevision: crypto.randomUUID(), revisionID: crypto.randomUUID() }
+  await expect(f.withHost(host => finalizeRepositoryResult(host, proof, f.signed, selection))).rejects.toThrow(denied)
+  const reconstruct = vi.fn(async () => { throw new Error("Unexpected lookup") })
+  await expect(readRepositoryContinuity(env, f.request, reconstruct)).rejects.toThrow(denied)
+  expect(reconstruct).not.toHaveBeenCalled()
+  expect(await f.finish()).toEqual(first)
 })
 
 it("recovers the exact original receipt through the approved conversation RPC after restart", async () => {

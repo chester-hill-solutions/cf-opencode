@@ -3,6 +3,12 @@
 **Give an AI agent a task. Set the rules, track spending and decide which
 changes to keep.**
 
+**Where the authority lives.** [OpenCode](https://opencode.ai) is the coding
+harness; the authority — admission, queue, approvals, budget holds, settlement,
+credentials, review and publication — is this repository, and the execution
+substrate is replaceable. New here? [START-HERE.md](START-HERE.md) has the
+question this codebase answers and dated receipts for its properties.
+
 Aboiteau is an API-first platform for accountable delegation. The
 [web, Slack, CLI and MCP](#surfaces) are
 interfaces to the same work. Each has its own permissions and supported

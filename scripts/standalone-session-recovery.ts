@@ -1,3 +1,5 @@
+import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
+import { sha256Hex } from "../src/settings-usage-ledger"
 import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
@@ -22,10 +24,166 @@ function dispatchFence(state: ConversationState, epoch: unknown) {
     state.closedTurn, state.turnCompletion, state.blocked])
 }
 
+// A conversation-level hold alone cannot identify the waiting turn. Bind the
+// original proposal to its queue snapshot before contacting Settings.
+const RESERVED_OWNER = "standalone:reserved-owner"
+
+function supportedHead(head: NonNullable<ConversationState["queue"]>[number]) {
+  return head.source === "http" && !head.automation && !head.slack && !head.blocked
+}
+
+async function reservedOwner(tx: KeyValueStorage, state: ConversationState, retry: StandaloneSessionWake) {
+  const head = state.queue?.[0]
+  if (!head?.turnID || !supportedHead(head) || !waitingRetryOwner(state, retry)) return
+  const turn = turnByID(state, head.turnID)
+  if (!turn || turn.revision || turn.requestedModel) return
+  const epoch = await tx.get("conversationJobEpoch")
+  return sha256Hex(JSON.stringify([epoch, retry.token, state.sessionID, state.budgetReservation?.reservationID, head, turn]))
+}
+
+export class AdmissionStore extends ConversationStore {
+  constructor(private readonly ledger: ConversationTransactionStorage) { super(ledger) }
+
+  override ensureBudgetReservation(id: string) {
+    return this.ledger.transaction(async tx => {
+      const store = new ConversationStore(tx)
+      const hold = await store.ensureBudgetReservation(id)
+      if (hold.reservationID !== id) return hold
+      const state = await store.recoveryState()
+      if (!queueClaim(state)) return hold
+      const retry = (await standaloneSessionJobs(tx).pending()).find(job => job.kind === "admission:retry")
+      const owner = retry && await reservedOwner(tx, state, retry)
+      if (owner) await tx.put(RESERVED_OWNER, owner)
+      return hold
+    })
+  }
+}
+
+function confirmedLocalHold(hold: NonNullable<ConversationState["budgetReservation"]>) {
+  return hold.dispatched === false && !!hold.date && !!hold.reservationID
+}
+
+function dueHead(state: ConversationState) {
+  const head = state.queue?.[0]
+  return head && (head.nextAttemptAt ?? 0) <= Date.now() ? head : undefined
+}
+
+// undefined: normal admission. false: an interrupted hold without proof.
+// Never pass the second case to the normal drain (it could reserve again).
+async function reservedClaim(tx: KeyValueStorage, retry: StandaloneSessionWake) {
+  const state = await new ConversationStore(tx).recoveryState()
+  const hold = state.budgetReservation
+  if (!queueClaim(state) || !hold) return
+  const head = dueHead(state)
+  if (!confirmedLocalHold(hold) || !head || !state.sessionID) return false
+  const owner = await reservedOwner(tx, state, retry)
+  if (!owner || owner !== await tx.get(RESERVED_OWNER)) return false
+  return { owner, head, sessionID: state.sessionID, hold }
+}
+
+type ReservedClaim = Exclude<Awaited<ReturnType<typeof reservedClaim>>, boolean | undefined>
+
+function singleActiveHold(ledger: UsageCutoverLedger) {
+  if (ledger.retirement || ledger.legacyRows.length || ledger.blockers.length || ledger.holds.length !== 1) return
+  const [hold] = ledger.holds
+  if (hold?.kind !== "reservation" || hold.invalidFields || hold.conversationID !== ledger.conversationID) return
+  return hold
+}
+
+async function confirmedHold(usage: ConversationUsage, claim: ReservedClaim) {
+  const ledger = await usage.ledger(claim.hold.reservationID).catch(() => undefined)
+  const hold = ledger && singleActiveHold(ledger)
+  return !!hold && hold.reservationID === claim.hold.reservationID && hold.date === claim.hold.date
+}
+
+async function receiptFence(tx: KeyValueStorage) {
+  const state = await new ConversationStore(tx).recoveryState()
+  const observation = (await standaloneSessionJobs(tx).pending()).find(job => job.kind === "turn:observe")
+  if (!observation || !state.turnID || state.lifecycleJobsSealed) return
+  const turn = turnByID(state, state.turnID)
+  if (!turn || turn.cancellation?.requested || !unresolvedDispatch(state)) return
+  const epoch = await tx.get("conversationJobEpoch")
+  return JSON.stringify([epoch, observation.token, state.budgetReservation, state.sessionID, state.turnBaseline,
+    state.runStartedAt, state.closedTurn, state.turnCompletion, state.blocked, turn])
+}
+
+async function embeddedOwner(tx: KeyValueStorage) {
+  return isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY)) && !await tx.get("lifecycleJobsSealed")
+}
+
+function guardedDispatch(storage: ConversationTransactionStorage, retry: StandaloneSessionWake, claim: ReservedClaim) {
+  let receipt: string | undefined
+  const guarded: ConversationTransactionStorage = {
+    ...storage,
+    transaction: run => storage.transaction(async tx => {
+      const current = await reservedClaim(tx, retry)
+      const jobs = standaloneSessionJobs(tx)
+      if (!current || current.owner !== claim.owner || !await currentWake(tx, retry)) {
+        throw new Error("Reserved queue owner changed")
+      }
+      const result = await run(tx)
+      if (!result) return result
+      receipt = await receiptFence(tx)
+      if (!receipt) throw new Error("Missing reserved dispatch owner")
+      await tx.delete(RESERVED_OWNER)
+      const next = (await new ConversationStore(tx).recoveryState()).queue?.[0]
+      if (next) await jobs.schedule("admission:retry", Math.max(Date.now(), next.nextAttemptAt ?? 0), { queueID: next.id })
+      return result
+    }),
+  }
+  const accepted = () => storage.transaction(async tx => {
+    if (!receipt || !claim.head.turnID || !await embeddedOwner(tx) || receipt !== await receiptFence(tx)) return false
+    const store = new ConversationStore(tx)
+    await store.patch({ phase: "running", lastReply: undefined, lastSlackReply: undefined,
+      closedTurn: undefined, turnCompletion: undefined, turnRetry: undefined, blocked: undefined })
+    await store.transitionTurn(claim.head.turnID, { state: "running" })
+    return true
+  })
+  return { claim, guarded, accepted, confirmed: (usage: ConversationUsage) => confirmedHold(usage, claim) }
+}
+
+function queueClaim(state: ConversationState): boolean {
+  if (state.phase !== "admitting" || state.lifecycleJobsSealed) return false
+  return state.admissionID === undefined && state.admissionStartedAt === undefined && state.turnID === undefined
+}
+
+function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWake): boolean {
+  const head = state.queue?.[0]
+  if (!head?.turnID || head.id !== retry.payload.queueID) return false
+  const turn = turnByID(state, head.turnID)
+  return turn?.state === "queued" && turn.queueID === head.id && !turn.cancellation?.requested
+}
+
+// Only the opening sweep knows the previous local admission lock has retired.
+// Restore the phase atomically with reading the retry; its token and deadline
+// still govern dispatch. A dispatched prompt belongs to receipt recovery.
+export function startupWakes(storage: ConversationTransactionStorage) {
+  return storage.transaction(async tx => {
+    const pending = await standaloneSessionJobs(tx).pending()
+    const retry = pending.find(wake => wake.kind === "admission:retry")
+    if (!retry || !await embeddedOwner(tx)) return pending
+    const store = new ConversationStore(tx)
+    const state = await store.recoveryState()
+    if (!state.budgetReservation && queueClaim(state) && waitingRetryOwner(state, retry)) await store.advance("queued")
+    return pending
+  })
+}
+
+export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake) {
+  return await embeddedOwner(tx) && standaloneSessionJobs(tx).current(due)
+}
+
+export type ReservedDispatch = ReturnType<typeof guardedDispatch>
+
+/** Capture the queued owner before external reads; the marker and receipt
+ * commits each revalidate their own fence inside the ledger transaction. */
+export async function prepareReservedDispatch(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
+  const claim = await storage.transaction(tx => reservedClaim(tx, due))
+  return claim && guardedDispatch(storage, due, claim)
+}
+
 async function currentWakeState(tx: KeyValueStorage, due: StandaloneSessionWake) {
-  if (!await standaloneSessionJobs(tx).current(due)) return
-  if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return
-  if (await tx.get("lifecycleJobsSealed")) return
+  if (!await currentWake(tx, due)) return
   const state = await new ConversationStore(tx).recoveryState()
   if (state.lifecycleJobsSealed) return
   return state

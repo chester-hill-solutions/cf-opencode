@@ -1,11 +1,15 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { conversationKey } from "../src/tenancy"
+import { agentSettingsName } from "../src/vault"
+import type { BudgetReservation } from "../src/state"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { newTurn } from "../src/turns"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
-async function post(path: string, body: unknown): Promise<Response> {
-  return settings().fetch(`https://settings${path}`, {
+async function post(path: string, body: unknown, target = settings()): Promise<Response> {
+  return target.fetch(`https://settings${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -141,4 +145,91 @@ describe("conversation budget reservation helpers", () => {
     expect(result.state.budgetReservation).toBeUndefined()
     expect(result.today.reservedUSD).toBe(0)
   })
+})
+
+const origin = "2026-12-17"
+const nextDay = "2026-12-18"
+
+async function budgetAgent(id: string) {
+  const agent = await seedTenantBinding(env, {
+    teamID: "T" + id, agent: { tenantID: "budget-" + id, agentID: "agent-" + id },
+  })
+  const authority = () => env.SETTINGS.getByName(agentSettingsName(agent))
+  const send = (path: string, body: unknown) => post(path, body, authority())
+  expect((await send("/put", { dailyBudgetUSD: 0.15 })).ok).toBe(true)
+  const conversation = (thread: string) => {
+    const key = conversationKey(agent, "C1:" + thread)
+    const stub = () => env.CONVERSATION.getByName(key)
+    return {
+      thread, id: stub().id.toString(),
+      acquire: () => runInDurableObject(stub(), instance => instance.acquireBudgetReservation()),
+      dispatch: (hold: BudgetReservation) => runInDurableObject(stub(), instance =>
+        instance.markBudgetReservationDispatched(hold, "synthetic-baseline")),
+      release: (hold: BudgetReservation) => runInDurableObject(stub(), instance => instance.releaseBudgetReservation(hold)),
+      restart: () => expect(runInDurableObject(stub(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i),
+    }
+  }
+  return {
+    send, conversation,
+    restart: () => expect(runInDurableObject(authority(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i),
+    today: async () => (await authority().fetch("https://settings/usage/today")).json(),
+    rows: () => runInDurableObject(authority(), (_, ctx) => ctx.storage.list({ prefix: "usage:" })),
+  }
+}
+
+it("serializes the last allocation across Conversation actors and retains its original day through restart", async () => {
+  vi.setSystemTime(new Date(origin + "T23:59:00Z"))
+  try {
+    const agent = await budgetAgent("a")
+    const sibling = await budgetAgent("b")
+    const prior = { conversationID: "earlier", sessionID: "s", sourceID: "prior", date: origin, costUSD: 0.05, input: 1, output: 1 }
+    expect((await agent.send("/usage", prior)).ok).toBe(true)
+    const actors = ["one", "two"].map(agent.conversation)
+    const race = () => Promise.all(actors.map(actor => actor.acquire()))
+    const attempts = await race()
+    const index = attempts.findIndex(result => result.kind === "granted")
+    const winner = attempts[index]
+    const owner = actors[index]
+    if (!owner || winner?.kind !== "granted") throw new Error("Expected one grant")
+    const held = winner.reservation
+    expect(held.date).toBe(origin)
+    expect(attempts[1 - index]).toMatchObject({ kind: "denied", spentUSD: 0.05, reservedUSD: 0.1, budgetUSD: 0.15 })
+    const other = await sibling.conversation(owner.thread).acquire()
+    expect(other.kind).toBe("granted")
+    expect(await sibling.today()).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
+    await Promise.all([agent.restart(), ...actors.map(actor => actor.restart())])
+    const retried = await race()
+    expect(retried[index]).toEqual(winner)
+    expect(retried[1 - index]).toMatchObject({ kind: "denied", reservedUSD: 0.1 })
+
+    expect(await owner.dispatch(held)).toBe(true)
+    vi.setSystemTime(new Date(nextDay + "T00:01:00Z"))
+    await Promise.all([agent.restart(), ...actors.map(actor => actor.restart())])
+    expect(await agent.today()).toMatchObject({ date: nextDay, costUSD: 0, reservedUSD: 0.1 })
+    const rollover = await race()
+    expect(rollover[index]).toMatchObject({ kind: "already-dispatched", reservation: { ...held, dispatched: true } })
+    expect(rollover[1 - index]).toMatchObject({ kind: "denied", spentUSD: 0, reservedUSD: 0.1 })
+    const conversationID = owner.id
+    const reference = { conversationID, reservationID: held.reservationID, date: origin }
+    const stale = { ...reference, date: nextDay }
+    expect((await agent.send("/usage/release", stale)).status).toBe(409)
+    const late = { conversationID, sessionID: "s", sourceID: held.reservationID, date: held.date, costUSD: 0.08, input: 4, output: 2 }
+    expect((await agent.send("/usage", late)).ok).toBe(true)
+    await agent.restart()
+    expect((await agent.send("/usage", late)).ok).toBe(true)
+    expect(await agent.today()).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
+    expect(await owner.release(held)).toBe(true)
+    expect(await agent.today()).toMatchObject({ costUSD: 0, reservedUSD: 0 })
+    const rows = await agent.rows()
+    expect(rows.size).toBe(2)
+    expect(rows.get(`usage:${origin}:${conversationID}`)).toMatchObject({ sourced: true, costUSD: 0.08, input: 4, output: 2 })
+    expect((await sibling.rows()).size).toBe(0)
+    expect(await sibling.today()).toMatchObject({ date: nextDay, costUSD: 0, reservedUSD: 0.1 })
+    expect((await race()).map(result => result.kind).sort()).toEqual(["denied", "granted"])
+    expect((await agent.send("/usage/release", reference)).status).toBe(200)
+    expect((await agent.send("/usage/release", stale)).status).toBe(409)
+    expect(await agent.today()).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
+  } finally {
+    vi.useRealTimers()
+  }
 })
