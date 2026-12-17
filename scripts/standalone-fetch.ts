@@ -27,7 +27,7 @@ function denied(status: number) {
   return Response.json({ error: status === 404 ? "not found" : "access denied" }, { status })
 }
 
-function principalLimit() {
+export function principalLimit() {
   let start = 0
   let count = 0
   return () => {
