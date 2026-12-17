@@ -20,7 +20,7 @@ const transactionTails = new Map<string, Promise<unknown>>()
 
 export interface StandaloneWorkspaceLedger {
   ledger: WorkspaceLedger
-  transaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>): Promise<T>
+  transaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T>
   close(): Promise<void>
 }
 
@@ -197,7 +197,7 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
   let closing: Promise<void> | undefined
   let closed = false
 
-  async function runTransaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>): Promise<T> {
+  async function runTransaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
     if (closed) throw new Error("Standalone ledger is closed")
     db.exec("BEGIN IMMEDIATE")
     let active = true
@@ -233,6 +233,8 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
     try {
       const result = await callback(transaction)
       active = false
+      // Retirement can run in a microtask after the last awaited write.
+      if (current && !current()) throw new Error("Standalone transaction owner retired")
       db.exec("COMMIT")
       return result
     } catch (error) {
@@ -243,10 +245,11 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
     }
   }
 
-  function schedule<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>): Promise<T> {
+  function schedule<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
     if (closed || closing) return Promise.reject(new Error("Standalone ledger is closing or closed"))
     const previous = tail
-    const result = enqueueDatabaseTransaction(databasePath, () => previous.then(() => runTransaction(callback), () => runTransaction(callback)))
+    const run = () => runTransaction(callback, current)
+    const result = enqueueDatabaseTransaction(databasePath, () => previous.then(run, run))
     tail = result.then(() => undefined, () => undefined)
     return result
   }
@@ -257,13 +260,9 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
     },
   }
 
-  function transaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>): Promise<T> {
-    return schedule(callback)
-  }
-
   return {
     ledger,
-    transaction,
+    transaction: schedule,
     close(): Promise<void> {
       if (closing) return closing
       closing = (async () => {
