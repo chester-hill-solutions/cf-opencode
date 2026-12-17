@@ -1,4 +1,5 @@
 import ts from "typescript"
+import { delegated } from "./delegated"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
@@ -94,6 +95,64 @@ function emitRoute(node: ts.IfStatement, add: Emit, values: string[]) {
   const choices = guard.match(/\[("[^\]]+")\]\.includes\((?:String\()?suffix\[1\]/)?.[1]
   if (choices) return workspaceChoices(node, add, path, choices)
   for (const method of routeMethods(node, values[0])) add(method + ":" + path, node)
+}
+
+function workspaceManifest(ast: ts.SourceFile) {
+  const manifest = new Map<string, string>()
+  each(ast, node => {
+    if (!ts.isVariableDeclaration(node) || node.name.getText() !== "workspaceToolNames") return
+    const call = node.initializer
+    if (!call || !ts.isCallExpression(call) || call.expression.getText() !== "Object.freeze") throw new Error("Unsupported workspace tool manifest")
+    for (const tool of keys(call.arguments[0])) {
+      if (!ts.isPropertyAssignment(tool.node) || manifest.has(tool.name)) throw new Error("Unsupported workspace tool " + tool.name)
+      manifest.set(tool.name, literal(tool.node.initializer))
+    }
+  })
+  return manifest
+}
+
+function readToolObject(ast: ts.SourceFile) {
+  const factory = ast.statements.filter(ts.isFunctionDeclaration).find(fn => fn.name?.text === "readFileTool")
+  const statements = factory?.body?.statements
+  const first = statements?.[0]
+  if (statements?.length !== 1 || !first || !ts.isReturnStatement(first)) throw new Error("Unsupported workspace tool factory")
+  return first.expression
+}
+
+function workspaceToolName(input: ts.Expression | undefined, ast: ts.SourceFile) {
+  // Only the read registration delegates to a factory.
+  if (input && ts.isCallExpression(input) && input.expression.getText() === "readFileTool") input = readToolObject(ast)
+  const names = keys(input).filter(item => item.name === "name")
+  const name = names[0]?.node
+  if (names.length !== 1 || !name || !ts.isPropertyAssignment(name)) throw new Error("Missing workspace tool name")
+  return name.initializer
+}
+
+function checkRegistryUse(node: ts.Node) {
+  if (!ts.isIdentifier(node) || node.text !== "tools" || ts.isParameter(node.parent)) return
+  const member = node.parent
+  if (ts.isPropertyAccessExpression(member) && member.getText() === "tools.add" &&
+      ts.isCallExpression(member.parent) && member.parent.expression === member) return
+  throw new Error("Unsupported workspace tool registration")
+}
+
+function workspaceTools(ast: ts.SourceFile, add: Emit) {
+  const manifest = workspaceManifest(ast)
+  each(ast, node => {
+    checkRegistryUse(node)
+    if (!ts.isCallExpression(node) || node.expression.getText() !== "tools.add") return
+    if (node.arguments.length !== 1) throw new Error("Unsupported workspace tool registration")
+    const name = workspaceToolName(node.arguments[0], ast)
+    if (!ts.isPropertyAccessExpression(name) || name.expression.getText() !== "workspaceToolNames") {
+      throw new Error("Undeclared workspace tool " + name.getText())
+    }
+    const key = name.name.text
+    const id = manifest.get(key)
+    if (!id) throw new Error("Undeclared or duplicate workspace tool " + key)
+    manifest.delete(key)
+    add("tool:" + id, node)
+  })
+  if (manifest.size) throw new Error("Unregistered tool:" + manifest.values().next().value)
 }
 
 function jobs(node: ts.Expression, add: Emit) {
@@ -247,9 +306,12 @@ export function discover(load: Read = read) {
     if (ts.isCaseClause(node) && node.parent.parent.expression.getText() === "command") add("cli:" + literal(node.expression), node)
     if (ts.isBinaryExpression(node) && node.left.getText() === "command") add("cli:" + literal(node.right), node)
   })
-  for (const file of ["src/mcp.ts", "src/branch-mcp.ts"]) {
+  for (const file of ["src/mcp.ts", "src/branch-mcp.ts", "src/branch-status-app.ts"]) {
     scan(file, (node, add) => {
-      if (ts.isCallExpression(node) && node.expression.getText().endsWith(".registerTool")) add("mcp:" + literal(node.arguments[0]), node)
+      if (!ts.isCallExpression(node)) return
+      if (node.expression.getText().endsWith(".registerTool")) add("mcp:" + literal(node.arguments[0]), node)
+      if (node.expression.getText().endsWith(".registerResource")) add("resource:" + literal(node.arguments[0]), node)
+      if (node.expression.getText().endsWith(".registerPrompt")) add("prompt:" + literal(node.arguments[0]), node)
     })
   }
   scan("scripts/build-ui.ts", (node, add) => {
@@ -269,14 +331,7 @@ export function discover(load: Read = read) {
     }
   })
   scan("src/conversation/workspace-file-tools.ts", (node, add) => {
-    if (ts.isVariableDeclaration(node) && node.name.getText() === "workspaceToolNames") {
-      const call = node.initializer
-      if (!call || !ts.isCallExpression(call)) throw new Error("Unsupported workspace tool manifest")
-      for (const tool of keys(call.arguments[0])) {
-        if (!ts.isPropertyAssignment(tool.node)) throw new Error("Unsupported workspace tool")
-        add("tool:" + literal(tool.node.initializer), tool.node)
-      }
-    }
+    if (ts.isSourceFile(node)) workspaceTools(node, add)
   })
   const nativePrefixes: string[] = []
   scan("src/conversation/native-check-tools.ts", (node) => {
@@ -341,7 +396,14 @@ export function discover(load: Read = read) {
     if (ts.isTemplateExpression(node) && node.head.text === "https://conversation/turns/") add("GET:/api/conversations/:key/turns/:id", node)
     if (ts.isTemplateExpression(node) && node.templateSpans[0]?.literal.text === "/reply") add("GET:/api/conversations/:key/turns/:id/reply", node)
   })
-  return found
+  scan("src/agent-name-route.ts", (node, add) => {
+    if (ts.isStringLiteral(node) && /^[A-Z]+ \/api\//.test(node.text)) add(node.text.replace(" ", ":"), node)
+  })
+  scan("src/workspace-team-route.ts", (node, add) => {
+    if (!ts.isVariableDeclaration(node) || node.name.getText() !== "actions") return
+    for (const action of keys(node.initializer)) add(action.name.replace(" ", ":/api/workspace/"), action.node)
+  })
+  return found.concat(delegated(load))
 }
 
 // Only the bounded, anchored grammar of browserPaths. A new pattern form needs review.
