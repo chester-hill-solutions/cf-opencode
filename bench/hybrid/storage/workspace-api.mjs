@@ -1,5 +1,5 @@
 import { abortNativeWorkspaceWriter, applyWorkspaceEdits, cancelUnissuedNativeWorkspaceWriter, createWorkspace, drainWorkspaceWriters, inspectNativeWorkspaceWriter, publishWorkspaceCheck, publishWorkspaceEditsWithWriter, readWorkspaceFile, readWorkspaceHead, readWorkspaceRevision, reconcileWorkspaceEdit, reserveNativeWorkspaceWriter, tryReserveNativeWorkspaceWriter } from "./workspace.mjs"
-import { exportWorkspaceObjects, restoreWorkspaceObjects } from "./backup.mjs"
+import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObjects } from "./backup.mjs"
 
 function fromWire(edit) {
   if (!Array.isArray(edit.data)) return edit
@@ -36,10 +36,12 @@ export async function workspacePhase(api, name, payload) {
       return abortNativeWorkspaceWriter(api, payload)
     case "workspace-drain-writers":
       return drainWorkspaceWriters(api)
+    case "workspace-checkpoint":
+      return readWorkspaceCheckpoint(api, payload.workspaceID)
     case "workspace-export":
-      return exportWorkspaceObjects(api, payload.revisionID)
+      return exportWorkspaceObjects(api, payload.revisionID, payload.workspaceID)
     case "workspace-restore":
-      return restoreWorkspaceObjects(api, payload.snapshot)
+      return restoreWorkspaceObjects(api, payload.snapshot, payload.checkpoint)
     case "workspace-restore-interrupted": {
       let puts = 0
       const interrupted = {
@@ -52,7 +54,7 @@ export async function workspacePhase(api, name, payload) {
         },
       }
       try {
-        await restoreWorkspaceObjects(interrupted, payload.snapshot)
+        await restoreWorkspaceObjects(interrupted, payload.snapshot, payload.checkpoint)
         return { status: "unexpected_success", headPublished: true, attemptedPuts: puts }
       } catch {
         let headPublished = false

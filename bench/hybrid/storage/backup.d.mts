@@ -5,5 +5,12 @@ interface RestoreDestination extends WorkspaceObjectAPI {
   list(cursor?: string): Promise<{ keys: string[]; truncated: boolean; next?: string }>
 }
 
-export function exportWorkspaceObjects(api: WorkspaceObjectAPI, revisionID: string): Promise<unknown>
-export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown): Promise<{ restoredObjects: number; restoredBytes: number }>
+export interface WorkspaceCheckpoint {
+  workspaceID: string
+  revisionID: string
+  sha256: string
+}
+
+export function readWorkspaceCheckpoint(api: WorkspaceObjectAPI, workspaceID: string): Promise<WorkspaceCheckpoint>
+export function exportWorkspaceObjects(api: WorkspaceObjectAPI, revisionID: string, workspaceID?: string): Promise<unknown>
+export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<{ restoredObjects: number; restoredBytes: number }>
