@@ -65,15 +65,19 @@ async function history(request) {
   const item = direct ? cases[0] : current === cases[0] ? cases[1] : current
   assert.ok(++item.reads <= 2, "duplicate history read")
   const ts = direct ? "1709999999.000001" : thread
-  const command = { ts, user: "UOTHER", text: "<@UPREVIOUS> !remember team revoked-history" }
+  const commands = [
+    "<@UPREVIOUS> !remember team revoked-history",
+    "!rem<@UOLD>ember revoked-history-token",
+    "!remember<@UOLD> team revoked-history-boundary",
+  ].map(text => ({ ts, user: "UOTHER", text }))
   if (item.reads === 1) {
     if (!["direct", "queued"].includes(item.name)) return Response.json({ ok: false })
-    return Response.json({ ok: true, messages: [command, { ts, user: "UOTHER", text: "<@UPREVIOUS> ordinary context" }] })
+    return Response.json({ ok: true, messages: [...commands, { ts, user: "UOTHER", text: "<@UPREVIOUS> ordinary context" }] })
   }
   if (item.name === "queued") comparison = await get("compare")
   if (item.name === "retry") return new Response(null, { status: 429, headers: { "retry-after": "0.01" } })
   return Response.json({ ok: true, messages: [
-    command, { ts, user: "UOTHER", text: item.marker },
+    ...commands, { ts, user: "UOTHER", text: item.marker },
     { channel: "COTHER", thread_ts: "1.1", ts: "1.1", user: "UOTHER", text: "wrong thread" },
   ] })
 }

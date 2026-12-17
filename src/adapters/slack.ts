@@ -171,8 +171,26 @@ function matchesScope(row: SlackContextMessage, scope: SlackHistoryOptions): row
   return row.ts === root || earlier(root, row.ts)
 }
 
+function normalizeSlackText(text: string, mention: string | RegExp | undefined): string {
+  return (mention ? text.replaceAll(mention, "") : text).trim()
+}
+
 export function stripSlackMention(text: string, botUserId: string | undefined): string {
-  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "") : text).trim()
+  return normalizeSlackText(text, botUserId ? `<@${botUserId}>` : undefined)
+}
+
+export interface SlackCommand {
+  name: string
+  args: string
+}
+
+/** Parse a leading bang command; unknown names are retained for safe rejection. */
+export function parseSlackCommand(text: string): SlackCommand | undefined {
+  const match = text.trim().match(/^!([\w.-]+)(?:\s+([\s\S]*))?$/)
+  if (!match) return undefined
+  let name = (match[1] ?? "").toLowerCase()
+  if (name === "help.") name = "help"
+  return { name, args: (match[2] ?? "").trim() }
 }
 
 function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackHistoryOptions) {
@@ -188,11 +206,13 @@ function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackH
 }
 
 function historyText(raw: string | undefined) {
-  const text = raw?.replace(/\s+/g, " ").trim()
-  // Old commands may address a previous installation. Only skip mentions
-  // at the start of a command; preserve ordinary mentions and quoted prose.
-  if (!text || /^(?:<@[a-z0-9]+(?:\|[^<>]+)?>\s*)*!(?:remember|forget|memory)(?:\s|$)/i.test(text)) return
-  return text
+  if (!raw) return
+  // We don't know which bot handled an old message. Remove mentions anywhere
+  // for recognition only; live routing still strips just the configured bot.
+  const candidate = normalizeSlackText(raw, /<@[\w-]+(?:\|[^<>]+)?>/g)
+  const command = parseSlackCommand(candidate)
+  if (command && ["remember", "memory", "forget"].includes(command.name)) return
+  return raw.replace(/\s+/g, " ").trim()
 }
 
 function renderHistory(

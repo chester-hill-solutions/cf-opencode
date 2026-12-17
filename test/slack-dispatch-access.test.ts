@@ -210,6 +210,8 @@ it.each([false, true])("filters prior bot commands in scoped history with no cur
     const ts = queued ? f.ts : message.ts
     f.history.mockResolvedValueOnce(Response.json({ ok: true, messages: [
       { ...message, ts, text: "<@UPREVIOUS> !remember team revoked-history" },
+      { ...message, ts, text: "!rem<@UOLD>ember revoked-history-token" },
+      { ...message, ts, text: "!remember<@UOLD> team revoked-history-boundary" },
       { ...message, ts, text: "<@UPREVIOUS> ordinary context" },
     ] }))
     const output = await f.read()

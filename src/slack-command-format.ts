@@ -109,19 +109,7 @@ export function formatModelList(
   return lines.join("\n")
 }
 
-export interface SlackCommand {
-  name: string
-  args: string
-}
-
-/** Parse a leading bang command; unknown names are retained for safe rejection. */
-export function parseSlackCommand(text: string): SlackCommand | undefined {
-  const match = text.trim().match(/^!([\w.-]+)(?:\s+([\s\S]*))?$/)
-  if (!match) return undefined
-  let name = (match[1] ?? "").toLowerCase()
-  if (name === "help.") name = "help"
-  return { name, args: (match[2] ?? "").trim() }
-}
+export { parseSlackCommand, type SlackCommand } from "./adapters/slack"
 
 /** Render the session switcher. Numbering matches what {@link resolveSessionChoice} accepts. */
 export function formatSessionList(

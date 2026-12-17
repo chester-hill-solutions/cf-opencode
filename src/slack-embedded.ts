@@ -3,14 +3,14 @@ import { Conversation as Controller } from "./conversation"
 import type { Env } from "./env"
 import { slackHost, selectSlackHost } from "./conversation/slack-host"
 import { slackHistorySource } from "./slack-history-source"
-import { parseSlackCommand } from "./slack-command-format"
+import { parseSlackCommand, stripSlackMention } from "./adapters/slack"
 import type { SlackEventRequest } from "./conversation/requests"
 export { default, Settings, BrokerEgress, GitEgress, ProviderEgress, WorkspaceEgress } from "./index"
 
 function supported(event: SlackEventRequest, key: string, bot?: string) {
   if (!slackHistorySource(key, event) || event.event.files?.length) return false
   const text = event.event.text ?? ""
-  const command = parseSlackCommand(bot ? text.replaceAll(`<@${bot}>`, "") : text)
+  const command = parseSlackCommand(stripSlackMention(text, bot))
   return !command || (command.name === "stop" && !command.args)
 }
 

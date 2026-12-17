@@ -117,6 +117,8 @@ describe("simultaneous admissions", () => {
       const { slackAdapter } = instance as unknown as { slackAdapter: { slack: () => Promise<unknown> } }
       slackAdapter.slack = async () => ({ ok: true, messages: [
         { ts: "0.9", user: "U1", text: "<@UOLD> !remember revoked-dm" },
+        { ts: "0.7", user: "U1", text: "!rem<@UOLD>ember revoked-dm-token" },
+        { ts: "0.6", user: "U1", text: "!remember<@UOLD> team revoked-dm-boundary" },
         { ts: "0.8", user: "U1", text: "<@UOLD> valid context" },
       ] })
       const dm = async (text: string, ts: string) => (await instance.fetch(new Request("https://conversation/slack", {
@@ -140,7 +142,7 @@ describe("simultaneous admissions", () => {
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
       expect(fake.prompts[1]).toContain("follow up")
-      expect(fake.prompts[1]).not.toMatch(/(?:owner|shared|foreign)-454/)
+      expect(fake.prompts[1]).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
       expect(queued).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
     })
   })
