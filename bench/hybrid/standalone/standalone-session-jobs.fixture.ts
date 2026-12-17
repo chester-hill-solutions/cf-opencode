@@ -61,7 +61,7 @@ function openFixture(directory: string, interrupt = false) {
     },
     async beforeDispatch() {},
     recovery: {
-      active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: pending,
+      active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: async () => mode === "maintenance",
       providerRepairPending: pending, workspacePending: pending, upgradePending: pending,
     },
     delivery: {

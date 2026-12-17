@@ -22,12 +22,47 @@ function dispatchFence(state: ConversationState, epoch: unknown) {
     state.closedTurn, state.turnCompletion, state.blocked])
 }
 
-async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
+async function currentWakeState(tx: KeyValueStorage, due: StandaloneSessionWake) {
   if (!await standaloneSessionJobs(tx).current(due)) return
   if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return
   if (await tx.get("lifecycleJobsSealed")) return
   const state = await new ConversationStore(tx).recoveryState()
   if (state.lifecycleJobsSealed) return
+  return state
+}
+
+/** A blocked drain may return without scheduling anything. Give only the
+ * original, still-queued head a fallback; domain retries own their own token. */
+export async function retryAdmission(
+  storage: ConversationTransactionStorage, due: StandaloneSessionWake, drain: () => Promise<boolean>,
+) {
+  if (due.kind !== "admission:retry" || due.time > Date.now()) return false
+  const claim = await storage.transaction(async tx => {
+    const state = await currentWakeState(tx, due)
+    if (!state) return false
+    const head = state.queue?.[0]
+    if (!head || head.id !== due.payload.queueID) return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    return { turnID: head.turnID, epoch: await tx.get("conversationJobEpoch") }
+  })
+  if (typeof claim === "boolean") return claim
+  if (await drain()) return true
+  return storage.transaction(async tx => {
+    const state = await currentWakeState(tx, due)
+    if (!state || claim.epoch !== await tx.get("conversationJobEpoch")) return false
+    const jobs = standaloneSessionJobs(tx)
+    const head = state.queue?.[0]
+    if (!head || head.id !== due.payload.queueID || head.turnID !== claim.turnID) {
+      return jobs.acknowledge(due.kind, due.token)
+    }
+    const retryAt = Math.max(Date.now() + 5_000, head.nextAttemptAt ?? 0)
+    await jobs.schedule("admission:retry", retryAt, due.payload)
+    return false
+  })
+}
+
+async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
+  const state = await currentWakeState(tx, due)
+  if (!state) return
   const owner = {
     sessionID: state.sessionID,
     reservationID: state.budgetReservation?.reservationID,

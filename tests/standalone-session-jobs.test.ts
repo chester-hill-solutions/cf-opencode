@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import type { ConversationJobKind } from "../src/conversation/job-descriptors"
 import { sessionJobCapabilities, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { prepareObservation } from "../scripts/standalone-session-recovery"
+import { prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
 import { newTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
@@ -55,7 +55,7 @@ test("standalone admission wake commits with state, survives reopen and fences a
 const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
-async function runFixture(directory: string, mode: "commit" | "accept" | "tick" | "receipt", now = start) {
+async function runFixture(directory: string, mode: "commit" | "accept" | "tick" | "receipt" | "maintenance", now = start) {
   const fixture = join(import.meta.dir, "../bench/hybrid/standalone/standalone-session-jobs.fixture.ts")
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", fixture, mode, directory, String(now)], {
     env: {}, stderr: "inherit", stdout: "pipe",
@@ -68,7 +68,9 @@ async function runFixture(directory: string, mode: "commit" | "accept" | "tick" 
       return
     }
     expect(code).toBe(0)
-    return await new Response(child.stdout).json() as { progressed: boolean; dispatch?: unknown }
+    // A successful drain emits lifecycle events before the fixture result.
+    const output = await new Response(child.stdout).text()
+    return JSON.parse(output.trim().split("\n").at(-1) ?? "") as { progressed: boolean; dispatch?: unknown }
   } finally {
     clearTimeout(timeout)
   }
@@ -357,3 +359,75 @@ test("startup skips an unowned queue and a cancelled retry cannot dispatch on re
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
+
+test("maintenance defers the due head until one eligible startup drains it exactly once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "queue-maintenance-"))
+  let opened
+  try {
+    await runFixture(directory, "commit")
+    const { original, turnID } = await readCommittedRetry(directory)
+    expect(await runFixture(directory, "maintenance", start)).toEqual({ progressed: false })
+    opened = await openStandaloneConversationStorage(directory, conversationID)
+    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
+    const store = new ConversationStore(opened.storage)
+    const retry = await jobs.next()
+    if (retry?.kind !== "admission:retry") throw new Error("maintenance lost the queued retry")
+    expect(retry.payload.queueID).toBe(original.payload.queueID)
+    expect(retry.time).toBeGreaterThan(start)
+    expect(retry.time).toBeLessThanOrEqual(start + 30_000)
+    expect(await jobs.acknowledge(original.kind, original.token)).toBe(false)
+    expect((await store.get()).queue?.[0]).toMatchObject({ turnID, attempts: 0 })
+    expect(await runFixture(directory, "tick", retry.time - 1)).toEqual({ progressed: false })
+    expect(await jobs.next()).toEqual(retry)
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+
+    expect(await runFixture(directory, "tick", retry.time)).toEqual({ progressed: true })
+    const { budgetReservation, queue } = await store.get()
+    expect(queue).toEqual([])
+    expect((await store.getTurn(turnID))?.state).toBe("running")
+    expect((await jobs.next())?.kind).toBe("turn:observe")
+    expect(await runFixture(directory, "tick", retry.time)).toEqual({ progressed: false })
+    expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${budgetReservation?.reservationID}\n`)
+  } finally {
+    await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15000)
+
+test("a blocked drain cannot overwrite a domain retry or revive a cancelled head", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "queue-race-"))
+  let opened
+  try {
+    await runFixture(directory, "commit")
+    const { original, turnID } = await readCommittedRetry(directory)
+    opened = await openStandaloneConversationStorage(directory, conversationID)
+    const storage = { ...opened.storage, transaction: opened.transaction }
+    const jobs = standaloneSessionJobs(storage)
+    const store = new ConversationStore(storage)
+    await jobs.schedule("admission:retry", 0, original.payload)
+    const first = await jobs.next()
+    if (!first) throw new Error("missing first retry")
+    const deadline = Date.now() + 60_000
+    await retryAdmission(storage, first, async () => {
+      await jobs.schedule("admission:retry", deadline, original.payload)
+      return false
+    })
+    const replacement = await jobs.next()
+    expect(replacement?.time).toBe(deadline)
+    expect(await jobs.acknowledge(first.kind, first.token)).toBe(false)
+
+    // Bring the same head due again, then cancel it while the drain is blocked.
+    await jobs.schedule("admission:retry", 0, original.payload)
+    const due = await jobs.next()
+    if (!due) throw new Error("missing retry")
+    await retryAdmission(storage, due, async () => {
+      expect(await store.cancelQueuedTurn(turnID)).toBe("removed_head")
+      return false
+    })
+    expect(await jobs.next()).toBeUndefined()
+    expect((await store.getTurn(turnID))?.state).toBe("cancelled")
+  } finally {
+    await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})

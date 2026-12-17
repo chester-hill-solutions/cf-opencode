@@ -6,7 +6,7 @@ import type { ConversationDeliveryControls, DeliveryControlResult } from "../src
 import { ConversationMessagePipeline } from "../src/conversation/message-pipeline"
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
-import { OBSERVE_RETRY_MS, prepareObservation, unresolvedDispatch } from "./standalone-session-recovery"
+import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission, unresolvedDispatch } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import {
   openStandaloneConversationStorage,
@@ -529,14 +529,7 @@ export async function openStandaloneSessionAdmission(
     return progressed
   }
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
-    if (due.kind === "admission:retry") {
-      // A retry that still owes work schedules its own replacement wake, so
-      // this token is consumed either way.
-      const head = (await store.get()).queue?.[0]
-      if (head && head.id === due.payload.queueID) await admissions.drainQueue()
-      await sessionJobs.acknowledge(due.kind, due.token)
-      return true
-    }
+    if (due.kind === "admission:retry") return retryAdmission(storage, due, () => admissions.drainQueue())
     // A dispatched turn's recovery wake asks for the same reconciliation as
     // observation; standalone has no separate stale-admission recovery yet.
     if (due.kind !== "turn:observe" && due.kind !== "recovery:wake") return false
