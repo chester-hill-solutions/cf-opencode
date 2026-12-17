@@ -99,6 +99,16 @@ describe("formatSlackHistory", () => {
   const channel = { channel: "C1", botUserId: "UBOT", excludeTs: "10.1" }
   const thread = { ...channel, threadTs: "9.5" }
 
+  test("does not reintroduce memory commands as quoted history", () => {
+    const rows = [
+      { ts: "1", text: "!remember owner-454" },
+      { ts: "2", text: "<@UBOT> !REMEMBER team shared-454" },
+      { ts: "3", text: "!forget 1 confirm private-id" },
+      { ts: "4", text: "ordinary message" },
+    ]
+    expect(formatSlackHistory(rows, channel)).toEqual({ text: "someone: ordinary message", partial: false })
+  })
+
   test("compares seconds and fractions exactly, excluding equivalent timestamps and later messages", () => {
     const rows = [
       { ts: "9.999", text: "first" },

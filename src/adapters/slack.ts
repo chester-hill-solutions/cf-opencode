@@ -171,6 +171,10 @@ function matchesScope(row: SlackContextMessage, scope: SlackHistoryOptions): row
   return row.ts === root || earlier(root, row.ts)
 }
 
+export function stripSlackMention(text: string, botUserId: string | undefined): string {
+  return (botUserId ? text.replaceAll(`<@${botUserId}>`, "") : text).trim()
+}
+
 function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackHistoryOptions) {
   if (row.bot_id || row.subtype || row.user === botUserId) return
   if (scope) {
@@ -179,7 +183,8 @@ function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackH
     if (!priorEdit(row.edited, row.ts, scope.excludeTs)) return { partial: true }
   }
   const text = row.text?.replace(/\s+/g, " ").trim()
-  if (!text) return
+  // A prior command can contain the entire note even after it was forgotten.
+  if (!text || /^!(?:remember|forget|memory)(?:\s|$)/i.test(stripSlackMention(text, botUserId))) return
   return { text: text.slice(0, 500), partial: text.length > 500 }
 }
 

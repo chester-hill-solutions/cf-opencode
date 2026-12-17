@@ -1,6 +1,6 @@
 import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
-import { chunkText, mrkdwnEscape } from "../adapters/slack"
+import { chunkText, mrkdwnEscape, stripSlackMention } from "../adapters/slack"
 import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
 import { slackHistorySource } from "../slack-history-source"
 import { dispatchPromptID } from "./session-host"
@@ -232,7 +232,7 @@ export class ConversationSlackAdapter {
     const isFileShare = event.subtype === "file_share" && hasImage
     if (event.bot_id || (event.subtype && !isFileShare)) return Response.json({ ok: true })
     if (!event.text && !hasImage) return Response.json({ ok: true })
-    const strippedText = this.stripMention(event.text ?? "")
+    const strippedText = stripSlackMention(event.text ?? "", this.options.env().SLACK_BOT_USER_ID)
     const text = strippedText || (hasImage ? "Describe the attached image." : "")
     if (!text) return Response.json({ ok: true })
     if (await this.options.upgrades.hasPending()) {
@@ -502,12 +502,6 @@ export class ConversationSlackAdapter {
         elements: permissionButtons(event, key, target.channel),
       }],
     })
-  }
-
-  private stripMention(text: string): string {
-    const botUserId = this.options.env().SLACK_BOT_USER_ID
-    if (!botUserId) return text.trim()
-    return text.replace(new RegExp(`<@${botUserId}>`, "g"), "").trim()
   }
 
   async slack(method: string, body: Record<string, unknown>, attempt = 0, history?: HistoryBudget): Promise<Record<string, any>> {
