@@ -437,3 +437,29 @@ Local macOS arm64, Bun 1.4.4: 4 passed (two parity and two commit-pair),
 19 reference/register tests passed. This covers one process and clean reopen.
 Nested misuse, cross-process ownership, migration and crash durability remain
 separate. **#456 reset losses still block authority transfer.**
+
+## Offline owner race (#457)
+
+On Linux with `/usr/bin/flock`, the commit-pair command above also runs
+[the owner test](owner.test.ts). The parent creates a private temporary
+directory. Two Bun children signal readiness before the same start barrier.
+Each must take the [journal directory lock](journal/controller.ts) before
+opening NodeFS. Require a specific busy refusal and exit from one child,
+a committed PID-tagged pair from the other, and another busy refusal while
+the winner holds the directory. Kill the winner with `SIGKILL`.
+
+A fresh process stages v2 DDL, a two-scope backfill and its revision in
+one transaction. Kill it before commit. Reopen under lock: require the
+winner's pair, only revision 1 and no new table. Apply v2, advance the
+conversation generation, and submit the winner's old token through the
+current handle. The [same transaction as the commit test](pair-store.ts)
+locks and checks the scope row before either write. Verify both records
+are unchanged. Hold a current write and require nested and concurrent
+calls to reject within one second (one active, zero waiting). Reopen to
+check the new pair, sibling isolation, both backfilled rows and no-op
+replay. Also reject a symlink at the database path and an unknown revision.
+
+These are fixed synthetic transitions under a cooperative process lock.
+They do not qualify arbitrary path replacement, agent isolation, legacy
+SQLite import, a production admission queue or durability across machine
+reset. **#456 remains negative. The existing store retains authority.**

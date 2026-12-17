@@ -1,3 +1,5 @@
+import "./owner.test"
+import { attemptPair, checkOwner, initializePair, other, scope, stateOf, type Snapshot, type State, type Transition } from "./pair-store"
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -12,33 +14,14 @@ import {
 import { exercise, postgresKV, verifyReopened, type ScopedKV } from "./scoped-kv"
 import { pair } from "./snapshot/store"
 
-const scope = "conversation-one"
-const other = "conversation-two"
 const original = pair(1)
 const replacement = pair(2)
-type Transition = {
-  expected: number
-  value: ReturnType<typeof pair>
-  rejectCommit: boolean
-  beforeCommit(): Promise<void>
-}
-type State = { key: string; receipt: string; state: string }
-type Snapshot = { generation: number; state: State | null; wake: string | null }
-
-function stateOf({ key, receipt, state }: ReturnType<typeof pair>): State {
-  return { key, receipt, state }
-}
-
 type Trial = {
   kv: ScopedKV
   read(scopeID: string): Promise<Snapshot>
   rotate(): Promise<void>
   attempt(input: Transition): Promise<{ state: State; wake: string }>
   close(): Promise<void>
-}
-
-function checkOwner(actual: unknown, expected: number) {
-  if (actual !== expected) throw new Error("stale generation")
 }
 
 async function sqlite(root: string, initialize: boolean): Promise<Trial> {
@@ -90,13 +73,7 @@ async function sqlite(root: string, initialize: boolean): Promise<Trial> {
 async function postgres(root: string, initialize: boolean): Promise<Trial> {
   const db = await PGlite.create(join(root, "db"), { relaxedDurability: false })
   if (initialize) {
-    await db.exec(`
-      CREATE TABLE owners(scope text PRIMARY KEY, generation int NOT NULL);
-      CREATE TABLE kv(scope text REFERENCES owners, key text, value jsonb NOT NULL, PRIMARY KEY(scope,key));
-      CREATE TABLE states(scope text PRIMARY KEY REFERENCES owners, state jsonb NOT NULL);
-      CREATE TABLE wakes(scope text PRIMARY KEY REFERENCES owners, wake text NOT NULL);
-      CREATE TABLE fault(scope text REFERENCES owners DEFERRABLE INITIALLY DEFERRED)`)
-    await db.query("INSERT INTO owners VALUES ($1,1), ($2,9)", [scope, other])
+    await initializePair(db)
   }
   return {
     kv: (id, run) => db.transaction(tx => run(postgresKV(tx, id))),
@@ -107,19 +84,8 @@ async function postgres(root: string, initialize: boolean): Promise<Trial> {
       return result.rows[0]
     },
     async rotate() { await db.query("UPDATE owners SET generation=2 WHERE scope=$1", [scope]) },
-    attempt({ expected, value, rejectCommit, beforeCommit }) {
-      return db.transaction(async tx => {
-        const owner = await tx.query<{ generation: number }>("SELECT generation FROM owners WHERE scope=$1 FOR UPDATE", [scope])
-        checkOwner(owner.rows[0].generation, expected)
-        await tx.query("INSERT INTO states VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET state=excluded.state", [scope, JSON.stringify(stateOf(value))])
-        await tx.query("INSERT INTO wakes VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET wake=excluded.wake", [scope, value.wake])
-        if (rejectCommit) await tx.exec("INSERT INTO fault VALUES ('absent')")
-        const { rows } = await tx.query<{ state: State; wake: string }>(
-          "SELECT state, wake FROM states JOIN wakes USING(scope) WHERE scope=$1", [scope])
-        expect(rows).toEqual([{ state: stateOf(value), wake: value.wake }])
-        await beforeCommit()
-        return rows[0]
-      })
+    attempt(input) {
+      return attemptPair(db, input)
     },
     close: () => db.close(),
   }
