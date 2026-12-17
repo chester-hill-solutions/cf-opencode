@@ -55,7 +55,10 @@ test("standalone admission wake commits with state, survives reopen and fences a
 const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
-async function runFixture(directory: string, mode: "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup", now = start): Promise<unknown> {
+type FixtureMode = "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup"
+  | "prepare-create" | "prepare-context"
+
+async function runFixture(directory: string, mode: FixtureMode, now = start): Promise<unknown> {
   const fixture = join(import.meta.dir, "../bench/hybrid/standalone/standalone-session-jobs.fixture.ts")
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", fixture, mode, directory, String(now)], {
     env: {}, stderr: "inherit", stdout: "pipe",
@@ -462,3 +465,22 @@ test("failed opens and startup sweeps release the key, and retired hosts cannot 
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+for (const stage of ["prepare-create", "prepare-context"] as const) {
+  test(`reopen resumes the queued claim interrupted at ${stage} exactly once`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "session-preparation-"))
+    try {
+      await runFixture(directory, "commit")
+      const { turnID } = await readCommittedRetry(directory)
+      expect(await runFixture(directory, stage, start + 1)).toMatchObject({
+        before: { phase: "admitting", queuedCount: 1 },
+        progressed: true, staleProgress: false,
+        after: { phase: "running", queuedCount: 0, sessionID: "ses_fixture", turnID },
+      })
+      expect(await runFixture(directory, "tick", start + 2)).toEqual({ progressed: false })
+      expect(await readFile(join(directory, "accepted"), "utf8")).toMatch(/^msg_[\w-]+\n$/)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  }, 10000)
+}

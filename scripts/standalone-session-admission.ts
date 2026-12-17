@@ -17,7 +17,7 @@ import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata, verifySessionOwner }
 import { dispatchedWorkspaceOperation } from "../src/conversation/workspace-file-tools"
 import type { ConversationEvent } from "../src/events"
 import { queueCapacity } from "../src/queue"
-import type { TurnRecord } from "../src/turns"
+import { turnByID, type TurnRecord } from "../src/turns"
 import type { makeClient } from "../src/opencode"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
@@ -346,6 +346,34 @@ async function hasPersistedObservationOwner(storage: ConversationTransactionStor
   return hasDispatchedObservationOwner(await store.get())
 }
 
+function unreservedAdmission(state: ConversationState): boolean {
+  if (state.phase !== "admitting" || state.lifecycleJobsSealed || state.budgetReservation) return false
+  return state.admissionID === undefined && state.admissionStartedAt === undefined && state.turnID === undefined
+}
+
+function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWake): boolean {
+  const head = state.queue?.[0]
+  if (!head?.turnID || head.id !== retry.payload.queueID) return false
+  const turn = turnByID(state, head.turnID)
+  return turn?.state === "queued" && turn.queueID === head.id && !turn.cancellation?.requested
+}
+
+// Only the opening sweep knows the previous local admission lock has retired.
+// Restore the phase atomically with reading the retry; its token and deadline
+// still govern dispatch. A dispatched prompt belongs to receipt recovery.
+function startupWakes(storage: ConversationTransactionStorage) {
+  return storage.transaction(async tx => {
+    const pending = await standaloneSessionJobs(tx).pending()
+    const retry = pending.find(wake => wake.kind === "admission:retry")
+    if (!retry || await tx.get("lifecycleJobsSealed")) return pending
+    if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return pending
+    const store = new ConversationStore(tx)
+    const state = await store.recoveryState()
+    if (unreservedAdmission(state) && waitingRetryOwner(state, retry)) await store.advance("queued")
+    return pending
+  })
+}
+
 type Activation = {
   bindings: StandaloneSessionAdmissionOptions
   ready: Promise<StandaloneSessionAdmission>
@@ -593,31 +621,32 @@ async function createSessionHost(
     if (await tx.get("lifecycleJobsSealed")) return false
     return standaloneSessionJobs(tx).current(due)
   })
-  async function runWakes(sweep: boolean): Promise<boolean> {
-    const pending = await sessionJobs.pending()
+  type Scan = "startup" | "sweep" | "once"
+  async function runWakes(scan: Scan): Promise<boolean> {
+    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
     let progressed = false
     for (const due of pending) {
       if (due.time > Date.now() || shutdown.signal.aborted) break
       if (!await canDispatch(due)) continue
       if (shutdown.signal.aborted) break
       if (await dispatchWake(due)) progressed = true
-      if (!sweep) break
+      if (scan === "once") break
     }
     return !closed && progressed
   }
   let waking: Promise<boolean> | undefined
-  function scanWakes(sweep: boolean): Promise<boolean> {
+  function scanWakes(scan: Scan): Promise<boolean> {
     if (!observer || shutdown.signal.aborted || waking) return Promise.resolve(false)
-    waking = runWakes(sweep).catch(error => {
+    waking = runWakes(scan).catch(error => {
       if (closed) return false
       throw error
     }).finally(() => { waking = undefined })
     return waking
   }
-  const wakeOnce = () => scanWakes(false)
-  const startup = scanWakes(true)
+  const wakeOnce = () => scanWakes("once")
+  const startup = scanWakes("startup")
   const wakeTimer = observer
-    ? setInterval(() => { void scanWakes(true).catch(() => {}) }, WAKE_INTERVAL_MS)
+    ? setInterval(() => { void scanWakes("sweep").catch(() => {}) }, WAKE_INTERVAL_MS)
     : undefined
   wakeTimer?.unref?.()
   function stopWakes() {

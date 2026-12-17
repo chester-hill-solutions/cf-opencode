@@ -128,6 +128,32 @@ async function activationRace(directory: string) {
   }))
 }
 
+async function interruptedPreparation(directory: string) {
+  const options = fixtureOptions(directory)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const pause = () => {
+    started.resolve()
+    return release.promise
+  }
+  if (mode === "prepare-create") {
+    options.openCode.createSession = async () => { await pause(); return { id: "retired-session" } }
+  } else {
+    options.openCode.context = async () => { await pause(); return [] }
+  }
+  const first = await openStandaloneSessionAdmission(options)
+  await started.promise
+  const before = await first.status()
+  await first.close()
+  const reopened = await openStandaloneSessionAdmission(fixtureOptions(directory))
+  const progressed = await reopened.startup
+  release.resolve()
+  const staleProgress = await first.startup
+  const after = await reopened.status()
+  await reopened.close()
+  console.log(JSON.stringify({ before, progressed, staleProgress, after }))
+}
+
 async function activationCleanup(directory: string) {
   const options = fixtureOptions(directory)
   const missing = await openStandaloneSessionAdmission(options).then(() => false, () => true)
@@ -157,6 +183,7 @@ Date.now = () => now
 
 if (mode === "commit") await commitQueue(directory)
 else if (mode === "cleanup") await activationCleanup(directory)
+else if (mode.startsWith("prepare-")) await interruptedPreparation(directory)
 else if (mode === "activation") await activationRace(directory)
 else {
   const host = await openStandaloneSessionAdmission(fixtureOptions(directory))
