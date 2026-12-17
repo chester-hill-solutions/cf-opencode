@@ -163,6 +163,7 @@ async function activationCleanup(directory: string) {
   await inspector.storage.put(key, { version: 0 })
   const broken = await openStandaloneSessionAdmission(options)
   const failed = await broken.startup.then(() => false, () => true)
+  const failedLive = broken.isLive()
   await inspector.storage.delete(key)
   const fresh = await openStandaloneSessionAdmission(options)
   await fresh.startup
@@ -172,9 +173,13 @@ async function activationCleanup(directory: string) {
   const shared = await openStandaloneSessionAdmission(options) === fresh
   const retired = (await broken.message(request)).status
   const idle = (await fresh.status()).phase
-  await fresh.close()
+  await fresh.suspendWakes()
+  const suspendedLive = fresh.isLive()
+  const closing = fresh.close()
+  const closingLive = fresh.isLive()
+  await closing
   await inspector.close()
-  console.log(JSON.stringify({ missing, failed, conflict, shared, retired, idle }))
+  console.log(JSON.stringify({ missing, failed, conflict, shared, retired, idle, failedLive, suspendedLive, closingLive }))
 }
 
 const [, , mode, directory, clock] = process.argv
