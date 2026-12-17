@@ -1,5 +1,9 @@
+import { Buffer } from "node:buffer"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
+import { registeredTools } from "../bench/hybrid/harness/scoped-tool-fixture"
+import { createWorkspaceToolsPlugin, workspaceToolNames } from "../src/conversation/workspace-file-tools"
+import { matchesReviewHead } from "../src/conversation/workspace-review-selection"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
 import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
 import { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
@@ -24,7 +28,15 @@ const measured = { state: "measured", starts: 1, activeMs: 1000, costUSD: null }
 
 async function workspace() {
   const conversationID = crypto.randomUUID()
-  const api = workspaceObjects(`hybrid-test/${conversationID}/`)
+  const objects = workspaceObjects(`hybrid-test/${conversationID}/`)
+  let writes = 0
+  const api: typeof objects = {
+    ...objects,
+    put(...args) {
+      writes++
+      return objects.put(...args)
+    },
+  }
   const revisionID = crypto.randomUUID(), inputRevision = crypto.randomUUID()
   const imported = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, repository: "https://github.com/example/hybrid",
     baseBranch: "main", workingBranch: "work/hybrid", bindingID: crypto.randomUUID(), status: "bound", baseCommit: "a".repeat(40) })
@@ -42,7 +54,7 @@ async function workspace() {
       return { ...revision, files: revision.files.map(({ path, mode, data }) => ({ path, mode, data })) }
     },
   })
-  return { conversationID, api, source, binding, inputRevision, collectorID: crypto.randomUUID(), operations: new Array<string>() }
+  return { conversationID, api, source, binding, inputRevision, writes: () => writes, collectorID: crypto.randomUUID(), operations: new Array<string>() }
 }
 
 type Workspace = Awaited<ReturnType<typeof workspace>>
@@ -116,29 +128,94 @@ async function claim(fixture: Workspace, ports: ReturnType<typeof connect>) {
   return bundle
 }
 
-it("recovers a committed native publication after eviction without moving the newer head or double-counting execution", async () => {
+const rival = { path: "result.bin", text: "other edit 🛶\r\n", executable: true }
+
+// The native job owns the fence while the second editor stages the same path.
+// Use the actual scoped tools so a retained object alone cannot pass this test.
+async function editor(fixture: Workspace, stub: DurableObjectStub, operationID: string) {
+  const { api } = fixture
+  const tools = await registeredTools(createWorkspaceToolsPlugin({
+    ledger: { transaction: callback => runInDurableObject(stub, (_, ctx) => ctx.storage.transaction(callback)) },
+    operationID: async () => operationID, readPaths: [rival.path], writePaths: [rival.path],
+    workspace: { async fetch(request) {
+      const phase = new URL(request.url).pathname.slice(1)
+      const body = await request.json<Record<string, unknown>>()
+      if (phase === "workspace-inspect") {
+        const before = fixture.writes()
+        return Response.json(await workspacePhase({ ...api, writeCount: () => fixture.writes() - before }, phase, body))
+      }
+      if (phase !== "workspace-edit" && phase !== "workspace-file") throw new Error("Unexpected editor phase")
+      return Response.json(await workspacePhase(api, phase, body))
+    } },
+  }))
+  return invokeTool(tools)
+}
+
+function invokeTool(tools: Awaited<ReturnType<typeof registeredTools>>) {
+  return async (name: string, input: unknown) => {
+    const tool = tools.get(name)
+    if (!tool) throw new Error("Missing workspace tool")
+    const response = await tool.execute(input, { sessionID: call.sessionID, messageID: call.messageID, id: name })
+    return JSON.parse(response.content) as Record<string, unknown>
+  }
+}
+
+async function nativeResult(host: StowNativeWriterHost, requestID: string) {
+  const invoke = invokeTool(await registeredTools(host.tools()))
+  return invoke("native_writer_result", { requestID })
+}
+
+async function checkSelection({ source, binding }: Workspace, winner: string, loser: string) {
+  const head = { ...await source.head(binding), observedAt: Date.now() }
+  expect(head.revisionID).toBe(winner)
+  const candidate = await verifyWorkspaceCheckSnapshot(await source.snapshot(loser, binding))
+  expect(candidate.files).toEqual([
+    { path: "input.txt", mode: "100644", contentBase64: Buffer.from("edited").toString("base64") },
+    { path: rival.path, mode: "100755", contentBase64: Buffer.from(rival.text).toString("base64") },
+  ])
+  expect(matchesReviewHead(head, { base: binding.baseCommit, ...candidate })).toBe(false)
+  const published = await source.snapshot(winner, binding)
+  expect(matchesReviewHead(head, { base: binding.baseCommit, ...published })).toBe(true)
+  return published
+}
+
+it("retains the competing edit and recovers one native publication after lost acknowledgement and a newer head", async () => {
   const fixture = await workspace()
   const { conversationID, api, collectorID, operations, inputRevision } = fixture
   const stub = env.CONVERSATION.getByName(conversationID)
   const bundle = await runInDurableObject(stub, async (_, runtime) => claim(fixture, connect(runtime.storage, fixture)))
   const { job: { requestID, owner, candidateRevision } } = bundle
+  const edit = await editor(fixture, stub, owner.operationID)
+  const queued = await edit(workspaceToolNames.edit, { expectedRevision: inputRevision, edits: [rival] })
+  expect(queued).toMatchObject({ status: "queued", parentRevision: inputRevision, headRevision: inputRevision })
+  const loser = queued.candidateRevision
+  if (typeof loser !== "string") throw new Error("Missing competing candidate")
+  expect(await readWorkspaceHead(api)).toEqual({ revisionID: inputRevision })
   await evictDurableObject(stub)
   await runInDurableObject(stub, async (_, runtime) => {
     const { host, writer, usage } = connect(runtime.storage, fixture, true)
     expect(await host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: true, replayed: true, bundle })
     await host.submitProof(requestID, claimNonce, receipt(bundle))
     expect(await usage.get(owner.turnID)).toEqual(measured)
-    expect(await writer.observe(requestID, call.sessionID)).toMatchObject({ status: "unknown" })
+    expect(await nativeResult(host, requestID)).toEqual({ status: "unknown", requestID, inputRevision })
     expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(true)
   })
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: candidateRevision })
+  const published = await checkSelection(fixture, candidateRevision, loser)
   const later = crypto.randomUUID()
   expect(await applyWorkspaceEdits(api, candidateRevision, [{ path: "input.txt", data: "later" }], later)).toMatchObject({ status: "committed" })
+  const before = fixture.writes()
   await evictDurableObject(stub)
+  const inspect = await editor(fixture, stub, owner.operationID)
+  expect(await inspect(workspaceToolNames.editResult, { candidateRevision: loser })).toEqual({
+    status: "conflict", candidateRevision: loser, parentRevision: inputRevision, headRevision: later,
+  })
+  expect(await inspect(workspaceToolNames.read, { revisionID: loser, path: rival.path })).toEqual({ revisionID: loser, ...rival })
   await runInDurableObject(stub, async (_, runtime) => {
     const { host, writer, usage } = connect(runtime.storage, fixture)
     const recovered = await writer.reconcile(requestID)
-    expect(recovered).toMatchObject({ status: "published", inputRevision, requestID, publishedRevision: candidateRevision })
+    expect(recovered).toEqual({ status: "published", inputRevision, requestID, publishedRevision: candidateRevision, nativeOutcome: "passed" })
+    expect(await nativeResult(host, requestID)).toEqual(recovered)
     expect(await writer.start(inputRevision, call)).toEqual(recovered)
     expect(await host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: false })
     expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(false)
@@ -146,11 +223,46 @@ it("recovers a committed native publication after eviction without moving the ne
   })
   expect(operations).toEqual(["workspace-try-native-writer", "workspace-publish-native-edits", "workspace-inspect-native-writer"])
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: later })
+  const head = { ...await fixture.source.head(fixture.binding), observedAt: Date.now() }
+  expect(matchesReviewHead(head, { base: fixture.binding.baseCommit, ...published })).toBe(false)
+  expect(fixture.writes()).toBe(before)
   const result = { path: "result.bin", data: Uint8Array.of(0, 255), executable: false }
   const input = (value: string) => ({ path: "input.txt", data: new TextEncoder().encode(value) })
   expect((await readWorkspaceRevision(api, inputRevision)).files).toMatchObject([input("edited")])
   expect(await readWorkspaceRevision(api, candidateRevision)).toMatchObject({ parentRevision: inputRevision, files: [input("edited"), result] })
   expect(await readWorkspaceRevision(api, later)).toMatchObject({ parentRevision: candidateRevision, files: [input("later"), result] })
+})
+
+it("returns a failed check without a published revision, including after eviction", async () => {
+  const fixture = await workspace()
+  const { api, conversationID, operations, inputRevision } = fixture
+  const stub = env.CONVERSATION.getByName(conversationID)
+  const before = await fixture.source.head(fixture.binding)
+  const bundle = await runInDurableObject(stub, async (_, runtime) => {
+    const ports = connect(runtime.storage, fixture)
+    const issued = await claim(fixture, ports)
+    const { facts, publication } = receipt(issued)
+    const failure = { ...issued.reservation, fence: issued.owner.fence, outcome: "failed",
+      verifiedStopEvidence: publication.verifiedStopEvidence }
+    await ports.host.submitProof(issued.job.requestID, claimNonce, { status: "failed", facts, failure })
+    return issued
+  })
+  const { requestID, owner } = bundle.job
+  const failed = { requestID, inputRevision, status: "finished", nativeOutcome: "failed" }
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, async (_, runtime) => {
+    const { host, usage } = connect(runtime.storage, fixture)
+    await expect(host.submitProof(requestID, claimNonce, receipt(bundle))).rejects.toThrow("completion changed")
+    expect(await nativeResult(host, requestID)).toEqual(failed)
+    expect(await usage.get(owner.turnID)).toEqual(measured)
+  })
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, async (_, runtime) => {
+    expect(await connect(runtime.storage, fixture).writer.reconcile(requestID)).toEqual(failed)
+  })
+  expect(operations).toEqual(["workspace-try-native-writer", "workspace-abort-native-writer"])
+  expect(await fixture.source.head(fixture.binding)).toEqual(before)
+  await expect(readWorkspaceRevision(api, bundle.job.candidateRevision)).rejects.toMatchObject({ status: 404 })
 })
 
 it("refuses stale input before handoff and preserves the newer revision with zero native starts", async () => {
@@ -163,7 +275,9 @@ it("refuses stale input before handoff and preserves the newer revision with zer
     const changed = await applyWorkspaceEdits(api, inputRevision, [{ path: "input.txt", data: "changed" }], later)
     expect(changed).toMatchObject({ status: "committed" })
     expect(await ports.host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: false })
-    expect(await ports.writer.reconcile(requestID)).toMatchObject({ status: "finished", nativeOutcome: "stale" })
+    const stale = { requestID, inputRevision, status: "finished", nativeOutcome: "stale" }
+    expect(await ports.writer.reconcile(requestID)).toEqual(stale)
+    expect(await nativeResult(ports.host, requestID)).toEqual(stale)
     expect(await ports.usage.get(turnID)).toEqual({ state: "not_started", starts: 0, activeMs: 0, costUSD: 0 })
   })
   expect(operations).toEqual(["workspace-try-native-writer"])
