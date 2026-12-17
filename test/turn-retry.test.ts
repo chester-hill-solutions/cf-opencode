@@ -292,6 +292,75 @@ describe("turn retries", () => {
     expect(result.counters.prompts).toBe(2)
   })
 
+  it.each(["continue", "stop"])("honours %s during backoff after a steered step is interrupted", async action => {
+    const stub = await prepare("C1:interrupted-" + action)
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const counters = { prompts: 0, sent: [] as unknown[] }
+      const messages = [user("u0", "start")]
+      const transport = fakeContainer({ beforePrompt: messages.slice(), afterPrompt: () => messages, counters })
+      const workspaceRepository = {
+        schemaVersion: 1, bindingID: crypto.randomUUID(), repository: "https://github.com/example/fixture",
+        baseBranch: "main", workingBranch: "task/review", status: "bound", baseCommit: "a".repeat(40),
+      } as const
+      await runtime.storage.put("state", { ...await store.get(), workspaceRepository })
+      let stopRequested = false
+      const decisions: string[] = []
+      instance.transport = port => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        const path = new URL(request.url).pathname
+        if (path === "/start") return json({ ...accountingPolicyStart, workspaceRepository })
+        if (path.includes("/permission") && request.method !== "GET") decisions.push(path)
+        if (stopRequested && path.endsWith("/log")) {
+          return usageLogResponse(request, "ses_retry", messages, { execution: "interrupted" })
+        }
+        return transport(port).fetch(request)
+      } })
+      const send = (body: unknown) => instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify(body),
+      }))
+      const goal = "Review the supplied summary"
+      const acceptanceCriteria = "Report any missing evidence to the supervisor"
+      const guidance = "Use the supplied figures only"
+      expect((await send({ text: goal, workOrder: { acceptanceCriteria } })).status).toBe(202)
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      const { turnID, sessionID, budgetReservation } = await store.get()
+      if (!turnID || !budgetReservation?.dispatched) throw new Error("expected original dispatch")
+      expect(await (await send({ text: guidance, delivery: "steer" })).json()).toMatchObject({ outcome: "acknowledged" })
+      const original = goal + "\n\nAcceptance criteria:\n" + acceptanceCriteria
+      expect(counters.sent).toMatchObject([{ text: original }, { text: guidance, delivery: "steer" }])
+      messages.push(user("u1", original), user("u2", guidance), failed("a1", "Step interrupted"))
+      const observe = () => driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      await observe()
+      const { turnRetry } = await store.get()
+      expect(turnRetry).toMatchObject({ turnID, afterMessageID: "a1", attempts: 1 })
+      if (!turnRetry) throw new Error("missing retry")
+      if (action === "stop") {
+        stopRequested = await store.markTurnStopRequested(turnID)
+        expect(stopRequested).toBe(true)
+      }
+      await store.patch({ turnRetry: { ...turnRetry, nextAttemptAt: 0 } })
+      await observe()
+      if (action === "continue") {
+        expect(await store.get()).toMatchObject({ turnID, sessionID, workspaceRepository, budgetReservation })
+        expect(counters.sent[2]).toMatchObject({ delivery: "queue", metadata: { aboiteau: { source: "retry" } } })
+        messages.push(user("u3", "continue"), {
+          ...assistant("a2", "Missing evidence: receipts"), time: { created: Date.now() + 3, completed: Date.now() + 4 }, cost: 0.01,
+        })
+        await observe()
+      }
+      expect(counters.prompts).toBe(action === "stop" ? 2 : 3)
+      expect(decisions).toEqual([])
+      const { turn, result } = await readOutput(instance, turnID)
+      expect(turn).toMatchObject({ state: action === "stop" ? "cancelled" : "completed", workOrder: { goal, acceptanceCriteria } })
+      if (action === "continue") expect(result.reply).toBe("Missing evidence: receipts")
+      const settled = await store.get()
+      expect(settled.workspaceRepository).toEqual(workspaceRepository)
+      expect(settled.budgetReservation).toBeUndefined()
+      expect(settled.turnRetry).toBeUndefined()
+    })
+  })
+
   it("settles a terminal failure without retrying", async () => {
     const stub = await prepare("C1:retry-terminal")
     const result = await runInDurableObject(stub, async (instance, runtime) => {

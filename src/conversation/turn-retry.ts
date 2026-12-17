@@ -45,7 +45,9 @@ export class ConversationTurnRetry {
     const retry = this.active(state)
     if (retry && retry.promptedAt === undefined) {
       if (Date.now() < retry.nextAttemptAt) return undefined
-      if (!await this.deliver(state, retry)) return undefined
+      const delivery = await this.deliver(state, retry)
+      if (delivery === "stopped") return { baseline: state.turnBaseline }
+      if (!delivery) return undefined
     }
     // After a resume, the failed step belongs to the previous attempt. Only a
     // failure or completion after that fence settles this turn.
@@ -92,16 +94,23 @@ export class ConversationTurnRetry {
   private async deliver(
     state: ConversationState,
     retry: NonNullable<ConversationState["turnRetry"]>,
-  ): Promise<boolean> {
+  ): Promise<boolean | "stopped"> {
     const sessionID = state.sessionID
     if (!sessionID) return true
     try {
-      await this.options.runtime.withClient((client) => client.session.prompt({
-        sessionID,
-        metadata: this.options.runtime.startup?.(sessionID, state.budgetReservation?.reservationID ?? "", "retry"),
-        text: `The previous step ended with a transient failure (${retry.reason}). Continue the original task from where it stopped. Do not repeat completed work.`,
-        delivery: "queue",
-      }))
+      const stopped = await this.options.runtime.withClient(async client => {
+        // A stop can arrive during backoff or runtime startup. Observe the
+        // original failure for settlement without sending a new step.
+        if ((await this.options.store.getTurn(retry.turnID))?.cancellation?.requested) return true
+        await client.session.prompt({
+          sessionID,
+          metadata: this.options.runtime.startup?.(sessionID, state.budgetReservation?.reservationID ?? "", "retry"),
+          text: `The previous step ended with a transient failure (${retry.reason}). Continue the original task from where it stopped. Do not repeat completed work.`,
+          delivery: "queue",
+        })
+        return false
+      })
+      if (stopped) return "stopped"
       await this.options.store.patch({ turnRetry: { ...retry, promptedAt: Date.now() } })
       return true
     } catch (error) {
