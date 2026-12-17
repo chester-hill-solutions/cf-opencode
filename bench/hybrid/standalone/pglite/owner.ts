@@ -22,15 +22,19 @@ export async function locked<T>(root: string, marker: string, bootstrap: boolean
         await db.exec("CREATE TABLE fixture(marker text PRIMARY KEY)")
         await db.query("INSERT INTO fixture VALUES ($1)", [marker])
       } else {
-        const { rows } = await db.query<{ marker: string }>("SELECT marker FROM fixture")
-        if (rows.length !== 1 || rows[0]?.marker !== marker) throw new Error("Wrong fixture")
-        await revision(db)
+        await verifyFixture(db, marker)
       }
       return await run(db)
     } finally { await db.close() }
   } finally {
     lock.release()
   }
+}
+
+async function verifyFixture(db: PGlite, marker: string) {
+  const { rows } = await db.query<{ marker: string }>("SELECT marker FROM fixture")
+  if (rows.length !== 1 || rows[0]?.marker !== marker) throw new Error("Wrong fixture")
+  await revision(db)
 }
 
 async function revision(db: PGlite | Transaction) {
