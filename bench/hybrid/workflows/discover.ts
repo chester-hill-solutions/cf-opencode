@@ -62,7 +62,8 @@ function workspaceChoices(node: ts.IfStatement, add: Emit, path: string, choices
 }
 
 function routeMethods(node: ts.IfStatement, first: string | undefined) {
-  if (first === "messages/replay" || first === "native-check") {
+  if (first === "messages/replay") return requestMethods(node.thenStatement)
+  if (first === "native-check") {
     // The path and method rejection guards are separate in these helpers.
     if (!ts.isBlock(node.parent)) throw new Error("Review method")
     const methods = requestMethods(node.parent)
@@ -288,7 +289,7 @@ export function discover(load: Read = read) {
       }
     }
   })
-  scan("src/index.ts", (node, add) => {
+  for (const file of ["src/index.ts", "src/fetch-router.ts"]) scan(file, (node, add) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "isManualAdmission") admission(node, add, pathValue)
     if (ts.isIfStatement(node)) workerGuard(node, add)
     if (ts.isBinaryExpression(node) && node.left.getText() === "url.pathname") {

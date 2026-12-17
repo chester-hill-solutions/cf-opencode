@@ -3,7 +3,7 @@ import type { ConversationEvent } from "../events"
 import type { ConversationState } from "../state"
 import type { MessageInfo, TurnFailure } from "../messages"
 import { logEvent } from "../log"
-import type { ConversationJobKind, ConversationJobPayload } from "./jobs"
+import type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
 import {
   isRetryableTurnFailure,
   turnRetryDelay,

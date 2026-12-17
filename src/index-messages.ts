@@ -1,3 +1,4 @@
+import { messageTextError } from "./fetch-router"
 import type { Env } from "./env"
 import type { MessageRequest } from "./conversation"
 import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversation/requests"
@@ -83,12 +84,6 @@ function messageIdentityError(
   if (typeof body.idempotencyKey === "string" && !/^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)) {
     return "invalid idempotencyKey"
   }
-  return undefined
-}
-
-function messageTextError(body: Record<string, unknown>): string | undefined {
-  if (body.text === undefined) return "text is required"
-  if (typeof body.text !== "string" || !body.text.trim()) return "empty message"
   return undefined
 }
 

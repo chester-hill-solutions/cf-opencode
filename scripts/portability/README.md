@@ -46,7 +46,7 @@ from what still requires a host.
 
 | Matrix root | Execution in this gate | Direct package licenses (MIT unless listed) |
 | --- | --- | --- |
-| `.` | Bundle only; requires Worker bindings | Apache-2.0: MCP server, Drizzle |
+| `.` | Worker bundle and private Bun Fetch health probe | Apache-2.0: MCP server, Drizzle |
 | `runtime/opencode` | Bundle only; requires isolated executor | All MIT |
 | `bench/hybrid/harness` | Bundle only; requires workerd and harness bindings | Apache-2.0: MCP server |
 | `bench/hybrid/storage` | Bundle only; requires workerd and staged Stow assets | Apache-2.0: Stow S3 |
@@ -58,10 +58,9 @@ write/reopen test enforces socket denial. Neither assigns storage authority
 ([#456](https://github.com/chester-hill-solutions/cf-opencode/issues/456)).
 
 - **Adapter only:** keep Worker lifecycle, telemetry and D1 behind Worker
-  entry points. The mixed `scripts/standalone-session-admission.ts` scan
-  permits only the listed erased source/target pairs and ambient names.
-  Runtime edges must pass independently. The unrestricted implementation
-  walk still reaches `src/env.ts` through private types and is diagnostic.
+  entry points. The [private Bun entry](../standalone-fetch.ts) and
+  session admission are checked through **all** implementation edges,
+  including erased imports. There are no admission exceptions.
   [#462](https://github.com/chester-hill-solutions/cf-opencode/issues/462)
   checks the emitted public declaration graph with **no exceptions**, then
   compiles it as a fresh strict consumer with no automatic ambient packages
@@ -70,6 +69,29 @@ write/reopen test enforces socket denial. Neither assigns storage authority
   trusted fixture. Keep the existing executor, Stow and vendored contracts.
 - **Reusable upstream changes:** none proposed. Require a failing minimal
   consumer before requesting one.
+
+### Private Fetch entry (#462)
+
+Run `bun --no-env-file --no-install scripts/standalone-fetch.ts` for a
+no-listener health request. A trusted local host calls `openStandaloneFetch`
+with the expected origin, pre-provisioned sessions, unique bearer credentials
+and an explicit Settings handle per agent. Each session must provide an
+observation client and workspace verifier so startup and periodic wakes can
+settle turns and resume queued work. Missing bindings fail before any
+actor opens. Close the host to retire its credentials, streams and timers.
+
+Only the developer can submit an ordinary queued message. Both developer
+and reader can use `POST messages/replay`, `GET turns/:id` and `GET events`
+under the exact tenant/agent conversation key. MCP, controls, tools, native
+grants and browser sessions are unavailable. Rate windows are per local
+credential and activation; traces contain only server request ID and status.
+Dispatch and observation use the admission owner's durable jobs. Heartbeats
+are process-local; reconnect using the last received event ID.
+
+Run `bun test tests/standalone-fetch.test.ts` and
+`bun run test:workers test/conversation-events.test.ts` for the two
+synthetic adapters. These exercise local SQLite and Worker fixtures, not
+production provisioning, provider execution or paid settlement.
 
 ## Handling a failure
 

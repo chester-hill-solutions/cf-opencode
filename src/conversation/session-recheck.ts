@@ -3,7 +3,7 @@ import { writeState } from "../turn-receipts"
 import { hasVerifiedStop, transitionedTurn, turnByID, type TurnRecord } from "../turns"
 import { STALE_SETTLE_MS, TURN_TIMEOUT_MS } from "../lifecycle"
 import type { ConversationTransactionStorage } from "./mutation"
-import type { ConversationJobPayload } from "./jobs"
+import type { ConversationJobPayload } from "./job-descriptors"
 
 export const SESSION_RECHECK = "turnMissingRecheck"
 const RUNTIME_UNVERIFIED = "Cannot verify which runtime reported the missing session. Operator review required."

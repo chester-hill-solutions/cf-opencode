@@ -18,8 +18,6 @@ import {
 } from "../messages"
 import type { ConversationEvent } from "../events"
 import type { ConversationUsage } from "./usage"
-import type { ConversationCheckpoints } from "./checkpoints"
-import type { ConversationControlPlane } from "./control-plane"
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import type { AdmissionJobs } from "./admissions"
 import type { HarnessSettings } from "../settings"
@@ -32,6 +30,8 @@ import { ConversationTurnRetry } from "./turn-retry"
 import type { RepositoryPermissionSummary } from "../repository-inspection"
 import { sessionStreamReader, streamReservation, type SessionPoll } from "./session-observation"
 
+export type Observation = { messages: MessageInfo[]; reply: string; settled: boolean; failure: TurnFailure | undefined }
+
 export type PermissionSummary = RepositoryPermissionSummary
 
 type TurnEvidence =
@@ -42,7 +42,7 @@ interface StreamOwner {
   token: number
   sessionID: string
   controller: AbortController
-  reader?: ReadableStreamDefaultReader<Uint8Array>
+  reader?: Pick<ReadableStreamDefaultReader<Uint8Array>, "cancel">
   cancelled: boolean
   flight: Promise<void>
 }
@@ -52,9 +52,12 @@ export interface ConversationTurnExecutionOptions {
   storage: ConversationTransactionStorage
   store: ConversationStore
   usage: Pick<ConversationUsage, "refresh" | "recordContext">
-  checkpoints: Pick<ConversationCheckpoints, "capture"> & { verify?: never } |
+  checkpoints: { capture(): Promise<boolean>; verify?: never } |
     { verify(state: ConversationState): Promise<boolean>; capture?: never }
-  controlPlane: Pick<ConversationControlPlane, "pendingForms"> & Partial<Pick<ConversationControlPlane, "applyRepositoryInspectionGrant">>
+  controlPlane: {
+    pendingForms(sessionID: string): Promise<Form[]>
+    applyRepositoryInspectionGrant?(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean>
+  }
   runtime: {
     startup?: import("./startup-context").StartupMetadata
     openStream?(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
@@ -79,7 +82,7 @@ export interface ConversationTurnExecutionOptions {
   observeTimeoutMs?: number
   releaseBudgetReservation(reservation: BudgetReservation): Promise<boolean>
   finalReply?(state: ConversationState, text: string, assistantID?: string): Promise<void>
-  workspaceAccess?: Pick<import("./workspace-access").ConversationWorkspaceAccess, "observe">
+  workspaceAccess?: { observe<T extends Observation>(state: ConversationState, observed: T): Promise<T> }
   /** Host lifecycle fence for terminal observation and settlement. The observation is complete before this runs. */
   terminalFence?(state: ConversationState, continueTerminal: () => Promise<boolean>): Promise<boolean>
   waitUntil(promise: Promise<unknown>): void
@@ -286,7 +289,7 @@ export class ConversationTurnExecution {
       await this.observeRequestedStop(state.turnID, sessionID)
       const continueObservation = async () => {
         if (observed.reply && observed.reply !== state.lastReply) {
-          await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
+          await this.options.delivery.event({ type: "assistant", text: observed.reply, turnID: state.turnID }, { slack: false })
           await this.options.store.patch({ lastReply: observed.reply })
         }
         // An unavailable list is not an empty authoritative snapshot.
@@ -336,14 +339,7 @@ export class ConversationTurnExecution {
   /** Read the session, its permissions and questions in one bounded poll. */
   private async observe(
     state: ConversationState, sessionID: string, baseline: string | undefined,
-  ): Promise<{
-    messages: MessageInfo[]
-    pending: PermissionSummary[] | undefined
-    questions: Form[]
-    reply: string
-    settled: boolean
-    failure: TurnFailure | undefined
-  }> {
+  ): Promise<Observation & { pending: PermissionSummary[] | undefined; questions: Form[] }> {
     const [messages, pending, questions] = await Promise.all([
       this.readContext(sessionID, "context"),
       this.options.runtime.withClient((client) =>

@@ -1,3 +1,4 @@
+import type { KeyValueStorage } from "../state"
 import { z } from "zod"
 import { readGitHubCredential } from "../credential-read"
 import { readGitHubWorkflowRuns } from "../github-workflow-runs"
@@ -51,7 +52,7 @@ export class WorkspaceGitHubCI {
   private refreshing = false
 
   constructor(private readonly ports: {
-    storage: Pick<DurableObjectStorage, "get" | "put" | "delete">
+    storage: KeyValueStorage
     store: Pick<ConversationStore, "get">
     settings(): SettingsHandle | undefined
     head(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewHead | null>

@@ -1,0 +1,148 @@
+import { bearerAuthorized } from "../src/control-auth"
+import { isBranchConversation, KEY_PATTERN, safeDecode } from "../src/conversation-key"
+import { messageTextError, routeConversation, routeFetch, type RequestTrace } from "../src/fetch-router"
+import { parseObjectJson } from "../src/http-json"
+import { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_SECONDS, rateLimitExceeded } from "../src/rate-limit"
+import { boundApiRequest } from "../src/request-body"
+import { conversationKey, type AgentRef } from "../src/tenancy"
+import { agentSettingsName, type SettingsHandle } from "../src/vault"
+import { openFetchHost, type SessionBinding } from "./standalone-fetch-host"
+
+interface Binding {
+  agent: AgentRef
+  localName: string
+  developerToken: string
+  readerToken?: string
+  session: SessionBinding
+}
+
+interface Host {
+  origin: string
+  bindings: Binding[]
+  settings: ReadonlyMap<string, SettingsHandle>
+  trace?(entry: RequestTrace): void
+}
+
+function denied(status: number) {
+  return Response.json({ error: status === 404 ? "not found" : "access denied" }, { status })
+}
+
+function principalLimit() {
+  let start = 0
+  let count = 0
+  return () => {
+    const now = Date.now()
+    if (now - start >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
+      start = now
+      count = 0
+    }
+    return ++count <= RATE_LIMIT_MAX
+  }
+}
+
+async function message(request: Request, send: (input: unknown) => Promise<Response>) {
+  const bounded = await boundApiRequest(request)
+  if (bounded instanceof Response) return bounded
+  const body = await parseObjectJson(bounded)
+  if (!body.ok) return Response.json({ error: body.error }, { status: 400 })
+  const error = messageTextError(body.value)
+  return error ? Response.json({ error }, { status: 400 }) : send(body.value)
+}
+
+function bind(binding: Binding, settings: Host["settings"]) {
+  const { agent, localName, developerToken, readerToken } = binding
+  const key = conversationKey(agent, localName)
+  const authority = settings.get(agentSettingsName(agent))
+  if (!authority || !localName || !KEY_PATTERN.test(key) || isBranchConversation(key)) throw new Error("Invalid conversation binding")
+  const observation = binding.session.observation
+  if (typeof observation?.client !== "function" || typeof observation.verifyWorkspace !== "function") {
+    throw new Error("Session observation required")
+  }
+  const developerLimit = principalLimit()
+  const readerLimit = principalLimit()
+  return {
+    key, developerToken, readerToken,
+    async open() {
+      const actor = await openFetchHost(binding.session, key, authority)
+      return {
+        close: actor.close,
+        event: actor.event,
+        async dispatch(request: Request, suffix: string[]) {
+          const bearer = request.headers.get("authorization")
+          const developer = bearerAuthorized(bearer, developerToken)
+          if (!developer && !(readerToken && bearerAuthorized(bearer, readerToken))) return denied(401)
+          if (!(developer ? developerLimit : readerLimit)()) return rateLimitExceeded()
+          return routeConversation(request, suffix, {
+            submit: async () => developer ? message(request, actor.message) : denied(403),
+            replay: () => message(request, actor.replay),
+            events: actor.events,
+            turns: path => path.length === 2 && path[0] === "turns" && path[1] ? actor.status(path[1]) : undefined,
+          }) ?? denied(404)
+        },
+      }
+    },
+  }
+}
+
+function validate(bindings: ReturnType<typeof bind>[]) {
+  const tokens = new Set<string>()
+  const keys = new Set<string>()
+  for (const { key, developerToken, readerToken } of bindings) {
+    if (keys.has(key)) throw new Error("Duplicate conversation")
+    keys.add(key)
+    for (const token of readerToken === undefined ? [developerToken] : [developerToken, readerToken]) {
+      if (!token || tokens.has(token)) throw new Error("Missing or duplicate credential")
+      tokens.add(token)
+    }
+  }
+}
+
+function trustedRequest(request: Request, origin: string, url: URL) {
+  const supplied = request.headers.get("origin")
+  return url.origin === origin && (supplied === null || supplied === origin) &&
+    !["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"].some(name => request.headers.has(name))
+}
+
+/** Private, explicitly provisioned Fetch adapter. No listener, implicit tenant, MCP or tool routes. */
+export async function openStandaloneFetch(host: Host) {
+  const { origin, trace } = host
+  if (!/^https?:$/.test(new URL(origin).protocol) || origin !== new URL(origin).origin) throw new Error("Invalid origin")
+  const bindings = host.bindings.map(binding => bind(binding, host.settings))
+  validate(bindings)
+  const actors = new Map<string, Awaited<ReturnType<typeof bindings[number]["open"]>>>()
+  async function close() {
+    const opened = [...actors.values()]
+    actors.clear()
+    await Promise.all(opened.map(actor => actor.close()))
+  }
+  try {
+    for (const binding of bindings) actors.set(binding.key, await binding.open())
+  } catch (error) {
+    await close()
+    throw error
+  }
+  async function dispatch(request: Request, url: URL) {
+    const [, api, resource, raw, ...suffix] = url.pathname.split("/")
+    if (api !== "api" || resource !== "conversations" || !raw || url.search) return denied(404)
+    const key = safeDecode(raw)
+    const actor = key && actors.get(key)
+    return actor ? actor.dispatch(request, suffix) : denied(404)
+  }
+  return {
+    fetch: (request: Request) => routeFetch(request, url => dispatch(request, url), {
+      trace,
+      preflight: url => trustedRequest(request, origin, url) ? undefined : denied(403),
+    }),
+    close,
+    // Trusted delivery only, never exposed as an HTTP operation.
+    delivery: (key: string) => actors.get(key)?.event,
+  }
+}
+
+if (import.meta.main) {
+  const origin = "http://localhost"
+  const host = await openStandaloneFetch({ origin, bindings: [], settings: new Map() })
+  const response = await host.fetch(new Request(origin + "/health"))
+  if (response.status !== 200 || await response.text() !== "ok") throw new Error("Health probe failed")
+  console.log("standalone health: ok")
+}

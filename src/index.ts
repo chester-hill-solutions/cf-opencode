@@ -1,3 +1,4 @@
+import { routeConversation, routeFetch } from "./fetch-router"
 import { githubCallback } from "./agent-github"
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
@@ -8,7 +9,7 @@ import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
-import { metricsApiRoute } from "./alert-aggregation"
+import { AlertSourceLimitError, metricsApiRoute } from "./alert-aggregation"
 import { recoveryRequest } from "./recovery"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -68,41 +69,46 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 /** Decode and validate path segments before forwarding them to the container. */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url)
-    if (url.pathname === "/health") return new Response("ok")
-    if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
-    if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
-    if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
-      master: env.TICKET_INTAKE_WEBHOOK_KEY,
-      repository: env.TICKET_INTAKE_REPOSITORY,
-      forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
-      }),
+    return routeFetch(request, url => workerIngress(request, env, ctx, url), {
+      trace: ({ requestID }) => annotate({ "request.id": requestID }),
+      propagate: error => error instanceof AlertSourceLimitError,
     })
-    if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
-      master: env.GITHUB_REVIEW_WEBHOOK_KEY,
-      forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
-      }),
-    })
-
-    // GitHub redirects the browser here without our bearer token; the OAuth
-    // state value is the credential, and it is single-use.
-    if (url.pathname === "/api/onboarding/github/callback") {
-      return handleGithubCallback(request, env, url)
-    }
-
-    if (API_OR_MCP.test(url.pathname)) {
-      const input = await boundApiRequest(request)
-      if (input instanceof Response) return providerIngressError(url, input)
-      return apiRoute(input, env, url, ctx)
-    }
-
-    return publicIngress(request, env, ctx, url)
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
+}
+
+async function workerIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
+  if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
+  if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
+    master: env.TICKET_INTAKE_WEBHOOK_KEY,
+    repository: env.TICKET_INTAKE_REPOSITORY,
+    forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
+    }),
+  })
+  if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
+    master: env.GITHUB_REVIEW_WEBHOOK_KEY,
+    forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
+    }),
+  })
+
+  // GitHub redirects the browser here without our bearer token; the OAuth
+  // state value is the credential, and it is single-use.
+  if (url.pathname === "/api/onboarding/github/callback") {
+    return handleGithubCallback(request, env, url)
+  }
+
+  if (API_OR_MCP.test(url.pathname)) {
+    const input = await boundApiRequest(request)
+    if (input instanceof Response) return providerIngressError(url, input)
+    return apiRoute(input, env, url, ctx)
+  }
+
+  return publicIngress(request, env, ctx, url)
 }
 
 function publicIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
@@ -174,14 +180,7 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
 
 async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; questions?: BrowserQuestionAccess }): Promise<Response | undefined> {
   return await conversationInteractionsRoute(request, suffix, conversation, options) ??
-    await workMessageReplayRoute(request, suffix, conversation, options.browser) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
-}
-
-async function workMessageReplayRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, browser: boolean): Promise<Response | undefined> {
-  if (suffix.join("/") !== "messages/replay") return undefined
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-  return messageRoute(request, conversation, undefined, { replayOnly: true, browser })
 }
 
 async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
@@ -439,21 +438,16 @@ async function handleApi(
     return Response.json({ error: "method not allowed" }, { status: 405 })
   }
 
-  if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    return messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key) })
-  }
-  if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
-    recordConversation()
-    const headers = new Headers({ accept: "text/event-stream" })
-    const lastEventID = request.headers.get("last-event-id")
-    if (lastEventID !== null) headers.set("last-event-id", lastEventID)
-    return conversation.fetch("https://conversation/events", {
-      headers,
-    })
-  }
-
-  const turnRead = request.method === "GET" ? turnReadRoute(conversation, suffix, recordConversation) : undefined
-  if (turnRead) return turnRead
+  const operation = routeConversation(request, suffix, {
+    submit: () => messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key) }),
+    replay: () => messageRoute(request, conversation, undefined, { replayOnly: true, browser }),
+    events(headers) {
+      recordConversation()
+      return conversation.fetch("https://conversation/events", { headers })
+    },
+    turns: path => turnReadRoute(conversation, path, recordConversation),
+  })
+  if (operation) return operation
 
   if (request.method === "GET" && suffix.length === 1 && suffix[0] === "context") {
     recordConversation()

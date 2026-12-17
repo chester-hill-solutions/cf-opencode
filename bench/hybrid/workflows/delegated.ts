@@ -86,7 +86,7 @@ const groups: Group[] = [
 // Only freeze discriminators, never full handler bodies. Changes to methods,
 // path assembly, binding constants or matching grammar require a new review.
 const dependencies = [
-  "index", "conversation", "slack-workspace-commands", "slack-commands", "conversation/slack-adapter", "branch-status-app", "mcp", "branch-mcp", "request-middleware", "workspace-access", "ticket-intake", "harness-feedback-contract", "work-run-transfer", "agent-github-contract", "agent-preferences",
+  "index", "fetch-router", "conversation", "slack-workspace-commands", "slack-commands", "conversation/slack-adapter", "branch-status-app", "mcp", "branch-mcp", "request-middleware", "workspace-access", "ticket-intake", "harness-feedback-contract", "work-run-transfer", "agent-github-contract", "agent-preferences",
   "conversation/workspace-project-setup-routes", "workspace-project-setup-report", "workspace-offline-setup-report", "workspace-review",
   "workspace-review-changes", "workspace-source-checkpoint", "workspace-check-request", "workspace-github-ci",
   "github-review-preview-contract", "slack-automation-destination-contract", "workspace-automation",

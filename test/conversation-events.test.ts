@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
+import { ConversationStore } from "../src/state"
+import { input, localName, responseReader, sessionRequest } from "../tests/fixtures/fetch-session"
 import type { ConversationEvent, StoredEvent } from "../src/events"
 
 async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {
@@ -119,5 +122,49 @@ describe("Lifecycle conversation event stream", () => {
     const afterRestart = await (await stub.fetch("https://probe/snapshot")).json() as { jobs: { id: string }[]; starts: number }
     expect(afterRestart.starts).toBe(2)
     expect(afterRestart.jobs.some((job) => job.id === "sse:heartbeat")).toBe(false)
+  })
+})
+
+it("uses the Worker Fetch boundary for lost acknowledgement, status and cursor after eviction", async () => {
+  const key = defaultConversationKey(localName)
+  const stub = env.CONVERSATION.getByName(key)
+  const writer = await defaultTenantKey(env, ["conversations:read", "conversations:submit"])
+  const reader = await defaultTenantKey(env, ["conversations:read"])
+  const send = (action: string, body?: unknown, token = reader, headers?: Record<string, string>) =>
+    SELF.fetch(sessionRequest("default", token, action, { body, headers }))
+  await runInDurableObject(stub, async (_instance, state) => {
+    const store = new ConversationStore(state.storage)
+    await store.patch({ phase: "running", sessionID: "ses_busy",
+      budgetReservation: { reservationID: "busy-hold", date: "2026-12-17", dispatched: true } })
+    await store.appendEvent({ type: "assistant", text: "first" })
+    await store.appendEvent({ type: "assistant", text: "second" })
+  })
+  const invalid = await send("messages", { text: "" }, writer)
+  expect(invalid.status).toBe(400)
+  expect(await invalid.json()).toEqual({ error: "empty message" })
+  expect(invalid.headers.get("x-request-id")).toMatch(/^[a-f0-9-]{36}$/)
+  expect((await send("messages", input)).status).toBe(403)
+  const lost = await send("messages", input, writer)
+  expect(lost.status).toBe(202)
+  await lost.arrayBuffer()
+  await evictDurableObject(stub)
+  const recovered = await send("messages/replay", input)
+  expect(recovered.status).toBe(200)
+  expect(recovered.headers.get("x-request-id")).not.toBe(invalid.headers.get("x-request-id"))
+  const { turn } = await recovered.json<{ turn: { id: string } }>()
+  expect(turn.id).toMatch(/^turn_/)
+  expect(await (await send("turns/" + turn.id)).json()).toMatchObject({ turn: { id: turn.id, state: "queued" } })
+  expect(await (await send("messages", input, writer)).json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
+  const response = await send("events", undefined, reader, { "last-event-id": "1" })
+  const stream = responseReader(response)
+  try {
+    const text = await readText(stream, ": connected")
+    expect(text).toContain("id: 2\nevent: assistant")
+    expect(text).not.toContain("first")
+  } finally { await stream.cancel() }
+  await runInDurableObject(stub, async (_instance, state) => {
+    const saved = await new ConversationStore(state.storage).get()
+    expect(saved.turns?.map(item => item.id)).toEqual([turn.id])
+    expect(saved.queue?.map(item => item.turnID)).toEqual([turn.id])
   })
 })

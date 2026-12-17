@@ -1,3 +1,4 @@
+import type { Observation } from "./turn-execution"
 import { slackAccess } from "../slack-access"
 import { createKeyValueVaultStore } from "@chester-hill-solutions/vault/core"
 import { z } from "zod"
@@ -6,7 +7,7 @@ import { bearerAuthorized, constantTimeEqual, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { logEvent } from "../log"
 import { parseConversationKey } from "../tenancy"
-import { isSettled, latestAssistantReply, turnFailure, type MessageInfo, type TurnFailure } from "../messages"
+import { isSettled, latestAssistantReply, turnFailure, type MessageInfo } from "../messages"
 import type { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { isTerminalTurn, turnByID } from "../turns"
@@ -42,7 +43,6 @@ interface AccessRequest {
   deliveredByTool?: true
 }
 
-type Observation = { messages: MessageInfo[]; reply: string; settled: boolean; failure: TurnFailure | undefined }
 type AccessScope = Pick<AccessRequest, "requester" | "turnID" | "sessionID">
 type AccessTarget = Omit<AccessRequest, "expiresAt" | "resumeID">
 type ReadStatus = Extract<SavedWorkspaceStatus, { kind: "ok" }>

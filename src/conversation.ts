@@ -567,7 +567,7 @@ export class Conversation extends DurableObject<Env> {
     })
     this.workspaceChecks = new ConversationWorkspaceChecks({
       id: ctx.id.toString(), storage: ctx.storage, store: this.store, settings: () => workspaceGitHubCISettings(this.env, this.key ?? ctx.id.name),
-      bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
+      bucket: env.CHECKPOINTS, checkpoints: this.checkpoints, fixedLengthStream: bytes => new FixedLengthStream(bytes),
       embeddedSource: embedded?.nativeChecks?.source,
       embeddedBlocked: () => nativeCheckMaintenance(this.recoveryActions.active, () => this.runtimeUpgrades.hasPending(),
         () => this.workspaceLifecycle.hasPending(), () => this.providerRepair.hasPending()),

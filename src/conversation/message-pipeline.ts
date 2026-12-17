@@ -3,11 +3,10 @@ import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationAdmissions } from "./admissions"
 import type { ConversationDeliveryControls, DeliveryControlResult } from "./delivery-controls"
-import type { ConversationSessions } from "./sessions"
 import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
-import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
+import { ConversationStore, type Transport, type SlackTarget, type BudgetReservation, type ConversationState } from "../state"
 import { newTurn, publicTurn, turnDigest, waitingKey, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
@@ -54,7 +53,10 @@ export interface ConversationMessagePipelineOptions {
   store: ConversationStore
   admissions: ConversationAdmissions
   deliveryControls: Pick<ConversationDeliveryControls, "steer" | "stop" | "lookupControl">
-  sessions: Pick<ConversationSessions, "ensure" | "baseline">
+  sessions: {
+    ensure(text: string, transport: Transport, slack?: SlackTarget, requestedModel?: string): Promise<string>
+    baseline(sessionID: string): Promise<string | undefined>
+  }
   recovery: {
     providerRepairPending(): Promise<boolean>
     workspacePending(): Promise<boolean>
