@@ -56,7 +56,8 @@ const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
 type FixtureMode = "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup"
-  | "prepare-create" | "prepare-context"
+  | "prepare-create" | "prepare-context" | "reserve" | "reserve-immediate"
+  | `reserved-${"restart" | "unknown" | "retired" | "cancel" | "generation" | "epoch" | "replace" | "late" | "lost"}`
 
 async function runFixture(directory: string, mode: FixtureMode, now = start): Promise<unknown> {
   const fixture = join(import.meta.dir, "../bench/hybrid/standalone/standalone-session-jobs.fixture.ts")
@@ -66,7 +67,7 @@ async function runFixture(directory: string, mode: FixtureMode, now = start): Pr
   const timeout = setTimeout(() => child.kill("SIGTERM"), 5000)
   try {
     const code = await child.exited
-    if (mode === "commit" || mode === "accept") {
+    if (mode === "commit" || mode === "accept" || mode === "reserve" || mode === "reserve-immediate") {
       expect(child.signalCode).toBe("SIGKILL")
       return
     }
@@ -460,6 +461,7 @@ test("failed opens and startup sweeps release the key, and retired hosts cannot 
   try {
     expect(await runFixture(directory, "cleanup")).toEqual({
       missing: true, failed: true, conflict: true, shared: true, retired: 503, idle: "idle",
+      failedLive: false, suspendedLive: true, closingLive: false,
     })
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -484,3 +486,109 @@ for (const stage of ["prepare-create", "prepare-context"] as const) {
     }
   }, 10000)
 }
+
+test("SIGKILL after reservation: restart and simultaneous keyed replay dispatch the original hold once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "reserved-restart-"))
+  try {
+    await runFixture(directory, "commit")
+    const { turnID } = await readCommittedRetry(directory)
+    await runFixture(directory, "reserve", start + 1)
+    const id = (await readFile(join(directory, "reserved"), "utf8")).trim()
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+    expect(await runFixture(directory, "reserved-restart", start + 2)).toMatchObject({
+      shared: true, duplicate: false, progressed: true, lookups: 1,
+      receipt: { replayed: true, turn: { id: turnID } },
+      status: { phase: "running", queuedCount: 0, turnID },
+    })
+    expect(await readFile(join(directory, "requests"), "utf8")).toBe("GET\n")
+    expect(await runFixture(directory, "tick", start + 3)).toEqual({ progressed: false })
+    const handle = await openStandaloneConversationStorage(directory, conversationID)
+    try {
+      const jobs = standaloneSessionJobs({ ...handle.storage, transaction: handle.transaction })
+      const { hold } = await expectPendingObservation(new ConversationStore(handle.storage), jobs, turnID, join(directory, "accepted"))
+      expect(hold.reservationID).toBe(id)
+    } finally {
+      await handle.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 10000)
+
+for (const stage of ["unknown", "retired", "cancel", "generation", "epoch", "replace", "late", "lost"] as const) {
+  test(`reserved recovery preserves ownership across ${stage}`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "reserved-owner-"))
+    try {
+      await runFixture(directory, "commit")
+      await runFixture(directory, "reserve", start + 1)
+      const id = (await readFile(join(directory, "reserved"), "utf8")).trim()
+      const result = await runFixture(directory, `reserved-${stage}`, start + 2)
+      const sent = stage === "late" || stage === "lost"
+      expect(result).toMatchObject({
+        lookups: 1, progressed: false, status: {
+          phase: "admitting", queuedCount: sent ? 0 : 1,
+          dispatch: { outcome: "unknown", operationID: id, action: sent ? "reconcile-before-retry" : "verify-reservation" },
+        },
+      })
+      const handle = await openStandaloneConversationStorage(directory, conversationID)
+      try {
+        const next = await handle.transaction(tx => standaloneSessionJobs(tx).next())
+        expect(next?.kind).toBe(sent ? "turn:observe" : "admission:retry")
+        if (stage !== "lost") expect(result).toMatchObject({ replacement: next?.token })
+        const state = await new ConversationStore(handle.storage).get()
+        expect(state.budgetReservation).toMatchObject({ reservationID: id, dispatched: sent })
+      } finally {
+        await handle.close()
+      }
+      if (stage === "unknown") {
+        expect(await runFixture(directory, "reserved-restart", start + 5_002)).toMatchObject({ progressed: true })
+        expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${id}\n`)
+        return
+      }
+      const accepted = join(directory, "accepted")
+      if (sent) expect(await readFile(accepted, "utf8")).toBe(`msg_${id}\n`)
+      else expect(await Bun.file(accepted).exists()).toBe(false)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  }, 10000)
+}
+
+test("an immediate reserved turn has no persisted queue body and remains explicitly unresolved", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "reserved-immediate-"))
+  try {
+    await runFixture(directory, "reserve-immediate")
+    const id = (await readFile(join(directory, "reserved"), "utf8")).trim()
+    expect(await runFixture(directory, "reserved-restart", start + 5_000)).toMatchObject({
+      progressed: false, lookups: 0, receipt: { error: "admission_in_progress" },
+      status: { queuedCount: 0, dispatch: { operationID: id, outcome: "unknown", action: "verify-reservation" } },
+    })
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("an unbound legacy hold cannot be assigned to the waiting head on restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "reserved-legacy-"))
+  try {
+    await runFixture(directory, "commit")
+    const { original } = await readCommittedRetry(directory)
+    const handle = await openStandaloneConversationStorage(directory, conversationID)
+    try {
+      await new ConversationStore(handle.storage).patch({
+        phase: "admitting", sessionID: "ses_fixture",
+        budgetReservation: { reservationID: "unbound", dispatched: false, date: "2026-12-16" },
+      })
+    } finally {
+      await handle.close()
+    }
+    expect(await runFixture(directory, "tick", start + 1)).toEqual({
+      progressed: false, dispatch: { operationID: "unbound", outcome: "unknown", action: "verify-reservation" },
+    })
+    expect((await readCommittedRetry(directory)).original).toEqual(original)
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

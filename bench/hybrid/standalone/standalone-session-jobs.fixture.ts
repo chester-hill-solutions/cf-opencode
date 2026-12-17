@@ -4,6 +4,7 @@ import { openStandaloneConversationStorage, provisionStandaloneConversationStora
 import { openStandaloneSessionAdmission, type StandaloneSessionAdmissionOptions } from "../../../scripts/standalone-session-admission"
 import { standaloneSessionJobs } from "../../../scripts/standalone-session-jobs"
 import { verifySessionOwner } from "../../../src/conversation/session-owner"
+import { handleSettingsAccountingRequest } from "../../../src/settings-usage-ledger"
 import { ConversationStore } from "../../../src/state"
 import { newTurn, turnDigest } from "../../../src/turns"
 
@@ -53,6 +54,10 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
           throw new Error("unexpected accounting request")
         }
         const { reservationID } = JSON.parse(init.body)
+        if (reserving) {
+          appendFileSync(join(directory, "reserved"), reservationID + "\n")
+          return accounting(directory, new Request(input, init))
+        }
         return Response.json({ ok: true, reservationID, date: "2026-12-16" })
       },
     },
@@ -60,7 +65,7 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
       client() { throw new Error("fixture receipt unavailable") },
       verifyWorkspace: pending,
     },
-    async beforeDispatch() {},
+    async beforeDispatch() { if (reserving) process.kill(process.pid, "SIGKILL") },
     recovery: {
       active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: async () => mode === "maintenance",
       providerRepairPending: pending, workspacePending: pending, upgradePending: pending,
@@ -70,6 +75,87 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
       waitUntil(promise) { void promise.catch(() => {}) },
     },
   }
+}
+
+async function accounting(directory: string, request: Request) {
+  const handle = await openStandaloneConversationStorage(directory, "fixture-settings")
+  try {
+    const result = await handleSettingsAccountingRequest(request, {
+      transaction: run => handle.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+    }, {})
+    if (!result) throw new Error("unexpected accounting request")
+    return result
+  } finally {
+    await handle.close()
+  }
+}
+
+async function replaceOwner(directory: string) {
+  const handle = await openStandaloneConversationStorage(directory, conversationID)
+  try {
+    return await handle.transaction(async tx => {
+      const jobs = standaloneSessionJobs(tx)
+      const store = new ConversationStore(tx)
+      const id = (await store.recoveryState()).turns?.[0].id
+      if (!id) throw new Error("missing turn")
+      if (mode === "reserved-cancel") {
+        await store.transitionTurn(id, { cancellation: { requested: true, observedStop: false, settled: false } })
+      }
+      if (mode === "reserved-generation") await store.transitionTurn(id, { runtimeGeneration: "new" })
+      if (mode === "reserved-epoch") await tx.put("conversationJobEpoch", 42)
+      const due = await jobs.next()
+      if (due && ["reserved-replace", "reserved-late"].includes(mode)) {
+        await jobs.schedule(due.kind, now + 60_000, due.payload)
+      }
+      return (await jobs.next())?.token
+    })
+  } finally {
+    await handle.close()
+  }
+}
+
+async function reservedRestart(directory: string) {
+  const options = fixtureOptions(directory)
+  const release = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  let lookups = 0
+  let replacement: string | undefined
+  options.settings.fetch = async (input, init) => {
+    const lookup = new Request(String(input), init)
+    appendFileSync(join(directory, "requests"), lookup.method + "\n")
+    const url = new URL(lookup.url)
+    const id = readFileSync(join(directory, "reserved"), "utf8").trim()
+    if (lookup.method !== "GET" || url.pathname !== "/usage/cutover" || url.searchParams.get("conversationID") !== conversationID ||
+      url.searchParams.get("reservationID") !== id) throw new Error("expected original reservation lookup")
+    lookups++
+    if (mode === "reserved-retired") {
+      const released = await accounting(directory, new Request("https://settings/usage/release", {
+        method: "POST", body: JSON.stringify({ conversationID, reservationID: id, date: "2026-12-16" }),
+      }))
+      if (!released.ok) throw new Error("fixture could not retire hold")
+    }
+    const result = await accounting(directory, lookup)
+    started.resolve()
+    await release.promise
+    if (mode === "reserved-unknown") return new Response(null, { status: 503 })
+    return result
+  }
+  const prompt = options.openCode.prompt
+  options.openCode.prompt = async (...args) => {
+    await prompt(...args)
+    if (mode === "reserved-late") replacement = await replaceOwner(directory)
+    if (mode === "reserved-lost") throw new Error("reply lost")
+    return { accepted: true }
+  }
+  const [host, peer] = await Promise.all([openStandaloneSessionAdmission(options), openStandaloneSessionAdmission(options)])
+  await Promise.race([started.promise, host.startup])
+  const [receipt, duplicate] = await Promise.all([peer.message(request).then(response => response.json()), host.wakeOnce()])
+  if (lookups && mode !== "reserved-late") replacement = await replaceOwner(directory)
+  release.resolve()
+  const progressed = await host.startup
+  const status = await host.status()
+  await host.close()
+  console.log(JSON.stringify({ shared: host === peer, receipt, duplicate, progressed, status, lookups, replacement }))
 }
 
 async function activationRace(directory: string) {
@@ -163,6 +249,7 @@ async function activationCleanup(directory: string) {
   await inspector.storage.put(key, { version: 0 })
   const broken = await openStandaloneSessionAdmission(options)
   const failed = await broken.startup.then(() => false, () => true)
+  const failedLive = broken.isLive()
   await inspector.storage.delete(key)
   const fresh = await openStandaloneSessionAdmission(options)
   await fresh.startup
@@ -172,16 +259,26 @@ async function activationCleanup(directory: string) {
   const shared = await openStandaloneSessionAdmission(options) === fresh
   const retired = (await broken.message(request)).status
   const idle = (await fresh.status()).phase
-  await fresh.close()
+  await fresh.suspendWakes()
+  const suspendedLive = fresh.isLive()
+  const closing = fresh.close()
+  const closingLive = fresh.isLive()
+  await closing
   await inspector.close()
-  console.log(JSON.stringify({ missing, failed, conflict, shared, retired, idle }))
+  console.log(JSON.stringify({ missing, failed, conflict, shared, retired, idle, failedLive, suspendedLive, closingLive }))
 }
 
 const [, , mode, directory, clock] = process.argv
+const reserving = mode === "reserve" || mode === "reserve-immediate"
 const now = Number(clock)
 Date.now = () => now
 
 if (mode === "commit") await commitQueue(directory)
+else if (mode === "reserve-immediate") {
+  await provisionStandaloneConversationStorage(directory)
+  const host = await openStandaloneSessionAdmission(fixtureOptions(directory))
+  await host.message(request)
+} else if (mode.startsWith("reserved-")) await reservedRestart(directory)
 else if (mode === "cleanup") await activationCleanup(directory)
 else if (mode.startsWith("prepare-")) await interruptedPreparation(directory)
 else if (mode === "activation") await activationRace(directory)
