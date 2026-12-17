@@ -363,6 +363,12 @@ PGlite NodeFS modes lost acknowledged pairs on guest reset.** The existing
 store retains spending, approvals and durable jobs. A clean close and reopen
 tests transaction visibility, not machine-loss durability.
 
+Linux CI runs this fixture in the controller ownership and restore step after
+the portability check installs and verifies the frozen PGlite graph. The step
+prints `bun --version` and runs the pair test in a separate Bun process with
+automatic installation disabled. Use the version in that run's log; the job
+tracks `latest` rather than pinning the package's target.
+
 From the repository root on a trusted host with both locked package caches:
 
 ```sh
