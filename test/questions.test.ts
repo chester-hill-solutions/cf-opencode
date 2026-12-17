@@ -252,20 +252,50 @@ describe("POST /questions/:id", () => {
         schedule: async () => {}, event: async () => {}, steer: async () => {},
       })
       expect(await delivery.cancel(turn.id)).toMatchObject({ ok: false, status: 502 })
-      await store.rememberPermission("duringStop", sessionID)
-      const control = controlPlane(runtime, client)
-      expect((await control.answerQuestion("duringStop", { turnID: turn.id, decision: "once" })).status).toBe(409)
+      // The first click comes only on the next turn, after pruning and eviction.
+      await store.syncPermissions(sessionID, ["old", "duringStop"])
+      await store.syncPermissions(sessionID, [])
     })
     await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
     await runInDurableObject(stub(), async (_instance, runtime) => {
       const next = newTurn({ state: "running", delivery: "queue", digest: "next" })
-      await new ConversationStore(runtime.storage).patch({ turnID: next.id, turns: [next], pending: { old: sessionID, duringStop: sessionID, fresh: sessionID } })
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ turnID: next.id, turns: [next] })
+      await store.syncPermissions(sessionID, ["old", "duringStop", "fresh"])
       const control = controlPlane(runtime, client)
       expect((await control.onPermission({ sessionID, requestID: "old", decision: "always" })).status).toBe(409)
       expect((await control.onPermission({ sessionID, requestID: "duringStop", decision: "once" })).status).toBe(409)
       expect((await control.onPermission({ sessionID, requestID: "fresh", decision: "once" })).status).toBe(200)
     })
     expect(replies).toEqual(["fresh"])
+  })
+
+  it.each([
+    { runStartedAt: 20, reservationID: "original" },
+    { runStartedAt: 10, reservationID: "next" },
+  ])("limits a legacy stop to its run and reservation: $runStartedAt/$reservationID", async ({ runStartedAt, reservationID }) => {
+    const stub = env.CONVERSATION.getByName("questions:legacy-stop-" + reservationID)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const sessionID = "ses_legacy"
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ phase: "running", sessionID, runStartedAt: 10,
+        budgetReservation: { reservationID: "original", dispatched: true } })
+      await runtime.storage.put("interruptIntent", {
+        sessionID, runStartedAt: 10, reservationID: "original", requestedAt: 12, status: "acknowledged",
+      })
+      await store.syncPermissions(sessionID, ["old"])
+      const next = newTurn({ state: "running", delivery: "queue", digest: "next" })
+      await store.patch({ turnID: next.id, turns: [next], runStartedAt, budgetReservation: { reservationID, dispatched: true } })
+      await store.syncPermissions(sessionID, ["old", "fresh"])
+      const replies: string[] = []
+      const control = controlPlane(runtime, { permission: {
+        get: async ({ requestID }: { requestID: string }) => ({ id: requestID, sessionID, action: "shell" }),
+        reply: async ({ requestID }: { requestID: string }) => { replies.push(requestID) },
+      } } as unknown as Client)
+      expect((await control.answerQuestion("old", { turnID: next.id, decision: "once" })).status).toBe(409)
+      expect((await control.answerQuestion("fresh", { turnID: next.id, decision: "once" })).status).toBe(204)
+      expect(replies).toEqual(["fresh"])
+    })
   })
 
   it("checks the live decision before retry after an acknowledgement was lost and the owner restarted", async () => {
@@ -298,8 +328,13 @@ describe("POST /questions/:id", () => {
     }))
     expect(await answer()).toEqual({ status: 503, pending: sessionID })
     await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
-    // A live GET after restart cannot prove the first dispatch had no effect.
+    // Neither stop-time synchronization nor a live GET after restart can
+    // turn an unresolved dispatch into a known refusal or a safe retry.
     await runInDurableObject(stub(), async (_instance, runtime) => {
+      await runtime.storage.put("interruptIntent", {
+        sessionID, turnID: "turn_1", runStartedAt: null, reservationID: null, requestedAt: 12, status: "ambiguous",
+      })
+      await new ConversationStore(runtime.storage).syncPermissions(sessionID, [requestID])
       const control = controlPlane(runtime, client)
       const response = await control.onPermission({ requestID, sessionID, decision: "always" })
       expect(response.status).toBe(503)

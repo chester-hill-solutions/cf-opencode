@@ -128,6 +128,12 @@ checks the append log again after restart and suffix reads. The raw controls
 still require **1/1/0**; only `native.controlled` requires **1/0/0**.
 
 Stop records the currently pending session/request pairs in its transaction.
+Permission synchronization also fences requests observed on the stopped turn
+before publishing the snapshot. They stay fenced after pruning and eviction,
+even when the first click is on a later turn in the same session. For legacy
+stop intents without a turn ID, the controller matches the session, reservation
+and run start used by stop admission. A changed reservation or run start allows
+a new request through the usual authorization checks.
 Approval checks the current local owner, stop intent and cancellation even
 when the runtime still offers the request. An approval already sent before
 stop may have executed. A durable pre-send marker makes a missing acknowledgement

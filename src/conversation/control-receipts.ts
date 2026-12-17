@@ -36,6 +36,25 @@ export type ControlTarget = z.infer<typeof target>
 export type ControlReceipt = z.infer<typeof receipt>
 export type ControlIdentity = { key: string; digest: string }
 
+export function interruptTarget(state: ConversationState & { sessionID: string }): ControlTarget {
+  return {
+    ...(state.turnID ? { turnID: state.turnID } : {}),
+    sessionID: state.sessionID,
+    runStartedAt: validTime(state.runStartedAt) ? state.runStartedAt : null,
+    reservationID: state.budgetReservation?.reservationID ?? null,
+    requestedAt: Date.now(),
+  }
+}
+
+export function sameTurn(intent: ControlTarget, target: ControlTarget): boolean {
+  return intent.sessionID === target.sessionID && (intent.runStartedAt ?? null) === target.runStartedAt &&
+    (intent.reservationID ?? null) === target.reservationID && (intent.turnID === undefined || intent.turnID === target.turnID)
+}
+
+export function validTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+}
+
 export interface ControlPersistence extends Pick<KeyValueStorage, "get" | "put"> {
   list?(options: { start: string; end: string; limit: number }): Promise<Map<string, unknown>>
   delete?(key: string): Promise<boolean>

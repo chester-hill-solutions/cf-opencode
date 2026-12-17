@@ -3,7 +3,7 @@ import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/reposito
 import type { ConversationEvent } from "../events"
 import { ConversationStore, type ConversationState, type KeyValueStorage, type QueuedMessage, type SlackTarget } from "../state"
 import {
-  acknowledgeControl, readControl, reserveControl,
+  acknowledgeControl, interruptTarget, readControl, reserveControl, sameTurn, validTime,
   type ControlIdentity, type ControlPersistence, type ControlReceipt, type ControlStorage, type ControlTarget,
 } from "./control-receipts"
 import { isTerminalTurn, newTurn, turnDigest } from "../turns"
@@ -492,16 +492,6 @@ function controlResult(row: ControlReceipt, acknowledged: boolean): DeliveryCont
   }
 }
 
-function interruptTarget(state: ConversationState & { sessionID: string }): InterruptTarget {
-  return {
-    ...(state.turnID ? { turnID: state.turnID } : {}),
-    sessionID: state.sessionID,
-    runStartedAt: validTime(state.runStartedAt) ? state.runStartedAt : null,
-    reservationID: state.budgetReservation?.reservationID ?? null,
-    requestedAt: Date.now(),
-  }
-}
-
 const interruptStatuses = { waiting_for_runtime: 202, acknowledged: 200, ambiguous: 502 }
 
 function interruptResponse(outcome: InterruptOutcome, queueWrite: QueueWrite, turnID?: string): DeliveryControlResult {
@@ -523,15 +513,6 @@ function matchesLiveTurn(state: ConversationState, target: InterruptTarget): boo
   return isActive(state) && state.turnID === target.turnID && state.sessionID === target.sessionID &&
     (validTime(state.runStartedAt) ? state.runStartedAt : null) === target.runStartedAt &&
     (state.budgetReservation?.reservationID ?? null) === target.reservationID
-}
-
-function sameTurn(intent: InterruptIntent, target: InterruptTarget): boolean {
-  return intent.sessionID === target.sessionID && (intent.runStartedAt ?? null) === target.runStartedAt &&
-    (intent.reservationID ?? null) === target.reservationID && (intent.turnID === undefined || intent.turnID === target.turnID)
-}
-
-function validTime(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 
 function failure(

@@ -1,7 +1,7 @@
 import type { ConversationState, KeyValueStorage } from "../state"
 import { keyFingerprint } from "../turn-receipts"
 import { isTerminalTurn, turnByID } from "../turns"
-import type { ControlTarget } from "./control-receipts"
+import { interruptTarget, sameTurn, type ControlTarget } from "./control-receipts"
 
 export const INTERRUPT_INTENT_KEY = "interruptIntent"
 
@@ -10,8 +10,10 @@ async function stopped(storage: Pick<KeyValueStorage, "get">, state: Conversatio
   if (turn && (turn.cancellation?.requested || isTerminalTurn(turn.state))) return true
   const intent = await storage.get<ControlTarget>(INTERRUPT_INTENT_KEY)
   if (!intent || intent.sessionID !== state.sessionID) return false
-  // Also fence legacy turns without a retained turn record and deferred stops.
-  return !state.turnID || !intent.turnID || intent.turnID === state.turnID
+  if (intent.turnID) return !state.turnID || intent.turnID === state.turnID
+  // A legacy intent has no turn ID. Match the same persisted run and
+  // reservation as stop admission, not every later run in this session.
+  return sameTurn(intent, interruptTarget({ ...state, sessionID: intent.sessionID }))
 }
 
 function approvalKey(sessionID: string, requestID: string) {
@@ -27,6 +29,18 @@ export async function fencePendingApprovals(storage: Pick<KeyValueStorage, "get"
   }))
 }
 
+/** Fence before publishing a snapshot, even if no answer arrives until
+ * after pruning, eviction and reuse of the session by another turn. */
+export async function observePermissions(
+  storage: KeyValueStorage, state: ConversationState, sessionID: string, requestIDs: string[],
+) {
+  const pending = Object.fromEntries(requestIDs.map(id => [id, sessionID]))
+  if (requestIDs.length && state.sessionID === sessionID && await stopped(storage, state)) {
+    await fencePendingApprovals(storage, { ...state, pending })
+  }
+  return pending
+}
+
 type Target = { sessionID: string; requestID: string }
 
 export async function approvalRefusal(
@@ -37,10 +51,11 @@ export async function approvalRefusal(
   if (prior === "dispatching") return "unknown"
   if (prior !== undefined || state.sessionID !== sessionID || state.pending[requestID] !== sessionID) return "blocked"
   if (await stopped(storage, state)) {
-    // First observed after the stop transaction: remember it for same-session reuse too.
+    // Defensive backstop for pending state written by older controllers.
     await storage.put(key, "stopped")
     return "blocked"
   }
+  return undefined
 }
 
 /** Caller holds the same admission lock as stop. A lost reply is not proof
