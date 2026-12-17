@@ -401,3 +401,39 @@ Local run, 2026-12-16: macOS 27.2.1 arm64, Bun 1.4.4 (not the package's
 1.4.5 target), SQLite 3.54.0, locked PGlite 0.6.3. Both comparison arms
 passed; combined command 23 passed, 0 failed, 2 skipped (Linux-only NodeFS
 restart and missing-strace qualification tests).
+
+## Scoped KV parity (#457)
+
+The [same assertions](scoped-kv.ts) run on the existing SQLite conversation
+adapter and on PGlite 0.6.3 in the [commit-pair test](commit-pair.test.ts).
+The existing Linux controller step selects this file. With the frozen root
+and PGlite graphs installed, run from the repository root:
+
+```sh
+bun --no-env-file --no-install test bench/hybrid/standalone/pglite/commit-pair.test.ts
+bun --no-env-file --no-install test tests/standalone-conversation-storage.test.ts tests/standalone-workspace-ledger.test.ts tests/work-register.test.ts
+```
+
+The PGlite test binds four operations to the transaction it receives. A
+composite scope/key identifies one JSONB value; `starts_with` and C ordering
+match the reference's literal substring and binary key order for the tested
+keys. Each run uses a private disposable directory and two synthetic scopes.
+
+- Check absent versus JSON null, overwrite, read-your-writes, delete twice,
+  same-key isolation, concurrent increments and expired handles after commit
+  and rollback. Reopen after aborting a delete, overwrite and insert.
+- Match a supplementary Unicode character plus literal `%_` against decoys.
+  Require ordered results at the exact cap, reject overflow at explicit 1
+  and default 256, admit limit 1000 and reject 0, fractional and 1001.
+  Overflow must undo the writes, not return a truncated list.
+- Compare epoch milliseconds, ISO text, nested null and all 256 byte values
+  after canonical base64 decoding. Also save and read the repository's
+  [versioned proof chunks](../../../../src/conversation/native-writer-proof-store.ts).
+  Replacing the reference version with `2` or `"1"` must abort the transaction;
+  the original v1 reference must still verify on reopen. These are JSON
+  value and consumer-version checks, not raw typed-array or schema migration tests.
+
+Local macOS arm64, Bun 1.4.4: 4 passed (two parity and two commit-pair),
+19 reference/register tests passed. This covers one process and clean reopen.
+Nested misuse, cross-process ownership, migration and crash durability remain
+separate. **#456 reset losses still block authority transfer.**

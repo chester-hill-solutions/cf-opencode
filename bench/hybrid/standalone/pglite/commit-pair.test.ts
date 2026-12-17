@@ -9,6 +9,7 @@ import {
   openStandaloneConversationStorage,
   provisionStandaloneConversationStorage,
 } from "../../../../scripts/standalone-conversation-storage"
+import { exercise, postgresKV, verifyReopened, type ScopedKV } from "./scoped-kv"
 import { pair } from "./snapshot/store"
 
 const scope = "conversation-one"
@@ -29,6 +30,7 @@ function stateOf({ key, receipt, state }: ReturnType<typeof pair>): State {
 }
 
 type Trial = {
+  kv: ScopedKV
   read(scopeID: string): Promise<Snapshot>
   rotate(): Promise<void>
   attempt(input: Transition): Promise<{ state: State; wake: string }>
@@ -47,9 +49,11 @@ async function sqlite(root: string, initialize: boolean): Promise<Trial> {
     await opened.storage.put("generation", 1)
     await sibling.storage.put("generation", 9)
   }
+  const kv: ScopedKV = (id, run) => (id === scope ? opened : sibling).transaction(run)
   return {
+    kv,
     read(id) {
-      return (id === scope ? opened : sibling).transaction(async tx => ({
+      return kv(id, async tx => ({
         generation: await tx.get<number>("generation") ?? -1,
         state: await tx.get<State>("state") ?? null,
         wake: await tx.get<string>("wake") ?? null,
@@ -88,12 +92,14 @@ async function postgres(root: string, initialize: boolean): Promise<Trial> {
   if (initialize) {
     await db.exec(`
       CREATE TABLE owners(scope text PRIMARY KEY, generation int NOT NULL);
+      CREATE TABLE kv(scope text REFERENCES owners, key text, value jsonb NOT NULL, PRIMARY KEY(scope,key));
       CREATE TABLE states(scope text PRIMARY KEY REFERENCES owners, state jsonb NOT NULL);
       CREATE TABLE wakes(scope text PRIMARY KEY REFERENCES owners, wake text NOT NULL);
       CREATE TABLE fault(scope text REFERENCES owners DEFERRABLE INITIALLY DEFERRED)`)
     await db.query("INSERT INTO owners VALUES ($1,1), ($2,9)", [scope, other])
   }
   return {
+    kv: (id, run) => db.transaction(tx => run(postgresKV(tx, id))),
     async read(id) {
       const result = await db.query<Snapshot>(`
         SELECT generation, state, wake FROM owners
@@ -123,6 +129,16 @@ for (const [name, open, failure] of [
   ["SQLite", sqlite, "SQLITE_BUSY"],
   ["PGlite", postgres, "23503"],
 ] as const) {
+  test(`${name}: scoped KV parity through rollback and reopen`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "port-kv-"))
+    try {
+      const db = await open(root, true)
+      try { await exercise(db.kv, scope, other) } finally { await db.close() }
+      const reopened = await open(root, false)
+      try { await verifyReopened(reopened.kv, scope, other) } finally { await reopened.close() }
+    } finally { await rm(root, { recursive: true, force: true }) }
+  }, 30_000)
+
   test(`${name}: only a committed, current-generation pair reaches the observer`, async () => {
     const root = await mkdtemp(join(tmpdir(), "port-pair-"))
     const receipts: string[] = []
