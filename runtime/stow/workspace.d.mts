@@ -1,3 +1,5 @@
+export const WRITER_UUID: RegExp
+
 export interface WorkspaceObjectAPI {
   get(key: string): Promise<{ data: Uint8Array; etag: string }>
   put(key: string, value: Uint8Array, options: {

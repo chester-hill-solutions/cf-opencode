@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import type { ConversationState } from "../src/conversation-state"
-import { CHECK_UUID } from "../src/workspace-check-dispatch"
+import { WRITER_UUID } from "../runtime/stow/workspace.mjs"
 import type { StandaloneConversationStorage, StandaloneConversationTransaction } from "./standalone-conversation-storage"
 import type { StandaloneToolCall } from "./standalone-session-routes"
 import type { StandaloneLedgerTransaction } from "./standalone-workspace-ledger"
@@ -78,7 +78,7 @@ function confirmedConflict(row: Receipt, candidate: string) {
   const result = row.result
   if (row.candidateID !== candidate || result?.status !== "conflict" || result.candidateRevision !== candidate ||
     Object.keys(result).sort().join(",") !== "candidateRevision,headRevision,parentRevision,status" ||
-    result.parentRevision !== row.expectedRevision || !CHECK_UUID.test(result.parentRevision) || !CHECK_UUID.test(result.headRevision) ||
+    result.parentRevision !== row.expectedRevision || !WRITER_UUID.test(result.parentRevision) || !WRITER_UUID.test(result.headRevision) ||
     new Set([candidate, result.parentRevision, result.headRevision]).size !== 3) throw new Error("Expected confirmed conflict")
   return { candidateRevision: candidate, parentRevision: result.parentRevision, headRevision: result.headRevision }
 }
@@ -112,7 +112,7 @@ export async function standaloneEditDecision(host: DecisionHost, request: EditDe
     if (!host.current() || live.generation !== initial.generation) throw new Error("Edit owner changed")
     if (!receipt) return { operationID: live.operationID, fence: turnFence(live.generation, call.messageID, call.callID) }
     return disposition(tx, receipt, action === "discard", host.current)
-  })
+  }, host.current)
 }
 
 async function disposition(tx: StandaloneConversationTransaction, receipt: Awaited<ReturnType<typeof readConflict>>,

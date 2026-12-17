@@ -17,7 +17,7 @@ export interface StandaloneConversationTransaction extends KeyValueStorage {
 export interface StandaloneConversationStorage {
   /** Direct operations are individually atomic. Multi-key admission uses transaction(). */
   storage: KeyValueStorage
-  transaction<T>(callback: (transaction: StandaloneConversationTransaction) => Promise<T>): Promise<T>
+  transaction<T>(callback: (transaction: StandaloneConversationTransaction) => Promise<T>, current?: () => boolean): Promise<T>
   close(): Promise<void>
 }
 
@@ -80,8 +80,8 @@ export async function openStandaloneConversationStorage(
 ): Promise<StandaloneConversationStorage> {
   const keyPrefix = checkedScope(scopeID)
   const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
-  const transaction = <T>(callback: (scoped: StandaloneConversationTransaction) => Promise<T>): Promise<T> =>
-    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix)))
+  const transaction: StandaloneConversationStorage["transaction"] = (callback, current) =>
+    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix)), current)
   const storage: KeyValueStorage = {
     get<T>(key: string): Promise<T | undefined> {
       return transaction(tx => tx.get<T>(key))

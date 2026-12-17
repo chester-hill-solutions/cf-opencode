@@ -103,7 +103,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
       const active = host
       return standaloneEditDecision({
         conversation: readState, receipts, activeToolOwner: call => active.activeToolOwner(call),
-        current: () => !retiring && active === host,
+        current: () => !retiring && active === host && active.isLive(),
       }, input)
     },
     async activeToolOwner(call) {

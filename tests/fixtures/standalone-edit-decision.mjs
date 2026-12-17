@@ -6,6 +6,8 @@ import { workspacePhase } from "../../bench/hybrid/storage/workspace-api.mjs"
 import { createWorkspace, readWorkspaceHead } from "../../runtime/stow/workspace.mjs"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../scripts/standalone-conversation-storage.ts"
 import { standaloneEditDecision } from "../../scripts/standalone-edit-decision.ts"
+import { openStandaloneSessionAdmission } from "../../scripts/standalone-session-admission.ts"
+import { standaloneSessionJobs } from "../../scripts/standalone-session-jobs.ts"
 import { standaloneSessionRoutes } from "../../scripts/standalone-session-routes.ts"
 import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../scripts/standalone-workspace-ledger.ts"
 import { verifySessionOwner } from "../../src/conversation/session-owner.ts"
@@ -22,7 +24,8 @@ Object.assign(process.env, {
 })
 process.env.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(process.env).sort())
 const api = memoryApi()
-const base = await createWorkspace(api, [])
+// Stow stages lowercase IDs, including IDs without RFC version/variant bits.
+const base = await createWorkspace(api, [], "abcdef01-2345-f678-0123-456789abcdef")
 const sessionID = "session", operationID = "reservation", turnID = "turn"
 const turn = { id: turnID, sessionID, reservationID: operationID, digest: "a".repeat(64),
   acceptedAt: 123, state: "running", runtimeGeneration: "original" }
@@ -37,25 +40,44 @@ await conversation.storage.put("state", state)
 const receipts = await openStandaloneWorkspaceLedger(directory)
 const rows = () => receipts.transaction(tx => tx.list())
 const decisions = () => conversation.transaction(tx => tx.list({ prefix: "workspace-discard:v1:" }))
-let current = true, loseReply = false, rollback = false, attempts = 0
+let loseReply = false, rollback = false, attempts = 0
 let afterAuthorization = async () => {}
 let readIntent = row => row
-async function activeToolOwner() {
-  return { operationID, sessionID, turnID }
+const observing = Promise.withResolvers()
+const resume = Promise.withResolvers()
+const pending = async () => false
+const options = {
+  conversationID: "conversation", stateDirectory: root, workspaceDirectory: root,
+  openCode: { async context(id, request) {
+    assert.equal(id, sessionID)
+    if (request?.signal) {
+      observing.resolve()
+      await resume.promise
+    }
+    return [{ type: "user", id: "msg_" + operationID }, { type: "assistant", id: "assistant" }]
+  } },
+  observation: { client() { throw new Error("No execution expected") }, verifyWorkspace: pending },
+  delivery: { async event() {}, async count() {}, waitUntil() {} },
+  recovery: { active: () => false, pumping: () => false, pendingUpgrade: pending,
+    providerRepairPending: pending, workspacePending: pending, upgradePending: pending },
+  settings: { fetch() { throw new Error("No reservation expected") } },
 }
+let active = await openStandaloneSessionAdmission(options)
+await active.startup
+const activeToolOwner = call => active.activeToolOwner(call)
 
 const route = standaloneSessionRoutes({
   conversationID: "conversation", apiToken: "developer", toolPeer: "fixture-peer", activeToolOwner,
   message: async () => { throw new Error("Unexpected admission") },
   editDecision: request => standaloneEditDecision({
-    current: () => current, activeToolOwner,
-    conversation: { transaction: callback => conversation.transaction(tx => callback({
+    current: active.isLive, activeToolOwner,
+    conversation: { transaction: (callback, current) => conversation.transaction(tx => callback({
       ...tx, async put(key, value) {
         await tx.put(key, value)
         attempts++
-        if (rollback) throw new Error("Interrupted before commit")
+        if (rollback) await active.close()
       },
-    })) },
+    }), current) },
     receipts: { async transaction(callback) {
       const value = await receipts.transaction(tx => callback({
         async get(key) {
@@ -110,6 +132,10 @@ try {
   const discard = () => invoke(names.discard, handle, "discard")
   const before = await rows()
   const writes = api.writeCount()
+  const uppercase = "ABCD0001-1234-FFFF-0000-ABCDEF012345"
+  readIntent = row => ({ ...row, result: { ...row.result, headRevision: uppercase } })
+  assert.deepEqual(await inspect(), { ...conflict, headRevision: uppercase })
+  readIntent = row => row
   await assert.rejects(invoke(names.discard, { candidateRevision: winner.revisionID }, "wrong"), /not confirmed/)
   for (const fields of [{ turnID: undefined }, { operationID: "other" }, { result: { status: "unknown" } }]) {
     readIntent = row => ({ ...row, ...fields })
@@ -129,9 +155,33 @@ try {
     await conversation.storage.put("state", state)
     assert.deepEqual(await inspect(), conflict)
   }
-  afterAuthorization = async () => { current = false }
+  // Hold an actual startup observation outside SQLite. After the assistant has
+  // been authorized, invalidate its wake so startup closes the activation while
+  // the separate Conversation handle and the adapter's host reference survive.
+  await active.close()
+  await conversation.storage.put("state", { ...state, phase: "admitting",
+    turns: [{ ...turn, state: "dispatched", startedAt: 124 }] })
+  await standaloneSessionJobs(conversation.storage).observe(0, {
+    sessionID, reservationID: operationID, reservationDate: state.budgetReservation.date,
+  })
+  active = await openStandaloneSessionAdmission(options)
+  await Promise.race([observing.promise, active.startup.then(() => assert.fail("Expected a pending observation"))])
+  const retiring = active
+  assert.equal(retiring.isLive(), true)
+  afterAuthorization = async () => {
+    await conversation.storage.put("sessionJob:turn:observe", { version: 0 })
+    resume.resolve()
+    await assert.rejects(retiring.startup, /Invalid standalone session job/)
+  }
   await assert.rejects(discard(), /not confirmed/)
-  current = true
+  assert.equal(retiring.isLive(), false)
+  assert.equal((await retiring.message({})).status, 503)
+  assert.equal((await decisions()).size, 0)
+  await conversation.storage.delete("sessionJob:turn:observe")
+  await conversation.storage.put("state", state)
+  active = await openStandaloneSessionAdmission(options)
+  assert.notEqual(active, retiring)
+  await active.startup
   afterAuthorization = async () => {}
   // A stable but different generation also cannot inherit the original edit.
   await conversation.storage.put("conversationJobEpoch", 2)
@@ -141,6 +191,9 @@ try {
   rollback = true
   await assert.rejects(discard(), /not confirmed/)
   rollback = false
+  assert.equal(active.isLive(), false)
+  active = await openStandaloneSessionAdmission(options)
+  await active.startup
   assert.equal(attempts, 1)
   assert.equal((await decisions()).size, 0)
   assert.deepEqual(await inspect(), conflict)
@@ -168,6 +221,7 @@ try {
   assert.deepEqual(await readWorkspaceHead(api), { revisionID: winner.revisionID })
   assert.equal(api.writeCount(), writes)
 } finally {
+  await active.close()
   await close()
   await receipts.close()
   await conversation.close()

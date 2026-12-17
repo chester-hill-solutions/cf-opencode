@@ -25,7 +25,7 @@ test("only the private peer may request a decision and it cannot supply ownershi
     async activeToolOwner() { return undefined },
     async editDecision(input) { calls.push(input); return {} },
   })
-  const input = { action: "discard", candidateRevision: crypto.randomUUID(),
+  const input = { action: "discard", candidateRevision: "ABCDEF01-2345-F678-0123-456789ABCDEF",
     call: { sessionID: "session", messageID: "message", callID: "call" } }
   const post = (token: string, body: unknown) => route(new Request("http://localhost/private/session/edit-decision", {
     method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify(body),

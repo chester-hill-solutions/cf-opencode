@@ -1,6 +1,6 @@
 import { bearerAuthorized } from "../src/control-auth"
 import { readBoundedResponseBytes } from "../src/http-json"
-import { CHECK_UUID } from "../src/workspace-check-dispatch"
+import { WRITER_UUID } from "../runtime/stow/workspace.mjs"
 import type { EditDecisionRequest } from "./standalone-edit-decision"
 
 export interface StandaloneToolCall {
@@ -88,7 +88,8 @@ function parseDecision(request: Record<string, unknown>, call: StandaloneToolCal
   const keys = Object.keys(request).sort().join(",")
   if (action === "pin" && keys === "action,call") return { action, call }
   if ((action === "inspect" || action === "discard") && keys === "action,call,candidateRevision" &&
-    typeof candidateRevision === "string" && CHECK_UUID.test(candidateRevision)) return { action, call, candidateRevision }
+    typeof candidateRevision === "string" && WRITER_UUID.test(candidateRevision)) return { action, call, candidateRevision }
+  return undefined
 }
 
 async function editDecision(host: SessionRoutes, body: unknown) {
