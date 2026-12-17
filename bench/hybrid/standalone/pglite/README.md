@@ -490,8 +490,8 @@ before commit, exactly pair 1 after acknowledgement and during the next
 transaction, in both startup modes. A later combined comparison, ledger,
 conversation and register run had 22 passes, one Linux skip and a PGlite
 KV failure (errno 51, ENOSPC; 169 MiB free after cleanup). Stopped there.
-This incidental error is not a controlled capacity experiment. Rerun with
-adequate headroom before integration.
+This incidental error is not a controlled capacity experiment. After restoring disk headroom the storage owner reran the combined checks:
+23 passed, Linux race skipped. The unmodified owner race still needs Linux CI.
 
 These are fixed synthetic transitions under a cooperative process lock.
 They do not qualify arbitrary path replacement, agent isolation, legacy
