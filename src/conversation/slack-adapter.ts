@@ -30,7 +30,7 @@ import { checkSlackImageModel, downloadSlackImage, formatSlackImageModelSuggesti
 import { parseSlackCommand } from "../slack-command-format"
 import { handleSlackCommand } from "../slack-commands"
 import { isBusyPhase } from "./admissions"
-import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
+import { personalMemoryUser, renderMemoryContext, scopedMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
@@ -110,6 +110,7 @@ export class ConversationSlackAdapter {
     const eventID = input.eventID ?? `slack:${target.channel}:${input.event.ts}`
     const workspaceServices = this.workspaceServices(target, input, eventID)
     const memory = this.options.memory
+    const personalUser = personalMemoryUser(input.event, target.channel)
     await handleSlackCommand(text, {
       getState: async () => {
         const state = await this.options.store.get()
@@ -138,7 +139,8 @@ export class ConversationSlackAdapter {
       setupUrl: input.appUrl ? `${new URL(input.appUrl).origin}/onboarding/` : "the web app's /onboarding/ page",
       ...(workspaceServices ? { workspace: workspaceServices } : {}),
       ...(memory ? { memory: {
-        context: () => memory.context(input.event.user),
+        personal: Boolean(personalUser),
+        context: () => scopedMemoryContext(memory, personalUser),
         remember: (scope, text) => memory.remember(scope, text, input.event.user),
         forget: (scope, index) => memory.forget(scope, index, input.event.user),
       } } : {}),
@@ -262,7 +264,7 @@ export class ConversationSlackAdapter {
     let imageAttachment: SlackImageAttachment | undefined
     let accepted = false
     try {
-      prompt = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: event.user })
+      prompt = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: personalMemoryUser(event, target.channel) })
     } catch (error) {
       logEvent("admission.failed", { transport: "slack", stage: "context" })
       if (hasImage) {
@@ -636,7 +638,7 @@ export class ConversationSlackAdapter {
   private memoryContext(user: string | undefined): Promise<MemoryContext | undefined> {
     const memory = this.options.memory
     if (!memory) return Promise.resolve(undefined)
-    return memory.context(user).catch(() => undefined)
+    return scopedMemoryContext(memory, user).catch(() => undefined)
   }
 
   /** Where this conversation works; sent with every prompt, not gated by the check channel. */

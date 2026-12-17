@@ -188,7 +188,43 @@ describe("ConversationSlackAdapter delivery controls", () => {
     expect(f.replies.at(-1)).toContain("not automatically stopped")
   })
 
-  test("puts soul, then team, then user memory ahead of the message as quoted data", async () => {
+  test.each(["channel", "group", "mpim", undefined, "im"])("restricts memory commands to team scope outside a confirmed DM (%s)", async channel_type => {
+    const entry = { id: "u1", text: "personal-marker", at: 1 }
+    const context = vi.fn(async () => ({ team: [{ ...entry, text: "team-marker" }], user: [entry] }))
+    const remember = vi.fn(async () => ({ ok: true, entry }))
+    const forget = vi.fn(async () => ({ ok: true, entry }))
+    const f = fixture({ memory: { context, remember, forget } })
+    for (const text of ["!memory", "!remember personal-marker", "!forget 1"]) {
+      const input = event(text, text)
+      await f.adapter.onEvent({ ...input, event: { ...input.event, user: "U1", channel_type } })
+    }
+    expect(f.replies).toHaveLength(3)
+    expect(f.replies[0]).toContain("team-marker")
+    expect(f.replies.join(" ")).not.toContain("personal-marker")
+    expect(context).toHaveBeenCalledWith(undefined)
+    expect(remember).not.toHaveBeenCalled()
+    expect(forget).not.toHaveBeenCalled()
+  })
+
+  test("binds personal commands to the sender and matching DM destination", async () => {
+    const entry = { id: "u1", text: "personal-marker", at: 1 }
+    const context = vi.fn(async () => ({ team: [], user: [entry] }))
+    const remember = vi.fn(async () => ({ ok: true, entry }))
+    const forget = vi.fn(async () => ({ ok: true, entry }))
+    const f = fixture({ memory: { context, remember, forget } })
+    const input = { event: { type: "message", channel: "D1", channel_type: "im", user: "U1", ts: "1.0" } }
+    await f.adapter.handleControl("!memory", input, { channel: "C1" })
+    expect(f.replies[0]).not.toContain(entry.text)
+    for (const text of ["!remember personal-marker", "!memory", "!forget 1"]) {
+      await f.adapter.handleControl(text, input, { channel: "D1" })
+    }
+    expect(context).toHaveBeenLastCalledWith("U1")
+    expect(remember).toHaveBeenCalledWith("user", entry.text, "U1")
+    expect(forget).toHaveBeenCalledWith("user", 1, "U1")
+    expect(f.replies.slice(1).filter(text => text.includes(entry.text))).toHaveLength(3)
+  })
+
+  test("puts soul, then team, then user memory ahead of the DM as quoted data", async () => {
     const f = fixture({ memory: {
       context: async () => ({
         team: [{ id: "t1", text: "we use bun and stow", at: 1 }],
@@ -197,7 +233,8 @@ describe("ConversationSlackAdapter delivery controls", () => {
       remember: async () => ({ ok: false as const, error: "unused" }),
       forget: async () => ({ ok: false as const, error: "unused" }),
     } })
-    await f.adapter.onEvent(event("hello"))
+    const input = event("hello")
+    await f.adapter.onEvent({ ...input, event: { ...input.event, type: "message", channel_type: "im", channel: "D1", user: "U1" } })
     const prompt = String((f.calls.find(([name]) => name === "prompt")?.[1] as { text?: string } | undefined)?.text ?? "")
 
     const soul = prompt.indexOf("<soul>")
@@ -415,7 +452,8 @@ function historyFixture(respond: (attempt: number) => Response | Promise<Respons
     requests.push({ url, method: init.method, body: JSON.parse(String(init.body)), signal: init.signal })
     return respond(requests.length)
   })
-  const context = vi.fn(async () => ({ team: [{ id: "team", text: "Team memory", at: 1 }], user: [] }))
+  const context = vi.fn(async () => ({ team: [{ id: "team", text: "Team memory", at: 1 }],
+    user: [{ id: "user", text: "personal-marker", at: 2 }] }))
   const f = fixture({
     env: () => ({
       SLACK_BOT_TOKEN: "synthetic-token", SLACK_BOT_USER_ID: "UBOT",
@@ -446,6 +484,7 @@ function historyFixture(respond: (attempt: number) => Response | Promise<Respons
     expect(prompt).toContain(`<message>\n${currentMessage}\n</message>`)
     expect(prompt).toContain(`status="${result}"`)
     expect(prompt).toContain("Team memory")
+    expect(prompt).not.toContain("personal-marker")
     expect(prompt).toContain("Never ask for them in a Slack message or DM or accept them from conversation history")
     expect(prompt).not.toMatch(/synthetic-token|private failure|slack_history|fetch_slack|can (?:fetch|retrieve) more/i)
     if (result !== "available") expect(prompt).toContain("ask one specific, non-secret clarification")
@@ -474,7 +513,7 @@ describe("Slack history before admission", () => {
     ])), 125)))
     const response = f.start()
     await vi.advanceTimersByTimeAsync(0)
-    expect(f.context).toHaveBeenCalledWith("UAUTHOR")
+    expect(f.context).toHaveBeenCalledWith(undefined)
     expect(f.requests).toMatchObject([{ url: "https://slack.com/api/conversations.history", method: "POST",
       body: { channel: "C1", latest: currentTs, inclusive: false, limit: 20 } }])
     expect(f.calls).toEqual([["claimEvent", "event-1", undefined]])

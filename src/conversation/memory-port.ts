@@ -1,5 +1,6 @@
 import { renderMemory, type MemoryEntry, type MemoryScope } from "../memory"
 import { SOUL } from "../soul"
+import type { SlackEventRequest } from "./requests"
 
 /**
  * The harness side of memory: one stored copy in the Settings DO, read by every
@@ -20,6 +21,17 @@ export interface MemoryServices {
   context(user?: string): Promise<MemoryContext>
   remember(scope: MemoryScope, text: string, user?: string): Promise<MemoryWrite>
   forget(scope: MemoryScope, index: number, user?: string): Promise<MemoryWrite>
+}
+
+/** An author in a channel is not a private audience. Check the reply destination too. */
+export function personalMemoryUser(event: SlackEventRequest["event"], destination: string): string | undefined {
+  return event.channel_type === "im" && event.type === "message" && event.channel === destination &&
+    destination.startsWith("D") && event.user ? event.user : undefined
+}
+
+export async function scopedMemoryContext(memory: MemoryServices, user: string | undefined): Promise<MemoryContext> {
+  const context = await memory.context(user)
+  return user ? context : { team: context.team, user: [] }
 }
 
 interface Stub {
