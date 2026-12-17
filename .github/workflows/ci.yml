@@ -50,6 +50,8 @@ jobs:
         run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
+          bun --version
+          bun --no-env-file --no-install test bench/hybrid/standalone/pglite/commit-pair.test.ts
           bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts
           python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
       - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
