@@ -1,5 +1,6 @@
 // Synthetic owner and independent Stow process only. Private local fixture data.
-import { acquire, bind } from "./workspace-lifetime.ts"
+import { Database } from "bun:sqlite"
+import { acquire, bind, ownerKey } from "./workspace-lifetime.ts"
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { writeSync } from "node:fs"
@@ -36,15 +37,61 @@ function managed({ endpoint, region, accessKeyId, secretAccessKey }) {
   return stowWorkspaceObjectAPI({ endpoint, region, bucket: "repo", access_key_id: accessKeyId, secret_access_key: secretAccessKey })
 }
 
+// As in #457, let the transaction callback finish normally. A shared
+// DELETE-journal reader or deferred foreign key fails the actual COMMIT.
+async function rejectTerminalCommit(root, store, generation, pending, lookup, checkConnected) {
+  let reader, staged
+  const fault = {
+    transaction(run) {
+      return store.transaction(async (tx, rejectCommit) => {
+        const result = await run(tx)
+        const owner = await tx.get(ownerKey)
+        if (owner.state !== "released") return result
+        assert.deepEqual(owner, { generation, state: "released" })
+        const rows = await tx.list({ prefix: "workspace-tool:v1:" })
+        assert.equal(rows.size, 1)
+        const receipt = { status: "committed", revisionID: pending.candidateID, parentRevision: pending.expectedRevision }
+        assert.deepEqual([...rows.values()][0], { ...pending, result: receipt })
+        if (pglite) await rejectCommit()
+        else {
+          reader = new Database(join(root, "workspace-tools.sqlite"), { readonly: true })
+          reader.exec("BEGIN; SELECT * FROM kv")
+        }
+        checkConnected()
+        staged = receipt
+        return result
+      })
+    },
+  }
+  const code = pglite ? "23503" : "SQLITE_BUSY"
+  try {
+    await assert.rejects(lookup(fault), { code })
+    assert.ok(staged)
+    checkConnected()
+  } finally {
+    reader?.close()
+  }
+  return { code, staged, disconnectsBeforeRetry: 0 }
+}
+
 async function runOwner({ root, ready, point, expectedRevision, previous }, reopen) {
-  const store = await openStore(root)
+  let store = await openStore(root)
   const { generation, state } = await acquire(store, previous)
   let connection
   function disconnect() {
     connection?.disconnect()
     connection = undefined
   }
-  const handle = bind(store, generation, disconnect)
+  let disconnects = 0
+  function release() {
+    disconnects++
+    disconnect()
+  }
+  // Keep the same plugin through Stow restart and COMMIT rejection.
+  // Route its old token to the reopened store to exercise the fence.
+  let target = store
+  const controller = { transaction: run => target.transaction(run) }
+  let handle = bind(controller, generation, release)
   assert.equal(state, point === "repeat" ? "released" : point === "unknown-lost" ? "draining" : "active")
   function connect({ endpoint, accessKeyId, secretAccessKey, region }) {
     assert.equal(new URL(endpoint).hostname, "127.0.0.1")
@@ -90,9 +137,10 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     },
   }
   try {
-    const tools = await registeredTools(createWorkspaceToolsPlugin({
-      workspace, ledger: handle.ledger, operationID: async () => operationID, readPaths: [path], writePaths: [path],
+    const toolsFor = binding => registeredTools(createWorkspaceToolsPlugin({
+      workspace, ledger: binding.ledger, operationID: async () => operationID, readPaths: [path], writePaths: [path],
     }))
+    let tools = await toolsFor(handle)
     const edit = tools.get(workspaceToolNames.edit)
     const input = { expectedRevision, edits: [{ path, text: content }] }
     const result = JSON.parse((await edit.execute(input, context)).content)
@@ -100,6 +148,7 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     await assert.rejects(edit.execute({ ...input, edits: [{ path: "other", text: content }] }, context), /outside the workspace grant/)
     if (!reopen) {
       assert.equal(connection, undefined)
+      assert.equal(disconnects, 0)
       return { result, calls, writes: api?.writeCount() ?? 0 }
     }
     assert.equal(result.status, "unknown")
@@ -117,14 +166,55 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     await assert.rejects(handle.effect(async () => assert.fail("late write")), /workspace closing/)
     api = connect(await reopen(result, store))
     assert.equal(await handle.status(), "draining")
-    const lookup = tools.get(workspaceToolNames.editResult)
-    const receipt = await lookup.execute({ candidateRevision: result.candidateRevision }, { ...context, id: "inspect" })
-    assert.deepEqual(calls, ["workspace-inspect", "workspace-inspect"])
+    const inspect = () => {
+      const lookup = tools.get(workspaceToolNames.editResult)
+      return lookup.execute({ candidateRevision: result.candidateRevision }, { ...context, id: "inspect" })
+    }
+    let rollback
+    if (point === "unknown-lost") {
+      const pending = await intent(store)
+      assert.equal(pending.result, undefined)
+      const connected = connection
+      rollback = await rejectTerminalCommit(root, store, generation, pending,
+        fault => {
+          target = fault
+          return inspect()
+        }, () => {
+          assert.equal(disconnects, 0)
+          assert.equal(connection, connected)
+          assert.equal(api.writeCount(), 0)
+        })
+      target = store
+      assert.equal(await handle.status(), "draining")
+      assert.deepEqual(await intent(store), pending)
+      await store.close()
+      store = await openStore(root)
+      target = store
+      assert.equal(await handle.status(), "draining")
+      assert.deepEqual(await intent(store), pending)
+      const next = await acquire(store, generation)
+      assert.equal(next.state, "draining")
+      await assert.rejects(handle.dispose(), /stale generation/)
+      await assert.rejects(handle.effect(async () => assert.fail("stale PUT")), /stale generation/)
+      await assert.rejects(inspect(), /stale generation/)
+      handle = bind(controller, next.generation, release)
+      tools = await toolsFor(handle)
+      rollback.reopenedState = next.state
+      rollback.staleLookupRejected = true
+      assert.equal(disconnects, 0)
+    }
+    const receipt = await inspect()
+    assert.deepEqual(calls, Array(rollback ? 3 : 2).fill("workspace-inspect"))
     assert.equal(api.writeCount(), 0)
     assert.equal(await handle.status(), "released")
     assert.equal(connection, undefined)
+    assert.equal(disconnects, 1)
+    assert.equal(await handle.dispose(), "released")
+    assert.equal(disconnects, 1)
     await assert.rejects(handle.effect(async () => assert.fail("released write")), /workspace closing/)
-    return JSON.parse(receipt.content)
+    const outcome = JSON.parse(receipt.content)
+    if (rollback) assert.deepEqual(outcome, rollback.staged)
+    return { outcome, rollback, disconnects }
   } finally {
     await store.close()
     disconnect()
@@ -224,7 +314,7 @@ async function editCase(point) {
     await checkBytes(initial.api, candidate, content, expected)
     // New owner, same live service. A staged candidate has no terminal status.
     let service, later
-    const recovered = await runOwner({
+    const { outcome: recovered, rollback, disconnects } = await runOwner({
       root, ready: initial.ready, expectedRevision: expected, previous, point: staged ? "inspect" : point === "lost-reply" ? "unknown-lost" : "unknown",
     }, async (unknown, store) => {
       assert.equal(unknown.candidateRevision, candidate)
@@ -244,13 +334,14 @@ async function editCase(point) {
     const saved = await openStore(root)
     assert.deepEqual((await intent(saved)).result, result)
     await saved.close()
-    assert.deepEqual(owner(root, service.ready, expected, "repeat", previous + 1), result)
+    const recoveredGeneration = previous + (rollback ? 2 : 1)
+    assert.deepEqual(owner(root, service.ready, expected, "repeat", recoveredGeneration), result)
     await checkBytes(api, expected, "base\n", null)
     await checkBytes(api, candidate, content, expected)
     await checkBytes(api, later.revisionID, "later\n", priorHead)
     assert.equal((await api("workspace-head")).revisionID, later.revisionID)
     return { point, operationID, expected, candidate, later: later.revisionID, outcome: recovered,
-      generationAtCrash: previous, recoveredGeneration: previous + 1, disposal: "draining → released",
+      generationAtCrash: previous, recoveredGeneration, rollback, disconnects, disposal: "draining → released",
       ownerSignal: "SIGKILL", pendingRetained: true, bytesModesAndParentsVerified: true,
       lookupAfterServiceRestart: true, recoveryWrites: 0, replayStorageCalls: 0 }
   })

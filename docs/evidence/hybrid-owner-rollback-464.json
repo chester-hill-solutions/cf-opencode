@@ -1,0 +1,121 @@
+[
+  {
+    "controllerSHA256": "7874ab8bf3860e8dcd0e831dcc01a51dc0e82a8fc16b2827e37934fe77d7f991",
+    "scope": "synthetic SQLite tool owner and loopback filesystem Stow only",
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "version": "0.4.4",
+    "binarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+    "lockSHA256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+    "fixtureSHA256": "1dc9ef403efff910e80a5d9ce58efa17f668649fad0e128ec3e2120d2c772405",
+    "staleHeadDispatchRejected": true,
+    "disposalBeforeLostReply": true,
+    "lostReply": {
+      "result": {
+        "point": "lost-reply",
+        "operationID": "owner-recovery-464",
+        "expected": "5527c565-bf5f-44a0-847a-3b15a716ec31",
+        "candidate": "c1e3e87b-7faa-4916-9f1e-3ed1aa6fdd0a",
+        "later": "1e99fdc8-2a93-4067-b916-9cf4bf055222",
+        "outcome": {
+          "status": "committed",
+          "revisionID": "c1e3e87b-7faa-4916-9f1e-3ed1aa6fdd0a",
+          "parentRevision": "5527c565-bf5f-44a0-847a-3b15a716ec31"
+        },
+        "generationAtCrash": 1,
+        "recoveredGeneration": 3,
+        "rollback": {
+          "code": "SQLITE_BUSY",
+          "staged": {
+            "status": "committed",
+            "revisionID": "c1e3e87b-7faa-4916-9f1e-3ed1aa6fdd0a",
+            "parentRevision": "5527c565-bf5f-44a0-847a-3b15a716ec31"
+          },
+          "disconnectsBeforeRetry": 0,
+          "reopenedState": "draining",
+          "staleLookupRejected": true
+        },
+        "disconnects": 1,
+        "disposal": "draining → released",
+        "ownerSignal": "SIGKILL",
+        "pendingRetained": true,
+        "bytesModesAndParentsVerified": true,
+        "lookupAfterServiceRestart": true,
+        "recoveryWrites": 0,
+        "replayStorageCalls": 0
+      },
+      "stops": [
+        {
+          "generation": 1,
+          "signal": "SIGKILL",
+          "reason": "pending intent"
+        },
+        {
+          "generation": 2,
+          "signal": "SIGKILL",
+          "reason": "complete"
+        }
+      ]
+    }
+  },
+  {
+    "controllerSHA256": "7874ab8bf3860e8dcd0e831dcc01a51dc0e82a8fc16b2827e37934fe77d7f991",
+    "scope": "synthetic PGlite tool owner and loopback filesystem Stow only",
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "version": "0.4.4",
+    "binarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+    "lockSHA256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+    "fixtureSHA256": "1dc9ef403efff910e80a5d9ce58efa17f668649fad0e128ec3e2120d2c772405",
+    "controllerLockSHA256": "ba77d622519243579ed0d4e5afe022bfcd35b06035cf1bf2ac5a20fd445ea4fc",
+    "staleHeadDispatchRejected": true,
+    "disposalBeforeLostReply": true,
+    "lostReply": {
+      "result": {
+        "point": "lost-reply",
+        "operationID": "owner-recovery-464",
+        "expected": "263834f9-e594-4024-aa80-53c1369c3f19",
+        "candidate": "3191d5c1-5474-4316-95a7-2dd2cff6d966",
+        "later": "311d1e3c-b45f-4c3f-89b7-a3c46dafec33",
+        "outcome": {
+          "status": "committed",
+          "revisionID": "3191d5c1-5474-4316-95a7-2dd2cff6d966",
+          "parentRevision": "263834f9-e594-4024-aa80-53c1369c3f19"
+        },
+        "generationAtCrash": 1,
+        "recoveredGeneration": 3,
+        "rollback": {
+          "code": "23503",
+          "staged": {
+            "status": "committed",
+            "revisionID": "3191d5c1-5474-4316-95a7-2dd2cff6d966",
+            "parentRevision": "263834f9-e594-4024-aa80-53c1369c3f19"
+          },
+          "disconnectsBeforeRetry": 0,
+          "reopenedState": "draining",
+          "staleLookupRejected": true
+        },
+        "disconnects": 1,
+        "disposal": "draining → released",
+        "ownerSignal": "SIGKILL",
+        "pendingRetained": true,
+        "bytesModesAndParentsVerified": true,
+        "lookupAfterServiceRestart": true,
+        "recoveryWrites": 0,
+        "replayStorageCalls": 0
+      },
+      "stops": [
+        {
+          "generation": 1,
+          "signal": "SIGKILL",
+          "reason": "pending intent"
+        },
+        {
+          "generation": 2,
+          "signal": "SIGKILL",
+          "reason": "complete"
+        }
+      ]
+    }
+  }
+]

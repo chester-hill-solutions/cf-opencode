@@ -1,4 +1,4 @@
-import type { PGlite } from "@electric-sql/pglite"
+import type { PGlite, Transaction } from "@electric-sql/pglite"
 import { deepStrictEqual } from "node:assert"
 import type { pair } from "./snapshot/store"
 
@@ -31,13 +31,17 @@ export async function initializePair(db: PGlite) {
   await db.query("INSERT INTO owners VALUES ($1,1), ($2,9)", [scope, other])
 }
 
+export function deferForeignKeyFailure(tx: Transaction) {
+  return tx.exec("INSERT INTO fault VALUES ('absent')")
+}
+
 export function attemptPair(db: PGlite, { expected, value, rejectCommit, beforeCommit }: Transition) {
   return db.transaction(async tx => {
     const owner = await tx.query<{ generation: number }>("SELECT generation FROM owners WHERE scope=$1 FOR UPDATE", [scope])
     checkOwner(owner.rows[0].generation, expected)
     await tx.query("INSERT INTO states VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET state=excluded.state", [scope, JSON.stringify(stateOf(value))])
     await tx.query("INSERT INTO wakes VALUES ($1,$2) ON CONFLICT(scope) DO UPDATE SET wake=excluded.wake", [scope, value.wake])
-    if (rejectCommit) await tx.exec("INSERT INTO fault VALUES ('absent')")
+    if (rejectCommit) await deferForeignKeyFailure(tx)
     const { rows } = await tx.query<{ state: State; wake: string }>(
       "SELECT state, wake FROM states JOIN wakes USING(scope) WHERE scope=$1", [scope])
     deepStrictEqual(rows, [{ state: stateOf(value), wake: value.wake }])

@@ -3,14 +3,14 @@ import type { StandaloneLedgerTransaction as Tx } from "../../../scripts/standal
 
 type Store = { transaction<T>(run: (tx: Tx) => Promise<T>): Promise<T> }
 type Owner = { generation: number; state: "active" | "draining" | "released" }
-const key = "fixture:workspace-owner"
+export const ownerKey = "fixture:workspace-owner"
 
 export function acquire(store: Store, previous: number) {
   return store.transaction(async tx => {
-    const current = await tx.get<Owner>(key)
+    const current = await tx.get<Owner>(ownerKey)
     if ((current?.generation ?? 0) !== previous) throw new Error("stale generation")
     const owner: Owner = { generation: previous + 1, state: current?.state ?? "active" }
-    await tx.put(key, owner)
+    await tx.put(ownerKey, owner)
     return owner
   })
 }
@@ -18,7 +18,7 @@ export function acquire(store: Store, previous: number) {
 export function bind(store: Store, generation: number, disconnect: () => void) {
   function guarded<T>(run: (tx: Tx, owner: Owner) => Promise<T>) {
     return store.transaction(async tx => {
-      const owner = await tx.get<Owner>(key)
+      const owner = await tx.get<Owner>(ownerKey)
       if (!owner || owner.generation !== generation) throw new Error("stale generation")
       return run(tx, owner)
     })
@@ -31,16 +31,17 @@ export function bind(store: Store, generation: number, disconnect: () => void) {
     const pending = [...edits.values()].some(({ result }) =>
       result?.status !== "committed" && result?.status !== "conflict")
     const state = pending ? "draining" : "released"
-    await tx.put(key, { ...owner, state })
+    await tx.put(ownerKey, { ...owner, state })
     return state
   }
 
   return {
     status: () => guarded(async (_, owner) => owner.state),
     async dispose() {
-      const state = await guarded(drain)
-      if (state === "released") disconnect()
-      return state
+      const transition = await guarded(async (tx, owner) =>
+        owner.state === "released" ? undefined : drain(tx, owner))
+      if (transition === "released") disconnect()
+      return transition ?? "released"
     },
     ledger: {
       async transaction<T>(callback: (tx: Pick<Tx, "get" | "put">) => Promise<T>) {
