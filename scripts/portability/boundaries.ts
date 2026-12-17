@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import ts from "typescript"
 import { sourceEdges } from "./edges"
@@ -140,6 +140,56 @@ export function declarationSurface(root: string) {
   return scan(root, "portable", entries.admission)
 }
 
+// Emit only files reached through the public declarations. Emitting the entire
+// implementation graph would also publish private Worker adapters.
+function emitAdmission(root: string, outDir: string) {
+  const entry = entries.admission[0]
+  const program = ts.createProgram([resolve(root, entry)], {
+    ...options, rootDir: root, outDir, declaration: true, emitDeclarationOnly: true,
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, strict: true,
+    types: ["node", "@cloudflare/workers-types"], lib: ["lib.es2022.d.ts"],
+  })
+  const pending = new Set([entry])
+  for (const file of pending) {
+    const source = program.getSourceFile(resolve(root, file))
+    if (!source || source.isDeclarationFile) throw new Error("Missing admission source: " + file)
+    const result = program.emit(source)
+    if (result.emitSkipped || result.diagnostics.length) throw new Error("Admission declaration emit failed: " + file)
+    const emitted = resolve(outDir, file.replace(/\.ts$/, ".d.ts"))
+    for (const { specifier } of sourceEdges(emitted)) {
+      if (!specifier.startsWith(".")) continue
+      const target = resolveEdge(root, file, specifier)
+      if (inside(target)) pending.add(target)
+    }
+  }
+  return entry.replace(/\.ts$/, ".d.ts")
+}
+
+export function admissionDeclarations(root: string) {
+  const base = checkoutRoot(root)
+  const outDir = mkdtempSync(resolve(base, ".admission-types-"))
+  try {
+    const entry = emitAdmission(base, outDir)
+    const report = scan(outDir, "portable", [entry])
+    // A fresh consumer program: standard libraries and explicit imports only.
+    const consumer = ts.createProgram([resolve(outDir, entry)], {
+      moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022, strict: true, types: [], noEmit: true, skipLibCheck: false,
+    })
+    for (const file of consumer.getSourceFiles()) {
+      if (file.fileName.includes("/@cloudflare/workers-types/")) report.errors.push("Worker types loaded by admission consumer")
+    }
+    for (const diagnostic of ts.getPreEmitDiagnostics(consumer)) {
+      const file = diagnostic.file ? relative(outDir, diagnostic.file.fileName) : "consumer"
+      report.errors.push("admission " + file + " TS" + diagnostic.code + ": " +
+        ts.flattenDiagnosticMessageText(diagnostic.messageText, " ").replaceAll(base, "."))
+    }
+    return report
+  } finally {
+    rmSync(outDir, { recursive: true, force: true })
+  }
+}
+
 if (import.meta.main) {
   for (const profile of Object.keys(entries) as Profile[]) {
     const { errors, count } = scan(process.cwd(), profile)
@@ -152,7 +202,11 @@ if (import.meta.main) {
   if (runtime.errors.length) process.exitCode = 1
   console.log("admission runtime: " + runtime.count + " files, " + runtime.errors.length + " violations")
   const surface = declarationSurface(process.cwd())
-  console.log("admission including declarations (unqualified, #462): " + surface.count +
+  console.log("admission implementation including private types (diagnostic): " + surface.count +
     " files, " + surface.errors.length + " portable violations" +
     (surface.errors.some(error => error.includes(" src/env.ts:")) ? ", including src/env.ts" : ""))
+  const declarations = admissionDeclarations(process.cwd())
+  console.log("admission public declarations: " + declarations.count + " files, " + declarations.errors.length + " violations")
+  for (const error of declarations.errors) console.error(error)
+  if (declarations.errors.length) process.exitCode = 1
 }

@@ -60,10 +60,12 @@ write/reopen test enforces socket denial. Neither assigns storage authority
 - **Adapter only:** keep Worker lifecycle, telemetry and D1 behind Worker
   entry points. The mixed `scripts/standalone-session-admission.ts` scan
   permits only the listed erased source/target pairs and ambient names.
-  Runtime edges must pass independently. The unrestricted source walk
-  includes type imports and generated declarations and still reaches
-  `src/env.ts`. Its findings are diagnostic; public types remain unqualified
-  until [#462](https://github.com/chester-hill-solutions/cf-opencode/issues/462).
+  Runtime edges must pass independently. The unrestricted implementation
+  walk still reaches `src/env.ts` through private types and is diagnostic.
+  [#462](https://github.com/chester-hill-solutions/cf-opencode/issues/462)
+  checks the emitted public declaration graph with **no exceptions**, then
+  compiles it as a fresh strict consumer with no automatic ambient packages
+  and library checking enabled. Either failure blocks the boundary check.
 - **No package change:** co-resolve Drizzle, PGlite and pgvector in the
   trusted fixture. Keep the existing executor, Stow and vendored contracts.
 - **Reusable upstream changes:** none proposed. Require a failing minimal

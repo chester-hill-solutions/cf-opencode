@@ -6,9 +6,9 @@ import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from
 import { OperatorNativeCheckGrantDenied, type OperatorNativeCheckGrants } from "./native-check-grants"
 import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
 import { nativeWriterUsageSample } from "./native-writer-settlement"
-import type { NativeToolCall } from "./turn-native-check"
+import type { NativeToolCall } from "./native-check-tools"
 import { workspaceCheckRequestID } from "./workspace-check-dispatcher"
-import type { EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "./workspace-checks"
+import type { EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "./workspace-check-source"
 
 export interface NativeWriterJob {
   requestID: string

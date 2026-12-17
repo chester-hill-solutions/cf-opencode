@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { ConversationAdmissions, type ConversationAdmissionsOptions } from "../src/conversation/admissions"
-import { ConversationBudgetReservations, type BudgetSettingsPort } from "../src/conversation/budget-reservations"
+import { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
 import type { ConversationDeliveryControls, DeliveryControlResult } from "../src/conversation/delivery-controls"
 import { ConversationMessagePipeline } from "../src/conversation/message-pipeline"
 import { type MessageRequest } from "../src/conversation/requests"
@@ -25,9 +25,11 @@ import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
 import type { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
 import { NativeExecutionUsage, type NativeExecutionUsageStorage } from "../src/conversation/native-execution-usage"
 import type { StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
-import type { EmbeddedWorkspaceCheckSource } from "../src/conversation/workspace-checks"
+import type { SettingsHandle } from "../src/vault"
+import type { AdmissionRecovery } from "../src/recovery"
+import type { EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "../src/conversation/workspace-check-source"
 import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
-import { matchesWorkspaceCheckTurnOwner, type WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
+import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { parseNativeCheckGrant } from "../src/conversation/requests"
 import { CHECK_UUID } from "../src/workspace-check-dispatch"
 
@@ -51,19 +53,18 @@ export interface StandaloneSessionAdmissionOptions {
   conversationID: string
   workspaceDirectory: string
   openCode: StandaloneOpenCodeAdmissionPort
-  settings: BudgetSettingsPort
+  settings: SettingsHandle
   /** Real SDK access and workspace verification are optional; without them observe() is unsupported. */
   observation?: {
     client(): ReturnType<typeof makeClient>
     verifyWorkspace(state: ConversationState): Promise<boolean>
   }
   beforeDispatch(): Promise<void>
-  recovery: Pick<ConversationAdmissionsOptions["recovery"],
-    "active" | "pumping" | "pendingUpgrade" | "pendingMaintenance"> & {
-      providerRepairPending(): Promise<boolean>
-      workspacePending(): Promise<boolean>
-      upgradePending(): Promise<boolean>
-    }
+  recovery: AdmissionRecovery & {
+    providerRepairPending(): Promise<boolean>
+    workspacePending(): Promise<boolean>
+    upgradePending(): Promise<boolean>
+  }
   delivery: {
     event(event: ConversationEvent): Promise<void>
     count(name: string): Promise<void>

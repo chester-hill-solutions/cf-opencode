@@ -5,8 +5,7 @@ import type { WorkspaceCheckIntent } from "../workspace-check"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection } from "../workspace-repository"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 import { parseNativeCheckGrant, NATIVE_CHECK_WRITE_SCOPE, type NativeCheckGrantRequest } from "./requests"
-import type { WorkspaceCheckTurnOwner, EmbeddedWorkspaceCheckSource } from "./workspace-checks"
-import type { ConversationWorkspaceChecks } from "./workspace-checks"
+import type { WorkspaceCheckTurnOwner, EmbeddedWorkspaceCheckSource } from "./workspace-check-source"
 
 export const OPERATOR_NATIVE_CHECK_SCOPE = "workspace-test-v1" as const
 export const OPERATOR_NATIVE_WRITE_SCOPE = NATIVE_CHECK_WRITE_SCOPE
@@ -39,7 +38,7 @@ export interface OperatorNativeCheckGrantsOptions {
   conversationID: string
   storage: ConversationTransactionStorage
   store: ConversationStore
-  checks: Pick<ConversationWorkspaceChecks, "assertTurnOwner">
+  checks: { assertTurnOwner(owner: WorkspaceCheckTurnOwner, expectedBinding?: WorkspaceCheckIntent["binding"]): Promise<void> }
   source: EmbeddedWorkspaceCheckSource
   writeAvailable?: boolean
   now?: () => number

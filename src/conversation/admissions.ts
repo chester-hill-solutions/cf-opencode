@@ -11,6 +11,7 @@ import { TurnModelUnavailable } from "../turn-model"
 import { emitConversationTelemetry, type ConversationTelemetrySink } from "./telemetry"
 import { WorkspaceRevisionBlocked, type WorkspaceRevisionBlock, type WorkspaceRevisionTurn } from "../workspace-revision"
 import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
+import type { AdmissionRecovery } from "../recovery"
 import type { AutomationBlock, AutomationQueueOwner } from "./automations"
 import type { WorkOrder } from "../work-order"
 import { queuedSource, type StartupSource } from "./startup-context"
@@ -109,12 +110,7 @@ export interface ConversationAdmissionsOptions {
     scopeMatches(owner: AutomationQueueOwner): Promise<boolean>
     blockOwned(runID: string, reason: AutomationBlock): Promise<void>
   }
-  recovery: {
-    active(): boolean
-    pumping(): boolean
-    pendingUpgrade(): Promise<boolean>
-    pendingMaintenance?(): Promise<boolean>
-  }
+  recovery: AdmissionRecovery
   jobs(storage: KeyValueStorage): AdmissionJobs
   prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>

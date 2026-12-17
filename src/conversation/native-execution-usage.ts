@@ -1,4 +1,4 @@
-import type { WorkspaceCheckTurnOwner } from "./workspace-checks"
+import type { WorkspaceCheckTurnOwner } from "./workspace-check-source"
 import type { ConversationTransactionStorage } from "./mutation"
 import { summarizeNativeExecution, type NativeExecutionSample, type NativeExecutionSummary } from "../native-execution"
 export type { NativeExecutionSample } from "../native-execution"

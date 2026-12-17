@@ -11,7 +11,7 @@ import {
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID,
-  WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+  WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST } from "../workspace-offline-setup"
 import { workspaceOfflineSetupInputs } from "../workspace-offline-setup"
@@ -20,7 +20,7 @@ import { WorkspaceOfflineSetupReportStore } from "./workspace-offline-setup-repo
 import { isWorkspaceProjectSetupArgv, type WorkspaceProjectSetupApproval } from "../workspace-project-setup-report"
 import { projectSetupSourceObserver, type WorkspaceCheckSourceObserver } from "./workspace-project-setup-source"
 import { WorkspaceProjectSetupReportStore } from "./workspace-project-setup-report-store"
-import { CheckError, checkHeadRequest, checkedHead, isOID, snapshotRequest, type CheckReadOptions } from "./workspace-check-source"
+import { CheckError, checkHeadRequest, checkedHead, isOID, snapshotRequest, type CheckReadOptions, type WorkspaceCheckTurnOwner, type EmbeddedWorkspaceCheckSource } from "./workspace-check-source"
 import { WorkspaceGitHubCI } from "./workspace-github-ci"
 import type { SettingsHandle } from "../vault"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
@@ -46,17 +46,7 @@ function streamSetupInput(tree: VerifiedStreamTree, path: string, expectedOID: s
   }
 }
 
-export interface WorkspaceCheckTurnOwner {
-  turnID: string
-  sessionID: string
-  operationID: string
-  revisionID: string
-}
-
-export interface EmbeddedWorkspaceCheckSource {
-  snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>
-  head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
-}
+export type { WorkspaceCheckTurnOwner, EmbeddedWorkspaceCheckSource } from "./workspace-check-source"
 
 function matchingWorkspaceBinding(state: ConversationState, binding: WorkspaceCheckIntent["binding"]): boolean {
   try { return JSON.stringify(parseWorkspaceRepositoryReceipt(state.workspaceRepository)) === JSON.stringify(binding) }

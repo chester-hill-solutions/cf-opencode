@@ -17,7 +17,9 @@ function identifier(value: unknown) {
   return value
 }
 
-export function openCodeToolIdentity(context: unknown) {
+export interface NativeToolCall { sessionID: string; messageID: string; callID: string }
+
+export function openCodeToolIdentity(context: unknown): NativeToolCall {
   if (!context || typeof context !== "object") throw new Error("Missing OpenCode tool context")
   const { sessionID, messageID, id } = context as Record<string, unknown>
   return { sessionID: identifier(sessionID), messageID: identifier(messageID), callID: identifier(id) }
