@@ -1,9 +1,9 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
-import { createWorkspaceToolsPlugin } from "../../../src/conversation/workspace-file-tools.ts"
+import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
-import { nativeWriterTools } from "../../../src/conversation/native-check-tools.ts"
+import { nativeWriterTools, openCodeToolIdentity, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
 const providerID = Provider.ID.make("portable-opencode-fixture")
@@ -147,7 +147,51 @@ const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
 const ownerPeer = process.env.PORTABLE_OWNER_PEER
 const nativeWriterEnabled = process.env.PORTABLE_NATIVE_WRITER === "1"
 if (!ledgerStateDirectory || (!admissionPath && !ownerOrigin)) throw new Error("a workspace ledger and admission owner are required")
+if (admissionPath && ownerOrigin) throw new Error("Ambiguous standalone admission owner")
 const provider = fixtureProvider()
+
+async function decision(action: "pin" | "discard" | "inspect", call: NativeToolCall, candidateRevision?: string) {
+  if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
+  const response = await fetch(new URL("/private/session/edit-decision", ownerOrigin), {
+    method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+    body: JSON.stringify({ action, call, candidateRevision }), redirect: "error", signal: AbortSignal.timeout(5000),
+  })
+  if (!response.ok) throw new Error("Standalone edit decision was not confirmed")
+  return await response.json() as Record<string, unknown>
+}
+
+async function editTurnID(call: NativeToolCall, operationID: string) {
+  const pin = await decision("pin", call)
+  if (pin.operationID !== operationID || typeof pin.fence !== "string" || !pin.fence) throw new Error("Edit owner changed")
+  return pin.fence
+}
+
+function candidateID(value: unknown, discard: boolean) {
+  if (!value || typeof value !== "object" || !("candidateRevision" in value) ||
+    typeof value.candidateRevision !== "string" || (discard && Object.keys(value).length !== 1)) {
+    throw new Error("Expected a candidate revision")
+  }
+  return value.candidateRevision
+}
+
+// The product peer is the sole disposition writer. Replays of either the edit
+// or the receipt project the same decision over the immutable local conflict.
+function hostedTool(tool: ScopedTool): ScopedTool {
+  const discard = tool.name === workspaceToolNames.discard
+  if (!discard && tool.name !== workspaceToolNames.edit && tool.name !== workspaceToolNames.editResult) return tool
+  return { ...tool, async execute(input, context) {
+    const call = openCodeToolIdentity(context)
+    const local = discard ? undefined : await tool.execute(input, context)
+    const value = local ? JSON.parse(local.content) : input
+    if (local && value.status !== "conflict") return local
+    const candidate = candidateID(value, discard)
+    const result = await decision(discard ? "discard" : "inspect", call, candidate)
+    if (result.candidateRevision !== candidate || (result.status !== "discarded" && (discard || result.status !== "conflict"))) {
+      throw new Error("Invalid edit decision")
+    }
+    return { content: JSON.stringify(result) }
+  } }
+}
 
 export default Plugin.define({ id: "portable-opencode-workspace-fixture", async setup(ctx) {
   await provider.setup(ctx)
@@ -166,12 +210,13 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     return
   }
   const workspace = workspacePeerPort(process.env.PORTABLE_WORKSPACE_ORIGIN, process.env.PORTABLE_WORKSPACE_PEER)
-  const scoped = { tool: { async transform(register: Parameters<typeof ctx.tool.transform>[0]) {
-    await ctx.tool.transform(register)
+  const scoped: Parameters<ScopedToolPlugin["setup"]>[0] = { tool: { async transform(register) {
+    await ctx.tool.transform(tools => register({ add: tool => tools.add(admissionPath ? tool : hostedTool(tool)) }))
   } } }
   const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
+      editTurnID: admissionPath ? undefined : editTurnID,
       workspace, ledger: store.ledger, readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
       async operationID(call) {
         if (!admissionPath) {

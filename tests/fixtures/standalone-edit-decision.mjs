@@ -1,0 +1,174 @@
+import assert from "node:assert/strict"
+import { mkdir } from "node:fs/promises"
+import { join } from "node:path"
+import { memoryApi } from "../../bench/hybrid/storage/workspace-test-helpers.mjs"
+import { workspacePhase } from "../../bench/hybrid/storage/workspace-api.mjs"
+import { createWorkspace, readWorkspaceHead } from "../../runtime/stow/workspace.mjs"
+import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../scripts/standalone-conversation-storage.ts"
+import { standaloneEditDecision } from "../../scripts/standalone-edit-decision.ts"
+import { standaloneSessionRoutes } from "../../scripts/standalone-session-routes.ts"
+import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../scripts/standalone-workspace-ledger.ts"
+import { verifySessionOwner } from "../../src/conversation/session-owner.ts"
+import { workspaceToolNames as names } from "../../src/conversation/workspace-file-tools.ts"
+
+const root = process.argv[2]
+const directory = join(root, "receipts")
+await mkdir(directory, { mode: 0o700 })
+Object.assign(process.env, {
+  PORTABLE_ENV_REPORT: join(root, "environment.json"), PORTABLE_LEDGER_STATE: directory,
+  PORTABLE_WORKSPACE_ORIGIN: "http://127.0.0.1:1", PORTABLE_WORKSPACE_PEER: "fixture",
+  PORTABLE_OWNER_ORIGIN: "http://127.0.0.1:2", PORTABLE_OWNER_PEER: "fixture-peer",
+  PORTABLE_ALLOWED_ENV_KEYS: "",
+})
+process.env.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(process.env).sort())
+const api = memoryApi()
+const base = await createWorkspace(api, [])
+const sessionID = "session", operationID = "reservation", turnID = "turn"
+const turn = { id: turnID, sessionID, reservationID: operationID, digest: "a".repeat(64),
+  acceptedAt: 123, state: "running", runtimeGeneration: "original" }
+const state = { sessionID, turnID, turns: [turn], phase: "running",
+  budgetReservation: { dispatched: true, reservationID: operationID, date: "2026-12-17" } }
+await provisionStandaloneWorkspaceLedger(directory)
+await provisionStandaloneConversationStorage(root)
+const open = () => openStandaloneConversationStorage(root, "conversation")
+let conversation = await open()
+await verifySessionOwner(conversation, true)
+await conversation.storage.put("state", state)
+const receipts = await openStandaloneWorkspaceLedger(directory)
+const rows = () => receipts.transaction(tx => tx.list())
+const decisions = () => conversation.transaction(tx => tx.list({ prefix: "workspace-discard:v1:" }))
+let current = true, loseReply = false, rollback = false, attempts = 0
+let afterAuthorization = async () => {}
+let readIntent = row => row
+async function activeToolOwner() {
+  return { operationID, sessionID, turnID }
+}
+
+const route = standaloneSessionRoutes({
+  conversationID: "conversation", apiToken: "developer", toolPeer: "fixture-peer", activeToolOwner,
+  message: async () => { throw new Error("Unexpected admission") },
+  editDecision: request => standaloneEditDecision({
+    current: () => current, activeToolOwner,
+    conversation: { transaction: callback => conversation.transaction(tx => callback({
+      ...tx, async put(key, value) {
+        await tx.put(key, value)
+        attempts++
+        if (rollback) throw new Error("Interrupted before commit")
+      },
+    })) },
+    receipts: { async transaction(callback) {
+      const value = await receipts.transaction(tx => callback({
+        async get(key) {
+          const row = await tx.get(key)
+          return key.startsWith("workspace-tool:v1:") ? readIntent(row) : row
+        },
+      }))
+      await afterAuthorization()
+      return value
+    } },
+  }, request),
+})
+globalThis.fetch = async (input, init) => {
+  const request = new Request(input, init)
+  const path = new URL(request.url).pathname
+  if (path.startsWith("/private/session/")) {
+    const response = await route(request)
+    if (loseReply && response.ok && path.endsWith("edit-decision")) {
+      loseReply = false
+      throw new Error("Lost decision acknowledgement")
+    }
+    return response
+  }
+  assert.ok(["/workspace-edit", "/workspace-file"].includes(path))
+  return Response.json(await workspacePhase(api, path.slice(1), await request.json()))
+}
+
+const { default: composer } = await import("../../bench/hybrid/standalone/portable-opencode-plugin.ts")
+const tools = new Map()
+function setup() {
+  tools.clear()
+  return composer.setup({
+    provider: { transform: register => register({ add() {} }) },
+    aisdk: { hook() {} },
+    tool: { transform: register => register({ list: () => [], add: tool => tools.set(tool.name, tool) }) },
+  })
+}
+async function invoke(name, input, id) {
+  const result = await tools.get(name).execute(input, { sessionID, messageID: "assistant", id })
+  return JSON.parse(result.content)
+}
+const edit = text => ({ expectedRevision: base.revisionID, edits: [{ path: "README.md", text, executable: true }] })
+let close = await setup()
+try {
+  const winner = await invoke(names.edit, edit("winner"), "winner")
+  assert.equal(winner.status, "committed")
+  const replay = () => invoke(names.edit, edit("retained\r\n"), "loser")
+  const conflict = await replay()
+  assert.equal(conflict.status, "conflict")
+  const handle = { candidateRevision: conflict.candidateRevision }
+  const inspect = () => invoke(names.editResult, handle, "inspect")
+  const discard = () => invoke(names.discard, handle, "discard")
+  const before = await rows()
+  const writes = api.writeCount()
+  await assert.rejects(invoke(names.discard, { candidateRevision: winner.revisionID }, "wrong"), /not confirmed/)
+  for (const fields of [{ turnID: undefined }, { operationID: "other" }, { result: { status: "unknown" } }]) {
+    readIntent = row => ({ ...row, ...fields })
+    await assert.rejects(discard(), /not confirmed/)
+  }
+  readIntent = row => row
+  for (const change of [
+    { turns: [{ ...turn, cancellation: { requested: true } }] },
+    { turns: [{ ...turn, runtimeGeneration: "replacement" }] },
+    { turnID: "replacement", turns: [{ ...turn, id: "replacement" }] },
+    { budgetReservation: { ...state.budgetReservation, reservationID: "replacement" } },
+    { phase: "settling" },
+  ]) {
+    afterAuthorization = () => conversation.storage.put("state", { ...state, ...change })
+    await assert.rejects(discard(), /not confirmed/)
+    afterAuthorization = async () => {}
+    await conversation.storage.put("state", state)
+    assert.deepEqual(await inspect(), conflict)
+  }
+  afterAuthorization = async () => { current = false }
+  await assert.rejects(discard(), /not confirmed/)
+  current = true
+  afterAuthorization = async () => {}
+  // A stable but different generation also cannot inherit the original edit.
+  await conversation.storage.put("conversationJobEpoch", 2)
+  await assert.rejects(discard(), /not confirmed/)
+  await conversation.storage.delete("conversationJobEpoch")
+  assert.equal(attempts, 0)
+  rollback = true
+  await assert.rejects(discard(), /not confirmed/)
+  rollback = false
+  assert.equal(attempts, 1)
+  assert.equal((await decisions()).size, 0)
+  assert.deepEqual(await inspect(), conflict)
+  assert.deepEqual(await rows(), before)
+
+  loseReply = true
+  await assert.rejects(discard(), /Lost decision acknowledgement/)
+  const committed = await decisions()
+  assert.equal(committed.size, 1)
+  await close()
+  await conversation.close()
+  conversation = await open()
+  close = await setup()
+  const discarded = { ...conflict, status: "discarded" }
+  for (const retry of [inspect, replay, discard]) assert.deepEqual(await retry(), discarded)
+  readIntent = row => ({ ...row, inputDigest: "f".repeat(64) })
+  await assert.rejects(inspect(), /not confirmed/)
+  await assert.rejects(discard(), /not confirmed/)
+  assert.equal(attempts, 2, "one rollback, one commit, no second disposition write")
+  assert.deepEqual(await decisions(), committed)
+  assert.deepEqual(await rows(), before)
+  const revisionID = conflict.candidateRevision
+  assert.deepEqual(await invoke(names.read, { revisionID, path: "README.md" }, "read"),
+    { revisionID, path: "README.md", text: "retained\r\n", executable: true })
+  assert.deepEqual(await readWorkspaceHead(api), { revisionID: winner.revisionID })
+  assert.equal(api.writeCount(), writes)
+} finally {
+  await close()
+  await receipts.close()
+  await conversation.close()
+}

@@ -7,6 +7,8 @@ import { ConversationStore } from "../../../src/state.ts"
 import { handleSettingsAccountingRequest } from "../../../src/settings-usage-ledger.ts"
 import { openStandaloneSessionAdmission } from "../../../scripts/standalone-session-admission.ts"
 import { standaloneSessionRoutes } from "../../../scripts/standalone-session-routes.ts"
+import { standaloneEditDecision } from "../../../scripts/standalone-edit-decision.ts"
+import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../scripts/standalone-conversation-storage.ts"
 import { standaloneSessionJobs } from "../../../scripts/standalone-session-jobs.ts"
 import { verifySessionOwner } from "../../../src/conversation/session-owner.ts"
@@ -82,6 +84,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   // The verifier choreographs the interruption, so only the reopening host
   // after the pause runs automatic wakes.
   await host.suspendWakes()
+  const receipts = await openStandaloneWorkspaceLedger(join(root, "workspace-ledger"))
+  let retiring = false
   const route = standaloneSessionRoutes({
     conversationID, apiToken, toolPeer, message: input => host.message(input),
     async startNativeWriter(input) {
@@ -95,6 +99,13 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
       }
     },
     waitNativeWriter: input => host.waitNativeWriter(input),
+    editDecision(input) {
+      const active = host
+      return standaloneEditDecision({
+        conversation: readState, receipts, activeToolOwner: call => active.activeToolOwner(call),
+        current: () => !retiring && active === host,
+      }, input)
+    },
     async activeToolOwner(call) {
       const owner = await host.activeToolOwner(call)
       if (owner) toolCalls.push({ ...call, operationID: owner.operationID })
@@ -106,11 +117,13 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   const post = () => fetch(messageURL, { method: "POST", headers: { authorization: "Bearer " + apiToken,
     "content-type": "application/json" }, body: JSON.stringify(admissionBody), redirect: "error" })
   const reopen = async (startWakes = false) => {
+    retiring = true
     await Promise.all([host.close(), readState.close(), settings.close()])
     readState = await openStandaloneConversationStorage(stateDirectory, conversationID)
     store = new ConversationStore(readState.storage)
     settings = await openStandaloneConversationStorage(settingsDirectory, "global")
     host = await openHost()
+    retiring = false
     if (!startWakes) await host.suspendWakes()
   }
   async function waitForAutomaticSettlement(timeoutMs = 15_000) {
@@ -253,8 +266,9 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
         ...(nativeExecution ? { nativeExecution } : {}) }
     },
     async close() {
+      retiring = true
       await server.stop(true)
-      await Promise.all([host.close(), readState.close(), settings.close()])
+      await Promise.all([host.close(), readState.close(), settings.close(), receipts.close()])
     },
   }
 }

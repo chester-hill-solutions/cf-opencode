@@ -1,5 +1,7 @@
 import { bearerAuthorized } from "../src/control-auth"
 import { readBoundedResponseBytes } from "../src/http-json"
+import { CHECK_UUID } from "../src/workspace-check-dispatch"
+import type { EditDecisionRequest } from "./standalone-edit-decision"
 
 export interface StandaloneToolCall {
   sessionID: string
@@ -13,6 +15,7 @@ interface SessionRoutes {
   toolPeer: string
   message(input: unknown): Promise<Response>
   activeToolOwner(call: StandaloneToolCall): Promise<{ operationID: string } | undefined>
+  editDecision?(request: EditDecisionRequest): Promise<unknown>
   startNativeWriter?(input: { revisionID: string; call: StandaloneToolCall }): Promise<unknown>
   waitNativeWriter?(input: { requestID: string; sessionID: string; call: StandaloneToolCall }): Promise<unknown>
 }
@@ -80,10 +83,28 @@ async function nativeWriterRequest(host: SessionRoutes, path: string, body: unkn
   return new Response(null, { status: 404 })
 }
 
-type RouteKind = "tool-owner" | "native-start" | "native-result" | "message" | "unknown"
+function parseDecision(request: Record<string, unknown>, call: StandaloneToolCall): EditDecisionRequest | undefined {
+  const { action, candidateRevision } = request
+  const keys = Object.keys(request).sort().join(",")
+  if (action === "pin" && keys === "action,call") return { action, call }
+  if ((action === "inspect" || action === "discard") && keys === "action,call,candidateRevision" &&
+    typeof candidateRevision === "string" && CHECK_UUID.test(candidateRevision)) return { action, call, candidateRevision }
+}
+
+async function editDecision(host: SessionRoutes, body: unknown) {
+  const request = inputRecord(body)
+  if (!host.editDecision || !request || !validToolCall(request.call)) return new Response(null, { status: 404 })
+  const input = parseDecision(request, request.call)
+  if (!input) return new Response(null, { status: 400 })
+  try { return Response.json(await host.editDecision(input), { headers: { "cache-control": "no-store" } }) }
+  catch { return new Response(null, { status: 409 }) }
+}
+
+type RouteKind = "tool-owner" | "edit-decision" | "native-start" | "native-result" | "message" | "unknown"
 
 function routeKind(pathname: string, search: string, conversationID: string): RouteKind {
   if (pathname === "/private/session/tool-owner") return search ? "unknown" : "tool-owner"
+  if (pathname === "/private/session/edit-decision") return search ? "unknown" : "edit-decision"
   if (pathname === "/private/session/native-writer/start") return search ? "unknown" : "native-start"
   if (pathname === "/private/session/native-writer/result") return search ? "unknown" : "native-result"
   return conversationPath(pathname, conversationID) ? "message" : "unknown"
@@ -100,8 +121,9 @@ async function handleRoute(host: SessionRoutes, request: Request): Promise<Respo
   const body = await readBody(request, privateTool ? 2048 : 1024 * 1024)
   if (body instanceof Response) return body
   if (kind === "tool-owner") return resolveOwner(host, body)
-  if (kind === "native-start" || kind === "native-result") return nativeWriterRequest(host, url.pathname, body)
-  return host.message(body)
+  if (kind === "edit-decision") return editDecision(host, body)
+  if (kind === "message") return host.message(body)
+  return nativeWriterRequest(host, url.pathname, body)
 }
 
 /** The plugin peer may resolve the current tool operation. Only the developer token may admit a message. */
