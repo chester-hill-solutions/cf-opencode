@@ -106,7 +106,12 @@ function closeIdle(payload: ConversationJobPayload, state: LifecycleSnapshot): D
 
 function bootstrap(state: LifecycleSnapshot, time: number): Decision {
   const marker = state.migration
-  if (!marker || marker.version !== 1 || marker.scheduled !== true || marker.consumed !== false || marker.dueAt !== time) {
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return { action: "stale" }
+  const keys = Object.keys(marker)
+  if (keys.length !== 4 || !keys.every(key => ["version", "scheduled", "consumed", "dueAt"].includes(key))) {
+    return { action: "stale" }
+  }
+  if (marker.version !== 1 || marker.scheduled !== true || marker.consumed !== false || marker.dueAt !== time) {
     return { action: "stale" }
   }
   return {
