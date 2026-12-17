@@ -1,0 +1,208 @@
+{
+  "scope": "synthetic SQLite tool owner and loopback filesystem Stow only",
+  "platform": "darwin-arm64",
+  "bun": "1.4.4",
+  "version": "0.4.4",
+  "binarySHA256": "a1650bf253397c83f99eedcc21b556ec5050acd8926c5de36b2d653beb2bd343",
+  "lockSHA256": "1e9e8557b577751255a4a43bd89e2439fb7929bab48c5df47d2d3778dd16a1a6",
+  "fixtureSHA256": "6461c847b5e2fad2d7b809a2bfe899e7d2798fd47457d05db157f8cda521cb4b",
+  "edits": [
+    {
+      "result": {
+        "point": "stage",
+        "operationID": "owner-recovery-464",
+        "expected": "07baf727-119c-4b2a-b4cf-1a848c0b7e11",
+        "candidate": "c1eec8d3-f30c-4d49-8e36-7bad953e40ad",
+        "later": "69974537-d0ee-446c-901a-9ca1621e9c54",
+        "outcome": {
+          "status": "conflict",
+          "candidateRevision": "c1eec8d3-f30c-4d49-8e36-7bad953e40ad",
+          "parentRevision": "07baf727-119c-4b2a-b4cf-1a848c0b7e11",
+          "headRevision": "69974537-d0ee-446c-901a-9ca1621e9c54"
+        },
+        "ownerSignal": "SIGKILL",
+        "pendingRetained": true,
+        "bytesModesAndParentsVerified": true,
+        "lookupAfterServiceRestart": true,
+        "recoveryWrites": 0,
+        "replayStorageCalls": 0
+      },
+      "stops": [
+        {
+          "generation": 1,
+          "signal": "SIGKILL",
+          "reason": "pending intent"
+        },
+        {
+          "generation": 2,
+          "signal": "SIGKILL",
+          "reason": "complete"
+        }
+      ]
+    },
+    {
+      "result": {
+        "point": "publish",
+        "operationID": "owner-recovery-464",
+        "expected": "afc32143-342a-46b6-bca4-8489d4cb8c4c",
+        "candidate": "8c3741f0-357d-4a1c-a551-78a01dd35c9d",
+        "later": "cbf813a0-8b56-40e3-bbb7-0bc0702c3c75",
+        "outcome": {
+          "status": "committed",
+          "revisionID": "8c3741f0-357d-4a1c-a551-78a01dd35c9d",
+          "parentRevision": "afc32143-342a-46b6-bca4-8489d4cb8c4c"
+        },
+        "ownerSignal": "SIGKILL",
+        "pendingRetained": true,
+        "bytesModesAndParentsVerified": true,
+        "lookupAfterServiceRestart": true,
+        "recoveryWrites": 0,
+        "replayStorageCalls": 0
+      },
+      "stops": [
+        {
+          "generation": 1,
+          "signal": "SIGKILL",
+          "reason": "pending intent"
+        },
+        {
+          "generation": 2,
+          "signal": "SIGKILL",
+          "reason": "complete"
+        }
+      ]
+    },
+    {
+      "result": {
+        "point": "lost-reply",
+        "operationID": "owner-recovery-464",
+        "expected": "eb53ce1c-2a10-4f6d-a0bd-3ded1f65e548",
+        "candidate": "8ba8c08c-3e64-4374-b39c-94dd3b1fee3c",
+        "later": "d4700a69-2f9f-4a69-8fe3-33aceeca13c0",
+        "outcome": {
+          "status": "committed",
+          "revisionID": "8ba8c08c-3e64-4374-b39c-94dd3b1fee3c",
+          "parentRevision": "eb53ce1c-2a10-4f6d-a0bd-3ded1f65e548"
+        },
+        "ownerSignal": "SIGKILL",
+        "pendingRetained": true,
+        "bytesModesAndParentsVerified": true,
+        "lookupAfterServiceRestart": true,
+        "recoveryWrites": 0,
+        "replayStorageCalls": 0
+      },
+      "stops": [
+        {
+          "generation": 1,
+          "signal": "SIGKILL",
+          "reason": "pending intent"
+        },
+        {
+          "generation": 2,
+          "signal": "SIGKILL",
+          "reason": "complete"
+        }
+      ]
+    }
+  ],
+  "writers": {
+    "result": {
+      "staleFence": 1,
+      "activeFence": 3,
+      "staleETagRejected": true,
+      "staleWriterRejected": true,
+      "currentIdentityOldFenceRejected": true
+    },
+    "stops": [
+      {
+        "generation": 1,
+        "signal": "SIGKILL",
+        "reason": "new writer"
+      },
+      {
+        "generation": 2,
+        "signal": "SIGKILL",
+        "reason": "complete"
+      }
+    ]
+  },
+  "contract": {
+    "result": {
+      "staged": {
+        "staged": [
+          "job-alpha",
+          "job-beta"
+        ]
+      },
+      "published": {
+        "repliesLostAfterCommit": 1,
+        "staleWritersRejected": 1
+      },
+      "later": {
+        "laterHead": "job-later",
+        "parent": "job-alpha"
+      },
+      "missing": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [],
+        "unknownReason": "missing revision job-later",
+        "reconciliationWrites": 0
+      },
+      "truncated": {
+        "status": "unknown",
+        "winner": "unknown",
+        "priorBase": "unknown",
+        "losingCandidate": "unknown",
+        "head": "job-later",
+        "ancestry": [
+          "job-later"
+        ],
+        "unknownReason": "ancestry inspection limit reached",
+        "reconciliationWrites": 0
+      },
+      "recovered": {
+        "status": "resolved",
+        "winner": "job-alpha",
+        "priorBase": "verified",
+        "losingCandidate": "not-in-committed-ancestry",
+        "head": "job-later",
+        "ancestry": [
+          "job-later",
+          "job-alpha",
+          "base"
+        ],
+        "unknownReason": null,
+        "reconciliationWrites": 0
+      },
+      "missingCursorRejected": true
+    },
+    "stops": [
+      {
+        "generation": 1,
+        "signal": "SIGKILL",
+        "reason": "stage"
+      },
+      {
+        "generation": 2,
+        "signal": "SIGKILL",
+        "reason": "publish"
+      },
+      {
+        "generation": 3,
+        "signal": "SIGKILL",
+        "reason": "later"
+      },
+      {
+        "generation": 4,
+        "signal": "SIGKILL",
+        "reason": "complete"
+      }
+    ]
+  },
+  "controllerGeneration": "not-tested",
+  "disposal": "not-tested"
+}

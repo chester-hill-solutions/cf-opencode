@@ -39,7 +39,7 @@ async function stageEmbeddedWorker(staging, stowRoot, cacheRoot, sourceRoot) {
   await symlink(join(cacheRoot, "node_modules"), join(staging, "node_modules"), "dir")
 }
 
-function makeNativeAPI(client, commands, writeCounter) {
+export function makeNativeAPI(client, commands, writeCounter) {
   const { CreateBucketCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand } = commands
   return {
     create: () => client.send(new CreateBucketCommand({ Bucket: "repo" })),
@@ -117,7 +117,7 @@ async function killAbruptly(service, reason) {
 }
 
 /** Start one local 0.4.4 service for another trusted fixture to use through the workspace API. */
-export async function startNativeWorkspaceStore({ cacheRoot, dataDir, cacheDir }) {
+export async function startNativeWorkspaceStore({ cacheRoot, dataDir, cacheDir, generation = 1 }) {
   assert.ok(typeof cacheRoot === "string" && resolve(cacheRoot), "cacheRoot is required")
   assert.ok(typeof dataDir === "string" && dataDir.startsWith("/"), "dataDir must be an absolute fixture path")
   assert.ok(typeof cacheDir === "string" && cacheDir.startsWith("/"), "cacheDir must be an absolute fixture path")
@@ -126,7 +126,7 @@ export async function startNativeWorkspaceStore({ cacheRoot, dataDir, cacheDir }
   assert.equal(packageJSON.version, "0.4.4", "fixture must use pinned Stow 0.4.4")
   const { resolveStowBinary } = await import(join(stowRoot, "dist/index.js"))
   const commandModules = createRequire(join(stowRoot, "package.json"))("@aws-sdk/client-s3")
-  const launched = await startNative({ stowRoot, binaryPath: resolveStowBinary(), dataDir, cacheDir, generation: 1 })
+  const launched = await startNative({ stowRoot, binaryPath: resolveStowBinary(), dataDir, cacheDir, generation })
   const writes = { count: 0 }
   const storageAPI = makeNativeAPI(launched.connection.client, commandModules, writes)
   const { workspacePhase } = await import("./workspace-api.mjs")
@@ -150,7 +150,12 @@ export async function startNativeWorkspaceStore({ cacheRoot, dataDir, cacheDir }
     stopped = true
     return { code, signal, timedOut: true }
   }
-  return { api, stop, ready: launched.message, dataDir, cacheDir }
+  async function crash(reason) {
+    const result = await killAbruptly(launched, reason)
+    stopped = true
+    return result
+  }
+  return { api, objects: storageAPI, crash, stop, ready: launched.message, dataDir, cacheDir }
 }
 
 function compareWorkspaceProof(native, embedded) {
