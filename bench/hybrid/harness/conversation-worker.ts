@@ -1,4 +1,3 @@
-import { dispatchedWorkspaceOperation } from "../../../src/conversation/workspace-file-tools"
 import { OpenCodeHarness } from "agents/harness/opencode"
 import { OpenCodeWorkerd } from "@opencode/sdk/workerd"
 import { Conversation } from "../../../src/conversation"
@@ -7,7 +6,7 @@ import type { Env } from "../../../src/env"
 import { modelID, providerID } from "./provider"
 import { expectedLedgerFiles, ledgerWorkspaceFiles } from "./workspace-fixture"
 import { workspaceFixturePlugin } from "./workspace-program"
-import { createWorkspaceToolsPlugin } from "./workspace-tools"
+import { dispatchedWorkspaceTools } from "./workspace-tools"
 import { mixedModelPlugin, MixedWorkspace } from "./mixed-workspace"
 import { captureWriterTurn, writerProgram } from "./writer-program"
 import { publicWriterProgram } from "./public-writer-program"
@@ -101,10 +100,10 @@ export class ConversationFixture extends Conversation {
         config: { default_agent: "build", compaction: { background: false }, agents: { title: { disabled: true } } },
         plugins: [
           provider,
-          createWorkspaceToolsPlugin({
+          dispatchedWorkspaceTools({
             workspace,
             ledger: ctx.storage,
-            operationID: async call => dispatchedWorkspaceOperation(await store.get(), call),
+            store,
             ...(publicWriter ? { readPaths: ["src/index.ts", "src/cli.ts"], writePaths: ["src/index.ts", "src/cli.ts", "payload.bin"] } : {}),
           }),
           ...(mixed ? [mixed.toolPlugin()] : []),

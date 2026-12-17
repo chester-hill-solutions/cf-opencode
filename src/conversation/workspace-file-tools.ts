@@ -30,6 +30,8 @@ export interface WorkspaceToolsPluginOptions {
   ledger: WorkspaceToolLedger
   /** Resolves to the persisted dispatched reservation/operation identifier. */
   operationID: (call: ToolIdentity) => Promise<string>
+  /** Embedded hosts recheck prompt ownership before claiming and before sending an edit. */
+  editTurnID?: (call: ToolIdentity, operationID: string) => Promise<string>
 }
 
 type ToolIdentity = { sessionID: string; messageID: string; callID: string }
@@ -286,7 +288,7 @@ async function resolveEdit(
   const identity = openCodeToolIdentity(context)
   const [activeID, inputDigest] = await Promise.all([options.operationID(identity), sha256(encoder.encode(canonicalEditInput(input)))])
   const operationID = boundedID(activeID, "operation id")
-  const key = await toolLedgerKey(identity, operationID)
+  const [key, turnID] = await Promise.all([toolLedgerKey(identity, operationID), options.editTurnID?.(identity, operationID)])
   const proposed: Intent = {
     schemaVersion: 1,
     operationID,
@@ -297,6 +299,10 @@ async function resolveEdit(
   }
   const claimed = await claimIntent(options.ledger, key, proposed)
   if (!claimed.created) return resultIntent(options, key, claimed.intent)
+  // A refused post-claim edit leaves its original intent for inspection only.
+  if (options.editTurnID && await options.editTurnID(identity, operationID) !== turnID) {
+    throw new Error("Workspace edit turn changed")
+  }
 
   try {
     const value = await postWorkspace(options.workspace, "workspace-edit", {
