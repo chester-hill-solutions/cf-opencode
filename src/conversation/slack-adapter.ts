@@ -369,8 +369,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
-    const prompt = prepared.immediate
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", metadata)))) {
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prepared.immediate, "accepted", metadata)))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
@@ -378,7 +377,7 @@ export class ConversationSlackAdapter {
     }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prompt, id: dispatchPromptID(reservation.reservation.reservationID),
+        sessionID, text: prepared.immediate, id: dispatchPromptID(reservation.reservation.reservationID),
         delivery: "queue",
         metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
@@ -390,7 +389,6 @@ export class ConversationSlackAdapter {
       await this.options.deliver({ type: "error", message: `prompt dispatch outcome is unknown; reservation retained: ${this.errorMessage(error)}` }).catch(() => {})
       return Response.json({ ok: true, unconfirmed: true })
     }
-    accepted = true
     imageAttachment = undefined
     await this.options.admissions.recordAccepted(baseline, "acknowledged")
     if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
@@ -613,13 +611,12 @@ export class ConversationSlackAdapter {
     text: string
     user?: string
   }) {
-    // Memory and Slack context are independent reads; one round trip, not two.
-    const [history, memory] = await Promise.all([
+    const [history, memory, workspace] = await Promise.all([
       initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
       this.memoryContext(input.user),
+      this.workspaceBrief(),
     ])
     const prompt = slackHistoryPrompt(input, history, Boolean(this.options.history))
-    const workspace = await this.workspaceBrief()
     const message = this.secureAccessBrief(prompt)
     const compose = (notes: MemoryContext | undefined) =>
       [renderMemoryContext(notes), workspace, message].filter(Boolean).join("\n\n")
