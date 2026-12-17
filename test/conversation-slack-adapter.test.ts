@@ -410,7 +410,8 @@ describe("Slack history source on an admitted turn", () => {
 
   test.each(["busy", "startup", "context"])("binds a queued reply to the event on %s fallback", async failure => {
     const owner = "tenant:one:agent:agent:C1:" + root
-    const f = fixture({ conversationKey: () => owner })
+    const memory = { context: async () => ({ team: [{ id: "t", text: "revocable-marker", at: 1 }], user: [] }) }
+    const f = fixture({ conversationKey: () => owner, memory })
     if (failure === "busy") vi.spyOn(f.options.admissions, "claim").mockResolvedValue(false)
     if (failure === "startup") vi.spyOn(f.options.sessions, "ensure").mockRejectedValue(new Error("startup unavailable"))
     if (failure === "context") {
@@ -421,6 +422,7 @@ describe("Slack history source on an admitted turn", () => {
     const result = await f.adapter.onEvent({ ...input, replyTs: root, event: { ...input.event, thread_ts: root } })
     expect(await result.json()).toEqual({ ok: true, queued: true, queueResult: { kind: "enqueued", position: 1, depth: 1, limit: 5 } })
     expect(enqueue).toHaveBeenCalledOnce()
+    expect(enqueue.mock.calls[0]?.[0]).not.toContain("revocable-marker")
     const first = enqueue.mock.calls[0]?.[2]?.turn
     const expected = { ...source, key: owner, threadTs: root }
     expect(first).toHaveProperty("slackHistorySource", expected)
@@ -516,7 +518,8 @@ function historyFixture(respond: (attempt: number) => Response | Promise<Respons
     expect(prompt.split(currentMessage)).toHaveLength(2)
     expect(prompt).toContain(`<message>\n${currentMessage}\n</message>`)
     expect(prompt).toContain(`status="${result}"`)
-    expect(prompt).toContain("Team memory")
+    expect(prompt).toContain("<soul>")
+    expect(prompt.includes("Team memory")).toBe(!queued)
     expect(prompt).not.toContain("personal-marker")
     expect(prompt).toContain("Never ask for them in a Slack message or DM or accept them from conversation history")
     expect(prompt).not.toMatch(/synthetic-token|private failure|slack_history|fetch_slack|can (?:fetch|retrieve) more/i)

@@ -259,18 +259,19 @@ export class ConversationSlackAdapter {
     }
 
     const metadata = this.slackTurnMetadata(input, target, text)
-    let prompt = this.secureAccessBrief(text), sessionID = ""
+    let prepared: { immediate: string; queued: string }
+    let sessionID = ""
     let baseline: string | undefined
     let imageAttachment: SlackImageAttachment | undefined
     let accepted = false
     try {
-      prompt = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: personalMemoryUser(event, target.channel) })
+      prepared = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: personalMemoryUser(event, target.channel) })
     } catch (error) {
       logEvent("admission.failed", { transport: "slack", stage: "context" })
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(this.secureAccessBrief(text), target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -281,7 +282,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(prepared.queued, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -340,7 +341,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(prepared.queued, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -368,6 +369,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
+    const prompt = prepared.immediate
     if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", metadata)))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
@@ -610,17 +612,20 @@ export class ConversationSlackAdapter {
     threadTs?: string
     text: string
     user?: string
-  }): Promise<string> {
+  }) {
     // Memory and Slack context are independent reads; one round trip, not two.
     const [history, memory] = await Promise.all([
       initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
       this.memoryContext(input.user),
     ])
     const prompt = slackHistoryPrompt(input, history, Boolean(this.options.history))
-    // Soul, then memory, then the workspace brief, then the message: stability
-    // first, so the volatile part of the prompt stays at the end.
-    const remembered = renderMemoryContext(memory)
-    return [remembered, await this.workspaceBrief(), this.secureAccessBrief(prompt)].filter((block) => block.length > 0).join("\n\n")
+    const workspace = await this.workspaceBrief()
+    const message = this.secureAccessBrief(prompt)
+    const compose = (notes: MemoryContext | undefined) =>
+      [renderMemoryContext(notes), workspace, message].filter(Boolean).join("\n\n")
+    // FIFO replays the persisted text verbatim. Keep the soul, but never freeze
+    // revocable notes into a queued turn or its digest.
+    return { immediate: compose(memory), queued: compose(memory && { team: [], user: [] }) }
   }
 
   private secureAccessBrief(prompt: string): string {
