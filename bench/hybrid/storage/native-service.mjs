@@ -7,7 +7,6 @@ import { cp, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { createTestHarness } from "wrangler"
 import { qualifyWorkspace } from "./workspace-check.mjs"
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..")
@@ -205,6 +204,7 @@ export async function qualifyNativeService(cacheRoot, sourceRoot = join(REPO_ROO
     }
     sourceFiles.sort((left, right) => left.path.localeCompare(right.path))
     const sourceSHA256 = createHash("sha256").update(sourceFiles.map(file => `${file.path}\0${file.sha256}\n`).join("")).digest("hex")
+    const { createTestHarness } = await import("wrangler")
     worker = createTestHarness({ root: staging, workers: [{ configPath: join(staging, "wrangler.json") }] })
     await worker.listen()
 
