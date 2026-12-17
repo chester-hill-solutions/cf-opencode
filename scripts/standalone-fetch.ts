@@ -113,13 +113,29 @@ export async function openStandaloneFetch(host: Host) {
   async function close() {
     const opened = [...actors.values()]
     actors.clear()
-    await Promise.all(opened.map(actor => actor.close()))
+    const results = await Promise.allSettled(opened.map(actor => actor.close()))
+    const failure = results.find(result => result.status === "rejected")
+    if (failure) throw failure.reason
   }
-  try {
-    for (const binding of bindings) actors.set(binding.key, await binding.open())
-  } catch (error) {
+  // Two slots share the validated iterator. Stop claiming keys on failure,
+  // but join the other in-flight open before taking the cleanup snapshot.
+  const remaining = bindings.values()
+  let failure: { error: unknown } | undefined
+  async function start() {
+    while (!failure) {
+      const next = remaining.next()
+      if (next.done) return
+      try {
+        actors.set(next.value.key, await next.value.open())
+      } catch (error) {
+        failure ??= { error }
+      }
+    }
+  }
+  await Promise.all([start(), start()])
+  if (failure) {
     await close()
-    throw error
+    throw failure.error
   }
   async function dispatch(request: Request, url: URL) {
     const [, api, resource, raw, ...suffix] = url.pathname.split("/")

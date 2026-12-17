@@ -71,6 +71,15 @@ async function inspect(directory: string, seed: Seed) {
   }
 }
 
+async function acknowledgeOriginal(directory: string, { key, wake }: Seed) {
+  const ledger = await openStandaloneConversationStorage(directory, key)
+  try {
+    return await ledger.transaction(tx => standaloneSessionJobs(tx).acknowledge(wake.kind, wake.token))
+  } finally {
+    await ledger.close()
+  }
+}
+
 test("Fetch startup discovers unopened bound wakes without requests and fences the pre-restart token", async () => {
   const directory = await mkdtemp(join(tmpdir(), "fetch-wakes-"))
   try {
@@ -114,13 +123,7 @@ test("Fetch startup discovers unopened bound wakes without requests and fences t
         expect(await inspect(directory, a)).toEqual(deferred)
         const recovered = await inspect(directory, b)
         expect(recovered).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
-        const ledger = await openStandaloneConversationStorage(directory, b.key)
-        try {
-          const accepted = await ledger.transaction(tx => standaloneSessionJobs(tx).acknowledge(b.wake.kind, b.wake.token))
-          expect(accepted).toBe(false)
-        } finally {
-          await ledger.close()
-        }
+        expect(await acknowledgeOriginal(directory, b)).toBe(false)
         expect(await inspect(directory, b)).toEqual(recovered)
       } finally {
         await restarted.close()
@@ -129,6 +132,78 @@ test("Fetch startup discovers unopened bound wakes without requests and fences t
       release.resolve()
       await late.finally(() => old.close())
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a blocked receipt leaves a startup slot for another tenant to commit and advance", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-barrier-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "second")
+    const c = await seed(directory, "third")
+    const settings = new Map([a, b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const advanced = Promise.withResolvers<void>()
+    const first = binding(directory, a, async () => {
+      entered.resolve()
+      await release.promise
+      return [a.receipt]
+    })
+    const second = binding(directory, b, async () => {
+      await entered.promise
+      return [b.receipt]
+    })
+    const third = binding(directory, c, async () => {
+      advanced.resolve()
+      return [c.receipt]
+    })
+    const opening = openStandaloneFetch({ origin, bindings: [first, second, third], settings })
+    try {
+      // With two slots C can start only once B commits. A still owns its original wake.
+      await Promise.race([advanced.promise, opening])
+      expect(await inspect(directory, a)).toEqual({ state: "dispatched", wake: a.wake })
+      expect(await inspect(directory, b)).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
+    } finally {
+      release.resolve()
+      await (await opening).close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15_000)
+
+test("startup validates all bindings first and retires partial opens before rejecting", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-partial-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "second")
+    const c = await seed(directory, "third")
+    const settings = new Map([a, b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const first = binding(directory, a, async () => [a.receipt])
+    const second = binding(directory, b, async () => [b.receipt])
+    const third = binding(directory, c, async () => [c.receipt])
+    const options = { origin, settings, bindings: [first, second, third] }
+    await expect(openStandaloneFetch({ ...options, bindings: [...options.bindings, first] }))
+      .rejects.toThrow("Duplicate conversation")
+    expect(await inspect(directory, a)).toEqual({ state: "dispatched", wake: a.wake })
+
+    const ledger = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await ledger.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+      await expect(openStandaloneFetch(options)).rejects.toThrow("Invalid standalone session job")
+      await ledger.storage.put("sessionJob:turn:observe", c.wake)
+    } finally {
+      await ledger.close()
+    }
+    // Each open creates fresh delivery ports; a leaked owner rejects different bindings.
+    const reopened = await openStandaloneFetch(options)
+    await reopened.close()
+    for (const seed of [a, b, c]) expect((await inspect(directory, seed)).state).toBe("running")
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
