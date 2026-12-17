@@ -1,0 +1,19 @@
+export type File = { path: string; mode: number; data: Uint8Array }
+export type Revision = { revisionID: string; parentRevision: string | null; files: File[] }
+export type Outcome = {
+  operationID: string
+  parentRevision: string
+  revisionID: string
+  status: "committed" | "conflict" | "unknown"
+}
+export function openObjectiveStow(root: string): Promise<{
+  seed(files: File[]): Promise<Revision>
+  edit(operationID: string, parentRevision: string, files: File[]): Promise<Revision>
+  advance(): Promise<string>
+  head(): Promise<string>
+  restart(): Promise<void>
+  read(revisionID: string): Promise<Revision>
+  lookup(operationID: string, fault?: { withholdRevision: string }): Promise<Outcome>
+  writes(): Promise<number>
+  close(): Promise<void>
+}>

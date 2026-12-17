@@ -14,6 +14,9 @@ import {
 } from "../src/provider-channel/repository-result"
 import { admitRepository, captureApprovedRepositorySource, readApprovedRepositoryResult, readApprovedRepositorySource, recoverRepository } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
+import * as broker from "../src/provider-channel/repository-broker"
+import * as admission from "../src/provider-channel/repository-admission"
+import { exchange, interrupt, joinKey, readSelection, verifyJoined, type Joined, type Selection } from "./helpers/repository-continuity"
 import { readSession, recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { turnStatusReceipt } from "../src/conversation/turn-replies"
@@ -24,11 +27,10 @@ import { orders, pilot } from "../integrations/harness/objective-spec"
 import { PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH } from "../src/provider-egress"
 import { sourceCheckpointSHA256 } from "../src/workspace-source-checkpoint"
 
-declare const __REPOSITORY_LOOPBACK__: string
-const bridge = globalThis.fetch.bind(globalThis)
 // "complete" reaches the call limit. Recovery then retires its slot.
 // "stop" is requested before the third dispatch, "late" while it is in flight.
 const scenarios = {
+  failed: { status: 200, sends: 3, charged: 3, stop: "recovery" },
   complete: { status: 200, sends: 3, charged: 3, stop: "recovery" },
   stop: { status: 403, sends: 2, charged: 2, stop: "requested" },
   late: { status: 403, sends: 3, charged: 3, stop: "requested" },
@@ -37,18 +39,15 @@ const scenarios = {
 } as const
 type Mode = keyof typeof scenarios
 
+const completedTurn = (mode: Mode) => mode === "complete" || mode === "failed"
+const joinedTurn = (mode: Mode) => completedTurn(mode) || mode === "unknown"
+
 beforeAll(async () => { await applyMigration(db, migration); await prepareTenant() })
 
-async function exchange<T>(command: object) {
-  const reply = await bridge(__REPOSITORY_LOOPBACK__, { method: "POST", redirect: "manual", body: JSON.stringify(command) })
-  if (!reply.ok) throw new Error("Local OpenCode failed")
-  return reply.json<T>()
-}
-
-function completion(step: number) {
+function completion(step: number, mode: Mode) {
   const path = "contract.json"
   const name = step === 1 ? "read" : "patch"
-  const input = step === 1 ? { path } : { patchText: '*** Begin Patch\n*** Update File: contract.json\n@@\n-{"unit":"cent","scale":100}\n+{"unit":"mill","scale":1000}\n*** End Patch' }
+  const input = step === 1 ? { path } : { patchText: `*** Begin Patch\n*** Update File: contract.json\n@@\n-{"unit":"cent","scale":100}\n+{"unit":"mill","scale":${mode === "failed" ? 999 : 1000}}\n*** End Patch` }
   const fn = { name, arguments: JSON.stringify(input) }
   const action = { id: name + "_contract", type: "function", function: fn }
   const message = { role: "assistant", ...(step === 3 ? { content: "Edit applied." } : { content: null, tool_calls: [action] }) }
@@ -69,7 +68,7 @@ function syntheticProvider(cancel: () => Promise<void>, mode: Mode) {
     calls++
     if (calls === 3 && mode === "late") await cancel()
     if (calls === 3 && mode === "unknown") throw new Error("Synthetic transport interruption")
-    return completion(calls)
+    return completion(calls, mode)
   }))
   return () => calls
 }
@@ -150,7 +149,7 @@ async function verifySettlement(host: RepositoryHost, mode: Mode, before?: Spend
     expect(prior.attempts.at(-1)?.phase).toBe("settling")
     expect(priorBudget ?? await budget()).toMatchObject({ reservedUSD: 0.266 })
   }
-  if (mode === "complete") expect(prior.stop).toBe("call_limit")
+  if (completedTurn(mode)) expect(prior.stop).toBe("call_limit")
   await recoverRepositoryCall(host)
   const spend = await repositorySpend(host)
   await recoverRepositoryCall(host)
@@ -193,44 +192,25 @@ async function snapshot(key: string) {
   ])
 }
 
-// Interrupt either just before the transaction commits or after it commits,
-// before the caller learns whether it was applied.
-async function interrupt(host: RepositoryHost, proof: RepositoryProof, check: RepositoryCheck, commit: boolean) {
-  let reached = false
-  const storage: RepositoryHost["storage"] = {
-    get: key => host.storage.get(key),
-    transaction: async fn => {
-      await host.storage.transaction(async txn => {
-        await fn(txn)
-        if (!commit) {
-          reached = true
-          throw new Error("Interrupted write")
-        }
-      })
-      reached = true
-      throw new Error("Lost acknowledgement")
-    },
-  }
-  await expect(finalizeRepositoryResult({ ...host, storage }, proof, check)).rejects.toThrow()
-  expect(reached).toBe(true)
-}
-
-async function loseAcknowledgement(context: Context, proof: RepositoryProof, check: RepositoryCheck, identity: Identity) {
+async function loseAcknowledgement(context: Context, evidence: { proof: RepositoryProof; check: RepositoryCheck; join: Joined }, identity: Identity) {
   const { host, granted, store } = context
   const local = { env: reader().env, storageFor: () => host.storage }
-  await interrupt(host, proof, check, false)
+  await interrupt(host, evidence, false)
+  expect(await host.storage.get(joinKey)).toBeUndefined()
   const rolledBack = await recoverRepositoryResult(local, identity)
   expect(rolledBack).toMatchObject({
-    turnID: granted.current.turnID, status: "unverified", execution: "unresolved", check: "missing",
+    turnID: granted.current.turnID, status: evidence.proof.completed ? "unverified" : "unsettled", execution: "unresolved", check: "missing",
     tree: null, workspace: null, patch: null, accepted: false,
   })
   expect(await store.getTurn(granted.current.turnID)).toMatchObject({ state: "running" })
   expect(fetch).toHaveBeenCalledTimes(3)
-  await interrupt(host, proof, check, true)
-  expect(await recoverRepositoryResult(local, identity)).toMatchObject({ status: "verified-local", accepted: false })
+  // No retry or warm lookup between the lost reply and eviction.
+  const observed = await interrupt(host, evidence, true)
+  if (!observed) throw new Error("Missing commit observation")
+  return observed
 }
 
-async function persist(context: Context, proof: Proof, identity: Identity, mode: Mode) {
+async function persist(context: Context, proof: Proof, identity: Identity, join?: Joined) {
   const { host, granted, store } = context
   const { tree, patch, workspace, checker, completed, check } = proof
   if (!check) throw new Error("Missing independent proof")
@@ -239,7 +219,7 @@ async function persist(context: Context, proof: Proof, identity: Identity, mode:
   const finish = () => finalizeRepositoryResult(host, observed, check)
   const forge = () => finalizeRepositoryResult(host, { ...observed, completed: !completed }, check)
   await expect(forge()).rejects.toThrow(denied)
-  if (mode === "complete") await loseAcknowledgement(context, observed, check, identity)
+  if (join) return loseAcknowledgement(context, { proof: observed, check, join }, identity)
   const result = await finish()
   expect(await finish()).toEqual(result)
   await expect(forge()).rejects.toThrow(denied)
@@ -281,7 +261,8 @@ async function inspect(context: Context, replay: Replay, mode: Mode) {
     expect((await store.get()).turns).toHaveLength(1)
     expect(await repositorySpend(host)).toEqual(spend)
     await rejectInvalidEvidence(context, spend, replay.proof)
-  } else expect(result).toBe(mode === "unknown" ? "unsettled" : "interrupted")
+  } else if (mode === "failed") expect(result).toBe("failed")
+  else expect(result).toBe(mode === "unknown" ? "unsettled" : "interrupted")
 }
 
 async function perform(mode: Mode) {
@@ -304,15 +285,16 @@ async function perform(mode: Mode) {
   const source = await readApprovedRepositorySource(env, identity)
   expect(source).toMatchObject({ snapshot, historical: false })
   expect(source.patch).toEqual(patch)
-  const proof = await exchange<Proof>({ sign: {
+  const proof = await exchange<Proof & { selection?: Selection }>({ sign: {
     snapshot: source.snapshot, patch: encodePatch(source.patch), historical: source.historical,
   } })
-  const completed = mode === "complete"
+  const completed = completedTurn(mode)
+  if (joinedTurn(mode)) expect(proof.selection).toMatchObject({ operationID: turnID + ":patch_contract" })
   expect(proof).toMatchObject({
     requests: 3, edits: 1, restarted: true, completed, checker: stage.checker,
     check: {
       assignment: stage.plan.assignment, criteria: stage.plan.criteria, checker: stage.checker,
-      completed, pass: true, workspace: proof.workspace, patch: proof.patch, tree: proof.tree,
+      completed, pass: mode !== "failed", workspace: proof.workspace, patch: proof.patch, tree: proof.tree,
     },
   })
   expect(proof).toMatchObject({ tree: snapshot.tree, workspace: snapshot.workspace, patch: snapshot.patch })
@@ -325,7 +307,8 @@ async function perform(mode: Mode) {
     const store = new ConversationStore(ctx.storage)
     const context = { host, store, granted }
     await inspect(context, replay, mode)
-    const saved = await persist(context, replay.proof, identity, mode)
+    const saved = await persist(context, replay.proof, identity, proof.selection && { selection: proof.selection, snapshot })
+    if (completed) return { resultDigest: saved, hold: undefined }
     if (mode === "unknown") {
       // Ordinary Work failure can close while the last inference is still unpriced.
       await store.settleTurnRecord(turnID, true)
@@ -371,7 +354,7 @@ async function inspectAfterRestart(run: Awaited<ReturnType<typeof perform>>, mod
     expect(report).toMatchObject({
       revision: 1, historicalRevision: false, approval: "claimed creator-owner binding",
       effect: "historical signed patch observation", currentByteAvailability: "unknown",
-      check: "passed", completionClaim: mode === "complete",
+      check: mode === "failed" ? "failed" : "passed", completionClaim: completedTurn(mode),
       reportedUsage: mode === "unknown" ? "unknown" : "priced", accepted: false, grantsAuthority: false,
       director: "unknown", authorizer: "unknown", executor: "unknown", acceptor: "unknown",
     })
@@ -395,18 +378,26 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     // and objective are supplied to the reader after both stores restart.
     const run = await perform(mode)
     const { key, turnID, identity, resultDigest, hold } = run
+    const issue = vi.spyOn(broker, "prepareRepositoryBroker")
+    const approve = vi.spyOn(admission, "reviewRepository")
+    const admit = vi.spyOn(admission, "admitRepository")
+    const settingsCalls = vi.spyOn(Settings.prototype, "fetch").mockClear()
     const before = await snapshot(key)
     await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
     await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    const later = joinedTurn(mode) ? await exchange<string>({ advance: true }) : undefined
     const cold = await readApprovedRepositoryResult(env, identity)
     expect(await digest(cold)).toBe(resultDigest)
     expect(await readApprovedRepositoryResult(env, identity)).toEqual(cold)
-    if (mode === "complete") expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
+    if (completedTurn(mode)) expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
     assertResult(mode, cold)
-    if (mode === "complete") await removeOnlyEncryptedPatch(run)
+    if (later !== undefined) await verifyJoined(reader(), identity, cold, later)
+    if (completedTurn(mode)) {
+      await removeOnlyEncryptedPatch(run)
+      await expect(readSelection(reader(), identity)).rejects.toThrow(denied)
+    }
     await inspectAfterRestart(run, mode)
     expect(await snapshot(key)).toEqual(before)
-    expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     if (mode === "unknown") {
       if (!hold) throw new Error("Missing uncertain hold")
       const res = await settings().fetch("https://settings/usage/release", { method: "POST", body: JSON.stringify(hold) })
@@ -416,9 +407,18 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
       const released = await readApprovedRepositoryResult(env, identity)
       expect(await readApprovedRepositoryResult(env, identity)).toEqual(released)
       expect(released).toEqual({ ...cold, heldUSD: 0 })
+      expect(released).toMatchObject({ status: "unsettled", costUSD: null, accepted: false })
+      expect((await readSelection(reader(), identity)).head).toBe(later)
       expect(await snapshot(key)).toEqual(releasedSnapshot)
-      expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     }
+    expect(issue).not.toHaveBeenCalled()
+    expect(approve).not.toHaveBeenCalled()
+    expect(admit).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
+    const posts = settingsCalls.mock.calls.filter(([request]) => request.method === "POST")
+      .map(([request]) => new URL(request.url).pathname)
+    expect(posts).toContain("/repository-result-ledger")
+    expect(posts.filter(path => path.startsWith("/usage"))).toEqual(mode === "unknown" ? ["/usage/release"] : [])
   } finally {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
@@ -431,10 +431,10 @@ function assertResult(mode: Mode, result: Awaited<ReturnType<typeof recoverRepos
   expect(result).toMatchObject({
     settledCalls: charged, heldUSD: mode === "unknown" ? 0.266 : 0,
     costUSD: mode === "unknown" ? null : result.knownUSD,
-    accepted: false, historical: false, check: "passed",
-    execution: mode === "complete" ? "completed" : "interrupted",
+    accepted: false, historical: false, check: mode === "failed" ? "failed" : "passed",
+    execution: completedTurn(mode) ? "completed" : "interrupted",
     cancellation: mode === "late" || mode === "stop" ? "requested" : "none",
-    status: mode === "complete" ? "verified-local" : mode === "unknown" ? "unsettled" : "interrupted",
+    status: mode === "complete" ? "verified-local" : mode === "failed" ? "failed" : mode === "unknown" ? "unsettled" : "interrupted",
   })
 }
 

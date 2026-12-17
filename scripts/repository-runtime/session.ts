@@ -13,7 +13,7 @@ import { sourceCheckpointSHA256 } from "../../src/workspace-source-checkpoint"
 import { captureWorkspaceSource } from "../../workspace-source-checkpoint"
 
 export interface Launch extends SourceReviewPlan {
-  mode: "complete" | "stop" | "late" | "settling" | "unknown"
+  mode: "complete" | "failed" | "stop" | "late" | "settling" | "unknown"
   sessionID: string
   token: string
 }
@@ -98,7 +98,7 @@ export async function launch(scratch: string, input: Launch, reviewer: Awaited<R
       close, next, async reply(text: string) { wire.respond(text); return next() },
       async finish(text: string) {
         const initial = await capture(root, input.branch)
-        if (input.mode === "complete") {
+        if (input.mode === "complete" || input.mode === "failed") {
           wire.respond(text)
           await client.session.wait({ sessionID })
         } else killed.abort()
@@ -151,10 +151,10 @@ async function verifyLog(client: Awaited<ReturnType<typeof startRuntime>>["clien
   const applied = z.object({ patchText: z.string() }).parse(named("tool.called")[1]?.input)
   assert.deepEqual(applied.patchText.split("\n"), [
     "*** Begin Patch", "*** Update File: contract.json", "@@", '-{"unit":"cent","scale":100}',
-    '+{"unit":"mill","scale":1000}', "*** End Patch",
+    run.mode === "failed" ? '+{"unit":"mill","scale":999}' : '+{"unit":"mill","scale":1000}', "*** End Patch",
   ])
   assert.equal(named("execution.started").length, 1)
   const completed = named("execution.succeeded").length
-  assert.equal(completed, run.mode === "complete" ? 1 : 0)
+  assert.equal(completed, run.mode === "complete" || run.mode === "failed" ? 1 : 0)
   return completed === 1
 }
