@@ -81,7 +81,7 @@ async function rollover(turnID: string, at: number) {
     }
     expect(await store.getTurn(turnID)).toBeUndefined()
     expect((await store.get()).turnKeys?.[first.idempotencyKey]).toBeUndefined()
-    return row.generation
+    return { generation: row.generation, commitment: hash([await storage.get(submitKey), row]) }
   })
 }
 
@@ -92,9 +92,9 @@ it("links the retained steer after actor restart and detail rollover without inv
   const turnID = await admit(prompts)
   const now = Date.now()
   const at = now + TURN_RETENTION_MS + 1000
-  const generation = await rollover(turnID, at)
+  const { generation, commitment } = await rollover(turnID, at)
   await expect(runInDurableObject(object(), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
-  const selected = { generation, turnID, intentDigest: hash([null, "queue", first.text]).slice(0, 32), steerDigest: hash([later.text, "steer", false]) }
+  const selected = { generation, commitment, turnID, intentDigest: hash([null, "queue", first.text]).slice(0, 32), steerDigest: hash([later.text, "steer", false]) }
   const before = await runInDurableObject(object(), async (instance, { storage }) => {
     fixtureSDK(instance, prompts)
     expect(Date.now()).toBe(at)
@@ -112,6 +112,14 @@ it("links the retained steer after actor restart and detail rollover without inv
     expect(() => inspectRetained({ submission, control: other }, selected)).toThrow("Different turn")
     expect(() => inspectRetained({ submission, control: { ...control, director: "invented" } }, selected)).toThrow("invalid")
     expect(() => inspectRetained({ submission, control }, { ...selected, generation: crypto.randomUUID() })).toThrow("Different operation")
+    for (const target of [{ ...control.target, sessionID: "ses_other" }, { ...control.target, reservationID: "other" }]) {
+      expect(() => inspectRetained({ submission, control: { ...control, target } }, selected)).toThrow("commitment")
+    }
+    expect(() => inspectRetained({ submission, control: undefined }, selected)).toThrow("invalid")
+    const report = inspectRetained({ submission, control }, selected)
+    for (const value of [turnID, generation, first.text, later.text, commitment, selected.intentDigest, selected.steerDigest]) {
+      expect(JSON.stringify(report).includes(value)).toBe(false)
+    }
     return storage.list()
   })
   expect((await send(first, true, false)).status).toBe(401)
