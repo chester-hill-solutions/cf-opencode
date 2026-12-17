@@ -84,8 +84,9 @@ function matchesAssignment({ pin, seal, source, check }: Records) {
   return same(source.snapshot) && same(seal) && digest(pin) === seal.pinSHA256 && digest(check) === seal.checkSHA256
 }
 
-function matchesSource({ source: { snapshot: s }, pin, seal }: Records) {
-  return s.objectiveID === seal.objectiveID && s.objectiveRevision === seal.objectiveRevision &&
+function matchesSource({ source: { snapshot: s }, pin, seal }: Records, expected: string) {
+  return witness(s, pin.checker, pin.publicKey) === expected &&
+    s.objectiveID === seal.objectiveID && s.objectiveRevision === seal.objectiveRevision &&
     s.turnID === seal.turnID && s.approvalSHA256 === pin.approvalSHA256 && s.bindingSHA256 === pin.bindingSHA256 &&
     s.tree === seal.proof.tree && s.patch === seal.proof.patch && s.workspace === seal.proof.workspace
 }
@@ -122,14 +123,15 @@ export async function inspectCoding(input: unknown, expected: string, scope: str
   const parsed = records.safeParse(input)
   if (!parsed.success) throw new Error("Missing or malformed coding evidence")
   const rows = parsed.data
-  const { pin, check, seal } = rows
+  const { check, seal } = rows
   if (!matchesApproval(rows, scope)) throw new Error("Different approval or scope")
-  if (witness(rows.source.snapshot, pin.checker, pin.publicKey) !== expected || !matchesSource(rows) ||
-    !matchesAssignment(rows) ||
+  const headRevision = rows.head.revision
+  if (headRevision < seal.objectiveRevision) throw new Error("Objective head predates approved revision")
+  if (!matchesSource(rows, expected) || !matchesAssignment(rows) ||
     !await signedObservation(rows) || !accounting(rows)) throw new Error("Inconsistent coding evidence")
   return {
     source: "private loopback retained rows", revision: seal.objectiveRevision,
-    historicalRevision: rows.head.revision !== seal.objectiveRevision, approval: "claimed creator-owner binding",
+    headRevision, historicalRevision: headRevision > seal.objectiveRevision, approval: "claimed creator-owner binding",
     effect: "historical signed patch observation", currentByteAvailability: "unknown",
     check: check.pass ? "passed" : "failed", completionClaim: check.completed,
     reportedStatus: seal.status, reportedUsage: seal.costUSD === null ? "unknown" : "priced",
