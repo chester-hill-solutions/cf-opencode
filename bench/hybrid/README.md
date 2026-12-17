@@ -146,6 +146,22 @@ receipt in the ledger transaction releases the binding; the controller
 disconnects after commit. A fresh process replays without connecting.
 This releases workspace access, not candidate bytes or review state (#485).
 
+[Terminal commit rejection (#464)](../../docs/evidence/hybrid-owner-rollback-464.json)
+records the `lost-reply` entry from each command above. After Stow restarts,
+read back the staged original receipt and `released` owner in one transaction.
+As in #457, hold a SQLite shared reader through COMMIT (`SQLITE_BUSY`,
+allow ten seconds) or insert a deferred PGlite foreign-key violation
+(`23503`). The callback must finish and COMMIT must fail. Check the same
+client remains connected and the unresolved intent is unchanged both
+before and after closing and reopening the controller database.
+
+Advance the generation and refuse lookup, disposal and dispatch with the
+old token. The new owner inspects the original candidate, commits the same
+receipt and disconnects once, even with repeated disposal. The count tracks
+controller release, excluding transport replacement during Stow restart.
+Both lookups together issue zero PUTs. Another process replays the receipt
+without a connection. These are known rollbacks, not power-loss tests.
+
 The fixture serializes tool PUTs and handoff on one controller database.
 It assumes exclusive directory ownership and waits for process death
 before reopening. It does not revoke credentials held by another process

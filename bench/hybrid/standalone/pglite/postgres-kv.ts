@@ -1,15 +1,14 @@
+import { deferForeignKeyFailure, initializePair, scope } from "./pair-store"
 import { PGlite, type Transaction } from "@electric-sql/pglite"
 import type { StandaloneConversationTransaction as KV } from "../../../../scripts/standalone-conversation-storage"
 
 // Parent waits for child death before reopen; no directory lock here.
 export async function openFixtureLedger(path: string, initialize = false) {
   const db = await PGlite.create(path, { relaxedDurability: false })
-  if (initialize) {
-    await db.exec("CREATE TABLE kv(scope text, key text, value jsonb NOT NULL, PRIMARY KEY(scope,key))")
-  }
+  if (initialize) await initializePair(db)
   return {
-    transaction<T>(run: (tx: KV) => Promise<T>) {
-      return db.transaction(tx => run(postgresKV(tx, "workspace")))
+    transaction<T>(run: (tx: KV, rejectCommit: () => Promise<unknown>) => Promise<T>) {
+      return db.transaction(tx => run(postgresKV(tx, scope), () => deferForeignKeyFailure(tx)))
     },
     close: () => db.close(),
   }
