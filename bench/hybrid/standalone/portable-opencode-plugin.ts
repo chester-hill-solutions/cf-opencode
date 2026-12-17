@@ -1,9 +1,9 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
-import { createWorkspaceToolsPlugin } from "../../../src/conversation/workspace-file-tools.ts"
+import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
-import { nativeWriterTools } from "../../../src/conversation/native-check-tools.ts"
+import { nativeWriterTools, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
 const providerID = Provider.ID.make("portable-opencode-fixture")
@@ -166,8 +166,12 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     return
   }
   const workspace = workspacePeerPort(process.env.PORTABLE_WORKSPACE_ORIGIN, process.env.PORTABLE_WORKSPACE_PEER)
-  const scoped = { tool: { async transform(register: Parameters<typeof ctx.tool.transform>[0]) {
-    await ctx.tool.transform(register)
+  const scoped: Parameters<ScopedToolPlugin["setup"]>[0] = { tool: { async transform(register) {
+    await ctx.tool.transform(tools => register({ add(tool) {
+      // Neither the owner peer nor the admission file can fence a disposition
+      // inside the standalone SQLite receipt transaction.
+      if (tool.name !== workspaceToolNames.discard) tools.add(tool)
+    } }))
   } } }
   const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
   try {
