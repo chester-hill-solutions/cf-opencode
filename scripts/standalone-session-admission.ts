@@ -6,6 +6,7 @@ import type { ConversationDeliveryControls, DeliveryControlResult } from "../src
 import { ConversationMessagePipeline } from "../src/conversation/message-pipeline"
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
+import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import {
   openStandaloneConversationStorage,
@@ -103,7 +104,7 @@ export interface StandaloneSessionAdmission {
   wakeOnce(): Promise<boolean>
   /** Stop the wake timer and wait for an in-flight wake; reopening starts it again. */
   suspendWakes(): Promise<void>
-  status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number }>
+  status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number; dispatch?: UnknownDispatch }>
   close(): Promise<void>
 }
 
@@ -338,6 +339,47 @@ async function lookupActiveToolOwner(
   } catch { return undefined }
 }
 
+interface UnknownDispatch {
+  outcome: "unknown"
+  operationID: string
+  action: "reconcile-before-retry"
+}
+
+function unresolvedDispatch(state: ConversationState): UnknownDispatch | undefined {
+  if (state.phase !== "admitting" || !state.sessionID) return
+  const operationID = state.budgetReservation?.reservationID
+  const turn = state.turns?.find(candidate => candidate.id === state.turnID)
+  if (!operationID || !activeDispatchedOwner(state, state.sessionID, operationID, turn)) return
+  return { outcome: "unknown", operationID, action: "reconcile-before-retry" }
+}
+
+// A crash after the dispatch marker can leave an admitting turn without a
+// receipt. Only its own token may renew observation; never submit the prompt.
+async function prepareObservation(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
+  return storage.transaction(async tx => {
+    const jobs = standaloneSessionJobs(tx)
+    if ((await jobs.next())?.token !== due.token) return "stale"
+    if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) return "stale"
+    const state = await new ConversationStore(tx).get()
+    const owner = {
+      sessionID: state.sessionID,
+      reservationID: state.budgetReservation?.reservationID,
+      reservationDate: state.budgetReservation?.date,
+    }
+    if (!sameConversationJobOwner(due.payload, owner)) {
+      await jobs.acknowledge(due.kind, due.token)
+      return "stale"
+    }
+    if (unresolvedDispatch(state)) {
+      await jobs.observe(Date.now() + OBSERVE_RETRY_MS, { ...owner, reason: "dispatch-outcome-unknown" })
+      return "unknown"
+    }
+    if (hasDispatchedObservationOwner(state)) return "observe"
+    await jobs.acknowledge(due.kind, due.token)
+    return "stale"
+  })
+}
+
 function hasDispatchedObservationOwner(state: ConversationState): boolean {
   const reservationID = state.budgetReservation?.reservationID
   if (!state.turnID || !state.sessionID || !reservationID) return false
@@ -506,18 +548,20 @@ export async function openStandaloneSessionAdmission(
   // spinning, and a pump that settles consumes it.
   const observationWake = async (due: StandaloneSessionWake): Promise<boolean> => {
     if (!observer) return false
-    // A settled turn leaves a superseded observation wake behind; consume it
-    // instead of scheduling work no dispatched owner can satisfy.
-    if (due.kind === "turn:observe" && !await hasPersistedObservationOwner(storage, store)) {
-      await sessionJobs.acknowledge(due.kind, due.token)
-      return false
+    if (due.kind === "turn:observe") {
+      const decision = await prepareObservation(storage, due)
+      if (decision !== "observe") return decision === "unknown"
     }
     // Stale-admission recovery belongs to a dispatcher, not to observation.
     if (due.kind === "recovery:wake" && !(await store.get()).budgetReservation?.dispatched) return false
     const progressed = await observe()
     if (progressed) await sessionJobs.acknowledge(due.kind, due.token)
-    else if (due.kind === "turn:observe") await sessionJobs.observe(Date.now() + OBSERVE_RETRY_MS, due.payload)
-    else await sessionJobs.schedule(due.kind, Date.now() + OBSERVE_RETRY_MS, due.payload)
+    else await storage.transaction(async tx => {
+      const jobs = standaloneSessionJobs(tx)
+      if (await jobs.acknowledge(due.kind, due.token)) {
+        await jobs.schedule(due.kind, Date.now() + OBSERVE_RETRY_MS, due.payload)
+      }
+    })
     return progressed
   }
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
@@ -602,8 +646,13 @@ export async function openStandaloneSessionAdmission(
     wakeOnce,
     suspendWakes,
     async status() {
-      const state = await store.get()
+      const { state, dispatch } = await storage.transaction(async tx => {
+        const state = await new ConversationStore(tx).get()
+        const embedded = isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))
+        return { state, dispatch: embedded ? unresolvedDispatch(state) : undefined }
+      })
       return {
+        ...(dispatch ? { dispatch } : {}),
         phase: state.phase ?? "idle",
         ...(state.sessionID ? { sessionID: state.sessionID } : {}),
         ...(state.turnID ? { turnID: state.turnID } : {}),
