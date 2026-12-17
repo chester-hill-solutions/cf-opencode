@@ -64,10 +64,38 @@ async function runFixture(directory: string, mode: "commit" | "accept" | "tick",
       return
     }
     expect(code).toBe(0)
-    return (await new Response(child.stdout).text()).trim()
+    return await new Response(child.stdout).json() as { progressed: boolean; dispatch?: unknown }
   } finally {
     clearTimeout(timeout)
   }
+}
+
+async function readCommittedRetry(directory: string) {
+  const opened = await openStandaloneConversationStorage(directory, conversationID)
+  try {
+    const original = await opened.transaction(tx => standaloneSessionJobs(tx).next())
+    if (original?.kind !== "admission:retry") throw new Error("missing admission wake")
+    const queued = (await new ConversationStore(opened.storage).get()).queue?.[0]
+    if (!queued?.turnID) throw new Error("missing queued turn")
+    expect(original.payload.queueID).toBe(queued.id)
+    return { original, turnID: queued.turnID }
+  } finally {
+    await opened.close()
+  }
+}
+
+async function expectPendingObservation(store: ConversationStore, jobs: ReturnType<typeof standaloneSessionJobs>,
+  turnID: string, accepted: string) {
+  const state = await store.get()
+  const hold = state.budgetReservation
+  if (!hold?.dispatched || !state.turnID) throw new Error("missing dispatched hold")
+  expect(state.turnID).toBe(turnID)
+  expect(await readFile(accepted, "utf8")).toBe(`msg_${hold.reservationID}\n`)
+  const observation = await jobs.next()
+  if (observation?.kind !== "turn:observe") throw new Error("missing observation wake")
+  expect(observation.time).toBeGreaterThan(start + 1)
+  expect(observation.payload.reservationID).toBe(hold.reservationID)
+  return { hold, observation }
 }
 
 test("no-client restart drains a committed retry once and holds an unconfirmed prompt after SIGKILL", async () => {
@@ -77,42 +105,64 @@ test("no-client restart drains a committed retry once and holds an unconfirmed p
   try {
     await runFixture(directory, "commit")
     expect(await Bun.file(accepted).exists()).toBe(false)
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const original = await opened.transaction(tx => standaloneSessionJobs(tx).next())
-    if (original?.kind !== "admission:retry") throw new Error("missing admission wake")
-    const queued = (await new ConversationStore(opened.storage).get()).queue?.[0]
-    if (!queued?.turnID) throw new Error("missing queued turn")
-    expect(original.payload.queueID).toBe(queued.id)
-    await opened.close()
-    opened = undefined
+    const { original, turnID } = await readCommittedRetry(directory)
 
     await runFixture(directory, "accept", start + 1)
     opened = await openStandaloneConversationStorage(directory, conversationID)
     const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
     const store = new ConversationStore(opened.storage)
-    const state = await store.get()
-    const hold = state.budgetReservation
-    if (!hold?.dispatched || !state.turnID) throw new Error("missing dispatched hold")
-    expect(state.turnID).toBe(queued.turnID)
-    expect(await readFile(accepted, "utf8")).toBe(`msg_${hold.reservationID}\n`)
-    const observation = await jobs.next()
-    if (observation?.kind !== "turn:observe") throw new Error("missing observation wake")
-    expect(observation.time).toBeGreaterThan(start + 1)
-    expect(observation.payload.reservationID).toBe(hold.reservationID)
+    const { hold, observation } = await expectPendingObservation(store, jobs, turnID, accepted)
 
     // Deliver the original envelope again, including its token.
     await opened.storage.put("sessionJob:admission:retry", original)
-    expect(await runFixture(directory, "tick", start + 1)).toBe("true")
+    expect(await runFixture(directory, "tick", start + 1)).toMatchObject({ progressed: true })
     expect(await jobs.next()).toEqual(observation)
-    expect(await runFixture(directory, "tick", observation.time - 1)).toBe("false")
+    expect(await runFixture(directory, "tick", observation.time - 1)).toMatchObject({ progressed: false })
     expect(await jobs.next()).toEqual(observation)
 
-    // #458: the adapter currently consumes this wake while still admitting.
-    // Check the unresolved effect independently of the missing reconciliation.
-    expect(await runFixture(directory, "tick", observation.time)).toBe("false")
     expect((await store.get()).budgetReservation).toEqual(hold)
-    expect(await store.getTurn(state.turnID)).toMatchObject({ state: "dispatched", reservationID: hold.reservationID })
+    expect(await store.getTurn(turnID)).toMatchObject({ state: "dispatched", reservationID: hold.reservationID })
+
+    const dispatch = { outcome: "unknown", operationID: hold.reservationID, action: "reconcile-before-retry" }
+    expect(await runFixture(directory, "tick", observation.time)).toMatchObject({ progressed: true, dispatch })
+    const retry = await jobs.next()
+    if (!retry) throw new Error("lost ambiguous dispatch wake")
+    expect(retry).toMatchObject({
+      kind: "turn:observe", payload: { reservationID: hold.reservationID, reason: "dispatch-outcome-unknown" },
+    })
+    expect(retry.time).toBeGreaterThan(observation.time)
+    expect(await jobs.acknowledge(observation.kind, observation.token)).toBe(false)
+    expect(await runFixture(directory, "tick", retry.time - 1)).toMatchObject({ progressed: false, dispatch })
+    expect(await jobs.next()).toEqual(retry)
+    expect((await store.get()).budgetReservation).toEqual(hold)
     expect(await readFile(accepted, "utf8")).toBe(`msg_${hold.reservationID}\n`)
+  } finally {
+    await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15000)
+
+test("a stale observation cannot renew itself against another dispatched operation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-stale-"))
+  let opened
+  try {
+    await runFixture(directory, "commit")
+    await runFixture(directory, "accept", start + 1)
+    opened = await openStandaloneConversationStorage(directory, conversationID)
+    const store = new ConversationStore(opened.storage)
+    const before = await store.get()
+    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
+    const wake = await jobs.next()
+    if (!wake || !before.budgetReservation) throw new Error("missing dispatched owner")
+    await jobs.observe(wake.time, { ...wake.payload, reservationID: "previous-operation" })
+
+    expect(await runFixture(directory, "tick", wake.time)).toMatchObject({
+      progressed: false,
+      dispatch: { outcome: "unknown", operationID: before.budgetReservation.reservationID },
+    })
+    expect(await jobs.next()).toBeUndefined()
+    expect(await store.get()).toEqual(before)
+    expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${before.budgetReservation.reservationID}\n`)
   } finally {
     await opened?.close()
     await rm(directory, { recursive: true, force: true })

@@ -76,7 +76,8 @@ else {
   const host = await openFixture(directory, mode === "accept")
   try {
     // One timer tick, without an incoming message or connected client.
-    console.log(JSON.stringify(await host.wakeOnce()))
+    const progressed = await host.wakeOnce()
+    console.log(JSON.stringify({ progressed, dispatch: (await host.status()).dispatch }))
   } finally {
     await host.close()
   }
