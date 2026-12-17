@@ -1,6 +1,7 @@
 # Local repository broker rehearsal
 
-After the frozen Bun installs in the root and `runtime/opencode`, run
+After the frozen Bun installs in the root, `runtime/opencode` and
+`bench/hybrid/storage` (native Stow 0.4.4), run
 `bun --no-env-file scripts/smoke-repository-runtime.ts` from the root.
 CI runs the same command. It needs loopback access, Git, Node and Bun.
 It needs no cloud account, container daemon, provider key or live service.
@@ -121,7 +122,7 @@ At `3d5293c`, one successful edit settled three charges totaling
 $0.00006. Its local check passed in memory. After both stores restarted,
 the operator could only see a running Work turn without the result.
 
-All five local OpenCode scenarios now recover the same result twice
+All six local OpenCode scenarios recover the same result twice
 after restarting both Work and Settings. Neither read changes stored
 data or adds a provider send. The normal case closes the original Work
 turn. A passed check alone cannot turn an interruption into completion.
@@ -129,6 +130,7 @@ turn. A passed check alone cannot turn an interruption into completion.
 | Last step after patch | Model sends | Known USD | Final held USD | Expected result |
 | --- | ---: | ---: | ---: | --- |
 | Finish normally | 3 | 0.00006 | 0 | `verified-local`, one execution |
+| Finish with 999 instead of 1000 mills | 3 | 0.00006 | 0 | `failed`, readable bytes fail the criterion |
 | Cancel before final send | 2 | 0.00004 | 0 | `interrupted`, no third inference |
 | Cancel with final send in flight | 3 | 0.00006 | 0 | `interrupted`, charge settles and output is withheld |
 | Drop usage acknowledgement | 3 | 0.00006 | 0 | `interrupted`, replay settles once |
@@ -150,6 +152,36 @@ launch, hosted checkout, native traffic interception, sandbox confinement,
 real model quality, live billing or cross-machine restore is established here.
 
 ## What qualifies locally
+
+The normal, wrong-scale and lost-provider-response cases also check a
+**fixture-only** link to Stow. The local
+host imports the pinned base and applies the two-file checkout's change
+under the approved turn's single logged `patch_contract` call. OpenCode
+edits Git, not Stow. The host checks both revisions against Git outside
+the writer. The repository workspace digest is not a Stow revision ID.
+The test stores the operation, parent and selected ID with the original
+source facts in the Conversation result transaction. That transaction
+does not include the prior Stow write or any provider send.
+
+Roll back the first result transaction, then lose the caller's reply after
+commit. Stow has already recorded a terminal outcome: this does **not**
+simulate a crash between publication and persistence of the edit receipt.
+Before any finalizer retry, evict Conversation and Settings, advance Stow
+HEAD with identical files and reopen the service and SQLite edit ledger.
+The [host](continuity.ts) also stages a readable losing edit. Reject it,
+a different committed operation and a substituted parent or revision.
+Withholding intermediate ancestry must give `unknown` even when the
+terminal receipt exists. Count Stow PUTs separately from the intentional
+competing writes.
+The owner lookup must revalidate the claimed approval and retained patch,
+select the committed ledger result and reconstruct the selected tree
+without writing to Stow or reissuing authority. A fresh independent checker
+compares the retained patch against a clean reconstruction from the selected
+Stow files and modes. Its observation must agree with the original pinned
+check; it cannot replace the signature or grant acceptance. The later HEAD is not the
+answer. Missing bytes prevent reconstruction even if signed metadata remains.
+The witness is private test instrumentation, not a production recovery API
+or an acceptance decision.
 
 The [checker](check.ts) covers one fixed request to change contract.json to
 mills, with one criterion that a dollar equals 1000 mills. It pins that text

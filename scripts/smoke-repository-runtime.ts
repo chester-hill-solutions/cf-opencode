@@ -2,36 +2,55 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
+import { openContinuity, type Recovery } from "./repository-runtime/continuity"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
+let continuity: Awaited<ReturnType<typeof openContinuity>> | undefined
 async function continueActive(command: { reply?: string; finish?: string; sign?: WireEvidence }) {
   if (!active) throw new Error("Missing runtime")
   if (command.reply) return active.reply(command.reply)
   if (command.finish !== undefined) return active.finish(command.finish)
   if (!command.sign) throw new Error("Unexpected runtime command")
   const value = await active.sign(command.sign)
+  const selection = await continuity?.commit(command.sign.snapshot)
   await active.close()
   active = undefined
-  return value
+  return { ...value, selection }
+}
+
+async function start(input: Launch, checker: Awaited<ReturnType<typeof independentChecker>>) {
+  await continuity?.close()
+  continuity = undefined
+  const run = await mkdtemp(join(scratch, "case-"))
+  active = await launch(run, input, checker)
+  const { mode, sessionID: _session, token: _token, ...plan } = input
+  if (mode === "complete" || mode === "failed" || mode === "unknown") {
+    continuity = await openContinuity(run, plan, mode !== "unknown")
+  }
+  reviewer = undefined
+  return active.next()
 }
 
 async function exchange(request: Request) {
-  const command = await request.json() as { pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence }
-  if (command.pin && !active && !reviewer) {
+  const command = await request.json() as {
+    pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
+    advance?: boolean; recover?: Recovery
+  }
+  if (active) return continueActive(command)
+  if (continuity) {
+    if (command.advance) return continuity.advance()
+    if (command.recover) return continuity.recover(command.recover)
+  }
+  if (command.pin && !reviewer) {
     reviewer = await independentChecker()
     return reviewer.pin
   }
-  if (command.start && !active && reviewer) {
-    const run = await mkdtemp(join(scratch, "case-"))
-    active = await launch(run, command.start, reviewer)
-    reviewer = undefined
-    return active.next()
-  }
-  return continueActive(command)
+  if (command.start && reviewer) return start(command.start, reviewer)
+  throw new Error("Unexpected loopback command")
 }
 
 const server = Bun.serve({
@@ -54,5 +73,6 @@ try {
 } finally {
   await server.stop(true)
   await active?.close()
+  await continuity?.close()
   await rm(scratch, { force: true, recursive: true })
 }
