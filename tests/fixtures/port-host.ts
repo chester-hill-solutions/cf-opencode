@@ -1,0 +1,126 @@
+import { appendFileSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import assert from "node:assert/strict"
+import { openStandaloneConversationStorage } from "../../scripts/standalone-conversation-storage"
+import { openStandaloneFetch } from "../../scripts/standalone-fetch"
+import { standaloneSessionJobs } from "../../scripts/standalone-session-jobs"
+import { makeClient } from "../../src/opencode"
+import { handleSettingsAccountingRequest } from "../../src/settings-usage-ledger"
+import { ConversationStore } from "../../src/state"
+import { conversationKey } from "../../src/tenancy"
+import { agentSettingsName, type SettingsHandle } from "../../src/vault"
+import { usageLogResponse } from "../../test/helpers/usage-log"
+import { input, localName, origin, sessionRequest } from "./fetch-session"
+
+const pending = async () => false
+export const token = (tenant: string) => "fixture-" + tenant
+export const accepted = (directory: string, tenant: string) => join(directory, tenant + ".accepted")
+
+// Same deployment inventory at every boot. No receipt, queue key, deadline
+// or selected actor is passed back to the scheduler.
+export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown") {
+  let interrupted = 0
+  const settings = new Map<string, SettingsHandle>()
+  const scopes = await Promise.all(["default", "second"].map(async tenant => {
+    const agent = { tenantID: tenant, agentID: "default" }
+    const address = conversationKey(agent, localName)
+    const name = agentSettingsName(agent)
+    const ledger = await openStandaloneConversationStorage(directory, name)
+    const actor = await openStandaloneConversationStorage(directory, address)
+    if (mode === "submit") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+    settings.set(name, {
+      async fetch(url, init) {
+        const request = new Request(String(url), init)
+        if (new URL(request.url).pathname === "/usage/reserve") {
+          const { reservationID } = await request.clone().json() as { reservationID: string }
+          appendFileSync(join(directory, tenant + ".reserved"), reservationID + "\n")
+        }
+        return await handleSettingsAccountingRequest(request, {
+          transaction: run => ledger.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+        }, {}) ?? new Response(null, { status: 404 })
+      },
+    })
+    // Maintenance clears between immediate claim and the queue fallback.
+    let maintenance = mode === "submit"
+    const sessionID = "ses_" + tenant
+    const session = {
+      stateDirectory: directory, workspaceDirectory: directory,
+      recovery: {
+        active: () => false, pumping: () => false, pendingUpgrade: pending, providerRepairPending: pending,
+        workspacePending: pending, upgradePending: pending,
+        async pendingMaintenance() {
+          const blocked = maintenance
+          maintenance = false
+          return blocked
+        },
+      },
+      async beforeDispatch() {},
+      openCode: {
+        async createSession() { return { id: sessionID } },
+        async getSession(id: string) { return { id } },
+        async context() { return [] },
+        async prompt(id: string, text: string, options: { id: string }) {
+          assert.equal(id, sessionID)
+          assert.equal(text, input.text)
+          appendFileSync(accepted(directory, tenant), options.id + "\n")
+          if (mode === "interrupt" && import.meta.main) {
+            if (++interrupted === 2) process.kill(process.pid, "SIGKILL")
+            await new Promise<never>(() => {})
+          }
+          return { accepted: true }
+        },
+      },
+      observation: {
+        verifyWorkspace: async () => true,
+        client: () => makeClient(async url => {
+          if (mode !== "settle") throw new Error("No external receipt")
+          const path = new URL(url instanceof Request ? url.url : url).pathname
+          if (path.endsWith("/permission")) return Response.json({ data: [] })
+          const messages = [
+            { id: readFileSync(accepted(directory, tenant), "utf8").trim(), type: "user", content: [{ type: "text", text: input.text }] },
+            { id: "answer", type: "assistant", finish: "stop", cost: 0.01, tokens: { input: 2, output: 1 },
+              content: [{ type: "text", text: tenant + " final" }] },
+          ]
+          if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
+          if (path.endsWith("/context")) return Response.json({ data: messages })
+          throw new Error("Unexpected observation")
+        }),
+      },
+    }
+    return { tenant, actor, address, ledger, binding: { agent, localName, developerToken: token(tenant), session } }
+  }))
+  const host = await openStandaloneFetch({ origin, settings, bindings: scopes.map(scope => scope.binding) })
+  return {
+    scopes, fetch: host.fetch,
+    async close() {
+      await host.close()
+      await Promise.all(scopes.flatMap(scope => [scope.actor.close(), scope.ledger.close()]))
+    },
+  }
+}
+
+if (import.meta.main) {
+  const [, , directory, mode] = process.argv
+  assert(directory && (mode === "submit" || mode === "interrupt"))
+  const host = await launch(directory, mode)
+  if (mode === "submit") {
+    for (const { tenant, actor } of host.scopes) {
+      const response = await host.fetch(sessionRequest(tenant, token(tenant), "messages", { body: input }))
+      assert.equal(response.status, 202)
+      const receipt = await response.json() as { turn: { id: string }; queue: { id: string } }
+      const state = await new ConversationStore(actor.storage).get()
+      const wake = await actor.transaction(tx => standaloneSessionJobs(tx).next())
+      assert(wake && wake.kind === "admission:retry")
+      assert.equal(wake.payload.queueID, receipt.queue.id)
+      assert.equal(state.queue?.[0]?.turnID, receipt.turn.id)
+      assert.equal(state.queue?.[0]?.id, receipt.queue.id)
+      const turn = state.turns?.[0]
+      assert(turn && turn.id === receipt.turn.id)
+      appendFileSync(join(directory, tenant + ".receipt"), JSON.stringify({ turn, wake }))
+    }
+    process.kill(process.pid, "SIGKILL")
+  }
+  // Keep the disposable child alive for the host's unref'ed scheduler.
+  await new Promise(resolve => setTimeout(resolve, 12_000))
+  throw new Error("No interruption")
+}
