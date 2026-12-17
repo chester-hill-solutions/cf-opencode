@@ -8,6 +8,7 @@ export const workspaceToolNames = Object.freeze({
   read: "workspace_read_file",
   edit: "workspace_edit_files",
   editResult: "workspace_edit_result",
+  discard: "workspace_discard_edit",
 })
 
 export { WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"
@@ -54,11 +55,13 @@ type Intent = {
   inputDigest: string
   candidateID: string
   expectedRevision: string
+  discarded?: true
   result?: EditResult
 }
 type EditResult =
   | { status: "committed"; revisionID: string; parentRevision: string }
   | { status: "conflict"; candidateRevision: string; parentRevision: string; headRevision: string }
+  | { status: "discarded"; candidateRevision: string; parentRevision: string; headRevision: string }
   | { status: "queued"; candidateRevision: string; parentRevision: string; headRevision: string }
   | { status: "unknown"; candidateRevision: string; parentRevision: string; headRevision: string }
 
@@ -191,11 +194,16 @@ async function claimIntent(ledger: WorkspaceToolLedger, key: string, proposed: I
   })
 }
 
-async function saveResult(ledger: WorkspaceToolLedger, key: string, intent: Intent, result: EditResult): Promise<void> {
-  await ledger.transaction(async transaction => {
+async function saveResult(ledger: WorkspaceToolLedger, key: string, intent: Intent, result: EditResult): Promise<EditResult> {
+  if (!terminal(result)) return result
+  return ledger.transaction(async transaction => {
     const current = await transaction.get<unknown>(key)
     if (!sameIntent(current, intent) || current.candidateID !== intent.candidateID) throw new Error("workspace tool intent changed during publication")
+    // A delayed inspection must not overwrite a terminal decision.
+    const saved = savedResult(current)
+    if (saved) return saved
     await transaction.put(key, { ...current, result })
+    return result
   })
 }
 
@@ -252,12 +260,14 @@ function terminal(result: EditResult | undefined) {
   return result?.status === "committed" || result?.status === "conflict"
 }
 
-async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent): Promise<EditResult> {
+function savedResult(intent: Intent): EditResult | undefined {
   const stored = validateResult(intent.result, intent)
-  if (stored && terminal(stored)) return stored
-  const recovered = await inspectIntent(options.workspace, intent)
-  if (terminal(recovered)) await saveResult(options.ledger, key, intent, recovered)
-  return recovered
+  if (stored?.status === "conflict" && intent.discarded) return { ...stored, status: "discarded" }
+  return terminal(stored) ? stored : undefined
+}
+
+async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent): Promise<EditResult> {
+  return savedResult(intent) ?? saveResult(options.ledger, key, intent, await inspectIntent(options.workspace, intent))
 }
 
 function unknownResult(intent: Intent, headRevision = "unknown"): EditResult {
@@ -311,12 +321,9 @@ async function resolveEdit(
       edits: input.edits.map(edit => ({ path: edit.path, data: edit.text, ...(edit.executable === undefined ? {} : { executable: edit.executable }) })),
     })
     const result = validateResult(value, claimed.intent) ?? unknownResult(claimed.intent)
-    if (terminal(result)) await saveResult(options.ledger, key, claimed.intent, result)
-    return result
+    return await saveResult(options.ledger, key, claimed.intent, result)
   } catch {
-    const result = await inspectIntent(options.workspace, claimed.intent)
-    if (terminal(result)) await saveResult(options.ledger, key, claimed.intent, result)
-    return result
+    return resultIntent(options, key, claimed.intent)
   }
 }
 
@@ -324,18 +331,24 @@ function toolText(value: unknown): string {
   return JSON.stringify(value)
 }
 
-async function observeEdit(options: WorkspaceToolsPluginOptions, raw: unknown, context: unknown) {
+async function editReceipt(options: WorkspaceToolsPluginOptions, raw: unknown, context: unknown, discard = false) {
   if (!record(raw) || !hasExactKeys(raw, "candidateRevision")) throw new TypeError("workspace edit result requires a candidate revision")
   const candidate = checkedRevision(raw.candidateRevision, "candidate revision")
   const call = openCodeToolIdentity(context)
   const { sessionID } = call
   const operationID = boundedID(await options.operationID(call), "operation id")
+  if (discard) await options.editTurnID?.(call, operationID)
   const receipt = await options.ledger.transaction(async tx => {
     const key = await tx.get<string>(editHandleKey(operationID, sessionID, candidate))
     if (!key) throw new Error("No edit receipt for this operation")
     const intent = await tx.get<Intent>(key)
     if (!intent || intent.operationID !== operationID || intent.sessionID !== sessionID || intent.candidateID !== candidate) {
       throw new Error("No edit receipt for this operation")
+    }
+    if (discard && !intent.discarded) {
+      if (validateResult(intent.result, intent)?.status !== "conflict") throw new Error("Inspect a confirmed conflict before discarding")
+      intent.discarded = true
+      await tx.put(key, intent)
     }
     return { key, intent }
   })
@@ -402,7 +415,14 @@ export function createWorkspaceToolsPlugin(options: WorkspaceToolsPluginOptions)
         description: "Inspect this operation's queued or interrupted edit using its candidate revision.",
         options: { codemode: true },
         input: { type: "object", properties: { candidateRevision: { type: "string" } }, required: ["candidateRevision"], additionalProperties: false },
-        async execute(raw, context) { return { content: toolText(await observeEdit(options, raw, context)) } },
+        async execute(raw, context) { return { content: toolText(await editReceipt(options, raw, context)) } },
+      })
+      tools.add({
+        name: workspaceToolNames.discard,
+        description: "Explicitly discard this operation's confirmed conflicting edit. Keeps immutable history; never changes the head or cancels queued work.",
+        options: { codemode: true },
+        input: { type: "object", properties: { candidateRevision: { type: "string" } }, required: ["candidateRevision"], additionalProperties: false },
+        async execute(raw, context) { return { content: toolText(await editReceipt(options, raw, context, true)) } },
       })
       tools.add({
         name: workspaceToolNames.edit,

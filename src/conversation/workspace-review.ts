@@ -309,7 +309,7 @@ export async function restoreWorkspaceReview(request: Request, ports: ReviewRest
   catch { return restoreRefusal(503, "WORKSPACE_REVIEW_RESTORE_FAILED", "The workspace could not be restored. Check its recovery status and try again.") }
 }
 
-async function readReview(
+export async function readReview(
   binding: WorkspaceRepositoryBinding | null,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,

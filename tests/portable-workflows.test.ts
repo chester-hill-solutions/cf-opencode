@@ -14,6 +14,7 @@ function change(file: string, token: string, replacement: string): Read {
 }
 
 const mutations = [
+  ["src/conversation/workspace-file-tools.ts", 'discard: "workspace_discard_edit"', 'discard: "workspace_erase_edit"', "tool:workspace_erase_edit"],
   ["src/branch-status-app.ts", 'server.registerResource("branch-status"', 'server.registerResource("unreviewed"', "resource:unreviewed"],
   ["src/workspace-team-route.ts", '"GET members":', '"GET guests": "guests", "GET members":', "GET:/api/workspace/guests"],
   ["src/slack-workspace-commands.ts", 'if (args === "discard")', 'if (args === "erase")', "slack:workspace:erase"],
