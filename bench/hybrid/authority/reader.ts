@@ -129,8 +129,9 @@ export async function inspectCoding(input: unknown, expected: string, scope: str
     !await signedObservation(rows) || !accounting(rows)) throw new Error("Inconsistent coding evidence")
   return {
     source: "private loopback retained rows", revision: seal.objectiveRevision,
-    historical: rows.head.revision !== seal.objectiveRevision, approval: "claimed creator-owner binding",
-    effect: "retained local patch", check: check.pass ? "passed" : "failed", completionClaim: check.completed,
+    historicalRevision: rows.head.revision !== seal.objectiveRevision, approval: "claimed creator-owner binding",
+    effect: "historical signed patch observation", currentByteAvailability: "unknown",
+    check: check.pass ? "passed" : "failed", completionClaim: check.completed,
     reportedStatus: seal.status, reportedUsage: seal.costUSD === null ? "unknown" : "priced",
     director: "unknown", authorizer: "unknown", executor: "unknown", acceptor: "unknown",
     accepted: false, grantsAuthority: false,

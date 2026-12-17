@@ -11,7 +11,8 @@ export async function report() {
       command: "bun run test:workers test/portable-authority.test.ts test/slack-reviewed-draft-episode.test.ts",
       coding: {
         command: "bun --no-env-file scripts/smoke-repository-runtime.ts",
-        records: ["source snapshot", "checker pin", "signed check", "result seal"],
+        records: ["source snapshot metadata", "checker pin", "signed check", "result seal"],
+        readerLimit: "historical signed patch observation only", currentByteAvailability: "unknown",
         limits: "Synthetic owner and provider; no authenticated four-role history, steer join or publication",
       },
       unresolved: ["director", "authorizer", "executor", "acceptor", "grant revision", "observed effect and usage on the steered turn"],

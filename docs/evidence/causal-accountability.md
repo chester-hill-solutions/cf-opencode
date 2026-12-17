@@ -74,7 +74,7 @@ or call dispatch. Direct test storage access is not a public inspection API.
 | --- | --- | --- |
 | Settings objective head → Work admission | [Claimed approval](../../src/objective-repository.ts) binds creator/owner hash, objective/revision, input, criteria, settings and provider versions, budget, session, turn and grant fingerprint. Compare its ID with `repository-admission:v1` and its digest with the checker pin. | Owner binding is a historical reference. Neither the verified human behind a session nor a distinct director/authorizer is demonstrated by the synthetic host. |
 | Broker → assignment | [At-use checks](../../src/provider-channel/repository-broker-authority.ts) resolve branch, dispatch audience, current policy and live generation. [Assignment](../../src/provider-channel/repository-result-proof.ts) commits fingerprint, session, generation, branch and base. | Logical tenant/agent is not proof of a specific executing process or a delegated actor chain. No reusable capability is exported. |
-| Source → criterion | [Encrypted capture](../../src/provider-channel/repository-source.ts) keyed by approval digest; [independent checker](../../scripts/repository-runtime/check.ts) verifies recovered bytes, clean base, tree and checker identity before signing. Reader compares the retained snapshot to a separate in-memory selection, pin, Ed25519 statement and final proof. | Local patch observation only. The checker attests to one criterion, not human acceptance, a remote effect or independent infrastructure. |
+| Source → criterion | [Encrypted capture](../../src/provider-channel/repository-source.ts) keyed by approval digest; [independent checker](../../scripts/repository-runtime/check.ts) verifies recovered bytes, clean base, tree and checker identity before signing. Reader compares the retained snapshot to a separate in-memory selection, pin, Ed25519 statement and final proof. | Historical signed patch observation only. The reader never reads the encrypted bytes; current availability is unknown. The checker attests to one criterion, not human acceptance, a remote effect or independent infrastructure. |
 | Seal → usage | [Result](../../src/provider-channel/repository-result.ts) commits pin, check and ledger digests. Reader reports the seal's price state. [Settings verifier](../../src/provider-channel/repository-result-ledger.ts) separately checks calls against holds, retirements, sources and daily totals. | Reader does not independently reprice calls. Unknown remains unknown after release. Interrupted work may have a passing check. No accepting verdict or publication. |
 
 The reader exports only fixed labels, status, booleans and revision. The
@@ -82,7 +82,21 @@ scope comparison uses the selected tenant, agent, owner subject and original
 conversation. No identity hash, key, patch, signature, prompt, cost ledger
 or private path leaves that inspection. A changed objective makes prior
 evidence historical. Missing approval, different scope, substituted signature
-even with a recomputed check hash, or a missing source cannot qualify.
+even with a recomputed check hash, or missing snapshot metadata fails the join.
+
+**Byte availability is a separate question.** `historicalRevision` only
+compares objective revisions. Even for the current revision, the reader
+reports `currentByteAvailability: "unknown"`. Only a fresh authorized read,
+decryption and verification against the original capture can establish
+availability at that time. A blob reference and a valid signature cannot.
+
+In the complete loopback case, after restart the authorized source read
+succeeds. The test deletes only the encrypted object from the local fixture
+bucket, confirms its absence and requires the source read to fail. The
+source row, including its snapshot and stale object reference, and both
+stores' digests remain unchanged. The reader verifies the historical
+statement with or without the reference and makes no recovery claim.
+This is a missing-object test, not proof of secure erasure.
 
 ## Proposed evidence contract and limits
 
