@@ -10,7 +10,7 @@ directories and project config and model fetch disabled.
 
 ```sh
 bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs --event-contract
-bun test bench/hybrid/standalone/event-contract.test.ts tests/work-register.test.ts
+bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts tests/work-register.test.ts
 bun run test:workers test/usage-sources.test.ts test/session-unreplayable.test.ts
 node bench/hybrid/harness/verify.mjs
 ```
@@ -26,7 +26,8 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   direct dependencies and locks. The probe also reads the installed client,
   server, schema, plugin and util in both trees, the root client and the
   benchmark SDK (all 2.4.2), and Effect (4.1.0). An injected SDK 2.4.3
-  fails before `Bun.spawn`; no lock or installed package is edited.
+  fails before either the native server or the Node workerd harness is
+  spawned by the contract tests; no lock or installed package is edited.
 - **Native server.** macOS arm64, Bun 1.4.4, `runtime/opencode/server.ts`,
   `events.persist: true` in `runtime/opencode/options.ts`. A fresh session has
   empty history. Submit `msg_fixture463replay` once. Hold the provider after
@@ -42,10 +43,17 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   `UnknownUsagePriceError`. The fixture rejects missing, foreign, skipped or
   mis-versioned rows and incorrect sync markers. These checks describe this
   bounded transcript, not general guarantees of the production reader.
-- **Light SDK.** The separate existing workerd verifier passed direct and
-  CodeMode submissions across object eviction, with two provider calls per
-  tool round trip, no native binding and no duplicate usage after a lost
-  acknowledgement. It does not exercise the HTTP disconnect or permission case.
+- **Light SDK (separate workerd receipt).** The contract test submits
+  `msg_aboiteau-hybrid-receipt-probe` once through `OpenCodeHarness`. The
+  fixture holds the first provider entry, aborts `session.log({follow:true})`
+  at watermark 5 and releases the model. After the tool round trip finishes,
+  evict the object. A read-only `after: 5` on the new instance must return
+  6–19 plus watermark 19. Compare the joined stream to the original identity
+  envelopes and match history IDs and both usage records (10/1 each).
+  The persisted counters must still show two model calls (one continuation)
+  and one tool read. This is an SDK disconnect, not HTTP, an in-flight
+  eviction or light permission qualification. The ordinary `verify.mjs`
+  separately exercises duplicate submissions and dropped accounting replies.
 - **Linux CI host.** The `check` job runs `event-contract.test.ts` as a
   direct process on `ubuntu-latest`. It reuses the root and runtime installs
   plus the harness graph from `scripts/portability/check.ts --install`. The test logs OS, architecture, Bun version, replay cursors and
@@ -74,6 +82,25 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
    the marker **after** interruption. The durable log still ends at the same
    interruption. The callback continued. No further model entry was observed
    through the final call-log read. The tool has no workspace access.
+
+## Interruption controls · PORT-5b1-CURSOR
+
+Each row uses a fresh session. The effect is a real local append by the
+synthetic tool **after** its permission check, independent of log status.
+At the pending request, save the synced prefix through `step.streamed` (10).
+Reopen from 10 and compare with the full log, then restart and compare the
+same cursor suffix, event identities, usage and pending list again.
+
+| Decision | Durable terminal | Tool appends | Model continuations |
+| --- | --- | ---: | ---: |
+| `once` while pending | succeeded | 1 | 1 |
+| interrupt, wait for terminal, then `once` | interrupted | **1 (qualification failed)** | 0 |
+| interrupt, wait for terminal, then `reject` | interrupted | 0 | 0 |
+
+The rejection control measures only this observation window through the
+post-restart reads. It cannot make a racing late approval safe. The smallest
+open gap on 2.4.2 is that interrupting does not invalidate the pending
+permission before a late `once` can release the callback.
 
 A terminal log alone cannot certify revocation. Keep this as a blocker for
 effectful integration until cancellation fences pending approvals and late
