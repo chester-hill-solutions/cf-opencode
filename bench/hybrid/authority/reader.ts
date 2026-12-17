@@ -124,12 +124,14 @@ export async function inspectCoding(input: unknown, expected: string, scope: str
   const rows = parsed.data
   const { pin, check, seal } = rows
   if (!matchesApproval(rows, scope)) throw new Error("Different approval or scope")
+  const headRevision = rows.head.revision
+  if (headRevision < seal.objectiveRevision) throw new Error("Objective head predates approved revision")
   if (witness(rows.source.snapshot, pin.checker, pin.publicKey) !== expected || !matchesSource(rows) ||
     !matchesAssignment(rows) ||
     !await signedObservation(rows) || !accounting(rows)) throw new Error("Inconsistent coding evidence")
   return {
     source: "private loopback retained rows", revision: seal.objectiveRevision,
-    historicalRevision: rows.head.revision !== seal.objectiveRevision, approval: "claimed creator-owner binding",
+    headRevision, historicalRevision: headRevision > seal.objectiveRevision, approval: "claimed creator-owner binding",
     effect: "historical signed patch observation", currentByteAvailability: "unknown",
     check: check.pass ? "passed" : "failed", completionClaim: check.completed,
     reportedStatus: seal.status, reportedUsage: seal.costUSD === null ? "unknown" : "priced",
