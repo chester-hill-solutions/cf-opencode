@@ -24,8 +24,8 @@ for (const kind of lifecycle) {
     }
   })
 
-  test(kind + " rejects cancellation, replacement, reset, sealing and malformed payloads", () => {
-    for (const change of [{ currentToken: undefined }, { currentToken: "replacement" }, { epoch: 2 }, { sealed: true }]) {
+  test(kind + " rejects cancellation, replacement, reset and malformed payloads", () => {
+    for (const change of [{ currentToken: undefined }, { currentToken: "replacement" }, { epoch: 2 }]) {
       expect(prepareLifecycleJob(job, { ...current, ...change }).action).toBe("stale")
     }
     for (const payload of [null, {}, { ...job.payload, dueAt: 99 }, { ...job.payload, epoch: -1 }, { ...job.payload, extra: true }, { ...job.payload, queueID: "foreign" }]) {
@@ -40,15 +40,36 @@ for (const kind of lifecycle) {
   })
 }
 
-test("v1 bootstrap only consumes its scheduled marker once", () => {
-  const job = delivery("legacy:bootstrap")
-  const decision = prepareLifecycleJob(job, current)
-  if (decision.action !== "bootstrap") throw new Error("expected migration")
-  expect(decision.consumed).toEqual({ version: 1, scheduled: false, consumed: true, dueAt: 100 })
-  for (const migration of [decision.consumed, undefined, { ...current.migration, dueAt: 200 }]) {
-    expect(prepareLifecycleJob(job, { ...current, migration }).action).toBe("stale")
+test("sealing still blocks every external lifecycle handler", () => {
+  for (const kind of ["checkpoint:retry", "lease:renew", "container:idle"] as const) {
+    expect(prepareLifecycleJob(delivery(kind), { ...current, sealed: true })).toEqual({ action: "stale" })
   }
 })
+
+for (const sealed of [true, false]) {
+  const job = delivery("legacy:bootstrap")
+  const state = { ...current, sealed, now: 200 }
+  test("v1 marker transitions once, rehydrating only when open (sealed=" + sealed + ")", () => {
+    const first = prepareLifecycleJob(job, state)
+    if (!("consumed" in first)) throw new Error("expected marker transition")
+    expect(first.consumed).toEqual({ version: 1, scheduled: false, consumed: true, dueAt: 100 })
+    const replay = prepareLifecycleJob(job, { ...state, migration: first.consumed })
+    expect([first.action, replay.action]).toEqual([sealed ? "consume-only" : "bootstrap", "stale"])
+    expect(prepareLifecycleJob(job, { ...state, receipt: "completed" })).toEqual({ action: "acknowledge" })
+    expect(prepareLifecycleJob(job, { ...state, receipt: "unresolved" })).toEqual({ action: "reconcile" })
+  })
+
+  test("v1 consumption requires a current due wake and matching marker (sealed=" + sealed + ")", () => {
+    expect(prepareLifecycleJob(job, { ...state, now: 99 })).toEqual({ action: "defer", rescheduleAt: 100 })
+    for (const change of [
+      { currentToken: undefined }, { currentToken: "replacement" }, { epoch: 2 }, { migration: undefined },
+      { migration: { ...state.migration, dueAt: 150 } }, { migration: { ...state.migration, scheduled: false } },
+      { migration: { ...state.migration, consumed: true } },
+    ]) {
+      expect(prepareLifecycleJob(job, { ...state, ...change })).toEqual({ action: "stale" })
+    }
+  })
+}
 
 test("a coalesced wake cannot shorten the checkpoint or waiting idle deadline", () => {
   const later = { ...current, checkpointRetryAt: 300, idle: { ...current.idle, dueAt: 300 } }

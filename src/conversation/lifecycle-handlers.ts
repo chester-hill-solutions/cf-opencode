@@ -37,13 +37,14 @@ interface LifecycleSnapshot {
 type Decision =
   | { action: "unsupported" | "invalid" | "stale" | "acknowledge" | "reconcile" }
   | { action: "defer"; rescheduleAt: number }
-  | { action: "bootstrap"; consumed: LegacyAlarmMigration }
+  | { action: "bootstrap" | "consume-only"; consumed: LegacyAlarmMigration }
   | { action: "claim"; run: (work: LifecycleWork) => Promise<DomainOutcome> }
 
 /**
  * One wake only. #458 must persist the operation before calling run outside the
  * transaction, then fence completion again. A missing completion is not a retry.
- * Bootstrap rehydrates local jobs and consumes v1 in the same transaction.
+ * Commit the v1 marker with acknowledgement in one transaction. Only bootstrap
+ * rehydrates local jobs in that transaction; sealed consume-only does not.
  */
 export function prepareLifecycleJob(job: Delivery, state: LifecycleSnapshot): Decision {
   const payload = parseConversationJobPayload(job.payload)
@@ -77,10 +78,12 @@ function validDelivery(job: Delivery, payload: ConversationJobPayload): boolean 
 
 function fence(job: Delivery, payload: ConversationJobPayload, state: LifecycleSnapshot): Decision | undefined {
   if (!validDelivery(job, payload)) return { action: "invalid" }
-  if (job.token !== state.currentToken || payload.epoch !== state.epoch || state.sealed) return { action: "stale" }
+  if (job.token !== state.currentToken || payload.epoch !== state.epoch) return { action: "stale" }
+  if (state.sealed && job.kind !== "legacy:bootstrap") return { action: "stale" }
   if (state.receipt === "completed") return { action: "acknowledge" }
   if (state.receipt !== "new") return { action: "reconcile" }
   if (job.time > state.now) return { action: "defer", rescheduleAt: job.time }
+  return undefined
 }
 
 function checkpoint(payload: ConversationJobPayload, state: LifecycleSnapshot): Decision {
@@ -106,5 +109,8 @@ function bootstrap(state: LifecycleSnapshot, time: number): Decision {
   if (!marker || marker.version !== 1 || marker.scheduled !== true || marker.consumed !== false || marker.dueAt !== time) {
     return { action: "stale" }
   }
-  return { action: "bootstrap", consumed: { ...marker, scheduled: false, consumed: true } }
+  return {
+    action: state.sealed ? "consume-only" : "bootstrap",
+    consumed: { ...marker, scheduled: false, consumed: true },
+  }
 }
