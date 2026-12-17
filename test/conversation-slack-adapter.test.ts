@@ -324,6 +324,7 @@ describe("Slack history source on an admitted turn", () => {
     expect(turn).toHaveProperty("slackHistorySource", source)
     expect(turn).toHaveProperty("slackAccessRequester.thread", ts)
     const prompt = f.calls.find(([name]) => name === "prompt")?.[1]
+    expect(prompt).toHaveProperty("id", "msg_r1")
     expect(JSON.stringify(prompt)).not.toMatch(/slackHistorySource|EvSource|1710000000|tenant:one/)
   })
 

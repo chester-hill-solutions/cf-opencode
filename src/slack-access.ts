@@ -9,7 +9,7 @@ export type ActorEnv = Pick<Env, "SLACK_TEAM_ID" | "SLACK_ALLOWED_USERS" | "SLAC
 interface Principal { user?: string; channel?: string; team?: string }
 interface Access { teamID: string; bindings: string[]; policy: SlackPolicy | null }
 type Result = "allowed" | "denied" | "retry"
-type Phase = "intake" | "dispatch" | "approval" | "link"
+type Phase = "intake" | "dispatch" | "approval" | "link" | "history"
 
 function permits(policy: SlackPolicy, channel: string, user: string) {
   if (!policy.channelIDs.includes(channel) || (channel.startsWith("D") && !policy.allowDMs)) return false
@@ -28,7 +28,7 @@ async function currentMember(env: ActorEnv, channel: string, user: string): Prom
 export async function slackAccess(env: ActorEnv, actor: Principal, key: string | undefined, phase: Phase): Promise<Result> {
   if (!admitSlackActor(env, actor, actor.team)) return "denied"
   const agent = parseConversationKey(key)
-  if (!agent) return "allowed"
+  if (!agent) return phase === "history" ? "denied" : "allowed"
   if (!validTarget(actor, key, agentKeyPrefix(agent))) return "denied"
   if (!env.SETTINGS) return "retry"
   try {
@@ -37,8 +37,14 @@ export async function slackAccess(env: ActorEnv, actor: Principal, key: string |
     })
     if (!response.ok) return "retry"
     const result = await response.json<Access>()
-    return result.policy === null ? "allowed" : verifyPolicy(env, actor, result, phase)
+    return result.policy === null ? legacyAccess(env, actor, phase) : verifyPolicy(env, actor, result, phase)
   } catch { return "retry" }
+}
+
+// Legacy delivery did not require membership. An additional read always does.
+function legacyAccess(env: ActorEnv, actor: Principal, phase: Phase): Result | Promise<Result> {
+  if (phase !== "history") return "allowed"
+  return actor.channel && actor.user ? currentMember(env, actor.channel, actor.user) : "denied"
 }
 
 async function verifyPolicy(env: ActorEnv, actor: Principal, access: Access, phase: Phase): Promise<Result> {

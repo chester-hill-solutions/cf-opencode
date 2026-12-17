@@ -3,6 +3,8 @@ import type { ConversationEvent } from "../events"
 import { chunkText, mrkdwnEscape } from "../adapters/slack"
 import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
 import { slackHistorySource } from "../slack-history-source"
+import { dispatchPromptID } from "./session-host"
+import { slackRetrieval, type HistoryHost } from "./slack-retrieval"
 import type { BudgetReservation, SlackTarget } from "../state"
 import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
@@ -53,6 +55,7 @@ type SlackTurnMetadata = Pick<TurnRecord, "slackAccessRequester" | "slackHistory
 export type { SlackEventRequest } from "./requests"
 
 export interface ConversationSlackAdapterOptions {
+  history?: HistoryHost
   startup?: import("./startup-context").StartupMetadata
   store: ConversationStore
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
@@ -99,7 +102,9 @@ export interface ConversationSlackAdapterOptions {
 
 /** Slack event policy, commands, model/session controls, and delivery. */
 export class ConversationSlackAdapter {
-  constructor(private readonly options: ConversationSlackAdapterOptions) {}
+  constructor(private readonly options: ConversationSlackAdapterOptions) {
+    options.history?.install(slackRetrieval(options.history, options, this.slack.bind(this)))
+  }
 
   async handleControl(text: string, input: SlackEventRequest, target: SlackTarget): Promise<void> {
     const eventID = input.eventID ?? `slack:${target.channel}:${input.event.ts}`
@@ -369,7 +374,7 @@ export class ConversationSlackAdapter {
     }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prompt,
+        sessionID, text: prompt, id: dispatchPromptID(reservation.reservation.reservationID),
         delivery: "queue",
         metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
@@ -615,7 +620,7 @@ export class ConversationSlackAdapter {
       initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
       this.memoryContext(input.user),
     ])
-    const prompt = slackHistoryPrompt(input, history)
+    const prompt = slackHistoryPrompt(input, history, Boolean(this.options.history))
     // Soul, then memory, then the workspace brief, then the message: stability
     // first, so the volatile part of the prompt stays at the end.
     const remembered = renderMemoryContext(memory)
