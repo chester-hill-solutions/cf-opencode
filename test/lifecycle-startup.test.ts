@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationState } from "../src/state"
+import { makeConversationJobsDue } from "./helpers/conversation-jobs"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
@@ -257,6 +258,68 @@ describe("Conversation Lifecycle startup recovery", () => {
     await reader?.cancel().catch(() => {})
     expect(afterDue.domain.some((job) => job.id === "turn:observe")).toBe(true)
     expect(afterDue.prompts).toBe(0)
+  })
+
+  it("consumes a scheduled legacy alarm once after sealing, without rehydrating on restart or replay", async () => {
+    const conversation = stub("startup-sealed-legacy")
+    const reservation = "reservation-sealed-legacy"
+    const key = "lifecycleLegacyAlarmMigration"
+    const dueAt = Date.now() + 60_000
+    const calls: string[] = []
+    const before = await runInDurableObject(conversation, async (_instance, runtime) => {
+      const id = runtime.id.toString()
+      const state = await seedHeldState(runtime.storage, id, reservation, "ses_sealed_legacy")
+      await runtime.storage.setAlarm(dueAt)
+      expect(await runtime.storage.get(key)).toBeUndefined()
+      return { state, authority: await ledger(id, reservation) }
+    })
+
+    await evictDurableObject(conversation)
+    const scheduled = { version: 1, dueAt, scheduled: true, consumed: false }
+    await runInDurableObject(conversation, async (instance, { storage }) => {
+      instance.transport = noRuntimeCalls(calls)
+      expect((await instance.fetch(new Request("https://conversation/health"))).status).toBe(200)
+      const row = await waitForJob(storage, "legacy:bootstrap")
+      expect(row).toMatchObject({ time: dueAt, fn: "legacyBootstrap", capability: "conversation-jobs" })
+      expect(JSON.parse(row?.payload ?? "{}")).toMatchObject({
+        epoch: await storage.get("conversationJobEpoch"), dueAt, reason: "legacy-alarm-bootstrap",
+      })
+      expect(await storage.get(key)).toEqual(scheduled)
+      await storage.put("lifecycleJobsSealed", true)
+    })
+
+    const consumed = { ...scheduled, scheduled: false, consumed: true }
+    for (const replay of [false, true]) {
+      await evictDurableObject(conversation)
+      await runInDurableObject(conversation, async (instance, { storage, id }) => {
+        instance.transport = noRuntimeCalls(calls)
+        expect(await storage.get(key)).toEqual(replay ? consumed : scheduled)
+        // Observe both branches: the rehydrator itself also checks the seal,
+        // so an empty queue alone cannot prove it was never entered.
+        const scheduler = instance["scheduler"] as unknown as {
+          runLegacyAlarmBootstrap(): Promise<void>
+          rehydrateConversationJobs(): Promise<void>
+        }
+        const bootstrap = vi.spyOn(scheduler, "runLegacyAlarmBootstrap")
+        const rehydrate = vi.spyOn(scheduler, "rehydrateConversationJobs")
+        try {
+          if (!replay) await makeConversationJobsDue(storage, ["legacy:bootstrap"])
+          await instance.alarm()
+          await waitForNoClaims(storage)
+          expect(bootstrap).toHaveBeenCalledTimes(replay ? 0 : 1)
+          expect(rehydrate).not.toHaveBeenCalled()
+        } finally {
+          bootstrap.mockRestore()
+          rehydrate.mockRestore()
+        }
+        expect(await storage.get(key)).toEqual(consumed)
+        expect(await storage.get("lifecycleJobsSealed")).toBe(true)
+        expect(jobs(storage)).toEqual([])
+        expect(await storage.get("state")).toEqual(before.state)
+        expect(await ledger(id.toString(), reservation)).toEqual(before.authority)
+        expect(calls).toEqual([])
+      })
+    }
   })
 
   it("bootstraps a legacy alarm-only delivery with null alarm once, then treats later heartbeat as ordinary", async () => {
