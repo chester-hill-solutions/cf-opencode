@@ -29,6 +29,21 @@ const add = (s: MemoryStorage, text: string, extra: { scope?: "team" | "user"; u
   addMemory(s, { text, scope: extra.scope ?? "user", user: extra.user ?? "U1" })
 
 describe("memory entries", () => {
+  it("initializes a missing key and preserves both scopes when reads fail", async () => {
+    const s = storage()
+    expect(await readMemory(s)).toEqual({ team: [], users: {} })
+    const team = await add(s, "team note", { scope: "team" })
+    const personal = await add(s, "personal note")
+    const before = s.map.get(MEMORY_KEY)
+    const failure = new Error("synthetic read failure")
+    const unavailable: MemoryStorage = { ...s, async get() { throw failure } }
+
+    await expect(add(unavailable, "another note")).rejects.toBe(failure)
+    await expect(forgetMemory(unavailable, { scope: "team", index: 1 })).rejects.toBe(failure)
+    expect(s.map.get(MEMORY_KEY)).toBe(before)
+    expect(await readMemory(s)).toEqual({ team: [team], users: { U1: [personal] } })
+  })
+
   it("keeps team and per-user notes apart", async () => {
     const s = storage()
     await add(s, "we use bun", { scope: "team" })
