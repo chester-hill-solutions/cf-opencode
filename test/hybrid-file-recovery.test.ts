@@ -3,7 +3,7 @@ import { expect, it } from "vitest"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
 import { createWorkspace, readWorkspaceHead, readWorkspaceRevision, type WorkspaceObjectAPI } from "../runtime/stow/workspace.mjs"
 import type { ScopedTool } from "../src/conversation/native-check-tools"
-import { createWorkspaceToolsPlugin, dispatchedWorkspaceOperation, workspaceToolNames } from "../src/conversation/workspace-file-tools"
+import { dispatchedWorkspaceTools, workspaceToolNames } from "../bench/hybrid/harness/workspace-tools"
 import { ConversationStore } from "../src/state"
 import { workspaceObjects } from "./helpers/hybrid-object-store"
 
@@ -31,16 +31,32 @@ function workspace(api: WorkspaceObjectAPI, actions: string[], lose?: Loss) {
   } }
 }
 
-async function register(stub: DurableObjectStub, target: ReturnType<typeof workspace>) {
+function runningTurn(reservationID: string) {
+  return {
+    id: "turn_" + reservationID, sessionID, reservationID, state: "running" as const,
+    delivery: "queue" as const, acceptedAt: Date.now(), digest: "a".repeat(64),
+  }
+}
+
+function history(operationID: string, assistant = "msg_1") {
+  return [{ type: "user", id: "msg_" + operationID }, { type: "assistant", id: assistant }]
+}
+
+async function register(stub: DurableObjectStub, target: ReturnType<typeof workspace>,
+  messages: ReturnType<typeof history>, onClaim?: () => Promise<void>) {
   const paths = ["a.txt", "b.txt"]
-  const plugin = createWorkspaceToolsPlugin({
+  const plugin = dispatchedWorkspaceTools({
     workspace: target, readPaths: paths, writePaths: paths,
-    ledger: { transaction: callback => runInDurableObject(stub, (_, ctx) => ctx.storage.transaction(callback)) },
-    operationID: call => runInDurableObject(stub, async (_, ctx) =>
-      dispatchedWorkspaceOperation(await new ConversationStore(ctx.storage).get(), call)),
+    ledger: { transaction: async callback => {
+      const value = await runInDurableObject(stub, (_, ctx) => ctx.storage.transaction(callback))
+      await onClaim?.()
+      onClaim = undefined
+      return value
+    } },
+    store: { get: () => runInDurableObject(stub, (_, ctx) => new ConversationStore(ctx.storage).get()) },
   })
   const tools = new Map<string, ScopedTool>()
-  await plugin.setup({ tool: { async transform(add) { add({ add(tool) { tools.set(tool.name, tool) } }) } } })
+  await plugin.setup({ session: { context: async () => messages }, tool: { async transform(add) { add({ add(tool) { tools.set(tool.name, tool) } }) } } })
   return async (name: string, id: string, input: unknown) => {
     const tool = tools.get(name)
     if (!tool) throw new Error("Missing workspace tool")
@@ -65,11 +81,11 @@ it.each(["before write", "after commit"] as const)("recovers separate edit recei
   const actions: string[] = []
   expect(await createWorkspace(api, [], origin)).toMatchObject({ status: "committed" })
   await runInDurableObject(stub, async (_, { storage }) => {
-    await new ConversationStore(storage).patch({ sessionID, turnID: "turn_" + id, phase: "running",
+    await new ConversationStore(storage).patch({ sessionID, turnID: "turn_" + operationID, turns: [runningTurn(operationID)], phase: "running",
       budgetReservation: { reservationID: operationID, dispatched: true } })
   })
   {
-    const invoke = await register(stub, workspace(api, actions, loss))
+    const invoke = await register(stub, workspace(api, actions, loss), history(operationID))
     const first = await invoke(workspaceToolNames.edit, "call_1", edit(origin, "a.txt"))
     if (first.status !== "committed" || typeof first.revisionID !== "string") throw new Error("First edit failed")
     const second = await invoke(workspaceToolNames.edit, "call_2", edit(first.revisionID, "b.txt"))
@@ -83,16 +99,23 @@ it.each(["before write", "after commit"] as const)("recovers separate edit recei
     result: { status: "committed", revisionID: first.candidateID, parentRevision: origin } })
   expect(second).toMatchObject({ operationID, sessionID, expectedRevision: first.candidateID })
   expect(second.result).toBeUndefined()
-  const invoke = await register(stub, workspace(api, actions))
+  const invoke = await register(stub, workspace(api, actions), history(operationID))
+  expect(await invoke(workspaceToolNames.edit, "call_1", edit(origin, "a.txt"))).toEqual(first.result)
+  await expect(invoke(workspaceToolNames.edit, "call_2", edit(first.candidateID, "a.txt"))).rejects.toThrow("different input")
   const query = { candidateRevision: second.candidateID }
-  const observed = await invoke(workspaceToolNames.editResult, "lookup", query)
+  // A retained hold still permits inspection after cancellation, even without history.
+  const inspect = await register(stub, workspace(api, actions), [])
+  const cancelled = await runInDurableObject(stub, (_, ctx) =>
+    new ConversationStore(ctx.storage).transitionTurn("turn_" + operationID, {
+      cancellation: { requested: true, observedStop: false, settled: false },
+    }))
+  expect(cancelled?.cancellation?.requested).toBe(true)
+  const observed = await inspect(workspaceToolNames.editResult, "lookup", query)
   const committed = loss === "after commit"
   const expected = committed ? { status: "committed", revisionID: second.candidateID, parentRevision: first.candidateID }
     : { status: "unknown", candidateRevision: second.candidateID, parentRevision: first.candidateID, headRevision: first.candidateID }
   expect(observed).toEqual(expected)
   expect((await readReceipts()).second.result).toEqual(committed ? expected : undefined)
-  expect(await invoke(workspaceToolNames.edit, "call_1", edit(origin, "a.txt"))).toEqual(first.result)
-  await expect(invoke(workspaceToolNames.edit, "call_2", edit(first.candidateID, "a.txt"))).rejects.toThrow("different input")
   const head = (await readWorkspaceHead(api)).revisionID
   expect(head).toBe(committed ? second.candidateID : first.candidateID)
   const revision = await readWorkspaceRevision(api, head)
@@ -102,4 +125,74 @@ it.each(["before write", "after commit"] as const)("recovers separate edit recei
   })
   await expect(invoke(workspaceToolNames.editResult, "other", query)).rejects.toThrow("No edit receipt")
   expect(actions).toEqual(["workspace-edit", "workspace-edit", "workspace-inspect", "workspace-inspect"])
+})
+
+// Inject a suspended tool callback, not a model call or an upstream permission reply.
+const wrongPrompt = "Workspace edit does not belong to the dispatched prompt"
+const revoked = "Workspace edit no longer authorized"
+const callbacks = [
+  ["authorized", null], ["cancelled", revoked], ["successor", wrongPrompt],
+  ["during claim", revoked], ["rebound turn", "Workspace edit turn changed"],
+  ["missing prompt", wrongPrompt], ["wrong prompt", wrongPrompt], ["terminal", wrongPrompt],
+] as const
+
+function callbackHistory(id: string, scenario: typeof callbacks[number][0]) {
+  const messages = history(id)
+  if (scenario === "missing prompt") messages.shift()
+  if (scenario === "wrong prompt") messages.splice(0, 1, { type: "user", id: "msg_foreign" })
+  if (scenario === "terminal") messages.push({ type: "idle", id: "idle" })
+  return messages
+}
+
+it.each(callbacks)("scoped edit callback: %s", async (scenario, refusal) => {
+  const id = crypto.randomUUID(), origin = crypto.randomUUID()
+  const stub = env.CONVERSATION.getByName(id)
+  const api = workspaceObjects(`light-test/${id}/`)
+  const actions: string[] = []
+  expect(await createWorkspace(api, [], origin)).toMatchObject({ status: "committed" })
+  const first = runningTurn(id)
+  const hold = { reservationID: id, dispatched: true }
+  const patch = (changes: Parameters<ConversationStore["patch"]>[0]) =>
+    runInDurableObject(stub, (_, ctx) => new ConversationStore(ctx.storage).patch(changes))
+  await patch({ sessionID, phase: "running", turnID: first.id, turns: [first], budgetReservation: hold })
+  const cancelled = { ...first, cancellation: { requested: true, observedStop: false, settled: false } }
+  const cancel = async () => { await patch({ turns: [cancelled] }) }
+  const messages = callbackHistory(id, scenario)
+  // The real transaction has committed but its caller has not received the claim.
+  const rebound = { ...first, id: "turn_rebound" }
+  const afterClaim = async () => {
+    if (scenario === "during claim") await cancel()
+    if (scenario === "rebound turn") await patch({ turnID: rebound.id, turns: [rebound] })
+  }
+  const invoke = await register(stub, workspace(api, actions), messages, afterClaim)
+  const delayed = () => invoke(workspaceToolNames.edit, "call_A", edit(origin, "a.txt"))
+  if (scenario === "cancelled") await cancel()
+  const next = runningTurn(crypto.randomUUID())
+  if (scenario === "successor") {
+    messages.push(...history(next.reservationID, "msg_2"))
+    await patch({ turnID: next.id, turns: [{ ...first, state: "cancelled" }, next],
+      budgetReservation: { reservationID: next.reservationID, dispatched: true } })
+  }
+  if (refusal) await expect(delayed()).rejects.toThrow(refusal)
+  else await expect(delayed()).resolves.toMatchObject({ status: "committed" })
+  const snapshot = await runInDurableObject(stub, async (_, ctx) => ({
+    state: await new ConversationStore(ctx.storage).get(),
+    intents: [...(await ctx.storage.list<Intent>({ prefix: "workspace-tool:v1:" })).values()],
+  }))
+  const head = (await readWorkspaceHead(api)).revisionID
+  const active = scenario === "successor" ? next : scenario === "rebound turn" ? rebound : first
+  expect(snapshot.state.turnID).toBe(active.id)
+  expect(snapshot.state.budgetReservation).toEqual({ ...hold, reservationID: active.reservationID })
+  if (scenario === "authorized") {
+    expect(head).not.toBe(origin)
+    expect(actions).toEqual(["workspace-edit"])
+    expect(snapshot.intents).toMatchObject([{ operationID: id, candidateID: head }])
+  } else {
+    expect(actions).toEqual([])
+    expect(head).toBe(origin)
+    if (["during claim", "rebound turn"].includes(scenario)) {
+      expect(snapshot.intents).toMatchObject([{ operationID: id, callID: "call_A" }])
+      expect(snapshot.intents[0]?.result).toBeUndefined()
+    } else expect(snapshot.intents).toEqual([])
+  }
 })
