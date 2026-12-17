@@ -40,6 +40,20 @@ stall. None of these tests establishes a persisted cross-process generation fenc
 ordinary queue is not a workspace revision, and an interrupted **immediate**
 reservation without durable input remains unresolved.
 
+### Retired usage reader (#757 review)
+
+On d8ca25a a real session-log iterator stalled at a priced step. A sibling
+failed startup, the host retired, and a replacement reopened and settled
+the same turn. Releasing the old iterator then caused another `POST /usage`.
+The [regression](../../tests/standalone-wake-startup.test.ts) waits for
+iterator cleanup, not a timeout. With the activation's synchronous
+[Settings dispatch check](../../scripts/standalone-session-admission.ts),
+the replacement reports once, the retired reader sends zero requests, and
+the complete scoped accounting inventory remains unchanged. This covers
+new requests after local retirement, including reservation and observation
+paths. It cannot retract requests already dispatched; their original
+operation IDs and receipts still require reconciliation.
+
 ## Independent evidence and exclusions
 
 - **#456 / #457:** [Storage fixture](../../bench/hybrid/standalone/pglite/README.md#misplaced-cluster-regression-457)

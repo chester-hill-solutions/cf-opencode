@@ -7,6 +7,10 @@ import { openStandaloneFetch } from "../scripts/standalone-fetch"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { prepareObservation } from "../scripts/standalone-session-recovery"
 import { verifySessionOwner } from "../src/conversation/session-owner"
+import { makeClient } from "../src/opencode"
+import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
+import { assertNoAccountingWrite, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { usageLogResponse } from "../test/helpers/usage-log"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
 import { newTurn, turnDigest } from "../src/turns"
@@ -317,3 +321,112 @@ test("failed startup retires a stalled prompt before its reply and never dispatc
     await rm(directory, { recursive: true, force: true })
   }
 }, 10_000)
+
+function usageReader() {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const drained = Promise.withResolvers<void>()
+  const messages = [
+    { id: "user", type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "answer", type: "assistant", finish: "stop", cost: 0.01,
+      tokens: { input: 2, output: 1 }, content: [{ type: "text", text: "final" }] },
+  ]
+  const client = makeClient(async url => {
+    const path = new URL(url instanceof Request ? url.url : url).pathname
+    if (path.endsWith("/permission")) return Response.json({ data: [] })
+    if (path.endsWith("/context")) return Response.json({ data: messages })
+    if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
+    throw new Error("Unexpected observation")
+  })
+  const log = client.experimental.session.log
+  client.experimental.session.log = async function* (...args) {
+    try {
+      for await (const item of log(...args)) {
+        if (item.type === "session.step.ended") {
+          entered.resolve()
+          await release.promise
+        }
+        yield item
+      }
+    } finally { drained.resolve() }
+  }
+  return { entered: entered.promise, release: release.resolve, drained: drained.promise, client: () => client }
+}
+
+async function usageScope(directory: string, a: Seed) {
+  const ledger = await openStandaloneConversationStorage(directory, agentSettingsName(a.agent))
+  const rows = () => ledger.transaction(tx => tx.list({ limit: 1000 }))
+  const requests: string[] = []
+  const settings: SettingsHandle = {
+    async fetch(url, init) {
+      const request = new Request(String(url), init)
+      requests.push(request.method + " " + new URL(request.url).pathname)
+      return await handleSettingsAccountingRequest(request, {
+        transaction: run => ledger.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+      }, {}) ?? unexpected()
+    },
+  }
+  await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+  const reservationID = a.wake.payload.reservationID
+  if (!reservationID) throw new Error("Missing reservation")
+  const grant = await settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID: a.key, reservationID, costUSD: 0.1 }),
+  })
+  const { date } = await grant.json() as { date: string }
+  const owner = { conversationID: a.key, reservationID, date }
+  qualificationLedger(await rows(), owner, "held")
+  const actor = await openStandaloneConversationStorage(directory, a.key)
+  try {
+    const store = new ConversationStore(actor.storage)
+    await store.patch({ phase: "running", runStartedAt: Date.now(), budgetReservation: { reservationID, date, dispatched: true } })
+    await store.transitionTurn(a.turnID, { state: "running" })
+    await actor.transaction(tx => standaloneSessionJobs(tx).observe(0, { ...a.wake.payload, reservationDate: date }))
+  } finally { await actor.close() }
+  return { rows, owner, settings, requests, close: () => ledger.close() }
+}
+
+test("a retired usage reader cannot report after sibling failure and replacement settlement", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-usage-"))
+  const retired = usageReader()
+  const live = usageReader()
+  let scope
+  let reopened
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "usage")
+    const b = await seed(directory, "barrier")
+    const c = await seed(directory, "broken")
+    scope = await usageScope(directory, a)
+    const settings = new Map<string, SettingsHandle>([b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    settings.set(agentSettingsName(a.agent), scope.settings)
+    const base = binding(directory, a, unexpected)
+    const reader = (client: typeof retired.client) => ({
+      ...base, session: { ...base.session, observation: { client, verifyWorkspace: async () => true } },
+    })
+    // The third slot cannot fail until the first reader has a priced step in hand.
+    const barrier = binding(directory, b, async () => { await retired.entered; return [b.receipt] })
+    const broken = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await broken.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+    } finally { await broken.close() }
+    const bindings = [reader(retired.client), barrier, binding(directory, c, unexpected)]
+    await expect(openStandaloneFetch({ origin, settings, bindings })).rejects.toThrow("Invalid standalone session job")
+    live.release()
+    reopened = await openStandaloneFetch({ origin, settings, bindings: [reader(live.client)] })
+    await live.drained
+    expect(scope.requests.filter(request => request === "POST /usage")).toHaveLength(1)
+    const before = await scope.rows()
+    qualificationLedger(before, scope.owner, "settled", sessionID)
+    scope.requests.length = 0
+    retired.release()
+    await retired.drained
+    expect(scope.requests).toEqual([])
+    assertNoAccountingWrite(before, await scope.rows())
+  } finally {
+    retired.release()
+    live.release()
+    await reopened?.close()
+    await scope?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15_000)
