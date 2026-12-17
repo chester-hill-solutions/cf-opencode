@@ -24,12 +24,13 @@ const context = { sessionID: "fixture", messageID: "edit", id: "call" }
 const path = "notes/count.txt"
 const binary = [0, 255, 128, 17]
 const content = "edited 🛶\r\n"
-const cuts = ["stage", "publish", "lost-reply", "handoff"]
+const cuts = ["stage", "publish", "lost-reply", "handoff", "takeover"]
+const stagedCuts = new Set(["stage", "handoff", "takeover"])
 
 // No finally blocks or ledger close on the owner crash path. Parent requires
 // both the marker and actual signal; a timeout cannot count as an injection.
-function crash(point, candidate, writes) {
-  writeSync(1, JSON.stringify({ point, candidate, writes }))
+function crash(point, candidate, writes, held) {
+  writeSync(1, JSON.stringify({ point, candidate, writes, held }))
   process.kill(process.pid, "SIGKILL")
 }
 
@@ -74,8 +75,12 @@ async function rejectTerminalCommit(root, store, generation, pending, lookup, ch
   return { code, staged, disconnectsBeforeRetry: 0 }
 }
 
-async function runOwner({ root, ready, point, expectedRevision, previous }, reopen) {
-  let store = await openStore(root)
+async function runOwner(input, reopen) {
+  if (!input.marker) return exercise(input, reopen, await openStore(input.root))
+  return admission.withLockedLedger(input.root, input.marker, store => exercise(input, reopen, store))
+}
+
+async function exercise({ root, ready, point, expectedRevision, previous, marker, held }, reopen, store) {
   const { generation, state } = await acquire(store, previous)
   let connection
   function disconnect() {
@@ -112,6 +117,12 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
         ...api,
         async put(key, bytes, options) {
           const dispatch = () => handle.effect(() => api.put(key, bytes, options))
+          if (point === "takeover" && key === HEAD_KEY) {
+            const contender = marker ? admission.requireBusy(root, marker) : "not exercised"
+            crash(point, payload.candidate, api.writeCount(), {
+              generation, contender, pending: await intent(store), bytes: Array.from(bytes), options,
+            })
+          }
           if (point === "handoff" && key === HEAD_KEY) {
             // Real intent validated, bytes staged, current ETag still good.
             await acquire(store, generation)
@@ -137,6 +148,22 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     },
   }
   try {
+    if (held) {
+      // Resubmit the paused request through the successor before a competing
+      // edit can invalidate its conditional PUT independently.
+      assert.equal(generation, held.generation + 1)
+      assert.deepEqual(await intent(store), held.pending)
+      const head = await api.get(HEAD_KEY)
+      assert.ok(head.etag)
+      assert.equal(head.etag, held.options.ifMatch)
+      assert.equal(JSON.parse(new TextDecoder().decode(head.data)).revisionID, expectedRevision)
+      const stale = bind(controller, held.generation, release)
+      await assert.rejects(stale.effect(() => api.put(HEAD_KEY, Uint8Array.from(held.bytes), held.options)), /stale generation/)
+      await assert.rejects(stale.dispose(), /stale generation/)
+      assert.equal(api.writeCount(), 0)
+      assert.deepEqual(await api.get(HEAD_KEY), head)
+      assert.equal(disconnects, 0)
+    }
     const toolsFor = binding => registeredTools(createWorkspaceToolsPlugin({
       workspace, ledger: binding.ledger, operationID: async () => operationID, readPaths: [path], writePaths: [path],
     }))
@@ -164,8 +191,11 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     assert.equal(await handle.dispose(), "draining")
     await assert.rejects(edit.execute(input, { ...context, id: "new" }), /workspace closing/)
     await assert.rejects(handle.effect(async () => assert.fail("late write")), /workspace closing/)
+    assert.equal(disconnects, 0)
+    assert.ok(connection)
     api = connect(await reopen(result, store))
     assert.equal(await handle.status(), "draining")
+    const drainingContender = marker ? admission.requireBusy(root, marker) : "not exercised"
     const inspect = () => {
       const lookup = tools.get(workspaceToolNames.editResult)
       return lookup.execute({ candidateRevision: result.candidateRevision }, { ...context, id: "inspect" })
@@ -214,24 +244,28 @@ async function runOwner({ root, ready, point, expectedRevision, previous }, reop
     await assert.rejects(handle.effect(async () => assert.fail("released write")), /workspace closing/)
     const outcome = JSON.parse(receipt.content)
     if (rollback) assert.deepEqual(outcome, rollback.staged)
-    return { outcome, rollback, disconnects }
+    return { outcome, rollback, disconnects, drainingContender }
   } finally {
-    await store.close()
+    if (!marker) await store.close()
     disconnect()
   }
 }
 
-function owner(root, ready, expectedRevision, point, previous = 0) {
+function owner(root, ready, expectedRevision, point, previous = 0, marker) {
   const child = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", import.meta.path, "--owner", ...(pglite ? ["--pglite"] : [])], {
-    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous })),
+    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous, marker })),
     timeout: 20000, killSignal: "SIGKILL",
   })
   if (cuts.includes(point)) {
     assert.equal(child.signalCode, "SIGKILL", `missed ${point} owner crash`)
-    const marker = JSON.parse(child.stdout.toString())
-    assert.equal(marker.point, point)
-    assert.equal(marker.writes, ["stage", "handoff"].includes(point) ? 2 : 3)
-    return marker
+    const observed = JSON.parse(child.stdout.toString())
+    assert.equal(observed.point, point)
+    assert.equal(observed.writes, stagedCuts.has(point) ? 2 : 3)
+    if (point === "takeover") {
+      assert.equal(observed.held.generation, 1)
+      assert.equal(JSON.parse(Buffer.from(observed.held.bytes).toString()).revisionID, observed.candidate)
+    }
+    return observed
   }
   assert.equal(child.exitCode, 0, `owner ${point} failed`)
   const row = JSON.parse(child.stdout.toString())
@@ -241,6 +275,7 @@ function owner(root, ready, expectedRevision, point, previous = 0) {
 }
 
 const pglite = process.argv.includes("--pglite")
+const admission = pglite && process.platform === "linux" ? await import("./locked-owner.mjs") : undefined
 async function openStore(root, initialize = false) {
   if (pglite) {
     const { openFixtureLedger } = await import("../standalone/pglite/postgres-kv.ts")
@@ -256,8 +291,8 @@ async function intent(store) {
   return [...rows.values()][0]
 }
 
-async function withStore(callback) {
-  const root = await mkdtemp(join(tmpdir(), "aboiteau-owner-"))
+async function withStore(callback, locked = false) {
+  const root = await mkdtemp(locked ? "/tmp/port-journal-" : join(tmpdir(), "aboiteau-owner-"))
   const options = { cacheRoot: import.meta.dir, dataDir: join(root, "data"), cacheDir: join(root, "cache") }
   const stops = []
   let service
@@ -288,10 +323,18 @@ async function checkBytes(api, revisionID, text, parent) {
   assert.deepEqual(exe.data, binary)
 }
 
+async function readIntent(root, marker) {
+  if (marker) return admission.withLockedLedger(root, marker, intent)
+  const store = await openStore(root)
+  try { return await intent(store) } finally { await store.close() }
+}
+
 async function editCase(point) {
+  const marker = admission && point === "takeover" ? crypto.randomUUID() : undefined
   return withStore(async (root, initial, restart) => {
     const peer = randomBytes(32).toString("base64url")
-    await (await openStore(root, true)).close()
+    if (marker) await admission.withLockedLedger(root, marker)
+    else await (await openStore(root, true)).close()
     await initial.objects.create()
     await verifyManagedStowAuthority(root, peer, managed(initial.ready))
     const base = await initial.api("workspace-create", { files: [
@@ -299,12 +342,10 @@ async function editCase(point) {
     ] })
     assert.equal(base.status, "committed")
     const expected = base.revisionID
-    const { candidate } = owner(root, initial.ready, expected, point)
+    const { candidate, held } = owner(root, initial.ready, expected, point, 0, marker)
     const previous = point === "handoff" ? 2 : 1
-    const staged = point === "stage" || point === "handoff"
-    const reopened = await openStore(root)
-    const pending = await intent(reopened)
-    await reopened.close()
+    const staged = stagedCuts.has(point)
+    const pending = held ? held.pending : await readIntent(root, marker)
     assert.equal(pending.operationID, operationID)
     assert.equal(pending.candidateID, candidate)
     assert.equal(pending.expectedRevision, expected)
@@ -314,8 +355,9 @@ async function editCase(point) {
     await checkBytes(initial.api, candidate, content, expected)
     // New owner, same live service. A staged candidate has no terminal status.
     let service, later
-    const { outcome: recovered, rollback, disconnects } = await runOwner({
-      root, ready: initial.ready, expectedRevision: expected, previous, point: staged ? "inspect" : point === "lost-reply" ? "unknown-lost" : "unknown",
+    const { outcome: recovered, rollback, disconnects, drainingContender } = await runOwner({
+      root, ready: initial.ready, expectedRevision: expected, previous, marker, held,
+      point: staged ? "inspect" : point === "lost-reply" ? "unknown-lost" : "unknown",
     }, async (unknown, store) => {
       assert.equal(unknown.candidateRevision, candidate)
       assert.deepEqual(await intent(store), pending)
@@ -331,11 +373,9 @@ async function editCase(point) {
       ? { status: "conflict", parentRevision: expected, candidateRevision: candidate, headRevision: later.revisionID }
       : { status: "committed", parentRevision: expected, revisionID: candidate }
     assert.deepEqual(recovered, result)
-    const saved = await openStore(root)
-    assert.deepEqual((await intent(saved)).result, result)
-    await saved.close()
+    assert.deepEqual((await readIntent(root, marker)).result, result)
     const recoveredGeneration = previous + (rollback ? 2 : 1)
-    assert.deepEqual(owner(root, service.ready, expected, "repeat", recoveredGeneration), result)
+    assert.deepEqual(owner(root, service.ready, expected, "repeat", recoveredGeneration, marker), result)
     await checkBytes(api, expected, "base\n", null)
     await checkBytes(api, candidate, content, expected)
     await checkBytes(api, later.revisionID, "later\n", priorHead)
@@ -343,8 +383,9 @@ async function editCase(point) {
     return { point, operationID, expected, candidate, later: later.revisionID, outcome: recovered,
       generationAtCrash: previous, recoveredGeneration, rollback, disconnects, disposal: "draining → released",
       ownerSignal: "SIGKILL", pendingRetained: true, bytesModesAndParentsVerified: true,
+      takeover: held ? { contender: held.contender, drainingContender, staleHeadRejectedWithCurrentETag: true } : undefined,
       lookupAfterServiceRestart: true, recoveryWrites: 0, replayStorageCalls: 0 }
-  })
+  }, Boolean(marker))
 }
 
 async function fenceCase() {
@@ -423,9 +464,16 @@ async function run() {
   const sha256 = async file => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex")
   const edits = []
   for (const point of cuts) edits.push(await editCase(point))
+  if (admission) {
+    const takeover = edits.find(edit => edit.result.point === "takeover").result.takeover
+    assert.deepEqual(takeover, { contender: "busy", drainingContender: "busy", staleHeadRejectedWithCurrentETag: true })
+  }
   return {
     controllerSHA256: await sha256(join(import.meta.dir, "workspace-lifetime.ts")),
     scope: `synthetic ${pglite ? "PGlite" : "SQLite"} tool owner and loopback filesystem Stow only`,
+    lockedHandoff: admission ? "verified" : pglite ? "unsupported: requires Linux flock" : "not applicable",
+    admissionSHA256: admission ? await sha256(join(import.meta.dir, "locked-owner.mjs")) : undefined,
+    interruptedOpenCode: "not measured", machineLoss: "not measured",
     platform, bun: Bun.version, version, binarySHA256: await sha256(binaryPath),
     lockSHA256: await sha256(join(import.meta.dir, "bun.lock")), fixtureSHA256: await sha256(import.meta.path),
     ...(pglite && { controllerLockSHA256: await sha256(join(import.meta.dir, "../standalone/pglite/bun.lock")) }),
