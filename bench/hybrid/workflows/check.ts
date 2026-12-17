@@ -9,42 +9,43 @@ import { discover, read, type Read, type Entry } from "./discover"
 
 // Independent obligations. Deleting a binding and its proof together must fail.
 const required = {
-  preferences: ["keyPreferences", "current", 'expect(await denied.json()).toMatchObject({ code: "insufficient_capability", capability: "settings:write" })'],
+  preferences: ["keyPreferences", "current", 'expect(await denied.json()).toMatchObject({ code: "insufficient_capability", capability: "settings:write" })', 'expect(written.status).toBe(200)'],
   retired: ["agentPublish", "denial", "expect(effects).toBe(0)"],
   memory: ["memory", "current", 'expect(store.users.U1?.map((entry) => entry.text)).toEqual(["I prefer terse replies"])'],
-  recent: ["lookup", "current", "expect(await ledger()).toEqual(paid)"],
+  recent: ["lookup", "current", "expect(await ledger()).toEqual(paid)", 'await list(fresh, view, expected)'],
   isolation: ["lookup", "denial", "await peerIsolation(environment(), await login(), await login(), await login())"],
   authority: ["steer", "denial", 'expect(() => inspectRetained({ submission, control: { ...control, director: "invented" } }, selected)).toThrow("invalid")'],
-  cleanup: ["delete", "current", "expect(result.deleteStatus).toBe(409)"],
+  cleanup: ["delete", "denial", "expect(result.deleteStatus).toBe(409)"],
   browserReplay: ["replay", "denial", "assert.deepEqual(fixture.counts, { dispatch: 1, lookup: 1 })"],
-  caption: ["attachments", "current", 'expect(retried.calls.filter((call) => call.path.endsWith("/prompt"))).toHaveLength(0)'],
+  caption: ["attachments", "current", 'expect(retried.calls.filter((call) => call.path.endsWith("/prompt"))).toHaveLength(0)', 'expect(prompt?.files).toHaveLength(1)'],
   unsupported: ["attachments", "denial", "expect(result.state?.budgetReservation).toBeUndefined()"],
-  replay: ["replay", "current", "expect(runtimeBorrows).toBe(0)"],
-  steering: ["steer", "current", 'expect(await storage.list()).toEqual(before)'],
-  stop: ["cancel", "current", 'expect(repeated).toMatchObject({ ok: false, status: 409, error: "interrupt_pending" })'],
+  replay: ["replay", "current", "expect(runtimeBorrows).toBe(0)", 'expect(retained.status).toBe(200)'],
+  steering: ["steer", "current", 'expect(await storage.list()).toEqual(before)', 'await expectAmbiguous(await send(instance, input, true), "steer", { ...original, replayed: true })'],
+  stop: ["cancel", "current", 'expect(repeated).toMatchObject({ ok: false, status: 409, error: "interrupt_pending" })', 'expect(h.calls.filter(([name]) => String(name).startsWith("interrupt"))).toHaveLength(1)'],
   submit: ["submit", "current", "expect(status.turn.id).toBe(submitted.turn.id)"],
   restart: ["resume", "current", "assert.equal(fixture.prompts.length, 1)"],
-  automation: ["trigger", "current", 'await expect(f.wake(expectedRuleID, 1)).rejects.toThrow("synthetic wake failure")'],
-  review: ["review", "current", "expect(secondEvidence).not.toContain(firstSnapshot.commit)"],
-  publish: ["publish", "current", "expect(f.actions).toEqual(actions)"],
-  jobs: ["jobs", "current", 'expect(conversationJobKindForFunction("removedLegacyHandler")).toBeUndefined()'],
+  automation: ["trigger", "current", 'await expect(f.wake(expectedRuleID, 1)).rejects.toThrow("synthetic wake failure")', 'expect((await f.stored()).runs[0]?.runID).toBe(run.runID)'],
+  review: ["review", "current", "expect(secondEvidence).not.toContain(firstSnapshot.commit)", 'expect(secondEvidence).toContain(secondSnapshot.commit)'],
+  publish: ["publish", "current", "expect(f.actions).toEqual(actions)", 'expect(first.status).toBe(200)'],
+  jobs: ["jobs", "current", 'expect(conversationJobKindForFunction("removedLegacyHandler")).toBeUndefined()', 'expect(conversationJobKindForFunction("turnObserve")).toBe("turn:observe")'],
   edit: ["files", "candidate", "expect(editCalls).toBe(1)"],
-  accounts: ["reconcile", "candidate", "expect(continued).toBe(false)"],
-  wake: ["jobs", "candidate", "expect(await jobs.acknowledge(first.kind, first.token)).toBe(false)"],
-  native: ["native", "candidate", 'expect((await post(startPath, "developer", { revisionID: "11111111-1111-4111-8111-111111111111", call })).status).toBe(401)'],
-} as const satisfies Record<Evidence, [string, "current" | "denial" | "candidate", string]>
+  accounts: ["reconcile", "candidate", "expect(continued).toBe(false)", 'expect(order).toEqual(["native-start", "terminal-enter", "terminal-finish", "later-start"])'],
+  wake: ["jobs", "candidate", "expect(await jobs.acknowledge(first.kind, first.token)).toBe(false)", 'expect(await jobs.acknowledge(next.kind, next.token)).toBe(true)'],
+  native: ["native", "candidate", 'expect((await post(startPath, "developer", { revisionID: "11111111-1111-4111-8111-111111111111", call })).status).toBe(401)', 'expect(results).toEqual([{ requestID: "native-request", sessionID: "session", call }])'],
+} as const satisfies Record<Evidence, [string, "current" | "denial" | "candidate", string, string?]>
 
 function contains(node: ts.Node, expression: string): boolean {
   return (ts.isExpressionStatement(node) && node.expression.getText() === expression)
     || Boolean(ts.forEachChild(node, child => contains(child, expression) || undefined))
 }
 
-function hasCheck(source: ts.SourceFile, proof: Proof, assertion: string) {
-  if (proof.file.startsWith("scripts/")) return contains(source, proof.test) && contains(source, assertion)
+function hasCheck(source: ts.SourceFile, proof: Proof, assertion: string, operation?: string) {
+  const complete = (node: ts.Node) => contains(node, assertion) && (!operation || contains(node, operation))
+  if (proof.file.startsWith("scripts/")) return contains(source, proof.test) && complete(source)
   function matches(node: ts.Node): boolean {
     if (ts.isCallExpression(node) && ["it", "test"].includes(node.expression.getText())) {
       const [name, body] = node.arguments
-      return Boolean(name && ts.isStringLiteral(name) && name.text === proof.test && body && contains(body, assertion))
+      return Boolean(name && ts.isStringLiteral(name) && name.text === proof.test && body && complete(body))
     }
     return Boolean(ts.forEachChild(node, child => matches(child) || undefined))
   }
@@ -69,14 +70,14 @@ function proofCommand(proof: Proof) {
 }
 
 function witnesses(rows: Flow[], load: Read, checks: Partial<Record<Evidence, Proof>>) {
-  return Object.entries(required).map(([key, [id, host, assertion]]) => {
+  return Object.entries(required).map(([key, [id, host, assertion, operation]]) => {
     const proof = checks[key as Evidence]
     if (!proof?.scope.trim() || rows.find(row => row.id === id)?.[host] !== key) throw new Error("Missing proof " + key)
     const ast = ts.createSourceFile(proof.file, load(proof.file), ts.ScriptTarget.Latest, true)
-    if (!hasCheck(ast, proof, assertion)) throw new Error("Stale proof " + key)
+    if (!hasCheck(ast, proof, assertion, operation)) throw new Error("Stale proof " + key)
     if (proof.suite !== canonical[key as Evidence].suite) throw new Error("Changed proof suite " + key)
     if (proof.suite) checkLookupSuite(load(proof.suite), ast)
-    return { key, ...proof, assertion, command: proofCommand(proof) }
+    return { key, ...proof, assertion, operation, command: proofCommand(proof) }
   })
 }
 
@@ -219,6 +220,7 @@ function checkBaseline(rows: Flow[], load: Read) {
 
 export function obligationKey(row: Flow) {
   const values = [row.owner, row.authorizer, row.mode, row.outcome, row.negative, row.gaps, [...row.entries].sort()]
+  if (row.current || row.candidate || row.denial) values.push([row.current ?? "", row.candidate ?? "", row.denial ?? ""])
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(values)).digest("hex").slice(0, 24)
 }
 

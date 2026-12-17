@@ -297,3 +297,25 @@ test("preference routes distinguish the live API key from the browser selection"
     expect(browser?.apiKeyCapability).toBeUndefined()
   }
 })
+
+test("refusals cannot supply positive host evidence", () => {
+  const { workflows } = inventory()
+  const denials: (keyof typeof proofs)[] = ["authority", "browserReplay", "cleanup", "isolation", "retired", "unsupported"]
+  expect(workflows.flatMap(row => row.denial ?? []).sort()).toEqual(denials)
+  for (const row of workflows) {
+    expect(denials).not.toContain(row.current)
+    expect(denials).not.toContain(row.candidate)
+  }
+  expect(workflows.find(row => row.id === "delete")).toMatchObject({
+    denial: "cleanup", profiles: { current: { evidence: "missing" }, standalone: { evidence: "missing" } },
+  })
+  for (const host of ["current", "candidate"]) {
+    const rows = flows.map(row => row.id === "delete" ? { ...row, [host]: "cleanup" } : row)
+    expect(() => inventory(rows)).toThrow("Misassigned proof delete")
+  }
+})
+
+test("a refused preference write alone cannot witness an authorized update", () => {
+  const assertion = "expect(written.status).toBe(200)"
+  expect(() => inventory(flows, change(proofs.preferences.file, assertion, ""))).toThrow("Stale proof preferences")
+})

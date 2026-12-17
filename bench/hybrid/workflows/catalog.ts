@@ -33,7 +33,7 @@ export const proofs = {
   },
   cleanup: {
     file: "test/reset.test.ts", test: "rejects reset and delete without changing an unresolved reservation",
-    scope: "Local Worker blocks deletion with uncertain accounting; no claim of remote erasure",
+    scope: "Denial only: unresolved accounting returns 409 and retains state. Successful deletion is unverified.",
   },
   browserReplay: {
     file: "scripts/smoke-work-submit.ts",
@@ -58,7 +58,7 @@ export const proofs = {
   },
   stop: {
     file: "tests/delivery-controls.test.ts", test: "retains ambiguous stop intent and does not retry after service recreation",
-    scope: "Service fixture with ambiguous cancellation",
+    scope: "One interrupt request and retained ambiguous intent; no observed stop",
   },
   submit: {
     file: "test/cli-conformance.test.ts", test: "submit returns a turn, status and questions answer from it",
@@ -90,7 +90,7 @@ export const proofs = {
   },
   accounts: {
     file: "tests/standalone-native-lifecycle.test.ts", test: "native start and terminal settlement share a fence; an unresolved exact job keeps the hold",
-    scope: "Local native lifecycle test, no provider",
+    scope: "Local native start and settlement ordering only; no provider settlement",
   },
   wake: {
     file: "tests/standalone-session-jobs.test.ts", test: "standalone admission wake commits with state, survives reopen and fences a late acknowledgement",
@@ -280,7 +280,7 @@ export const flows: Flow[] = [
     "binding, profile or preflight", "Check binding and pending discard", "No unexpected rebind while cleanup is pending"),
   flow("delete", "Delete a conversation", "work", "state", "DELETE:@",
     "remove retained state, request locators and checkpoints", "Verify cleanup and ledger state before retry",
-    "Block deletion while accounting is unresolved", { ...approval, current: "cleanup", gaps: [459, 502] }),
+    "Block deletion while accounting is unresolved", { ...approval, denial: "cleanup", gaps: [459, 502] }),
   flow("discard", "Discard a disposable workspace", "operator", "mixed",
     "slack:workspace:discard GET:@/workspace/discard POST:@/workspace/discard browser:GET:workspace/discard browser:POST:workspace/discard",
     "discard a disposable workspace. Slack !workspace discard retains conversation and financial records",
