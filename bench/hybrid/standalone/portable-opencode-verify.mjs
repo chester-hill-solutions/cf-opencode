@@ -24,12 +24,21 @@ const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
 const productMode = mode === "--product" || nativeWriterMode
 if (productMode) console.log = (...args) => console.error(...args)
-if (!binaryPath || !isAbsolute(binaryPath) || !expectedBinarySHA256 || !/^[a-f0-9]{64}$/.test(expectedBinarySHA256)) {
-  throw new Error("Usage: bun portable-opencode-verify.mjs STOW_BINARY ABSOLUTE_BINARY_SHA256")
+const eventMode = binaryPath === "--event-contract"
+const contract = eventMode ? await import("./event-contract.mjs") : undefined
+if (eventMode && process.argv.length !== 3) throw new Error("Usage: portable-opencode-verify.mjs --event-contract")
+const versions = contract?.preflight()
+const binarySHA256 = eventMode ? undefined : await verifyBinary()
+
+async function verifyBinary() {
+  if (!binaryPath || !isAbsolute(binaryPath) || !expectedBinarySHA256 || !/^[a-f0-9]{64}$/.test(expectedBinarySHA256)) {
+    throw new Error("Usage: bun portable-opencode-verify.mjs STOW_BINARY ABSOLUTE_BINARY_SHA256")
+  }
+  const binarySHA256 = createHash("sha256").update(await readFile(binaryPath)).digest("hex")
+  assert.equal(binarySHA256, expectedBinarySHA256, "supplied Stow digest does not match the binary")
+  verifyManagedStowBinary({ binaryPath, binarySHA256 })
+  return binarySHA256
 }
-const binarySHA256 = createHash("sha256").update(await readFile(binaryPath)).digest("hex")
-assert.equal(binarySHA256, expectedBinarySHA256, "supplied Stow digest does not match the binary")
-verifyManagedStowBinary({ binaryPath, binarySHA256 })
 
 const temporaryRoot = await mkdtemp(join(tmpdir(), "portable-opencode-"))
 await chmod(temporaryRoot, 0o700)
@@ -46,6 +55,7 @@ const port = await allocatePort()
 const password = "portable-opencode-local-fixture-password"
 const peerToken = randomBytes(32).toString("base64url")
 const config = JSON.stringify({ model: "portable-opencode-fixture/bounded-workspace", plugins: [pluginDirectory],
+  ...(eventMode ? { permissions: [{ action: "fixture.approve", resource: "*", effect: "ask" }] } : {}),
   ...(productMode ? (await import("../../../src/accounting-policy.ts")).ACCOUNTING_POLICY_CONFIG : {}) })
 const baseEnvironment = {
   PATH: "/usr/bin:/bin",
@@ -67,6 +77,7 @@ const baseEnvironment = {
   PORTABLE_LEDGER_STATE: ledgerStateDirectory,
   PORTABLE_ADMISSION: admissionPath,
   PORTABLE_NATIVE_WRITER: nativeWriterMode ? "1" : "",
+  ...(eventMode ? { PORTABLE_EVENT_STATE: providerState } : {}),
   PORTABLE_ENV_REPORT: environmentReportPath,
   PORTABLE_ALLOWED_ENV_KEYS: "[]",
 }
@@ -79,7 +90,7 @@ let client
 let interruptedProcessCleanup
 let primaryFailure
 let cleanupFailure
-const initialManifest = productMode ? await sourceManifest() : undefined
+const initialManifest = productMode || eventMode ? await sourceManifest() : undefined
 
 async function makeNativeBaseSnapshot() {
   const { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot } = await import("../../../src/workspace-check-snapshot.ts")
@@ -112,11 +123,34 @@ async function makeNativeBaseSnapshot() {
 
 try {
   await prepareDirectories()
-  await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
+  if (!eventMode) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
   await mkdir(pluginDirectory, { recursive: true, mode: 0o700 })
   await writeFile(join(pluginDirectory, "server.ts"), `export { default } from ${JSON.stringify(pathToFileURL(pluginSourcePath).href)}\n`, { mode: 0o600 })
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
   assert.ok(pluginEntrypoints.server, "pinned OpenCode plugin host resolved the fixture entrypoint")
+  if (eventMode) {
+    const evidence = await contract.episode({ startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState })
+    assert.equal(JSON.parse(await readFile(environmentReportPath, "utf8")).clean, true)
+    assert.deepEqual(await sourceManifest(), initialManifest, "event contract sources changed during run")
+    process.stdout.write(JSON.stringify({ versions, sourceManifest: initialManifest, ...evidence }, null, 2) + "\n")
+  } else await verifyWorkspace()
+} catch (error) {
+  primaryFailure = error
+} finally {
+  try { await interruptedProcessCleanup?.() }
+  catch (error) { cleanupFailure = error }
+  product?.releaseWaitRoute?.()
+  await stopServer()
+  await product?.close()
+  await workspaceRoute?.stop(true)
+  await Promise.all(startedServices.reverse().map(service => service.stop().catch(() => {})))
+  await rm(temporaryRoot, { recursive: true, force: true })
+}
+if (cleanupFailure && primaryFailure) throw new AggregateError([primaryFailure, cleanupFailure], "Native interruption failed and owned-process cleanup was incomplete")
+if (primaryFailure) throw primaryFailure
+if (cleanupFailure) throw cleanupFailure
+
+async function verifyWorkspace() {
   const nativeBase = nativeWriterMode ? await makeNativeBaseSnapshot() : undefined
   const scope = parseImportScope({
     schemaVersion: 1,
@@ -488,21 +522,7 @@ try {
     }
     process.stdout.write(JSON.stringify(receipt, null, 2) + "\n")
   }
-} catch (error) {
-  primaryFailure = error
-} finally {
-  try { await interruptedProcessCleanup?.() }
-  catch (error) { cleanupFailure = error }
-  product?.releaseWaitRoute?.()
-  await stopServer()
-  await product?.close()
-  await workspaceRoute?.stop(true)
-  await Promise.all(startedServices.reverse().map(service => service.stop().catch(() => {})))
-  await rm(temporaryRoot, { recursive: true, force: true })
 }
-if (cleanupFailure && primaryFailure) throw new AggregateError([primaryFailure, cleanupFailure], "Native interruption failed and owned-process cleanup was incomplete")
-if (primaryFailure) throw primaryFailure
-if (cleanupFailure) throw cleanupFailure
 
 async function submitFixture(client) {
   const session = await client.session.create({
@@ -643,13 +663,16 @@ async function sessionLog(client, sessionID) {
 }
 
 async function sourceManifest() {
-  const base = [
+  const launch = [
     "bench/hybrid/standalone/portable-opencode-plugin.ts",
     "bench/hybrid/standalone/portable-opencode-verify.mjs",
     "runtime/opencode/server.ts",
     "runtime/opencode/options.ts",
     "runtime/opencode/package.json",
     "runtime/opencode/bun.lock",
+  ]
+  const base = [
+    ...launch,
     "src/conversation/workspace-file-tools.ts",
     "src/conversation/native-check-tools.ts",
     "src/workspace-file-limits.ts",
@@ -668,7 +691,10 @@ async function sourceManifest() {
     "runtime/stow/workspace-format.mjs",
     "runtime/stow/workspace-writers.mjs",
   ]
-  const paths = productMode ? await (await import("./product-source.mjs")).productManifestPaths(repo, base) : base
+  const paths = eventMode ? [
+    ...launch, "bench/hybrid/standalone/event-contract.mjs", "scripts/portability/packages.ts",
+    "scripts/portability/matrix.json", "src/usage.ts", "bun.lock", "bench/hybrid/harness/bun.lock",
+  ] : productMode ? await (await import("./product-source.mjs")).productManifestPaths(repo, base) : base
   return Object.fromEntries(await Promise.all(paths.map(async path => [
     path, createHash("sha256").update(await readFile(join(repo, path))).digest("hex"),
   ])))
