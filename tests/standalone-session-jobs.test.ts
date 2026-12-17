@@ -55,7 +55,7 @@ test("standalone admission wake commits with state, survives reopen and fences a
 const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
-async function runFixture(directory: string, mode: "commit" | "accept" | "tick" | "receipt" | "maintenance", now = start) {
+async function runFixture(directory: string, mode: "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup", now = start): Promise<unknown> {
   const fixture = join(import.meta.dir, "../bench/hybrid/standalone/standalone-session-jobs.fixture.ts")
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", fixture, mode, directory, String(now)], {
     env: {}, stderr: "inherit", stdout: "pipe",
@@ -70,7 +70,7 @@ async function runFixture(directory: string, mode: "commit" | "accept" | "tick" 
     expect(code).toBe(0)
     // A successful drain emits lifecycle events before the fixture result.
     const output = await new Response(child.stdout).text()
-    return JSON.parse(output.trim().split("\n").at(-1) ?? "") as { progressed: boolean; dispatch?: unknown }
+    return JSON.parse(output.trim().split("\n").at(-1) ?? "")
   } finally {
     clearTimeout(timeout)
   }
@@ -428,6 +428,37 @@ test("a blocked drain cannot overwrite a domain retry or revive a cancelled head
     expect((await store.getTurn(turnID))?.state).toBe("cancelled")
   } finally {
     await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("two first callers share the overdue wake while a different key stays responsive", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-activation-"))
+  try {
+    await runFixture(directory, "commit")
+    const { turnID } = await readCommittedRetry(directory)
+    const result = await runFixture(directory, "activation", start + 1)
+    expect(result).toMatchObject({
+      shared: true, fresh: true, otherStatus: 200, otherPrompts: 1,
+      receipts: [0, 1].map(() => ({ replayed: true, turn: { id: turnID } })),
+      staleProgress: false, staleRequest: 503, preserved: true, lateDeliveries: 0,
+      status: { turnID, queuedCount: 0, dispatch: { outcome: "unknown" } },
+    })
+    const accepted = await readFile(join(directory, "accepted"), "utf8")
+    expect(accepted).toMatch(/^msg_[\w-]+\n$/)
+    expect(result).toMatchObject({ status: { dispatch: { operationID: accepted.trim().slice(4) } } })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 10000)
+
+test("failed opens and startup sweeps release the key, and retired hosts cannot evict a replacement", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-cleanup-"))
+  try {
+    expect(await runFixture(directory, "cleanup")).toEqual({
+      missing: true, failed: true, conflict: true, shared: true, retired: 503, idle: "idle",
+    })
+  } finally {
     await rm(directory, { recursive: true, force: true })
   }
 })

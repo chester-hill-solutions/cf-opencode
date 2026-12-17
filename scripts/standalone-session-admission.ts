@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path"
+import { lstat } from "node:fs/promises"
+import { isAbsolute, resolve } from "node:path"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { ConversationAdmissions, type ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
@@ -178,15 +179,6 @@ async function createNativeJobs(input: { options: StandaloneSessionAdmissionOpti
   return nativeJobs
 }
 
-async function initializeNativeJobs(handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
-  input: Parameters<typeof createNativeJobs>[0]): Promise<NativeJobs | undefined> {
-  try { return await createNativeJobs(input) }
-  catch (error) {
-    await handle.close().catch(() => undefined)
-    throw error
-  }
-}
-
 const ALLOWED_MESSAGE_FIELDS = new Set(["text", "idempotencyKey", "delivery", "transport", "nativeCheckGrant"])
 const MESSAGE_KEY = /^[A-Za-z0-9:_-]{1,128}$/
 
@@ -354,15 +346,79 @@ async function hasPersistedObservationOwner(storage: ConversationTransactionStor
   return hasDispatchedObservationOwner(await store.get())
 }
 
-/** Open an already provisioned host. Provision the conversation and Settings directories separately first. */
+type Activation = {
+  bindings: StandaloneSessionAdmissionOptions
+  ready: Promise<StandaloneSessionAdmission>
+  closing?: Promise<void>
+}
+
+// One process-local owner for the physical SQLite directory and trusted key.
+// Callers share this host's lifetime; close retires it for every caller.
+const activations = new Map<string, Activation>()
+
+function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
+  return a.workspaceDirectory === b.workspaceDirectory && a.openCode === b.openCode && a.settings === b.settings &&
+    a.observation === b.observation && a.beforeDispatch === b.beforeDispatch && a.recovery === b.recovery &&
+    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter
+}
+
 export async function openStandaloneSessionAdmission(
   options: StandaloneSessionAdmissionOptions,
 ): Promise<StandaloneSessionAdmission> {
   if (!options.conversationID || options.conversationID.length > 256) throw new TypeError("Invalid standalone conversation ID")
   if (!isAbsolute(options.workspaceDirectory)) throw new TypeError("OpenCode workspace directory must be absolute")
+  if (!isAbsolute(options.stateDirectory)) throw new TypeError("Standalone ledger state directory must be absolute")
+  const bindings = { ...options }
+  const directory = await lstat(resolve(bindings.stateDirectory), { bigint: true })
+  const key = `${directory.dev}:${directory.ino}:${bindings.conversationID}`
+  const active = activations.get(key)
+  if (active?.closing) {
+    await active.closing
+    return openStandaloneSessionAdmission(bindings)
+  }
+  if (active) {
+    if (!sameBindings(active.bindings, bindings)) throw new Error("Standalone conversation already has different host bindings")
+    return active.ready
+  }
+
+  const ready: Promise<StandaloneSessionAdmission> = activate(bindings).then(host => {
+    const close = () => activation.closing ??= host.close().finally(() => activations.delete(key))
+    // A failed initial sweep cannot leave a timer and owner behind.
+    void host.startup.catch(close).catch(() => {})
+    return { ...host, close }
+  }, error => {
+    activations.delete(key)
+    throw error
+  })
+  const activation: Activation = { bindings, ready }
+  activations.set(key, activation)
+  return ready
+}
+
+async function activate(options: StandaloneSessionAdmissionOptions) {
   const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
+  try {
+    return await createSessionHost(options, handle)
+  } catch (error) {
+    await handle.close().catch(() => {})
+    throw error
+  }
+}
+
+async function createSessionHost(
+  options: StandaloneSessionAdmissionOptions,
+  handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
+): Promise<StandaloneSessionAdmission> {
   const { storage, nativeStorage, nativeExecutionUsage } = createNativeStoragePorts(handle)
   const store = new ConversationStore(storage)
+  let closed = false
+  const deliver = async (event: ConversationEvent) => { if (!closed) await options.delivery.event(event) }
+  const count = async (name: string) => { if (!closed) await options.delivery.count(name) }
+  const prompt = async (sessionID: string, text: string, operationID: string) => {
+    if (closed) throw new Error("Standalone conversation is closed")
+    await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
+    if (closed) throw new Error("Standalone prompt owner retired")
+  }
   let nativeJobs: NativeJobs | undefined
   const nativeLifecycle = createStandaloneNativeLifecycle({ store, pendingNativeJob: async owner => {
     const jobs = nativeJobs
@@ -424,8 +480,8 @@ export async function openStandaloneSessionAdmission(
       hasPendingUpgrade: () => options.recovery.pendingUpgrade(),
     },
     releaseBudgetReservation: reservation => budgetReservations.release(reservation),
-    event: options.delivery.event,
-    count: options.delivery.count,
+    event: deliver,
+    count,
     waitUntil: promise => options.delivery.waitUntil(promise),
     ...(options.nativeWriter ? { terminalFence: nativeLifecycle.terminalFence } : {}),
   }) : undefined
@@ -445,19 +501,17 @@ export async function openStandaloneSessionAdmission(
     verifyRevision: async () => { throw new Error("workspace revision admission is unsupported") },
     recovery: admissionRecovery,
     jobs,
-    prompt: async (sessionID, text, operationID) => {
-      await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
-    },
+    prompt,
     settings: async () => ({ streaming: false } as Pick<HarnessSettings, "streaming">),
     delivery: {
-      event: options.delivery.event,
+      event: deliver,
       postChunked: async () => { throw new Error("Slack delivery is unsupported") },
-      count: options.delivery.count,
+      count,
     },
     startStream: async () => {},
     waitUntil: options.delivery.waitUntil,
   })
-  nativeJobs = await initializeNativeJobs(handle, { options, nativeStorage, store, usage: nativeExecutionUsage,
+  nativeJobs = await createNativeJobs({ options, nativeStorage, store, usage: nativeExecutionUsage,
     admission: task => admissions.withLock(task) })
 
   const deliveryControls: Pick<ConversationDeliveryControls, "lookupControl" | "steer" | "stop"> = {
@@ -487,11 +541,9 @@ export async function openStandaloneSessionAdmission(
       acquire: () => budgetReservations.acquire(),
       dispatch: (reservation, baseline) => budgetReservations.markDispatched(reservation, baseline),
     },
-    prompt: async (sessionID, text, operationID) => {
-      await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
-    },
-    deliver: options.delivery.event,
-    count: options.delivery.count,
+    prompt,
+    deliver,
+    count,
     settings: async () => ({ streaming: false } as Pick<HarnessSettings, "streaming">),
     startStream: () => {},
     ...(nativeJobs ? { nativeCheckGrants: nativeJobs.grants } : {}),
@@ -541,40 +593,48 @@ export async function openStandaloneSessionAdmission(
     if (await tx.get("lifecycleJobsSealed")) return false
     return standaloneSessionJobs(tx).current(due)
   })
-  let waking = false
-  async function scanWakes(sweep: boolean): Promise<boolean> {
-    if (!observer || shutdown.signal.aborted || waking) return false
-    waking = true
-    try {
-      const pending = await sessionJobs.pending()
-      let progressed = false
-      for (const due of pending) {
-        if (due.time > Date.now() || shutdown.signal.aborted) break
-        if (!await canDispatch(due)) continue
-        if (await dispatchWake(due)) progressed = true
-        if (!sweep) break
-      }
-      return progressed
-    } finally {
-      waking = false
+  async function runWakes(sweep: boolean): Promise<boolean> {
+    const pending = await sessionJobs.pending()
+    let progressed = false
+    for (const due of pending) {
+      if (due.time > Date.now() || shutdown.signal.aborted) break
+      if (!await canDispatch(due)) continue
+      if (shutdown.signal.aborted) break
+      if (await dispatchWake(due)) progressed = true
+      if (!sweep) break
     }
+    return !closed && progressed
+  }
+  let waking: Promise<boolean> | undefined
+  function scanWakes(sweep: boolean): Promise<boolean> {
+    if (!observer || shutdown.signal.aborted || waking) return Promise.resolve(false)
+    waking = runWakes(sweep).catch(error => {
+      if (closed) return false
+      throw error
+    }).finally(() => { waking = undefined })
+    return waking
   }
   const wakeOnce = () => scanWakes(false)
   const startup = scanWakes(true)
-  // The timer retries failed startup reads; callers can also await startup.
-  void startup.catch(() => {})
   const wakeTimer = observer
     ? setInterval(() => { void scanWakes(true).catch(() => {}) }, WAKE_INTERVAL_MS)
     : undefined
   wakeTimer?.unref?.()
-  async function suspendWakes(): Promise<void> {
+  function stopWakes() {
     shutdown.abort()
     if (wakeTimer) clearInterval(wakeTimer)
-    const deadline = Date.now() + 10_000
-    while (waking && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  async function suspendWakes(): Promise<void> {
+    stopWakes()
+    if (!waking) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 10_000) })
+    try { await Promise.race([waking.catch(() => {}), deadline]) }
+    finally { clearTimeout(timer) }
   }
   return {
     async message(input) {
+      if (closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
       if (parsed instanceof Response) return parsed
       if (parsed.nativeCheckGrant !== undefined &&
@@ -586,8 +646,10 @@ export async function openStandaloneSessionAdmission(
       } catch {
         return badRequest("standalone conversation ownership is unavailable", 409)
       }
-      try { return await pipeline.handle(parsed) }
-      catch { return badRequest("conversation admission is unavailable", 503) }
+      try {
+        const response = await pipeline.handle(parsed)
+        return closed ? badRequest("standalone conversation is closed", 503) : response
+      } catch { return badRequest("conversation admission is unavailable", 503) }
     },
     activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
     async startNativeWriter(input) {
@@ -638,7 +700,10 @@ export async function openStandaloneSessionAdmission(
       }
     },
     async close() {
-      await suspendWakes()
+      closed = true
+      stopWakes()
+      // Drain queued transactions, not external calls. Late callbacks retain
+      // only this retired ledger and cannot write to a reopened activation.
       await handle.close()
     },
   }
