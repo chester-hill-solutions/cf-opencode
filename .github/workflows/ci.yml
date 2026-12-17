@@ -121,6 +121,20 @@ jobs:
           path: ${{ runner.temp }}/work-review/*.png
           if-no-files-found: ignore
           retention-days: 7
+      # Last in this job so the fixture pin does not change other checks.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Build, audit and rehearse the packaged Linux installer without sockets
+        run: |
+          set -euo pipefail
+          umask 077
+          stage=$(mktemp -d "$RUNNER_TEMP/aboiteau-install.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          export TMPDIR="$stage"
+          bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/first" 0.1.0
+          bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/next" 0.1.1
+          bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" offline
 
   container-smoke:
     runs-on: ubuntu-latest

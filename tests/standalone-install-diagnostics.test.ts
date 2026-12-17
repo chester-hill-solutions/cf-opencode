@@ -20,12 +20,13 @@ afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
 async function install() {
   const bundle = join(directory, "bundle")
-  await mkdir(bundle)
+  await mkdir(join(bundle, "bin"), { recursive: true })
+  await writeFile(join(bundle, "bin/aboiteau"), "fixture", { mode: 0o700 })
   await writeFile(join(bundle, marker), "synthetic host")
   const manifest = await generateManifest(bundle, {
     version: "v1", target: { os: "linux", arch: process.arch === "arm64" ? "arm64" : "x64" },
     data: { min: 1, max: 1 },
-    files: [{ path: marker, license: "MIT", version: secret }],
+    files: [{ path: "bin/aboiteau", license: "MIT", version: "v1" }, { path: marker, license: "MIT", version: secret }],
     dependencies: [], capabilities: { enabled: ["health"], disabled: ["browser", "email"] },
   })
   await writeFile(join(bundle, "manifest.json"), JSON.stringify(manifest))
@@ -106,4 +107,10 @@ test("reports an interrupted release and unsafe database files without repairing
   await unlink(db)
   expect((await inspect()).ok).toBe(false)
   await expect(readFile(db)).rejects.toHaveProperty("code", "ENOENT")
+})
+
+test("inspection refuses a non-executable host even when its digest matches", async () => {
+  await install()
+  await chmod(join(root, "current/bin/aboiteau"), 0o600)
+  expect((await inspect()).ok).toBe(false)
 })

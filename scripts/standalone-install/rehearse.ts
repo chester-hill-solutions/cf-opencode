@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert"
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statfsSync } from "node:fs"
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statfsSync, writeFileSync } from "node:fs"
 import { get } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -65,18 +65,23 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       mkdirSync(root, { mode: 0o700 })
       const current = join(root, "current")
       const state = join(root, "state")
-      function invoke(base: string, digest: string, command: string, ...args: string[]) {
+      function invoke(base: string, digest: string, command: string, options: { bundle?: string; expectedExit?: 1 } = {}) {
+        const { bundle, expectedExit = 0 } = options
         const cwd = mkdtempSync(join(stage, "empty-"))
         const binary = realpathSync(executable(base))
         verifyExecutable(guard, guardDigest)
         verifyExecutable(binary, digest)
-        const result = JSON.parse(execute(command, guard, [binary, command, root, ...args], {
-          cwd, env: { HOME: cwd, TMPDIR: cwd, BUN_INSTALL_CACHE_DIR: cwd, XDG_CACHE_HOME: cwd },
-        }))
-        assert.equal(result.ok, true)
+        const args = [binary, command, root]
+        if (bundle) args.push(bundle)
+        const output = execute(command, guard, args, {
+          cwd, expectedExit, env: { HOME: cwd, TMPDIR: cwd, BUN_INSTALL_CACHE_DIR: cwd, XDG_CACHE_HOME: cwd },
+        })
+        if (expectedExit === 1 && command !== "inspect") return
+        const result = JSON.parse(output)
+        assert.equal(result.ok, expectedExit === 0)
         return result
       }
-      assert.equal(invoke(first, before, "install", first).changed, true)
+      assert.equal(invoke(first, before, "install", { bundle: first }).changed, true)
       const database = join(state, "workspace-tools.sqlite")
       const inode = lstatSync(database).ino
       async function check(version: string, digest: string, recovered: boolean) {
@@ -91,12 +96,23 @@ async function rehearse(first: string, next: string, sockets: boolean) {
         console.log(JSON.stringify({ trial, version, digest, recovered, sockets, maintenance: result.maintenance }))
       }
       await check(old.version, before, false)
-      assert.equal(invoke(first, before, "install", first).changed, false)
+      assert.equal(invoke(first, before, "install", { bundle: first }).changed, false)
       await check(old.version, before, true)
-      assert.equal(invoke(next, after, "install", next).changed, true)
+      assert.equal(invoke(next, after, "install", { bundle: next }).changed, true)
       await check(update.version, after, true)
       invoke(current, after, "rollback")
       await check(old.version, before, true)
+      const marker = join(state, "data-version")
+      const incompatible = String(Math.max(old.data.max, update.data.max) + 1) + "\n"
+      writeFileSync(marker, incompatible)
+      invoke(next, after, "install", { bundle: next, expectedExit: 1 })
+      invoke(current, before, "rollback", { expectedExit: 1 })
+      const report = invoke(current, before, "inspect", { expectedExit: 1 })
+      assert.match(report.errors[0], /compatible/)
+      assert.equal(realpathSync(current), join(realpathSync(root), "releases", old.version))
+      assert.equal(readFileSync(marker, "utf8"), incompatible)
+      assert.equal(lstatSync(database).ino, inode)
+      console.log(JSON.stringify({ trial, incompatibleState: "refused", selection: "unchanged" }))
       rmSync(root, { recursive: true })
     }
   } finally {

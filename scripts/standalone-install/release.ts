@@ -9,7 +9,7 @@ function hasCode(error: unknown, code: string) {
   return error instanceof Error && "code" in error && error.code === code
 }
 
-async function metadata(path: string) {
+export async function metadata(path: string) {
   try { return await lstat(path) }
   catch (error) {
     if (hasCode(error, "ENOENT")) return
@@ -133,6 +133,18 @@ export function compatible(bundle: BundleManifest, version: number) {
   if (version < bundle.data.min || version > bundle.data.max) throw new Error("Incompatible data version")
 }
 
+// Never open SQLite or enumerate the state directory.
+export async function privateDatabase(root: string) {
+  const file = join(root, "state", "workspace-tools.sqlite")
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    const entry = await metadata(file + suffix)
+    if (!entry && suffix) continue
+    if (!entry?.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() ||
+      (entry.mode & 0o7777) !== 0o600) return false
+  }
+  return true
+}
+
 async function layout(root: string) {
   const current = await pointer(root, "current")
   const previous = await pointer(root, "previous")
@@ -143,7 +155,11 @@ async function layout(root: string) {
     if (current) await privateDirectory(join(releases, current))
     if (previous) await privateDirectory(join(releases, previous))
   }
-  return { current, previous, dataVersion: await dataVersion(root, !!current) }
+  const version = await dataVersion(root, !!current)
+  if (await metadata(join(root, "state")) && !await privateDatabase(root)) {
+    throw new Error("Missing or unsafe shared database")
+  }
+  return { current, previous, dataVersion: version }
 }
 
 async function copyArtifact(source: string, destination: string) {
@@ -158,12 +174,15 @@ async function copyArtifact(source: string, destination: string) {
   } finally { await file.close() }
 }
 
+const executable = "bin/aboiteau"
+
 async function protectedFiles(directory: string, manifest: BundleManifest) {
   const directories = new Set<string>()
   for (const path of ["manifest.json", ...manifest.files.map(file => file.path)]) {
     const file = join(directory, path)
     const info = await lstat(file)
-    if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1 || ![0o600, 0o700].includes(info.mode & 0o7777)) {
+    const mode = path === executable ? 0o700 : 0o600
+    if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1 || (info.mode & 0o7777) !== mode) {
       throw new Error("Unsafe installed release file")
     }
     for (let dir = dirname(file); dir !== directory; dir = dirname(dir)) directories.add(dir)
@@ -176,6 +195,7 @@ export async function verifiedRelease(directory: string, version: string) {
   await privateDirectory(directory)
   const manifest = await verifyBundle(directory)
   if (manifest.version !== version) throw new Error("Release version does not match directory")
+  if (!manifest.files.some(file => file.path === executable)) throw new Error("Missing packaged executable")
   await protectedFiles(directory, manifest)
   return manifest
 }

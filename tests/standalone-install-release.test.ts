@@ -21,17 +21,17 @@ afterEach(async () => { await rm(sandbox, { recursive: true, force: true }) })
 async function bundle(version: string, data = { min: 1, max: 1 }, contents = version) {
   const dir = await mkdtemp(join(sandbox, "bundle-"))
   await mkdir(join(dir, "bin"))
-  await writeFile(join(dir, "bin/host"), contents, { mode: 0o755 })
+  await writeFile(join(dir, "bin/aboiteau"), contents, { mode: 0o755 })
   const manifest = await generateManifest(dir, {
     version, data, target: { os: "linux", arch: process.arch === "arm64" ? "arm64" : "x64" },
-    files: [{ path: "bin/host", version, license: "MIT" }],
+    files: [{ path: "bin/aboiteau", version, license: "MIT" }],
     capabilities: { enabled: ["health"], disabled: [] }, dependencies: [],
   })
   await writeFile(join(dir, "manifest.json"), JSON.stringify(manifest))
   return dir
 }
 
-const current = () => readFile(join(root, "current/bin/host"), "utf8")
+const current = () => readFile(join(root, "current/bin/aboiteau"), "utf8")
 const previous = () => readlink(join(root, "previous"))
 const mode = async (path: string) => (await lstat(path)).mode & 0o7777
 
@@ -49,7 +49,7 @@ test("repeated install, upgrade, rollback and reversal retain the same private s
   for (const dir of [root, state, join(root, "releases"), join(root, "releases/one"), join(root, "releases/one/bin")]) {
     expect(await mode(dir)).toBe(0o700)
   }
-  expect(await mode(join(root, "current/bin/host"))).toBe(0o700)
+  expect(await mode(join(root, "current/bin/aboiteau"))).toBe(0o700)
   expect(await mode(join(root, "current/manifest.json"))).toBe(0o600)
   const linkBefore = await lstat(join(root, "current"))
   expect(await activateRelease(root, first)).toMatchObject({ changed: false })
@@ -92,12 +92,12 @@ test("incompatible installs, upgrades and rollbacks do not switch or rewrite dat
 test("rejects altered sources, same-version replacements and damaged rollback bytes", async () => {
   const first = await bundle("one")
   await activateRelease(root, first)
-  await writeFile(join(first, "bin/host"), "changed")
+  await writeFile(join(first, "bin/aboiteau"), "changed")
   await expect(activateRelease(root, first)).rejects.toThrow()
   await expect(activateRelease(root, await bundle("one", undefined, "replacement"))).rejects.toThrow()
   expect(await current()).toBe("one")
   await activateRelease(root, await bundle("two"))
-  await writeFile(join(root, "releases/one/bin/host"), "damaged")
+  await writeFile(join(root, "releases/one/bin/aboiteau"), "damaged")
   await expect(rollbackRelease(root)).rejects.toThrow()
   expect(await current()).toBe("two")
   expect(await previous()).toBe("releases/one")
@@ -178,8 +178,55 @@ test("never replaces a partial version or promotes files with unsafe installed m
   await expect(activateRelease(root, second)).rejects.toThrow()
   expect(await readFile(join(partial, "original"), "utf8")).toBe("keep")
   expect(await current()).toBe("one")
-  await chmod(join(root, "current/bin/host"), 0o777)
+  await chmod(join(root, "current/bin/aboiteau"), 0o777)
   await expect(activateRelease(root, first)).rejects.toThrow("Unsafe installed")
   await expect(activateRelease(root, await bundle("three"))).rejects.toThrow("Unsafe installed")
   await expect(lstat(join(root, "releases/three"))).rejects.toThrow()
+}, 20000)
+
+test("unchanged bytes without owner execute permission cannot be selected", async () => {
+  await activateRelease(root, await bundle("one"))
+  await activateRelease(root, await bundle("two"))
+  const db = join(state, "workspace-tools.sqlite")
+  const bytes = await readFile(db)
+  const inode = (await lstat(db)).ino
+  const third = await bundle("three")
+  await chmod(join(third, "bin/aboiteau"), 0o600)
+  await expect(activateRelease(root, third)).rejects.toThrow("Unsafe installed")
+  await chmod(join(root, "previous/bin/aboiteau"), 0o600)
+  await expect(rollbackRelease(root)).rejects.toThrow("Unsafe installed")
+  expect(await current()).toBe("two")
+  expect(await previous()).toBe("releases/one")
+  expect((await lstat(db)).ino).toBe(inode)
+  expect(await readFile(db)).toEqual(bytes)
+})
+
+test("missing, aliased or exposed SQLite state blocks both switches without repair", async () => {
+  await activateRelease(root, await bundle("one"))
+  await activateRelease(root, await bundle("two"))
+  const third = await bundle("three")
+  const db = join(state, "workspace-tools.sqlite")
+  const saved = join(state, "saved")
+  const bytes = await readFile(db)
+  const inode = (await lstat(db)).ino
+  async function refused() {
+    await expect(activateRelease(root, third)).rejects.toThrow("database")
+    await expect(rollbackRelease(root)).rejects.toThrow("database")
+    expect(await current()).toBe("two")
+    expect(await previous()).toBe("releases/one")
+    expect(await readFile(join(state, "data-version"), "utf8")).toBe("1\n")
+    await expect(lstat(join(root, "releases/three"))).rejects.toHaveProperty("code", "ENOENT")
+  }
+  await rename(db, saved)
+  await refused()
+  await expect(lstat(db)).rejects.toHaveProperty("code", "ENOENT")
+  await link(saved, db)
+  await refused()
+  expect((await lstat(db)).nlink).toBe(2)
+  await rm(saved)
+  await chmod(db, 0o644)
+  await refused()
+  expect(await mode(db)).toBe(0o644)
+  expect((await lstat(db)).ino).toBe(inode)
+  expect(await readFile(db)).toEqual(bytes)
 }, 20000)

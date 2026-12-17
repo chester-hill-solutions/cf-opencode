@@ -1,8 +1,8 @@
-import { lstat, realpath } from "node:fs/promises"
+import { realpath } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { redactionFindings } from "../g1-qualification/receipt"
 import type { BundleManifest } from "./manifest"
-import { compatible, dataVersion, pointer, privateDirectory, verifiedRelease } from "./release"
+import { compatible, dataVersion, metadata, pointer, privateDatabase, privateDirectory, verifiedRelease } from "./release"
 
 // Manifest labels are syntactically bounded but may still contain credentials.
 // Only the offline profile's public vocabulary may cross into diagnostics.
@@ -24,26 +24,6 @@ async function validRoot(root: string) {
   await privateDirectory(root)
   const actual = await realpath(root)
   return actual === root || (process.platform === "darwin" && actual === "/private" + root)
-}
-
-async function metadata(path: string) {
-  try { return await lstat(path) }
-  catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined
-    throw error
-  }
-}
-
-// Never open SQLite or enumerate the state directory.
-async function privateDatabase(root: string) {
-  const file = join(root, "state", "workspace-tools.sqlite")
-  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
-    const entry = await metadata(file + suffix)
-    if (!entry && suffix) continue
-    if (!entry?.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() ||
-      (entry.mode & 0o7777) !== 0o600) return false
-  }
-  return true
 }
 
 function failure(action: string) {

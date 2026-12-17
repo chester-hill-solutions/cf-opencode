@@ -39,17 +39,18 @@ export function verifyExecutable(path: string, expected: string, target = host) 
 
 // No child stderr or command line is copied into CI logs.
 export function execute(step: string, program: string, args: string[], options: {
-  cwd?: string; env?: Record<string, string>; timeout?: number
+  cwd?: string; env?: Record<string, string>; timeout?: number; expectedExit?: 0 | 1
 } = {}) {
+  const { expectedExit = 0, ...spawnOptions } = options
   const result = spawnSync(program, args, {
-    env: { PATH: "/usr/bin:/bin" }, timeout: 30_000, ...options,
+    env: { PATH: "/usr/bin:/bin" }, timeout: 30_000, ...spawnOptions,
     stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", killSignal: "SIGKILL",
   })
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
     throw Error(step + " timed out. Inspect runner load and storage availability.")
   }
   if (result.status === 125) throw Error(step + " could not enforce socket denial. Use a Linux runner with seccomp.")
-  if (result.status !== 0) {
+  if (result.status !== expectedExit) {
     if (step === "write" || step === "reopen") {
       throw Error(step + " failed. Check the staged executable, available storage capacity and directory permissions.")
     }

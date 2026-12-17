@@ -55,13 +55,13 @@ Use a new empty 0700 root. The executable embeds Bun and the package matrix.
 "$first/bin/aboiteau" install "$root" "$first"
 "$first/bin/aboiteau" install "$root" "$first"   # changed: false
 app=$root/current/bin/aboiteau
-"$app" inspect
-"$app" check
+"$app" inspect "$root"
+"$app" check "$root"
 STATE_DIRECTORY="$root/state" "$app"             # foreground; stop with Ctrl-C
 "$next/bin/aboiteau" install "$root" "$next"
-"$app" check                                    # recovered: true
-"$app" rollback
-"$app" check                                    # previous executable, same state
+"$app" check "$root"                            # recovered: true
+"$app" rollback "$root"
+"$app" check "$root"                            # previous executable, same state
 ```
 
 `inspect` is read-only. On failure check the reported layout, ownership,
