@@ -325,7 +325,7 @@ export const flows: Flow[] = [
     "lifecycle wake, lease or notification", "Recheck ownership before dispatch", "Stale wakes must not affect a successor",
     { budget: held, parent: "original intent and generation", current: "jobs", candidate: "wake", gaps: [439, 458, 487] }),
   flow("files", "Inspect and edit scoped files", "tool", "scoped",
-    "tool:workspace_head tool:workspace_read_file tool:workspace_edit_files tool:workspace_edit_result tool:workspace_status agent:/api/agent/workspace-status tool:repository_inspect",
+    "tool:workspace_head tool:workspace_read_file tool:workspace_edit_files tool:workspace_edit_result tool:workspace_discard_edit tool:workspace_status agent:/api/agent/workspace-status tool:repository_inspect",
     "read files or commit edits", "Inspect the original operation and revision", "Concurrent identical calls must not apply an edit twice",
     { inputs: "paths, text and revision", budget: held, candidate: "edit", gaps: [483, 485] }),
   flow("native", "Start an authorized native check or writer", "native", "native",

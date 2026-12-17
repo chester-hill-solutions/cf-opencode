@@ -54,12 +54,14 @@ export function dispatchedWorkspaceTools({ store, ...options }: Omit<WorkspaceOp
       const plugin = createWorkspaceToolsPlugin({
         ...options,
         operationID: async call => dispatchedWorkspaceOperation(await store.get(), call),
-        async editTurnID(call, operationID) {
-          const messages = await ctx.session.context({ sessionID: call.sessionID })
-          if (!ownsAssistant(messages, operationID, call.messageID)) {
+        async editTurnID(call, operationID, tx) {
+          if (!tx && !ownsAssistant(await ctx.session.context({ sessionID: call.sessionID }), operationID, call.messageID)) {
             throw new Error("Workspace edit does not belong to the dispatched prompt")
           }
-          const state = await store.get()
+          // Read the owner in the same transaction as the discard so cancellation
+          // or replacement invalidates the write even on a transaction retry.
+          const state = tx ? await tx.get<ConversationState>("state") : await store.get()
+          if (!state) throw new Error("Workspace edit no longer authorized")
           const turnID = activeEditTurn(state, call.sessionID, operationID)
           if (!turnID || dispatchedWorkspaceOperation(state, call) !== operationID) {
             throw new Error("Workspace edit no longer authorized")
