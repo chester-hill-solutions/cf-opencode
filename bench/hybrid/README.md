@@ -76,7 +76,8 @@ HYBRID_CHECK_IMAGE="$image_id" HYBRID_CHECK_VM=1 HYBRID_LOSE_CHECK_ACK=1 sh benc
 
 ## Independent edit-owner recovery (#464)
 
-[Local synthetic receipt](../../docs/evidence/hybrid-owner-recovery-464.json).
+[Original SQLite receipt](../../docs/evidence/hybrid-owner-recovery-464.json) ·
+[PGlite lifetime receipt](../../docs/evidence/hybrid-owner-lifetime-464.json).
 From the repository root with frozen root dependencies and both locked
 Stow packages (client and platform binary) in the Bun cache:
 
@@ -91,6 +92,8 @@ Stow packages (client and platform binary) in the Bun cache:
     --frozen-lockfile --ignore-scripts --cache-dir "$cache"
 )
 bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
+(cd bench/hybrid/standalone/pglite && bun --no-env-file install --offline --frozen-lockfile --ignore-scripts)
+bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs --pglite
 bun --no-env-file --no-install test tests/managed-stow-authority.test.ts \
   tests/managed-stow.test.ts tests/standalone-workspace-ledger.test.ts tests/work-register.test.ts
 ```
@@ -118,7 +121,7 @@ after the conditional head PUT, or after the workspace returns a commit
 but before the plugin receives it. A replacement owner retries the same
 call on the live service. For the two published cases the fixture withholds
 a successful inspection reply; the staged case is naturally unresolved.
-The pending SQLite intent must survive unchanged.
+The pending SQLite or PGlite intent must survive unchanged.
 
 With the replacement plugin and ledger still open, kill Stow, reopen the
 same filesystem, verify the managed authority marker and advance the head
@@ -129,13 +132,25 @@ The fixture checks exact text and binary bytes, modes, parents, changed
 input and path refusal. It also replays the earlier object race, rejects a
 dropped pagination cursor and keeps incomplete ancestry unknown.
 
-Service generations count process starts. The stale fence belongs to the
-native workspace writer, not the controller. The standalone ledger has no
-workspace disposal hook: pending intent and bytes survive inspection, but
-deletion under an unresolved operation is untested. Temporary-directory
-teardown is fixture hygiene. After #457 and #463, repeat against integrated
-controller ownership, including stale controller handles and a real discard
-request while the outcome is unknown. This fixture uses no VM or model.
+The fourth cut transfers controller generation 1 to 2 after staging,
+immediately before the conditional head PUT. The old handle's dispatch
+and disposal both fail. The write count stays at two and the head stays
+at the parent. Generation 3 recovers a conflict after the competing edit.
+Stow service starts and native writer fences are independent counters.
+
+For the lost reply, request disposal after Stow commits but before the
+tool sees the reply. The next process must find the durable `draining`
+state. Every cut requests disposal during unknown inspection. New claims
+and writes fail, but the original handle can inspect. Only a terminal
+receipt in the ledger transaction releases the binding; the controller
+disconnects after commit. A fresh process replays without connecting.
+This releases workspace access, not candidate bytes or review state (#485).
+
+The fixture serializes tool PUTs and handoff on one controller database.
+It assumes exclusive directory ownership and waits for process death
+before reopening. It does not revoke credentials held by another process
+or cancel a request already in flight. Repeat with #457 directory admission
+and migration and #463 runtime interruption before claiming integration.
 
 ## Standalone native Stow process
 
