@@ -33,7 +33,9 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   entry to `doStream`, abort the following log at `log.synced` 5, then let the
   provider finish. Reading `after: 5` yields 6–11 and watermark 11. Restart
   the server on the same state. Full history, IDs, event bodies and the suffix
-  match exactly; the provider entry log still has one invocation.
+  match exactly. From prompt submission through the last post-restart suffix
+  read, the provider entry log records one invocation. This observation does
+  not cover later work or retries outside that window.
 - **Usage.** Sequence 10 is `session.step.ended` (10 input, 1 output, zero
   fixture cost); 11 is `session.execution.succeeded`. `durableUsageEvent`
   binds the source to the assistant. Removing the price raises
@@ -44,11 +46,19 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   CodeMode submissions across object eviction, with two provider calls per
   tool round trip, no native binding and no duplicate usage after a lost
   acknowledgement. It does not exercise the HTTP disconnect or permission case.
-- **Linux reference only.** The [earlier Linux ARM64 episode](../../../docs/evidence/hybrid-portable-opencode-linux-2026-12-02.json)
+- **Linux CI host.** The `check` job runs `event-contract.test.ts` as a
+  direct process on `ubuntu-latest`. It reuses the root and runtime installs
+  plus the harness graph from `scripts/portability/check.ts --install`. The test logs OS, architecture, Bun version, replay cursors and
+  the blocked cancellation observation. A passing probe reproduces the late
+  callback; it does not qualify revocation or run the checker image.
+- **Linux image reference only.** The [earlier Linux ARM64 episode](../../../docs/evidence/hybrid-portable-opencode-linux-2026-12-02.json)
   used Bun 1.4.5 on image
   `sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2`.
   The runtime lock matches; server and options hashes differ. No container
-  runtime was available for a new Linux run. No task VM, live inference,
+  runtime was available locally. The host test does not exercise image
+  staging in `verify-portable-container.mjs` or the ordinary Stow-backed
+  verifier invoked by `portable-linux-driver.mjs:50` (with or without
+  `--product`). Both remain unverified here. No task VM, live inference,
   real settlement or production integration was tested.
 
 ## Minimal upstream case: a late permission reply resumes a cancelled callback
@@ -62,8 +72,8 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
    usage, then `session.execution.interrupted` (`user`). There is no marker.
 4. The same request remains in `permission.list`. Replying `once` appends
    the marker **after** interruption. The durable log still ends at the same
-   interruption. This demonstrates callback continuation, not a second model
-   call or a real workspace mutation.
+   interruption. The callback continued. No further model entry was observed
+   through the final call-log read. The tool has no workspace access.
 
 A terminal log alone cannot certify revocation. Keep this as a blocker for
 effectful integration until cancellation fences pending approvals and late

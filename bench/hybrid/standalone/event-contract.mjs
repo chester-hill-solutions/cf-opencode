@@ -221,10 +221,11 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
   return {
     schemaVersion: 1, mismatchedSDK: "2.4.3 rejected before startup", compatibility: "blocked",
     launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
-    linux: { status: "not-run", referenceImageID: PINNED_CHECKER_IMAGE },
+    launchMode: "direct host process", linuxImage: { status: "not-run", referenceImageID: PINNED_CHECKER_IMAGE },
     light: { status: "separate harness; stream loss not exercised" },
     native: { replay: { ...request, cursor, sequence, usage, messageIDs: history.map(message => message.id),
-      providerAcceptances: 1, historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
+      providerAcceptances: 1, observationWindow: "prompt submission through post-restart suffix read",
+      historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
       approval, cancellation },
   }
 }

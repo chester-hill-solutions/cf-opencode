@@ -28,10 +28,15 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   expect(run.exitCode, run.stderr.toString()).toBe(0)
   const receipt = JSON.parse(run.stdout.toString())
   const { replay, cancellation, approval } = receipt.native
+  expect(receipt.platform.os).toBe(process.platform)
+  expect(receipt.platform.arch).toBe(process.arch)
+  expect(receipt.launchMode).toBe("direct host process")
+  expect(receipt.linuxImage.status).toBe("not-run")
   expect(receipt.compatibility).toBe("blocked")
   expect(replay.providerAcceptances).toBe(1)
   expect(replay.usage[0].assistantMessageID).toBe(replay.messageIDs[1])
   expect(approval.usage).toHaveLength(2)
+  expect(cancellation.compatibility).toBe("blocked")
   expect(cancellation.lateCallback).toBe(true)
   expect(cancellation.sequence.at(-1).type).toBe("session.execution.interrupted")
 
@@ -47,4 +52,9 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   expect(() => checkLog([...rows, { ...sync, seq: sync.seq + 1 }], replay)).toThrow()
   rows[replay.cursor].durable.aggregateID = "foreign"
   expect(() => checkLog([...rows, sync], replay)).toThrow()
+  console.log(JSON.stringify({
+    platform: receipt.platform, launch: receipt.launch, mode: receipt.launchMode, linuxImage: receipt.linuxImage.status,
+    cursor: replay.cursor, terminal: replay.sequence.at(-1).seq, providerAcceptances: replay.providerAcceptances,
+    observationWindow: replay.observationWindow, cancellation: cancellation.compatibility, lateCallback: cancellation.lateCallback,
+  }))
 }, 160_000)
