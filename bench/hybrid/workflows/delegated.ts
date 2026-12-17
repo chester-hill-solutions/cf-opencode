@@ -41,7 +41,8 @@ const groups: Group[] = [
   ["admin", "workspace-team-route", "bootstrapRoute", "GET DELETE", "/api/tenants/:id/workspace/members"],
   ["admin", "workspace-team-route", "bootstrapRoute", "POST DELETE", "/api/tenants/:id/workspace/invitations"],
   ["settings", "workspace-team-route", "slackRoute", "GET PUT", "/api/agent/slack-access"],
-  ["settings", "browser-work-scope", "scopedPreferences", "GET PUT", "/api/agent/preferences"],
+  ["settings", "browser-work-scope", "scopedPreferences", "browser:GET browser:PUT", "/api/agent/preferences"],
+  ["keyPreferences", "api-key-http", "apiKeyPreferencesRoute", "GET PUT", "/api/agent/preferences"],
   ["catalog", "agent-provider-route", "providerPathParts", "GET", "/api/agent/models /api/agent/integrations"],
   ["settings", "agent-provider-route", "submission", "POST", "/api/agent/integrations/:id/connect/key /api/agent/integrations/:id/connect/oauth /api/agent/integrations/:id/connect/oauth/:attempt/complete"],
   ["settings", "agent-provider-route", "existing", "POST DELETE", "/api/agent/integrations/:id/connect/oauth/:attempt"],
@@ -93,6 +94,15 @@ const dependencies = [
   "agent-name-route", "agent-tool-route", "provider-channel/routes", "conversation/workspace-github-ci", "conversation/workspace-check-dispatcher",
 ]
 
+// These decisions include returns and alias comparisons outside ordinary route guards.
+const policyFunctions: Record<string, string[]> = {
+  "provider-channel/keys": ["enabledModes", "brokerEnabled", "isolatedKey", "usable", "authorize", "authenticateProvider", "issue", "providerKeyStore"],
+  "provider-channel/routes": ["providerChannel"],
+  "api-key-http": ["apiKeyPreferencesRoute"],
+  "request-middleware": ["preConversationRoute", "isAgentPreferencesPath"],
+  "browser-work-scope": ["settingsAction", "scopedPreferences"],
+}
+
 function guard(node: ts.Node) {
   if (ts.isIfStatement(node) || ts.isConditionalExpression(node) || ts.isSwitchStatement(node)) {
     const expression = ts.isConditionalExpression(node) ? node.condition : node.expression
@@ -123,6 +133,10 @@ export function routingSignatures(load: Read) {
     const ast = ts.createSourceFile(file, load(file), ts.ScriptTarget.Latest, true)
     const parts: string[] = []
     function visit(node: ts.Node) {
+      if (ts.isFunctionDeclaration(node) && node.name && policyFunctions[source]?.includes(node.name.text)) {
+        parts.push(node.getText())
+        return
+      }
       const value = guard(node) ?? discriminator(node)
       if (value) parts.push(value.getText())
       ts.forEachChild(node, visit)

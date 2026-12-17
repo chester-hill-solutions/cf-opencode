@@ -136,6 +136,17 @@ test("provider keys scope models, retrieval and cancellation independently", () 
 })
 
 const delegatedMutations = [
+  ["src/provider-channel/keys.ts", 'value === "brokered-both"', 'value === "off"'],
+  ["src/provider-channel/keys.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
+  ["src/provider-channel/keys.ts", "enabledModes(env)[key.mode]", "true"],
+  ["src/provider-channel/keys.ts", "!body.enabled[mode]", "false"],
+  ["src/provider-channel/keys.ts", "body.brokered = brokerEnabled(env)", "body.brokered = false"],
+  ["src/provider-channel/keys.ts", 'both || value === "model"', "true"],
+  ["src/provider-channel/routes.ts", "await authenticateProvider(env, request)", "null"],
+  ["src/api-key-http.ts", 'capabilities.includes("settings:write")', 'capabilities.includes("usage:read")'],
+  ["src/api-key-http.ts", 'request.method === "PUT" && !actor', 'request.method === "GET" && !actor'],
+  ["src/request-middleware.ts", 'actor.kind === "apiKey" && isAgentPreferencesPath(url)', "false"],
+  ["src/browser-work-scope.ts", '!can(workspace, "agent.configure")', 'false'],
   ["src/conversation.ts", "target.channel === env.CHECK_SLACK_CHANNEL_ID", "true"],
   ["src/slack-workspace-commands.ts", 'args === "now"', 'args === "bypass"'],
   ["src/work-run-transfer-route.ts", 'action === "claim"', 'action === "export"'],
@@ -229,4 +240,60 @@ test("empty inventories and self-declared host results cannot qualify", () => {
   if (!row) throw new Error("Missing files")
   row.profiles.current = { evidence: "verified", blockers: [] }
   expect(() => qualify(report)).toThrow("Unsupported qualification claim files")
+})
+
+const workspaceFile = "src/conversation/workspace-file-tools.ts"
+const readRegistration = "tools.add(readFileTool(options, readPaths))"
+
+test("actual workspace tool registrations must match the manifest one to one", () => {
+  const source = read(workspaceFile)
+  const start = source.indexOf("tools.add({")
+  const end = source.indexOf("if (readPaths.length)", start)
+  expect(end).toBeGreaterThan(start)
+  const head = source.slice(start, end)
+  const computed = head.replace("tools.add", 'tools["add"]')
+  expect(() => inventory(flows, change(workspaceFile, head, head + computed))).toThrow("Unsupported workspace tool registration")
+  const fixture = head.replace("workspaceToolNames.head", '"fixture_without_oracle"')
+  expect(() => inventory(flows, change(workspaceFile, head, head + fixture))).toThrow("fixture_without_oracle")
+  expect(() => inventory(flows, change(workspaceFile, head, head + head))).toThrow("duplicate workspace tool head")
+  expect(() => inventory(flows, change(workspaceFile, readRegistration, "return"))).toThrow("Unregistered tool:workspace_read_file")
+  expect(() => inventory(flows, change(workspaceFile, "name: workspaceToolNames.read", "name: lookup()"))).toThrow("Undeclared workspace tool")
+  expect(() => inventory(flows, change(workspaceFile, readRegistration, "tools.add(unknownFactory())"))).toThrow("Unsupported registry")
+})
+
+test("all provider surfaces carry the disabled default and supported isolation modes", () => {
+  const report = inventory()
+  for (const id of ["providerModels", "provider", "providerRetained"]) {
+    expect(report.workflows.find(row => row.id === id)).toMatchObject({
+      required: true, status: "disabled", rollout: {
+        flag: "PROVIDER_CHANNEL_MODES", defaultMode: "off", supported: {
+          off: { model: false, agent: false, brokeredAgent: false },
+          model: { model: true, agent: false, brokeredAgent: false },
+          agent: { model: false, agent: true, brokeredAgent: false },
+          both: { model: true, agent: true, brokeredAgent: false },
+          "brokered-agent": { model: false, agent: true, brokeredAgent: true },
+          "brokered-both": { model: true, agent: true, brokeredAgent: true },
+        },
+      },
+    })
+    expect(report.registrations.filter(entry => entry.workflow === id).every(entry => entry.status === "disabled")).toBe(true)
+  }
+  const config = '"PROVIDER_CHANNEL_MODES": "off"'
+  for (const replacement of ['"PROVIDER_CHANNEL_MODES": "both"', '"UNRELATED": "off"']) {
+    expect(() => inventory(flows, change("wrangler.jsonc", config, replacement))).toThrow("Review PROVIDER_CHANNEL_MODES default")
+  }
+})
+
+test("preference routes distinguish the live API key from the browser selection", () => {
+  const routes = new Map(inventory().registrations.map(entry => [entry.id, entry]))
+  expect(routes.get("PUT:/api/agent/preferences")).toMatchObject({
+    file: "src/api-key-http.ts", workflow: "keyPreferences", apiKeyCapability: "settings:write",
+  })
+  expect(routes.get("GET:/api/agent/preferences")).toMatchObject({ file: "src/api-key-http.ts", workflow: "keyPreferences" })
+  expect(routes.get("GET:/api/agent/preferences")?.apiKeyCapability).toBeUndefined()
+  for (const method of ["GET", "PUT"]) {
+    const browser = routes.get("browser:" + method + ":/api/agent/preferences")
+    expect(browser).toMatchObject({ file: "src/browser-work-scope.ts", workflow: "settings" })
+    expect(browser?.apiKeyCapability).toBeUndefined()
+  }
 })

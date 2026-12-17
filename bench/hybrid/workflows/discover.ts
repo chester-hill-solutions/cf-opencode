@@ -97,6 +97,64 @@ function emitRoute(node: ts.IfStatement, add: Emit, values: string[]) {
   for (const method of routeMethods(node, values[0])) add(method + ":" + path, node)
 }
 
+function workspaceManifest(ast: ts.SourceFile) {
+  const manifest = new Map<string, string>()
+  each(ast, node => {
+    if (!ts.isVariableDeclaration(node) || node.name.getText() !== "workspaceToolNames") return
+    const call = node.initializer
+    if (!call || !ts.isCallExpression(call) || call.expression.getText() !== "Object.freeze") throw new Error("Unsupported workspace tool manifest")
+    for (const tool of keys(call.arguments[0])) {
+      if (!ts.isPropertyAssignment(tool.node) || manifest.has(tool.name)) throw new Error("Unsupported workspace tool " + tool.name)
+      manifest.set(tool.name, literal(tool.node.initializer))
+    }
+  })
+  return manifest
+}
+
+function readToolObject(ast: ts.SourceFile) {
+  const factory = ast.statements.filter(ts.isFunctionDeclaration).find(fn => fn.name?.text === "readFileTool")
+  const statements = factory?.body?.statements
+  const first = statements?.[0]
+  if (statements?.length !== 1 || !first || !ts.isReturnStatement(first)) throw new Error("Unsupported workspace tool factory")
+  return first.expression
+}
+
+function workspaceToolName(input: ts.Expression | undefined, ast: ts.SourceFile) {
+  // Only the read registration delegates to a factory.
+  if (input && ts.isCallExpression(input) && input.expression.getText() === "readFileTool") input = readToolObject(ast)
+  const names = keys(input).filter(item => item.name === "name")
+  const name = names[0]?.node
+  if (names.length !== 1 || !name || !ts.isPropertyAssignment(name)) throw new Error("Missing workspace tool name")
+  return name.initializer
+}
+
+function checkRegistryUse(node: ts.Node) {
+  if (!ts.isIdentifier(node) || node.text !== "tools" || ts.isParameter(node.parent)) return
+  const member = node.parent
+  if (ts.isPropertyAccessExpression(member) && member.getText() === "tools.add" &&
+      ts.isCallExpression(member.parent) && member.parent.expression === member) return
+  throw new Error("Unsupported workspace tool registration")
+}
+
+function workspaceTools(ast: ts.SourceFile, add: Emit) {
+  const manifest = workspaceManifest(ast)
+  each(ast, node => {
+    checkRegistryUse(node)
+    if (!ts.isCallExpression(node) || node.expression.getText() !== "tools.add") return
+    if (node.arguments.length !== 1) throw new Error("Unsupported workspace tool registration")
+    const name = workspaceToolName(node.arguments[0], ast)
+    if (!ts.isPropertyAccessExpression(name) || name.expression.getText() !== "workspaceToolNames") {
+      throw new Error("Undeclared workspace tool " + name.getText())
+    }
+    const key = name.name.text
+    const id = manifest.get(key)
+    if (!id) throw new Error("Undeclared or duplicate workspace tool " + key)
+    manifest.delete(key)
+    add("tool:" + id, node)
+  })
+  if (manifest.size) throw new Error("Unregistered tool:" + manifest.values().next().value)
+}
+
 function jobs(node: ts.Expression, add: Emit) {
   for (const job of keys(node)) {
     if (!ts.isPropertyAssignment(job.node)) throw new Error("Unsupported job")
@@ -273,14 +331,7 @@ export function discover(load: Read = read) {
     }
   })
   scan("src/conversation/workspace-file-tools.ts", (node, add) => {
-    if (ts.isVariableDeclaration(node) && node.name.getText() === "workspaceToolNames") {
-      const call = node.initializer
-      if (!call || !ts.isCallExpression(call)) throw new Error("Unsupported workspace tool manifest")
-      for (const tool of keys(call.arguments[0])) {
-        if (!ts.isPropertyAssignment(tool.node)) throw new Error("Unsupported workspace tool")
-        add("tool:" + literal(tool.node.initializer), tool.node)
-      }
-    }
+    if (ts.isSourceFile(node)) workspaceTools(node, add)
   })
   const nativePrefixes: string[] = []
   scan("src/conversation/native-check-tools.ts", (node) => {

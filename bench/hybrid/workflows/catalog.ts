@@ -4,6 +4,10 @@ import { delegatedEntries } from "./delegated"
 // by prefix or treat the presence of a handler as evidence of a passing flow.
 export type Proof = { file: string; test: string; scope: string; suite?: string }
 export const proofs = {
+  preferences: {
+    file: "test/api-key-enforcement.test.ts", test: "guards agent preferences with settings:write and the key agent scope",
+    scope: "Worker fixture reads with a scoped key, denies a read-only write and confines the authorized update to the key agent.",
+  },
   retired: {
     file: "test/agent-tools.test.ts", test: "retires agent publication even when the old client provides an exact revision",
     scope: "Authorized legacy request returns 409 with no fetch. This cannot establish successful reviewed publication.",
@@ -116,6 +120,7 @@ export const owners = {
   native: ["Execution", "requesting session", "operator grant and execution fence", "native runner", "job receipt, revision and stop evidence"],
   collector: ["Execution", "authorized check collector", "collector token, claim and image fence", "check dispatcher", "attempt, revision, claim and result"],
   admin: ["Operations", "operator", "operator policy", "tenancy and settings controllers", "tenant, agent and policy revision"],
+  preferences: ["Identity", "scoped API key holder", "live tenant and agent scope; PUT requires settings:write", "key preferences route", "selected agent settings and key grant"],
   keys: ["Identity", "operator, tenant owner or scoped key manager", "operator, owner or tenant-scoped keys:manage", "key service", "tenant key metadata and revocation"],
   operator: ["Operations", "operator", "operator policy", "controller", "authorized operation and recovery record"],
   public: ["Web", "visitor", "public access", "web handler", "public response"],
@@ -192,6 +197,9 @@ export const flows: Flow[] = [
   flow("account", "Sign in and recover account access", "account", "scoped",
     "entry:/api/session entry:/api/session/agent web:verify-email/index.html web:reset-password/index.html web:onboarding/index.html entry:/api/onboarding/github/callback forward:/api/onboarding GET:/api/onboarding/status prefix:/api/onboarding/opencode/ POST:/api/onboarding/reset GET:/api/onboarding/github/start POST:/api/onboarding/github/disconnect POST:/api/onboarding/finish prefix:/connect/workspace/",
     "session or provider connection", "Sign in again and verify intended workspace", "Expired identity must not resume another workspace"),
+  flow("keyPreferences", "Read or update preferences with an API key", "preferences", "state", "",
+    "read or update the selected agent settings", "Read the selected agent preferences before retry",
+    "A read-only key cannot update preferences or select a foreign agent", { current: "preferences", budget: "No inference", approval: "live key scope and write capability" }),
   flow("settings", "Configure the agent and workspace", "account", "scoped",
     "web:settings/index.html GET:/api/agent/name PUT:/api/agent/name GET:/api/agent/name/suggest POST:/api/agent/name/suggest PUT:/api/agent/name/suggest GET:/api/workspace/members PATCH:/api/workspace/members DELETE:/api/workspace/members POST:/api/workspace/invitations DELETE:/api/workspace/invitations POST:/api/workspace/invitations/preview POST:/api/workspace/accept GET:/api/settings PUT:/api/settings POST:/api/settings boundary:/api/agent/ boundary:/api/agent/name boundary:/api/workspace/ boundary:/api/agent/slack-access rollout:nameSuggestions",
     "configuration or membership changes", "Reload current policy", "Deny unprivileged changes"),

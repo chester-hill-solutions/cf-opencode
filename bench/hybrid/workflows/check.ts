@@ -9,6 +9,7 @@ import { discover, read, type Read, type Entry } from "./discover"
 
 // Independent obligations. Deleting a binding and its proof together must fail.
 const required = {
+  preferences: ["keyPreferences", "current", 'expect(await denied.json()).toMatchObject({ code: "insufficient_capability", capability: "settings:write" })'],
   retired: ["agentPublish", "denial", "expect(effects).toBe(0)"],
   memory: ["memory", "current", 'expect(store.users.U1?.map((entry) => entry.text)).toEqual(["I prefer terse replies"])'],
   recent: ["lookup", "current", "expect(await ledger()).toEqual(paid)"],
@@ -125,6 +126,7 @@ function checkPlans(rows: Flow[]) {
 function keyCapability(id: string) {
   const delivery = /^delivery:(?:http|mcp):(.+)$/.exec(id)
   if (delivery) return conversationCapability("POST", ["messages"], delivery[1])
+  if (id === "PUT:/api/agent/preferences") return "settings:write"
   if (id === "GET:/api/conversations") return "conversations:read"
   if (["GET:/api/usage", "GET:/api/limits"].includes(id)) return "usage:read"
   if (["mcp:cancel", "mcp:answer"].includes(id)) return "conversations:control"
@@ -173,9 +175,28 @@ function documented(entries: Entry[], load: Read) {
   return Object.fromEntries(routes)
 }
 
+const providerWorkflows = ["providerModels", "provider", "providerRetained"]
+
+function providerRollout(load: Read) {
+  const config = Bun.JSONC.parse(load("wrangler.jsonc")) as { vars?: { PROVIDER_CHANNEL_MODES?: unknown } }
+  const defaultMode = config?.vars?.PROVIDER_CHANNEL_MODES
+  if (defaultMode !== "off") throw new Error("Review PROVIDER_CHANNEL_MODES default")
+  // Keep Worker-only dependencies out of the Bun inventory. The routing
+  // freeze independently guards enabledModes, brokerEnabled and usable.
+  const supported = {
+    off: { model: false, agent: false, brokeredAgent: false },
+    model: { model: true, agent: false, brokeredAgent: false },
+    agent: { model: false, agent: true, brokeredAgent: false },
+    both: { model: true, agent: true, brokeredAgent: false },
+    "brokered-agent": { model: false, agent: true, brokeredAgent: true },
+    "brokered-both": { model: true, agent: true, brokeredAgent: true },
+  }
+  return { flag: "PROVIDER_CHANNEL_MODES", defaultMode, supported, requires: "current matching provider key and alias; agent isolation must match broker mode" }
+}
+
 function disposition(id: string) {
   if (planned.has(id)) return "proposed"
-  return id === "branch" || id === "agentPublish" ? "disabled" : "current"
+  return providerWorkflows.includes(id) || id === "branch" || id === "agentPublish" ? "disabled" : "current"
 }
 
 // This freeze is independent of the catalogue: dropping a row, moving a leaf
@@ -207,8 +228,10 @@ export function inventory(rows = flows, load: Read = read, checks: Partial<Recor
   const documentation = documented(entries, load)
   const evidence = witnesses(rows, load, checks)
   checkBaseline(rows, load)
+  const rollout = providerRollout(load)
   const workflows = rows.map(row => ({
     ...row, required: true, status: disposition(row.id),
+    ...(providerWorkflows.includes(row.id) ? { rollout } : {}),
     oracle: { positive: row.outcome, negative: row.negative, authority: row.record, responsible: row.owner },
     requiredCapabilities: [row.mode, row.authorizer, row.approval],
     profiles: {
@@ -217,6 +240,9 @@ export function inventory(rows = flows, load: Read = read, checks: Partial<Recor
     },
   }))
   const conditions = {
+    ...Object.fromEntries(providerWorkflows.map(id => [id, rollout])),
+    "browser:GET:/api/agent/preferences": "Selected browser workspace with agent.configure",
+    "browser:PUT:/api/agent/preferences": "Selected browser workspace with agent.configure",
     branch: "WORKSPACE_PINNED_STARTS=true and tenant rollout",
     agentPublish: "Retired; authorized requests receive 409",
     "rollout:nameSuggestions": "Enabled unless restricted by WORKSPACE_FEATURE_FLAGS",

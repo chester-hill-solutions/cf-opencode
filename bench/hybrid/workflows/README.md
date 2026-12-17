@@ -14,14 +14,14 @@ The first two commands check the source inventory. The tests change registration
 
 ## Frozen coverage before optimization
 
-At source base `4a10bf7`, the prior inventory counted 245 entries, 41 workflows and 15 check references. The [reviewed baseline](baseline.json) covers **407 registrations and guards, 51 required workflows, 22 scoped check references and 18 documented method/path pairs**. The 44 current, five proposed and two disabled workflows are all required. Counts are not counts of callable endpoints. Current means registered in source subject to the stated conditions, not enabled on any deployment.
+At source base `4a10bf7`, the prior inventory counted 245 entries, 41 workflows and 15 check references. The [reviewed baseline](baseline.json) covers **409 registrations and guards, 52 required workflows, 23 scoped check references and 18 documented method/path pairs**. The 42 current, five proposed and five disabled workflows are all required. Counts are not counts of callable endpoints. Current means registered in source subject to the stated conditions, not enabled on any deployment.
 
 | Profile | Partial synthetic | Missing | Blocked | Evidence still needed |
 | --- | ---: | ---: | ---: | --- |
-| Current Workers | 13 | 38 | 51 | Per-path positive and negative outcomes, durable effects and recovery under #477 |
-| Standalone Bun/PGlite | 4 | 47 | 51 | Same corpus under #477, independent durability under #456 and portable scheduling under #458/#487 where applicable |
+| Current Workers | 14 | 38 | 52 | Per-path positive and negative outcomes, durable effects and recovery under #477 |
+| Standalone Bun/PGlite | 4 | 48 | 52 | Same corpus under #477, independent durability under #456 and portable scheduling under #458/#487 where applicable |
 
-A denial-only witness does not earn a positive result. The [#477 consumer](../conformance/README.md) exercises one edit and inspection pair on local workerd and Bun with a SQLite object fixture. Its lost-reply smoke does not cover the other 50 workflows, customer identity, full restart or PGlite.
+A denial-only witness does not earn a positive result. The [#477 consumer](../conformance/README.md) exercises one edit and inspection pair on local workerd and Bun with a SQLite object fixture. Its lost-reply smoke does not cover the other 51 workflows, customer identity, full restart or PGlite.
 
 ## Read the matrix
 
@@ -30,6 +30,10 @@ Join each `registrations[].workflow` to `workflows[].id`. `file` and `line` loca
 `oracle` names the owner and the required success, refusal and data authority. Resolve `current`, `candidate` (standalone) and `denial` through `evidence` to the runnable command, named test and assertion. The source check tests their presence, not runtime success. For browser replay build the UI and provide local Chromium per the smoke instructions. Missing proof means no bound witness here, even if another test exists. `profiles.*.blockers` names the issue for every missing or partial proof, including unverified policies, deadlines, delegated families and platform support. Never copy a test result across registrations or profiles.
 
 `apiKeyCapability` is the operation-level requirement, not an access decision. Check tenant, agent, channel, current grants and the actual ingress separately. The inventory reuses the API-key classifier and workspace role permissions. Operator-only recovery, accounting, debug, runtime upgrade and project setup are not key permissions. Browser checks, scoped grants, signed Slack and GitHub requests, tool peers and collector authority are distinct. Slack workspace changes require the configured check channel; allowlisted review-only access cannot publish.
+
+`GET` and `PUT /api/agent/preferences` have separate ingress checks. `keyPreferences` requires a live scoped key; only PUT needs `settings:write`. The `browser:` operations use `agent.configure` in the selected workspace. A browser permission cannot authorize a key or vice versa.
+
+`providerModels`, `provider` and `providerRetained` are disabled by default (`PROVIDER_CHANNEL_MODES=off`). Their `rollout` maps `model`, `agent`, `both`, `brokered-agent` and `brokered-both`. Brokered settings require an isolated agent key; model keys stay unbrokered. A matching live key is still required. The checker reads the JSONC default and guards the issuing and authorization predicates, including mode and broker selection.
 
 ## Recovery and outstanding work
 
@@ -42,7 +46,7 @@ Join each `registrations[].workflow` to `workflows[].id`. `file` and `line` loca
 
 [Discovery](discover.ts) reads supported TypeScript registrations, CLI commands, web build outputs, browser allowlists, MCP tools and resources, Slack commands, delivery modes, job handlers and tool manifests. `entry:`, `prefix:`, `forward:`, `boundary:`, `browser:` and `admission:` are guards or forwarding evidence. The README and API-key runbook's explicit method/path pairs must resolve to concrete operations; a prefix or allowlist alone is insufficient.
 
-[Delegated mappings](delegated.ts) enumerate reviewed methods and parameterized paths where several handlers jointly dispatch a request. Their anchors are not a general program analysis. The baseline pins selected TypeScript routing expressions, method guards, path constants, regular expressions and permission declarations by file. Workflow commitments separately pin owner, authority, mode, outcome, negative case, gaps and sorted registrations. Both use the first 24 hex characters of SHA-256 over JSON and detect drift, not authenticity. Review the source diff and add a mutation before changing a commitment. Inspect `routingSignatures(read)` and `flows.map(row => [row.id, obligationKey(row)])` from the modules here; update only reviewed entries.
+[Delegated mappings](delegated.ts) enumerate reviewed methods and parameterized paths where several handlers jointly dispatch a request. Their anchors are not a general program analysis. Workspace file tools must register each manifest entry exactly once through `tools.add`, including the read factory. Extra, omitted, dynamic and duplicate names fail. The baseline pins selected TypeScript routing expressions, method guards, path constants, regular expressions and permission declarations by file. Workflow commitments separately pin owner, authority, mode, outcome, negative case, gaps and sorted registrations. Both use the first 24 hex characters of SHA-256 over JSON and detect drift, not authenticity. Review the source diff and add a mutation before changing a commitment. Inspect `routingSignatures(read)` and `flows.map(row => [row.id, obligationKey(row)])` from the modules here; update only reviewed entries.
 
 New files, unsupported dispatch syntax, provider-managed Better Auth internals, external plugins and undocumented aliases require manual review under #477. No registration scan proves reachability or transport parity. The inventory checks source defaults for pinned starts and tenant rollout narrowing, not live settings.
 
