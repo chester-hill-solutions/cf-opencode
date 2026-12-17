@@ -21,7 +21,7 @@ export interface EmailSender {
 
 /** The environment fields email needs. */
 export interface EmailEnv {
-  EMAIL?: SendEmail
+  EMAIL?: { send(message: EmailMessage & { from: { email: string; name: string } }): Promise<unknown> }
   EMAIL_FROM?: string
   EMAIL_FROM_NAME?: string
   /** Public app origin; links are built from it. */

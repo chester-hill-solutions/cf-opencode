@@ -104,7 +104,7 @@ async function select(root: string, lock: string, next: string, prior: Awaited<R
   await syncDirectory(root)
 }
 
-const initialDataVersion = 1
+export const initialDataVersion = 1
 
 async function readMarker(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -121,6 +121,10 @@ async function readMarker(path: string) {
 export async function dataVersion(root: string, installed: boolean) {
   const state = join(root, "state")
   if (!installed && !await metadata(state)) return initialDataVersion
+  return stateVersion(state)
+}
+
+export async function stateVersion(state: string) {
   await privateDirectory(state)
   return readMarker(join(state, "data-version"))
 }

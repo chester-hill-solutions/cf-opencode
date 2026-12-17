@@ -10,6 +10,8 @@ const supported = ["health", "local-traces", "maintenance", "synthetic-limit"]
 const disabled = ["accounts", "browser", "cloudflared", "email", "executor", "opencode", "pglite",
   "pgvector", "providers", "signup", "stow", "telemetry-export", "tenants"]
 
+export const offlineCapabilities = { enabled: supported, disabled }
+
 function declarations({ capabilities, dependencies }: BundleManifest) {
   // The offline build declares no outbound services. Do not silently drop a new one.
   if (dependencies.length || !capabilities.enabled.every(name => supported.includes(name)) ||
