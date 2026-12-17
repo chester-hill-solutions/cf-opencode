@@ -1,0 +1,230 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { graphs, verifyGraph, verifyMatrix } from "../../../scripts/portability/packages.ts"
+import { durableUsageEvent, UnknownUsagePriceError } from "../../../src/usage.ts"
+import { PINNED_CHECKER_IMAGE } from "../vm/run.ts"
+
+const runtime = "runtime/opencode"
+const harness = "bench/hybrid/harness"
+const promptID = "msg_fixture463replay"
+
+// #480 checks the locks and direct dependencies. Also check the client imported
+// from the server tree and the transitive packages used by the benchmark SDK.
+export function preflight() {
+  const mismatch = structuredClone(graphs)
+  mismatch.find(row => row.root === harness).allowed["@opencode/sdk"] = "2.4.3"
+  assert.throws(() => verifyMatrix(mismatch), /@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+  verifyMatrix(graphs)
+  const versions = {}
+  for (const root of [".", runtime, harness]) {
+    const graph = graphs.find(row => row.root === root)
+    verifyGraph(graph)
+    const names = root === "." ? ["client"] : ["client", "server", "schema", "plugin", "util"]
+    if (root === harness) names.push("sdk")
+    const packages = names.map(name => "@opencode/" + name)
+    if (root !== ".") packages.push("effect")
+    versions[root] = {}
+    for (const name of packages) {
+      const pkg = JSON.parse(readFileSync(join(root, "node_modules", name, "package.json"), "utf8"))
+      assert.equal(pkg.name, name)
+      assert.equal(pkg.version, name === "effect" ? "4.1.0" : "2.4.2", `${root}: incompatible ${name}`)
+      versions[root][name] = pkg.version
+    }
+  }
+  return versions
+}
+
+const start = ["inbox.enqueued", "execution.started", "instructions.updated", "inbox.delivered", "step.started"]
+const text = ["step.first-token", "text.started", "text.ended", "step.streamed", "step.ended", "execution.succeeded"]
+const tool = ["step.first-token", "tool.input.started", "tool.input.ended", "tool.called", "step.streamed"]
+const shapes = {
+  replay: [...start, ...text],
+  approve: [...start, ...tool, "tool.success", "step.ended", "step.started", ...text],
+  cancel: [...start, ...tool, "tool.failed", "step.failed", "execution.interrupted"],
+}
+const v2 = new Set(["instructions.updated", "tool.success", "tool.failed"])
+
+export function checkLog(rows, { sessionID, id, scenario }) {
+  const shape = shapes[scenario]
+  assert.equal(rows.length, shape.length + 1, "missing event or sync marker")
+  assert.deepEqual(rows.at(-1), { type: "log.synced", aggregateID: sessionID, seq: shape.length })
+  const ids = new Set()
+  let assistantMessageID
+  return shape.map((name, index) => {
+    const event = rows[index]
+    const seq = index + 1
+    assert.equal(event.type, "session." + name)
+    assert.equal(event.durable.seq, seq, "cursor gap or duplicate")
+    assert.equal(event.durable.version, v2.has(name) ? 2 : 1, "unsupported durable version")
+    assert.equal(event.durable.aggregateID, sessionID)
+    assert.equal(event.data.sessionID, sessionID)
+    if (name === "step.started") {
+      assistantMessageID = event.data.assistantMessageID
+      assert.ok(assistantMessageID)
+    } else if (event.data.assistantMessageID) assert.equal(event.data.assistantMessageID, assistantMessageID)
+    assert.ok(event.id && !ids.has(event.id), "missing or duplicate event ID")
+    ids.add(event.id)
+    if (name.startsWith("inbox.")) assert.equal(event.data.inboxID, id)
+    return { seq, type: event.type, version: event.durable.version, eventID: event.id, assistantMessageID: event.data.assistantMessageID }
+  })
+}
+
+export function usageProof(rows, sessionID) {
+  const reports = rows.map(row => durableUsageEvent(row, sessionID)).filter(Boolean)
+  const started = rows.filter(row => row.type === "session.step.started")
+  assert.ok(started.length > 0)
+  assert.equal(reports.length, started.length, "missing usage")
+  for (const [index, report] of reports.entries()) {
+    assert.ok(report.assistantMessageID)
+    assert.equal(report.assistantMessageID, started[index].data.assistantMessageID)
+    assert.deepEqual([report.input, report.output, report.costUSD], [10, 1, 0])
+  }
+  return reports
+}
+
+async function until(read) {
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    const value = await read()
+    if (value) return value
+    await Bun.sleep(30)
+  }
+  throw new Error("event fixture deadline")
+}
+
+async function snapshot(client, sessionID, after = 0) {
+  const rows = []
+  for await (const event of client.experimental.session.log({ sessionID, after, follow: false }, { signal: AbortSignal.timeout(20_000) })) {
+    rows.push(event)
+    assert.ok(rows.length <= 32)
+  }
+  return rows
+}
+
+async function submit(client, location, scenario) {
+  const id = scenario === "replay" ? promptID : "msg_fixture463" + scenario
+  const { id: sessionID } = await client.session.create({ location, title: "Offline replay",
+    model: { providerID: "portable-opencode-fixture", id: "bounded-workspace" } })
+  assert.deepEqual(await client.session.context({ sessionID }), [])
+  const text = scenario === "replay" ? "Fixture replay" : "CodeMode"
+  const ack = await client.session.prompt({ sessionID, id, text, delivery: "queue" })
+  assert.equal(ack.id, id)
+  return { sessionID, id, scenario }
+}
+
+async function drop(client, sessionID) {
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
+  const prefix = []
+  for await (const event of client.experimental.session.log({ sessionID, after: 0, follow: true }, { signal })) {
+    if (event.type === "log.synced") {
+      assert.equal(event.seq, prefix.at(-1).durable.seq)
+      assert.equal(event.aggregateID, sessionID)
+      controller.abort()
+      break
+    }
+    prefix.push(event)
+    assert.ok(prefix.length <= start.length)
+  }
+  assert.ok(controller.signal.aborted)
+  assert.equal(prefix.at(-1).type, "session.step.started")
+  return prefix
+}
+
+async function replayCase(client, location, providerState, calls) {
+  const request = await submit(client, location, "replay")
+  const { sessionID } = request
+  await until(async () => await calls() === "accepted\n")
+  const prefix = await drop(client, sessionID)
+  const cursor = prefix.at(-1).durable.seq
+  await writeFile(join(providerState, "release"), "yes")
+  await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(20_000) })
+  const rows = [...prefix, ...await snapshot(client, sessionID, cursor)]
+  const sequence = checkLog(rows, request)
+  const usage = usageProof(rows, sessionID)
+  const history = await client.session.context({ sessionID })
+  assert.deepEqual(history.map(message => message.type), ["user", "assistant", "idle"])
+  assert.equal(history[0].id, promptID)
+  assert.equal(history[1].id, usage[0].assistantMessageID)
+  assert.equal(history[1].content[0].text, "fixture completed")
+  assert.equal(history[2].outcome, "succeeded")
+  assert.equal(await calls(), "accepted\n")
+  return { request, rows, history, cursor, sequence, usage }
+}
+
+async function permissionCase(client, location, scenario, calls) {
+  const request = await submit(client, location, scenario)
+  const { sessionID } = request
+  const pending = () => client.permission.list({ sessionID })
+  const permission = await until(async () => (await pending())[0])
+  assert.equal(permission.action, "fixture.approve")
+  const before = await calls()
+  assert.ok(before.endsWith("accepted\n"))
+  const allow = () => client.permission.reply({ sessionID, requestID: permission.id, decision: "once" })
+  if (scenario === "approve") await allow()
+  else await client.session.interrupt({ sessionID, resume: false })
+  await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(20_000) })
+  const rows = await snapshot(client, sessionID)
+  const sequence = checkLog(rows, request)
+  const usage = usageProof(rows, sessionID)
+  if (scenario === "approve") {
+    assert.deepEqual(await pending(), [])
+    const answer = rows.find(row => row.type === "session.text.ended")
+    assert.ok(answer.data.text.includes("approved value"))
+    assert.equal(await calls(), before + "approved\ncontinuation\n")
+    return { ...request, sequence, usage, decision: "once" }
+  }
+
+  // Minimal upstream reproducer: only the synthetic callback can append a marker.
+  assert.equal(rows.at(-2).data.reason, "user")
+  assert.equal(await calls(), before)
+  assert.equal((await pending())[0]?.id, permission.id, "recheck pinned cancellation behavior")
+  await allow()
+  await until(async () => await calls() === before + "approved\n")
+  assert.deepEqual(await snapshot(client, sessionID), rows)
+  return { ...request, sequence, usage, reason: "user", lateCallback: true, compatibility: "blocked" }
+}
+
+export async function episode({ startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState }) {
+  const location = { directory: workspaceRoot }
+  const client = await startServer()
+  await waitForFixtureModel(client, location)
+  await writeFile(join(providerState, "calls"), "")
+  const calls = () => readFile(join(providerState, "calls"), "utf8")
+  const { request, rows, history, cursor, sequence, usage } = await replayCase(client, location, providerState, calls)
+  await stopServer()
+  const resumed = await startServer()
+  const { sessionID } = request
+  assert.equal((await resumed.session.get({ sessionID })).id, sessionID)
+  await waitForFixtureModel(resumed, location)
+  assert.deepEqual(await resumed.session.context({ sessionID }), history)
+  assert.deepEqual(await snapshot(resumed, sessionID), rows)
+  assert.deepEqual(await snapshot(resumed, sessionID, cursor), rows.slice(cursor))
+  assert.equal(await calls(), "accepted\n")
+
+  const bad = structuredClone(rows)
+  bad[cursor].durable.seq++
+  assert.throws(() => checkLog(bad, request), /cursor gap/)
+  bad[cursor].durable.seq--
+  bad[cursor].durable.version++
+  assert.throws(() => checkLog(bad, request), /unsupported durable version/)
+  assert.throws(() => checkLog(rows.toSpliced(cursor, 1), request), /missing event/)
+  const unpriced = structuredClone(rows)
+  delete unpriced.find(row => row.type === "session.step.ended").data.cost
+  assert.throws(() => usageProof(unpriced, sessionID), UnknownUsagePriceError)
+
+  const approval = await permissionCase(resumed, location, "approve", calls)
+  const cancellation = await permissionCase(resumed, location, "cancel", calls)
+  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\n")
+  return {
+    schemaVersion: 1, mismatchedSDK: "2.4.3 rejected before startup", compatibility: "blocked",
+    launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
+    linux: { status: "not-run", referenceImageID: PINNED_CHECKER_IMAGE },
+    light: { status: "separate harness; stream loss not exercised" },
+    native: { replay: { ...request, cursor, sequence, usage, messageIDs: history.map(message => message.id),
+      providerAcceptances: 1, historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
+      approval, cancellation },
+  }
+}
