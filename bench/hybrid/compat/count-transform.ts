@@ -1,3 +1,4 @@
+import { increment, original } from "./count"
 import assert from "node:assert/strict"
 import childProcess from "node:child_process"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
@@ -12,7 +13,6 @@ import { createWorkspace, readWorkspaceFile, type WorkspaceObjectAPI } from "../
 
 const task = "task.json"
 const patch = "patch.json"
-const original = '{"count":41}\n'
 const sessionID = "compat"
 const program = `import json, pathlib
 source = json.loads(pathlib.Path("task.json").read_text())
@@ -137,7 +137,7 @@ export async function runCountTransform() {
   assert.equal(revisionID, base)
   const source = await light(names.read, { revisionID, path: task })
   assert.equal(source.text, original)
-  const count = JSON.parse(String(source.text)).count + 1
+  const count = increment(JSON.parse(String(source.text)).count)
   assert.equal(count, 42)
   const operations = [...gate.operations]
   assert.deepEqual(operations, ["workspace-head", "workspace-file"])
