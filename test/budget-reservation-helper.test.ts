@@ -161,7 +161,7 @@ async function budgetAgent(id: string) {
     const key = conversationKey(agent, "C1:" + thread)
     const stub = () => env.CONVERSATION.getByName(key)
     return {
-      id: stub().id.toString(),
+      thread, id: stub().id.toString(),
       acquire: () => runInDurableObject(stub(), instance => instance.acquireBudgetReservation()),
       dispatch: (hold: BudgetReservation) => runInDurableObject(stub(), instance =>
         instance.markBudgetReservationDispatched(hold, "synthetic-baseline")),
@@ -184,17 +184,17 @@ it("serializes the last allocation across Conversation actors and retains its or
     const sibling = await budgetAgent("b")
     const prior = { conversationID: "earlier", sessionID: "s", sourceID: "prior", date: origin, costUSD: 0.05, input: 1, output: 1 }
     expect((await agent.send("/usage", prior)).ok).toBe(true)
-    const threads = ["one", "two"]
-    const actors = threads.map(agent.conversation)
+    const actors = ["one", "two"].map(agent.conversation)
     const race = () => Promise.all(actors.map(actor => actor.acquire()))
     const attempts = await race()
     const index = attempts.findIndex(result => result.kind === "granted")
     const winner = attempts[index]
-    if (winner?.kind !== "granted") throw new Error("Expected one grant")
+    const owner = actors[index]
+    if (!owner || winner?.kind !== "granted") throw new Error("Expected one grant")
     const held = winner.reservation
     expect(held.date).toBe(origin)
     expect(attempts[1 - index]).toMatchObject({ kind: "denied", spentUSD: 0.05, reservedUSD: 0.1, budgetUSD: 0.15 })
-    const other = await sibling.conversation(threads[index]).acquire()
+    const other = await sibling.conversation(owner.thread).acquire()
     expect(other.kind).toBe("granted")
     expect(await sibling.today()).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
     await Promise.all([agent.restart(), ...actors.map(actor => actor.restart())])
@@ -202,14 +202,14 @@ it("serializes the last allocation across Conversation actors and retains its or
     expect(retried[index]).toEqual(winner)
     expect(retried[1 - index]).toMatchObject({ kind: "denied", reservedUSD: 0.1 })
 
-    expect(await actors[index].dispatch(held)).toBe(true)
+    expect(await owner.dispatch(held)).toBe(true)
     vi.setSystemTime(new Date(nextDay + "T00:01:00Z"))
     await Promise.all([agent.restart(), ...actors.map(actor => actor.restart())])
     expect(await agent.today()).toMatchObject({ date: nextDay, costUSD: 0, reservedUSD: 0.1 })
     const rollover = await race()
     expect(rollover[index]).toMatchObject({ kind: "already-dispatched", reservation: { ...held, dispatched: true } })
     expect(rollover[1 - index]).toMatchObject({ kind: "denied", spentUSD: 0, reservedUSD: 0.1 })
-    const conversationID = actors[index].id
+    const conversationID = owner.id
     const reference = { conversationID, reservationID: held.reservationID, date: origin }
     const stale = { ...reference, date: nextDay }
     expect((await agent.send("/usage/release", stale)).status).toBe(409)
@@ -218,7 +218,7 @@ it("serializes the last allocation across Conversation actors and retains its or
     await agent.restart()
     expect((await agent.send("/usage", late)).ok).toBe(true)
     expect(await agent.today()).toMatchObject({ costUSD: 0, reservedUSD: 0.1 })
-    expect(await actors[index].release(held)).toBe(true)
+    expect(await owner.release(held)).toBe(true)
     expect(await agent.today()).toMatchObject({ costUSD: 0, reservedUSD: 0 })
     const rows = await agent.rows()
     expect(rows.size).toBe(2)
