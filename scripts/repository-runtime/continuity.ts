@@ -65,6 +65,20 @@ async function moveHead(store: Store, operationID: string) {
   return later
 }
 
+// Lose the terminal SQLite transaction, then use only the pre-dispatch
+// operation identity to find the candidate. Never call edit a second time.
+async function interruptedEdit(store: Store, operationID: string, parent: string, input: Awaited<ReturnType<typeof files>>) {
+  await assert.rejects(store.edit(operationID, parent, input, () => false), /Standalone transaction owner retired/)
+  const writes = await store.writes()
+  await store.restart()
+  const outcome = await store.lookup(operationID)
+  assert.equal(outcome.status, "committed")
+  assert.equal(outcome.parentRevision, parent)
+  const selected = await store.read(outcome.revisionID)
+  assert.equal(await store.writes(), writes)
+  return selected
+}
+
 // The runtime has no Stow grant. Derive the operation from the approved
 // pre-launch turn and the single patch call verified in the durable log.
 export async function openContinuity(run: string, plan: SourceReviewPlan, completed: boolean) {
@@ -81,7 +95,10 @@ export async function openContinuity(run: string, plan: SourceReviewPlan, comple
     async commit(snapshot: RepositorySourceSnapshot) {
       assert.equal(snapshot.turnID, plan.turnID)
       assert.equal(snapshot.approvalSHA256, plan.approvalSHA256)
-      const selected = await store.edit(operationID, parent.revisionID, await files(join(run, "checkout")))
+      const input = await files(join(run, "checkout"))
+      const selected = completed
+        ? await interruptedEdit(store, operationID, parent.revisionID, input)
+        : await store.edit(operationID, parent.revisionID, input)
       assert.equal(selected.parentRevision, parent.revisionID)
       assert.equal(await store.head(), selected.revisionID)
       await verifyStowSource(plan.repository, snapshot, parent, selected)

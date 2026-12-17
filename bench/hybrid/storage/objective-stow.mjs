@@ -48,7 +48,7 @@ export async function openObjectiveStow(root) {
 
   // Commit the identity before the first PUT. An existing intent is never
   // permission to dispatch again, even if the prior reply was lost.
-  async function edit(operationID, parentRevision, files) {
+  async function edit(operationID, parentRevision, files, receiptCurrent) {
     const id = key(operationID)
     const input = snapshot(files)
     const inputSHA256 = await fingerprint(input)
@@ -69,7 +69,8 @@ export async function openObjectiveStow(root) {
     }
     const result = await applyWorkspaceEdits(service.objects, parentRevision, [...input, ...removed], proposed.revisionID)
     if (result.status === "committed" || result.status === "conflict") {
-      await ledger.transaction(tx => tx.put(id, { ...proposed, status: result.status }))
+      // Retirement here rolls back the terminal receipt, never the earlier intent or Stow PUT.
+      await ledger.transaction(tx => tx.put(id, { ...proposed, status: result.status }), receiptCurrent)
     }
     return read(proposed.revisionID)
   }
