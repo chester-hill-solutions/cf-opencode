@@ -14,6 +14,7 @@ export type MemoryScope = "team" | "user"
 export interface MemoryStorage {
   get<T>(key: string): Promise<T | undefined>
   put(key: string, value: unknown): Promise<void>
+  transaction?<T>(callback: (txn: MemoryStorage) => Promise<T>): Promise<T>
 }
 
 export interface MemoryEntry {
@@ -57,7 +58,17 @@ export async function readMemory(storage: MemoryStorage): Promise<MemoryStore> {
   }
 }
 
-export async function addMemory(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
+// Input gates protect separate requests, but mutations in one event can overlap.
+// Simple get/put adapters must provide their own single-writer ordering.
+function mutate<T>(storage: MemoryStorage, operation: (txn: MemoryStorage) => Promise<T>): Promise<T> {
+  return storage.transaction ? storage.transaction(operation) : operation(storage)
+}
+
+export function addMemory(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
+  return mutate(storage, txn => appendEntry(txn, input))
+}
+
+async function appendEntry(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
   const text = checkedText(input.text)
   const user = scopeUser(input.scope, input.user)
   const store = await readMemory(storage)
@@ -81,11 +92,14 @@ export async function addMemory(storage: MemoryStorage, input: MemoryInput): Pro
   return entry
 }
 
-/** Forget one entry by its 1-based position in the list the user was shown. */
-export async function forgetMemory(
-  storage: MemoryStorage,
-  input: { scope: MemoryScope; index: number; user?: string },
-): Promise<MemoryEntry | undefined> {
+type ForgetInput = { scope: MemoryScope; index: number; user?: string }
+
+/** The position refers to the current list; callers supply no snapshot identity. */
+export function forgetMemory(storage: MemoryStorage, input: ForgetInput): Promise<MemoryEntry | undefined> {
+  return mutate(storage, txn => removeEntry(txn, input))
+}
+
+async function removeEntry(storage: MemoryStorage, input: ForgetInput): Promise<MemoryEntry | undefined> {
   const user = scopeUser(input.scope, input.user)
   const store = await readMemory(storage)
   const target = input.scope === "team" ? store.team : store.users[user] ?? []
@@ -170,7 +184,7 @@ function refuseUnsafe(text: string): void {
 
 type MemoryAction =
   | { action: "remember"; scope: MemoryScope; text: string; user?: string; by?: string }
-  | { action: "forget"; scope: MemoryScope; index: number; user?: string }
+  | ({ action: "forget" } & ForgetInput)
 
 /** HTTP surface inside the Settings DO: the only writer of stored memory. */
 export async function memoryRoute(storage: MemoryStorage, request: Request): Promise<Response> {

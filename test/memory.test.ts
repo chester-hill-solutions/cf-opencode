@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { env } from "cloudflare:test"
+import { env, runInDurableObject } from "cloudflare:test"
 import {
   MEMORY_ENTRY_CHARS,
   MEMORY_ENTRY_LIMIT,
@@ -159,6 +159,32 @@ describe("memory route", () => {
 })
 
 describe("memory through the Settings DO", () => {
+  it("retains both scopes across concurrent requests", async () => {
+    const settings = env.SETTINGS.getByName("memory-parallel-requests")
+    const url = "https://settings/memory?user=U1"
+    const writes = await Promise.all(["team", "user", "team"].map(scope => settings.fetch(url, {
+      method: "POST",
+      body: JSON.stringify({ action: "remember", scope, user: "U1", text: scope }),
+    })))
+    expect(writes.map(response => response.status).sort()).toEqual([200, 200, 400])
+    expect(await (await settings.fetch(url)).json()).toMatchObject({
+      team: [{ text: "team" }], user: [{ text: "user" }],
+    })
+  })
+
+  it("preserves overlapping mutations within one Settings event", async () => {
+    const settings = env.SETTINGS.getByName("memory-parallel-mutations")
+    await runInDurableObject(settings, async (_, { storage }) => {
+      await add(storage, "old", { scope: "team" })
+      const [entry, removed] = await Promise.all([
+        add(storage, "personal"),
+        forgetMemory(storage, { scope: "team", index: 1 }),
+      ])
+      expect(removed?.text).toBe("old")
+      expect(await readMemory(storage)).toEqual({ team: [], users: { U1: [entry] } })
+    })
+  })
+
   it("wires the route to the DO's own storage", async () => {
     const settings = env.SETTINGS.getByName("memory-route-test")
     const stored = await settings.fetch("https://settings/memory", {
