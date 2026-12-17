@@ -12,7 +12,7 @@ const pin = z.strictObject({
 })
 const direction = z.strictObject({ event: id, principal: id })
 const grant = z.strictObject({
-  parent: id, child: id, depth: z.literal(1), authority: id, policy: id, decision: digest,
+  parent: id, child: id, depth: z.literal(1), authority: id, policy: id, outcome: z.literal("allow"), decision: digest,
   resource: digest, audience: id, scope: z.literal("dispatch"), expiresAt: z.int().positive(),
 })
 const review = direction.extend({
@@ -35,6 +35,7 @@ const episode = z.tuple([
 export type Episode = z.infer<typeof episode>
 export type Trusted = {
   facts: ObjectiveAuthorityInput; pin: Envelope["pin"]; director: string; authorizer: string
+  events: { instruction: string; approval: string; steer: string; review: string; rationaleRef: string; verdict: "accept" | "refuse" }
   approver: string; reviewer: string; output: string; check: string; steer: string
 }
 
@@ -54,6 +55,7 @@ export function checkpoint(rows: Episode) {
 function sameActors(item: Envelope, trusted: Trusted) {
   return item.instruction.principal === trusted.director && trusted.director === trusted.facts.subjectID && item.grant.authority === trusted.authorizer &&
     item.approval.principal === trusted.approver && item.actor === trusted.facts.actor.agentID &&
+    item.instruction.event === trusted.events.instruction && item.approval.event === trusted.events.approval &&
     item.instruction.event !== item.approval.event
 }
 
@@ -95,28 +97,34 @@ export async function preflight(input: unknown, current: Trusted, lookup: Lookup
   const prior = envelope.safeParse(lookup.prior)
   if (!prior.success || !equal(item.pin, prior.data.pin) || !equal(item.pin, prior.data.result.callback)) throw new Error("Conflicting retry")
   await authority(prior.data, current)
-  return prior.data.result.effect === "observed" ? "replay" : "reconcile"
+  verdict(prior.data, current)
+  return prior.data.result.effect === "observed" && prior.data.result.usage === "settled" ? "replay" : "reconcile"
 }
 
 function sameReview(item: Envelope, trusted: Trusted) {
   const review = item.result.review
   return review && review.principal === trusted.reviewer && review.principal !== item.actor &&
+    review.event === trusted.events.review && review.rationaleRef === trusted.events.rationaleRef && review.verdict === trusted.events.verdict &&
     ![item.instruction.event, item.approval.event].includes(review.event)
 }
 
 function verdict(item: Envelope, trusted: Trusted) {
   const { output, check, review, effect, usage, callback } = item.result
   if (!equal(callback, item.pin)) throw new Error("Delayed or unrelated callback")
+  if (effect === "observed" && !equal([output, check], [trusted.output, trusted.check])) throw new Error("Unverified result")
   if (!review) return "unreviewed"
   if (!sameReview(item, trusted)) throw new Error("Reviewer mismatch")
-  if (effect !== "observed" || usage !== "settled" || output !== trusted.output || check !== trusted.check ||
+  if (effect !== "observed" || usage !== "settled" ||
     review.result !== output || review.check !== check) throw new Error("Unverified result")
   return review.verdict
 }
 
 // Historical facts must come from the independent custodian. Inspection and
 // export require their own *current* access decision and never return a grant.
-export type Access = { tenant: string; inspect: boolean; export: boolean; content: "present" | "redacted" | "deleted" }
+const permission = z.strictObject({
+  tenant: id, inspect: z.boolean(), export: z.boolean(), content: z.enum(["present", "redacted", "deleted"]),
+})
+export type Access = z.infer<typeof permission>
 function distinctEvents([item, later]: Episode) {
   const events = [item.instruction.event, item.approval.event, later.event]
   if (item.result.review) events.push(item.result.review.event)
@@ -146,18 +154,25 @@ function roles(item: Envelope, later: Episode[1]) {
   }
 }
 
+function related(original: Envelope["pin"], later: Episode[1], other: Episode[2], trusted: Trusted) {
+  return later.parent === original.operation && later.principal === trusted.steer && later.event === trusted.events.steer &&
+    other.tenant === original.tenant && other.operation !== original.operation && other.turn !== original.turn &&
+    other.attempt !== original.attempt && other.generation !== original.generation
+}
+
 export async function inspect(rows: Episode, history: { anchor: string; trusted: Trusted }, access: Access, action: "inspect" | "export") {
   const { trusted } = history
-  if (!["inspect", "export"].includes(action) || access[action] !== true || access.tenant !== trusted.pin.tenant) throw new Error("Access denied")
+  const decision = permission.safeParse(access)
+  if (!decision.success || !["inspect", "export"].includes(action) ||
+    !decision.data[action] || decision.data.tenant !== trusted.pin.tenant) throw new Error("Access denied")
   if (checkpoint(rows) !== history.anchor) throw new Error("Receipt commitment mismatch")
   const [item, later, other] = episode.parse(rows)
   await authority(item, trusted)
-  if (later.parent !== item.pin.operation || later.principal !== trusted.steer ||
-    other.operation === item.pin.operation || !distinctEvents(rows)) throw new Error("Unrelated event")
+  if (!related(item.pin, later, other, trusted) || !distinctEvents(rows)) throw new Error("Unrelated event")
   const historicalVerdict = verdict(item, trusted)
   return {
     source: "proposed synthetic contract", historicalVerdict, effect: item.result.effect, usage: item.result.usage,
-    content: access.content, canRecheckContent: access.content === "present", grantsAuthority: false,
+    content: decision.data.content, canRecheckContent: decision.data.content === "present", grantsAuthority: false,
     attribution: roles(item, later),
   }
 }

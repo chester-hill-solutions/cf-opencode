@@ -1,3 +1,4 @@
+import { inspectCoding, witness } from "../bench/hybrid/authority/reader"
 import { env, runInDurableObject } from "cloudflare:test"
 import { beforeAll, expect, it, vi } from "vitest"
 // @ts-expect-error SQL fixture loaded as raw text
@@ -135,7 +136,7 @@ async function execute(mode: Mode, ready: Boot) {
       const preRecovery = await repositorySpend(ready.host)
       const preBudget = await budget()
       await recoverRepositoryCall(ready.host)
-      return { token, body: wire.body, plan: sourcePlan, approval: ready.approval, checker, ...captured, preRecovery, preBudget }
+      return { token, body: wire.body, plan: sourcePlan, approval: ready.approval, checker, publicKey, ...captured, preRecovery, preBudget }
     } else wire = await exchange<Wire>({ reply: text })
   }
   throw new Error("Missing result")
@@ -336,14 +337,64 @@ async function perform(mode: Mode) {
     expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     return { resultDigest: saved, hold: (await readSession(host)).calls.at(-1)?.hold }
   })
-  return { key, turnID, identity, resultDigest, hold }
+  const selection = { expected: witness(snapshot, stage.checker, stage.publicKey), approval: stage.plan.approvalSHA256 }
+  return { key, turnID, identity, resultDigest, hold, selection }
+}
+
+async function removeOnlyEncryptedPatch({ key, identity, selection }: Awaited<ReturnType<typeof perform>>) {
+  const read = () => reader().storageFor(key).get<{ blob: { key: string } }>("repository-source:v1:" + selection.approval)
+  const original = await read()
+  if (!original) throw new Error("Missing source record")
+  const blob = original.blob.key
+  expect((await env.CHECKPOINTS.head(blob))?.customMetadata?.encrypted).toBe("1")
+  await readApprovedRepositorySource(env, identity)
+  await env.CHECKPOINTS.delete(blob)
+  expect(await env.CHECKPOINTS.head(blob)).toBeNull()
+  await expect(readApprovedRepositorySource(env, identity)).rejects.toThrow(denied)
+  expect(await digest(await read())).toBe(await digest(original))
+}
+
+async function inspectAfterRestart(run: Awaited<ReturnType<typeof perform>>, mode: Mode) {
+  const { key, identity, selection } = run
+  const subject = await digest(["objective-owner-v1", agent.tenantID, agent.agentID, identity.userID])
+  const scope = await digest([agent.tenantID, agent.agentID, subject, key])
+  const head = await runInDurableObject(settings(), (_, { storage }) =>
+    storage.get<Record<string, unknown>>("objective-record:v1:" + subject + ":" + identity.objectiveID + ":"))
+  await runInDurableObject(conversation(key), async (_, { storage }) => {
+    const [pin, check, seal, source, admission] = await Promise.all([
+      storage.get("repository-check-pin:v1"), storage.get<Record<string, unknown>>("repository-check-proof:v1"),
+      storage.get<Record<string, unknown>>("repository-result:v1"), storage.get<{ snapshot: unknown }>("repository-source:v1:" + selection.approval),
+      storage.get("repository-admission:v1"),
+    ])
+    const rows = { pin, check, seal, source, head, admission }
+    const report = await inspectCoding(rows, selection.expected, scope)
+    expect(report).toMatchObject({
+      revision: 1, historicalRevision: false, approval: "claimed creator-owner binding",
+      effect: "historical signed patch observation", currentByteAvailability: "unknown",
+      check: "passed", completionClaim: mode === "complete",
+      reportedUsage: mode === "unknown" ? "unknown" : "priced", accepted: false, grantsAuthority: false,
+      director: "unknown", authorizer: "unknown", executor: "unknown", acceptor: "unknown",
+    })
+    expect(JSON.stringify(report)).not.toMatch(/[\da-f]{40}|signature|credential|fixture-only-|contract\.json/)
+    if (mode !== "complete") return
+    const metadata = { source: { snapshot: source?.snapshot } }
+    expect(await inspectCoding({ ...rows, ...metadata }, selection.expected, scope)).toEqual(report)
+    await expect(inspectCoding(rows, selection.expected, "foreign")).rejects.toThrow("scope")
+    const altered = { ...check, signature: "0".repeat(128) }
+    const forged = { ...seal, checkSHA256: await digest(altered) }
+    for (const change of [{ source: undefined }, { seal: { ...seal, objectiveRevision: 2 } }, { check: altered, seal: forged }]) {
+      await expect(inspectCoding({ ...rows, ...change }, selection.expected, scope)).rejects.toThrow()
+    }
+    await expect(inspectCoding(rows, "unrelated", scope)).rejects.toThrow()
+  })
 }
 
 for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broker accounting " + mode, async () => {
   try {
     // Drop the session, grant, proof and observed bytes. Only the original owner
     // and objective are supplied to the reader after both stores restart.
-    const { key, turnID, identity, resultDigest, hold } = await perform(mode)
+    const run = await perform(mode)
+    const { key, turnID, identity, resultDigest, hold } = run
     const before = await snapshot(key)
     await expect(runInDurableObject(conversation(key), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
     await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
@@ -352,6 +403,8 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     expect(await readApprovedRepositoryResult(env, identity)).toEqual(cold)
     if (mode === "complete") expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
     assertResult(mode, cold)
+    if (mode === "complete") await removeOnlyEncryptedPatch(run)
+    await inspectAfterRestart(run, mode)
     expect(await snapshot(key)).toEqual(before)
     expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     if (mode === "unknown") {
