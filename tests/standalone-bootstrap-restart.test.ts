@@ -51,10 +51,21 @@ test("sealed bootstrap: marker and synthetic acknowledgement survive restart tog
         await tx.put("conversationJobEpoch", 1)
         await tx.put("lifecycleJobsSealed", true)
         await tx.put(LEGACY_ALARM_MIGRATION_KEY, marker)
-        await tx.put(pending, wake.token)
       })
       const jobs = standaloneSessionJobs({ ...db.storage, transaction: db.transaction })
       await expect(jobs.schedule(wake.kind, wake.time, wake.payload)).rejects.toThrow("Unsupported standalone session job")
+    })
+
+    // A scheduled migration marker is not a standalone delivery token.
+    // Check the real queue and durable state before introducing the fixture.
+    await reopen(directory, async db => {
+      const before = await db.transaction(tx => tx.list())
+      expect(before.get(LEGACY_ALARM_MIGRATION_KEY)).toEqual(marker)
+      expect(before.has("sessionJob:legacy:bootstrap")).toBe(false)
+      expect(await db.transaction(tx => standaloneSessionJobs(tx).pending())).toEqual([])
+      expect(await attempt(db)).toBe(false)
+      expect(await db.transaction(tx => tx.list())).toEqual(before)
+      await db.storage.put(pending, wake.token)
     })
 
     for (const fault of ["before-ack", "retire"] as const) {
