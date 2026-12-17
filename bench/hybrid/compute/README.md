@@ -75,3 +75,32 @@ memory cap was established. #488 still needs the shared versioned operation,
 revision, deadline, cancellation and bigint-safe receipt contract, the #484
 supervision comparison, #483 adapter checks, packaging and operational evidence.
 No Rust/Go comparison, cross-compile or production integration was attempted.
+
+## Recorded local result
+
+[Raw JSON](../../../docs/evidence/hybrid-compute-488.json) from
+`7831963e6053d50f5ef887e031f31a93aefd28c5`, 2026-12-17 01:24 UTC.
+SHA-256 `6fa47f57d1a1a122f8bf99d9d99da40231531fe3683f21b5810f13869c41c4a7`.
+Darwin 27.2.0 arm64, Apple M1 Pro, 8 logical CPUs, 16 GiB, Bun 1.4.4
+(`38afee6c`, WebKit `d6375c72`). The receipt includes full runtime revisions,
+source, protocol, input, output and Wasm hashes. Bun executable: 88,660,864 bytes.
+
+| Input | Arm | First p50 / p95 ms | Reuse p50 / p95 ms | CPU median µs first / reuse | Pair median ms | Median peak RSS bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| task | JS | 0.237 / 0.283 | 0.011 / 0.015 | 240 / 12 | 12.834 | 17,596,416 |
+| task | Wasm | 0.708 / 0.796 | 0.029 / 0.037 | 1,035 / 31 | 13.175 | 20,070,400 |
+| day | JS | 1.092 / 1.278 | 0.415 / 0.608 | 2,250 / 417 | 19.052 | 30,031,872 |
+| day | Wasm | 1.843 / 2.585 | 1.057 / 1.657 | 2,731 / 2,099 | 20.487 | 37,388,288 |
+
+All 120 pairs completed (240 byte-checked calls, zero failed pairs).
+Median Wasm constructor times were 0.223 ms for task and 0.231 ms for day.
+Additional median day transfers took 0.289 ms first and 0.058 ms reused.
+All six preflight fault categories passed. Both arms exited by SIGKILL for
+both deadline and early cancellation. Four single observations are functional
+checks, not latency distributions.
+
+JS had lower measured medians on both inputs, including the batch. The small
+kernel did not offset the cost of the Wasm boundary here. Keep JS as the
+comparison baseline. The guest also adds bytecode review and memory-layout
+maintenance. These samples cannot isolate a language effect, justify a general
+routing rule or predict the outcome for a compute-heavy kernel.
