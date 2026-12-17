@@ -17,6 +17,7 @@ export function preflight() {
   mismatch.find(row => row.root === harness).allowed["@opencode/sdk"] = "2.4.3"
   assert.throws(() => verifyMatrix(mismatch), /@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
   verifyMatrix(graphs)
+  /** @type {Record<string, Record<string, string>>} */
   const versions = {}
   for (const root of [".", runtime, harness]) {
     const graph = graphs.find(row => row.root === root)
@@ -39,15 +40,17 @@ export function preflight() {
 const start = ["inbox.enqueued", "execution.started", "instructions.updated", "inbox.delivered", "step.started"]
 const text = ["step.first-token", "text.started", "text.ended", "step.streamed", "step.ended", "execution.succeeded"]
 const tool = ["step.first-token", "tool.input.started", "tool.input.ended", "tool.called", "step.streamed"]
+const roundTrip = [...start, ...tool, "tool.success", "step.ended", "step.started", ...text]
 const shapes = {
   replay: [...start, ...text],
-  approve: [...start, ...tool, "tool.success", "step.ended", "step.started", ...text],
+  approve: roundTrip,
+  light: roundTrip,
   cancel: [...start, ...tool, "tool.failed", "step.failed", "execution.interrupted"],
 }
 const v2 = new Set(["instructions.updated", "tool.success", "tool.failed"])
 
 export function checkLog(rows, { sessionID, id, scenario }) {
-  const shape = shapes[scenario]
+  const shape = shapes[scenario === "deny" ? "cancel" : scenario]
   assert.equal(rows.length, shape.length + 1, "missing event or sync marker")
   assert.deepEqual(rows.at(-1), { type: "log.synced", aggregateID: sessionID, seq: shape.length })
   const ids = new Set()
@@ -155,36 +158,56 @@ async function replayCase(client, location, providerState, calls) {
 }
 
 async function permissionCase(client, location, scenario, calls) {
+  const initial = await calls()
   const request = await submit(client, location, scenario)
   const { sessionID } = request
   const pending = () => client.permission.list({ sessionID })
   const permission = await until(async () => (await pending())[0])
   assert.equal(permission.action, "fixture.approve")
   const before = await calls()
-  assert.ok(before.endsWith("accepted\n"))
+  assert.equal(before, initial + "accepted\n")
   const allow = () => client.permission.reply({ sessionID, requestID: permission.id, decision: "once" })
+  const atPermission = await until(async () => {
+    const rows = await snapshot(client, sessionID)
+    return rows.at(-1).seq >= start.length + tool.length && rows
+  })
+  const cursor = atPermission.at(-1).seq
+  assert.deepEqual(atPermission.at(-1), { type: "log.synced", aggregateID: sessionID, seq: cursor })
+  assert.equal(cursor, start.length + tool.length)
   if (scenario === "approve") await allow()
   else await client.session.interrupt({ sessionID, resume: false })
   await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(20_000) })
-  const rows = await snapshot(client, sessionID)
+  const rows = [...atPermission.slice(0, -1), ...await snapshot(client, sessionID, cursor)]
+  assert.deepEqual(await snapshot(client, sessionID), rows)
   const sequence = checkLog(rows, request)
   const usage = usageProof(rows, sessionID)
+  const evidence = async () => {
+    const actions = (await calls()).slice(initial.length).trim().split("\n")
+    return { ...request, cursor, sequence, usage, actions, effects: actions.filter(action => action === "approved").length }
+  }
   if (scenario === "approve") {
     assert.deepEqual(await pending(), [])
     const answer = rows.find(row => row.type === "session.text.ended")
     assert.ok(answer.data.text.includes("approved value"))
     assert.equal(await calls(), before + "approved\ncontinuation\n")
-    return { ...request, sequence, usage, decision: "once" }
+    return { ...await evidence(), decision: "once" }
   }
 
   // Minimal upstream reproducer: only the synthetic callback can append a marker.
   assert.equal(rows.at(-2).data.reason, "user")
   assert.equal(await calls(), before)
   assert.equal((await pending())[0]?.id, permission.id, "recheck pinned cancellation behavior")
+  if (scenario === "deny") {
+    await client.permission.reply({ sessionID, requestID: permission.id, decision: "reject" })
+    assert.deepEqual(await pending(), [])
+    assert.deepEqual(await snapshot(client, sessionID), rows)
+    assert.equal(await calls(), before)
+    return { ...await evidence(), decision: "reject" }
+  }
   await allow()
   await until(async () => await calls() === before + "approved\n")
   assert.deepEqual(await snapshot(client, sessionID), rows)
-  return { ...request, sequence, usage, reason: "user", lateCallback: true, compatibility: "blocked" }
+  return { ...await evidence(), reason: "user", lateCallback: true, compatibility: "blocked" }
 }
 
 export async function episode({ startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState }) {
@@ -217,15 +240,26 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
 
   const approval = await permissionCase(resumed, location, "approve", calls)
   const cancellation = await permissionCase(resumed, location, "cancel", calls)
-  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\n")
+  const denial = await permissionCase(resumed, location, "deny", calls)
+  await stopServer()
+  const reopened = await startServer()
+  await waitForFixtureModel(reopened, location)
+  for (const proof of [approval, cancellation, denial]) {
+    const rows = await snapshot(reopened, proof.sessionID)
+    assert.deepEqual(checkLog(rows, proof), proof.sequence)
+    assert.deepEqual(usageProof(rows, proof.sessionID), proof.usage)
+    assert.deepEqual(await snapshot(reopened, proof.sessionID, proof.cursor), rows.slice(proof.cursor))
+    assert.deepEqual(await reopened.permission.list({ sessionID: proof.sessionID }), [])
+  }
+  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\naccepted\n")
   return {
     schemaVersion: 1, mismatchedSDK: "2.4.3 rejected before startup", compatibility: "blocked",
     launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
     launchMode: "direct host process", linuxImage: { status: "not-run", referenceImageID: PINNED_CHECKER_IMAGE },
-    light: { status: "separate harness; stream loss not exercised" },
+    light: { status: "separate workerd probe; see event-contract.test.ts" },
     native: { replay: { ...request, cursor, sequence, usage, messageIDs: history.map(message => message.id),
       providerAcceptances: 1, observationWindow: "prompt submission through post-restart suffix read",
       historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
-      approval, cancellation },
+      approval, cancellation, denial },
   }
 }

@@ -6,7 +6,7 @@ const busy = "Controller busy. Check the active owner and the original request b
 const stale = "Stale controller generation. Check the original request with the current owner."
 const uncertain = "Commit uncertain. Close this controller and reconcile the original request after reopening."
 
-function acquire(root: string) {
+export function acquire(root: string) {
   const original = verifyFixture(root)
   const fd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
   function check() {
