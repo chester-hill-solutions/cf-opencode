@@ -7,7 +7,7 @@ Other documents under `docs/` provide evidence, design input, research or
 operational guidance. This plan resolves conflicts. Section 8 records the
 reconciliation.
 
-Last reconciled 2026-12-15. Previous planning authorities folded in here include
+Last reconciled 2026-12-17. Previous planning authorities folded in here include
 `docs/plans/execution-service-delivery.md`, `docs/plans/sandbox-lighter-plan.md`,
 `docs/plans/stow-workspace-integration.md`, `docs/plans/r1-4a-caller-contract.md`,
 `docs/plans/conversation-lifecycle-adoption.md` and this file's earlier revisions.
@@ -1799,7 +1799,53 @@ open until their completion, isolation and public caller tests pass.
 4. Apply [privacy by design](#customer-held-data) to every step, including
    trace storage, export and the separately gated zero-content path.
 
-**First exercise.** Authorize one bounded private text response on the
+<a id="objective-priority"></a>
+**Priority reconciliation · 17 December 2026.** The next proof is one
+private coding Objective whose result can be judged without the original
+agent. The [A01–A15 review](evidence/objective-portability.md#objective-authority-review-2026-12-17)
+finds separate working pieces, not one passing episode. Use the order below
+within the existing P0–P3 priorities. The “Now” packet names are historical
+identifiers, not a competing queue. No release or qualification gate changes.
+
+| Order and accountable owner | Consolidated work and exit test |
+| --- | --- |
+| P0 first · WP-01 + Workspace | Extend [#695](https://github.com/chester-hill-solutions/cf-opencode/issues/695) recovery with [#464](https://github.com/chester-hill-solutions/cf-opencode/issues/464) and [#485](https://github.com/chester-hill-solutions/cf-opencode/issues/485) evidence. Bind the approved revision to the original turn, operation, Stow parent and selected revision, and independently reconstructed Git base, tree and patch digest. Reopen after lost acknowledgement and head movement. Refuse a substituted revision even when bytes match. A01–04. |
+| P0 in parallel · WP-04 + Control Plane | Use [#134](https://github.com/chester-hill-solutions/cf-opencode/issues/134) for delegated identity, [#463](https://github.com/chester-hill-solutions/cf-opencode/issues/463) for late effects, [#467](https://github.com/chester-hill-solutions/cf-opencode/issues/467) for broker enforcement and [#459](https://github.com/chester-hill-solutions/cf-opencode/issues/459) for settlement. Record who directed, authorized and executed the operation, the policy revision and placement, and denial at the effect boundary. Require zero unauthorized writes or sends and reconcile the original hold across restart, cancellation and tenant changes. A05–07, A14. |
+| P0 decision · WP-08 + WP-09 | Use WP-08-PROOF and WP-08-CODE for **independent coding acceptance**, distinct from #695 read-only recovery and later optional outcome review. Exercise one authorized acceptance and one refusal against pinned criteria and exact bytes. A failed or missing criterion, self-approval, changed evidence or revoked verifier must prevent acceptance. Preserve prior decisions as historical. A09–10, A13. |
+| P1 · Evaluation + Portability | Use G0 and [#476](https://github.com/chester-hill-solutions/cf-opencode/issues/476) for cost per accepted outcome and authorized, offline verification (A11–12). Use WP-12-SWAP for model replacement (A08), then one independent adapter (A15) through [#483](https://github.com/chester-hill-solutions/cf-opencode/issues/483) and #134. Keep these distinct from two-host parity (#477) and full exit (#478). |
+| Later · existing owners | Preserve required PORT safety, installation and matched qualification work. Do not make backend ranking (#488), memory expansion (#454), broader dispatch (#487) or administration prerequisites for the first private proof. Keep optional expansion behind demand and existing gates. |
+
+**One synthetic episode, not a new task engine.** Start with the #532
+single-claim rule and #695 retained-source checker. Kill runtime A after an
+acknowledged change. Recover by ID as an authorized reader with no local
+state; do not send another prompt. Verify after a competing write and a
+lost reply. Keep uncertain effects unresolved and costs held. Independently
+authorize the verifier and inspect the exported result after removing the
+runtime. The reader may disclose only authorized evidence, never credentials.
+
+**Successor decision required.** The proposed Agent B execution conflicts
+with today's single attempt across all revisions. Read-only recovery may
+proceed now. Before any second effect, separately review a versioned
+successor claim under the same Objective: distinct attempt ID, explicit
+consent, no wider scope, unchanged criteria and policy for this test, a
+separate reservation and no replay of the first effect. A changed policy
+requires new review. Do not relax v1, impersonate the creator, or infer a
+new grant from a model change. Hold the harness fixed for A08; hold policy
+and task fixed for A15. Refuse unsupported capabilities before dispatch.
+
+**Evidence for each A-ID.** Record source revision, command, fixture and
+build identity, tenant scope, Objective ID and revision, criteria digest,
+attempt and predecessor, actor and grant/policy versions, operation and
+observed effect count, workspace versions, expected and actual results,
+and redacted receipt references with hashes where supported. Include known,
+held and unknown cost per attempt, verifier identity and authority, decision,
+coverage, rationale and supersession. Verify provenance independently of
+hashes. Report absent fields, skips, simulations and failed assertions.
+A mocked enforcement boundary or unrelated receipt cannot pass the
+corresponding gate. Preserve the existing [privacy limits](#customer-held-data)
+and [release gates](#current-gate-ledger).
+
+**First text exercise.** Authorize one bounded private text response on the
 reviewed revision with the selected provider and model. Explain the limits
 before consent. This profile offers no tools, repository access, publication,
 mid-response stop or retry. Have a human review the exact response against
@@ -5258,9 +5304,9 @@ status field.
    owner-configured scheduled and event-driven work (§5.7.1).
 3. **Idle close 30 s vs 5/10 minutes.** Production default is 300 s (SL-1.3);
    the runbook now matches. R3-6 is per-tenant configurability, not the default.
-4. **Stow build pin and deployment.** The controller Dockerfile pins the
-   published Stow 0.4.3 archives. Native CI verified the pinned binary and a
-   two-runner synthetic restore. R0-15 still needs current-image rollout and
+4. **Stow build pin and deployment.** The [Dockerfile](../Dockerfile) now pins
+   Stow 0.4.4. Retain the historical 0.4.3 binary and two-runner restore
+   evidence separately from the [0.4.4 offline recovery](evidence/hybrid-owner-rollback-464.json). R0-15 still needs current-image rollout and
    custom-shape evidence. [Stow pin PR](https://github.com/chester-hill-solutions/cf-opencode/pull/135).
 5. **C2 evidence on `standard-1` vs the custom shape.** The cold-recovery proof
    must be repeated on the current shape before production cutover.
