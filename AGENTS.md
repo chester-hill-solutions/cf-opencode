@@ -29,13 +29,19 @@ Aboiteau trial (WP-12-REGISTER) uses synthetic items only. Continue updating
    attempts and unknown outcomes. A green build cannot establish live
    behavior. A task entry cannot authorize spending, credentials, publication
    or a rollout. Keep the approval required and the safe interim state visible.
-4. **Before merge**, fetch current main. Preserve other contributors’ rows,
+4. **Before pushing TypeScript changes**, run `bun run check:strict-types`
+   on the proposed revision and include the passing result in the handoff.
+   If it fails, hold the push and report any blocker. Do not relax baselines.
+   For missing probe sources, run both local builds:
+   `bun scripts/native-storage-qualification/build-probe.ts` and
+   `bun scripts/provider-egress-qualification/build-probe.ts`, then rerun the check.
+5. **Before merge**, fetch current main. Preserve other contributors’ rows,
    reconcile same-ID changes with their owner, and remove duplicate claims.
    Never replace the register wholesale with an older branch. Run
    `bun test tests/work-register.test.ts` and the relevant project checks.
    Update the roadmap in the same change if priorities, criteria or actual
    gate evidence change. Only the roadmap records a gate transition.
-5. **At closeout**, leave truthful pre-merge status and the exact pending
+6. **At closeout**, leave truthful pre-merge status and the exact pending
    check. Record later merge, main CI or hosted evidence in the PR or
    handoff immediately and fold it into the register in the next substantive
    change. Avoid recursive status-only PRs. Keep unresolved items visible.

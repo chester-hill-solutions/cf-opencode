@@ -16,7 +16,8 @@ import { admitRepository, captureApprovedRepositorySource, readApprovedRepositor
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import * as broker from "../src/provider-channel/repository-broker"
 import * as admission from "../src/provider-channel/repository-admission"
-import { exchange, interrupt, joinKey, readSelection, verifyJoined, type Joined, type Selection } from "./helpers/repository-continuity"
+import { exchange, interrupt, readSelection, verifyJoined, type Selection } from "./helpers/repository-continuity"
+import { selectionKey } from "../src/provider-channel/repository-continuity"
 import { readSession, recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { turnStatusReceipt } from "../src/conversation/turn-replies"
@@ -192,11 +193,11 @@ async function snapshot(key: string) {
   ])
 }
 
-async function loseAcknowledgement(context: Context, evidence: { proof: RepositoryProof; check: RepositoryCheck; join: Joined }, identity: Identity) {
+async function loseAcknowledgement(context: Context, evidence: { proof: RepositoryProof; check: RepositoryCheck; join: Selection }, identity: Identity) {
   const { host, granted, store } = context
   const local = { env: reader().env, storageFor: () => host.storage }
   await interrupt(host, evidence, false)
-  expect(await host.storage.get(joinKey)).toBeUndefined()
+  expect(await host.storage.get(selectionKey)).toBeUndefined()
   const rolledBack = await recoverRepositoryResult(local, identity)
   expect(rolledBack).toMatchObject({
     turnID: granted.current.turnID, status: evidence.proof.completed ? "unverified" : "unsettled", execution: "unresolved", check: "missing",
@@ -210,7 +211,7 @@ async function loseAcknowledgement(context: Context, evidence: { proof: Reposito
   return observed
 }
 
-async function persist(context: Context, proof: Proof, identity: Identity, join?: Joined) {
+async function persist(context: Context, proof: Proof, identity: Identity, join?: Selection) {
   const { host, granted, store } = context
   const { tree, patch, workspace, checker, completed, check } = proof
   if (!check) throw new Error("Missing independent proof")
@@ -307,7 +308,7 @@ async function perform(mode: Mode) {
     const store = new ConversationStore(ctx.storage)
     const context = { host, store, granted }
     await inspect(context, replay, mode)
-    const saved = await persist(context, replay.proof, identity, proof.selection && { selection: proof.selection, snapshot })
+    const saved = await persist(context, replay.proof, identity, proof.selection)
     if (completed) return { resultDigest: saved, hold: undefined }
     if (mode === "unknown") {
       // Ordinary Work failure can close while the last inference is still unpriced.
@@ -321,7 +322,7 @@ async function perform(mode: Mode) {
     return { resultDigest: saved, hold: (await readSession(host)).calls.at(-1)?.hold }
   })
   const selection = { expected: witness(snapshot, stage.checker, stage.publicKey), approval: stage.plan.approvalSHA256 }
-  return { key, turnID, identity, resultDigest, hold, selection }
+  return { key, turnID, identity, resultDigest, hold, selection, goal: granted.goal }
 }
 
 async function removeOnlyEncryptedPatch({ key, identity, selection }: Awaited<ReturnType<typeof perform>>) {
@@ -391,10 +392,10 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     expect(await readApprovedRepositoryResult(env, identity)).toEqual(cold)
     if (completedTurn(mode)) expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
     assertResult(mode, cold)
-    if (later !== undefined) await verifyJoined(reader(), identity, cold, later)
+    if (later !== undefined) await verifyJoined(identity, cold, later)
     if (completedTurn(mode)) {
       await removeOnlyEncryptedPatch(run)
-      await expect(readSelection(reader(), identity)).rejects.toThrow(denied)
+      await expect(readSelection(identity)).rejects.toThrow(denied)
     }
     await inspectAfterRestart(run, mode)
     expect(await snapshot(key)).toEqual(before)
@@ -408,8 +409,14 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
       expect(await readApprovedRepositoryResult(env, identity)).toEqual(released)
       expect(released).toEqual({ ...cold, heldUSD: 0 })
       expect(released).toMatchObject({ status: "unsettled", costUSD: null, accepted: false })
-      expect((await readSelection(reader(), identity)).head).toBe(later)
+      expect((await readSelection(identity)).head).toBe(later)
       expect(await snapshot(key)).toEqual(releasedSnapshot)
+      const { write, store } = run.goal
+      await expect(readSelection(identity, async () => {
+        expect((await store({ write: { ...write, expectedRevision: 1, spendCeilingUSD: 0.9 } })).status).toBe(200)
+      })).rejects.toThrow(denied)
+      await expect(readSelection(identity)).rejects.toThrow(denied)
+      expect(await readApprovedRepositoryResult(env, identity)).toEqual({ ...released, historical: true })
     }
     expect(issue).not.toHaveBeenCalled()
     expect(approve).not.toHaveBeenCalled()

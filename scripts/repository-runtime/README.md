@@ -154,13 +154,15 @@ real model quality, live billing or cross-machine restore is established here.
 ## What qualifies locally
 
 The normal, wrong-scale and lost-provider-response cases also check a
-**fixture-only** link to Stow. The local
+**private host** link to Stow. The local
 host imports the pinned base and applies the two-file checkout's change
 under the approved turn's single logged `patch_contract` call. OpenCode
 edits Git, not Stow. The host checks both revisions against Git outside
 the writer. The repository workspace digest is not a Stow revision ID.
-The test stores the operation, parent and selected ID with the original
-source facts in the Conversation result transaction. That transaction
+After a committed ledger lookup, the host passes the operation, parent
+and selected ID to [finalization](../../src/provider-channel/repository-result.ts).
+Work records that locator with a digest of the original seal in the same
+transaction. A retry cannot attach or replace a selection. That transaction
 does not include the prior Stow write or any provider send.
 
 Roll back the first result transaction, then lose the caller's reply after
@@ -180,8 +182,15 @@ compares the retained patch against a clean reconstruction from the selected
 Stow files and modes. Its observation must agree with the original pinned
 check; it cannot replace the signature or grant acceptance. The later HEAD is not the
 answer. Missing bytes prevent reconstruction even if signed metadata remains.
-The witness is private test instrumentation, not a production recovery API
-or an acceptance decision.
+[readRepositoryContinuity](../../src/provider-channel/repository-continuity.ts)
+joins the private result and source RPCs, then rechecks the result and current
+authority after host reconstruction. A changed Objective or revoked owner
+blocks this read, including changes during reconstruction. The v1 response
+contains the original result and selection, never the decrypted patch.
+The pinned signature covers Git evidence, not Stow IDs. The trusted adapter
+and signer are still local; the loopback supplies the adapter, not a caller
+credential. No deployed host wiring, public coding route, acceptance,
+distributed atomicity or power-loss recovery is established.
 
 The [checker](check.ts) covers one fixed request to change contract.json to
 mills, with one criterion that a dollar equals 1000 mills. It pins that text
