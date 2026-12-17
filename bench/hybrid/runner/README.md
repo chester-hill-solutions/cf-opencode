@@ -58,3 +58,65 @@ bun --no-env-file --no-install bench/hybrid/runner/run.ts
   Exclude controller launch, validation and journal I/O. Fresh processes do
   not imply empty OS caches. No idle, restored-cache, fault percentiles,
   operator, cost or promotion claim.
+
+## Decision and measured evidence · 2026-12-16
+
+**Retain the existing TypeScript baseline. Do not promote either arm.** The Go
+candidate reduced process-inclusive median wall, CPU and RSS here. It did
+not improve the pair wall p95 or immediate-reuse median. The supervisor's
+process start, imported code, request validation and JSON work differ, so
+the gap is not an estimate of language speed. Adding a binary would require
+maintaining two wire decoders, per-target builds and independent upgrades.
+The candidate is benchmark-only; nothing selects it in production.
+
+[Raw redacted samples](../../../docs/evidence/hybrid-runner-488.json) ·
+[frozen code](https://github.com/chester-hill-solutions/cf-opencode/commit/85534139494c95fc37ac3297ef43f6694a351499).
+Run the commands above from that revision. The JSON contains binary and
+source hashes, the synthetic payload revision, per-pair input digests and
+all 96 scheduled trials. Output SHA-256 for this run:
+`b92c95f8c18f642b208df16802d20589bb0b84ac039132de79e89970bd9adc7f`.
+The pilot preceded the freeze and is excluded. No retries in the frozen run.
+
+| Successful pairs (30 per arm), p50 / p95 | Bun 1.4.4 | Go 1.25.6 |
+|---|---:|---:|
+| First operation, ms | 4.339 / 8.029 | 4.326 / 8.031 |
+| Immediate reuse, ms | 3.713 / 4.733 | 4.424 / 8.192 |
+| Whole pair wall, ms | 29.653 / 45.524 | 13.270 / 53.396 |
+| Whole pair CPU, ms | 31.077 / 40.004 | 11.899 / 17.139 |
+| Peak RSS, MiB | 28.609 / 28.750 | 5.797 / 6.031 |
+
+Bun's first measured operation took 298.853 ms (pair 325.169 ms).
+It remains in the data. Host scheduling and filesystem caches were not
+controlled. Hardware: shared Apple M1 Pro, Darwin arm64, macOS 27.2.1,
+8 logical CPUs, 16 GiB. Shell limits: 1,048,576 descriptors, 2,666 processes,
+8,176 KiB stack, core files disabled, CPU time and virtual memory unlimited.
+No CPU quota, memory isolation or descriptor-leak test. A 10 s outer
+supervisor timeout is a harness backstop, not a resource sandbox.
+
+| Fault, three trials per arm | Observed on both |
+|---|---|
+| Nonzero | Exit 7, exact binary prefixes, no completion marker |
+| Flood | 1,048,577 bytes detected, 65,536 retained, group stopped |
+| Deadline | Timeout reported, leader and leaf absent |
+| Withdrawal | Live child and leaf before cancellation, both absent afterward |
+| Reply loss | Recover the sealed result with one original completion effect |
+| Owner loss | Replacement reports `unknown` both before and after teardown; no relaunch |
+
+Zero unexpected failures. Each arm recorded 78 payload starts, 63 completion
+effects and 9 observed descendant exits. The six unknown results across both
+arms remain unresolved: no fabricated exit code or resource sample. The
+harness, not the replacement controller, sends cancellation after owner
+loss. The private claim prevents a second dispatch in these cases; no spend
+ledger, usage settlement, hostile process, escaping process group, power loss
+or production collector was exercised.
+
+The installed Bun executable was 88,660,864 bytes; Go built the combined
+supervisor/payload in 3.686 s (3,166,050 bytes). Both arms need that synthetic
+payload. These are not incremental deployment sizes. The same source also
+cross-compiled once with `GOTOOLCHAIN=local GO111MODULE=off GOPROXY=off
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o <private-output>
+bench/hybrid/runner/supervisor.go` (3,312,574 bytes, SHA-256
+`8c70ca4ec8d181a4299998984847570c1c2a3472469fe8059541f833ca5b4afd`).
+**Linux execution is pending.** Require matched Linux supervision and resource
+limits, #483/#484 adapter conformance, accounting, deployment/rollback and
+the separate #468 task and fault protocol before any selection.
