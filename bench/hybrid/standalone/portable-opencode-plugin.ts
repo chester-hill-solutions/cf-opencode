@@ -2,6 +2,8 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
+import { readBoundedJsonResponse } from "../../../src/http-json.ts"
+import { MAX_WORKSPACE_REQUEST_BYTES, WORKSPACE_TOOL_LIMITS } from "../../../src/workspace-file-limits.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { nativeWriterTools, openCodeToolIdentity, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
@@ -148,9 +150,43 @@ const admissionPath = process.env.PORTABLE_ADMISSION
 const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
 const ownerPeer = process.env.PORTABLE_OWNER_PEER
 const nativeWriterEnabled = process.env.PORTABLE_NATIVE_WRITER === "1"
-if (!ledgerStateDirectory || (!admissionPath && !ownerOrigin)) throw new Error("a workspace ledger and admission owner are required")
+const lockedTools = process.env.PORTABLE_LOCKED_TOOLS
+if (lockedTools && [ledgerStateDirectory, admissionPath, ownerOrigin, nativeWriterEnabled, eventState,
+  process.env.PORTABLE_WORKSPACE_ORIGIN, process.env.PORTABLE_WORKSPACE_PEER].some(Boolean)) throw new Error("Ambiguous locked owner")
+if (!lockedTools && (!ledgerStateDirectory || (!admissionPath && !ownerOrigin))) throw new Error("a workspace ledger and admission owner are required")
 if (admissionPath && ownerOrigin) throw new Error("Ambiguous standalone admission owner")
 const provider = fixtureProvider()
+
+function peerTools(config: string): ScopedTool[] {
+  const { origin, peer, generation, tools } = JSON.parse(config)
+  const names = [workspaceToolNames.head, workspaceToolNames.read, workspaceToolNames.edit, workspaceToolNames.editResult]
+  if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin) || new URL(origin).origin !== origin ||
+    !peer || !Number.isSafeInteger(generation) || generation < 1 || !Array.isArray(tools) ||
+    JSON.stringify(tools.map(tool => tool.name)) !== JSON.stringify(names)) throw new Error("Invalid locked tool admission")
+  return tools.map((tool: ScopedTool) => ({
+    ...tool,
+    async execute(input: unknown, context: unknown) {
+      const call = openCodeToolIdentity(context)
+      const body = JSON.stringify({ generation, operationID: "portable-operation-" + call.sessionID, call, input })
+      if (Buffer.byteLength(body) > MAX_WORKSPACE_REQUEST_BYTES) throw new Error("Oversized tool request")
+      const response = await fetch(new URL("/private/turn/" + tool.name, origin), {
+        method: "POST", headers: { authorization: "Bearer " + peer, "content-type": "application/json" },
+        body, redirect: "error", signal: AbortSignal.timeout(15000),
+      })
+      if (!response.ok) throw new Error("Controller refused scoped tool")
+      const result = await readBoundedJsonResponse(response, WORKSPACE_TOOL_LIMITS.maxResponseBytes, 5000)
+      if (!result || typeof result !== "object" || !("content" in result) || typeof result.content !== "string") {
+        throw new Error("Invalid controller response")
+      }
+      return { content: result.content }
+    },
+  }))
+}
+
+function localLedger() {
+  if (!ledgerStateDirectory) throw new Error("Missing ledger")
+  return openStandaloneWorkspaceLedger(ledgerStateDirectory)
+}
 
 async function decision(action: "pin" | "discard" | "inspect", call: NativeToolCall, candidateRevision?: string) {
   if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
@@ -197,6 +233,11 @@ function hostedTool(tool: ScopedTool): ScopedTool {
 
 export default Plugin.define({ id: "portable-opencode-workspace-fixture", async setup(ctx) {
   await provider.setup(ctx)
+  if (lockedTools) {
+    const scope = peerTools(lockedTools)
+    await ctx.tool.transform(tools => { for (const tool of scope) tools.add(tool) })
+    return
+  }
   if (eventState) {
     await ctx.tool.transform(tools => tools.add({
       name: "approved_read", description: "Read a fixed synthetic value", options: { codemode: true },
@@ -215,7 +256,7 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
   const scoped: Parameters<ScopedToolPlugin["setup"]>[0] = { tool: { async transform(register) {
     await ctx.tool.transform(tools => register({ add: tool => tools.add(admissionPath ? tool : hostedTool(tool)) }))
   } } }
-  const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
+  const store = await localLedger()
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
       editTurnID: admissionPath ? undefined : editTurnID,

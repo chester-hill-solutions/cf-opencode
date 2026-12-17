@@ -224,6 +224,22 @@ session must recover the original conflict without any recovery PUTs.
 This measures explicit receipt lookup, not automatic turn resumption, Linux
 PGlite ownership or machine loss.
 
+On Linux with `/usr/bin/flock`, use the same binary and digest with
+`--locked-turn` instead. Install the frozen runtime, storage and
+`bench/hybrid/standalone/pglite` dependencies first. A separate controller
+holds the PGlite directory lock and runs the scoped tools. OpenCode gets only
+the authenticated head, README.md read/edit and edit-result calls. The verifier
+checks missing and incorrect auth, invalid scope, unknown operations and stale
+generations before accepting the receipt.
+
+The verifier saves the paused HEAD request, kills OpenCode, requires a busy
+controller directory, then kills the controller separately. Its successor
+must recover the original intent and handle, reject the captured dispatch
+before the ETag changes, and exclude another controller. The competing edit
+uses a separate writer. The restarted prompt must inspect the retained conflict
+with zero recovery PUTs. This synthetic admission does not qualify automatic
+turn resumption, product accounting or machine loss.
+
 Append `--product` to that command to submit an authenticated message with
 a real budget reservation. The recorded macOS run recovered one turn and one
 prompt after restart. Replaying a lost usage acknowledgement retired the
