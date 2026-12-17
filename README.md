@@ -949,6 +949,17 @@ Apple `container` needs macOS 26+ on Apple silicon. `wrangler dev` with containe
 
 ## Testing and measurements
 
+- `bun run test:slack-embedded` — signed synthetic Slack events through the
+  [opt-in Worker](src/slack-embedded.ts), OpenCode 2.4.2, real alarms and
+  persisted restart. Miniflare intercepts all outbound requests locally.
+  The default entrypoint stays native. The alternative requires an exact
+  server-only `SLACK_EMBEDDED_KEY` (`tenant:<tenant>:agent:<agent>:<channel>:<thread_ts>`)
+  for a fresh SQLite Conversation, agent model `aboiteau-proxy/gpt-6-luna`
+  and the agent's existing managed OpenAI connection. Existing native state
+  stays native. Removing the key stops selection; keep the alternative
+  entrypoint to recover pinned threads. No automatic fallback or migration.
+  This profile accepts thread text and plain `!stop` only. Each model turn
+  starts at its own prompt, with only the read-only `slack_history` tool.
 - `bun test tests` — unit/helper tests (signature, conversation keys, permissions,
   state, SSE formatting, retry/backoff, helpers, UI kit registry, settings state
   machine). `bun run test` runs these plus the qualification probes and

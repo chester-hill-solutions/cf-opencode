@@ -65,7 +65,7 @@ import { guardClientRecovery, settleMissingSession } from "./conversation/missin
 import type { SessionPoll } from "./conversation/session-observation"
 import { ConversationScheduler } from "./conversation/scheduler"
 import { ConversationSessions, prepareNativeSession } from "./conversation/sessions"
-import { embeddedHistory, repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
+import { sessionKey, embeddedHistory, repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
 import { verifySessionOwner } from "./conversation/session-owner"
 import { ConversationSlackAdapter } from "./conversation/slack-adapter"
 import { ConversationProviderOnboarding } from "./conversation/provider-onboarding"
@@ -148,7 +148,7 @@ export class Conversation extends DurableObject<Env> {
   private key?: string
   constructor(ctx: DurableObjectState, env: Env, embedded?: EmbeddedSessionHost & { harness: import("agents/harness/opencode").OpenCodeHarness }) {
     super(ctx, env); ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
-    this.key = ctx.id.name; this.store = new ConversationStore(ctx.storage)
+    this.key = sessionKey(ctx, embedded); this.store = new ConversationStore(ctx.storage)
     if (embedded) this.nativeUsage = new NativeExecutionUsage(ctx.storage)
     const platform = { container: () => this.ctx.container, transportEnabled: () => Boolean(this.transport || this.env.CONTAINER_URL || embedded) }
     const workspace = () => ({ key: this.key, settings: () => this.settings(), platform })
