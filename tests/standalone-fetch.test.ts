@@ -6,6 +6,7 @@ import { openStandaloneFetch } from "../scripts/standalone-fetch"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { routeFetch, type RequestTrace } from "../src/fetch-router"
+import { usageLogResponse } from "../test/helpers/usage-log"
 import { makeClient } from "../src/opencode"
 import { RATE_LIMIT_MAX } from "../src/rate-limit"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
@@ -27,6 +28,7 @@ async function fixture() {
   const settings = new Map<string, SettingsHandle>()
   const stores = new Map<string, Awaited<ReturnType<typeof openStandaloneConversationStorage>>>()
   const prompts: string[] = []
+  const second = Promise.withResolvers<void>()
   const traces: RequestTrace[] = []
   for (const tenant of tenants) {
     const name = agentSettingsName(agent(tenant))
@@ -42,16 +44,34 @@ async function fixture() {
       },
     })
   }
+  const finished = new Set<string>()
   const bindings = tenants.map(tenant => ({
     agent: agent(tenant), localName, developerToken: writer(tenant), readerToken: reader(tenant),
     session: {
       stateDirectory: directory, workspaceDirectory: directory,
+      observation: {
+        client: () => makeClient(async url => {
+          const path = new URL(url instanceof Request ? url.url : url).pathname
+          if (path.endsWith("/permission")) return Response.json({ data: [] })
+          const done = finished.has(tenant)
+          const messages = [
+            { id: "user", type: "user", content: [{ type: "text", text: input.text }] },
+            { id: "answer", type: "assistant", finish: done ? "stop" : "tool-calls", cost: 0.01,
+              tokens: { input: 2, output: 1 }, content: [{ type: "text", text: tenant + (done ? " final" : " progress") }] },
+          ]
+          if (path.endsWith("/log")) return usageLogResponse(url, "ses_fixture", messages)
+          if (path.endsWith("/context")) return Response.json({ data: messages })
+          throw new Error("Unexpected session request")
+        }),
+        verifyWorkspace: async () => true,
+      },
       openCode: {
         async createSession() { return { id: "ses_fixture" } },
         async getSession(id: string) { return { id } },
         async context() { return [] },
         async prompt(_id: string, _text: string, options: { id: string }) {
           prompts.push(options.id)
+          if (prompts.length === 2) second.resolve()
           return { accepted: true }
         },
       },
@@ -63,7 +83,7 @@ async function fixture() {
   const options = { origin, bindings, settings, trace: (entry: RequestTrace) => { traces.push(entry) } }
   let host = await openStandaloneFetch(options)
   return {
-    prompts, traces, options,
+    prompts, traces, options, secondPrompt: second.promise,
     store(name: string) {
       const store = stores.get(name)
       if (!store) throw new Error("Missing test scope")
@@ -75,29 +95,10 @@ async function fixture() {
       if (!deliver) throw new Error("Missing delivery")
       return deliver({ type: "assistant", text })
     },
-    async restart(observe = false) {
+    finished,
+    async restart() {
       await host.close()
-      if (!observe) {
-        host = await openStandaloneFetch(options)
-        return
-      }
-      const resumed = bindings.map(binding => {
-        const tenant = binding.agent.tenantID
-        const observation = {
-          client: () => makeClient(async url => {
-            const path = new URL(url instanceof Request ? url.url : url).pathname
-            if (path.endsWith("/permission")) return Response.json({ data: [] })
-            if (!path.endsWith("/context")) throw new Error("Unexpected session request")
-            return Response.json({ data: [
-              { id: "user", type: "user", content: [{ type: "text", text: input.text }] },
-              { id: "answer", type: "assistant", finish: "tool-calls", content: [{ type: "text", text: tenant + " progress" }] },
-            ] })
-          }),
-          verifyWorkspace: pending,
-        }
-        return { ...binding, session: { ...binding.session, observation } }
-      })
-      host = await openStandaloneFetch({ ...options, bindings: resumed })
+      host = await openStandaloneFetch(options)
     },
     async close() {
       await host.close()
@@ -160,6 +161,7 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
       const log = await replayText(await get("events", undefined, { "last-event-id": "1" }))
       expect(log).toContain("id: 2\nevent: assistant")
       expect(log).toContain(tenant + " reply")
+      expect(log).toContain(`"turnID":"${turn}"`)
       expect(log).not.toContain("first")
       expect(log.includes("id: 3")).toBe(tenant === "second")
       const settings = host.store(agentSettingsName(agent(tenant)))
@@ -175,25 +177,65 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
   } finally { await host.close() }
 })
 
-test("a due observation on restart feeds only its original actor stream", async () => {
+type Fixture = Awaited<ReturnType<typeof fixture>>
+
+async function observeOnRestart(host: Fixture) {
+  const kind = "turn:observe"
+  await host.store(address("default")).transaction(async tx => {
+    const jobs = standaloneSessionJobs(tx)
+    const wake = (await jobs.pending()).find(job => job.kind === kind)
+    if (!wake) throw new Error("No pending " + kind)
+    await jobs.schedule(kind, Date.now() - 1, wake.payload)
+  })
+  await host.restart()
+}
+
+test("restart observes the original turn, settles once and resumes the queued turn", async () => {
   const host = await fixture()
   try {
-    const submitted = await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))
-    expect(submitted.status).toBe(200)
-    const handle = host.store(address("default"))
-    await handle.transaction(async tx => {
-      const jobs = standaloneSessionJobs(tx)
-      const observe = (await jobs.pending()).find(job => job.kind === "turn:observe")
-      if (!observe) throw new Error("No observation intent")
-      await jobs.observe(Date.now() - 1, observe.payload)
-    })
-    await host.restart(true)
-    const response = await host.fetch(sessionRequest("default", reader("default"), "events"))
-    expect(await replayText(response)).toContain("default progress")
+    const submit = async (body: typeof input) => {
+      const response = await host.fetch(sessionRequest("default", writer("default"), "messages", { body }))
+      return await response.json() as { turn: { id: string }; queued: boolean; queue: { id: string } }
+    }
+    const read = (action: string, cursor = "0") =>
+      host.fetch(sessionRequest("default", reader("default"), action, { headers: { "last-event-id": cursor } }))
+    const { turn: { id } } = await submit(input)
+    const queued = await submit({ text: "next", idempotencyKey: "next" })
+    expect(queued.queued).toBe(true)
+    expect(queued.turn.id).not.toBe(id)
+    await observeOnRestart(host)
+    const progress = await replayText(await read("events"))
+    expect(progress).toContain(JSON.stringify({ type: "assistant", text: "default progress", turnID: id }))
+    const retained = { id, output: { available: true, replay: "retained" } }
+    expect(await (await read("turns/" + id)).json()).toMatchObject({ turn: retained })
     expect(await host.store(address("second")).storage.get("events")).toBeUndefined()
+    host.finished.add("default")
+    await observeOnRestart(host)
+    const replay = await replayText(await read("events", "1"))
+    expect(replay).not.toContain("progress")
+    expect(replay.match(/^event: assistant$/gm)).toHaveLength(1)
+    expect(replay).toContain(JSON.stringify({ type: "assistant", text: "default final", turnID: id }))
+    expect(replay).toContain(JSON.stringify({ type: "settled", turnID: id }))
     expect(host.prompts).toHaveLength(1)
+    const ledger = host.store(agentSettingsName(agent("default")))
+    expect((await ledger.transaction(tx => tx.list({ prefix: "reservation:" }))).size).toBe(0)
+    const handle = host.store(address("default"))
+    const jobs = await handle.transaction(tx => standaloneSessionJobs(tx).pending())
+    expect(jobs.find(job => job.kind === "admission:retry")?.payload.queueID).toBe(queued.queue.id)
+    host.finished.clear()
+    await host.restart()
+    await host.secondPrompt
+    expect(host.prompts).toHaveLength(2)
+    const store = new ConversationStore(handle.storage)
+    expect((await store.get()).turnID).toBe(queued.turn.id)
+    expect((await store.readTurnOutput(id))?.reply).toBe("default final")
+    await host.emit("default", "queued progress")
+    const reconnect = await replayText(await read("events", "1"))
+    expect(reconnect.match(/default final/g)).toHaveLength(1)
+    expect(reconnect).toContain(JSON.stringify({ type: "assistant", text: "queued progress", turnID: queued.turn.id }))
+    expect(await (await read("turns/" + id)).json()).toMatchObject({ turn: { ...retained, state: "completed" } })
   } finally { await host.close() }
-})
+}, 15_000)
 
 test("bounded replay resets an expired cursor; a stalled subscriber is dropped before the next delivery", async () => {
   const host = await fixture()
@@ -221,6 +263,9 @@ test("trusted binding, credentials, origin, limits, disabled routes and redacted
     const send = (token: string, headers?: Record<string, string>, body: unknown = input) =>
       host.fetch(sessionRequest("default", token, "messages", { body, headers }))
     const token = writer("default")
+    const missing = host.options.bindings.map(binding => ({ ...binding, session: { ...binding.session, observation: undefined } }))
+    // @ts-expect-error Untyped callers must also fail before opening any actor.
+    await expect(openStandaloneFetch({ ...host.options, bindings: missing })).rejects.toThrow("Session observation required")
     const globalOnly = new Map([["global", { fetch: async () => { throw new Error("unexpected global access") } }]])
     await expect(openStandaloneFetch({ ...host.options, settings: globalOnly })).rejects.toThrow("Invalid conversation binding")
     expect((await host.fetch(new Request(origin + "/health", { headers: { forwarded: "for=192.0.2.1" } }))).status).toBe(403)

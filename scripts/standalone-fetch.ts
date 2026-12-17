@@ -54,6 +54,10 @@ function bind(binding: Binding, settings: Host["settings"]) {
   const key = conversationKey(agent, localName)
   const authority = settings.get(agentSettingsName(agent))
   if (!authority || !localName || !KEY_PATTERN.test(key) || isBranchConversation(key)) throw new Error("Invalid conversation binding")
+  const observation = binding.session.observation
+  if (typeof observation?.client !== "function" || typeof observation.verifyWorkspace !== "function") {
+    throw new Error("Session observation required")
+  }
   const developerLimit = principalLimit()
   const readerLimit = principalLimit()
   return {

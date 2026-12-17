@@ -289,7 +289,7 @@ export class ConversationTurnExecution {
       await this.observeRequestedStop(state.turnID, sessionID)
       const continueObservation = async () => {
         if (observed.reply && observed.reply !== state.lastReply) {
-          await this.options.delivery.event({ type: "assistant", text: observed.reply }, { slack: false })
+          await this.options.delivery.event({ type: "assistant", text: observed.reply, turnID: state.turnID }, { slack: false })
           await this.options.store.patch({ lastReply: observed.reply })
         }
         // An unavailable list is not an empty authoritative snapshot.

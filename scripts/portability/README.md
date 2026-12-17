@@ -75,7 +75,9 @@ write/reopen test enforces socket denial. Neither assigns storage authority
 Run `bun --no-env-file --no-install scripts/standalone-fetch.ts` for a
 no-listener health request. A trusted local host calls `openStandaloneFetch`
 with the expected origin, pre-provisioned sessions, unique bearer credentials
-and an explicit Settings handle per agent. Missing bindings fail before any
+and an explicit Settings handle per agent. Each session must provide an
+observation client and workspace verifier so startup and periodic wakes can
+settle turns and resume queued work. Missing bindings fail before any
 actor opens. Close the host to retire its credentials, streams and timers.
 
 Only the developer can submit an ordinary queued message. Both developer

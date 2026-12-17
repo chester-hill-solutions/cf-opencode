@@ -57,7 +57,6 @@
     "tsconfig.worker-tests.json:test/checkpoint-manager.test.ts:TS2532:Object is possibly 'undefined'.": 1,
     "tsconfig.worker-tests.json:test/fixtures/lifecycle-host.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:test/fixtures/lifecycle-host.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 2,
-    "tsconfig.worker-tests.json:test/helpers/usage-log.ts:TS18048:'item' is possibly 'undefined'.": 9,
     "tsconfig.worker-tests.json:test/lifecycle-jobs.test.ts:TS2532:Object is possibly 'undefined'.": 5,
     "tsconfig.worker-tests.json:test/turn-question-delivery.test.ts:TS18048:'retry.forms.form1' is possibly 'undefined'.": 3,
     "tsconfig.ui.json:packages/ui/src/components/ui/ordered-selection.tsx:TS2322:Type 'string | undefined' is not assignable to type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,

@@ -6,7 +6,8 @@ import { ConversationStore } from "../src/state"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
 import { openStandaloneSessionAdmission, type StandaloneSessionAdmissionOptions } from "./standalone-session-admission"
 
-export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversationID" | "delivery" | "settings" | "nativeWriter">
+export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversationID" | "delivery" | "settings" | "nativeWriter"> &
+  Required<Pick<StandaloneSessionAdmissionOptions, "observation">>
 
 /** Only the admission owner dispatches. The reader shares its SQLite scope, never a second wake loop. */
 export async function openFetchHost(binding: SessionBinding, conversationID: string,
@@ -35,12 +36,16 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
   }
   const event = (input: ConversationEvent) => serial(async () => {
     if (closed) return
-    const frame = input.type === "error" ? { ...input, message: "Conversation operation failed" } : input
-    const seq = await handle.transaction(async tx => {
+    const { frame, seq } = await handle.transaction(async tx => {
       if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY))) {
         throw new Error("Missing session owner")
       }
-      return new ConversationStore(tx).appendEvent(frame)
+      const current = new ConversationStore(tx)
+      const turnID = input.turnID ?? (await current.get()).turnID
+      const frame = input.type === "error"
+        ? { ...input, turnID, message: "Conversation operation failed" }
+        : { ...input, turnID }
+      return { frame, seq: await current.appendEvent(frame) }
     })
     await stream.publish(frame, seq)
   })
