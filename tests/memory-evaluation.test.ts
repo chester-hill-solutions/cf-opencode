@@ -4,7 +4,11 @@ import { cases, compare, controls, grade, ledgerControl, type Trace } from "../b
 const empty: Trace = {
   answer: null, recalled: [], cited: [], mediaDispatches: 0, inputTokens: 0, outputTokens: 0, spendUSD: 0,
 }
-const task = (id: typeof cases[number]["id"]) => cases.find(row => row.id === id)!
+function task(id: typeof cases[number]["id"]) {
+  const match = cases.find(row => row.id === id)
+  if (!match) throw new Error("Missing memory task: " + id)
+  return match
+}
 
 test("frozen memory-off control keeps failures and missing arms in the manifest", async () => {
   const run = await controls()
@@ -59,9 +63,9 @@ test("pairing rejects missing, duplicate, blocked or re-split observations and e
   const off = cases.map(t => grade(t, empty, false))
   const dev = off.map(row => row.id === "rename" ? grade(task("rename"), { ...empty, answer: "seekRow" }) : row)
   expect(compare(off, dev).gain).toBe(0)
-  const blocked = { status: "blocked", gain: null }
+  const blocked = { status: "blocked", gain: null } as const
   expect(compare(off.slice(1), off)).toEqual(blocked)
-  expect(compare(off, [off[1]!, ...off.slice(1)])).toEqual(blocked)
+  expect(compare(off, [grade(task("unknown"), empty), ...off.slice(1)])).toEqual(blocked)
   expect(compare(off, off.map(row => row.id === "fix" ? grade(task("fix"), empty) : row))).toEqual(blocked)
   expect(compare(off, off.map(row => row.id === "rename" ? { ...row, split: "held" } : row))).toEqual(blocked)
 })
