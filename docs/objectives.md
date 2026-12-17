@@ -22,6 +22,44 @@ objective. This works before any prompt is sent. No container needs to stay up.
 **Review local receipt** opens a separate offline artifact. It cannot authorize
 a request or record a decision on a saved goal.
 
+## Caller continuity
+
+**Keep the Objective ID.** Only Work in a verified browser can reopen the
+saved plan by that ID. A turn link does not identify the plan or prove
+which criteria the response satisfied.
+
+| Authorized caller | What can be found, read or acted on | Evidence |
+| --- | --- | --- |
+| Web · Work | The creator can resume by known ID, read revision history and edit. For private text, the current verified owner can dispatch, reconcile, retrieve the exact reply and [verify and review it](#reconstruct-and-review). | [Selection](../src/browser-work-scope.ts#L192-L195), [owner and revision](../src/objective-route.ts#L29-L70), [fresh login](../test/helpers/objective-record.ts#L125-L130), [one response](../test/helpers/objective-dispatch.ts#L83-L108) |
+| Slack | **Objective unavailable.** In a mapped thread, inspect status, stop work or answer a pending form. Status does not verify a reply or locate an arbitrary turn. | [Commands](../src/slack-commands.ts#L620-L630), [saved status](../test/slack-commands.test.ts#L404), [stale form](../test/slack-commands.test.ts#L301) |
+| CLI | **Objective unavailable.** List turns in a conversation, inspect a named turn, read retained text, cancel or answer a question. | [Commands](../tools/cli/main.ts#L215-L222), [reply](../test/cli-conformance.test.ts#L67-L112), [cancel](../test/cli-conformance.test.ts#L152) |
+| MCP | **Objective unavailable.** With a scoped key, use the conversation and turn for status, wait, read or cancel. Questions use conversation scope. Replaying a work order returns a turn link. | [Tools](../src/mcp.ts#L147-L215), [scope and revocation](../test/mcp.test.ts#L167-L223), [link and replay](../test/mcp.test.ts#L225) |
+| Public API · tenant key | List turns and read retained replies with read scope. Cancellation and answers require control scope. **Access denied** to the browser Objective handler: a key cannot select the creator's session. | [Session gate](../src/browser-work-scope.ts#L117-L123), [route fallback](../src/index.ts#L298-L303), [capabilities](../src/api-key-scope.ts#L162-L203), [HTTP checks](../test/cli-conformance.test.ts#L67-L118) |
+
+**Access denied** describes an authority check, not a promised HTTP status.
+[Missing selection](../test/helpers/objective-record.ts#L109-L119) and
+[another creator or revoked membership](../test/helpers/objective-record.ts#L151-L166)
+do not reveal the plan. An unavailable command makes no such access attempt.
+
+**Internal only · [#695](https://github.com/chester-hill-solutions/cf-opencode/issues/695).**
+The [trusted host](../src/provider-channel/repository-admission.ts#L104-L121)
+resolves the original approval from owner, agent and Objective ID. The
+[restart and refusal tests](../test/repository-result.test.ts#L153-L224)
+cover the private coding receipt. None of these five callers exposes that
+recovery operation, including Work's text result.
+
+**Unproven · [#134](https://github.com/chester-hill-solutions/cf-opencode/issues/134).**
+The fixtures do not establish that another interface can resume the same
+revision, verify its result or answer a pending question exactly once across
+clients. Compare `objective` (browser boundary and delegated methods) with
+`conversationOrTurn` by caller. The projection lists source registrations,
+not successful calls.
+
+```sh
+bun bench/hybrid/workflows/check.ts --callers
+bun run test:workers test/auth-foundation.test.ts test/slack-commands.test.ts test/cli-conformance.test.ts test/mcp.test.ts test/repository-result.test.ts
+```
+
 ## Version 1
 
 Use `/api/objectives/<id>` with a lowercase UUIDv4 from `crypto.randomUUID()`.

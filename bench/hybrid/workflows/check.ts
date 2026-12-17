@@ -284,8 +284,27 @@ export function qualify(report: ReturnType<typeof inventory>) {
     ". First gap: " + first + ". Use --json for owners, evidence and blockers.")
 }
 
+// Registration is not authorization. Keep the browser boundary beside its
+// delegated HTTP routes; their URL alone says nothing about API key access.
+function callers({ registrations }: ReturnType<typeof inventory>) {
+  const operations = registrations.filter(row =>
+    ["resume", "observe", "questions", "approval", "cancel", "steer"].includes(row.workflow) || row.id === "slack:status")
+  return {
+    scope: "Source registrations only. See docs/objectives.md#caller-continuity for access and evidence.",
+    objective: registrations.filter(row => row.workflow === "goal"),
+    conversationOrTurn: {
+      web: operations.filter(row => row.id.startsWith("browser:")),
+      slack: operations.filter(row => row.id.startsWith("slack:")),
+      cli: operations.filter(row => row.id.startsWith("cli:")),
+      mcp: operations.filter(row => /^(mcp:|delivery:mcp:)/.test(row.id)),
+      publicAPI: operations.filter(row => /^(GET|POST):\/api\/conversations\b|^delivery:http:/.test(row.id)),
+    },
+  }
+}
+
 async function main(args: string[]) {
-  if (args.some(arg => !["--json", "--qualify", "--matrix"].includes(arg))) throw new Error("Use --json, --matrix or --qualify")
+  if (args.some(arg => !["--json", "--qualify", "--matrix", "--callers"].includes(arg))) throw new Error("Use --json, --matrix, --callers or --qualify")
+  if (args.includes("--callers") && args.includes("--matrix")) throw new Error("Choose --callers or --matrix")
   const report = inventory()
   if (args.includes("--matrix")) {
     const matrix = await evidenceMatrix(report)
@@ -294,7 +313,8 @@ async function main(args: string[]) {
     if (args.includes("--qualify")) throw new Error("Blocked #468: " + matrix.matched.reason)
     return
   }
-  console.log(args.includes("--json") ? JSON.stringify(report, null, 2) :
+  if (args.includes("--callers")) console.log(JSON.stringify(callers(report), null, 2))
+  else console.log(args.includes("--json") ? JSON.stringify(report, null, 2) :
     report.registrations.length + " source entries, " + report.workflows.length + " workflows, " + report.evidence.length +
     " check references. No tests executed. Current and standalone profiles blocked. Use --json for details.")
   if (args.includes("--qualify")) qualify(report)
