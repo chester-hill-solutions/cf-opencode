@@ -14,7 +14,7 @@ import { initialSlackHistory, type SlackRead } from "./slack-history"
 type Tool = Omit<ScopedTool, "options"> & { options: { codemode: false } }
 export interface SlackHistoryPlugin {
   id: string
-  setup(context: { tool: { transform(register: (tools: { add(tool: Tool): void }) => void): Promise<void> } }): Promise<void>
+  setup(context: { tool: { transform(register: (tools: { add(tool: Tool): void }) => void): Promise<unknown> } }): Promise<void>
 }
 export interface HistoryHost {
   env: Env
@@ -46,7 +46,7 @@ function activeTurn(state: ConversationState, session: string) {
   return turn
 }
 
-function active(state: ConversationState, session: string, key: string) {
+export function activeSlackDispatch(state: ConversationState, session: string, key: string) {
   const turn = activeTurn(state, session)
   const hold = state.budgetReservation
   if (!hold?.dispatched || !hold.reservationID || hold.reservationID !== turn.reservationID || turn.delivery !== "queue" ||
@@ -57,7 +57,7 @@ function active(state: ConversationState, session: string, key: string) {
 
 async function retrieve(host: HistoryHost, adapter: Adapter, slack: SlackRead, call: NativeToolCall) {
   const { storage, env } = host
-  const owner = (state: ConversationState) => active(state, call.sessionID, adapter.conversationKey())
+  const owner = (state: ConversationState) => activeSlackDispatch(state, call.sessionID, adapter.conversationKey())
   const dispatch = owner(await adapter.store.get())
   const same = (state?: ConversationState) => {
     if (!state || JSON.stringify(owner(state)) !== JSON.stringify(dispatch)) deny()

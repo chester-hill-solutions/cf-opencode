@@ -19,6 +19,7 @@
     "check:config": "bun scripts/check-config.mjs",
     "test": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && bun test tests scripts/native-storage-qualification/*.test.ts scripts/provider-egress-qualification/*.test.ts scripts/g1-qualification/*.test.ts && bun run --cwd runtime/opencode test",
     "test:workers": "vitest run",
+    "test:slack-embedded": "node bench/hybrid/harness/slack-verify.mjs",
     "coverage:core": "bun test --coverage-reporter=lcov --coverage-dir=.wrangler/coverage/core tests",
     "coverage:workers": "vitest run --coverage --coverage.provider=v8 --coverage.include='src/**/*.ts' --coverage.reporter=lcovonly --coverage.reportsDirectory=.wrangler/coverage/workers --maxWorkers=3",
     "coverage": "bun run coverage:core && bun run coverage:workers && node scripts/report-coverage.mjs",
@@ -45,7 +46,7 @@
     "check:tenancy-boundaries": "bun scripts/check-tenancy-boundaries.ts",
     "check:graders": "bun test bench/comparison/qualification.test.ts bench/comparison/publication.test.ts && bun scripts/check-graders.mjs",
     "check:quality": "bun run check:tenancy-boundaries && bun run check:lint-ratchet && bun run check:graders && bun run check:strict-types && bun run check:dry && bun run check:telemetry && bun run check:file-size",
-    "ci:local": "bun run check:config && bun run typecheck && bun scripts/provider-egress-qualification/preflight.ts && bun run build:ui && bun run check:quality && bun run check:client-bundle && bun run test && bun run test:workers",
+    "ci:local": "bun run check:config && bun run typecheck && bun scripts/provider-egress-qualification/preflight.ts && bun run build:ui && bun run check:quality && bun run check:client-bundle && bun run test && bun run test:workers && bun run test:slack-embedded",
     "qualification:g1": "tsc -p scripts/g1-qualification/tsconfig.json && bun test scripts/g1-qualification/*.test.ts && bun scripts/g1-qualification/preflight.ts --repo-only"
   },
   "dependencies": {
@@ -76,6 +77,7 @@
     "@cloudflare/workers-types": "^5.20261128.1",
     "@eslint/js": "9",
     "@fontsource-variable/dm-sans": "^5.3.0",
+    "@opentelemetry/api": "1.10.0",
     "@tailwindcss/cli": "^4.3.5",
     "@types/bun": "^1.4.5",
     "@types/node": "26.6.11",
@@ -84,6 +86,7 @@
     "@typescript-eslint/eslint-plugin": "8",
     "@typescript-eslint/parser": "8",
     "@vitest/coverage-v8": "4.1.12",
+    "esbuild": "0.28.2",
     "eslint": "9",
     "eslint-plugin-jsx-a11y": "6",
     "eslint-plugin-react": "7",
@@ -91,13 +94,13 @@
     "globals": "15",
     "jscpd": "5.4.3",
     "lucide-react": "^1.83.0",
+    "miniflare": "5.20261129.0-beta",
     "playwright": "^1.65.1",
     "recharts": "^3.11.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.0",
     "vitest": "^4.1.0",
-    "wrangler": "^4.169.0",
-    "@opentelemetry/api": "1.10.0"
+    "wrangler": "^4.169.0"
   },
   "overrides": {
     "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",

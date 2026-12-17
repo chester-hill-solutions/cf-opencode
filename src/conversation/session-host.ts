@@ -7,6 +7,8 @@ import { prepareWorkspaceRepositoryImport } from "./repository-import"
 
 /** Selected by the host at construction. HTTP callers cannot switch the owner of a session. */
 export interface EmbeddedSessionHost {
+  /** Server-pinned identity for alarm wakes without a forwarded request. */
+  conversationKey?: string
   harness: {
     use: UseSession
     submit(text: string, options: { session: string; operationId: string }): Promise<{ session: string; operationId: string }>
@@ -16,6 +18,10 @@ export interface EmbeddedSessionHost {
   nativeChecks?: EmbeddedNativeChecks
   /** In-process only. Never install this through the container agent-tool bridge. */
   installSlackHistory?: (plugin: import("./slack-retrieval").SlackHistoryPlugin) => void
+}
+
+export function sessionKey(ctx: DurableObjectState, embedded?: EmbeddedSessionHost) {
+  return ctx.id.name ?? embedded?.conversationKey
 }
 
 export const dispatchPromptID = (operationID: string) => `msg_${operationID}`

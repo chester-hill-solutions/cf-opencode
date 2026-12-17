@@ -12,6 +12,7 @@
     "@opencode/plugin": "2.4.2",
     "@opencode/schema": "2.4.2",
     "@opencode/server": "2.4.2",
+    "@opencode/sdk": "2.4.2",
     "@opencode/util": "2.4.2",
     "effect": "4.1.0"
   },
