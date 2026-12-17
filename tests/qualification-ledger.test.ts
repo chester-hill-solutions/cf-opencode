@@ -1,47 +1,61 @@
-import { expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { expect, setSystemTime, test } from "bun:test"
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage,
 } from "../scripts/standalone-conversation-storage"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
-import { exerciseAccounting, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { openStandaloneSessionAdmission, type StandaloneSessionAdmission } from "../scripts/standalone-session-admission"
+import { makeClient } from "../src/opencode"
+import { conversationKey } from "../src/tenancy"
+import { agentSettingsName, type SettingsHandle } from "../src/vault"
+import { usageLogResponse } from "../test/helpers/usage-log"
+import { input } from "./fixtures/fetch-session"
+import { assertNoAccountingWrite, exerciseAccounting, qualificationLedger } from "../test/helpers/qualification-ledger"
+
+async function sqliteAuthority(directory: string, stores: Set<StandaloneConversationStorage>,
+  name: string, dailyBudgetUSD: number) {
+  const open = () => openStandaloneConversationStorage(directory, name)
+  let store = await open()
+  stores.add(store)
+  await store.storage.put("settings", { dailyBudgetUSD })
+  const requests: string[] = []
+  return {
+    requests,
+    settings: {
+      async fetch(input: Request | string | URL, init?: RequestInit) {
+        requests.push(new URL(String(input)).pathname)
+        const response = await handleSettingsAccountingRequest(new Request(String(input), init), {
+          transaction: run => store.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+        }, {})
+        if (!response) throw new Error("Missing Settings handler")
+        return response
+      },
+    },
+    rows: () => store.transaction(tx => tx.list({ limit: 1000 })),
+    async restart() {
+      await store.close()
+      stores.delete(store)
+      store = await open()
+      stores.add(store)
+    },
+  }
+}
 
 test("qualifies shared Settings transitions over scoped SQLite through close/reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "accounting-"))
   const stores = new Set<StandaloneConversationStorage>()
   try {
     await provisionStandaloneConversationStorage(directory)
-    const receipt = await exerciseAccounting(async (name, conversationID) => {
-      const open = () => openStandaloneConversationStorage(directory, name)
-      let store = await open()
-      stores.add(store)
-      await store.storage.put("settings", { dailyBudgetUSD: 1 })
-      return {
-        conversationID,
-        settings: {
-          async fetch(input, init) {
-            const response = await handleSettingsAccountingRequest(new Request(String(input), init), {
-              transaction: run => store.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
-            }, {})
-            if (!response) throw new Error("Missing Settings handler")
-            return response
-          },
-        },
-        async withStorage(run) {
-          const conversation = await openStandaloneConversationStorage(directory, conversationID)
-          try { await run(conversation.storage) } finally { await conversation.close() }
-        },
-        rows: () => store.transaction(tx => tx.list({ limit: 1000 })),
-        async restart() {
-          await store.close()
-          stores.delete(store)
-          store = await open()
-          stores.add(store)
-        },
-      }
-    })
+    const receipt = await exerciseAccounting(async (name, conversationID) => ({
+      ...await sqliteAuthority(directory, stores, name, 1),
+      conversationID,
+      async withStorage(run) {
+        const conversation = await openStandaloneConversationStorage(directory, conversationID)
+        try { await run(conversation.storage) } finally { await conversation.close() }
+      },
+    }))
     expect(receipt).toMatchObject([
       { phase: "settled", costUSD: 0.01, heldUSD: 0 },
       { phase: "held", costUSD: null, heldUSD: 0.1 },
@@ -62,3 +76,166 @@ test("blocks missing authority, a success-only Settings substitute and unexpecte
   ])
   expect(() => qualificationLedger(rows, owner, "held")).toThrow("Extra Settings evidence")
 })
+
+const day = "2026-12-16"
+const nextDay = "2026-12-17"
+const started = Date.parse(day + "T23:59:00Z")
+const agent = { tenantID: "first", agentID: "default" }
+const sibling = { ...agent, tenantID: "second" }
+const pending = async () => false
+
+function terminalLog() {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const messages = [
+    { id: "user", type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "answer", type: "assistant", finish: "stop", cost: 0.01, time: { created: started + 1000 },
+      tokens: { input: 2, output: 1 }, content: [{ type: "text", text: "final" }] },
+  ]
+  const client = makeClient(async url => {
+    const path = new URL(url instanceof Request ? url.url : url).pathname
+    if (path.endsWith("/permission")) return Response.json({ data: [] })
+    if (path.endsWith("/context")) return Response.json({ data: messages })
+    if (!path.endsWith("/log")) throw new Error("Unexpected session read")
+    entered.resolve()
+    await release.promise
+    return usageLogResponse(url, "ses_fixture", messages)
+  })
+  return { client: () => client, entered: entered.promise, release: release.resolve }
+}
+
+function controller(root: string) {
+  const sessions = new Set<StandaloneSessionAdmission>()
+  const prompts: { conversationID: string; id: string }[] = []
+  const workspaceDirectory = join(root, "workspace")
+  async function open(conversationID: string, settings: SettingsHandle, log: ReturnType<typeof terminalLog>) {
+    const session = await openStandaloneSessionAdmission({
+      stateDirectory: root, conversationID, settings, workspaceDirectory,
+      recovery: { active: () => false, pumping: () => false, pendingUpgrade: pending,
+        workspacePending: pending, upgradePending: pending, providerRepairPending: pending },
+      delivery: { async count() {}, async event() {}, waitUntil(work) { void work.catch(() => {}) } },
+      async beforeDispatch() {},
+      openCode: {
+        async createSession({ directory }) {
+          expect(directory).toBe(workspaceDirectory)
+          return { id: "ses_fixture" }
+        },
+        async getSession(id) { return { id } },
+        async context() { return [] },
+        async prompt(_id, _text, options) {
+          prompts.push({ conversationID, id: options.id })
+          return { accepted: true }
+        },
+      },
+      observation: {
+        client: log.client,
+        verifyWorkspace: async () => await readFile(join(workspaceDirectory, "version"), "utf8") === "restored",
+      },
+    })
+    sessions.add(session)
+    return session
+  }
+  async function close() {
+    await Promise.all([...sessions].map(session => session.close()))
+    sessions.clear()
+  }
+  function held(conversationID: string) {
+    const prompt = prompts.find(item => item.conversationID === conversationID)
+    if (!prompt?.id.startsWith("msg_")) throw new Error("Missing dispatch")
+    return { conversationID, reservationID: prompt.id.slice(4), date: day }
+  }
+  return { open, close, workspaceDirectory, prompts, held }
+}
+
+type Authority = Awaited<ReturnType<typeof sqliteAuthority>>
+type Controller = ReturnType<typeof controller>
+
+async function contend(host: Controller, authority: Authority, log: ReturnType<typeof terminalLog>) {
+  const contenders = await Promise.all(["one", "two"].map(async thread => {
+    const conversationID = conversationKey(agent, thread)
+    const session = await host.open(conversationID, authority.settings, log)
+    await session.startup
+    return { thread, conversationID, session }
+  }))
+  const results = await Promise.all(contenders.map(async actor => ({ ...actor, response: await actor.session.message(input) })))
+  expect(results.map(result => result.response.status).sort()).toEqual([200, 429])
+  const winner = results.find(result => result.response.ok)
+  const loser = results.find(result => !result.response.ok)
+  if (!winner || !loser) throw new Error("Expected one admission")
+  expect(await loser.response.json()).toMatchObject({ budgetUSD: 0.1, reservedUSD: 0.1, spentUSD: 0 })
+  const { turn } = await winner.response.json() as { turn: { id: string } }
+  expect(turn.id).toMatch(/^turn_/)
+  const owner = host.held(winner.conversationID)
+  qualificationLedger(await authority.rows(), owner, "held")
+  return { winner, loser, owner, turn }
+}
+
+test("standalone final allocation survives UTC rollover and replacement of the mutable workspace", async () => {
+  const root = await mkdtemp(join(tmpdir(), "accounting-rollover-"))
+  const stores = new Set<StandaloneConversationStorage>()
+  const host = controller(root)
+  const old = terminalLog()
+  const current = terminalLog()
+  try {
+    setSystemTime(started)
+    await provisionStandaloneConversationStorage(root)
+    // Replace only the mutable subtree. SQLite stays in the trusted controller root.
+    const replacement = join(root, "snapshot")
+    await mkdir(replacement)
+    await writeFile(join(replacement, "version"), "restored")
+    await mkdir(host.workspaceDirectory)
+    await writeFile(join(host.workspaceDirectory, "version"), "current")
+    const authority = await sqliteAuthority(root, stores, agentSettingsName(agent), 0.1)
+    const { winner, loser, owner, turn } = await contend(host, authority, old)
+    const peerID = conversationKey(sibling, winner.thread)
+    const peer = await sqliteAuthority(root, stores, agentSettingsName(sibling), 0.1)
+    const independent = await host.open(peerID, peer.settings, old)
+    await independent.startup
+    expect((await independent.message(input)).status).toBe(200)
+    const peerRows = await peer.rows()
+    qualificationLedger(peerRows, host.held(peerID), "held")
+    const held = await authority.rows()
+    const late = winner.session.observe()
+    await old.entered
+    await host.close()
+    await rename(host.workspaceDirectory, join(root, "discarded"))
+    await rename(replacement, host.workspaceDirectory)
+    setSystemTime(Date.parse(nextDay + "T00:01:00Z"))
+    await Promise.all([authority.restart(), peer.restart()])
+    const reopened = await host.open(owner.conversationID, authority.settings, current)
+    await current.entered
+    assertNoAccountingWrite(held, await authority.rows())
+    expect(winner.session.isLive()).toBe(false)
+    expect(reopened.isLive()).toBe(true)
+    const retry = await host.open(loser.conversationID, authority.settings, current)
+    await retry.startup
+    const refused = await retry.message(input)
+    expect(refused.status).toBe(429)
+    expect(await refused.json()).toMatchObject({ spentUSD: 0, reservedUSD: 0.1 })
+    const wrongDate = await authority.settings.fetch("https://settings/usage/release", {
+      method: "POST", body: JSON.stringify({ ...owner, date: nextDay }),
+    })
+    expect(wrongDate.status).toBe(409)
+    authority.requests.length = 0
+    old.release()
+    await expect(late).rejects.toThrow("Standalone ledger is closing or closed")
+    expect(authority.requests).toEqual([])
+    assertNoAccountingWrite(held, await authority.rows())
+    current.release()
+    await reopened.startup
+    expect(await (await reopened.replay(input)).json()).toMatchObject({
+      replayed: true, turn: { id: turn.id, state: "completed", accounting: { state: "settled" } },
+    })
+    qualificationLedger(await authority.rows(), owner, "settled")
+    expect(authority.requests).toEqual(["/usage", "/usage/release"])
+    assertNoAccountingWrite(peerRows, await peer.rows())
+    expect(host.prompts).toHaveLength(2)
+  } finally {
+    setSystemTime()
+    old.release()
+    current.release()
+    await host.close()
+    for (const store of stores) await store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 15_000)
