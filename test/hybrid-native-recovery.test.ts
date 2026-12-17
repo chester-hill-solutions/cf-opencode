@@ -3,7 +3,7 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { registeredTools } from "../bench/hybrid/harness/scoped-tool-fixture"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../src/conversation/workspace-file-tools"
-import { exportWorkspaceObjects, restoreWorkspaceObjects } from "../bench/hybrid/storage/backup.mjs"
+import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObjects, type WorkspaceCheckpoint } from "../bench/hybrid/storage/backup.mjs"
 import { readReview } from "../src/conversation/workspace-review"
 import { matchesReviewHead } from "../src/conversation/workspace-review-selection"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
@@ -182,8 +182,9 @@ async function reviewAt({ source, binding }: Pick<Workspace, "source" | "binding
   return review.head
 }
 
-async function restoreWinner(fixture: Workspace, winner: string, excluded: string[]) {
-  const snapshot = await exportWorkspaceObjects(fixture.api, winner)
+async function restoreWinner(fixture: Workspace, checkpoint: WorkspaceCheckpoint, excluded: string[]) {
+  const winner = checkpoint.revisionID
+  const snapshot = await exportWorkspaceObjects(fixture.api, winner, fixture.conversationID)
   const prefix = `restore-test/${crypto.randomUUID()}/`
   const destination = workspaceObjects(prefix)
   await restoreWorkspaceObjects({
@@ -193,7 +194,7 @@ async function restoreWinner(fixture: Workspace, winner: string, excluded: strin
       const page = await env.CHECKPOINTS.list({ prefix })
       return { keys: page.objects.map(row => row.key.slice(prefix.length)), truncated: page.truncated }
     },
-  }, JSON.parse(JSON.stringify(snapshot)))
+  }, JSON.parse(JSON.stringify(snapshot)), checkpoint)
   expect(await readWorkspaceHead(destination)).toEqual({ revisionID: winner })
   for (const id of excluded) await expect(readWorkspaceRevision(destination, id)).rejects.toMatchObject({ status: 404 })
   const source = fixture.checkSource(destination)
@@ -239,6 +240,7 @@ it("retains the competing edit and recovers one native publication after lost ac
   })
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: candidateRevision })
   const published = await checkSelection(fixture, candidateRevision, loser)
+  const checkpoint = await readWorkspaceCheckpoint(api, fixture.conversationID)
   const later = crypto.randomUUID()
   expect(await applyWorkspaceEdits(api, candidateRevision, [{ path: "input.txt", data: "later" }], later)).toMatchObject({ status: "committed" })
   const before = fixture.writes()
@@ -268,7 +270,7 @@ it("retains the competing edit and recovers one native publication after lost ac
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: later })
   const head = await reviewAt(fixture, later)
   expect(matchesReviewHead(head, { base: fixture.binding.baseCommit, ...published })).toBe(false)
-  const restored = await restoreWinner(fixture, candidateRevision, [loser, later])
+  const restored = await restoreWinner(fixture, checkpoint, [loser, later])
   expect(restored.canonicalJSON).toBe(published.canonicalJSON)
   expect(restored.snapshotSHA256).toBe(published.snapshotSHA256)
   expect(fixture.writes()).toBe(before)
