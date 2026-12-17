@@ -1,10 +1,11 @@
-import { readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
 import { createWorkspaceToolsPlugin } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { nativeWriterTools } from "../../../src/conversation/native-check-tools.ts"
 
+const eventState = process.env.PORTABLE_EVENT_STATE
 const providerID = Provider.ID.make("portable-opencode-fixture")
 const modelID = Model.ID.make("bounded-workspace")
 const usage = {
@@ -35,7 +36,8 @@ const nativeProgram = `${workspaceProgram.trim().replace(/return JSON.stringify\
   const resultFile = JSON.parse(await tools.workspace_read_file({revisionID:native.publishedRevision,path:"native-result.txt"}));
   return JSON.stringify({base:head.revisionID,revisionID:edit.revisionID,text:verified.text,receipt,native,resultFile});
 `
-const program = process.env.PORTABLE_NATIVE_WRITER === "1" ? nativeProgram : workspaceProgram
+const program = eventState ? "return await tools.approved_read({})"
+  : process.env.PORTABLE_NATIVE_WRITER === "1" ? nativeProgram : workspaceProgram
 
 function textParts(text: string) {
   return [
@@ -45,15 +47,35 @@ function textParts(text: string) {
   ]
 }
 
-function isCodeMode(prompt: Array<{ role: string; content: Array<{ type: string; text?: string }> }>) {
+function isCodeMode(prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>) {
   return prompt.some(message => message.role === "user" && message.content.some(part =>
-    part.type === "text" && part.text?.includes("CodeMode")))
+    part.type === "text" && typeof part.text === "string" && part.text.includes("CodeMode")))
 }
 
 function priorResult(prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>) {
   const last = prompt.at(-1)
   if (last?.role !== "tool") return undefined
   return last.content.find(part => part.type === "tool-result" && part.toolName === "execute")
+}
+
+async function heldAnswer(state: string, signal?: AbortSignal) {
+  const deadline = Date.now() + 30_000
+  while (!existsSync(state + "/release")) {
+    signal?.throwIfAborted()
+    if (Date.now() >= deadline) throw new Error("fixture release timed out")
+    await Bun.sleep(20)
+  }
+  return textParts("fixture completed")
+}
+
+function recordInvocation(continuation: boolean) {
+  if (eventState) appendFileSync(eventState + "/calls", continuation ? "continuation\n" : "accepted\n")
+}
+
+function answer(result: Record<string, unknown>) {
+  const output = result.output as { type?: string; value?: unknown } | undefined
+  if (output?.type !== "text" || typeof output.value !== "string") throw new Error("portable fixture expected CodeMode text result")
+  return textParts(output.value)
 }
 
 const model = {
@@ -70,18 +92,18 @@ const model = {
     abortSignal?.throwIfAborted()
     let parts: Array<Record<string, unknown>>
     const result = priorResult(prompt)
-    if (result) {
-      const output = result.output as { type?: string; value?: unknown } | undefined
-      if (output?.type !== "text" || typeof output.value !== "string") throw new Error("portable fixture expected CodeMode text result")
-      parts = textParts(output.value)
-    } else {
-      if (!isCodeMode(prompt)) throw new Error("portable fixture accepts only the bounded CodeMode prompt")
+    recordInvocation(Boolean(result))
+    const codeMode = isCodeMode(prompt)
+    if (result) parts = answer(result)
+    else if (eventState && !codeMode) parts = await heldAnswer(eventState, abortSignal)
+    else {
+      if (!codeMode) throw new Error("portable fixture accepts only the bounded CodeMode prompt")
       if (!tools?.some(tool => tool.type === "function" && tool.name === "execute")) {
         throw new Error("OpenCode did not advertise its CodeMode execute tool")
       }
       parts = [{ type: "tool-call", toolCallId: "portable-codemode-call", toolName: "execute", input: JSON.stringify({ code: program }) }]
     }
-    const finished = Boolean(result)
+    const finished = Boolean(result) || !codeMode
     const stream = new ReadableStream({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] })
       for (const part of parts) controller.enqueue(part)
@@ -114,9 +136,11 @@ if (JSON.stringify(actualEnvKeys) !== JSON.stringify([...expectedEnvKeys].sort()
   throw new Error(`OpenCode child process received an unexpected environment key: ${actualEnvKeys.filter(key => !expectedEnvKeys.includes(key)).join(",")}`)
 }
 writeFileSync(environmentReport, JSON.stringify({ actualEnvKeys, clean: true }), { mode: 0o600 })
-const workspaceOrigin = process.env.PORTABLE_WORKSPACE_ORIGIN
-const workspacePeer = process.env.PORTABLE_WORKSPACE_PEER
-if (!workspaceOrigin?.startsWith("http://127.0.0.1:") || !workspacePeer) throw new Error("trusted loopback workspace peer is required")
+function workspacePeerPort(origin?: string, peer?: string) {
+  if (!origin?.startsWith("http://127.0.0.1:") || !peer) throw new Error("trusted loopback workspace peer is required")
+  return { fetch: (request: Request) => forwardPrivateWorkspaceRequest(request, origin, peer) }
+}
+
 const ledgerStateDirectory = process.env.PORTABLE_LEDGER_STATE
 const admissionPath = process.env.PORTABLE_ADMISSION
 const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
@@ -127,7 +151,24 @@ const provider = fixtureProvider()
 
 export default Plugin.define({ id: "portable-opencode-workspace-fixture", async setup(ctx) {
   await provider.setup(ctx)
-  const workspace = { fetch: (request: Request) => forwardPrivateWorkspaceRequest(request, workspaceOrigin, workspacePeer) }
+  if (eventState) {
+    await ctx.tool.transform(tools => tools.add({
+      name: "approved_read", description: "Read a fixed synthetic value", options: { codemode: true },
+      input: { type: "object", properties: {}, additionalProperties: false },
+      async execute(_input, context) {
+        await ctx.permission.assert({ action: "fixture.approve", resources: ["synthetic"], save: [],
+          sessionID: context.sessionID, agent: context.agent,
+          source: { type: "tool", messageID: context.messageID, id: context.id } })
+        appendFileSync(eventState + "/calls", "approved\n")
+        return { content: "approved value" }
+      },
+    }))
+    return
+  }
+  const workspace = workspacePeerPort(process.env.PORTABLE_WORKSPACE_ORIGIN, process.env.PORTABLE_WORKSPACE_PEER)
+  const scoped = { tool: { async transform(register: Parameters<typeof ctx.tool.transform>[0]) {
+    await ctx.tool.transform(register)
+  } } }
   const store = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
@@ -156,7 +197,7 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
         return ticket.operationID
       },
     })
-    await workspacePlugin.setup(ctx)
+    await workspacePlugin.setup(scoped)
     if (nativeWriterEnabled) {
       if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted native writer peer required")
       const nativePlugin = nativeWriterTools(() => ({
@@ -177,7 +218,7 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
           return response.json()
         },
       }))
-      await nativePlugin.setup(ctx)
+      await nativePlugin.setup(scoped)
     }
   } catch (error) {
     await store.close()

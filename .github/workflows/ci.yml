@@ -52,6 +52,8 @@ jobs:
         run: |
           bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts
           python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
+      - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
+        run: bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts
       - name: Run the local CI gate
         env:
           QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
