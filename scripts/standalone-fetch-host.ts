@@ -58,9 +58,6 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
   }
   const owner = await openStandaloneSessionAdmission({
     ...binding, conversationID, settings, nativeWriter: undefined, delivery: { event, async count() {}, waitUntil },
-  }).then(async session => {
-    await session.startup
-    return session
   }).catch(async error => {
     stop()
     await handle.close()
@@ -73,19 +70,24 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     return run()
   }
   return {
+    // Give the supervisor a retirement handle before waiting for remote work.
+    startup: owner.startup,
     message: owner.message,
     replay: owner.replay,
     status: (id: string) => read(() => handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id))),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),
     event,
-    async close() {
+    async close(failedStartup = false) {
       closed = true
       stop()
-      await tail
-      stream.dropAll()
-      await owner.close()
-      await Promise.allSettled(pending)
-      await handle.close()
+      try {
+        await owner.close()
+        await tail
+        stream.dropAll()
+        if (!failedStartup) await Promise.allSettled(pending)
+      } finally {
+        await handle.close()
+      }
     },
   }
 }

@@ -9,9 +9,9 @@ import { prepareObservation } from "../scripts/standalone-session-recovery"
 import { verifySessionOwner } from "../src/conversation/session-owner"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
-import { newTurn } from "../src/turns"
-import { agentSettingsName } from "../src/vault"
-import { localName, origin } from "./fixtures/fetch-session"
+import { newTurn, turnDigest } from "../src/turns"
+import { agentSettingsName, type SettingsHandle } from "../src/vault"
+import { input, localName, origin } from "./fixtures/fetch-session"
 
 const sessionID = "ses_shared"
 const pending = async () => false
@@ -45,7 +45,7 @@ async function seed(directory: string, tenantID: string) {
 
 type Seed = Awaited<ReturnType<typeof seed>>
 
-function binding(directory: string, { agent }: Seed, context: (id: string) => Promise<unknown[]>) {
+function binding(directory: string, { agent }: Pick<Seed, "agent">, context: (id: string) => Promise<unknown[]>) {
   return {
     agent, localName, developerToken: "fixture-" + agent.tenantID,
     session: {
@@ -59,7 +59,7 @@ function binding(directory: string, { agent }: Seed, context: (id: string) => Pr
   }
 }
 
-async function inspect(directory: string, seed: Seed) {
+async function inspect(directory: string, seed: Pick<Seed, "turnID" | "key">) {
   const ledger = await openStandaloneConversationStorage(directory, seed.key)
   try {
     return await ledger.transaction(async tx => {
@@ -208,3 +208,112 @@ test("startup validates all bindings first and retires partial opens before reje
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+async function queueTurn(directory: string) {
+  const agent = { tenantID: "stalled", agentID: "default" }
+  const key = conversationKey(agent, localName)
+  const ledger = await openStandaloneConversationStorage(directory, key)
+  try {
+    await verifySessionOwner(ledger, true)
+    const queueID = "queued"
+    const digest = await turnDigest({ text: input.text, delivery: "queue" })
+    const turn = newTurn({ delivery: "queue", digest, state: "queued", queueID })
+    await ledger.transaction(async tx => {
+      const store = new ConversationStore(tx)
+      await store.beginTurn(turn, { key: input.idempotencyKey })
+      await store.enqueue({
+        id: queueID, turnID: turn.id, ...input, source: "http",
+        attempts: 0, enqueuedAt: turn.acceptedAt, nextAttemptAt: turn.acceptedAt,
+      })
+      await standaloneSessionJobs(tx).schedule("admission:retry", turn.acceptedAt, { queueID })
+    })
+    return { agent, key, turnID: turn.id }
+  } finally {
+    await ledger.close()
+  }
+}
+
+test("failed startup retires a stalled prompt before its reply and never dispatches twice", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-retire-"))
+  const accepted = Promise.withResolvers<void>()
+  const reply = Promise.withResolvers<void>()
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "ready")
+    const b = await queueTurn(directory)
+    const c = await seed(directory, "broken")
+    const prompts: string[] = []
+    const settings = new Map<string, SettingsHandle>([a, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    settings.set(agentSettingsName(b.agent), {
+      async fetch(url, init) {
+        if (url !== "https://settings/usage/reserve" || typeof init?.body !== "string") return unexpected()
+        const { reservationID } = JSON.parse(init.body)
+        return Response.json({ ok: true, reservationID, date: "2026-12-17" })
+      },
+    })
+    // C gets a slot only after A completes, which in turn waits for B's external acceptance.
+    const first = binding(directory, a, async () => { await accepted.promise; return [a.receipt] })
+    const base = binding(directory, b, async () => [])
+    const second = {
+      ...base,
+      session: {
+        ...base.session, async beforeDispatch() {},
+        openCode: {
+          ...base.session.openCode,
+          async createSession() { return { id: sessionID } },
+          async prompt(_id: string, _text: string, options: { id: string }) {
+            prompts.push(options.id)
+            accepted.resolve()
+            await reply.promise
+            return { accepted: true }
+          },
+        },
+      },
+    }
+    const third = binding(directory, c, async () => [c.receipt])
+    const options = { origin, settings, bindings: [first, second, third] }
+    const ledger = await openStandaloneConversationStorage(directory, c.key)
+    try {
+      await ledger.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
+      // Watchdog only: the failed sibling must reject before the prompt returns.
+      let expired = false
+      const watchdog = setTimeout(() => { expired = true; reply.resolve() }, 5_000)
+      try {
+        await expect(openStandaloneFetch(options)).rejects.toThrow("Invalid standalone session job")
+        expect(expired).toBe(false)
+      } finally {
+        clearTimeout(watchdog)
+      }
+      await ledger.storage.put("sessionJob:turn:observe", c.wake)
+    } finally {
+      await ledger.close()
+    }
+    expect((await inspect(directory, a)).state).toBe("running")
+    const before = await inspect(directory, b)
+    expect(before).toMatchObject({ state: "dispatched", wake: { kind: "turn:observe" } })
+    if (!before.wake) throw new Error("Missing prompt observation")
+    expect(prompts).toEqual(["msg_" + before.wake.payload.reservationID])
+    const observation = await openStandaloneConversationStorage(directory, b.key)
+    try {
+      const { payload } = before.wake
+      await observation.transaction(tx => standaloneSessionJobs(tx).observe(0, payload))
+    } finally {
+      await observation.close()
+    }
+    const reopened = await openStandaloneFetch(options)
+    try {
+      const replacement = await inspect(directory, b)
+      expect(replacement).toMatchObject({ state: "dispatched", wake: { payload: { reason: "dispatch-outcome-unknown" } } })
+      expect(replacement.wake?.token).not.toBe(before.wake.token)
+      reply.resolve()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(await inspect(directory, b)).toEqual(replacement)
+      expect(prompts).toHaveLength(1)
+    } finally {
+      await reopened.close()
+    }
+  } finally {
+    reply.resolve()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 10_000)
