@@ -18,6 +18,7 @@ export interface HoldUsageAmounts {
 export type ReserveHoldOutcome =
   | { kind: "granted"; date: string; priceVersion?: string }
   | { kind: "denied" }
+  | { kind: "invalid_pricing" }
   | { kind: "retry" }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -55,6 +56,13 @@ async function postSettings(settings: SettingsHoldFetch, path: string, body: obj
   }
 }
 
+async function reserveFailureOutcome(response: Response): Promise<ReserveHoldOutcome> {
+  if (response.status === 429) return { kind: "denied" }
+  if (response.status !== 400) return { kind: "retry" }
+  const failure = await responseJSON(response)
+  return record(failure) && failure.code === "invalid_pricing" ? { kind: "invalid_pricing" } : { kind: "retry" }
+}
+
 export async function reserveSettingsHold(
   settings: SettingsHoldFetch,
   input: HoldIdentity & { costUSD: number; pricing?: HoldPricing },
@@ -66,8 +74,7 @@ export async function reserveSettingsHold(
     ...(input.pricing ? { pricing: input.pricing } : {}),
   })
   if (!response) return { kind: "retry" }
-  if (response.status === 429) return { kind: "denied" }
-  if (!response.ok) return { kind: "retry" }
+  if (!response.ok) return reserveFailureOutcome(response)
   const body = await responseJSON(response)
   if (!record(body) || body.ok !== true || body.reservationID !== input.reservationID || !validDate(body.date)) {
     return { kind: "retry" }

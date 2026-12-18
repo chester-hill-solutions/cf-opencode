@@ -168,7 +168,7 @@ export class GitHubReviewAccounting {
   }
 
   async reserve(reservationID: string, costUSD: number, pricing?: HoldPricing): Promise<
-    { kind: "granted"; date: string } | { kind: "denied" } | { kind: "retry" }
+    { kind: "granted"; date: string } | { kind: "denied" } | { kind: "invalid_pricing" } | { kind: "retry" }
   > {
     const result = await reserveSettingsHold(this.settings, {
       conversationID: this.ledgerConversationID,

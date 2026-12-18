@@ -357,6 +357,60 @@ describe("GitHub review automation Worker flow", () => {
     expect(accounting.source).toBeUndefined()
   }, 20_000)
 
+  it("normalizes a pre-upgrade review reservation with no existing hold instead of wedging", async () => {
+    const key = defaultConversationKey(`github-review:legacy-no-hold:${crypto.randomUUID()}`)
+    const upstream = mockUpstream(headSHA)
+    const connection = await configureRule(key)
+    await deferReviewWake(key)
+    expect((await deliver(key, connection, deliveryID())).status).toBe(202)
+    const legacyCost = (140_000 * 0.02 + 4_096 * 0.04) / 1_000_000
+    type LegacyJournal = {
+      pending: Array<{
+        runID: string
+        phase: string
+        reservation?: {
+          config: { model: string; inputUSDPerMillion: number; outputUSDPerMillion: number }
+          costUSD: number
+          pricing?: unknown
+          date?: string
+          dispatchedDate?: string
+        }
+      }>
+    }
+    const legacy = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, runtime) => {
+      const journal = await runtime.storage.get<LegacyJournal>("githubReviewJournal")
+      const run = journal?.pending[0]
+      if (!journal || !run) throw new Error("Missing queued review")
+      run.phase = "reserving"
+      run.reservation = {
+        config: { model: "fixture-model", inputUSDPerMillion: 0.02, outputUSDPerMillion: 0.04 },
+        costUSD: legacyCost,
+      }
+      await runtime.storage.put("githubReviewJournal", journal)
+      return { runID: run.runID }
+    })
+    await driveReviewJob(key)
+    const read = await (await api(key, "automation/github/review")).json() as {
+      pending: unknown[]; recent: Array<{ runID: string; status: string; reservation?: { id: string } }>
+    }
+    expect(read.pending).toEqual([])
+    expect(read.recent[0]).toMatchObject({ runID: legacy.runID, status: "completed", reservation: { id: legacy.runID } })
+    expect(upstream.providerCalls).toHaveLength(1)
+    const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
+      (instance as unknown as { ctx: { id: string } }).ctx.id.toString() + ":github-review")
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
+      source: await runtime.storage.get<{ reservedUSD?: number; priceVersion?: string }>(
+        `usage-source:${JSON.stringify([ledgerID, "github-review", legacy.runID])}`),
+      retirement: await runtime.storage.get<{ released?: boolean }>(
+        `reservation-retired:${JSON.stringify([ledgerID, legacy.runID])}`),
+    }))
+    expect(accounting.source).toMatchObject({
+      reservedUSD: 0.003,
+      priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+    })
+    expect(accounting.retirement).toMatchObject({ released: true })
+  }, 20_000)
+
   it.each([
     ["paused", "skipped", "rule_or_scope_changed"],
     ["revoked", "blocked", "source_unavailable"],

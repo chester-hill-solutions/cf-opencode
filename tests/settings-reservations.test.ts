@@ -493,6 +493,10 @@ test("exposure includes legacy reserve rows and reports null without evidence ve
     })
     await txStorage.transaction(tx => tx.put(`usage:${today}:reserve:bad-legacy`, { costUSD: "0.1" }))
     expect((await fetch("/usage/exposure", "GET"))?.status).toBe(503)
+    await txStorage.transaction(tx => tx.put(`usage:${today}:reserve:bad-legacy`, "not-an-object"))
+    expect((await fetch("/usage/exposure", "GET"))?.status).toBe(503)
+    await txStorage.transaction(tx => tx.put(`usage:${today}:reserve:bad-legacy`, null))
+    expect((await fetch("/usage/exposure", "GET"))?.status).toBe(503)
   } finally {
     await storage.close()
     await rm(directory, { recursive: true, force: true })

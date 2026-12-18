@@ -15,10 +15,19 @@ function usageExposureNote(usage: Usage): string {
   const defaultLabel = "Daily admission gate: gates new turns and authorized calls. It is not a provider spending cap; running or unpriced usage can exceed it."
   const exposure = usage.exposure
   if (!exposure) return defaultLabel + " Overshoot is not measured for usage without exposure metadata."
-  const status = exposure.exposureStatus === "live" ? "" : " Exposure status unavailable; showing daily totals only."
-  const overshoot = exposure.overshootUSD === null
-    ? " No settled source recorded a hold, so overshoot is not measured." : ""
+  const live = exposure.exposureStatus === "live"
+  const status = live ? "" : " Exposure status unavailable; showing daily totals only."
+  const overshoot = live
+    ? (exposure.overshootUSD === null ? " No settled source recorded a hold, so overshoot is not measured." : "")
+    : " Overshoot is unavailable while exposure status is unavailable."
   return exposure.guarantee.label + ` Price catalog ${exposure.catalogVersion}.` + status + overshoot
+}
+
+function reservedDisplay(usage: Usage): { label: string; amountUSD: number } {
+  if (usage.exposure?.exposureStatus === "live") {
+    return { label: "Reserved (worst-case holds)", amountUSD: usage.exposure.worstCaseReservedUSD }
+  }
+  return { label: "Reserved (daily hold total)", amountUSD: usage.reservedUSD }
 }
 
 function UsageGrid({ usage }: { usage: Usage }) {
@@ -29,8 +38,8 @@ function UsageGrid({ usage }: { usage: Usage }) {
         <dd>{money(usage.costUSD)}</dd>
       </div>
       <div>
-        <dt>Reserved (worst-case holds)</dt>
-        <dd>{money(usage.exposure?.worstCaseReservedUSD ?? usage.reservedUSD)}</dd>
+        <dt>{reservedDisplay(usage).label}</dt>
+        <dd>{money(reservedDisplay(usage).amountUSD)}</dd>
       </div>
       <div>
         <dt>Admitted total</dt>

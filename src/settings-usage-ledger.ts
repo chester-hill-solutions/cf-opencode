@@ -6,6 +6,7 @@ import {
   SETTINGS_USAGE_RETENTION_DAYS,
   isStoredUsageDate,
   legacyUsageReservationOwner,
+  validUsageLedgerEntry,
 } from "./settings-reservations"
 import { operatorCoverageKey, operatorOverlapWarningKey } from "./operator-reconciliation"
 import type { SettingsReservationStorage, SettingsReservationTransaction, ReservationRetirement } from "./settings-reservations"
@@ -654,8 +655,8 @@ interface HoldSummary {
 function addLegacyReserveRows(summary: HoldSummary, usage: Map<string, UsageRow>): boolean {
   for (const [key, row] of usage) {
     if (legacyUsageReservationOwner(key) === undefined) continue
-    const costUSD = row?.costUSD === undefined ? 0 : row.costUSD
-    if (!validExposureAmount(costUSD)) return false
+    if (!validUsageLedgerEntry(row) || !validExposureAmount(row.costUSD)) return false
+    const costUSD = row.costUSD
     summary.total++
     summary.legacy++
     summary.reservedUSD += costUSD

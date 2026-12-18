@@ -41,7 +41,7 @@ export type ReleaseUsageHoldResult =
   | { kind: "owner_conflict" }
   | { kind: "unavailable" }
 
-type UsageEntry = {
+export type UsageEntry = {
   costUSD?: number
   reserved?: boolean
   input?: number
@@ -75,7 +75,7 @@ function validOptionalAmount(value: unknown): boolean {
   return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0)
 }
 
-function validLedgerEntry(value: unknown): value is UsageEntry {
+export function validUsageLedgerEntry(value: unknown): value is UsageEntry {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const entry = value as UsageEntry
   return [entry.costUSD, entry.input, entry.output].every(validOptionalAmount) &&
@@ -269,7 +269,7 @@ type UsageRowInput = {
 type UsageRowFailure = { kind: "unavailable" | "legacy_owner" | "legacy_usage" }
 
 function collectUsageRow(input: UsageRowInput): UsageRowFailure | undefined {
-  if (!validLedgerEntry(input.entry)) return { kind: "unavailable" }
+  if (!validUsageLedgerEntry(input.entry)) return { kind: "unavailable" }
   const legacy = collectLegacyUsage(input)
   if (legacy === true) return undefined
   if (legacy) return legacy
