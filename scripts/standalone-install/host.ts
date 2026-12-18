@@ -10,6 +10,7 @@ import { handleSettingsAccountingRequest } from "../../src/settings-usage-ledger
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { openStandaloneConversationStorage } from "../standalone-conversation-storage"
 import { openStandaloneFetch, principalLimit } from "../standalone-fetch"
+import { sseHeartbeatIntervalMs } from "../standalone-fetch-host"
 import {
   fixtureAgent, fixtureEnvironment, fixtureLocalName, readFixtureProfile, type FixtureProfile,
 } from "./fixture"
@@ -70,6 +71,9 @@ export async function checkHost(state: string) {
   }
 }
 
+/** Four heartbeat intervals leave room for scheduling jitter without closing an idle stream. */
+export const listenerIdleTimeoutSeconds = Math.ceil(sseHeartbeatIntervalMs / 1000) * 4
+
 /** Exact authority only. Rejects foreign Host headers before the private Fetch adapter sees the request. */
 export function listen(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>>, "fetch">, address = authority) {
   const separator = address.lastIndexOf(":")
@@ -77,7 +81,7 @@ export function listen(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>
   const port = Number(address.slice(separator + 1))
   if (!hostname || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid listener address")
   return Bun.serve({
-    hostname, port, development: false, maxRequestBodySize: 4096,
+    hostname, port, development: false, maxRequestBodySize: 4096, idleTimeout: listenerIdleTimeoutSeconds,
     fetch(request) {
       if (request.headers.get("host") !== address) return new Response(null, { status: 403 })
       return host.fetch(request)

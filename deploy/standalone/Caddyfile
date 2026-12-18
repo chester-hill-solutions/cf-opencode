@@ -6,6 +6,9 @@
 	log {
 		output discard
 	}
+	servers {
+		protocols h1 h2
+	}
 }
 
 https://localhost:8443 {
