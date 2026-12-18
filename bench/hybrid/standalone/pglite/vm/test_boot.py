@@ -525,6 +525,61 @@ class Oracle(unittest.TestCase):
             self.assertEqual(row["status"], "FAIL")
             self.assertIn("Unexpected serial event ACK", row["error"])
 
+    def test_arm64_boot_uses_virt_pci_disk_and_arm_console(self):
+        token = "e" * 32
+        with tempfile.TemporaryDirectory() as name, patch("boot.sp.Popen") as launch:
+            root = Path(name)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-6.12.117+deb13-cloud-arm64").touch()
+            child = launch.return_value.__enter__.return_value
+            child.wait.return_value = -9
+            with patch("boot.observe", return_value=f"ACK sqlite-full {token}"):
+                self.assertEqual(boot.boot(root, root, "sqlite-full", "write", token), token)
+            args = [str(value) for value in launch.call_args.args[0]]
+            self.assertEqual(boot.guest_arch(root), "arm64")
+            self.assertEqual(args[0], str(root / "usr/bin/qemu-system-aarch64"))
+            self.assertEqual(args[args.index("-machine") + 1], "virt")
+            self.assertNotIn("-bios", args)
+            append = args[args.index("-append") + 1]
+            self.assertIn("console=ttyAMA0", append)
+            self.assertIn(f"oracle=sqlite-full,write,{token}", append)
+            self.assertIn("if=none,id=port456disk,format=raw,file=disk.raw,cache=writeback", args)
+            self.assertIn("virtio-blk-pci,drive=port456disk", args)
+            self.assertNotIn("if=virtio,format=raw,file=disk.raw,cache=writeback", args)
+
+    def test_x86_boot_keeps_seabios_and_serial_console(self):
+        token = "1" * 32
+        with tempfile.TemporaryDirectory() as name, patch("boot.sp.Popen") as launch:
+            root = Path(name)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-6.12.117+deb13-cloud-amd64").touch()
+            child = launch.return_value.__enter__.return_value
+            child.wait.return_value = -9
+            with patch("boot.observe", return_value=f"ACK sqlite-full {token}"):
+                self.assertEqual(boot.boot(root, root, "sqlite-full", "write", token), token)
+            args = [str(value) for value in launch.call_args.args[0]]
+            self.assertEqual(boot.guest_arch(root), "x86_64")
+            self.assertEqual(args[0], str(root / "usr/bin/qemu-system-x86_64"))
+            self.assertEqual(args[args.index("-machine") + 1], "pc")
+            self.assertEqual(args[args.index("-bios") + 1], str(root / "usr/share/seabios/bios-256k.bin"))
+            append = args[args.index("-append") + 1]
+            self.assertIn("console=ttyS0", append)
+            self.assertIn(f"oracle=sqlite-full,write,{token}", append)
+            self.assertIn("if=virtio,format=raw,file=disk.raw,cache=writeback", args)
+
+    def test_environment_uses_staged_architecture_library_path(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "usr/lib/aarch64-linux-gnu").mkdir(parents=True)
+            self.assertEqual(boot.guest_arch(root), "arm64")
+            self.assertEqual(boot.environment(root)["LD_LIBRARY_PATH"],
+                             str(root / "usr/lib/aarch64-linux-gnu"))
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "usr/lib/x86_64-linux-gnu").mkdir(parents=True)
+            self.assertEqual(boot.guest_arch(root), "x86_64")
+            self.assertEqual(boot.environment(root)["LD_LIBRARY_PATH"],
+                             str(root / "usr/lib/x86_64-linux-gnu"))
     def test_fault_profile_is_opt_in(self):
         self.assertEqual(boot.ENGINES, ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir"))
         self.assertEqual(boot.FAULTS, ("ledger-faults",))

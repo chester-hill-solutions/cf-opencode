@@ -6,13 +6,25 @@ set -C
 src=$(dirname "$(realpath "$0")")
 sys=${1:?supply the extracted Debian package root}
 bun=$(realpath "$(command -v bun)")
+case "$(uname -m)" in
+  x86_64) multiarch=x86_64-linux-gnu; kernel_arch=amd64 ;;
+  aarch64|arm64) multiarch=aarch64-linux-gnu; kernel_arch=arm64 ;;
+  *) echo "Unsupported host architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+kernels=("$sys"/boot/vmlinuz-*)
+[[ ${#kernels[@]} -eq 1 && -f "${kernels[0]}" ]] || { echo "Expected one staged kernel" >&2; exit 1; }
+[[ "$(basename "${kernels[0]}")" == *"$kernel_arch"* ]] || {
+  echo "Staged kernel does not match host architecture" >&2; exit 1; }
 mkdir -p root/{bin,dev,sys,proc,data,tmp,run,etc,work/node_modules/@electric-sql}
 cp "$sys/usr/bin/busybox" root/bin/
 ln -s busybox root/bin/sh
 cp "$bun" root/bin/bun
 # Only trusted Bun binaries. Preserve the dynamic loader and absolute library paths.
 mapfile -t libs < <(ldd "$bun" | awk '$1 ~ /^\// { print $1 } $3 ~ /^\// { print $3 }')
-libs+=(/lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libstdc++.so.6)
+for lib in "/lib/$multiarch/libgcc_s.so.1" "/lib/$multiarch/libstdc++.so.6"; do
+  [[ -e "$lib" ]] || { echo "Missing host library: $lib" >&2; exit 1; }
+  libs+=("$lib")
+done
 cp -L --parents "${libs[@]}" root/
 xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/block/virtio_blk.ko.xz >root/virtio_blk.ko
 if [[ "${2:-}" != transfer ]]; then
@@ -36,15 +48,15 @@ if [[ "${2:-}" == ledger-faults ]]; then
 fi
 if [[ "${2:-}" == ledger-eio ]]; then
   dest=root/bench/hybrid/standalone/pglite
-  mkdir -p "$dest"/vm root/scripts root/usr/sbin root/usr/lib/x86_64-linux-gnu
+  mkdir -p "$dest"/vm root/scripts root/usr/sbin "root/usr/lib/$multiarch"
   cp "$src/eio.ts" "$dest/vm/"
   cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
   xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-mod.ko.xz >root/dm-mod.ko
   xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-flakey.ko.xz >root/dm-flakey.ko
   # Pinned Debian dmsetup (extracted by stage-ubuntu.sh) plus its ldd dependencies.
   cp "$sys/usr/sbin/dmsetup" root/usr/sbin/dmsetup
-  cp -L "$sys/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1" root/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1
-  ldd_output=$(LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu" ldd "$sys/usr/sbin/dmsetup")
+  cp -L "$sys/usr/lib/$multiarch/libdevmapper.so.1.02.1" "root/usr/lib/$multiarch/libdevmapper.so.1.02.1"
+  ldd_output=$(LD_LIBRARY_PATH="$sys/usr/lib/$multiarch" ldd "$sys/usr/sbin/dmsetup")
   if grep -Fq 'not found' <<<"$ldd_output"; then
     echo "Unresolved dmsetup dependency:" >&2
     grep -F 'not found' <<<"$ldd_output" >&2 || true

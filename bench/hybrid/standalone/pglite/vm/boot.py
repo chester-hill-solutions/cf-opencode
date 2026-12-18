@@ -47,8 +47,22 @@ class UnexpectedEvent(RuntimeError):
     pass
 
 
+def guest_arch(sysroot):
+    kernels = sorted((sysroot / "boot").glob("vmlinuz-*"))
+    if len(kernels) == 1:
+        name = kernels[0].name.lower()
+        if "arm64" in name or "aarch64" in name:
+            return "arm64"
+        if "amd64" in name or "x86_64" in name:
+            return "x86_64"
+    if (sysroot / "usr/lib/aarch64-linux-gnu").is_dir() and not (sysroot / "usr/lib/x86_64-linux-gnu").is_dir():
+        return "arm64"
+    return "x86_64"
+
+
 def environment(sysroot):
-    return dict(PATH=os.environ["PATH"], LD_LIBRARY_PATH=str(sysroot / "usr/lib/x86_64-linux-gnu"),
+    libdir = "aarch64-linux-gnu" if guest_arch(sysroot) == "arm64" else "x86_64-linux-gnu"
+    return dict(PATH=os.environ["PATH"], LD_LIBRARY_PATH=str(sysroot / "usr/lib" / libdir),
                 MKE2FS_CONFIG=str(sysroot / "etc/mke2fs.conf"))
 
 
@@ -116,13 +130,25 @@ def observe_event(stream, engine, token, timeout):
 
 def boot(sysroot, run, engine, phase, token, previous=None):
     kernel, = (sysroot / "boot").glob("vmlinuz-*")
-    args = [sysroot / "usr/bin/qemu-system-x86_64", "-L", sysroot / "usr/share/qemu",
-            "-bios", sysroot / "usr/share/seabios/bios-256k.bin",
-            "-machine", "pc", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "2", "-m", "1792",
-            "-display", "none", "-nodefaults", "-nic", "none", "-serial", "stdio", "-monitor", "none",
-            "-no-reboot", "-kernel", kernel, "-initrd", run.parent / "initramfs",
-            "-append", f"console=ttyS0 quiet loglevel=3 panic=-1 random.trust_cpu=on oracle={engine},{phase},{token}",
-            "-drive", "if=virtio,format=raw,file=disk.raw,cache=writeback"]
+    oracle = f"oracle={engine},{phase},{token}"
+    if guest_arch(sysroot) == "arm64":
+        # virtio-blk-pci uses the built-in virtio_pci transport; if=virtio would
+        # select virtio-mmio, whose module is not staged in this initramfs.
+        args = [sysroot / "usr/bin/qemu-system-aarch64", "-L", sysroot / "usr/share/qemu",
+                "-machine", "virt", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "2", "-m", "1792",
+                "-display", "none", "-nodefaults", "-nic", "none", "-serial", "stdio", "-monitor", "none",
+                "-no-reboot", "-kernel", kernel, "-initrd", run.parent / "initramfs",
+                "-append", f"console=ttyAMA0 quiet loglevel=3 panic=-1 random.trust_cpu=on {oracle}",
+                "-drive", "if=none,id=port456disk,format=raw,file=disk.raw,cache=writeback",
+                "-device", "virtio-blk-pci,drive=port456disk"]
+    else:
+        args = [sysroot / "usr/bin/qemu-system-x86_64", "-L", sysroot / "usr/share/qemu",
+                "-bios", sysroot / "usr/share/seabios/bios-256k.bin",
+                "-machine", "pc", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "2", "-m", "1792",
+                "-display", "none", "-nodefaults", "-nic", "none", "-serial", "stdio", "-monitor", "none",
+                "-no-reboot", "-kernel", kernel, "-initrd", run.parent / "initramfs",
+                "-append", f"console=ttyS0 quiet loglevel=3 panic=-1 random.trust_cpu=on {oracle}",
+                "-drive", "if=virtio,format=raw,file=disk.raw,cache=writeback"]
     special = engine in SPECIAL
     kind = None if special else {"bootstrap": "SEEDED", "write": "ACK", "read": "READ"}[phase]
     expected = f"{kind} {engine} {token}" if kind else None

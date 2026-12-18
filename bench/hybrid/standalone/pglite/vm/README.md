@@ -143,16 +143,44 @@ the prototype journal barrier, so only the checked directory barrier inside
 [the production standalone ledger](../../../../../scripts/standalone-workspace-ledger.ts)
 protects provisioning and each acknowledged transaction.
 
-The bounded `guest-reset` CI job on `ubuntu-24.04` installs host QEMU,
-BusyBox, cpio and e2fsprogs from apt, stages the pinned Debian 13 cloud
-kernel and pinned Debian `dmsetup`/`libdevmapper` packages with
-`stage-ubuntu.sh` (all SHA-256 verified), then runs three
-fresh-ext4 abrupt resets of `ledger-barrier`, one bounded `ledger-faults`
-profile, one bounded `ledger-eio` block-device EIO profile (both below),
-and one `sqlite-full` negative control that must fail. It uses Bun 1.4.5
-and QEMU TCG without KVM, with no timeout changes. This is one virtualized
-guest-reset configuration on one runner, not physical power-loss,
-host-crash, target hardware cache loss or cross-host proof.
+`stage-ubuntu.sh` selects the pinned Debian package set from the host
+architecture: `x86_64` uses the amd64 cloud kernel with `dmsetup` and
+`libdevmapper`; `aarch64` uses the arm64 cloud kernel with the matching
+arm64 packages. Every package is SHA-256 verified. The bounded
+`guest-reset` CI job on `ubuntu-24.04` installs host QEMU (`qemu-system-x86`),
+BusyBox, cpio and e2fsprogs from apt, stages with `stage-ubuntu.sh`, then
+runs three fresh-ext4 abrupt resets of `ledger-barrier`, one bounded
+`ledger-faults` profile, one bounded `ledger-eio` block-device EIO profile
+(both below), and one `sqlite-full` negative control that must fail. It
+uses Bun 1.4.5 and QEMU TCG without KVM, with no timeout changes. This is
+one virtualized guest-reset configuration on one runner, not physical
+power-loss, host-crash, target hardware cache loss or cross-host proof.
+
+## CI arm64 production-ledger profile on Ubuntu 24.04 arm64
+
+The separate `guest-reset-arm64` CI job runs on GitHub-hosted
+`ubuntu-24.04-arm` (available for this public repository) and installs
+bounded apt packages (`qemu-system-arm`, which provides
+`qemu-system-aarch64`, BusyBox, cpio, e2fsprogs, xz-utils and curl). It
+stages the SHA-256-pinned Debian 13 `linux-image-6.12.117+deb13-cloud-arm64`,
+`dmsetup` 1.02.205-2 and `libdevmapper` arm64 packages with
+`stage-ubuntu.sh`, uses Bun 1.4.5 for Linux arm64, and runs the same
+three `ledger-barrier` resets, `ledger-faults`, `ledger-eio` and
+`sqlite-full` negative control under QEMU TCG without KVM. The job timeout
+is 30 minutes and the step timeout is 25 minutes. JSONL evidence and
+control stderr are uploaded as `guest-reset-arm64-evidence`.
+
+On the `virt` machine the harness boots the arm64 kernel with
+`console=ttyAMA0` and attaches the single ext4 disk explicitly as
+`virtio-blk-pci` (`if=none` plus `-device virtio-blk-pci`), rather than
+`if=virtio`: on arm64 `virt`, `if=virtio` selects `virtio-mmio`, whose
+module is not staged, while this kernel has built-in `virtio_pci` and the
+initramfs loads only `virtio_blk`. The pinned arm64 kernel package contains
+`virtio_blk.ko.xz`, `dm-mod.ko.xz` and `dm-flakey.ko.xz` with the same
+module paths and dependencies as amd64; `dmsetup` requires glibc 2.38,
+satisfied by Ubuntu 24.04 (glibc 2.39). The guest-fault and device-mapper
+oracles are unchanged from x86_64. Hosted arm64 execution is pending; this
+macOS host has no arm64 QEMU and does not claim arm64 guest-reset proof.
 
 ## Guest fault profile on a small ext4 disk (`ledger-faults`)
 
