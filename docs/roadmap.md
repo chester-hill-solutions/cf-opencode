@@ -2877,6 +2877,8 @@ performance. The existing representative task/fault and G1/G1-C gates remain.
 
 #### Standalone host and cutover (retained PORT scope)
 
+**Exit map.** The current Cloudflare-bound capability inventory, frozen surface and ordered exit gates are in [the sovereignty exit map](sovereignty-exit-map.md). It is an inventory and ordering reference only; this section owns the canonical PORT plan.
+
 **Authority and status.** User-directed plan from 2026-11-15. Implementation
 and deployment are pending. **OpenCode, Stow, and Vault are core pieces of
 Aboiteau.** PORT retains them as the coding harness, workspace authority, and
