@@ -4,6 +4,7 @@ import { inspectInstall } from "./diagnostics"
 import { checkHost, serve } from "./host"
 import { verifyBundle } from "./manifest"
 import { activateRelease, initialDataVersion, rollbackRelease, stateVersion } from "./release"
+import { renderUnit } from "./service"
 
 declare const INSTALL_VERSION: string
 
@@ -26,6 +27,12 @@ async function operate(command: string, root: string) {
   if (command === "rollback") {
     await rollbackRelease(root)
     return { ok: true }
+  }
+  if (command === "service") {
+    const report = await inspectInstall(root)
+    if (!report.ok) throw new Error("Invalid installation")
+    const state = join(root, "state")
+    return { ok: true, unit: renderUnit({ root, statePath: state }) }
   }
   if (command !== "check" && command !== "inspect") throw new Error("Unknown operation")
   const report = await inspectInstall(root)
@@ -56,7 +63,8 @@ try {
   process.umask(0o077)
   const result = await run(process.argv.slice(2))
   if (result) console.log(JSON.stringify(result))
-} catch {
-  console.error(JSON.stringify({ ok: false, error: "Check command arguments, verified bundle, private state and listener availability." }))
+} catch (error) {
+  const reason = error instanceof Error ? error.message.slice(0, 200) : "unknown failure"
+  console.error(JSON.stringify({ ok: false, error: "Check command arguments, verified bundle, private state and listener availability.", reason }))
   process.exitCode = 1
 }
