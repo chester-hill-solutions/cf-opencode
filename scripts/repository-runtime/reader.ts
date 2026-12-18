@@ -5,8 +5,9 @@ import type { Recovery } from "./continuity"
 // Fresh-process reader for the private recovery rehearsal. It receives only
 // the controller root (its own configuration) and the verified Conversation
 // identity plus repository binding. It never receives a store path.
-const controller = process.env.OBJECTIVE_CONTROLLER_ROOT
-if (!controller) throw new Error("Missing objective controller root")
+const configuredController = process.env.OBJECTIVE_CONTROLLER_ROOT
+if (!configuredController) throw new Error("Missing objective controller root")
+const controller: string = configuredController
 let reader: Awaited<ReturnType<typeof openRecovery>> | undefined
 
 function reply(id: unknown, value: unknown) {

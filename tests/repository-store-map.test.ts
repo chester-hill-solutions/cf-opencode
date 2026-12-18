@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openObjectiveReader, openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
+import { openContinuity } from "../scripts/repository-runtime/continuity"
 import {
   ensureObjectiveStore, objectiveStoreMapLimit, provisionObjectiveStore, readStoreAssociations,
   replaceObjectiveStore, resolveObjectiveStore,
@@ -341,6 +342,10 @@ test("allows chained authorized replacements without corrupting the map", () => 
   expect(history.entries[0]?.replacedBy).toBe(firstReplacement.associationSHA256)
   expect(history.entries[1]?.replacedBy).toBe(secondReplacement.associationSHA256)
   expect(history.entries[2]?.replaces).toBe(firstReplacement.associationSHA256)
+  for (const prior of [first.storeID, second.storeID]) {
+    const reader = await openObjectiveReader(join(controller, "stores", prior), prior)
+    try { expect(await reader.writes()).toBe(0) } finally { await reader.close() }
+  }
   // Stale authorization and resurrecting either prior store refuse against the current chain.
   await expect(replaceObjectiveStore(controller, {
     identity: who, binding: bound, storeID: first.storeID, authorization: { associationSHA256: current.associationSHA256 },
@@ -352,9 +357,11 @@ test("allows chained authorized replacements without corrupting the map", () => 
 }), 30_000)
 
 test("refuses capacity overflow before writing the map or creating a store", () => controllerFixture(async controller => {
+  const firstWho = identity({ objectiveID: "objective_0", turnID: "turn_fixture0" })
+  const firstBound = binding()
   const entries = Array.from({ length: objectiveStoreMapLimit }, (_, index) => {
-    const who = identity({ objectiveID: "objective_" + index, turnID: "turn_fixture" + index })
-    const bound = binding()
+    const who = index === 0 ? firstWho : identity({ objectiveID: "objective_" + index, turnID: "turn_fixture" + index })
+    const bound = index === 0 ? firstBound : binding()
     const storeID = crypto.randomUUID()
     const recorded = { identity: who, binding: bound, storeID, recordedAt: 1, replaces: null }
     return { ...recorded, state: "current", associationSHA256: associationDigest(recorded), replacedBy: null }
@@ -367,6 +374,19 @@ test("refuses capacity overflow before writing the map or creating a store", () 
   await expect(provisionObjectiveStore(controller, identity(), binding())).rejects.toThrow(/mapping capacity reached/)
   expect(await readdir(controller)).toEqual(["store-map.json"])
   expect(await readFile(mapFile, "utf8")).toBe(beforeMap)
+  // Replacement at the cap also refuses before writing.
+  const targetID = crypto.randomUUID()
+  const targetDirectory = join(controller, "stores", targetID)
+  await mkdir(targetDirectory, { recursive: true, mode: 0o700 })
+  await (await openObjectiveStow(targetDirectory, targetID)).close()
+  const firstEntry = entries[0]
+  if (!firstEntry) throw new Error("Missing first association")
+  await expect(replaceObjectiveStore(controller, {
+    identity: firstWho, binding: firstBound, storeID: targetID,
+    authorization: { associationSHA256: firstEntry.associationSHA256 },
+  })).rejects.toThrow(/mapping capacity reached/)
+  expect(await readFile(mapFile, "utf8")).toBe(beforeMap)
+  expect(await readStoreAssociations(controller)).toMatchObject({ sequence: objectiveStoreMapLimit })
 }), 30_000)
 
 test("refuses a store whose owner marker is missing and resumes only the same association", () => controllerFixture(async controller => {
@@ -378,9 +398,36 @@ test("refuses a store whose owner marker is missing and resumes only the same as
   expect(resumed.storeID).toBe(first.storeID)
   expect(resumed.associationSHA256).toBe(first.associationSHA256)
   await resumed.store.close()
+  const other = await ensureObjectiveStore(controller, identity(), bound)
+  expect(other.storeID).not.toBe(first.storeID)
+  await other.store.close()
   const marker = join(controller, "stores", first.storeID, "objective-owner", "owner.json")
   await rm(marker)
   await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/store owner does not match/)
   await expect(openObjectiveReader(join(controller, "stores", first.storeID), first.storeID))
     .rejects.toThrow(/Objective store owner missing/)
 }), 20_000)
+
+test("openContinuity resumes the same association and seed after a restart", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const plan = {
+    tenantID: who.tenantID, agentID: who.agentID, key: who.key, ownerHash: who.ownerHash,
+    runID: who.objectiveID, turnID: who.turnID, approvalSHA256: who.approvalSHA256,
+    objectiveRevision: 1, branch: "fixture/contract", goal: digest("goal"),
+    assignment: digest("assignment"), criteria: digest("criteria"),
+    repository: {
+      schemaVersion: 1 as const, bindingID: bound.bindingID, status: "bound" as const,
+      repository: "https://github.com/chester-hill-solutions/cf-opencode",
+      baseBranch: "main", workingBranch: "fixture/contract",
+      baseCommit: bound.baseCommit, expectedBaseCommit: bound.baseCommit,
+    },
+  }
+  const run = join(controller, "run")
+  await mkdir(join(run, "source"), { recursive: true, mode: 0o700 })
+  for (const file of files) await writeFile(join(run, "source", file.path), file.data, { mode: file.mode })
+  const first = await openContinuity(controller, run, plan, true)
+  await first.close()
+  const reopened = await openContinuity(controller, run, plan, true)
+  await reopened.close()
+  expect((await readStoreAssociations(controller)).entries).toHaveLength(1)
+}), 30_000)

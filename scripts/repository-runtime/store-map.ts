@@ -14,7 +14,9 @@ const hex64 = z.string().regex(/^[0-9a-f]{64}$/)
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
 const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
-const refused = (reason: string) => new Error("Objective store unavailable: " + reason)
+type ObjectiveStoreRefusal = Error & { reason: string }
+const refused = (reason: string): ObjectiveStoreRefusal =>
+  Object.assign(new Error("Objective store unavailable: " + reason), { reason })
 const isCode = (error: unknown, code: string) =>
   typeof error === "object" && error !== null && "code" in error && error.code === code
 
@@ -261,7 +263,7 @@ export async function provisionObjectiveStore(controller: string, identity: unkn
 export async function ensureObjectiveStore(controller: string, identity: unknown, binding: unknown) {
   try { return await provisionObjectiveStore(controller, identity, binding) }
   catch (error) {
-    if (!(error instanceof Error) || error.message !== refused("association already exists").message) throw error
+    if (!(error instanceof Error) || !("reason" in error) || (error as { reason?: unknown }).reason !== "association already exists") throw error
   }
   const verified = checked(storeIdentitySchema, identity)
   const bound = checked(storeBindingSchema, binding)

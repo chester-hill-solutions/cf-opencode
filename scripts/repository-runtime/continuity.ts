@@ -37,7 +37,7 @@ function requireSelection(operationID: string, outcome: Outcome, selection: Sele
   }, "Different selection")
 }
 
-type Store = Awaited<ReturnType<typeof provisionObjectiveStore>>["store"]
+type Store = Awaited<ReturnType<typeof ensureObjectiveStore>>["store"]
 
 // Deliberate competing writes, before the read-only recovery window.
 async function moveHead(store: Store, operationID: string) {
@@ -96,7 +96,30 @@ function planIdentity(plan: SourceReviewPlan): ObjectiveStoreIdentity {
 }
 
 // The controller, not the launcher, records which retained store belongs to
-// the verified approval and repository binding before any launch state is read.
+// the verified approval and repository binding at continuity entry, after the
+// retained source is checked and before any store is seeded.
+function sameFiles(actual: { path: string; mode: number; data: Uint8Array }[],
+  expected: { path: string; mode: number; data: Uint8Array }[]) {
+  if (actual.length !== expected.length) return false
+  return actual.every((file, index) => {
+    const other = expected[index]
+    return other !== undefined && file.path === other.path && file.mode === other.mode &&
+      file.data.length === other.data.length && file.data.every((byte, offset) => byte === other.data[offset])
+  })
+}
+
+async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof files>>) {
+  try { return await store.seed(source) }
+  catch (error) {
+    // A resumed store is a valid base only while its HEAD is still the exact
+    // original source; an advanced or different tree fails closed.
+    const head = await store.head().catch(() => { throw error })
+    const revision = await store.read(head)
+    if (!sameFiles(revision.files, source)) throw new Error("Objective store already holds different files")
+    return revision
+  }
+}
+
 export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
   // Read the source before recording anything so a missing or unsafe source
   // leaves no association behind. An existing association may be resumed only
@@ -104,7 +127,7 @@ export async function openContinuity(controller: string, run: string, plan: Sour
   const sourceFiles = await files(join(run, "source"))
   const { store } = await ensureObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
   const operationID = plan.turnID + ":patch_contract"
-  const parent = await store.seed(sourceFiles).catch(async error => {
+  const parent = await seedOrResume(store, sourceFiles).catch(async error => {
     await store.close()
     throw error
   })
