@@ -144,9 +144,9 @@ the prototype journal barrier, so only the checked directory barrier inside
 protects provisioning and each acknowledged transaction.
 
 The bounded `guest-reset` CI job on `ubuntu-24.04` installs host QEMU,
-BusyBox, cpio, e2fsprogs, libudev1 and libselinux1 from apt, stages the
-pinned Debian 13 cloud kernel and pinned Debian `dmsetup`/`libdevmapper`
-packages with `stage-ubuntu.sh` (all SHA-256 verified), then runs three
+BusyBox, cpio and e2fsprogs from apt, stages the pinned Debian 13 cloud
+kernel and pinned Debian `dmsetup`/`libdevmapper` packages with
+`stage-ubuntu.sh` (all SHA-256 verified), then runs three
 fresh-ext4 abrupt resets of `ledger-barrier`, one bounded `ledger-faults`
 profile, one bounded `ledger-eio` block-device EIO profile (both below),
 and one `sqlite-full` negative control that must fail. It uses Bun 1.4.5
@@ -220,14 +220,16 @@ across five abrupt QEMU resets on one fresh 32 MiB ext4 disk
 its ldd libraries, maps `/dev/vda` through device-mapper and mounts the
 mapped ext4 volume. The error table is
 `0 <sectors> flakey /dev/vda 0 0 1 1 error_writes`: every write bio fails
-with kernel EIO while reads continue. No simulated errno is used.
+with kernel EIO while reads continue. No simulated errno is used, and
+`pack.sh` fails fast if `ldd` reports an unresolved `dmsetup` dependency.
 
 1. `seed`: map the fresh ext4 disk with a healthy linear table, provision
    the private ledger, commit the synthetic `op-1` pair through the
    production directory barrier, emit `ACK`, then let the observer kill
    QEMU.
-2. `precommit`: open the ledger, verify the baseline, stage and activate
-   the dm-flakey `error_writes` table, then attempt an `op-2` transaction
+2. `precommit`: open the ledger, verify the baseline, stage the inactive
+   dm-flakey `error_writes` table with `dmsetup reload`, then activate it
+   with `dmsetup suspend --nolockfs --noflush` and `resume`; attempt an `op-2` transaction
    twice on the same handle with no test hooks. Both callbacks must run and
    fail with typed SQLite `SQLITE_IOERR*` and `disk I/O error`; no ACK is
    emitted. Production rolls back the pre-commit failure without poisoning;
@@ -235,10 +237,12 @@ with kernel EIO while reads continue. No simulated errno is used.
 3. `read-precommit`: a fresh kernel opens the ledger through a healthy
    linear table and must read exactly the acknowledged `op-1` pair, with no
    `op-2` key, half pair or duplicate after replay.
-4. `barrier`: open the ledger, stage the inactive error table, and use the
-   test-only `beforeDirectorySync` hook only to suspend/reload/resume the
-   table to `error_writes` after SQLite `COMMIT` and before the production
-   directory fsync. The real kernel `EIO` from that fsync must surface as
+4. `barrier`: open the ledger and stage the inactive error table with
+   `dmsetup reload` before the transaction; the test-only
+   `beforeDirectorySync` hook only calls `activateErrorTable()` (suspend
+   with `--nolockfs --noflush` and resume) to switch to `error_writes`
+   after SQLite `COMMIT` and before the production directory fsync. The
+   real kernel `EIO` from that fsync must surface as
    typed `STANDALONE_LEDGER_COMMIT_UNCERTAIN` with cause code `EIO`;
    the handle is poisoned and closes, queued and later transactions refuse
    without running callbacks, and no ACK is emitted. The observer kills QEMU

@@ -44,8 +44,14 @@ if [[ "${2:-}" == ledger-eio ]]; then
   # Pinned Debian dmsetup (extracted by stage-ubuntu.sh) plus its ldd dependencies.
   cp "$sys/usr/sbin/dmsetup" root/usr/sbin/dmsetup
   cp -L "$sys/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1" root/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1
+  ldd_output=$(LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu" ldd "$sys/usr/sbin/dmsetup")
+  if grep -Fq 'not found' <<<"$ldd_output"; then
+    echo "Unresolved dmsetup dependency:" >&2
+    grep -F 'not found' <<<"$ldd_output" >&2 || true
+    exit 1
+  fi
   prefix="${sys%/}/"
-  mapfile -t dmsetup_libs < <(LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu" ldd "$sys/usr/sbin/dmsetup" | awk -v prefix="$prefix" '$1 ~ /^\// { print $1 } $3 ~ /^\// && index($3, prefix) != 1 { print $3 }')
+  mapfile -t dmsetup_libs < <(awk -v prefix="$prefix" '$1 ~ /^\// { print $1 } $3 ~ /^\// && index($3, prefix) != 1 { print $3 }' <<<"$ldd_output")
   cp -L --parents "${dmsetup_libs[@]}" root/
 fi
 if [[ "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then

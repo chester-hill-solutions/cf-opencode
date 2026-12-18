@@ -172,7 +172,7 @@ jobs:
       - name: Install bounded guest-reset host packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl qemu-system-x86 busybox-static cpio e2fsprogs xz-utils libudev1 libselinux1
+          sudo apt-get install -y --no-install-recommends ca-certificates curl qemu-system-x86 busybox-static cpio e2fsprogs xz-utils
       - name: Qualify the standalone ledger barrier and guest faults across abrupt ext4 resets
         timeout-minutes: 15
         run: |

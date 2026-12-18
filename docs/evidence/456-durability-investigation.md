@@ -589,10 +589,10 @@ contains `kernel/drivers/md/dm-mod.ko.xz` and
 `libdevmapper1.02.1=2:1.02.205-2`; their package SHA-256 digests are now
 verified in `stage-ubuntu.sh` before extraction into the sysroot.
 `libdevmapper` links `libselinux`, `libudev` and `libm`; the
-Ubuntu 24.04 runner supplies the ldd closure and the CI apt line adds only
-the bounded `libudev1` and `libselinux1` packages. Real block-device
-EIO is therefore achievable in the guest without mocking errno or adding a
-host `dmsetup` package.
+standard Ubuntu 24.04 base/QEMU runner closure supplies them, no extra apt
+package is added, and `pack.sh` fails fast if `ldd` reports an unresolved
+`dmsetup` dependency. Real block-device EIO is therefore achievable in the
+guest without mocking errno or adding a host `dmsetup` package.
 
 ### What was added
 
@@ -609,9 +609,11 @@ host `dmsetup` package.
   - `seed`: provision the private ledger through the production
     directory barrier, commit and acknowledge the synthetic `op-1`
     receipt/wake pair, then let the observer kill QEMU.
-  - `precommit`: verify the acknowledged baseline, activate the inactive
-    dm-flakey `error_writes` table, then attempt an `op-2` transaction
-    twice on the same handle with no test hooks. Both callbacks must run
+  - `precommit`: verify the acknowledged baseline, stage the inactive
+    dm-flakey `error_writes` table with `dmsetup reload`, then activate it
+    with `dmsetup suspend --nolockfs --noflush` and `resume`; attempt an
+    `op-2` transaction twice on the same handle with no test hooks. Both
+    callbacks must run
     and both attempts must fail with typed SQLite `SQLITE_IOERR*`
     (disk I/O error), never `SQLITE_FULL` or a simulated uncertain error;
     no ACK is emitted. Production rolls back the pre-commit failure without
@@ -619,11 +621,13 @@ host `dmsetup` package.
   - `read-precommit`: a fresh kernel mounts a healthy linear table,
     reopens the ledger and must read exactly the acknowledged `op-1` pair
     with no `op-2` key, half pair or duplicate after replay.
-  - `barrier`: open the ledger, stage the inactive error table, and use
-    the test-only `beforeDirectorySync` hook only to suspend/reload/resume
-    the dm table to `error_writes` after SQLite `COMMIT` and before the
-    production directory fsync. The hook never throws an EIO or errno; the
-    kernel `fsyncSync` of the directory must fail with real `EIO`. The
+  - `barrier`: open the ledger and stage the inactive error table with
+    `dmsetup reload` before the transaction; the test-only
+    `beforeDirectorySync` hook only calls `activateErrorTable()` (suspend
+    with `--nolockfs --noflush` and resume) to switch to `error_writes`
+    after SQLite `COMMIT` and before the production directory fsync. The
+    hook never throws an EIO or errno; the kernel `fsyncSync` of the
+    directory must fail with real `EIO`. The
     production ledger must return typed
     `STANDALONE_LEDGER_COMMIT_UNCERTAIN` with cause code `EIO`, poison
     and close the handle, refuse queued and later transactions without
@@ -681,9 +685,8 @@ host `dmsetup` package.
 
 Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. No QEMU or Linux guest
 is available on this host, so `ledger-eio` was **not** executed here; only
-host Python observer tests, syntax/type checks and existing host tests ran.
-The worktree has no `node_modules`, so repository lint/DRY/telemetry
-scripts that require installed workspace dependencies were not runnable.
+host Python observer tests, syntax/type checks, repository quality checks
+and existing host tests ran.
 
 | Check | Result |
 | --- | --- |
@@ -693,11 +696,15 @@ scripts that require installed workspace dependencies were not runnable.
 | `bun build bench/hybrid/standalone/pglite/vm/eio.ts --target=bun` | bundled successfully |
 | Direct strict `tsc --noEmit` scoped to `vm/eio.ts` | 0 diagnostics in `eio.ts` |
 | `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts` | 36 pass, 0 fail (373 assertions) |
-| `bun --no-env-file --no-install test tests/work-register.test.ts` | 5 pass, 0 fail (1943 assertions) |
+| `bun --no-env-file --no-install test tests/work-register.test.ts` | 5 pass, 0 fail (1967 assertions) |
+| `bun run check:dry` | pass (51/30 clones, 433/270 duplicated lines) |
 | `bun run check:config` | pass |
+| `bun run check:lint-ratchet` | pass: 1640 files, 868 existing identities, no new debt |
+| `bun run check:telemetry` | pass: 8 required spans, 38 lifecycle event names, no Sentry |
 | `bun run check:file-size` | pass (4 existing files over 800 lines, no growth) |
+| Scoped ESLint on `eio.ts` | pass |
 | `git diff --check` | pass |
-| `bun run check:dry`, `check:lint-ratchet`, `check:telemetry`, scoped ESLint | not runnable: worktree lacks `node_modules` (jscpd, typescript, @eslint/js) |
+| Simulated unresolved `ldd` (`libudev.so.1 => not found`) against the exact `pack.sh` `ledger-eio` snippet with fake `ldd` | exits 1, prints `Unresolved dmsetup dependency:` and the unresolved line |
 
 ### Still pending before any authority transfer
 
