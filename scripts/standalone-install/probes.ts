@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert"
 import { get, request as httpRequest, type IncomingMessage } from "node:http"
+import { createConnection } from "node:net"
 import { fixtureConversationKey, type FixtureProfile } from "./fixture"
 
 export const loopbackAddress = "127.0.0.1:8787"
@@ -51,6 +52,31 @@ function firstFrame(response: IncomingMessage, ms = 2000) {
     response.once("data", (chunk: Buffer) => { clearTimeout(timer); resolve(chunk.toString("utf8")) })
     response.once("end", () => { clearTimeout(timer); reject(new Error("SSE ended before a frame")) })
     response.once("error", error => { clearTimeout(timer); reject(error) })
+  })
+}
+
+export function listenerOpen(timeoutMs = 1000) {
+  return new Promise<boolean>((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port: 8787 })
+    let settled = false
+    const finish = (open: boolean) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(open)
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      reject(error)
+    }
+    socket.setTimeout(timeoutMs, () => fail(new Error("Timed out probing 127.0.0.1:8787")))
+    socket.once("connect", () => finish(true))
+    socket.once("error", error => {
+      if ((error as NodeJS.ErrnoException).code === "ECONNREFUSED") finish(false)
+      else fail(error)
+    })
   })
 }
 

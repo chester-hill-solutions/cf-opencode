@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import {
-  activationNames, fixtureDropIn, parseProcStatus, parseSystemctlShow, parseUmask,
+  activationArtifactPaths, activationNames, digestText, fixtureDropIn, installReceiptFindings,
+  parseProcStatus, parseSystemctlShow, parseUmask,
 } from "../scripts/standalone-install/activation"
 import { fixtureEnvironment } from "../scripts/standalone-install/fixture"
 
@@ -18,6 +19,27 @@ test("the systemd activation names stay in root-owned unit paths and an owner in
   for (const pid of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
     expect(() => activationNames(pid)).toThrow("Unsafe rehearsal PID")
   }
+})
+
+test("the activation preflight enumerates every PID-derived artifact it may create or remove", () => {
+  const names = activationNames(4321)
+  expect(activationArtifactPaths(names)).toEqual([
+    names.root, names.unitFile, names.dropInDir, names.dropInFile, names.wantsLink,
+  ])
+})
+
+test("the installed release receipt matches the packaged CLI shape and version", () => {
+  expect(installReceiptFindings({ ok: true, changed: true, version: "0.1.0" }, "0.1.0")).toEqual([])
+  expect(installReceiptFindings({ ok: true, changed: false, version: "0.1.0" }, "0.1.0")).toContain("Expected initial release change")
+  expect(installReceiptFindings({ ok: true, changed: true }, "0.1.0")).toContain("Unexpected install receipt fields")
+  expect(installReceiptFindings({ ok: true, changed: true, version: "0.1.1" }, "0.1.0")).toContain("Install version mismatch")
+  expect(installReceiptFindings({ ok: false, changed: true, version: "0.1.0" }, "0.1.0")).toContain("Install did not succeed")
+  expect(installReceiptFindings(null, "0.1.0")).toEqual(["Expected install receipt object"])
+})
+
+test("content digests are stable SHA-256 text digests for the rendered unit and drop-in", () => {
+  expect(digestText("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  expect(digestText(fixtureDropIn())).not.toBe(digestText("[Service]\n"))
 })
 
 test("the fixture drop-in opts the rendered unit into the rehearsal binding only", () => {

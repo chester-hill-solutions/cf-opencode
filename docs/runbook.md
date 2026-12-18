@@ -148,25 +148,34 @@ preserving state and inode, and teardown leaving no listener or child.
 
 The [systemd activation rehearsal](../scripts/standalone-install/activate.ts)
 runs after the loopback step in the same isolated Ubuntu CI step. It requires
-systemd PID 1 and passwordless sudo, installs the verified bundle into an
-owner-only temporary root under `/opt` (outside `ProtectHome` and
-`PrivateTmp`), renders the product unit with the runner's existing unprivileged
-account and `statePath`, and installs it as a temporary system unit with a
-temporary drop-in that only adds `Environment=ABOITEAU_FIXTURE_BINDING=1` for
-the synthetic fixture. It runs `systemctl enable --now` and checks health,
-authority and credential refusals, SSE and an accepted retained turn; `/proc`
-uid, gid and umask 0077; root, state and file ownership and modes; and the
-`serve.lock` PID. It runs `systemctl restart` and verifies the turn and SQLite
-inode survive; sends SIGKILL to the main PID and verifies `Restart=on-failure`
-starts a new PID after `RestartSec=5s`, reclaims the stale lock and retains the
-turn; then runs `systemctl stop` and verifies exit 0 with no listener or lock.
-Teardown disables and removes the unit, drop-in and `/opt` root, reloads
-systemd and asserts the unit is not-found, no enable symlink or root remains, no
-process carries the ExecStart path and the listener is closed. The receipt
-records the account, rendered unit, drop-in, lifecycle and teardown results. It
-does not create a service account, rehearse the dedicated `aboiteau:aboiteau`
-account provisioning, or qualify TLS/Caddy, proxy-scoped rate limits or
-upgrades.
+systemd PID 1 and passwordless sudo and fails closed if any PID-derived
+`/etc/systemd/system` unit, drop-in, enable-link or `/opt` root path already
+exists. It installs the verified bundle into an owner-only temporary root under
+`/opt` (outside `ProtectHome` and `PrivateTmp`), checks the CLI install receipt
+shape and version, renders the product unit with the runner's existing
+unprivileged account and `statePath`, and installs it as a temporary system
+unit with a temporary drop-in that only adds
+`Environment=ABOITEAU_FIXTURE_BINDING=1` for the synthetic fixture. After setup
+and again after the lifecycle it re-reads the on-disk unit and drop-in, checks
+their content and SHA-256 digests against the rendered unit and fixture drop-in,
+and verifies the unit and drop-in are root:root 0644 with a root:root 0755
+drop-in directory. Before `systemctl enable --now` it checks that
+127.0.0.1:8787 is closed so a bind conflict fails clearly. It then checks health,
+authority and credential refusals, SSE and an accepted retained turn;
+`/proc` uid, gid and umask 0077; root, state and file uid/gid ownership and
+modes; and the `serve.lock` PID. It runs `systemctl restart` and verifies the
+turn and SQLite inode survive; sends SIGKILL to the main PID and verifies
+`Restart=on-failure` starts a new PID after `RestartSec=5s`, reclaims the stale
+lock and retains the turn; then runs `systemctl stop` and verifies exit 0 with
+no listener or lock. Teardown stops, disables and removes only the artifacts it
+actually created, treats not-loaded/not-found unit responses as benign during
+cleanup, explicitly removes any enable symlink, reloads systemd and measures
+that the unit is not-found, no enable symlink or root remains, no process carries
+the ExecStart path and the listener is closed. The receipt records the account,
+unit and drop-in SHA-256 digests, lifecycle results and measured teardown
+results. It does not create a service account, rehearse the dedicated
+`aboiteau:aboiteau` account provisioning, or qualify TLS/Caddy, proxy-scoped
+rate limits or upgrades.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
 loopback listener contract, unit rendering and activation parser/name helpers;
