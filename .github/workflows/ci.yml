@@ -149,6 +149,17 @@ jobs:
           bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" offline
           bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" loopback
           bun --no-env-file --no-install scripts/standalone-install/activate.ts "$stage/first"
+      - name: Qualify Caddy TLS termination with an offline certificate fixture
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          stage=$(mktemp -d "$RUNNER_TEMP/aboiteau-tls.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          bun --no-env-file --no-install scripts/standalone-install/caddy-release.ts "$stage"
+          bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/bundle" 0.1.0
+          PATH="$stage:$PATH" bun --no-env-file --no-install test tests/standalone-services.test.ts tests/standalone-install-tls.test.ts
+          bun --no-env-file --no-install scripts/standalone-install/tls-rehearse.ts "$stage/bundle" "$stage/caddy"
 
   guest-reset:
     runs-on: ubuntu-24.04

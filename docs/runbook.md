@@ -101,9 +101,10 @@ binary must serve `GET /health` as 200 `ok`; reject a foreign Host, foreign
 Origin and address-claim headers with 403; return 401 without opening an event
 stream for a missing or wrong bearer token; refuse the reader token on
 `POST /messages` with 403; return 404 for an unknown conversation; stream
-the `: connected` frame (keepalives are not exercised) to an authorized reader; and retain an accepted
-turn across SSE disconnect, SIGTERM (exit 0) and restart, with the SQLite inode
-unchanged and no listener left behind.
+the `: connected` frame to an authorized reader (this loopback probe closes
+after `: connected`; the TLS rehearsal below waits for `: heartbeat`); and
+retain an accepted turn across SSE disconnect, SIGTERM (exit 0) and restart,
+with the SQLite inode unchanged and no listener left behind.
 
 `aboiteau service <root>` renders the installed systemd unit from the same
 template as `deploy/standalone/aboiteau.service`: non-root `aboiteau:aboiteau`,
@@ -188,31 +189,80 @@ tree, user or group remains, no process carries the ExecStart path and the
 listener is closed. Root, state-tree, lock and database checks run through
 privileged `sudo -n stat/find/cat` commands and refuse missing-or-permission
 ambiguity. The receipt records the account, unit and drop-in SHA-256 digests,
-lifecycle results and measured teardown results. It does not qualify TLS/Caddy,
-proxy-scoped rate limits, SSE heartbeat keepalives or upgrades.
+lifecycle results and measured teardown results. The activation receipt itself
+does not qualify TLS/Caddy, proxy-scoped rate limits, SSE heartbeat keepalives
+or upgrades; the separate Caddy TLS rehearsal covers TLS termination and SSE
+keepalives in CI.
+
+### Caddy TLS termination rehearsal
+
+The [Caddy TLS rehearsal](../scripts/standalone-install/tls-rehearse.ts) runs
+as a separate Ubuntu CI step after the installer and activation step. It
+requires Linux, passwordless sudo and `openssl`; it fails closed if
+`/etc/aboiteau`, its temporary `/opt/aboiteau-tls-<pid>` work tree or its
+PID-derived temporary `aboiteau-tls-<pid>` user or group already exists.
+[`caddy-release.ts`](../scripts/standalone-install/caddy-release.ts) downloads
+the official Caddy 2.8.4 Linux tarball for amd64 or arm64 from GitHub Releases,
+verifies the pinned SHA-256 and the official SHA-512 checksum before
+extracting, and rejects any other version. The CI step also runs
+`tests/standalone-services.test.ts` with that binary on `PATH` so Caddy
+adaptation is checked instead of skipped.
+
+The rehearsal generates an offline RSA CA and leaf certificate with only DNS
+SAN `localhost` and serverAuth EKU, installs the exact staged `Caddyfile` and
+root-owned files at `/etc/aboiteau/tls/localhost.crt` (0644 root:root) and
+`/etc/aboiteau/tls/localhost.key` (0640 root:<temporary Caddy group>), and
+runs the pinned Caddy binary as the separate unprivileged temporary account
+with a private home. It fronts the packaged foreground controller installed
+from the freshly built bundle with the synthetic fixture binding on
+`127.0.0.1:8787`. It checks that a client without the offline CA is rejected
+and a trusted client reaches `https://localhost:8443/health`; health succeeds
+with absent or exact Origin; foreign Origins and `Forwarded`,
+`X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` claims get an empty
+403 from Caddy before the adapter; plain HTTP on 8443 returns 400 without a
+redirect; unauthenticated SSE is 401 JSON rather than an event stream; a
+developer submit through TLS is accepted and retained; the 61st request for one
+bearer credential returns 429 `RATE_LIMITED` while another credential still
+succeeds (credential scope, not client address); an authorized SSE stream
+receives `: connected` and `: heartbeat` through Caddy; disconnecting leaves
+the accepted turn running; the Caddy admin port 2019 is closed; and captured
+Caddy output plus its private home contain no request paths, queries, bearer
+tokens, access log or persisted autosave config. The listener sets
+`idleTimeout` to 60 seconds (four 15-second heartbeat intervals) so the
+`: heartbeat` is not cut off by Bun's default 10-second idle timeout. Teardown
+measures that both processes are gone, ports 8443, 8787 and 2019 are closed,
+the certificate files and `/etc/aboiteau` are removed, the work tree is
+removed, and the temporary account and group entries are gone. The receipt
+records these checks. No Caddy client-IP rate limiter is part of the contract;
+the adapter's per-credential limit is exercised through Caddy and spoofed
+client-address headers are refused.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
 loopback listener contract, unit rendering, dedicated account plan/validation,
-guarded sudo invocation shape and activation parser/name helpers; Caddy 2.8.4
-adaptation was checked locally when Caddy is on `PATH`. The packaged-Linux
-loopback, supervised lifecycle, systemd activation and dedicated
-`aboiteau:aboiteau` account provisioning rehearsal are wired into Ubuntu CI and
-have not been verified on a real host or in hosted CI from this worktree.
-Ubuntu CI does not install a pinned Caddy binary, so the Caddy adapter/static
-configuration tests skip or check files only; no TLS listener, trusted proxy
-client path, real-host upgrade or SSE keepalive is exercised. Still open: a
-hosted-Linux run of the dedicated account and systemd activation rehearsal,
-TLS/Caddy termination, proxy-scoped rate limits, SSE heartbeat keepalives and
-upgrades on a real host, plus #452 restart/charge, #462, #465, #467, #456
-authority and #194 handover.
+guarded sudo invocation shape and activation parser/name helpers, plus Caddy
+2.8.4 release pins/digest checks, temporary TLS names, offline certificate
+configuration, installed certificate/key ownership modes and the listener idle
+timeout exceeding the SSE heartbeat interval. Caddy 2.8.4 adaptation was
+checked locally when Caddy is on `PATH`, and a local source-fixture probe
+against Caddy 2.8.4 reproduced the idle-stream cutoff and then received a
+`: heartbeat` at 15 seconds after the listener `idleTimeout` fix. The
+packaged-Linux loopback, supervised lifecycle, systemd activation, dedicated
+`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI
+and have not been verified on a real host or in hosted CI from this worktree.
+The ordinary test pass still lacks Caddy on `PATH`, so its adapter test skips
+unless the pinned TLS step supplies it. Still open: a hosted-Linux run of the
+activation and Caddy TLS rehearsals, real-host upgrades, plus #452
+restart/charge, #462, #465, #467, #456 authority and #194 handover.
 
-Outbound services: none. No external or cloud account creation (the Linux
-activation rehearsal creates and removes a temporary local `aboiteau` system
-account and group only when absent), real email, provider calls,
-telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,
-cloudflared or browser handover. The [pin inventory](../scripts/portability/matrix.json)
-records separate probe assets, not installed services. This does not qualify
-#452 restart/charge, #462, #465, #467, #456 authority or #194 handover.
+Outbound services: none during service rehearsal. The bounded CI setup step
+downloads only the pinned Caddy 2.8.4 release tarball from GitHub Releases and
+verifies both digests before use. No external or cloud account creation (the
+Linux rehearsals create and remove temporary local system accounts and groups
+only when absent), real email, provider calls, telemetry export, executor,
+OpenCode, native images, Stow, PGlite, pgvector, cloudflared or browser
+handover. The [pin inventory](../scripts/portability/matrix.json) records
+separate probe assets, not installed services. This does not qualify #452
+restart/charge, #462, #465, #467, #456 authority or #194 handover.
 
 ## Deploy
 

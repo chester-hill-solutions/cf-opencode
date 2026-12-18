@@ -9,6 +9,9 @@ import { openStandaloneSessionAdmission, type StandaloneSessionAdmissionOptions 
 export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversationID" | "delivery" | "settings" | "nativeWriter"> &
   Required<Pick<StandaloneSessionAdmissionOptions, "observation">>
 
+/** Idle comment cadence for open event streams; listeners must keep sockets alive longer than this. */
+export const sseHeartbeatIntervalMs = 15_000
+
 /** Only the admission owner dispatches. The reader shares its SQLite scope, never a second wake loop. */
 export async function openFetchHost(binding: SessionBinding, conversationID: string,
   settings: StandaloneSessionAdmissionOptions["settings"]) {
@@ -22,7 +25,7 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
   }
   const stream = new EventReplay(store, async active => {
     if (closed || !active) return stop()
-    timer ??= setInterval(() => { if (!stream.heartbeat()) stop() }, 15_000)
+    timer ??= setInterval(() => { if (!stream.heartbeat()) stop() }, sseHeartbeatIntervalMs)
     timer.unref()
   })
 
