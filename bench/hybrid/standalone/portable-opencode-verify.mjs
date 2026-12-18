@@ -19,7 +19,8 @@ import { readWorkspaceHead, readWorkspaceRevision, tryReserveNativeWorkspaceWrit
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const [binaryPath, expectedBinarySHA256, mode] = process.argv.slice(2)
-if (mode !== undefined && mode !== "--product" && mode !== "--native-writer" && mode !== "--native-interruption") throw new Error("unknown standalone verifier mode")
+const ownerMode = mode === "--owner-interruption"
+if (mode !== undefined && !ownerMode && mode !== "--product" && mode !== "--native-writer" && mode !== "--native-interruption") throw new Error("unknown standalone verifier mode")
 const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
 const productMode = mode === "--product" || nativeWriterMode
@@ -90,7 +91,7 @@ let client
 let interruptedProcessCleanup
 let primaryFailure
 let cleanupFailure
-const initialManifest = productMode || eventMode ? await sourceManifest() : undefined
+const initialManifest = productMode || eventMode || ownerMode ? await sourceManifest() : undefined
 
 async function makeNativeBaseSnapshot() {
   const { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot } = await import("../../../src/workspace-check-snapshot.ts")
@@ -176,8 +177,11 @@ async function verifyWorkspace() {
   const base = await createWorkspace(api, baseFiles, randomUUID())
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
+  const interruption = ownerMode ? await (await import("./portable-owner-interruption.mjs"))
+    .pausePublication(api, ledgerStateDirectory) : undefined
+  if (interruption) interruptedProcessCleanup = interruption.close
   workspaceRoute = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    return managedWorkspaceRoute(request, new URL(request.url).pathname, peerToken, () => api)
+    return managedWorkspaceRoute(request, new URL(request.url).pathname, peerToken, () => interruption?.route ?? api)
   } })
   baseEnvironment.PORTABLE_WORKSPACE_ORIGIN = workspaceRoute.url.origin
   if (productMode) {
@@ -306,6 +310,25 @@ async function verifyWorkspace() {
   const submitted = product ? await product.submit() : await submitFixture(client)
   const operationID = submitted.operationID
   const session = { id: submitted.sessionID }
+  if (interruption) {
+    const evidence = await interruption.recover(server, submitted, baseRevision, fixtureTicket, async candidate => {
+      await stopServer()
+      baseEnvironment.PORTABLE_RECEIPT = candidate
+      baseEnvironment.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(baseEnvironment).sort())
+      client = await startServer()
+      await waitForFixtureModel(client, location)
+      assert.equal((await client.session.get({ sessionID: session.id })).id, session.id)
+      await client.session.prompt({ sessionID: session.id, text: "Use CodeMode to inspect the interrupted edit receipt." })
+      await client.experimental.session.wait({ sessionID: session.id })
+      const messages = await client.session.context({ sessionID: session.id })
+      const answer = messages.findLast(message => message.type === "assistant")
+      await stopServer()
+      return JSON.parse(answer.content.filter(part => part.type === "text").map(part => part.text).join(""))
+    })
+    assert.deepEqual(await sourceManifest(), initialManifest)
+    process.stdout.write(JSON.stringify({ binarySHA256, sourceManifest: initialManifest, ...evidence }, null, 2) + "\n")
+    return
+  }
   if (nativeInterruptionMode) {
     const { runNativeInterruptionEpisode } = await import("./portable-native-interruption.mjs")
     const interruption = await runNativeInterruptionEpisode({ product, api, repositoryRoot: repo,
@@ -673,6 +696,7 @@ async function sourceManifest() {
   ]
   const base = [
     ...launch,
+    ...(ownerMode ? ["bench/hybrid/standalone/portable-owner-interruption.mjs", "bench/hybrid/storage/workspace-lifetime.ts"] : []),
     "src/conversation/workspace-file-tools.ts",
     "src/conversation/native-check-tools.ts",
     "src/workspace-file-limits.ts",

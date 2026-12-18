@@ -216,6 +216,14 @@ edit receipt. Its JSON output includes the tested source hashes and the
 scope of its one-turn admission fixture.
 [macOS receipt](../../docs/evidence/hybrid-portable-opencode-macos-2026-12-02.json).
 
+Append `--owner-interruption` for the #464 managed-route cut. The verifier
+kills the local OpenCode server after staging, advances the SQLite fixture
+generation and resumes the outstanding HEAD request with its still-current
+ETag. After a separate edit wins, a new CodeMode prompt in the same restarted
+session must recover the original conflict without any recovery PUTs.
+This measures explicit receipt lookup, not automatic turn resumption, Linux
+PGlite ownership or machine loss.
+
 Append `--product` to that command to submit an authenticated message with
 a real budget reservation. The recorded macOS run recovered one turn and one
 prompt after restart. Replaying a lost usage acknowledgement retired the
