@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   GitHubReviewAccounting,
+  gitHubReviewPricing,
   gitHubReviewReserveCost,
   gitHubReviewUsageCost,
   parseGitHubReviewProviderConfig,
@@ -138,5 +139,38 @@ describe("GitHubReviewAccounting", () => {
       },
     })
     expect(await release.release("r", "2026-11-23")).toBe(false)
+  })
+})
+
+describe("GitHub review catalog pricing", () => {
+  test("pins the configured rates into a versioned hold bound and sends it on reserve", async () => {
+    const quote = gitHubReviewPricing(config)
+    expect(quote).toBeDefined()
+    if (!quote) return
+    expect(quote.priceVersion).toBe("github-review-env-2026-12-18/gpt-review/2/0.5/8")
+    expect(quote.worstCaseUSD).toBeCloseTo((140_000 * 2 + 4_096 * 8) / 1_000_000)
+    expect(quote.reservedUSD).toBe(0.313)
+    expect(quote.pricing).toEqual({
+      kind: "github-review", guarantee: "broker-pre-call", model: "openai/gpt-review",
+      priceVersion: quote.priceVersion, worstCaseUSD: quote.worstCaseUSD, basis: "catalog-worst-case-v1",
+    })
+    const calls: Array<{ body: Record<string, unknown> }> = []
+    const accounting = new GitHubReviewAccounting("conv-1", {
+      async fetch(_url, init) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        calls.push({ body })
+        return Response.json({ ok: true, reservationID: body.reservationID, date: "2026-12-18" })
+      },
+    })
+    expect(await accounting.reserve("review-1", quote.reservedUSD, quote.pricing)).toEqual({ kind: "granted", date: "2026-12-18" })
+    expect(calls[0]?.body).toMatchObject({
+      conversationID: "conv-1:github-review", reservationID: "review-1", costUSD: 0.313,
+      pricing: quote.pricing,
+    })
+  })
+
+  test("rejects usage above the declared token caps", () => {
+    expect(() => gitHubReviewUsageCost(config, { prompt_tokens: 140_001, completion_tokens: 0 })).toThrow()
+    expect(() => gitHubReviewUsageCost(config, { prompt_tokens: 10, completion_tokens: 4_097 })).toThrow()
   })
 })

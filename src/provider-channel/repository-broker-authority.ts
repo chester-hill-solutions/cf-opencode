@@ -13,7 +13,8 @@ import { ownerIdentity } from "../workspace-owner-identity"
 import { parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { brokerEnabled, openAIKey } from "./keys"
 import { modelReservationUSD } from "./model"
-import { channelChargeBoundUSD } from "./pricing"
+import { channelModelRef } from "./pricing"
+import { builtInSpendCatalog, reservationUSDForBound, resolveSpendEntry, worstCaseBound } from "../spend-catalog"
 import { channelModel } from "./types"
 
 export const callLimit = repositoryCallLimit
@@ -40,8 +41,15 @@ export type RepositoryHost = {
   current(): Promise<RepositoryTurn | undefined>
 }
 
+function channelPricingReady(): boolean {
+  const resolved = resolveSpendEntry(builtInSpendCatalog(), channelModelRef)
+  if (resolved.kind !== "priced") return false
+  const bound = worstCaseBound(resolved.entry)
+  return bound.kind === "bounded" && reservationUSDForBound(bound.worstCaseUSD) === modelReservationUSD
+}
+
 function eligible(env: Env, intent: ObjectiveIntent) {
-  return channelChargeBoundUSD() <= modelReservationUSD && brokerEnabled(env) && !env.CONTAINER_URL && env.WORKSPACE_PINNED_STARTS === "true"
+  return channelPricingReady() && brokerEnabled(env) && !env.CONTAINER_URL && env.WORKSPACE_PINNED_STARTS === "true"
     && intent.operation === "dispatch" && intent.audience === "repository-broker"
 }
 

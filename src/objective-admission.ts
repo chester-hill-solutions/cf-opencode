@@ -3,8 +3,10 @@ import { internetPolicy } from "./internet-policy"
 import { objectiveDispatch, objectiveReview, type ObjectiveReview } from "./objective-execution"
 import type { ObjectiveRecord } from "./objective-record"
 import { modelReservationUSD, type ModelHold } from "./provider-channel/model"
+import { channelHoldPricing } from "./provider-channel/pricing"
 import { channelModel } from "./provider-channel/types"
-import { reserveUsageHold, type SettingsReservationTransaction } from "./settings-reservations"
+import { reserveUsageHold, type SettingsReservationTransaction, type StoredReservationHold } from "./settings-reservations"
+import { validHoldPricing } from "./spend-catalog"
 import type { HarnessSettings } from "./settings"
 
 export const objectiveModel = "openai/" + channelModel
@@ -66,6 +68,7 @@ async function start({ txn, key, record, settings }: Scope, start: z.infer<typeo
   const { reservationID, conversationID } = objectiveHold(pin.turnID, "")
   const held = await reserveUsageHold(budgetPort(txn), {
     reservationID, conversationID, costUSD: modelReservationUSD, budgetUSD: settings.dailyBudgetUSD,
+    pricing: channelHoldPricing("objective"),
   })
   if (held.kind === "denied") return issue(429, "The daily budget cannot cover this response.")
   if (held.kind !== "granted") return issue(503, "The usage reservation could not be verified.")
@@ -113,11 +116,20 @@ async function confirm({ record, settings, txn, link }: Scope, id: string) {
     settings.version !== link.settingsVersion || settings.onboarding.providerRevision !== link.providerRevision ||
     Date.now() - link.authorizedAt >= 60_000 || dispatchBlock(record, settings)) return stale()
   const hold = objectiveHold(id, link.date)
-  const held = await txn.get<ModelHold & { costUSD: number }>("reservation:" + hold.conversationID)
+  const held = await txn.get<StoredReservationHold>("reservation:" + hold.conversationID)
   return matchesHold(held, hold) ? new Response(null, { status: 204 }) : stale()
 }
 
-function matchesHold(held: ModelHold & { costUSD: number } | undefined, expected: ModelHold) {
+function objectivePricingMatches(pricing: StoredReservationHold["pricing"]): boolean {
+  if (pricing === undefined) return true
+  if (!validHoldPricing(pricing)) return false
+  const expected = channelHoldPricing("objective")
+  return pricing.kind === expected.kind && pricing.guarantee === expected.guarantee &&
+    pricing.model === expected.model && pricing.priceVersion === expected.priceVersion &&
+    pricing.worstCaseUSD === expected.worstCaseUSD
+}
+
+function matchesHold(held: StoredReservationHold | undefined, expected: ModelHold) {
   return held?.reservationID === expected.reservationID && held.conversationID === expected.conversationID &&
-    held.date === expected.date && held.costUSD === modelReservationUSD
+    held.date === expected.date && held.costUSD === modelReservationUSD && objectivePricingMatches(held.pricing)
 }

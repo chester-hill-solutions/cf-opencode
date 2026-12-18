@@ -19,7 +19,7 @@ import { AuthForm } from "../shared/token-form"
 import { signOut, useSession, type SessionState } from "../shared/session"
 import { agentKeyPrefix, conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
 import { readWorkLink } from "../shared/work-link"
-import { loadOverview, type Conversation, type Overview } from "./data"
+import { loadOverview, type Conversation, type Overview, type Usage } from "./data"
 import { dateTime } from "./work-data"
 import type { BranchReference } from "../../src/workspace-repository"
 import { pendingBranches, type BranchAttempt } from "./branch-recovery"
@@ -171,6 +171,55 @@ function ConnectedRow({
   )
 }
 
+function usageOvershoot(usage: Usage): string {
+  const value = usage.exposure?.overshootUSD
+  return value === undefined || value === null ? "Not measured" : money(value)
+}
+
+function usageUnknownCount(usage: Usage): number {
+  return usage.exposure?.unknown.acknowledgedCount ?? usage.unknownReconciliationCount ?? 0
+}
+
+function usageExposureNote(usage: Usage): string {
+  const defaultLabel = "Daily admission gate: gates new turns and authorized calls. It is not a provider spending cap; running or unpriced usage can exceed it."
+  const label = usage.exposure?.guarantee.label ?? defaultLabel
+  const catalog = usage.exposure ? ` Price catalog ${usage.exposure.catalogVersion}.` : ""
+  const overshoot = usage.exposure?.overshootUSD === undefined || usage.exposure?.overshootUSD === null
+    ? " Overshoot is shown only where a settled source recorded its hold." : ""
+  return label + catalog + overshoot
+}
+
+function UsageGrid({ usage }: { usage: Usage }) {
+  return (
+    <dl className="usage-grid">
+      <div>
+        <dt>Reported spend (actual)</dt>
+        <dd>{money(usage.costUSD)}</dd>
+      </div>
+      <div>
+        <dt>Reserved (worst-case holds)</dt>
+        <dd>{money(usage.exposure?.worstCaseReservedUSD ?? usage.reservedUSD)}</dd>
+      </div>
+      <div>
+        <dt>Admitted total</dt>
+        <dd>{money(usage.admittedUSD)}</dd>
+      </div>
+      <div>
+        <dt>Daily admission budget</dt>
+        <dd>{usage.budgetUSD === 0 ? "No limit" : money(usage.budgetUSD)}</dd>
+      </div>
+      <div>
+        <dt>Overshoot above holds</dt>
+        <dd>{usageOvershoot(usage)}</dd>
+      </div>
+      <div>
+        <dt>Unknown reconciliation receipts</dt>
+        <dd>{usageUnknownCount(usage)}</dd>
+      </div>
+    </dl>
+  )
+}
+
 function UsageSection({ data }: { data: Overview }) {
   const usage = data.usage.kind === "ready" ? data.usage.data : null
   return (
@@ -192,28 +241,8 @@ function UsageSection({ data }: { data: Overview }) {
         usage && (
           <>
             <p className="section-description">{usage.date} · UTC day · All amounts in USD</p>
-            <dl className="usage-grid">
-              <div>
-                <dt>Reported spend</dt>
-                <dd>{money(usage.costUSD)}</dd>
-              </div>
-              <div>
-                <dt>Reserved for turns</dt>
-                <dd>{money(usage.reservedUSD)}</dd>
-              </div>
-              <div>
-                <dt>Admitted total</dt>
-                <dd>{money(usage.admittedUSD)}</dd>
-              </div>
-              <div>
-                <dt>Daily admission budget</dt>
-                <dd>{usage.budgetUSD === 0 ? "No limit" : money(usage.budgetUSD)}</dd>
-              </div>
-            </dl>
-            <p className="connection-note">
-              Reported spend and reservations are separate. The daily budget gates new turns; an
-              admitted turn can exceed it.
-            </p>
+            <UsageGrid usage={usage} />
+            <p className="connection-note">{usageExposureNote(usage)}</p>
             {usage.historicalUsageUnreconciled && (
               <Alert className="setup-notice" role="status">
                 <AlertTitle>Some usage remains unreconciled</AlertTitle>

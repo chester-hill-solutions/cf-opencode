@@ -3,6 +3,20 @@ import { agentKeyPrefix, type AgentRef } from "../../src/tenancy"
 import { branchReference, type BranchReference } from "../../src/workspace-repository"
 import { api, ApiError } from "../shared/api"
 
+export type UsageExposure = {
+  actualUSD: number
+  reservedUSD: number
+  worstCaseReservedUSD: number
+  admittedUSD: number
+  overshootUSD: number | null
+  overshootCount: number | null
+  holds: { total: number; priced: number; legacy: number } | null
+  priceVersions: string[]
+  exposureStatus: "live" | "unavailable"
+  unknown: { acknowledgedCount: number; historicalUsageUnreconciled: boolean }
+  guarantee: { level: string; label: string; providerSideCap: string }
+  catalogVersion: string
+}
 export type Usage = {
   date: string
   costUSD: number
@@ -11,6 +25,7 @@ export type Usage = {
   budgetUSD: number
   historicalUsageUnreconciled?: boolean
   unknownReconciliationCount?: number
+  exposure?: UsageExposure
 }
 export type Conversation = { key: string; lastSeenAt: number; branch?: BranchReference }
 export type Resource<T> = { kind: "ready"; data: T } | { kind: "error"; message: string }
@@ -20,19 +35,84 @@ export type Overview = {
   conversations: Resource<Conversation[]>
 }
 
+function usageAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+}
+
+function exposureError(): Error {
+  return new Error("Usage exposure could not be read. Refresh to try again.")
+}
+
+function parseGuarantee(value: unknown): UsageExposure["guarantee"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const data = value as Record<string, unknown>
+  if (typeof data.level !== "string" || typeof data.label !== "string" || typeof data.providerSideCap !== "string") return undefined
+  return { level: data.level, label: data.label, providerSideCap: data.providerSideCap }
+}
+
+function parseUnknown(value: unknown): UsageExposure["unknown"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const data = value as Record<string, unknown>
+  if (!usageAmount(data.acknowledgedCount) || typeof data.historicalUsageUnreconciled !== "boolean") return undefined
+  return { acknowledgedCount: data.acknowledgedCount, historicalUsageUnreconciled: data.historicalUsageUnreconciled }
+}
+
+function parseExposureHolds(value: unknown): UsageExposure["holds"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const data = value as Record<string, unknown>
+  if (![data.total, data.priced, data.legacy].every(usageAmount)) return null
+  return { total: data.total as number, priced: data.priced as number, legacy: data.legacy as number }
+}
+
+function parseOptionalAmount(value: unknown): number | null | undefined {
+  if (value === null) return null
+  return usageAmount(value) ? value : undefined
+}
+
+function parseExposureCore(data: Record<string, unknown>): boolean {
+  if (![data.actualUSD, data.reservedUSD, data.worstCaseReservedUSD, data.admittedUSD].every(usageAmount)) return false
+  return typeof data.catalogVersion === "string" && Array.isArray(data.priceVersions) &&
+    data.priceVersions.every(item => typeof item === "string")
+}
+
+function parseExposureAux(data: Record<string, unknown>) {
+  const guarantee = parseGuarantee(data.guarantee)
+  const unknown = parseUnknown(data.unknown)
+  const overshootUSD = parseOptionalAmount(data.overshootUSD)
+  const overshootCount = parseOptionalAmount(data.overshootCount)
+  if (!guarantee || !unknown || overshootUSD === undefined || overshootCount === undefined) return undefined
+  return { guarantee, unknown, overshootUSD, overshootCount }
+}
+
+function parseUsageExposure(value: unknown): UsageExposure | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw exposureError()
+  const data = value as Record<string, unknown>
+  const aux = parseExposureAux(data)
+  if (!parseExposureCore(data) || !aux) throw exposureError()
+  return {
+    actualUSD: data.actualUSD as number, reservedUSD: data.reservedUSD as number,
+    worstCaseReservedUSD: data.worstCaseReservedUSD as number, admittedUSD: data.admittedUSD as number,
+    overshootUSD: aux.overshootUSD, overshootCount: aux.overshootCount,
+    holds: parseExposureHolds(data.holds),
+    priceVersions: (data.priceVersions as unknown[]).filter((item): item is string => typeof item === "string"),
+    exposureStatus: data.exposureStatus === "live" ? "live" : "unavailable",
+    unknown: aux.unknown, guarantee: aux.guarantee, catalogVersion: data.catalogVersion as string,
+  }
+}
+
 export function parseUsage(value: unknown): Usage {
   const data = value as Usage | null
   if (
     !data ||
     typeof data.date !== "string" ||
     !/^\d{4}-\d{2}-\d{2}$/.test(data.date) ||
-    ![data.costUSD, data.reservedUSD, data.admittedUSD, data.budgetUSD].every(
-      (item) => typeof item === "number" && Number.isFinite(item) && item >= 0
-    )
+    ![data.costUSD, data.reservedUSD, data.admittedUSD, data.budgetUSD].every(usageAmount)
   ) {
     throw new Error("Usage totals could not be read. Refresh to try again.")
   }
-  return data
+  const exposure = parseUsageExposure(data.exposure)
+  return exposure ? { ...data, exposure } : data
 }
 
 export function parseConversations(value: unknown, agent?: AgentRef): Conversation[] {

@@ -1,4 +1,5 @@
 import { defaultSettings, normalizeSettings, type HarnessSettings, type SettingsDefaults } from "./settings"
+import { parseHoldPricing, sameHoldPricing, validHoldPricing, type HoldPricing } from "./spend-catalog"
 
 /** Storage operations available to the portable settings reservation policy. */
 export interface SettingsReservationTransaction {
@@ -25,7 +26,8 @@ export interface ReservationRetirement {
 }
 
 export type ReserveUsageHoldResult =
-  | { kind: "granted"; reservationID: string; date: string }
+  | { kind: "granted"; reservationID: string; date: string; priceVersion?: string }
+  | { kind: "invalid_pricing" }
   | { kind: "retired"; retirement: ReservationRetirement }
   | { kind: "owner_conflict" }
   | { kind: "amount_conflict" }
@@ -81,11 +83,24 @@ function validLedgerEntry(value: unknown): value is UsageEntry {
     (entry.sourced === undefined || typeof entry.sourced === "boolean")
 }
 
-function validHold(value: unknown): value is { conversationID: string; reservationID: string; date: string; costUSD: number } {
+export interface StoredReservationHold {
+  conversationID: string
+  reservationID: string
+  date: string
+  costUSD: number
+  pricing?: HoldPricing
+}
+
+function validHold(value: unknown): value is StoredReservationHold {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const hold = value as Record<string, unknown>
-  return nonemptyString(hold.conversationID) !== undefined && nonemptyString(hold.reservationID) !== undefined &&
-    storedDate(hold.date) && finiteNonnegativeNumber(hold.costUSD) !== undefined
+  if (nonemptyString(hold.conversationID) === undefined || nonemptyString(hold.reservationID) === undefined ||
+    !storedDate(hold.date) || finiteNonnegativeNumber(hold.costUSD) === undefined) return false
+  return hold.pricing === undefined || validHoldPricing(hold.pricing)
+}
+
+export function parseStoredReservationHold(value: unknown): StoredReservationHold | undefined {
+  return validHold(value) ? value : undefined
 }
 
 function validRetirement(value: unknown): value is ReservationRetirement {
@@ -116,11 +131,13 @@ function isListLimitError(error: unknown): boolean {
 /** Run inside the storage transaction that serializes settings and usage writes. */
 export async function reserveUsageHold(
   transaction: SettingsReservationTransaction,
-  input: { conversationID: string; reservationID: string; costUSD: number; budgetUSD: number; now?: number },
+  input: { conversationID: string; reservationID: string; costUSD: number; budgetUSD: number; pricing?: HoldPricing; now?: number },
 ): Promise<ReserveUsageHoldResult> {
   const now = input.now ?? Date.now()
   const date = new Date(now).toISOString().slice(0, 10)
-  const prior = await priorReservation(transaction, input)
+  const pricing = input.pricing === undefined ? undefined : parseHoldPricing(input.pricing)
+  if (input.pricing !== undefined && !pricing) return { kind: "invalid_pricing" }
+  const prior = await priorReservation(transaction, { ...input, pricing })
   if (prior) return prior
   const totals = await reservationTotals(transaction, input.conversationID, date, now)
   if (totals.kind !== "totals") return totals
@@ -128,35 +145,55 @@ export async function reserveUsageHold(
   if (denial) return denial
   await transaction.put(`reservation:${input.conversationID}`, {
     conversationID: input.conversationID, reservationID: input.reservationID, date, costUSD: input.costUSD,
+    ...(pricing ? { pricing } : {}),
   })
-  return { kind: "granted", reservationID: input.reservationID, date }
+  return { kind: "granted", reservationID: input.reservationID, date, ...(pricing ? { priceVersion: pricing.priceVersion } : {}) }
 }
 
-async function priorReservation(
-  transaction: SettingsReservationTransaction,
-  input: { conversationID: string; reservationID: string; costUSD: number },
-): Promise<ReserveUsageHoldResult | undefined> {
-  const retired = await transaction.get<ReservationRetirement>(retirementKey(input.conversationID, input.reservationID))
-  if (retired) {
-    if (!validRetirement(retired) || retired.conversationID !== input.conversationID || retired.reservationID !== input.reservationID) {
-      return { kind: "unavailable" }
-    }
-    return { kind: "retired", retirement: retired }
+function retiredPrior(
+  retired: ReservationRetirement | undefined,
+  input: { conversationID: string; reservationID: string },
+): ReserveUsageHoldResult | undefined {
+  if (!retired) return undefined
+  if (!validRetirement(retired) || retired.conversationID !== input.conversationID || retired.reservationID !== input.reservationID) {
+    return { kind: "unavailable" }
   }
-  const existing = await transaction.get<{ conversationID: string; reservationID: string; date: string; costUSD: number }>(
-    `reservation:${input.conversationID}`,
-  )
-  if (!existing) return undefined
+  return { kind: "retired", retirement: retired }
+}
+
+function sameExistingHold(
+  existing: StoredReservationHold,
+  input: { costUSD: number; pricing?: HoldPricing },
+): boolean {
+  return existing.costUSD === input.costUSD && sameHoldPricing(existing.pricing, input.pricing)
+}
+
+function existingPrior(
+  existing: unknown,
+  input: { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing },
+): ReserveUsageHoldResult | undefined {
+  if (existing === undefined) return undefined
   if (!validHold(existing)) return { kind: "unavailable" }
   if (existing.conversationID !== input.conversationID || existing.reservationID !== input.reservationID) {
     return { kind: "owner_conflict" }
   }
-  if (existing.costUSD !== input.costUSD) return { kind: "amount_conflict" }
-  return { kind: "granted", reservationID: input.reservationID, date: existing.date }
+  if (!sameExistingHold(existing, input)) return { kind: "amount_conflict" }
+  const priceVersion = existing.pricing?.priceVersion ?? input.pricing?.priceVersion
+  return { kind: "granted", reservationID: input.reservationID, date: existing.date, ...(priceVersion ? { priceVersion } : {}) }
+}
+
+async function priorReservation(
+  transaction: SettingsReservationTransaction,
+  input: { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing },
+): Promise<ReserveUsageHoldResult | undefined> {
+  const retired = await transaction.get<ReservationRetirement>(retirementKey(input.conversationID, input.reservationID))
+  const retiredResult = retiredPrior(retired, input)
+  if (retiredResult) return retiredResult
+  return existingPrior(await transaction.get<StoredReservationHold>(`reservation:${input.conversationID}`), input)
 }
 
 type ReservationTotals = { kind: "totals"; actualUSD: number; reservedUSD: number }
-type TotalsResult = ReservationTotals | Exclude<ReserveUsageHoldResult, { kind: "granted" | "retired" | "owner_conflict" | "amount_conflict" | "denied" }>
+type TotalsResult = ReservationTotals | Exclude<ReserveUsageHoldResult, { kind: "granted" | "retired" | "owner_conflict" | "amount_conflict" | "denied" | "invalid_pricing" }>
 
 export async function reservationTotals(
   transaction: SettingsReservationTransaction,
@@ -292,7 +329,7 @@ async function persistRelease(
     input: { conversationID: string; reservationID: string; date: string; now?: number }
     key: string
     retiredKey: string
-    hold?: { conversationID: string; reservationID: string; date: string; costUSD: number }
+    hold?: StoredReservationHold
   },
 ): Promise<ReleaseUsageHoldResult> {
   const { input, key, retiredKey, hold } = context
@@ -331,7 +368,7 @@ export function effectiveDailyBudgetUSD(stored: unknown, defaults: SettingsDefau
   return normalizeSettings(stored as Partial<HarnessSettings> | undefined, defaultSettings(defaults)).dailyBudgetUSD
 }
 
-export type ReserveUsageInput = { conversationID: string; reservationID: string; costUSD: number }
+export type ReserveUsageInput = { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing }
 export type ReleaseUsageInput = { conversationID: string; reservationID: string; date: string }
 
 function requestRecord(value: unknown): Record<string, unknown> | undefined {
@@ -352,7 +389,11 @@ export function parseReserveUsageInput(value: unknown): ReserveUsageInput | unde
   const conversationID = nonemptyString(body.conversationID)
   const reservationID = nonemptyString(body.reservationID)
   const costUSD = finiteNonnegativeNumber(body.costUSD)
-  return conversationID && reservationID && costUSD !== undefined ? { conversationID, reservationID, costUSD } : undefined
+  const pricing = body.pricing === undefined ? undefined : parseHoldPricing(body.pricing)
+  if (body.pricing !== undefined && !pricing) return undefined
+  return conversationID && reservationID && costUSD !== undefined
+    ? { conversationID, reservationID, costUSD, ...(pricing ? { pricing } : {}) }
+    : undefined
 }
 
 export function parseReleaseUsageInput(value: unknown): ReleaseUsageInput | undefined {
@@ -366,10 +407,18 @@ export function parseReleaseUsageInput(value: unknown): ReleaseUsageInput | unde
     : undefined
 }
 
+function grantedResponse(result: Extract<ReserveUsageHoldResult, { kind: "granted" }>): Response {
+  return Response.json({
+    ok: true, reservationID: result.reservationID, date: result.date,
+    ...(result.priceVersion ? { priceVersion: result.priceVersion } : {}),
+  })
+}
+
 /** Shared public HTTP contract for Cloudflare and portable Settings callers. */
 export function reserveUsageResponse(result: ReserveUsageHoldResult): Response {
   switch (result.kind) {
-    case "granted": return Response.json({ ok: true, reservationID: result.reservationID, date: result.date })
+    case "granted": return grantedResponse(result)
+    case "invalid_pricing": return Response.json({ error: "reservation pricing metadata is invalid", code: "invalid_pricing" }, { status: 400 })
     case "retired": return Response.json({
       code: "reservation_retired", error: "reservation ID was already retired", retirement: result.retirement,
     }, { status: 409 })
@@ -380,9 +429,9 @@ export function reserveUsageResponse(result: ReserveUsageHoldResult): Response {
       code: "legacy_usage_requires_migration",
       error: "conversation has retained legacy usage; legacy accounting migration is required before reserving",
     }, { status: 409 })
-    case "denied": return Response.json({ ok: false, spentUSD: result.spentUSD, reservedUSD: result.reservedUSD,
-      budgetUSD: result.budgetUSD }, { status: 429 })
-    case "unavailable": return Response.json({ ok: false, error: "usage accounting inventory exceeds the supported reservation scan limit", reservation: "unavailable" }, { status: 503 })
+    case "denied": return Response.json({ ok: false, code: "budget_exceeded", spentUSD: result.spentUSD,
+      reservedUSD: result.reservedUSD, budgetUSD: result.budgetUSD }, { status: 429 })
+    case "unavailable": return Response.json({ ok: false, code: "reservation_unavailable", error: "usage accounting inventory exceeds the supported reservation scan limit", reservation: "unavailable" }, { status: 503 })
   }
 }
 
@@ -397,7 +446,10 @@ export function releaseUsageResponse(result: ReleaseUsageHoldResult): Response {
 }
 
 export function invalidReserveUsageResponse(): Response {
-  return Response.json({ error: "conversationID, reservationID, and finite nonnegative costUSD are required" }, { status: 400 })
+  return Response.json({
+    error: "conversationID, reservationID, finite nonnegative costUSD, and valid optional pricing are required",
+    code: "invalid_reservation_input",
+  }, { status: 400 })
 }
 
 export function invalidReleaseUsageResponse(): Response {

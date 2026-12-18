@@ -1,5 +1,5 @@
 import { recheckGitHubReviewSource, runGitHubReviewReport, type GitHubReviewReportOutcome, type GitHubReviewReportSource } from "../github-review-report"
-import { GitHubReviewAccounting, gitHubReviewReserveCost, gitHubReviewUsageCost, type GitHubReviewProviderConfig } from "./github-review-accounting"
+import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewReserveCost, gitHubReviewUsageCost, type GitHubReviewProviderConfig } from "./github-review-accounting"
 import { GitHubReviewJournal, sameReviewScope, type PendingReview, type ReviewScope } from "./github-review-journal"
 
 const RETRY_MS = 30_000
@@ -61,16 +61,23 @@ export class GitHubReviewRunner {
   }
 
   private async admit(run: PendingReview, config: GitHubReviewProviderConfig, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
+    const pricing = run.reservation?.pricing ?? gitHubReviewPricing(config)?.pricing
+    if (!pricing) {
+      admission.reason = "price_unknown"
+      return false
+    }
     const active = await this.options.lock(async () => {
       if (!await this.isCurrent(run)) return undefined
-      const reservation = run.reservation ?? { config, costUSD: gitHubReviewReserveCost(config) }
+      const reservation = run.reservation
+        ? { ...run.reservation, pricing: run.reservation.pricing ?? pricing }
+        : { config, costUSD: gitHubReviewReserveCost(config), pricing }
       return this.options.journal.update(run.runID, { phase: "reserving", reservation })
     })
     if (!active?.reservation) {
       admission.reason = "rule_or_scope_changed"
       return false
     }
-    const result = await this.options.accounting.reserve(active.runID, active.reservation.costUSD)
+    const result = await this.options.accounting.reserve(active.runID, active.reservation.costUSD, active.reservation.pricing)
     if (result.kind === "retry") throw new Error("GitHub review reservation acknowledgement unavailable")
     if (result.kind === "denied") {
       admission.reason = "budget_denied"
@@ -128,22 +135,33 @@ export class GitHubReviewRunner {
     return true
   }
 
+  private async reservationDate(run: PendingReview, reservation: NonNullable<PendingReview["reservation"]>): Promise<
+    { kind: "ready"; date: string } | { kind: "retry" } | { kind: "denied" }
+  > {
+    if (reservation.date) return { kind: "ready", date: reservation.date }
+    const pricing = reservation.pricing ?? gitHubReviewPricing(reservation.config)?.pricing
+    if (!pricing) return { kind: "retry" }
+    const recovered = await this.options.accounting.reserve(run.runID, reservation.costUSD, pricing)
+    if (recovered.kind === "retry") return { kind: "retry" }
+    if (recovered.kind === "denied") return { kind: "denied" }
+    await this.options.journal.update(run.runID, { reservation: { ...reservation, pricing, date: recovered.date } })
+    return { kind: "ready", date: recovered.date }
+  }
+
+  private async settledDate(run: PendingReview, outcome: GitHubReviewReportOutcome, reservation: NonNullable<PendingReview["reservation"]>): Promise<boolean> {
+    if (outcome.kind === "blocked" || !outcome.usage) return true
+    const cost = gitHubReviewUsageCost(reservation.config, outcome.usage)
+    if (!reservation.dispatchedDate) return false
+    return this.options.accounting.record(run.runID, reservation.dispatchedDate, cost)
+  }
+
   private async settleReservation(run: PendingReview, outcome: GitHubReviewReportOutcome): Promise<boolean> {
-    const { accounting, journal } = this.options
     const reservation = run.reservation
     if (!reservation) return true
-    let date = reservation.date
-    if (!date) {
-      const recovered = await accounting.reserve(run.runID, reservation.costUSD)
-      if (recovered.kind === "retry") return false
-      if (recovered.kind === "denied") return true
-      date = recovered.date
-      await journal.update(run.runID, { reservation: { ...reservation, date } })
-    }
-    if (outcome.kind !== "blocked" && outcome.usage) {
-      const cost = gitHubReviewUsageCost(reservation.config, outcome.usage)
-      if (!reservation.dispatchedDate || !await accounting.record(run.runID, reservation.dispatchedDate, cost)) return false
-    }
-    return accounting.release(run.runID, date)
+    const state = await this.reservationDate(run, reservation)
+    if (state.kind === "retry") return false
+    if (state.kind === "denied") return true
+    if (!await this.settledDate(run, outcome, reservation)) return false
+    return this.options.accounting.release(run.runID, state.date)
   }
 }

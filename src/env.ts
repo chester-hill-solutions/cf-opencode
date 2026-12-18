@@ -11,6 +11,8 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   DECISION_URL?: string
   DECISION_API_KEY?: string
   DECISION_MODEL?: string
+  /** Operator price card and token caps for the optional memory decision filter; absent disables model calls. */
+  DECISION_PROVIDER_PRICE?: string
   /** Slack adapter is optional; without these the Slack routes return 503. */
   SLACK_SIGNING_SECRET?: string
   SLACK_BOT_TOKEN?: string

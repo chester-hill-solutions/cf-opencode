@@ -538,8 +538,11 @@ repository as a JSON webhook for Pull request events.
 
 One matching rule and PR head create one turn. A completed receipt includes
 the verified source and the turn ID for `GET /api/conversations/:key/turns/:id/reply`.
-When provider usage is uncertain, the receipt preserves the hold and pauses
-dispatch for that conversation. [Review run plan](docs/roadmap.md#agent-automations).
+The configured rates form a versioned catalog entry. Each review reserves the
+worst-case bound for 140,000 input tokens and 4,096 output tokens, checks the input
+bound before dispatch, and rejects usage above those caps as unknown. When provider
+usage is uncertain, the receipt preserves the hold and pauses dispatch for that
+conversation. [Review run plan](docs/roadmap.md#agent-automations).
 
 ### Harness feedback (optional)
 

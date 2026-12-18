@@ -7,6 +7,8 @@ import { reservationRetirementKey } from "../settings-reservations"
 import { agentKeyPrefix, type AgentRef } from "../tenancy"
 import { agentSettingsName, settingsAgent } from "../vault"
 import { modelReservation, modelReservationUSD } from "./model"
+import { channelModelRef, channelPriceVersion } from "./pricing"
+import { validHoldPricing } from "../spend-catalog"
 import type { Session } from "./repository-turn"
 
 export const resultLedgerPath = "/repository-result-ledger"
@@ -60,12 +62,15 @@ export async function confirmedRepositoryCosts(env: Env, actor: AgentRef, sessio
   return result.data
 }
 
-const active = hold.extend({ costUSD: z.literal(modelReservationUSD) })
+const active = hold.extend({ costUSD: z.literal(modelReservationUSD), pricing: z.unknown().optional() })
 const retired = hold.extend({
   reason: z.literal("released"), released: z.literal(true), retiredAt: z.int().nonnegative(),
   operatorReceiptID: z.string().min(1).max(256).optional(),
 })
-const source = charge.extend({ sourceKind: z.literal("native"), date: z.iso.date(), updatedAt: z.int().nonnegative() })
+const source = charge.extend({
+  sourceKind: z.literal("native"), date: z.iso.date(), updatedAt: z.int().nonnegative(),
+  reservedUSD: amount.optional(), priceVersion: z.string().optional(),
+})
 const aggregate = charge.extend({ sourced: z.literal(true), updatedAt: z.int().nonnegative() })
 
 function matchesHold(expected: Attempt["hold"], actual: Attempt["hold"]) {
@@ -104,10 +109,20 @@ async function checkUnknownReceipt(txn: DurableObjectTransaction, item: Attempt,
 
 type Inventory = Awaited<ReturnType<typeof inventory>>
 
+function validActiveHold(value: unknown): boolean {
+  const parsed = active.safeParse(value)
+  if (!parsed.success) return false
+  const pricing = parsed.data.pricing
+  if (pricing === undefined) return true
+  return validHoldPricing(pricing) && pricing.priceVersion === channelPriceVersion &&
+    pricing.model === channelModelRef && pricing.kind === "broker-call" && pricing.guarantee === "broker-pre-call"
+}
+
 async function verifyUnknown(txn: DurableObjectTransaction, item: Attempt, rows: Inventory, retirement: unknown) {
   const key = "reservation:" + item.hold.conversationID
   if (item.phase === "uncertain" && retirement === undefined) {
-    if (!matchesHold(item.hold, active.parse(rows.holds.get(key)))) throw invalid()
+    const stored = rows.holds.get(key)
+    if (!validActiveHold(stored) || !matchesHold(item.hold, active.parse(stored))) throw invalid()
     rows.holds.delete(key)
     return modelReservationUSD
   }
@@ -116,6 +131,23 @@ async function verifyUnknown(txn: DurableObjectTransaction, item: Attempt, rows:
   if (!matchesHold(item.hold, release)) throw invalid()
   if (item.phase === "reconciled" && release.operatorReceiptID !== item.receiptID) throw invalid()
   if (release.operatorReceiptID) await checkUnknownReceipt(txn, item, release.operatorReceiptID)
+  return 0
+}
+
+function matchesSourceEvidence(entry: z.infer<typeof source>): boolean {
+  return (entry.reservedUSD === undefined || entry.reservedUSD === modelReservationUSD) &&
+    (entry.priceVersion === undefined || entry.priceVersion === channelPriceVersion)
+}
+
+function verifySettledCall(item: Extract<Attempt, { phase: "settled" }>, rows: Inventory, retirement: unknown, daily: unknown): number {
+  const { date, conversationID, reservationID } = item.hold
+  const release = retired.parse(retirement)
+  if (release.operatorReceiptID || !matchesHold(item.hold, release)) throw invalid()
+  const sourceKey = "usage-source:" + JSON.stringify([conversationID, reservationID, reservationID])
+  const entry = source.parse(rows.sources.get(sourceKey))
+  rows.sources.delete(sourceKey)
+  if (entry.date !== date || !matchesCharge(item.charge, entry) || !matchesCharge(item.charge, aggregate.parse(daily))) throw invalid()
+  if (!matchesSourceEvidence(entry)) throw invalid()
   return 0
 }
 
@@ -129,13 +161,7 @@ async function verifyCall(txn: DurableObjectTransaction, item: Attempt, rows: In
     if (daily !== undefined) throw invalid()
     return verifyUnknown(txn, item, rows, retirement)
   }
-  const release = retired.parse(retirement)
-  if (release.operatorReceiptID || !matchesHold(item.hold, release)) throw invalid()
-  const sourceKey = "usage-source:" + JSON.stringify([conversationID, reservationID, reservationID])
-  const entry = source.parse(rows.sources.get(sourceKey))
-  rows.sources.delete(sourceKey)
-  if (entry.date !== date || !matchesCharge(item.charge, entry) || !matchesCharge(item.charge, aggregate.parse(daily))) throw invalid()
-  return 0
+  return verifySettledCall(item, rows, retirement, daily)
 }
 
 function checkIdentities({ prefix, calls }: z.infer<typeof lookup>) {

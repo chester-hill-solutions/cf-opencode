@@ -45,9 +45,17 @@ type Upstream = {
   changeHeadOnPullRead?: number
   providerThrows?: boolean
   pullUnavailable?: boolean
+  providerUsage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
 }
 
-function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHeadOnPullRead" | "providerThrows" | "pullUnavailable"> = {}): Upstream {
+function providerUsage(upstream: Upstream) {
+  return {
+    prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 0 },
+    ...(upstream.providerUsage ?? {}),
+  }
+}
+
+function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHeadOnPullRead" | "providerThrows" | "pullUnavailable" | "providerUsage"> = {}): Upstream {
   const upstream: Upstream = { providerCalls: [], currentHead: initialHead, pullReads: 0, ...options }
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init)
@@ -69,7 +77,7 @@ function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHead
       if (upstream.providerThrows) throw new Error("synthetic provider connection lost")
       return Response.json({
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Review: src/change.ts adds one line.", refusal: null } }],
-        usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 0 } },
+        usage: providerUsage(upstream),
       })
     }
     throw new Error(`unexpected external request: ${url.origin}${url.pathname}`)
@@ -216,7 +224,10 @@ describe("GitHub review automation Worker flow", () => {
       retirement: await runtime.storage.get<{ reason?: string; released?: boolean }>(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       hold: await runtime.storage.get(`reservation:${ledgerID}`),
     }))
-    expect(accounting.source).toMatchObject({ input: 100, output: 10 })
+    expect(accounting.source).toMatchObject({
+      input: 100, output: 10, reservedUSD: 0.003,
+      priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+    })
     expect(accounting.retirement).toMatchObject({ reason: "released", released: true })
     expect(accounting.hold).toBeUndefined()
   }, 20_000)
@@ -302,12 +313,47 @@ describe("GitHub review automation Worker flow", () => {
     const runID = read.unconfirmed?.runID
     if (!runID) throw new Error("unconfirmed receipt did not retain its run ID")
     const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
-      hold: await runtime.storage.get<{ reservationID?: string }>(`reservation:${ledgerID}`),
+      hold: await runtime.storage.get<{
+        reservationID?: string; costUSD?: number
+        pricing?: { kind?: string; model?: string; priceVersion?: string; worstCaseUSD?: number }
+      }>(`reservation:${ledgerID}`),
       retirement: await runtime.storage.get(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
     }))
-    expect(accounting.hold?.reservationID).toBe(runID)
+    expect(accounting.hold).toMatchObject({
+      reservationID: runID, costUSD: 0.003,
+      pricing: {
+        kind: "github-review", model: "openai/fixture-model",
+        priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+      },
+    })
     expect(accounting.retirement).toBeUndefined()
+    expect(accounting.source).toBeUndefined()
+  }, 20_000)
+
+  it("treats provider usage above the declared caps as unknown and retains the hold", async () => {
+    const key = defaultConversationKey(`github-review:usage-cap:${crypto.randomUUID()}`)
+    const upstream = mockUpstream(headSHA, { providerUsage: { prompt_tokens: 100, completion_tokens: 5_000, total_tokens: 5_100 } })
+    const connection = await configureRule(key)
+    await deferReviewWake(key)
+    expect((await deliver(key, connection, deliveryID())).status).toBe(202)
+    await driveReviewJob(key)
+    const read = await (await api(key, "automation/github/review")).json() as {
+      pending: unknown[]; unconfirmed: { runID: string; status: string } | null
+    }
+    expect(read.pending).toEqual([])
+    expect(read.unconfirmed).toMatchObject({ status: "unconfirmed" })
+    expect(upstream.providerCalls).toHaveLength(1)
+    const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
+      (instance as unknown as { ctx: { id: string } }).ctx.id.toString() + ":github-review")
+    const runID = read.unconfirmed?.runID
+    if (!runID) throw new Error("unconfirmed receipt did not retain its run ID")
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
+      hold: await runtime.storage.get<{ reservationID?: string; pricing?: { priceVersion?: string } }>(`reservation:${ledgerID}`),
+      source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
+    }))
+    expect(accounting.hold?.reservationID).toBe(runID)
+    expect(accounting.hold?.pricing?.priceVersion).toContain("github-review-env-2026-12-18/fixture-model")
     expect(accounting.source).toBeUndefined()
   }, 20_000)
 
