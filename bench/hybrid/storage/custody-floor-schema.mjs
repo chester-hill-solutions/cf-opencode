@@ -1,7 +1,7 @@
 // Strict schemas, canonical digests and record validators for synthetic custody-floor fixtures.
 // No production runtime wiring, Cloudflare surface, network call or independent custody claim.
 import { createHash } from "node:crypto"
-import { compactVerify, importSPKI } from "jose"
+import { CompactSign, compactVerify, importPKCS8, importSPKI } from "jose"
 import { WRITER_HASH, WRITER_UUID } from "./workspace.mjs"
 
 export const CUSTODY_SYNTHETIC_LABEL = "synthetic-fixture-only-not-independent-custody"
@@ -25,6 +25,11 @@ export const CUSTODY_SIGNATURE_TYPES = Object.freeze({
   mapping: "aboiteau-custody-tenant-mapping-v1",
   lineage: "aboiteau-custody-key-lineage-v1",
   authorization: "aboiteau-custody-restore-authorization-v1",
+})
+/** Purpose-to-algorithm pairs accepted by the shared signed key-lineage record. */
+export const KEY_LINEAGE_PURPOSES = Object.freeze({
+  "archive-encryption": "ABO1-AES-256-GCM",
+  "vault-credential-encryption": "VAULT-AES-256-GCM",
 })
 
 export const HEAD_FILE = "floor-head.json"
@@ -187,6 +192,13 @@ export function validateExpected(value) {
   return value
 }
 
+export async function signCustodyRecord(payload, privatePem, headerType) {
+  const key = await importPKCS8(privatePem, "ES256")
+  const bytes = encoder.encode(canonicalCustodyJson(payload))
+  const signature = await new CompactSign(bytes).setProtectedHeader({ typ: headerType, alg: "ES256" }).sign(key)
+  return { ...payload, signature }
+}
+
 export async function verifySignature(record, anchor, headerType, label) {
   const { signature, ...payload } = record
   let key
@@ -304,8 +316,9 @@ export function validateKeyLineage(value) {
   literal(value.version, 1, "key lineage version")
   idValue(value.keyID, "key lineage keyID")
   validateScopeFields(value, "key lineage")
-  literal(value.purpose, "archive-encryption", "key lineage purpose")
-  literal(value.algorithm, "ABO1-AES-256-GCM", "key lineage algorithm")
+  const expectedAlgorithm = KEY_LINEAGE_PURPOSES[value.purpose]
+  if (!expectedAlgorithm) refuse("key lineage purpose is unsupported")
+  literal(value.algorithm, expectedAlgorithm, "key lineage algorithm")
   if (!["active", "rotated", "revoked"].includes(value.state)) refuse("key lineage state is unsupported")
   if (value.supersedes !== null) idValue(value.supersedes, "key lineage supersedes")
   if (value.revokedAt !== null) integerValue(value.revokedAt, "key lineage revokedAt", 0)

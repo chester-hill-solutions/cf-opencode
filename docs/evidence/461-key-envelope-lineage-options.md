@@ -1,12 +1,17 @@
 # #461 key-envelope and Vault/archive key-lineage options
 
-**Investigation and design only · 2026-12-18 · base `ef37695` · branch `delivery/461-key-lineage-options`**
+**Design brief and bounded reference fixture · 2026-12-18 · design base `ef37695` · fixture slice base `316815bd` · branch `delivery/461-key-lineage-ref`**
 
 ## 1. Status and scope
 
 This brief changes no runtime behavior, schema, default, test, roadmap gate or
 qualification claim. It is a bounded design/options document for
 [#461](https://github.com/chester-hill-solutions/cf-opencode/issues/461) only.
+The recommended synthetic fixture/reference slice `PORT-3-KEY-LINEAGE-REFERENCE`
+is now implemented under `bench/hybrid/storage/` and recorded in
+[§9](#9-bounded-reference-fixture-slice-and-local-evidence); it adds no
+production wiring, production schema/default/dispatch/Cloudflare change or
+authority/custody claim.
 The canonical plan remains [the roadmap](../roadmap.md#hybrid-execution), the
 live task list remains [the register](../../TODO.md), and the current store
 remains authoritative. [#456](https://github.com/chester-hill-solutions/cf-opencode/issues/456)
@@ -27,7 +32,7 @@ here.
 | Host-supplied identity and legacy derivation scope | [`src/vault.ts`](../../src/vault.ts) maps an agent to `<tenant>:<agent>` (`agentVaultWorkspace`), derives a Settings DO vault workspace only from its own name (`settingsVaultWorkspace`), and defaults the legacy unscoped workspace to `workspaceID(env) = WORKSPACE_ID ?? "default"`. [`src/workspace-credential-vault.ts`](../../src/workspace-credential-vault.ts) uses `legacy/<workspaceID>` for pre-tenancy credentials. [`src/conversation.ts`](../../src/conversation.ts) passes `workspaceID(env)` to checkpoints; [`src/index.ts`](../../src/index.ts) stores the onboarding seed with `deriveWorkspaceKey(master, workspaceID(env))`. [`tests/tenancy-isolation.test.ts`](../../tests/tenancy-isolation.test.ts) and [`test/agent-settings.test.ts`](../../test/agent-settings.test.ts) show agent vault workspaces are distinct. [`docs/runbooks/tenancy-cutover.md`](../runbooks/tenancy-cutover.md) records that legacy vault secrets are re-encrypted into `default:default` because ciphertext is workspace-bound, while the legacy `global` DO and `account/state.tar.gz` remain untouched and readable in explicit legacy mode. | No authenticated migration manifest records original derivation scope, archive-to-key mapping or legacy key lineage for production. [`docs/design/r1-agent-boundary.md`](../design/r1-agent-boundary.md) still lists "derive the archive key from `VAULT_MASTER_KEY` + tenant id" as an open decision; the current archive path uses the legacy `workspaceID(env)` scope, not the tenant/agent id. Legacy Vault ciphertext is bound only by the stored workspace tuple and HKDF key; changing scope cannot be done by copying raw storage. |
 | ABO1 archive framing and archive key selection | [`src/archive-crypto.ts`](../../src/archive-crypto.ts) writes magic `ABO1` plus a 32-bit chunk size, then frames of a 12-byte IV plus a 32-bit final flag/length plus ciphertext/tag; each frame authenticates its index and the final sentinel as AES-256-GCM AAD. [`tests/archive-crypto.test.ts`](../../tests/archive-crypto.test.ts) proves empty/small/multi-chunk and stream round-trips, rejects a different tenant key, truncation/tampering and missing final frame, and confirms plaintext is absent. [`src/conversation/archive-keys.ts`](../../src/conversation/archive-keys.ts) builds a ring from `VAULT_MASTER_KEY` and comma-separated `VAULT_MASTER_KEY_PREVIOUS`, derives keys with HKDF, and selects by `archiveKeyId` (first 8 bytes of SHA-256 over `archive-key\n<workspaceID>\n<master>`, 16 hex chars). [`test/archive-keyring.test.ts`](../../test/archive-keyring.test.ts) proves rotation selection and refusal to guess an unnamed archive when more than one master exists. [`src/archive-policy.ts`](../../src/archive-policy.ts) has an explicit `ALLOW_PLAINTEXT_ARCHIVES=1` opt-out for legacy surfaces when no master is set; [`tests/archive-policy.test.ts`](../../tests/archive-policy.test.ts) covers it. | The ABO1 header, every frame AAD and the ciphertext contain **no key ID, tenant/agent/scope, purpose, revision or lineage**. `keyId` is only optional object metadata written outside the ciphertext by `archiveMetadata` (`src/archive-metadata.ts`) in [`checkpoints.ts`](../../src/conversation/checkpoints.ts), [`source-checkpoint.ts`](../../src/conversation/source-checkpoint.ts), [`provider-repair.ts`](../../src/conversation/provider-repair.ts) and [`workspace-check-dispatcher.ts`](../../src/conversation/workspace-check-dispatcher.ts); it is not authenticated by ABO1, and restore selects a key from that metadata. [`docs/runbook.md`](../runbook.md) requires operators to retain `VAULT_MASTER_KEY_PREVIOUS` manually. There is no per-archive data key, key envelope, wrap/unwrap, lineage record/chaining or serialized re-encryption/rewrap workflow. |
 | Credential catalog, broker validation and encoding | [`src/settings-credentials.ts`](../../src/settings-credentials.ts) routes `credentialUse` through `credentialUseResponse` with `@chester-hill-solutions/credential-catalog` and `credentialOperations`; `readNamedSecret` decides before touching the vault. [`tests/credential-broker.test.ts`](../../tests/credential-broker.test.ts) proves catalog-based header attachment, redaction, unknown/missing refusal, policy denial before reads and audit redaction. [`tests/vault-records.test.ts`](../../tests/vault-records.test.ts) proves migration preserves the existing `v2:` ciphertext and record fields. | No key-lineage adapter exists around these paths. Any future change must not alter catalog names, credential validation, `v2:` encoding or the broker's refusal/redaction behavior; no envelope logic is wired into credentials today. |
-| Synthetic custody-floor key lineage and raw key file | [`bench/hybrid/storage/custody-floor.mjs`](../../bench/hybrid/storage/custody-floor.mjs), [`custody-floor-schema.mjs`](../../bench/hybrid/storage/custody-floor-schema.mjs), [`custody-floor-fixture.mjs`](../../bench/hybrid/storage/custody-floor-fixture.mjs), [`custody-floor-cli.mjs`](../../bench/hybrid/storage/custody-floor-cli.mjs), [`custody-floor.test.mjs`](../../bench/hybrid/storage/custody-floor.test.mjs) and [`custody-floor-cli.test.mjs`](../../bench/hybrid/storage/custody-floor-cli.test.mjs) implement a synthetic ES256-signed `aboiteau-custody-key-lineage` record (keyID `archive-key-synthetic-a`, scope fields, purpose `archive-encryption`, algorithm `ABO1-AES-256-GCM`, state `active/rotated/revoked`, `supersedes`, `revokedAt`, `issuedAt`, signature), and bind its digest across mapping, manifest, key references, floor and authorization. Verifier refuses wrong key material/ID, tampered/revoked lineage, wrong tenant/scope/namespace, tamper/truncation and missing/extra fields with zero writes. Tests scan output/head for raw key material and disprove network/Cloudflare surface. | Lineage signing uses synthetic private keys checked into the fixture; the archive key is a raw 32-byte constant `FIXTURE_ARCHIVE_KEY_BASE64 = Buffer.alloc(32, 0x5a).toString("base64")` imported directly as AES-GCM; `rawArchiveKeyBase64` is returned by the fixture. The CLI reads `--key-file` strictly as `{keyID, key}` raw 32-byte base64. There is no wrapping by a separately held recovery key, no per-archive random data key, no envelope schema or unwrap contract, no rotation chain enforcement beyond the record's own state/timestamp checks, no revoked-revision lookup across lineage revisions, and no recovery-key custody. Follows the explicit gaps in [`docs/custody-acceptance.md`](../custody-acceptance.md) ("#461 key envelope/lineage" is fixture-only with raw local key file; CUST-06, CUST-10, CUST-36) and [`docs/evidence/455-custody-options.md`](455-custody-options.md) (recovery keys and key lineage remain #461). |
+| Synthetic custody-floor key lineage and raw key file | [`bench/hybrid/storage/custody-floor.mjs`](../../bench/hybrid/storage/custody-floor.mjs), [`custody-floor-schema.mjs`](../../bench/hybrid/storage/custody-floor-schema.mjs), [`custody-floor-fixture.mjs`](../../bench/hybrid/storage/custody-floor-fixture.mjs), [`custody-floor-cli.mjs`](../../bench/hybrid/storage/custody-floor-cli.mjs), [`custody-floor.test.mjs`](../../bench/hybrid/storage/custody-floor.test.mjs) and [`custody-floor-cli.test.mjs`](../../bench/hybrid/storage/custody-floor-cli.test.mjs) implement a synthetic ES256-signed `aboiteau-custody-key-lineage` record (keyID `archive-key-synthetic-a`, scope fields, purpose `archive-encryption`, algorithm `ABO1-AES-256-GCM`, state `active/rotated/revoked`, `supersedes`, `revokedAt`, `issuedAt`, signature), and bind its digest directly in the archive manifest, payload key references and signed floor record. The existing tenant mapping carries only `keyID` (not the lineage digest) and authorization carries the archive/manifest/floor digests, so lineage binding is direct in the manifest/key references/floor and transitive through the signed floor/manifest digests for the tenant mapping and authorization. Verifier refuses wrong key material/ID, tampered/revoked lineage, wrong tenant/scope/namespace, tamper/truncation and missing/extra fields with zero writes. Tests scan output/head for raw key material and disprove network/Cloudflare surface. | Lineage signing uses synthetic private keys checked into the fixture; the archive key is a raw 32-byte constant `FIXTURE_ARCHIVE_KEY_BASE64 = Buffer.alloc(32, 0x5a).toString("base64")` imported directly as AES-GCM; `rawArchiveKeyBase64` is returned by the fixture. The CLI reads `--key-file` strictly as `{keyID, key}` raw 32-byte base64. There is no wrapping by a separately held recovery key, no per-archive random data key, no envelope schema or unwrap contract, no rotation chain enforcement beyond the record's own state/timestamp checks, no revoked-revision lookup across lineage revisions, and no recovery-key custody. Follows the explicit gaps in [`docs/custody-acceptance.md`](../custody-acceptance.md) ("#461 key envelope/lineage" is fixture-only with raw local key file; CUST-06, CUST-10, CUST-36) and [`docs/evidence/455-custody-options.md`](455-custody-options.md) (recovery keys and key lineage remain #461). |
 | Existing ES256/JWS signing pattern | [`src/trace-bundle.ts`](../../src/trace-bundle.ts) uses `jose` `CompactSign`/`compactVerify` with `{ typ, alg: "ES256" }`, strict canonical payload/header checks, signed receipt digest and `checkedTrace` during sealing. The custody-floor fixture uses the same `jose` ES256 compact-JWS primitive over canonical JSON records with distinct trust anchors for floor signer, mapping signer, key authority and operator authorizer. | The trace pattern is proof/log payload-specific and not a key-management API. There is no production key-authority signer, trust-anchor distribution, recovery-key holder or envelope verifier; limited to synthetic fixtures and existing trace bundles. |
 
 **Missing capabilities (the #461 gap):**
@@ -144,12 +149,16 @@ first #461 slice.
   metadata. Raw data key, recovery key and legacy master never appear in the
   archive, manifest, envelope metadata, logs, traces, argv, environment, execution
   mounts, database paths or exports.
-- **K4 — Revocation and rotation refusal.** A revoked revision/key or inactive
-  lineage refuses before decryption, destination creation or activation even when
-  ciphertext and key material are otherwise valid. A `rotated` old key remains
-  usable only for archives whose authenticated legacy/current reference names it;
-  new archives use the new active revision. Rotation/revocation is serialized per
-  scope/archive and cannot silently fall back.
+- **K4 — Revocation, rotation and inactive-for-new-writes refusal.** A revoked
+  revision/key refuses decryption, destination creation, activation and new
+  writes before any effect even when ciphertext and key material are otherwise
+  valid. A key or lineage revision that is inactive for new writes (for example a
+  `rotated` old key or any state other than the active lineage tip) refuses new
+  encryption, writes and activation. A `rotated` old key remains usable only for
+  reads/restores whose authenticated legacy/current reference names it and its
+  exact signed lineage record; new archives use the new active revision.
+  Rotation/revocation is serialized per scope/archive and cannot silently fall
+  back.
 - **K5 — Fail-closed recovery and no plaintext fallback.** Wrong agent/tenant/scope,
   wrong key/recovery key, missing key, malformed/unsupported envelope, tampered
   signature/digest, deleted/omitted lineage or incompatible mapping refuses before
@@ -212,12 +221,40 @@ and `custody-floor`), no roadmap gate or schema/default/dispatch change.
 
 - **Reference records/module:** `key-envelope.mjs` (with strict schema/declarations
   and fixture builder) defining canonical signed `ArchiveKeyEnvelopeV1`,
-  `ArchiveKeyLineageV1` and `LegacyArchiveKeyMappingV1`, wrap/unwrap using
-  WebCrypto `AES-KW` or `AES-GCM` (decision recorded), serialized revision
-  create/rotate/revoke, envelope-bound archive encrypt/decrypt and legacy-scope
-  read. Reuse `encryptBytes`/`decryptBytes`/`encryptTransform` from
+  `LegacyKeyMappingV1` and a lineage history reusing the existing
+  `CustodyKeyLineageV1` record shape/format/ES256 header from
+  `custody-floor`, wrap/unwrap using WebCrypto, serialized revision
+  create/rotate/revoke via optimistic CAS, envelope-bound archive encrypt/decrypt
+  and legacy-scope read. Reuse `encryptBytes`/`decryptBytes` from
   `src/archive-crypto.ts` and the existing ES256 signing/canonical JSON pattern
   from `custody-floor`/`trace-bundle.ts`.
+  **Chosen wrap format:** AES-256-GCM key wrap (`wrapKey`/`unwrapKey`, 256-bit
+  recovery KEK, fresh 96-bit IV, 48-byte wrapped 32-byte data key) with AAD equal
+  to canonical JSON of the signed envelope metadata excluding `signature` and
+  `wrap`. The envelope signature covers all metadata and wrap fields, so wrong
+  metadata/recovery key, tampered wrap IV/ciphertext or metadata tampering fails
+  before ABO1 decryption.
+  **Lineage reuse/extension:** lineage records keep the existing
+  `aboiteau-custody-key-lineage` format, `aboiteau-custody-key-lineage-v1` header
+  and fields. A key ID has ordered signed state records (`active` ->
+  `rotated`/`revoked`, no resurrection after `revoked`); `supersedes` links the
+  rotation chain, the effective state is the latest record for the key ID, and a
+  rotated predecessor needs a signed successor. Envelopes bind the exact signed
+  lineage record digest plus the chain revision; new writes require the active
+  tip's latest digest, while reads allow an active or rotated key only through
+  that authenticated digest. The fixture schema's shared purpose/algorithm table
+  gains `vault-credential-encryption`/`VAULT-AES-256-GCM` for legacy Vault key
+  lineage alongside the existing archive pair; no second lineage record format
+  is introduced.
+  **New key-mapping records are not the existing tenant mapping:** the new signed
+  `LegacyKeyMappingV1` binds legacy archive/Vault target digests, original
+  derivation workspace/key reference and a lineage digest; it is signed by the
+  key-authority anchor. It is distinct from the existing custody-floor
+  `CustodyTenantMappingV1` (restore principal/agent/account/archive namespace
+  mapping signed by `mappingSignerSPKI`) and does not replace, alter or merge
+  that tenant mapping, the floor/authorization records or the four distinct
+  fixture anchor roles. The existing custody-floor verifier and trust anchors
+  stay unchanged.
 - **Fixture keys (synthetic only):** a fresh random per-archive data key generated
   at runtime (never a checked-in raw archive key); a fixture-only recovery key held
   in a separate B-side root; distinct ES256 key-authority trust anchor alongside
@@ -241,14 +278,14 @@ and `custody-floor`), no roadmap gate or schema/default/dispatch change.
 | **T2** | Wrong agent/tenant/workspace/ledger scope, wrong derived key, missing key and wrong key material for T1 and new envelopes. | Typed refusal before decrypt/output/activation; zero writes; no secret in error/log/report. | Acceptance bullet 1 (wrong agent, missing key). |
 | **T3** | Revoked revision/lineage (`state: revoked`, `revokedAt`), stale/inactive revision, mismatched keyID/lineage digest, missing or malformed envelope/recovery key; rotated old key with authenticated old reference. | Revoked/missing/mismatched refuses with zero writes; old rotated archive remains readable only via its authenticated old reference; no fallback to active key. | Acceptance bullet 1 (revoked revision, missing key), bullet 2; K4. |
 | **T4** | Concurrent readers and two writers/rotators on one key lineage/archive: race at revision commit; reader during rotation; stale writer resumes after new revision. | One revision commits; stale writer refused at CAS/commit with zero lost update; reads observe complete old or new state, never torn/half envelope. | Acceptance bullet 1 (concurrent use and rotation); K7. |
-| **T5** | Restore an old encrypted archive (legacy scope/key ref) and a new encrypted archive (fresh per-archive data key + wrapped envelope) with authenticated key references and original scope. | Both restore exact payloads; wrong scope/key/reference/digest refuses; envelope binds archive/manifest/cut/lineage digests. | Acceptance bullet 2 (old/new restore, authenticated refs, original scope). |
+| **T5** | Restore an old encrypted archive (legacy scope/key ref) and a new encrypted archive (fresh per-archive data key + wrapped envelope) with authenticated key references and original scope. | Both restore exact payloads; wrong scope/key/reference/digest refuses; envelope binds archive descriptor digest/byte length, scope, revision and lineage digest (custody manifest/cut digests remain bound by custody-floor floor/manifest records and are not duplicated inside this bounded envelope). | Acceptance bullet 2 (old/new restore, authenticated refs, original scope). |
 | **T6** | Incompatible mapping: key reference/envelope/lineage vs expected tenant/agent/workspace/ledger scope, key ID/revision, algorithm, archive digest or original derivation scope mismatch; incompatible baseline vault record. | Refuses before activation: 0 destination creates/puts/head/credential-injection/runtime-mount changes; existing backup/head byte-identical. | Acceptance bullet 2 (incompatible mapping stops before activation); K5–K6. |
 | **T7** | Separate recovery-key custody: archive + envelope delivered without raw data key; recovery key only in isolated B-side root/process; A-side export and envelope contain only wrapped key; wrong/missing recovery key. | B-side unwrap succeeds only with correct recovery key over separate synthetic path; A/runtime fixture never receives/retains recovery key or raw data key; unwrap failure refuses. | Acceptance bullet 3 (separate recovery-key custody); #455 terms. |
 | **T8** | No plaintext fallback: missing/wrong/revoked key, malformed/unsupported envelope version/algorithm, removed lineage, legacy record with no mapping; compare with legacy `ALLOW_PLAINTEXT_ARCHIVES` control. | Protected path refuses without writing/streaming plaintext; no silent skip/empty archive; destination/head unchanged. | Acceptance bullet 3 (no plaintext fallback); K5. |
 | **T9** | Restart during re-encryption/rewrap/rotation at three windows: after new ciphertext write before publication, after publication before old-key retirement, before/after lineage commit. | Old archive + old key reference/backup remains decryptable; new archive either complete and verifiable or absent; retry resumes once; old key never retired while a retained archive names it. | Acceptance bullet 3 (restart during re-encryption with backups usable); K7. |
 | **T10** | Credential-catalog validation/encoding regression: provider credential names through migrated legacy Vault record/wrapper, broker header attach/redaction/policy refusal/audit redaction. | Catalog names, `v2:` encoding, validation and redaction behavior unchanged; no plaintext stored in record or envelope. | Change: preserve credential-catalog validation and encoding; Verification named tests. |
-| **T11** | Marker-secret scan across synthetic logs, manifests, envelopes, lineage/mapping, head, reports, archive plaintext checks, child-process environment and argv, with unique marker values for data key, recovery key, legacy master, signing private keys and credential. | Zero marker occurrences in forbidden outputs/env/argv/manifests/artifacts; CLI/fixture receives file paths/channels only, never raw secret values in argv/environment. | Verification: scan synthetic logs, manifests and execution environments for marker secrets; K9. |
-| **T12** | Upstream Vault 0.9.0 contract probe (expected failing/documented gap): attempt revision/CAS, purpose/key-name AAD or lineage/revocation read/write through package `./core` API. | Reproduces the missing contract as a red test/recorded gap; no upstream API proposal or production change until this failing test is committed and owners agree. | Issue Change: "Require a failing contract test before proposing any upstream API change"; Option C gate. |
+| **T11** | Marker-secret scan across synthetic logs, lineage/envelope/archive stores/head/journal, legacy mappings/records, reports/safe summaries, error objects/stacks, child-process stdout/stderr, argv and empty environment, plus archive plaintext checks, with unique markers for the data key (raw/base64/hex), recovery key (raw/base64/hex), legacy masters, signing private keys/PEM chunks, credential, payload plaintext and a database-path marker. Allowed exceptions only: transient in-memory plaintext/data key, the separate B-side recovery-key file itself, and the outbound provider request header; scan helper and safe-summary serializer are negative-controlled with a deliberate leak/forbidden field. | Zero marker occurrences in forbidden outputs/env/argv/manifests/artifacts/summaries/errors; CLI/fixture receives file paths/channels only, never raw secret values in argv/environment; safe-summary helper refuses secret-shaped fields and marker values. | Verification: scan synthetic logs, manifests and execution environments for marker secrets; K9. |
+| **T12** | Upstream Vault 0.9.0 contract probe (red gap sentinel): snapshot package `./core` exports and behavior for revision/CAS, purpose/key-name AAD and lineage/revocation read/write. | The committed probe passes only while the documented 0.9.0 gaps are present (missing exports, stale extra revision argument accepted, ciphertext readable under a renamed key, old revision still readable); any export/behavior change turns the probe red/failing so owners must decide an upstream contract first. No upstream package or production change is made in this slice. | Issue Change: "Require a failing contract test before proposing any upstream API change"; Option C gate. |
 
 **Where it plugs into existing fixtures:** the reference builder can be invoked by
 a new `key-envelope.test.mjs` alongside existing `custody-floor.test.mjs` and
@@ -335,3 +372,150 @@ behavior, key wrapping/envelope, revocation/rotation, recovery-key delivery or
 custody ceremony was implemented or executed. No real host, custodian, operator,
 hardware token, offline media, denied-Cloudflare verifier, #456 durability proof
 or #455 custody qualification was run. No roadmap gate changed.
+
+
+## 9. Bounded reference fixture slice and local evidence
+
+**Branch `delivery/461-key-lineage-ref` · base `316815bd3638852751893c8580ef8aa520f90dca` · 2026-12-18 · synthetic fixture/reference only**
+
+### 9.1 Implemented files and reuse
+
+The bounded `PORT-3-KEY-LINEAGE-REFERENCE` slice is implemented only under
+`bench/hybrid/storage/`. No production file, vendored Vault package, schema,
+default, dispatch flag, Cloudflare binding or roadmap gate was changed, and no
+new npm or runtime dependency was added.
+
+| File | Role |
+| --- | --- |
+| [`key-envelope-schema.mjs`](../../bench/hybrid/storage/key-envelope-schema.mjs) | Strict exact-field validators, canonical base64/digests and formats for `ArchiveKeyEnvelopeV1`, `LegacyKeyMappingV1`, lineage log, archive record/store and rewrap journal. Reuses custody-floor `exact`/`literal`/`refuse`/hash/id/digest helpers. |
+| [`key-envelope.mjs`](../../bench/hybrid/storage/key-envelope.mjs) | ES256/JWS lineage chain verification, key-authority signer/seal API, AES-256-GCM WebCrypto wrap/unwrap, envelope verification, ABO1 `encryptBytes`/`decryptBytes` restore and zero-write destination apply. Re-exports schema/canonical helpers. |
+| [`key-envelope-store.mjs`](../../bench/hybrid/storage/key-envelope-store.mjs) | Private file-backed signed lineage log with optimistic CAS (`expectedDigest`, idempotent retry by new key ID), archive active/head/backup/verified store, atomic fsync+rename writes, crash windows `before-lineage-commit`, `after-lineage-commit`, `before-stage-write`, `after-stage-write`, `before-publish`, `after-publish`, explicit `resumeArchiveRewrap`, and `retireKeyLineage` refusal while any retained archive/backup references the key. |
+| [`key-envelope-recovery.mjs`](../../bench/hybrid/storage/key-envelope-recovery.mjs) | Synthetic B-side recovery-key file (strict JSON, private mode 0600) and custody object exposing wrap/unwrap capabilities over closure-held key bytes; safe summary has only a fingerprint. A-side key authority receives only `createRecoveryWrapPort` (wrap-only). |
+| [`key-envelope-legacy.mjs`](../../bench/hybrid/storage/key-envelope-legacy.mjs) | Signed legacy key mapping verification and legacy reads: ABO1 restore through production `archiveKeyRing`/`selectArchiveKey`/`decryptBytes`; Vault secret read through production `Vault`/`createKeyValueVaultStore`/`keyFingerprint`/`parseCiphertext` and `v2:` checks. |
+| [`key-envelope-scan.mjs`](../../bench/hybrid/storage/key-envelope-scan.mjs) | Marker scanner for logs/manifests/surfaces/env/argv/error objects and `serializeSafeSummary` (refuses secret-shaped fields and marker values). Reports only surface/marker names, never marker values. |
+| [`vault-contract-probe.mjs`](../../bench/hybrid/storage/vault-contract-probe.mjs) | T12 red sentinel over `@chester-hill-solutions/vault/core` 0.9.0: snapshots exports and probes revision/CAS, key-name/purpose AAD and revocation absence. Passes only while the documented gaps exist; any upstream API/behavior change makes `assertVaultContractGap` throw/fail. |
+| [`key-envelope-fixture.mjs`](../../bench/hybrid/storage/key-envelope-fixture.mjs), [`key-envelope-test-helpers.mjs`](../../bench/hybrid/storage/key-envelope-test-helpers.mjs), [`key-envelope-cli.mjs`](../../bench/hybrid/storage/key-envelope-cli.mjs) | Synthetic fixture builders/IDs/times reusing custody-floor signing keys/anchors/IDs; private temp-root helpers; offline B-side CLI that accepts archive/envelope/lineage/trust-anchor/recovery-key file paths only and prints a marker-free safe summary. |
+| [`key-envelope.d.mts`](../../bench/hybrid/storage/key-envelope.d.mts), [`key-envelope-store.d.mts`](../../bench/hybrid/storage/key-envelope-store.d.mts), [`key-envelope-recovery.d.mts`](../../bench/hybrid/storage/key-envelope-recovery.d.mts), [`key-envelope-legacy.d.mts`](../../bench/hybrid/storage/key-envelope-legacy.d.mts), [`key-envelope-scan.d.mts`](../../bench/hybrid/storage/key-envelope-scan.d.mts), [`vault-contract-probe.d.mts`](../../bench/hybrid/storage/vault-contract-probe.d.mts) | Direct declarations for the exported fixture modules; checked by direct strict `tsc`. |
+| [`key-envelope.test.mjs`](../../bench/hybrid/storage/key-envelope.test.mjs), [`key-envelope-legacy.test.mjs`](../../bench/hybrid/storage/key-envelope-legacy.test.mjs), [`key-envelope-rotation.test.mjs`](../../bench/hybrid/storage/key-envelope-rotation.test.mjs), [`key-envelope-hygiene.test.mjs`](../../bench/hybrid/storage/key-envelope-hygiene.test.mjs) | T1–T12 and negative-control tests, including child-process CLI rehearsal and the T12 probe sentinel. |
+
+Shared fixture reuse/extension (no production changes):
+
+- [`custody-floor-schema.mjs`](../../bench/hybrid/storage/custody-floor-schema.mjs) now exports
+  `KEY_LINEAGE_PURPOSES` (archive and legacy-vault purpose/algorithm pairs),
+  `signCustodyRecord` (ES256 compact JWS over canonical record JSON) and accepts
+  those two purpose/algorithm pairs in `validateKeyLineage`; existing
+  custody-floor records/verifier behavior is unchanged.
+- [`custody-floor-fixture.mjs`](../../bench/hybrid/storage/custody-floor-fixture.mjs)
+  reuses the shared signer; its synthetic keys, IDs, times and trust anchors are
+  reused by the new fixture so the four anchor roles stay distinct.
+- Lineage records are **not** a second format: they reuse the existing
+  `aboiteau-custody-key-lineage` record and
+  `aboiteau-custody-key-lineage-v1` header/record fields. A lineage log is an
+  ordered history of signed records; immutable identity fields (scope, purpose,
+  algorithm, `supersedes`) match per key ID, `issuedAt` and state transitions
+  are monotonic (`active` -> `rotated`/`revoked`, `rotated` -> `revoked`,
+  revoked terminal), predecessors need a signed rotated state before a successor
+  activation, the chain is a single unbroken root-to-tip `supersedes` chain, and
+  the effective key state is the latest record for its key ID. Envelopes bind the
+  exact signed record digest and chain revision; reads allow active/rotated keys
+  only through that authenticated digest; new writes require the active tip and
+  its latest digest.
+- [`custody-floor.d.mts`](../../bench/hybrid/storage/custody-floor.d.mts) only widens
+  `CustodyKeyLineageV1` purpose/algorithm to match the shared schema extension.
+
+### 9.2 T1–T12 coverage
+
+| Test | Fixture coverage |
+| --- | --- |
+| **T1** | `key-envelope-legacy.test.mjs`: legacy ABO1 and legacy Vault ciphertext read under intended scope/original derivation, exact payloads, unchanged Vault wrapper/ciphertext, signed mapping verified. |
+| **T2** | `key-envelope.test.mjs` and `key-envelope-legacy.test.mjs`: wrong tenant/workspace/ledger/namespace, wrong/missing key, wrong key material/recovery key, tampered envelope/archive/lineage/mapping and malformed inputs refuse before decrypt or destination writes; destination counters stay zero. |
+| **T3** | `key-envelope.test.mjs` and `key-envelope-legacy.test.mjs`: revoked lineage refuses reads/writes/new encryption, rotated old key reads only through its authenticated old envelope/lineage digest, stale revision/keyID/lineage-digest mismatch and expired/future envelopes refuse, no fallback to active key (AAD wrap failure). |
+| **T4** | `key-envelope-rotation.test.mjs` (and legacy concurrent test): readers observe only complete old/new lineage snapshots while rotation proceeds; two competing rotators plus concurrent archive readers produce exactly one committed revision, stale writer refused, no lost update; same new key ID retry is idempotent. |
+| **T5** | `key-envelope.test.mjs`: old legacy archive and new fresh-data-key envelope archive restore exact binary payloads with authenticated references/original scope; wrong scope, ciphertext slice/descriptor tamper refuse before destination writes. |
+| **T6** | `key-envelope.test.mjs` and `key-envelope-legacy.test.mjs`: incompatible envelope/mapping scope, keyID, revision, algorithm, archive digest, original key reference/workspace or baseline pre-`v2` Vault record refuses with zero destination writes and byte-identical archive store/journal/lineage/storage files; legacy cross-kind mapping refused. |
+| **T7** | `key-envelope.test.mjs` and `key-envelope-hygiene.test.mjs`: recovery key only in separate private B-side file/root, A-side authority gets wrap-only capability and exports no data/recovery key, envelope contains only wrapped key, wrong/missing recovery key refuses, B-side custody and child CLI unwrap/verify successfully. |
+| **T8** | `key-envelope.test.mjs`: missing unwrap key, removed lineage, malformed/unsupported envelope and signed mapping over plaintext bytes all refuse with zero destination writes/no plaintext output; production `ALLOW_PLAINTEXT_ARCHIVES` control remains explicit-only and is not used as a fallback. |
+| **T9** | `key-envelope-rotation.test.mjs`: lineage crash before/after commit and rewrap crash at `before-stage-write`, `after-stage-write`, `before-publish`, `after-publish`; old archive/backup stays readable, new archive is absent or complete, resume is explicit/idempotent with no duplicate backup/artifact, old key retirement refuses while a retained archive/backup names it and succeeds only after verified active archive plus explicit backup release. |
+| **T10** | `key-envelope-legacy.test.mjs`: production legacy wrapper migration preserves `v2:` ciphertext/digest; catalog names unchanged; production broker header attach/redaction/policy-denial/missing/unknown refusal and audit redaction run against the migrated legacy record; no plaintext in storage/mapping/lineage/audit. |
+| **T11** | `key-envelope-hygiene.test.mjs`: unique raw/base64/hex markers for data key, recovery key, legacy masters, signing private PEM/chunk, credential, payload plaintext and database-path marker across envelopes, stores/head/lineage, mappings, Vault storage, trust anchors, summaries, synthetic logs, error objects/stacks, child argv/empty env/stdout/stderr; helper negative controls for deliberate leak/forbidden fields; source scan confirms no `process.env`, `fetch(` or Cloudflare import in fixture modules/CLI. |
+| **T12** | `key-envelope-hygiene.test.mjs`: Vault 0.9.0 probe reports `gap-confirmed` with exact export snapshot and four missing-contract checks; tampered/changed reports make `assertVaultContractGap` throw; probe report carries no probe secret values. |
+
+### 9.3 Local checks and observed results
+
+Run on macOS Darwin with Bun 1.4.4 and Node 26.3.1 from the dedicated worktree.
+Fresh worktrees installed untracked dependencies only
+(`bun install --frozen-lockfile` and
+`bun install --cwd runtime/opencode --frozen-lockfile`; no tracked change).
+
+- New fixture tests, repeated three consecutive runs, stable each run:
+  **19 passed, 0 failed, 641 `expect()` calls** across
+  `key-envelope.test.mjs`, `key-envelope-legacy.test.mjs`,
+  `key-envelope-rotation.test.mjs` and `key-envelope-hygiene.test.mjs`.
+- Focused existing tests: **63 passed, 0 failed, 659 `expect()` calls**
+  across `custody-floor.test.mjs`, `custody-floor-cli.test.mjs`,
+  `backup.test.mjs`, `tests/vault.test.ts`, `tests/vault-records.test.ts`,
+  `tests/archive-crypto.test.ts`, `tests/archive-policy.test.ts` and
+  `tests/credential-broker.test.ts`; `bunx vitest run test/archive-keyring.test.ts`:
+  **5 passed (5)**.
+- Scoped ESLint on new/changed `.mjs` fixture modules/tests: clean
+  (0 errors, 0 warnings).
+- `bunx tsc -p tsconfig.tests.json --noEmit`: passed after installing the
+  runtime/opencode dependencies above (0 errors).
+- Direct strict declaration `tsc` over custody-floor plus all new
+  `.d.mts` declarations with `--strict --noUncheckedIndexedAccess
+  --noImplicitReturns --noImplicitOverride --noImplicitAny`: passed.
+- `bun test tests/work-register.test.ts`: 5 passed, 0 failed, 1956 expect()
+  calls.
+- `bun run check:lint-ratchet`: 1638 files, 868 existing identities; no new
+  debt.
+- `bun run check:strict-types`: 189 existing gold compiler diagnostics; no new
+  debt (after generating the two qualification probe bundles locally).
+- `bun run check:dry`: passed; 40/clones 51, 40/duplicatedLines 433,
+  50/clones 30, 50/duplicatedLines 270.
+- `bun run check:telemetry`: passed (8 required spans, 38 lifecycle event
+  names, no Sentry).
+- `bun run check:file-size`: 4 existing files over 800 lines; no growth.
+- `bun run check:config`: passed (wrangler configs agree).
+- `git diff --check`: passed.
+
+### 9.4 Limits and open production work
+
+- **Synthetic fixture/reference only:** no production runtime wiring, no
+  production schema/default/dispatch/Cloudflare/DO/D1/R2 change, no production
+  file modification, no vendored Vault change and no new dependency. The
+  fixture is not a production key authority, rotation service, CLI or verifier.
+- **No independent custody claim:** synthetic keys, roots, operator roles and
+  the recovery-key file/CLI exist as local test fixtures in one test process or
+  synthetic child process. They do not prove distinct people, hosts,
+  credentials, channels, hardware tokens, offline media, denied-Cloudflare
+  verification, key ceremony or #455 qualification. Threshold/split-key custody
+  remains out of scope (#455 Option C).
+- **Simulated crash windows:** `FixtureInterruptionError` throws inside the
+  fixture at named windows and cleans its fixture lock; this is logical
+  interruption/reopen testing, not process kill/power loss, EIO/ENOSPC, physical
+  loss, host-crash or #456 durability proof. File locking/atomic rename is local
+  fixture behavior only.
+- **Lineage/store scope:** lineage history, CAS and revocation/rotation are
+  fixture contracts over a private local file store; production ownership,
+  scheduling, KMS integration, Vault revision/CAS/purpose AAD/revocation and
+  serialized production re-encryption remain unimplemented. The shared
+  custody-floor schema extension is fixture-only and does not change production
+  Vault or custody-floor verifier behavior.
+- **Envelope binding:** the bounded envelope binds archive descriptor
+  digest/length, scope, purpose, key ID, revision and lineage digest. Custody
+  manifest/cut digests remain bound by custody-floor manifest/floor/authorization
+  records and are not duplicated inside this envelope; production integration
+  must bind both layers explicitly.
+- **Legacy policy:** legacy Vault wrapper migration and legacy archive/Vault
+  reads reuse existing production pure modules, but the legacy
+  `ALLOW_PLAINTEXT_ARCHIVES` opt-out remains outside this protected fixture path
+  and is never used as fallback.
+- **T12 red contract:** the probe confirms Vault 0.9.0 lacks revision/CAS,
+  key-name/purpose AAD and lineage/revocation behavior; any upstream API change
+  still requires owner review and a failing contract test decision before an
+  upstream proposal. No upstream change was proposed or made.
+- **Gates unchanged:** [#456](https://github.com/chester-hill-solutions/cf-opencode/issues/456)
+  remains the hard authority-transfer hold; [#455](../custody-acceptance.md)
+  production custody ceremony and #459/#460/#461/#465 production integration
+  stay open; current store remains authoritative; no roadmap gate, authority or
+  qualification claim changed.

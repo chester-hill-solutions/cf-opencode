@@ -1,11 +1,11 @@
 // Deterministic synthetic custody-floor fixtures for tests only. No independent custody claim.
 import { createHash } from "node:crypto"
-import { CompactSign, importPKCS8 } from "jose"
 import { encryptBytes } from "../../../src/archive-crypto.ts"
 import { exportWorkspaceObjects, readWorkspaceCheckpoint } from "./backup.mjs"
 import {
   CUSTODY_FORMATS, CUSTODY_SIGNATURE_TYPES, canonicalCustodyJson, custodyDigest,
 } from "./custody-floor.mjs"
+import { signCustodyRecord } from "./custody-floor-schema.mjs"
 import { createWorkspace } from "./workspace.mjs"
 
 export const FIXTURE_IDS = Object.freeze({
@@ -138,11 +138,8 @@ export async function importFixtureArchiveKey(base64 = FIXTURE_ARCHIVE_KEY_BASE6
   return { keyID, key }
 }
 
-async function signRecord(payload, privatePem, headerType) {
-  const key = await importPKCS8(privatePem, "ES256")
-  const bytes = new TextEncoder().encode(canonicalCustodyJson(payload))
-  const signature = await new CompactSign(bytes).setProtectedHeader({ typ: headerType, alg: "ES256" }).sign(key)
-  return { ...payload, signature }
+export async function signRecord(payload, privatePem, headerType) {
+  return signCustodyRecord(payload, privatePem, headerType)
 }
 
 function base64(bytes) {

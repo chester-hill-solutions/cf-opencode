@@ -88,8 +88,8 @@ export interface CustodyKeyLineageV1 extends CustodyScopeFields {
   format: "aboiteau-custody-key-lineage"
   version: 1
   keyID: string
-  purpose: "archive-encryption"
-  algorithm: "ABO1-AES-256-GCM"
+  purpose: "archive-encryption" | "vault-credential-encryption"
+  algorithm: "ABO1-AES-256-GCM" | "VAULT-AES-256-GCM"
   state: "active" | "rotated" | "revoked"
   supersedes: string | null
   revokedAt: number | null
