@@ -306,10 +306,14 @@ function commentPrefix(lookup: CommentLookup): string {
   return `https://github.com/${lookup.owner}/${lookup.repo}/issues/${lookup.pullNumber}#issuecomment-`
 }
 
+function rateLimitFailure(response: Response): boolean {
+  if (response.status === 429) return true
+  if (response.status !== 403) return false
+  return response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")
+}
+
 function commentFailure(response: Response, message: string): WorkspacePublicationError {
-  const remaining = response.headers.get("x-ratelimit-remaining")
-  const rateLimited = response.status === 429 || remaining === "0" || response.headers.has("retry-after")
-  const failure = rateLimited ? "rate_limited"
+  const failure = rateLimitFailure(response) ? "rate_limited"
     : [401, 403, 404].includes(response.status) ? "permission_denied"
       : response.status === 410 ? "invalid_reference"
         : response.status >= 500 ? "unavailable" : "unknown"

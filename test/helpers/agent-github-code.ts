@@ -148,6 +148,23 @@ export function registerGithubCodeTests(environment: () => Env, login: () => Pro
       } finally { vi.unstubAllGlobals() }
     })
 
+    it("rejects invalid review evidence policy mutations without changing the connection", async () => {
+      const app = await client(env, await login())
+      fakeGithub()
+      try {
+        const connected = await (await app.connect()).json<GithubCodeConnection>()
+        for (const body of [
+          { expectedRevision: connected.revision },
+          { expectedRevision: connected.revision, reviewEvidence: "yes" },
+          { expectedRevision: connected.revision, reviewEvidence: true, extra: true },
+          { expectedRevision: "invalid", reviewEvidence: true },
+        ]) {
+          expect((await app.call(app.view, path, body, "PATCH")).status).toBe(400)
+        }
+        expect((await app.saved()).reviewEvidence).toBe(false)
+      } finally { vi.unstubAllGlobals() }
+    })
+
     it("disconnects atomically and refuses stale or replayed operations", async () => {
       const app = await client(env, await login())
       fakeGithub()

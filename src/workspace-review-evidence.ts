@@ -95,6 +95,9 @@ const MAX_CHECKS = 64
 const MAX_SHOWN_CHECKS = 20
 const MAX_BODY = 12000
 const MAX_ARGV_CELL = 240
+const MAX_ARG_CHARS = 2048
+const MAX_ARGV_BYTES = 8192
+const UTF8 = new TextEncoder()
 
 /** One comment per publication request and commit; a retry updates this record. */
 export function reviewEvidenceMarker(requestID: string, commit: string): string {
@@ -143,8 +146,11 @@ function nullableInteger(value: unknown, minimum: number, maximum: number): numb
 
 function evidenceCheck(value: unknown): ReviewEvidenceCheck {
   const body = fields(value, ["requestID", "argv", "status", "outcome", "exitCode", "finishedAt", "provenance", "cleanup"])
-  let argv: string[]
-  try { argv = parseWorkspaceCheckArgv(body.argv) } catch { invalid() }
+  let argv: string[] | undefined
+  try {
+    argv = boundedReviewEvidenceArgv(parseWorkspaceCheckArgv(body.argv))
+  } catch { argv = undefined }
+  if (!argv) invalid()
   const provenance = body.provenance === null ? null : boundedString(body.provenance, 64)
   return {
     requestID: stringField(body.requestID, UUID),
@@ -207,11 +213,14 @@ const HIDDEN_CODE_RANGES: readonly (readonly [number, number])[] = [
   [0x00, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x200b, 0x200f],
   [0x202a, 0x202e], [0x2060, 0x206f], [0xfeff, 0xfeff],
 ]
-const LOCAL_PATH = /(?<![\w.-])\/(?:Users|home|private|var|tmp|etc)\/[^\s]*/g
-const WINDOWS_PATH = /\b[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]*/g
 const URL_PATTERN = /\bhttps?:\/\/[^\s]+/gi
+const QUOTED_DOUBLE_PATH = /"(?:(?:~\/|[A-Za-z]:[\\/]|\/(?![\s/]))[^"]*)"|'(?:(?:~\/|[A-Za-z]:[\\/]|\/(?![\s/]))[^']*)'/g
+const POSIX_HOME_PATH = /(?<![\w.:/-])~[A-Za-z0-9._-]*\/[^"'\n]*/g
+const WINDOWS_PATH = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^"'\n]*/g
+const POSIX_PATH = /(?<![\w.:/-])\/(?![\s/])[^"'\n]*/g
 const ASSIGNMENT = /\b([A-Za-z_][A-Za-z0-9_]{1,63})=(?:"[^"]*"|'[^']*'|\S+)/g
-const AUTH_SCHEME = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi
+const AUTH_HEADER = /\b((?:Proxy-)?Authorization|X-Api-Key|X-Auth-Token|Api-Key)\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token|Digest|Negotiate|OAuth|Bot|ApiKey)\s+)?[A-Za-z0-9._~+/=-]{8,}["']?/gi
+const AUTH_SCHEME = /\b(Bearer|Basic|Token|Digest|Negotiate|OAuth|Bot)\s+[A-Za-z0-9._~+/=-]{8,}/gi
 const SECRET_TOKEN = /\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g
 const LONG_OPAQUE = /\b[A-Za-z0-9+/=_-]{32,}\b/g
 
@@ -236,9 +245,11 @@ function redactedUrl(raw: string): string {
 /** Remove secrets, local paths, URL credentials and control characters before publication. */
 export function redactReviewEvidenceText(value: string): string {
   let text = stripHiddenCharacters(value)
-  text = text.replace(LOCAL_PATH, "<path>").replace(WINDOWS_PATH, "<path>")
   text = text.replace(URL_PATTERN, (match) => redactedUrl(match))
+  text = text.replace(QUOTED_DOUBLE_PATH, "<path>")
+  text = text.replace(POSIX_HOME_PATH, "<path>").replace(WINDOWS_PATH, "<path>").replace(POSIX_PATH, "<path>")
   text = text.replace(ASSIGNMENT, "$1=<redacted>")
+  text = text.replace(AUTH_HEADER, "$1: <redacted>")
   text = text.replace(AUTH_SCHEME, "$1 <redacted>")
   text = text.replace(SECRET_TOKEN, "<redacted>")
   return text.replace(LONG_OPAQUE, "<redacted>").replaceAll(/\s+/g, " ").trim()
@@ -249,8 +260,49 @@ function redactedArgument(value: string): string {
   return redacted.length ? redacted : "<redacted>"
 }
 
+function utf8Length(value: string): number {
+  return UTF8.encode(value).length
+}
+
+function clipArgument(value: string, maxChars: number, maxBytes: number): string {
+  if (value.length <= maxChars && utf8Length(value) <= maxBytes) return value
+  let clipped = ""
+  let chars = 0
+  let bytes = 0
+  for (const character of value) {
+    const characterBytes = utf8Length(character)
+    if (chars + character.length > maxChars || bytes + characterBytes > maxBytes) break
+    clipped += character
+    chars += character.length
+    bytes += characterBytes
+  }
+  return clipped
+}
+
+/** Redact and deterministically bound argv within the retained-check parser limits. */
+function boundedReviewEvidenceArgv(argv: readonly string[]): string[] | undefined {
+  if (argv.length === 0 || argv.length > MAX_CHECKS) return undefined
+  const bounded: string[] = []
+  let usedBytes = 0
+  for (const argument of argv) {
+    const remaining = MAX_ARGV_BYTES - usedBytes
+    if (remaining <= 0) break
+    const clipped = clipArgument(redactedArgument(argument), MAX_ARG_CHARS, Math.min(MAX_ARG_CHARS, remaining))
+    if (!clipped) continue
+    if (bounded.length === 0 && clipped.startsWith("-")) return undefined
+    bounded.push(clipped)
+    usedBytes += utf8Length(clipped)
+  }
+  return bounded.length > 0 ? bounded : undefined
+}
+
 /** Compose the pending record once; parsing it keeps one validation path. */
 export function composeReviewEvidence(input: ReviewEvidenceComposition): ReviewEvidenceRecord {
+  const checks: ReviewEvidenceCheck[] = []
+  for (const check of input.checks.slice(0, MAX_CHECKS)) {
+    const argv = boundedReviewEvidenceArgv(check.argv)
+    if (argv) checks.push({ ...check, argv })
+  }
   return parseReviewEvidenceRecord({
     schemaVersion: 2,
     requestID: input.requestID,
@@ -263,9 +315,7 @@ export function composeReviewEvidence(input: ReviewEvidenceComposition): ReviewE
     pullRequest: input.pullRequest,
     publishedAt: input.publishedAt,
     checksState: input.checksState,
-    checks: input.checks.slice(0, MAX_CHECKS).map((check) => ({
-      ...check, argv: check.argv.map(redactedArgument),
-    })),
+    checks,
     delivery: "pending",
     failureReason: null,
     commentID: null,

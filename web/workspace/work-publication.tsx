@@ -88,7 +88,7 @@ function EvidenceResult({ evidence, retry }: {
   </>
 }
 
-function PublicationResult({ publication, evidence, retry }: {
+export function PublicationResult({ publication, evidence, retry }: {
   publication: PublicationReceipt; evidence: Observation["evidence"]
   retry?: { pending: boolean; disabled: boolean; onRetry(): void }
 }) {

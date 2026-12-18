@@ -1095,24 +1095,33 @@ opted out, publication makes no evidence comment calls and reports
 marked comment bound to the exact base, commit and tree with retained checks,
 provenance, cleanup and explicit unverified gaps; a later head gets its own
 comment and never inherits earlier results. Command arguments are redacted
-(tokens, URL credentials/query values, `KEY=value` assignments, local absolute
-paths and long opaque strings), mentions are neutralised, and the body is
-bounded with marker, header and footer intact. Re-publishing the same exact
-revision under another request ID updates the same revision-bound comment,
-and retries use the stored comment ID first or a bounded exact-marker,
+(tokens, long opaque values, URL credentials/query/fragment, `KEY=value`
+assignments, auth headers/schemes, and home, general POSIX or Windows paths
+including spaced and quoted paths), mentions are neutralised, and retained v1
+records are redacted and bounded when loaded or migrated before retry. The body
+is bounded within 12,000 characters by dropping whole rows with an increased
+omitted count while keeping markers, header and footer; oversized metadata
+falls back to a minimal bounded summary. Re-publishing the same exact revision
+under another request ID updates the same revision-bound comment, and retries
+use the stored comment ID first (404/410 falls back) or a bounded exact-marker,
 author-checked lookup so lost replies converge to one comment.
 
 Evidence delivery is independent of the draft receipt: a missing comment
 permission, GitHub rate limit, outage or timeout never rolls back, re-pushes or
 re-opens the draft. Work, GET status and Slack report `disabled`, `pending`,
-`delivered` or `failed` with a failure reason (for example
-`permission_denied`, `rate_limited` or `unavailable`). Retry explicitly with
-Work **Retry evidence**, the same `POST .../workspace/publish` body
-`{"requestID":"<uuid>"}`, or Slack `!publish retry <requestID>` while the
-publication and its evidence record are retained; there is no automatic retry
-loop or backfill. Opting out or replacing/disconnecting the connection refuses
-later retries as disabled. Local evidence keeps the newest eight records;
-GitHub comments remain until repository owners edit or delete them.
+`delivered` or `failed` with a failure reason. 401/403/404 are
+`permission_denied`; only 429 or 403 with rate-limit headers are
+`rate_limited`; 5xx (including 503 with `Retry-After`) and timeouts are
+`unavailable`. Retry explicitly with Work **Retry evidence**, the same
+`POST .../workspace/publish` body `{"requestID":"<uuid>"}`, or Slack
+`!publish retry <requestID>` while the publication and its evidence record
+are retained; there is no automatic retry loop or backfill. After an owner
+enables comments for a previously disabled publication, status reports pending
+and Work offers **Retry evidence**. Opting out or replacing/disconnecting the
+connection refuses pending/failed retries as disabled, while a historical
+delivered comment summary remains visible without a GitHub call. Local
+evidence keeps the newest eight records; GitHub comments remain until
+repository owners edit or delete them.
 
 The journal holds eight recent requests. Before replacing a completed or
 stale entry, the controller saves its outcome and hashes of the request and

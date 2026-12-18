@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import {
   composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord, parseReviewEvidenceSummary,
-  reviewEvidenceMarker, reviewEvidenceRevisionMarker, summarizeReviewEvidence, type ReviewEvidenceCheck,
+  redactReviewEvidenceText, reviewEvidenceMarker, reviewEvidenceRevisionMarker, summarizeReviewEvidence,
+  type ReviewEvidenceCheck,
 } from "../src/workspace-review-evidence"
 import { upsertPullRequestComment, WorkspacePublicationError } from "../src/workspace-publication"
 
@@ -98,6 +99,18 @@ describe("review evidence marker and record", () => {
     const v1 = { ...record, schemaVersion: 1 } as unknown as Record<string, unknown>
     delete v1.failureReason
     expect(parseReviewEvidenceRecord(v1)).toEqual(record)
+    const secret = `ghp_${"b".repeat(36)}`
+    const legacy = {
+      ...record, schemaVersion: 1,
+      checks: [{ ...record.checks[0], argv: ["bun", "test", secret, "/workspace/project/secret.txt", "Authorization: token abcdefghijklmnop"] }],
+    } as unknown as Record<string, unknown>
+    delete legacy.failureReason
+    const migrated = parseReviewEvidenceRecord(legacy)
+    expect(migrated.schemaVersion).toBe(2)
+    expect(JSON.stringify(migrated)).not.toContain(secret)
+    expect(JSON.stringify(migrated)).not.toContain("/workspace/project")
+    expect(migrated.checks[0]?.argv.join(" ")).toContain("<redacted>")
+    expect(migrated.checks[0]?.argv.join(" ")).toContain("<path>")
     expect(parseReviewEvidenceSummary({ state: "disabled", commit, tree, commentURL: null }))
       .toEqual({ state: "disabled", commit, tree, commentURL: null })
     expect(parseReviewEvidenceSummary({ state: "failed", commit, tree, commentURL: null, reason: "permission_denied" }))
@@ -152,6 +165,60 @@ describe("review evidence comment formatting", () => {
     expect(body).toContain("Command arguments are redacted before publication.")
   })
 
+  test("redacts general POSIX, home, Windows spaced paths and auth schemes without leaking suffixes", () => {
+    const cases: Array<[string, string]> = [
+      ["/workspace/project/secret.txt", "<path>"],
+      ["/Users/alice/My Documents/secret.txt", "<path>"],
+      ['"/Users/alice/My Documents/secret.txt"', "<path>"],
+      ["C:\\Users\\Alice\\My Documents\\secret.txt", "<path>"],
+      ['"C:\\Users\\Alice\\My Documents\\secret.txt"', "<path>"],
+      ["~/.ssh/id_rsa", "<path>"],
+      ["/root/.npmrc", "<path>"],
+      ["/opt/aboiteau-check", "<path>"],
+      ["/usr/local/bin/tool", "<path>"],
+      ["/mnt/data/file", "<path>"],
+      ["/srv/app/config", "<path>"],
+      ["/Volumes/Secret/file", "<path>"],
+      ["/Library/Preferences/secret", "<path>"],
+      ["Authorization: token abcdefghijklmnop", "Authorization: <redacted>"],
+      ["Authorization: Bearer abcdefghijklmnop", "Authorization: <redacted>"],
+      ["X-Api-Key: abcdefghijklmnop", "X-Api-Key: <redacted>"],
+    ]
+    for (const [input, expected] of cases) expect(redactReviewEvidenceText(input)).toBe(expected)
+    const record = composed({ checks: [evidenceCheck({ argv: ["bun", ...cases.map(([input]) => input)] })] })
+    const body = formatReviewEvidenceComment(record)
+    for (const leak of ["workspace/project", "secret.txt", "My Documents", "Alice", "id_rsa", ".npmrc",
+      "aboiteau-check", "/usr/", "/mnt/", "/srv/", "/Volumes", "/Library", "abcdefghijklmnop"]) {
+      expect(body).not.toContain(leak)
+    }
+    expect(body.split("\n")[0]).toBe(marker)
+    expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
+    expect(body).toContain("### Not verified")
+    expect(body).toContain("A later head does not inherit these results")
+  })
+
+  test("bounds redacted argv growth and skips only an invalid check", () => {
+    const expanding = "AA=1 ".repeat(400).trim()
+    const many = Array.from({ length: 12 }, () => expanding)
+    const record = composed({ checks: [
+      evidenceCheck({ argv: ["bun", "test", ...many] }),
+      evidenceCheck({ argv: ["bun", "test", "second-valid"] }),
+      evidenceCheck({ argv: [] }),
+    ] })
+    expect(record.checks).toHaveLength(2)
+    const first = record.checks[0]?.argv ?? []
+    expect(first.length).toBeLessThanOrEqual(64)
+    expect(first.every((arg) => arg.length <= 2048)).toBe(true)
+    expect(new TextEncoder().encode(first.join("")).length).toBeLessThanOrEqual(8192)
+    expect(first.join(" ")).toContain("<redacted>")
+    expect(record.checks[1]?.argv).toEqual(["bun", "test", "second-valid"])
+    expect(parseReviewEvidenceRecord(JSON.parse(JSON.stringify(record)))).toEqual(record)
+    const body = formatReviewEvidenceComment(record)
+    expect(body).toContain("second-valid")
+    expect(body).toContain("### Not verified")
+    expect(body).toContain("A later head does not inherit these results")
+  })
+
   test("reports matched checks with provenance and escapes table-breaking argv", () => {
     const body = formatReviewEvidenceComment(composed({
       checks: [evidenceCheck({ argv: ["bun", "test", "a|b", "x`y"], outcome: "failed", exitCode: 1 })],
@@ -190,6 +257,39 @@ describe("review evidence comment formatting", () => {
     expect(body).toContain("### Not verified")
     expect(body).toContain("A later head does not inherit these results")
   })
+
+  test("drops whole rows within 12,000 characters and keeps markers, header and footer", () => {
+    const longUrl = `${repository}/pull/5/${"segment.".repeat(400)}`
+    const many = Array.from({ length: 25 }, (_, index) => evidenceCheck({
+      argv: ["bun", "test", `case-${index} ${"step ".repeat(44)}`],
+    }))
+    const body = formatReviewEvidenceComment(composed({ checks: many, pullRequest: { number: 5, url: longUrl, draft: true } }))
+    expect(body.length).toBeLessThanOrEqual(12000)
+    expect(body.split("\n")[0]).toBe(marker)
+    expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
+    expect(body).toContain("### Not verified")
+    expect(body).toContain("A later head does not inherit these results")
+    const omitted = /_(\d+) more retained checks are listed in Work\._/.exec(body)
+    expect(Number(omitted?.[1])).toBeGreaterThan(5)
+  })
+
+  test("uses the bounded minimal fallback when metadata alone exceeds 12,000 characters", () => {
+    const hugeUrl = `${repository}/pull/5/${"segment.".repeat(2000)}`
+    const check = evidenceCheck({ argv: ["bun", "test", `case-0 ${"step ".repeat(44)}`] })
+    const body = formatReviewEvidenceComment(composed({
+      checks: Array.from({ length: 25 }, () => check),
+      pullRequest: { number: 5, url: hugeUrl, draft: true },
+    }))
+    expect(body.length).toBeLessThanOrEqual(12000)
+    expect(body.split("\n")[0]).toBe(marker)
+    expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
+    expect(body).toContain("This summary exceeded the comment size limit.")
+    expect(body).toContain("### Not verified")
+    expect(body).toContain("A later head does not inherit these results")
+    expect(body).toContain(commit)
+    expect(body).toContain(tree)
+    expect(body).not.toContain("segment.segment")
+  })
 })
 
 interface FakeComment { id: number; body: string; author?: string }
@@ -198,6 +298,8 @@ interface CommentFixtureOptions {
   linkNextPages?: boolean
   failListStatus?: number
   failWriteStatus?: number
+  failureHeaders?: Record<string, string>
+  missingPatchStatus?: number
   badListUrl?: boolean
 }
 
@@ -218,8 +320,13 @@ function renderFixtureComment(state: CommentFixtureState, comment: FakeComment) 
   }
 }
 
+function failedResponse(state: CommentFixtureState, message: string, status: number): Response {
+  return Response.json({ message }, state.options.failureHeaders
+    ? { status, headers: state.options.failureHeaders } : { status })
+}
+
 async function serveCommentList(state: CommentFixtureState, url: URL): Promise<Response> {
-  if (state.options.failListStatus) return Response.json({ message: "down" }, { status: state.options.failListStatus })
+  if (state.options.failListStatus) return failedResponse(state, "down", state.options.failListStatus)
   const page = Number(url.searchParams.get("page") ?? "1")
   const items = state.options.linkNextPages
     ? (page === 1 ? state.comments.slice(0, 1) : state.comments.slice(1))
@@ -231,7 +338,7 @@ async function serveCommentList(state: CommentFixtureState, url: URL): Promise<R
 }
 
 async function serveCommentCreate(state: CommentFixtureState, payload: { body: string } | undefined): Promise<Response> {
-  if (state.options.failWriteStatus) return Response.json({ message: "no" }, { status: state.options.failWriteStatus })
+  if (state.options.failWriteStatus) return failedResponse(state, "no", state.options.failWriteStatus)
   if (!payload) throw new Error("Missing comment body")
   const created = { id: ++state.nextID, body: payload.body }
   state.comments.push(created)
@@ -241,9 +348,9 @@ async function serveCommentCreate(state: CommentFixtureState, payload: { body: s
 }
 
 async function serveCommentPatch(state: CommentFixtureState, id: string, payload: { body: string } | undefined): Promise<Response> {
-  if (state.options.failWriteStatus) return Response.json({ message: "no" }, { status: state.options.failWriteStatus })
+  if (state.options.failWriteStatus) return failedResponse(state, "no", state.options.failWriteStatus)
   const found = state.comments.find((comment) => comment.id === Number(id))
-  if (!found || !payload) return Response.json({ message: "missing" }, { status: 404 })
+  if (!found || !payload) return failedResponse(state, "missing", state.options.missingPatchStatus ?? 404)
   found.body = payload.body
   return Response.json({
     id: found.id, html_url: `${repository}/issues/5#issuecomment-${found.id}`, body: found.body,
@@ -351,6 +458,17 @@ describe("pull request evidence upsert", () => {
     expect(recovered.id).toBe(41)
     expect(missing.calls.map((call) => call.method)).toEqual(["PATCH", "GET", "PATCH"])
     expect(missing.comments).toEqual([{ id: 41, body: `${marker}\nnew evidence`, author: "fixture" }])
+
+    const gone = commentFixture([
+      { id: 41, body: `${marker}\nold evidence`, author: "fixture" },
+    ], { missingPatchStatus: 410 })
+    const afterGone = await upsertPullRequestComment({
+      repository, pullNumber: 5, token, marker, author: "fixture", existingID: 77,
+      body: `${marker}\nnew evidence`, fetcher: gone.fetcher as typeof fetch,
+    })
+    expect(afterGone.id).toBe(41)
+    expect(gone.calls.map((call) => call.method)).toEqual(["PATCH", "GET", "PATCH"])
+    expect(gone.comments).toEqual([{ id: 41, body: `${marker}\nnew evidence`, author: "fixture" }])
   })
 
   test("never patches quoted markers or another author's comment", async () => {
@@ -387,6 +505,32 @@ describe("pull request evidence upsert", () => {
     expect(limited).toMatchObject({ failure: "rate_limited", httpStatus: 429 })
     const down = await failure(upsert(commentFixture([], { failListStatus: 502 }).fetcher))
     expect(down).toMatchObject({ failure: "unavailable", httpStatus: 502 })
+    const unauthorized = await failure(upsert(commentFixture([], {
+      failListStatus: 401, failureHeaders: { "retry-after": "60" },
+    }).fetcher))
+    expect(unauthorized).toMatchObject({ failure: "permission_denied", httpStatus: 401 })
+    const missingRepository = await failure(upsert(commentFixture([], { failListStatus: 404 }).fetcher))
+    expect(missingRepository).toMatchObject({ failure: "permission_denied", httpStatus: 404 })
+    const gone = await failure(upsert(commentFixture([], { failListStatus: 410 }).fetcher))
+    expect(gone).toMatchObject({ failure: "invalid_reference", httpStatus: 410 })
+    const forbiddenRemaining = await failure(upsert(commentFixture([], {
+      failListStatus: 403, failureHeaders: { "x-ratelimit-remaining": "0" },
+    }).fetcher))
+    expect(forbiddenRemaining).toMatchObject({ failure: "rate_limited", httpStatus: 403 })
+    const forbiddenRetry = await failure(upsert(commentFixture([], {
+      failListStatus: 403, failureHeaders: { "retry-after": "60" },
+    }).fetcher))
+    expect(forbiddenRetry).toMatchObject({ failure: "rate_limited", httpStatus: 403 })
+    const forbiddenPlain = await failure(upsert(commentFixture([], {
+      failListStatus: 403, failureHeaders: { "x-ratelimit-remaining": "5" },
+    }).fetcher))
+    expect(forbiddenPlain).toMatchObject({ failure: "permission_denied", httpStatus: 403 })
+    const limitedHeaderless = await failure(upsert(commentFixture([], { failListStatus: 429 }).fetcher))
+    expect(limitedHeaderless).toMatchObject({ failure: "rate_limited", httpStatus: 429 })
+    const downRetry = await failure(upsert(commentFixture([], {
+      failListStatus: 503, failureHeaders: { "retry-after": "60" },
+    }).fetcher))
+    expect(downRetry).toMatchObject({ failure: "unavailable", httpStatus: 503 })
   })
 
   test("rejects invalid references before calling GitHub", async () => {

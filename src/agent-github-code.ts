@@ -2,9 +2,8 @@ import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import type { AgentRef } from "./tenancy"
-import { parseWorkspaceRepositoryURL } from "./workspace-repository"
 import { GITHUB_TOKEN_KEY, accountVault, agentSettingsName, agentVaultWorkspace, settingsAgent } from "./vault"
-import type { GithubCodeConnection } from "./agent-github-contract"
+import { githubCodeResource, parseGithubCodeConnection, type GithubCodeConnection } from "./agent-github-contract"
 
 export const githubCodeStorePath = "/github/code"
 export const githubCodeCredentialPath = "/github/code/credential"
@@ -14,6 +13,8 @@ const metadataKey = "github:code"
 const revisionPattern = /^(?:initial|[a-f0-9-]{36})$/
 const tokenPattern = /^[A-Za-z0-9_]{20,255}$/
 const loginPattern = /^[a-z0-9][a-z0-9_-]{0,38}$/i
+
+export { githubCodeResource, parseGithubCodeConnection } from "./agent-github-contract"
 
 export interface GithubCodeStored {
   revision: string
@@ -27,44 +28,6 @@ type StoreRequest = { expectedRevision: string; action: "put"; token: string; lo
 
 function response(value: unknown, status = 200) {
   return Response.json(value, { status, headers: { "cache-control": "private, no-store" } })
-}
-
-/** Canonical owner/name used by the connection metadata and exact-repository use checks. */
-export function githubCodeResource(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined
-  try {
-    const url = parseWorkspaceRepositoryURL(value.startsWith("https://") ? value : "https://github.com/" + value)
-    const resource = url.slice("https://github.com/".length)
-    return resource.includes("/") ? resource : undefined
-  } catch { return undefined }
-}
-
-function validConnection(connection: unknown): connection is NonNullable<GithubCodeConnection["connection"]> {
-  if (!connection || typeof connection !== "object" || Array.isArray(connection)) return false
-  const value = connection as Record<string, unknown>
-  if (Object.keys(value).length !== 3) return false
-  const resource = githubCodeResource(value.resource)
-  return typeof value.login === "string" && loginPattern.test(value.login) &&
-    resource === value.resource && typeof value.verifiedAt === "number" &&
-    Number.isSafeInteger(value.verifiedAt) && value.verifiedAt > 0
-}
-
-function storedReviewEvidence(record: Record<string, unknown>): boolean | null {
-  const keys = Object.keys(record)
-  const hasEvidence = Object.hasOwn(record, "reviewEvidence")
-  if (![2, 3].includes(keys.length) || hasEvidence !== (keys.length === 3)) return null
-  if (!hasEvidence) return false
-  return typeof record.reviewEvidence === "boolean" ? record.reviewEvidence : null
-}
-
-export function parseGithubCodeConnection(value: unknown): GithubCodeConnection | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
-  const record = value as Record<string, unknown>
-  const reviewEvidence = storedReviewEvidence(record)
-  if (reviewEvidence === null || typeof record.revision !== "string" || !revisionPattern.test(record.revision)) return undefined
-  if (record.connection === null) return { revision: record.revision, connection: null, reviewEvidence }
-  if (!validConnection(record.connection)) return undefined
-  return { revision: record.revision, connection: { ...record.connection }, reviewEvidence }
 }
 
 async function readCode(storage: Pick<VaultKeyValueStorage, "get">): Promise<GithubCodeStored> {

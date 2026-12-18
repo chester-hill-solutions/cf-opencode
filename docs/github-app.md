@@ -74,18 +74,31 @@ token that also grants **Repository permissions → Issues: Read and write** or
 verification still confirms repository access and Contents write only; GitHub
 does not expose a harmless permission introspection endpoint, so Aboiteau
 classifies a GitHub 401/403/404 during delivery as a permission failure with
-that guidance.
+that guidance. Rate limits are classified only for 429 or 403 responses with
+`x-ratelimit-remaining: 0` or `retry-after`; other responses such as 503 with
+`retry-after` remain unavailable and 401 remains a permission failure.
 
 Comments are visible to everyone who can read the repository and remain on
 GitHub until edited or deleted there; Aboiteau reset or local history limits do
-not remove them. Replacing the token, disconnecting or opting out makes later
-deliveries and retries fail closed as disabled; reconnecting resets the opt-in
-to off. Old connection metadata without the field is read as off. There is no
-automatic backfill: an owner can enable comments and retry a retained
-publication explicitly. Publication still succeeds when evidence is disabled,
-fails, is rate limited or GitHub is unavailable. Only one marked comment per
-exact base/commit/tree revision is created or updated, and command arguments
-are redacted and bounded before posting.
+not remove them. Replacing the token, disconnecting or opting out stops later
+delivery calls; pending or failed evidence reports disabled and retries are
+refused, while an already delivered historical summary still shows its existing
+comment link without calling GitHub. Reconnecting resets the opt-in to off.
+Old connection metadata without the field (including legacy
+`{revision, connection}` records) is read as off. There is no automatic
+backfill: after an owner enables comments for a previously disabled
+publication, live status reports pending/retryable and Work offers **Retry
+evidence**. Publication still succeeds when evidence is disabled, fails, is
+rate limited or GitHub is unavailable. Only one marked comment per exact
+base/commit/tree revision is created or updated. Command arguments are
+redacted and bounded before posting: tokens and long opaque values, URL
+credentials/query/fragment, `KEY=value` assignments, auth headers/schemes,
+home and general POSIX/Windows paths (including spaced and quoted paths) are
+removed. Retained v1 evidence records are redacted and bounded when loaded so a
+retry never writes raw argv back to storage. The rendered comment drops whole
+rows to stay within 12,000 characters, keeps markers/header/"Not verified"
+footer, and falls back to a minimal bounded summary if metadata alone exceeds
+the limit.
 
 The pre-tenant onboarding OAuth/token routes write the global Settings DO and
 are kept only for onboarding compatibility. Strict-tenancy Work conversations

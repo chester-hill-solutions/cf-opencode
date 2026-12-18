@@ -231,5 +231,9 @@ export async function publicationEvidenceSummary(input: {
   const record = records.find((entry) => entry.requestID === receipt.requestID)
   const summary = record ? retainedEvidenceSummary(record, receipt, revision, capability) : null
   if (summary) return summary
-  return capability.known && !capability.capability?.enabled && revision ? disabledEvidenceSummary(receipt, revision) : null
+  if (!capability.known || !revision) return null
+  if (capability.capability?.enabled) {
+    return { state: "pending", commit: revision.commit, tree: revision.tree, commentURL: null }
+  }
+  return disabledEvidenceSummary(receipt, revision)
 }
