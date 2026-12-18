@@ -123,9 +123,14 @@ read/execute access to `<root>/current`; then install the rendered unit as
 `systemctl enable --now aboiteau.service`; check with
 `systemctl status aboiteau.service` (or `is-active`) and
 `journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
-`systemctl restart`. Provisioning that dedicated `aboiteau:aboiteau` account is
-documented but not rehearsed; the activation rehearsal uses the runner's existing
-unprivileged account as a render option instead. `serve` holds an owner-only `serve.lock` in the
+`systemctl restart`. The activation rehearsal provisions a temporary non-login
+system account and primary group named `aboiteau` when neither exists, installs
+the verified bundle and state as that account through a sudo drop with the
+offline guard, renders the unit for `aboiteau:aboiteau`, and removes the unit,
+root, work tree, user and group on teardown. It fails closed if a
+`passwd`/`group` entry named `aboiteau` or any PID-derived artifact already
+exists, and verifies the user, group and work path are absent after cleanup.
+`serve` holds an owner-only `serve.lock` in the
 state directory; a dead-holder lock is reclaimed automatically, but if the old
 PID was reused by an unrelated process, remove `serve.lock` only after
 confirming no Aboiteau service is running. A malformed or unreadable
@@ -150,10 +155,13 @@ The [systemd activation rehearsal](../scripts/standalone-install/activate.ts)
 runs after the loopback step in the same isolated Ubuntu CI step. It requires
 systemd PID 1 and passwordless sudo and fails closed if any PID-derived
 `/etc/systemd/system` unit, drop-in, enable-link or `/opt` root path already
-exists. It installs the verified bundle into an owner-only temporary root under
-`/opt` (outside `ProtectHome` and `PrivateTmp`), checks the CLI install receipt
-shape and version, renders the product unit with the runner's existing
-unprivileged account and `statePath`, and installs it as a temporary system
+exists. It creates a temporary non-login `aboiteau` system user and group if neither
+exists, copies the verified bundle into a root-owned readable staging work
+tree, and runs the install through the offline guard as that account after a
+sudo drop, producing an `aboiteau:aboiteau`-owned owner-only temporary root
+and state under `/opt` (outside `ProtectHome` and `PrivateTmp`). It checks the
+CLI install receipt shape and version, renders the product unit with
+`aboiteau:aboiteau` and `statePath`, and installs it as a temporary system
 unit with a temporary drop-in that only adds
 `Environment=ABOITEAU_FIXTURE_BINDING=1` for the synthetic fixture. After setup
 and again after the lifecycle it re-reads the on-disk unit and drop-in, checks
@@ -167,26 +175,40 @@ modes; and the `serve.lock` PID. It runs `systemctl restart` and verifies the
 turn and SQLite inode survive; sends SIGKILL to the main PID and verifies
 `Restart=on-failure` starts a new PID after `RestartSec=5s`, reclaims the stale
 lock and retains the turn; then runs `systemctl stop` and verifies exit 0 with
-no listener or lock. Teardown stops, disables and removes only the artifacts it
-actually created, treats not-loaded/not-found unit responses as benign during
-cleanup, explicitly removes any enable symlink, reloads systemd and measures
-that the unit is not-found, no enable symlink or root remains, no process carries
-the ExecStart path and the listener is closed. The receipt records the account,
-unit and drop-in SHA-256 digests, lifecycle results and measured teardown
-results. It does not create a service account, rehearse the dedicated
-`aboiteau:aboiteau` account provisioning, or qualify TLS/Caddy, proxy-scoped
-rate limits or upgrades.
+no listener or lock. Teardown stops and disables the unit only after a privileged `systemctl show`
+confirms `ActiveState=inactive` and `MainPID=0`; if the unit cannot be confirmed
+inactive, destructive removal of the root, work tree and account is refused and
+reported. It removes only artifacts it actually created, treats
+not-loaded/not-found unit responses as benign during cleanup, explicitly removes
+any enable symlink and staging work tree, reconciles partially created account
+entries against the provisioned identity before removing the temporary
+`aboiteau` user and group without deleting pre-existing entries, reloads
+systemd and measures that the unit is not-found, no enable symlink, root, work
+tree, user or group remains, no process carries the ExecStart path and the
+listener is closed. Root, state-tree, lock and database checks run through
+privileged `sudo -n stat/find/cat` commands and refuse missing-or-permission
+ambiguity. The receipt records the account, unit and drop-in SHA-256 digests,
+lifecycle results and measured teardown results. It does not qualify TLS/Caddy,
+proxy-scoped rate limits, SSE heartbeat keepalives or upgrades.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
-loopback listener contract, unit rendering and activation parser/name helpers;
-the packaged-Linux loopback, supervised lifecycle and systemd activation runs
-are wired into Ubuntu CI and have not been verified on a real host or in
-hosted CI from this worktree. Still open: dedicated account provisioning on a
-host, TLS/Caddy termination, proxy-scoped rate limits and upgrades on a real
-host, plus #452 restart/charge, #462, #465, #467, #456 authority and #194
-handover.
+loopback listener contract, unit rendering, dedicated account plan/validation,
+guarded sudo invocation shape and activation parser/name helpers; Caddy 2.8.4
+adaptation was checked locally when Caddy is on `PATH`. The packaged-Linux
+loopback, supervised lifecycle, systemd activation and dedicated
+`aboiteau:aboiteau` account provisioning rehearsal are wired into Ubuntu CI and
+have not been verified on a real host or in hosted CI from this worktree.
+Ubuntu CI does not install a pinned Caddy binary, so the Caddy adapter/static
+configuration tests skip or check files only; no TLS listener, trusted proxy
+client path, real-host upgrade or SSE keepalive is exercised. Still open: a
+hosted-Linux run of the dedicated account and systemd activation rehearsal,
+TLS/Caddy termination, proxy-scoped rate limits, SSE heartbeat keepalives and
+upgrades on a real host, plus #452 restart/charge, #462, #465, #467, #456
+authority and #194 handover.
 
-Outbound services: none. No account creation, real email, provider calls,
+Outbound services: none. No external or cloud account creation (the Linux
+activation rehearsal creates and removes a temporary local `aboiteau` system
+account and group only when absent), real email, provider calls,
 telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,
 cloudflared or browser handover. The [pin inventory](../scripts/portability/matrix.json)
 records separate probe assets, not installed services. This does not qualify
