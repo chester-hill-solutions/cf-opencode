@@ -405,18 +405,23 @@ export async function resolveNotDispatchedOperation(authority, fence, input) {
   return authority.commit(token, async tx => {
     const changes = []
     const before = await listEffectsForOperation(tx, authority.scope, operationID)
+    if (before.length === 0) {
+      throw new FencingPreconditionError("Operation has no effects to resolve as not dispatched.")
+    }
     for (const effect of before) {
-      if (effect.state === "intent") {
-        const resolved = await putEffectFailed(tx, authority.scope, token, {
-          kind: effect.kind, operationID: effect.operationID,
-        }, {
-          provedNotAccepted: true, proof: "durable-dispatch-marker-absent",
-          reason: "dispatch marker was never committed", kind: effect.kind,
-        }, now)
-        if (resolved.changed) changes.push({ kind: effect.kind, operationID: effect.operationID, state: resolved.effect.state })
-      } else if (effect.state !== "failed" || effect.failure?.provedNotAccepted !== true) {
-        throw new FencingPreconditionError("Only intent effects without a dispatch marker can be proved not dispatched.")
-      }
+      if (effect.state === "intent") continue
+      if (effect.state === "failed" && effect.failure?.provedNotAccepted === true) continue
+      throw new FencingPreconditionError("Only intent effects without a dispatch marker can be proved not dispatched.")
+    }
+    for (const effect of before) {
+      if (effect.state !== "intent") continue
+      const resolved = await putEffectFailed(tx, authority.scope, token, {
+        kind: effect.kind, operationID: effect.operationID,
+      }, {
+        provedNotAccepted: true, proof: "durable-dispatch-marker-absent",
+        reason: "dispatch marker was never committed", kind: effect.kind,
+      }, now)
+      if (resolved.changed) changes.push({ kind: effect.kind, operationID: effect.operationID, state: resolved.effect.state })
     }
     const after = await listEffectsForOperation(tx, authority.scope, operationID)
     const settled = after.length > 0 && after.every(effect => effect.state === "failed" && effect.failure?.provedNotAccepted === true)

@@ -18,12 +18,21 @@ function writeResult(path, value) {
 }
 
 async function waitForFile(path, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
     if (existsSync(path)) return
     await Bun.sleep(20)
   }
   throw new Error("child timed out waiting for " + path)
+}
+
+async function waitFileOnly(request) {
+  try {
+    await waitForFile(request.path, request.timeoutMs ?? 100)
+    writeResult(request.resultPath, { ok: true })
+  } catch (error) {
+    writeResult(request.resultPath, { ok: false, error: error?.message ?? String(error) })
+  }
 }
 
 async function claimContend(request) {
@@ -173,7 +182,8 @@ if (fixedClock !== undefined) {
   if (typeof fixedClock !== "number" || !Number.isFinite(fixedClock)) throw new TypeError("fixture child clock is invalid")
   Date.now = () => fixedClock
 }
-if (request.mode === "claim-contend") await claimContend(request)
+if (request.mode === "wait-file") await waitFileOnly(request)
+else if (request.mode === "claim-contend") await claimContend(request)
 else if (request.mode === "turn-window") await turnWindow(request)
 else if (request.mode === "stale-holder") await staleHolder(request)
 else throw new Error("unknown child mode")

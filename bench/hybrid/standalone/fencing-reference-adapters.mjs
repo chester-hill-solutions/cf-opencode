@@ -205,7 +205,41 @@ function editDataBytes(data) {
   if (Array.isArray(data) && data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
     return Buffer.from(data)
   }
+  if (isRecord(data) && data.encoding === "base64" && typeof data.data === "string") {
+    return Buffer.from(data.data, "base64")
+  }
+  if (isRecord(data)) {
+    const keys = Object.keys(data)
+    if (keys.length > 0 && keys.every((key, index) => key === String(index)) &&
+        keys.every(key => Number.isInteger(data[key]) && data[key] >= 0 && data[key] <= 255)) {
+      return Buffer.from(keys.map(key => data[key]))
+    }
+  }
   return null
+}
+
+function requestEditData(data) {
+  if (typeof data === "string") return data
+  if (data instanceof Uint8Array) return { encoding: "base64", data: Buffer.from(data).toString("base64") }
+  if (Array.isArray(data) && data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return { encoding: "base64", data: Buffer.from(data).toString("base64") }
+  }
+  throw new TypeError("Workspace edit data must be a string, Uint8Array or byte array")
+}
+
+function requestWorkspaceEdits(edits) {
+  if (!Array.isArray(edits)) throw new TypeError("Workspace edits are required")
+  return edits.map(edit => {
+    if (!isRecord(edit) || typeof edit.path !== "string") throw new TypeError("Workspace edit path is required")
+    if (edit.delete === true) return { path: edit.path, delete: true }
+    if (edit.executable !== undefined && typeof edit.executable !== "boolean") {
+      throw new TypeError("Workspace edit executable must be boolean")
+    }
+    return {
+      path: edit.path, data: requestEditData(edit.data),
+      ...(edit.executable === undefined ? {} : { executable: edit.executable }),
+    }
+  })
 }
 
 async function manifestMatchesRequest(api, effect, lookup) {
@@ -226,7 +260,10 @@ async function manifestMatchesRequest(api, effect, lookup) {
       else {
         const data = editDataBytes(edit.data)
         if (!data) return false
-        expected.set(edit.path, { data, executable: edit.executable === true })
+        const prior = expected.get(edit.path)
+        const executable = edit.executable === undefined
+          ? (prior?.executable ?? false) : edit.executable === true
+        expected.set(edit.path, { data, executable })
       }
     }
     if (candidate.files.length !== expected.size) return false
@@ -437,7 +474,7 @@ export async function runTurn(authority, fence, adapters, input, hooks = {}) {
   }
   if (input.workspaceEdit !== undefined) {
     const { expectedRevision, revisionID, edits } = input.workspaceEdit
-    const request = { expectedRevision, revisionID, edits }
+    const request = { expectedRevision, revisionID, edits: requestWorkspaceEdits(edits) }
     effects.push({
       kind: "workspace-edit", operationID, request, lookup: { parentRevision: expectedRevision, revisionID },
     })

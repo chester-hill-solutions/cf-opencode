@@ -70,8 +70,8 @@ export async function childStderr(child) {
 }
 
 export async function waitForJson(path, child, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
     if (existsSync(path)) return readJson(path)
     if (child.exitCode !== null) {
       const stderr = await childStderr(child)

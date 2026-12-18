@@ -5,7 +5,7 @@ import {
   beginOperation, digestValue, openFencedAuthority, provisionFencedAuthority, reconcileOperation, startupSweep,
 } from "./fencing-reference.mjs"
 import {
-  createFileWorkspaceApi, createPromptAdapter, createProviderAdapter, createStowAdapter, createUsageAdapter,
+  createFileWorkspaceApi, createPromptAdapter, createProviderAdapter, createStowAdapter, createUsageAdapter, runTurn,
 } from "./fencing-reference-adapters.mjs"
 import {
   cleanupRoots, entries, fenceOf, newRoot, privateDir, requestJson, seedWorkspace, writeJson,
@@ -353,5 +353,90 @@ test("point-in-time pre-check adapters advertise no not-started proof and absent
     expect(seed.api.state().writes).toBe(seed.writes)
   } finally {
     await authority.close()
+  }
+})
+
+test("workspace readback preserves executable modes and JSON-normalized binary edits", async () => {
+  {
+    const root = await newRoot("fencing-workspace-mode-")
+    const stateDir = await privateDir(root, "state")
+    const workspaceRoot = await privateDir(root, "workspace")
+    const scope = "synthetic-scope-workspace-mode"
+    await provisionFencedAuthority(stateDir)
+    const seed = await seedWorkspace(workspaceRoot, [
+      { path: "run.sh", data: "#!/bin/sh\necho base\n", executable: true },
+      { path: "README.md", data: "base\n" },
+    ])
+    const authority = await openFencedAuthority(stateDir, { scope })
+    try {
+      const fence = await firstOwner(authority, "mode-owner")
+      const stowAdapter = createStowAdapter(authority, createFileWorkspaceApi(workspaceRoot))
+      const candidateRevisionID = "33333333-3333-4333-8333-333333333333"
+      const receipt = await runTurn(authority, fence, { "workspace-edit": stowAdapter }, {
+        conversationID: "conv-ws-mode", reservationID: "op-ws-mode", sessionID: "ses-ws",
+        date: TURN_DATE, now: TURN_NOW, costUSD: 0.1, budgetUSD: 1,
+        workspaceEdit: {
+          expectedRevision: seed.created.revisionID, revisionID: candidateRevisionID,
+          edits: [{ path: "run.sh", data: "#!/bin/sh\necho edited\n" }],
+        },
+      })
+      expect(receipt.settled).toBe(true)
+      const effect = await authority.getEffect("workspace-edit", "op-ws-mode")
+      expect(effect.state).toBe("committed")
+      expect(effect.request.edits).toEqual([
+        { path: "run.sh", data: "#!/bin/sh\necho edited\n" },
+      ])
+      const observation = await stowAdapter.readback(effect)
+      expect(observation.status).toBe("committed")
+      expect(observation.requestDigest).toBe(effect.requestDigest)
+      const revision = await readWorkspaceRevision(createFileWorkspaceApi(workspaceRoot), candidateRevisionID)
+      const run = revision.files.find(file => file.path === "run.sh")
+      const readme = revision.files.find(file => file.path === "README.md")
+      expect(run?.executable).toBe(true)
+      expect(new TextDecoder().decode(run?.data)).toBe("#!/bin/sh\necho edited\n")
+      expect(readme?.executable).toBe(false)
+    } finally {
+      await authority.close()
+    }
+  }
+
+  {
+    const root = await newRoot("fencing-workspace-binary-")
+    const stateDir = await privateDir(root, "state")
+    const workspaceRoot = await privateDir(root, "workspace")
+    const scope = "synthetic-scope-workspace-binary"
+    await provisionFencedAuthority(stateDir)
+    const seed = await seedWorkspace(workspaceRoot)
+    const authority = await openFencedAuthority(stateDir, { scope })
+    try {
+      const fence = await firstOwner(authority, "binary-owner")
+      const stowAdapter = createStowAdapter(authority, createFileWorkspaceApi(workspaceRoot))
+      const binary = new Uint8Array([0, 255, 13, 10, 1, 2])
+      const candidateRevisionID = "44444444-4444-4444-8444-444444444444"
+      const receipt = await runTurn(authority, fence, { "workspace-edit": stowAdapter }, {
+        conversationID: "conv-ws-binary", reservationID: "op-ws-binary", sessionID: "ses-ws-binary",
+        date: TURN_DATE, now: TURN_NOW, costUSD: 0.1, budgetUSD: 1,
+        workspaceEdit: {
+          expectedRevision: seed.created.revisionID, revisionID: candidateRevisionID,
+          edits: [{ path: "bin.dat", data: binary, executable: true }],
+        },
+      })
+      expect(receipt.settled).toBe(true)
+      const effect = await authority.getEffect("workspace-edit", "op-ws-binary")
+      expect(effect.state).toBe("committed")
+      expect(effect.request.edits).toEqual([{
+        path: "bin.dat", data: { encoding: "base64", data: Buffer.from(binary).toString("base64") },
+        executable: true,
+      }])
+      const observation = await stowAdapter.readback(effect)
+      expect(observation.status).toBe("committed")
+      expect(observation.requestDigest).toBe(effect.requestDigest)
+      const revision = await readWorkspaceRevision(createFileWorkspaceApi(workspaceRoot), candidateRevisionID)
+      const bin = revision.files.find(file => file.path === "bin.dat")
+      expect([...(bin?.data ?? [])]).toEqual([...binary])
+      expect(bin?.executable).toBe(true)
+    } finally {
+      await authority.close()
+    }
   }
 })
