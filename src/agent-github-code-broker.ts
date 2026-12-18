@@ -72,12 +72,25 @@ async function replaceCode(broker: CodeBroker, token: string, resource: string, 
   return finishCodeWrite(broker, response, true, "github.code.connect")
 }
 
-async function removeCode(broker: CodeBroker, expectedRevision: string) {
-  const { env, agent } = broker
-  const current = await readAgentGithubCode(env, agent)
+async function connectedCodeWrite(broker: CodeBroker, expectedRevision: string): Promise<Response | undefined> {
+  const current = await readAgentGithubCode(broker.env, broker.agent)
   if (!current) return unavailable()
   if (current.revision !== expectedRevision || !current.connection) return stale()
-  const response = await writeAgentGithubCode(env, agent, { expectedRevision, action: "delete" })
+  if (!await authorized(broker)) return stale()
+  return undefined
+}
+
+async function setReviewEvidence(broker: CodeBroker, expectedRevision: string, enabled: boolean) {
+  const refused = await connectedCodeWrite(broker, expectedRevision)
+  if (refused) return refused
+  const response = await writeAgentGithubCode(broker.env, broker.agent, { expectedRevision, action: "evidence", enabled })
+  return finishCodeWrite(broker, response, true, enabled ? "github.code.evidence_on" : "github.code.evidence_off")
+}
+
+async function removeCode(broker: CodeBroker, expectedRevision: string) {
+  const refused = await connectedCodeWrite(broker, expectedRevision)
+  if (refused) return refused
+  const response = await writeAgentGithubCode(broker.env, broker.agent, { expectedRevision, action: "delete" })
   return finishCodeWrite(broker, response, false, "github.code.disconnect")
 }
 
@@ -124,6 +137,7 @@ export async function handleGithubCodeCommand(broker: CodeBroker, url: string): 
   }
   if (action.method === "PUT") return replaceCode(broker, action.token, action.resource, action.expectedRevision)
   if (action.method === "DELETE") return removeCode(broker, action.expectedRevision)
+  if (action.method === "PATCH") return setReviewEvidence(broker, action.expectedRevision, action.reviewEvidence)
   if (action.method === "POST") return checkCode(broker, action.expectedRevision)
   return denied()
 }

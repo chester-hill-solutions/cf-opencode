@@ -29,6 +29,7 @@ type Action = { method: "GET" }
   | { method: "START"; expectedRevision: string; resource: string }
   | { method: "CALLBACK"; state: string; code: string | null; cancelled?: boolean }
   | { method: "PUT"; expectedRevision: string; resource: string; token: string }
+  | { method: "PATCH"; expectedRevision: string; reviewEvidence: boolean }
   | { method: "POST" | "DELETE"; expectedRevision: string }
 export type GithubCommand = { authority: GithubAuthority; scope: GithubScope; action: Action }
 
@@ -46,7 +47,7 @@ function metadataGithubPermission(method: string) {
 
 function codeGithubPermission(method: string) {
   if (method === "GET") return "github.read"
-  return ["PUT", "POST", "DELETE"].includes(method) ? "github.manage" : undefined
+  return ["PUT", "POST", "DELETE", "PATCH"].includes(method) ? "github.manage" : undefined
 }
 
 export function githubPermission(method: string, scope: GithubScope = "metadata") {
@@ -77,12 +78,18 @@ async function readAction(request: Request, scope: GithubScope): Promise<Action 
   return parseAction(method, value as Record<string, unknown>, scope)
 }
 
+function parseEvidencePatch(method: string, value: Record<string, unknown>, expectedRevision: string): Action | undefined {
+  if (method !== "PATCH" || Object.keys(value).length !== 2 || typeof value.reviewEvidence !== "boolean") return undefined
+  return { method: "PATCH", expectedRevision, reviewEvidence: value.reviewEvidence }
+}
+
 function parseAction(method: string, value: Record<string, unknown>, scope: GithubScope): Action | undefined {
   const { expectedRevision } = value
   if (typeof expectedRevision !== "string" || !/^(?:initial|[a-f0-9-]{36})$/.test(expectedRevision)) return
   const keys = Object.keys(value).length
   if (method === "POST" || method === "DELETE") return keys === 1 ? { method, expectedRevision } : undefined
-  return scope === "code" ? parseCodePut(method, value, expectedRevision, keys) : parseTarget(method, value, expectedRevision)
+  if (scope === "code") return parseEvidencePatch(method, value, expectedRevision) ?? parseCodePut(method, value, expectedRevision, keys)
+  return parseTarget(method, value, expectedRevision)
 }
 
 function parseCodePut(method: string, value: Record<string, unknown>, expectedRevision: string, keys: number): Action | undefined {

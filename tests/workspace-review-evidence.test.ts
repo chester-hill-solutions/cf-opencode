@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
-  composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord,
-  reviewEvidenceMarker, summarizeReviewEvidence, type ReviewEvidenceCheck,
+  composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord, parseReviewEvidenceSummary,
+  reviewEvidenceMarker, reviewEvidenceRevisionMarker, summarizeReviewEvidence, type ReviewEvidenceCheck,
 } from "../src/workspace-review-evidence"
 import { upsertPullRequestComment, WorkspacePublicationError } from "../src/workspace-publication"
 
@@ -65,6 +65,8 @@ describe("review evidence marker and record", () => {
       { ...record, checksState: "partial" },
       { ...record, commentURL: "http://example.com/comment" },
       { ...record, attempts: 10001 },
+      { ...record, failureReason: "permission_denied" },
+      { ...record, failureReason: "green" },
       { ...record, checks: Array.from({ length: 65 }, () => evidenceCheck()) },
       { ...record, checks: [evidenceCheck({ argv: [] })] },
       { ...record, checks: [evidenceCheck({ outcome: "green" as never })] },
@@ -85,6 +87,28 @@ describe("review evidence marker and record", () => {
     })
     const failed = parseReviewEvidenceRecord({ ...delivered, delivery: "failed" })
     expect(summarizeReviewEvidence(failed).commentURL).toBeNull()
+    const denied = parseReviewEvidenceRecord({ ...failed, failureReason: "permission_denied" })
+    expect(summarizeReviewEvidence(denied)).toEqual({
+      state: "failed", commit, tree, commentURL: null, reason: "permission_denied",
+    })
+  })
+
+  test("accepts retained v1 evidence records and parses v2 summaries including disabled and failures", () => {
+    const record = composed()
+    const v1 = { ...record, schemaVersion: 1 } as unknown as Record<string, unknown>
+    delete v1.failureReason
+    expect(parseReviewEvidenceRecord(v1)).toEqual(record)
+    expect(parseReviewEvidenceSummary({ state: "disabled", commit, tree, commentURL: null }))
+      .toEqual({ state: "disabled", commit, tree, commentURL: null })
+    expect(parseReviewEvidenceSummary({ state: "failed", commit, tree, commentURL: null, reason: "permission_denied" }))
+      .toEqual({ state: "failed", commit, tree, commentURL: null, reason: "permission_denied" })
+    for (const bad of [
+      { state: "failed", commit, tree, commentURL: `${repository}/issues/5#issuecomment-41`, reason: "rate_limited" },
+      { state: "disabled", commit, tree, commentURL: null, reason: "unknown" },
+      { state: "failed", commit, tree, commentURL: null, reason: "green" },
+      { state: "done", commit, tree, commentURL: null },
+      { state: "pending", commit, tree, commentURL: null, extra: true },
+    ]) expect(() => parseReviewEvidenceSummary(bad)).toThrow(WorkspacePublicationError)
   })
 })
 
@@ -92,10 +116,40 @@ describe("review evidence comment formatting", () => {
   test("binds base, commit, tree and pull request links at the exact revision", () => {
     const body = formatReviewEvidenceComment(composed())
     expect(body.split("\n")[0]).toBe(marker)
+    expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
     for (const value of [base, commit, tree, requestID, `[#5](${repository}/pull/5)`,
-      `[Files changed](${repository}/pull/5/files)`, "2023-11-14T22:13:20.000Z"]) {
+      `[Files changed](${repository}/pull/5/files)`, "2023-11-14T22:13:20.000Z", "A later head does not inherit these results"]) {
       expect(body).toContain(value)
     }
+  })
+
+  test("keeps the canonical revision marker stable across different publication requests", () => {
+    const otherRequest = "99999999-9999-4999-8999-999999999999"
+    const first = formatReviewEvidenceComment(composed())
+    const second = formatReviewEvidenceComment(composed({ requestID: otherRequest }))
+    const canonical = reviewEvidenceRevisionMarker(base, commit, tree)
+    expect(first.split("\n")[1]).toBe(canonical)
+    expect(second.split("\n")[1]).toBe(canonical)
+    expect(first.split("\n")[0]).not.toBe(second.split("\n")[0])
+  })
+
+  test("redacts secret-like argv, URL credentials, env values and local paths in record and comment", () => {
+    const secret = `ghp_${"a".repeat(36)}`
+    const opaque = "Ab1".repeat(20)
+    const argv = ["bun", "test", `TOKEN=${secret}`, `${secret}`, "https://user:pass@example.com/path?token=querysecret",
+      "/Users/private/secret.txt", "@channel", opaque]
+    const record = composed({ checks: [evidenceCheck({ argv })] })
+    const stored = (record.checks[0]?.argv ?? []).join(" ")
+    for (const hidden of [secret, "pass", "querysecret", "/Users/private", opaque]) expect(stored).not.toContain(hidden)
+    expect(stored).toContain("TOKEN=<redacted>")
+    expect(stored).toContain("<path>")
+    const body = formatReviewEvidenceComment(record)
+    for (const hidden of [secret, "user:pass", "querysecret", "/Users/private", opaque, "@channel"]) {
+      expect(body).not.toContain(hidden)
+    }
+    expect(body).toContain("TOKEN=<redacted>")
+    expect(body).toContain("<path>")
+    expect(body).toContain("Command arguments are redacted before publication.")
   })
 
   test("reports matched checks with provenance and escapes table-breaking argv", () => {
@@ -132,10 +186,13 @@ describe("review evidence comment formatting", () => {
     const body = formatReviewEvidenceComment(composed({ checks: many }))
     expect(body).toContain("5 more retained checks are listed in Work.")
     expect(body.length).toBeLessThanOrEqual(12000)
+    expect(body.split("\n")[0]).toBe(marker)
+    expect(body).toContain("### Not verified")
+    expect(body).toContain("A later head does not inherit these results")
   })
 })
 
-interface FakeComment { id: number; body: string }
+interface FakeComment { id: number; body: string; author?: string }
 
 interface CommentFixtureOptions {
   linkNextPages?: boolean
@@ -157,6 +214,7 @@ function renderFixtureComment(state: CommentFixtureState, comment: FakeComment) 
       ? `https://github.com/other/repo/issues/5#issuecomment-${comment.id}`
       : `${repository}/issues/5#issuecomment-${comment.id}`,
     body: comment.body,
+    ...(comment.author ? { user: { login: comment.author } } : {}),
   }
 }
 
@@ -185,7 +243,7 @@ async function serveCommentCreate(state: CommentFixtureState, payload: { body: s
 async function serveCommentPatch(state: CommentFixtureState, id: string, payload: { body: string } | undefined): Promise<Response> {
   if (state.options.failWriteStatus) return Response.json({ message: "no" }, { status: state.options.failWriteStatus })
   const found = state.comments.find((comment) => comment.id === Number(id))
-  if (!found || !payload) throw new Error("Missing comment to patch")
+  if (!found || !payload) return Response.json({ message: "missing" }, { status: 404 })
   found.body = payload.body
   return Response.json({
     id: found.id, html_url: `${repository}/issues/5#issuecomment-${found.id}`, body: found.body,
@@ -270,11 +328,75 @@ describe("pull request evidence upsert", () => {
     expect((await failure(upsert(foreign.fetcher))).message).toContain("unexpected comment")
   })
 
+  test("updates the stored comment ID directly and falls back to the marked comment when it is gone", async () => {
+    const direct = commentFixture([
+      { id: 41, body: `${marker}\nold evidence`, author: "fixture" },
+      { id: 42, body: "a human note", author: "human" },
+    ])
+    const result = await upsertPullRequestComment({
+      repository, pullNumber: 5, token, marker, author: "fixture", existingID: 41,
+      body: `${marker}\nnew evidence`, fetcher: direct.fetcher as typeof fetch,
+    })
+    expect(result.id).toBe(41)
+    expect(direct.calls.map((call) => call.method)).toEqual(["PATCH"])
+    expect(direct.comments[0]?.body).toBe(`${marker}\nnew evidence`)
+
+    const missing = commentFixture([
+      { id: 41, body: `${marker}\nold evidence`, author: "fixture" },
+    ])
+    const recovered = await upsertPullRequestComment({
+      repository, pullNumber: 5, token, marker, author: "fixture", existingID: 77,
+      body: `${marker}\nnew evidence`, fetcher: missing.fetcher as typeof fetch,
+    })
+    expect(recovered.id).toBe(41)
+    expect(missing.calls.map((call) => call.method)).toEqual(["PATCH", "GET", "PATCH"])
+    expect(missing.comments).toEqual([{ id: 41, body: `${marker}\nnew evidence`, author: "fixture" }])
+  })
+
+  test("never patches quoted markers or another author's comment", async () => {
+    const fixture = commentFixture([
+      { id: 50, body: `> ${marker}\nquoted by a human`, author: "human" },
+      { id: 51, body: `${marker}\nspoofed`, author: "human" },
+      { id: 52, body: `a human note\n${marker}`, author: "fixture" },
+    ])
+    const result = await upsertPullRequestComment({
+      repository, pullNumber: 5, token, marker, author: "fixture",
+      body: `${marker}\nnew evidence`, fetcher: fixture.fetcher as typeof fetch,
+    })
+    expect(result.id).toBe(901)
+    expect(fixture.comments.slice(0, 3).map((comment) => comment.body)).toEqual([
+      `> ${marker}\nquoted by a human`, `${marker}\nspoofed`, `a human note\n${marker}`,
+    ])
+    expect(fixture.comments[3]?.author).toBeUndefined()
+  })
+
+  test("matches aliases on the first marker lines and classifies GitHub failures", async () => {
+    const aliases = [reviewEvidenceRevisionMarker(base, commit, tree), reviewEvidenceMarker(requestID, commit)]
+    const fixture = commentFixture([
+      { id: 7, body: "a human note" },
+      { id: 41, body: `${aliases[0]}\nold evidence`, author: "fixture" },
+    ])
+    const result = await upsertPullRequestComment({
+      repository, pullNumber: 5, token, marker: aliases[1] ?? marker, aliases, author: "fixture",
+      body: `${marker}\nnew evidence`, fetcher: fixture.fetcher as typeof fetch,
+    })
+    expect(result.id).toBe(41)
+    const denied = await failure(upsert(commentFixture([], { failListStatus: 403 }).fetcher))
+    expect(denied).toMatchObject({ failure: "permission_denied", httpStatus: 403 })
+    const limited = await failure(upsert(commentFixture([], { failListStatus: 429 }).fetcher))
+    expect(limited).toMatchObject({ failure: "rate_limited", httpStatus: 429 })
+    const down = await failure(upsert(commentFixture([], { failListStatus: 502 }).fetcher))
+    expect(down).toMatchObject({ failure: "unavailable", httpStatus: 502 })
+  })
+
   test("rejects invalid references before calling GitHub", async () => {
     const fixture = commentFixture()
     for (const input of [
       { pullNumber: 0, marker, body: "evidence" },
       { pullNumber: 5, marker: "", body: "evidence" },
+      { pullNumber: 5, marker, aliases: [""], body: "evidence" },
+      { pullNumber: 5, marker, existingID: 0, body: "evidence" },
+      { pullNumber: 5, marker, author: "", body: "evidence" },
       { pullNumber: 5, marker, body: "" },
     ]) {
       const error = await failure(upsertPullRequestComment({ repository, token, fetcher: fixture.fetcher, ...input }))

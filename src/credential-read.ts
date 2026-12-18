@@ -11,6 +11,7 @@
  * agent-scoped one, never the legacy global DO.
  */
 import { logEvent } from "./log"
+import type { ReviewEvidenceCapability } from "./workspace-review-evidence"
 import { GITHUB_TOKEN_KEY, type SettingsHandle } from "./vault"
 
 /** Decrypt one stored credential through a Settings DO. */
@@ -61,6 +62,65 @@ export async function writeCredential(
   if (response.ok) return
   logEvent("credential.write.failed", { key, status: response.status })
   throw new Error("The vault did not accept the credential.")
+}
+
+interface StoredCodeCapability {
+  resource: string
+  login: string
+  reviewEvidence: boolean
+}
+
+function storedEvidenceFlag(record: Record<string, unknown>): boolean | null {
+  const keys = Object.keys(record)
+  const hasEvidence = Object.hasOwn(record, "reviewEvidence")
+  if (![2, 3].includes(keys.length) || hasEvidence !== (keys.length === 3)) return null
+  if (!hasEvidence) return false
+  return typeof record.reviewEvidence === "boolean" ? record.reviewEvidence : null
+}
+
+function storedConnection(value: unknown): { login: string; resource: string } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const { login, resource } = value as Record<string, unknown>
+  return typeof login === "string" && typeof resource === "string" ? { login, resource } : undefined
+}
+
+function parseCodeCapability(value: unknown): StoredCodeCapability | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const reviewEvidence = storedEvidenceFlag(record)
+  if (reviewEvidence === null || typeof record.revision !== "string" ||
+      !/^(?:initial|[a-f0-9-]{36})$/.test(record.revision)) return undefined
+  const connection = storedConnection(record.connection)
+  return connection ? { ...connection, reviewEvidence } : undefined
+}
+
+/**
+ * Read the owner's review-evidence opt-in from the same-repository code
+ * connection. Missing, replaced, revoked or unreadable metadata stays off.
+ * Kept self-contained so low-level credential reads do not import the Worker
+ * connection graph.
+ */
+export async function readGitHubReviewEvidenceCapability(
+  settings: SettingsHandle,
+  repository: string,
+): Promise<ReviewEvidenceCapability | undefined> {
+  const prefix = "https://github.com/"
+  if (!repository.startsWith(prefix)) return undefined
+  const resource = repository.slice(prefix.length)
+  if (!resource.includes("/")) return undefined
+  try {
+    const res = await settings.fetch("https://settings/github/code")
+    if (!res.ok) return undefined
+    const stored = parseCodeCapability(await res.json())
+    if (!stored || stored.resource !== resource) return undefined
+    return { enabled: stored.reviewEvidence, login: stored.login }
+  } catch (error) {
+    logEvent("credential.read.failed", {
+      key: GITHUB_TOKEN_KEY,
+      reason: error instanceof Error ? error.message : "unavailable",
+    })
+    return undefined
+  }
 }
 
 /**

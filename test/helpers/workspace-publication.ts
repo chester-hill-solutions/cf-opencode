@@ -27,7 +27,7 @@ export function mockWorkspacePublication(input: WorkspacePublicationFixture) {
 
   async function listEvidenceComments(): Promise<Response> {
     evidenceCalls.push("list evidence")
-    return Response.json(comments.map(comment => ({ id: comment.id, html_url: `${input.repository}/issues/12#issuecomment-${comment.id}`, body: comment.body })))
+    return Response.json(comments.map(comment => ({ id: comment.id, html_url: `${input.repository}/issues/12#issuecomment-${comment.id}`, body: comment.body, user: { login: "fixture" } })))
   }
 
   async function createEvidenceComment(request: Request): Promise<Response> {
@@ -35,7 +35,7 @@ export function mockWorkspacePublication(input: WorkspacePublicationFixture) {
     evidenceCalls.push("write evidence")
     const created = { id: ++nextCommentID, body: String((await request.json() as { body: string }).body) }
     comments.push(created)
-    return Response.json({ id: created.id, html_url: `${input.repository}/issues/12#issuecomment-${created.id}`, body: created.body }, { status: 201 })
+    return Response.json({ id: created.id, html_url: `${input.repository}/issues/12#issuecomment-${created.id}`, body: created.body, user: { login: "fixture" } }, { status: 201 })
   }
 
   async function patchEvidenceComment(request: Request, id: string): Promise<Response> {
@@ -45,7 +45,7 @@ export function mockWorkspacePublication(input: WorkspacePublicationFixture) {
     expect(found).toBeDefined()
     if (!found) return Response.json({ message: "missing" }, { status: 404 })
     found.body = String((await request.json() as { body: string }).body)
-    return Response.json({ id: found.id, html_url: `${input.repository}/issues/12#issuecomment-${found.id}`, body: found.body })
+    return Response.json({ id: found.id, html_url: `${input.repository}/issues/12#issuecomment-${found.id}`, body: found.body, user: { login: "fixture" } })
   }
 
   async function evidenceResponse(request: Request, url: URL): Promise<Response | undefined> {

@@ -43,7 +43,8 @@ function validateIdentity(connection: NonNullable<GithubConnection["connection"]
 }
 
 export function validatedCode(value: GithubCodeConnection) {
-  if (!value || typeof value.revision !== "string" || !value.revision || !("connection" in value)) throw new Error()
+  if (!value || typeof value.revision !== "string" || !value.revision || !("connection" in value) ||
+      typeof value.reviewEvidence !== "boolean") throw new Error()
   const { connection } = value
   if (connection === null) return value
   validateLoginResource(connection.login, connection.resource)

@@ -2,7 +2,7 @@ import { mrkdwnEscape } from "./adapters/slack"
 import { PUBLICATION_COMMIT, type PublicationReceipt } from "./workspace-publication-contract"
 import { WORKSPACE_UUID } from "./workspace-profile"
 import type { SlackWorkspaceReview, WorkspaceReview, WorkspaceReviewCheck } from "./workspace-review"
-import type { ReviewEvidenceSummary } from "./workspace-review-evidence"
+import { reviewEvidenceFailureGuidance, type ReviewEvidenceSummary } from "./workspace-review-evidence"
 
 const MAX_CHECK_DETAILS = 6
 const RUN_IN_WORK = "Open Review in Work for details. Publication requires a separate `!publish` request."
@@ -45,7 +45,11 @@ function frozenPublication(status: "Pending" | "Stale", request: ReviewRequest, 
 
 function evidenceSuffix(evidence: ReviewEvidenceSummary | null | undefined, repository: string, number: number): string {
   if (!evidence) return ""
-  if (evidence.state === "failed") return " Review evidence for this commit was not delivered; retry publication to deliver it."
+  if (evidence.state === "disabled") return " Review evidence comments are off for this agent's GitHub connection."
+  if (evidence.state === "failed") {
+    const guidance = evidence.reason ? " " + reviewEvidenceFailureGuidance(evidence.reason) : ""
+    return " Review evidence for this commit was not delivered." + guidance + " Retry publication to deliver it."
+  }
   if (evidence.state === "pending") return " Review evidence for this commit is pending."
   const prefix = `${repository}/issues/${number}#issuecomment-`
   const url = evidence.commentURL

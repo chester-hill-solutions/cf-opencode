@@ -150,8 +150,10 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
         expect((await admin.call(admin.view, "/api/session/agent", { tenantID, agentID })).status).toBe(200)
         const view = await browser(env, admin.owner).read()
         expect((await admin.call(view, path + "/start", { expectedRevision: saved.revision, repository })).status).toBe(403)
-        for (const method of ["GET", "POST", "PUT", "DELETE"]) {
-          const body = method === "GET" ? undefined : { expectedRevision: saved.revision }
+        for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+          const body = method === "GET" ? undefined
+            : method === "PATCH" ? { expectedRevision: saved.revision, reviewEvidence: true }
+              : { expectedRevision: saved.revision }
           expect((await admin.call(view, path, body, method)).status).toBe(403)
           expect((await admin.call(view, githubCodePath, body, method)).status).toBe(403)
         }

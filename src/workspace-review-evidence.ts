@@ -1,7 +1,7 @@
 import {
   invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL,
   PUBLICATION_UUID as UUID, publicationInteger as integerField, publicationString as stringField,
-  type PullRequest,
+  WorkspacePublicationError, type PublicationFailureReason, type PullRequest,
 } from "./workspace-publication-contract"
 import { parseWorkspaceCheckArgv } from "./workspace-check"
 
@@ -10,16 +10,23 @@ import { parseWorkspaceCheckArgv } from "./workspace-check"
  *
  * The record is composed once from server-retained checks at the exact
  * commit and tree, then delivered to the pull request as one marked comment.
- * Retries resend the same body, so a lost write updates one record instead
- * of forking evidence. A later head keeps its own record; this evidence
- * never claims results for a different revision.
+ * Retries update the same comment instead of forking evidence. A later head
+ * keeps its own record; this evidence never claims results for a different
+ * revision.
  */
 
 export type ReviewEvidenceDelivery = "pending" | "delivered" | "failed"
+export type ReviewEvidenceState = ReviewEvidenceDelivery | "disabled"
+export type ReviewEvidenceFailureReason = PublicationFailureReason
 export type ReviewEvidenceCheckStatus = "requested" | "exported" | "queued" | "claimed" | "completed"
 export type ReviewEvidenceCheckOutcome =
   "passed" | "failed" | "timeout" | "oom" | "collector_error" | "not_run" | "cleanup_unknown"
 export type ReviewEvidenceCleanup = "confirmed" | "reconciled" | "unconfirmed"
+
+export interface ReviewEvidenceCapability {
+  enabled: boolean
+  login: string
+}
 
 export interface ReviewEvidenceCheck {
   requestID: string
@@ -33,7 +40,7 @@ export interface ReviewEvidenceCheck {
 }
 
 export interface ReviewEvidenceRecord {
-  schemaVersion: 1
+  schemaVersion: 2
   requestID: string
   repository: string
   branch: string
@@ -46,6 +53,7 @@ export interface ReviewEvidenceRecord {
   checksState: "available" | "unavailable"
   checks: ReviewEvidenceCheck[]
   delivery: ReviewEvidenceDelivery
+  failureReason: ReviewEvidenceFailureReason | null
   commentID: number | null
   commentURL: string | null
   attempts: number
@@ -53,10 +61,11 @@ export interface ReviewEvidenceRecord {
 }
 
 export interface ReviewEvidenceSummary {
-  state: ReviewEvidenceDelivery
+  state: ReviewEvidenceState
   commit: string
   tree: string
   commentURL: string | null
+  reason?: ReviewEvidenceFailureReason
 }
 
 export interface ReviewEvidenceComposition {
@@ -79,14 +88,22 @@ const OUTCOMES: readonly ReviewEvidenceCheckOutcome[] =
   ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"]
 const CLEANUPS: readonly ReviewEvidenceCleanup[] = ["confirmed", "reconciled", "unconfirmed"]
 const DELIVERIES: readonly ReviewEvidenceDelivery[] = ["pending", "delivered", "failed"]
+const STATES: readonly ReviewEvidenceState[] = ["pending", "delivered", "failed", "disabled"]
+export const REVIEW_EVIDENCE_FAILURE_REASONS = ["permission_denied", "rate_limited", "unavailable", "invalid_reference", "unknown"] as const
+const FAILURES: readonly ReviewEvidenceFailureReason[] = REVIEW_EVIDENCE_FAILURE_REASONS
 const MAX_CHECKS = 64
 const MAX_SHOWN_CHECKS = 20
 const MAX_BODY = 12000
 const MAX_ARGV_CELL = 240
 
-/** One comment per publication revision; a retry finds and updates this record. */
+/** One comment per publication request and commit; a retry updates this record. */
 export function reviewEvidenceMarker(requestID: string, commit: string): string {
   return `<!-- aboiteau-review-evidence:${stringField(requestID, UUID)}:${stringField(commit, COMMIT)} -->`
+}
+
+/** Canonical exact-revision marker so a republished revision updates one comment. */
+export function reviewEvidenceRevisionMarker(base: string, commit: string, tree: string): string {
+  return `<!-- aboiteau-review-evidence-revision:${stringField(base, COMMIT)}:${stringField(commit, COMMIT)}:${stringField(tree, COMMIT)} -->`
 }
 
 function fields(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -141,19 +158,31 @@ function evidenceCheck(value: unknown): ReviewEvidenceCheck {
   }
 }
 
-const RECORD_KEYS = ["schemaVersion", "requestID", "repository", "branch", "baseBranch", "base", "commit",
+const RECORD_KEYS_V1 = ["schemaVersion", "requestID", "repository", "branch", "baseBranch", "base", "commit",
   "tree", "pullRequest", "publishedAt", "checksState", "checks", "delivery", "commentID", "commentURL",
   "attempts", "updatedAt"] as const
+const RECORD_KEYS_V2 = [...RECORD_KEYS_V1, "failureReason"] as const
+
+function recordFields(value: unknown): { body: Record<string, unknown>; version: 1 | 2 } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
+  const body = value as Record<string, unknown>
+  if (body.schemaVersion !== 1 && body.schemaVersion !== 2) invalid()
+  const keys = body.schemaVersion === 1 ? RECORD_KEYS_V1 : RECORD_KEYS_V2
+  if (Object.keys(body).length !== keys.length || keys.some((key) => !Object.hasOwn(body, key))) invalid()
+  return { body, version: body.schemaVersion }
+}
 
 export function parseReviewEvidenceRecord(value: unknown): ReviewEvidenceRecord {
-  const body = fields(value, RECORD_KEYS)
-  if (body.schemaVersion !== 1) invalid()
+  const { body, version } = recordFields(value)
   if (!Array.isArray(body.checks) || body.checks.length > MAX_CHECKS) invalid()
   const attempts = integerField(body.attempts, 0)
   if (attempts > 10000) invalid()
   const checksState = enumValue(body.checksState, ["available", "unavailable"] as const)
+  const delivery = enumValue(body.delivery, DELIVERIES)
+  const failureReason = version === 1 ? null : nullableEnum(body.failureReason, FAILURES)
+  if (failureReason !== null && delivery !== "failed") invalid()
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     requestID: stringField(body.requestID, UUID),
     repository: boundedString(body.repository, 512),
     branch: boundedString(body.branch, 512),
@@ -165,7 +194,8 @@ export function parseReviewEvidenceRecord(value: unknown): ReviewEvidenceRecord 
     publishedAt: integerField(body.publishedAt, 0),
     checksState,
     checks: body.checks.map(evidenceCheck),
-    delivery: enumValue(body.delivery, DELIVERIES),
+    delivery,
+    failureReason,
     commentID: body.commentID === null ? null : integerField(body.commentID, 1),
     commentURL: body.commentURL === null ? null : stringField(body.commentURL, PULL_URL),
     attempts,
@@ -173,10 +203,56 @@ export function parseReviewEvidenceRecord(value: unknown): ReviewEvidenceRecord 
   }
 }
 
+const HIDDEN_CODE_RANGES: readonly (readonly [number, number])[] = [
+  [0x00, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x200b, 0x200f],
+  [0x202a, 0x202e], [0x2060, 0x206f], [0xfeff, 0xfeff],
+]
+const LOCAL_PATH = /(?<![\w.-])\/(?:Users|home|private|var|tmp|etc)\/[^\s]*/g
+const WINDOWS_PATH = /\b[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]*/g
+const URL_PATTERN = /\bhttps?:\/\/[^\s]+/gi
+const ASSIGNMENT = /\b([A-Za-z_][A-Za-z0-9_]{1,63})=(?:"[^"]*"|'[^']*'|\S+)/g
+const AUTH_SCHEME = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi
+const SECRET_TOKEN = /\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g
+const LONG_OPAQUE = /\b[A-Za-z0-9+/=_-]{32,}\b/g
+
+function stripHiddenCharacters(value: string): string {
+  let cleaned = ""
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0
+    cleaned += HIDDEN_CODE_RANGES.some(([minimum, maximum]) => code >= minimum && code <= maximum) ? " " : character
+  }
+  return cleaned
+}
+
+function redactedUrl(raw: string): string {
+  try {
+    const url = new URL(raw)
+    const path = url.pathname && url.pathname !== "/" ? url.pathname : ""
+    const hidden = url.username || url.password || url.search || url.hash
+    return `${url.protocol}//${url.host}${path}${hidden ? "<redacted>" : ""}`
+  } catch { return "<redacted>" }
+}
+
+/** Remove secrets, local paths, URL credentials and control characters before publication. */
+export function redactReviewEvidenceText(value: string): string {
+  let text = stripHiddenCharacters(value)
+  text = text.replace(LOCAL_PATH, "<path>").replace(WINDOWS_PATH, "<path>")
+  text = text.replace(URL_PATTERN, (match) => redactedUrl(match))
+  text = text.replace(ASSIGNMENT, "$1=<redacted>")
+  text = text.replace(AUTH_SCHEME, "$1 <redacted>")
+  text = text.replace(SECRET_TOKEN, "<redacted>")
+  return text.replace(LONG_OPAQUE, "<redacted>").replaceAll(/\s+/g, " ").trim()
+}
+
+function redactedArgument(value: string): string {
+  const redacted = redactReviewEvidenceText(value)
+  return redacted.length ? redacted : "<redacted>"
+}
+
 /** Compose the pending record once; parsing it keeps one validation path. */
 export function composeReviewEvidence(input: ReviewEvidenceComposition): ReviewEvidenceRecord {
   return parseReviewEvidenceRecord({
-    schemaVersion: 1,
+    schemaVersion: 2,
     requestID: input.requestID,
     repository: input.repository,
     branch: input.branch,
@@ -187,8 +263,11 @@ export function composeReviewEvidence(input: ReviewEvidenceComposition): ReviewE
     pullRequest: input.pullRequest,
     publishedAt: input.publishedAt,
     checksState: input.checksState,
-    checks: input.checks.slice(0, MAX_CHECKS),
+    checks: input.checks.slice(0, MAX_CHECKS).map((check) => ({
+      ...check, argv: check.argv.map(redactedArgument),
+    })),
     delivery: "pending",
+    failureReason: null,
     commentID: null,
     commentURL: null,
     attempts: 0,
@@ -202,21 +281,91 @@ export function summarizeReviewEvidence(record: ReviewEvidenceRecord): ReviewEvi
     commit: record.commit,
     tree: record.tree,
     commentURL: record.delivery === "delivered" ? record.commentURL : null,
+    ...(record.delivery === "failed" && record.failureReason ? { reason: record.failureReason } : {}),
   }
 }
 
+const SUMMARY_KEYS = ["state", "commit", "tree", "commentURL"]
+const SUMMARY_OPTIONAL_KEYS = [...SUMMARY_KEYS, "reason"]
+
+function summaryFields(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).some((key) => !SUMMARY_OPTIONAL_KEYS.includes(key))) invalid()
+  for (const key of SUMMARY_KEYS) if (!Object.hasOwn(record, key)) invalid()
+  return record
+}
+
+function summaryCommentURL(record: Record<string, unknown>, state: ReviewEvidenceState): string | null {
+  if (state === "delivered") return stringField(record.commentURL, PULL_URL)
+  if (record.commentURL !== null) invalid()
+  return null
+}
+
+function summaryReason(record: Record<string, unknown>, state: ReviewEvidenceState): ReviewEvidenceFailureReason | undefined {
+  if (!Object.hasOwn(record, "reason")) return undefined
+  if (state !== "failed") invalid()
+  return enumValue(record.reason, FAILURES)
+}
+
+export function parseReviewEvidenceSummary(value: unknown): ReviewEvidenceSummary {
+  const record = summaryFields(value)
+  const state = enumValue(record.state, STATES)
+  const commit = stringField(record.commit, COMMIT)
+  const tree = stringField(record.tree, COMMIT)
+  const commentURL = summaryCommentURL(record, state)
+  const reason = summaryReason(record, state)
+  return { state, commit, tree, commentURL, ...(reason ? { reason } : {}) }
+}
+
+export function classifyReviewEvidenceFailure(error: unknown): ReviewEvidenceFailureReason {
+  if (error instanceof WorkspacePublicationError) {
+    if (error.failure) return error.failure
+    return error.code === "INVALID_PUBLICATION" ? "invalid_reference" : "unavailable"
+  }
+  return "unavailable"
+}
+
+export function reviewEvidenceFailureGuidance(reason: ReviewEvidenceFailureReason | null | undefined): string {
+  switch (reason) {
+    case "permission_denied":
+      return "GitHub refused the evidence comment. Use a code and publish token with Issues: Read and write or Pull requests: Read and write for this repository, then retry."
+    case "rate_limited":
+      return "GitHub rate limit reached. Wait before retrying the review evidence."
+    case "unavailable":
+      return "GitHub was unavailable or timed out. Retry the review evidence; the same comment is updated."
+    case "invalid_reference":
+      return "The pull request or evidence comment could not be verified. Check the pull request before retrying."
+    default:
+      return "Review evidence could not be delivered. Check the pull request and retry."
+  }
+}
+
+function neutralizeMention(value: string): string {
+  return value.replaceAll("@", "@\u200b")
+}
+
+function clip(value: string, max: number): string {
+  return value.length <= max ? value : value.slice(0, max) + "..."
+}
+
 function mdText(value: string): string {
-  return value.replaceAll(/\s+/g, " ").replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("|", "\\|")
-    .replaceAll("<", "\\<").replaceAll(">", "\\>").replaceAll("[", "\\[").replaceAll("]", "\\]")
+  return neutralizeMention(value.replaceAll(/\s+/g, " ").replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("|", "\\|")
+    .replaceAll("<", "\\<").replaceAll(">", "\\>").replaceAll("[", "\\[").replaceAll("]", "\\]"))
 }
 
-function codeCell(value: string): string {
-  const flat = value.replaceAll(/\s+/g, " ").replaceAll("`", "'").replaceAll("|", "\\|").slice(0, MAX_ARGV_CELL)
+function mdField(value: string, max = 300): string {
+  return mdText(clip(redactReviewEvidenceText(value), max))
+}
+
+function codeSpan(value: string, max = 200): string {
+  return `\`${neutralizeMention(clip(redactReviewEvidenceText(value), max).replaceAll("|", "\\|").replaceAll("`", "'"))}\``
+}
+
+function codeCell(argv: string[]): string {
+  const redacted = argv.map(redactedArgument).join(" ")
+  const flat = neutralizeMention(redacted.replaceAll("|", "\\|").replaceAll("`", "'")).slice(0, MAX_ARGV_CELL)
   return `\`${flat}\``
-}
-
-function codeSpan(value: string): string {
-  return `\`${value.replaceAll(/\s+/g, " ").replaceAll("`", "'")}\``
 }
 
 function instant(value: number | null): string {
@@ -225,50 +374,52 @@ function instant(value: number | null): string {
 
 function provenanceLabel(provenance: string | null): string {
   if (provenance === "local_operator") return "local checker"
-  return provenance === null ? "unknown" : mdText(provenance)
+  return provenance === null ? "unknown" : mdField(provenance, 64)
 }
 
 function checkRow(check: ReviewEvidenceCheck): string {
   const result = check.outcome ?? check.status
   const exit = check.exitCode === null ? "—" : String(check.exitCode)
   const cleanup = check.cleanup ?? "unrecorded"
-  return `| ${codeCell(check.argv.join(" "))} (${check.requestID.slice(0, 8)}) | ${result} | ${exit} | ${instant(check.finishedAt)} | ${provenanceLabel(check.provenance)} | ${cleanup} |`
+  return `| ${codeCell(check.argv)} (${check.requestID.slice(0, 8)}) | ${result} | ${exit} | ${instant(check.finishedAt)} | ${provenanceLabel(check.provenance)} | ${cleanup} |`
 }
 
-function checksSection(record: ReviewEvidenceRecord): string[] {
-  if (record.checksState === "unavailable") {
-    return ["Retained check records were unavailable when this evidence was composed. Treat this revision as unverified."]
-  }
-  if (record.checks.length === 0) {
-    return ["No retained check matches this commit and tree. This revision is unverified by retained checks."]
-  }
-  const shown = record.checks.slice(0, MAX_SHOWN_CHECKS).map(checkRow)
-  const lines = ["| Check | Result | Exit | Recorded | Provenance | Cleanup |", "| --- | --- | --- | --- | --- | --- |", ...shown]
-  if (record.checks.length > shown.length) lines.push("", `_${record.checks.length - shown.length} more retained checks are listed in Work._`)
-  return lines
-}
-
-/** Render the pull-request comment body for one bound revision. */
-export function formatReviewEvidenceComment(record: ReviewEvidenceRecord): string {
+function headerLines(record: ReviewEvidenceRecord): string[] {
   const { pullRequest: pull } = record
-  const lines = [
+  return [
     reviewEvidenceMarker(record.requestID, record.commit),
+    reviewEvidenceRevisionMarker(record.base, record.commit, record.tree),
     "",
     "## Aboiteau review evidence",
     "",
     "Bound to the exact revision below. Results do not carry over to a later head.",
     "",
-    `- Repository: ${record.repository}`,
+    `- Repository: ${mdField(record.repository)}`,
+    `- Branch: ${codeSpan(record.branch)}`,
     `- Base: ${codeSpan(record.baseBranch)} at ${codeSpan(record.base)}`,
     `- Head commit: \`${record.commit}\``,
     `- Tree: \`${record.tree}\``,
     `- Pull request: [#${pull.number}](${pull.url}) · [Files changed](${pull.url}/files)`,
     `- Publication request: \`${record.requestID}\``,
     `- Published: ${instant(record.publishedAt)}`,
-    "",
-    "### Checks at this revision",
-    "",
-    ...checksSection(record),
+  ]
+}
+
+function checksSection(record: ReviewEvidenceRecord, shownCount: number): string[] {
+  if (record.checksState === "unavailable") {
+    return ["Retained check records were unavailable when this evidence was composed. Treat this revision as unverified."]
+  }
+  if (record.checks.length === 0) {
+    return ["No retained check matches this commit and tree. This revision is unverified by retained checks."]
+  }
+  const shown = record.checks.slice(0, Math.min(shownCount, MAX_SHOWN_CHECKS)).map(checkRow)
+  const lines = ["| Check | Result | Exit | Recorded | Provenance | Cleanup |", "| --- | --- | --- | --- | --- | --- |", ...shown]
+  if (record.checks.length > shown.length) lines.push("", `_${record.checks.length - shown.length} more retained checks are listed in Work._`)
+  return lines
+}
+
+function footerLines(): string[] {
+  return [
     "",
     "### Not verified",
     "",
@@ -277,8 +428,44 @@ export function formatReviewEvidenceComment(record: ReviewEvidenceRecord): strin
     "- Test/configuration change review: not evaluated",
     "- Acceptance criteria: not recorded",
     "",
+    "Command arguments are redacted before publication. Local paths, credentials and secret-like values are removed.",
     "A later head does not inherit these results; each revision carries its own evidence.",
   ]
-  const body = lines.join("\n")
-  return body.length <= MAX_BODY ? body : body.slice(0, MAX_BODY)
+}
+
+function renderComment(record: ReviewEvidenceRecord, shownCount: number): string {
+  return [
+    ...headerLines(record),
+    "",
+    "### Checks at this revision",
+    "",
+    ...checksSection(record, shownCount),
+    ...footerLines(),
+  ].join("\n")
+}
+
+/** Render the pull-request comment body for one bound revision without splitting marker or footer. */
+export function formatReviewEvidenceComment(record: ReviewEvidenceRecord): string {
+  let shown = Math.min(record.checks.length, MAX_SHOWN_CHECKS)
+  let body = renderComment(record, shown)
+  while (body.length > MAX_BODY && shown > 0) {
+    shown -= 1
+    body = renderComment(record, shown)
+  }
+  if (body.length <= MAX_BODY) return body
+  return [
+    reviewEvidenceMarker(record.requestID, record.commit),
+    reviewEvidenceRevisionMarker(record.base, record.commit, record.tree),
+    "",
+    "## Aboiteau review evidence",
+    "",
+    "Bound to the exact revision below. Results do not carry over to a later head.",
+    "",
+    `- Head commit: \`${record.commit}\``,
+    `- Tree: \`${record.tree}\``,
+    `- Publication request: \`${record.requestID}\``,
+    "",
+    "This summary exceeded the comment size limit. Open Review in Work for the full retained checks.",
+    ...footerLines(),
+  ].join("\n")
 }

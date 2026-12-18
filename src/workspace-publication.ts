@@ -306,8 +306,18 @@ function commentPrefix(lookup: CommentLookup): string {
   return `https://github.com/${lookup.owner}/${lookup.repo}/issues/${lookup.pullNumber}#issuecomment-`
 }
 
+function commentFailure(response: Response, message: string): WorkspacePublicationError {
+  const remaining = response.headers.get("x-ratelimit-remaining")
+  const rateLimited = response.status === 429 || remaining === "0" || response.headers.has("retry-after")
+  const failure = rateLimited ? "rate_limited"
+    : [401, 403, 404].includes(response.status) ? "permission_denied"
+      : response.status === 410 ? "invalid_reference"
+        : response.status >= 500 ? "unavailable" : "unknown"
+  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", message, { failure, status: response.status })
+}
+
 function unexpectedComment(): WorkspacePublicationError {
-  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected comment.")
+  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected comment.", { failure: "invalid_reference" })
 }
 
 function pullRequestComment(value: unknown, lookup: CommentLookup): PullRequestComment {
@@ -323,12 +333,20 @@ function pullRequestComment(value: unknown, lookup: CommentLookup): PullRequestC
 
 interface ListedComment extends PullRequestComment {
   body: string | null
+  author: string | null
+}
+
+function commentAuthor(raw: Record<string, unknown>): string | null {
+  const user = raw.user
+  if (!user || typeof user !== "object" || Array.isArray(user)) return null
+  const login = (user as Record<string, unknown>).login
+  return typeof login === "string" ? login : null
 }
 
 function listedComment(value: unknown, lookup: CommentLookup): ListedComment {
   const parsed = pullRequestComment(value, lookup)
   const raw = value as Record<string, unknown>
-  return { ...parsed, body: typeof raw.body === "string" ? raw.body : null }
+  return { ...parsed, body: typeof raw.body === "string" ? raw.body : null, author: commentAuthor(raw) }
 }
 
 async function listPullRequestCommentsPage(input: {
@@ -340,15 +358,16 @@ async function listPullRequestCommentsPage(input: {
   const response = await github(input.fetcher, input.token,
     `/repos/${owner}/${repo}/issues/${pullNumber}/comments?per_page=100&page=${page}`)
   if (!response.ok) {
+    const error = commentFailure(response, `GitHub comment lookup failed (${response.status}).`)
     await response.body?.cancel().catch(() => {})
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub comment lookup failed (${response.status}).`)
+    throw error
   }
   const found: unknown = await response.json().catch(() => undefined)
   if (!Array.isArray(found)) throw unexpectedComment()
   const listed = [...comments, ...found.map((entry) => listedComment(entry, input.lookup))]
   if (!response.headers.get("link")?.includes('rel="next"')) return listed
   if (page >= MAX_COMMENT_PAGES) {
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub comment lookup exceeded the page limit.")
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub comment lookup exceeded the page limit.", { failure: "unknown" })
   }
   return listPullRequestCommentsPage(input, page + 1, listed)
 }
@@ -373,34 +392,110 @@ async function writePullRequestComment(input: {
     body: JSON.stringify({ body: input.body }),
   })
   if (!response.ok) {
+    const error = commentFailure(response, `GitHub comment write failed (${response.status}).`)
     await response.body?.cancel().catch(() => {})
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub comment write failed (${response.status}).`)
+    throw error
   }
   return pullRequestComment(await response.json().catch(() => undefined), input.lookup)
+}
+
+function markerLines(body: string | null): string[] {
+  if (body === null) return []
+  const markers: string[] = []
+  for (const line of body.split("\n").slice(0, 2)) {
+    if (!line.startsWith("<!-- aboiteau-review-evidence")) break
+    markers.push(line)
+  }
+  return markers
+}
+
+function commentMatches(comment: ListedComment, markers: readonly string[], author?: string): boolean {
+  if (!markerLines(comment.body).some((line) => markers.includes(line))) return false
+  return author === undefined || comment.author?.toLowerCase() === author.toLowerCase()
+}
+
+interface CommentWriteInput {
+  pullNumber: number
+  marker: string
+  aliases?: string[]
+  body: string
+  existingID?: number
+  author?: string
+}
+
+function invalidMarker(markers: readonly string[]): boolean {
+  return markers.some((marker) => marker.length === 0 || marker.length > 512)
+}
+
+function invalidPullNumber(value: number): boolean {
+  return !Number.isSafeInteger(value) || value < 1
+}
+
+function invalidBodyLength(body: string): boolean {
+  return body.length === 0 || body.length > 65536
+}
+
+function invalidExistingID(id: number | undefined): boolean {
+  return id !== undefined && (!Number.isSafeInteger(id) || id < 1)
+}
+
+function invalidAuthor(author: string | undefined): boolean {
+  return author !== undefined && (author.length === 0 || author.length > 100)
+}
+
+function invalidReference(input: CommentWriteInput): boolean {
+  const markers = [input.marker, ...(input.aliases ?? [])]
+  return invalidPullNumber(input.pullNumber) || invalidBodyLength(input.body) ||
+    invalidExistingID(input.existingID) || invalidAuthor(input.author) || invalidMarker(markers)
+}
+
+function validCommentWriteInput(input: CommentWriteInput): void {
+  if (invalidReference(input)) invalid()
+}
+
+async function patchStoredComment(input: {
+  fetcher: typeof fetch; token: string; lookup: CommentLookup; existingID: number; body: string
+}): Promise<PullRequestComment | undefined> {
+  try {
+    return await writePullRequestComment({ fetcher: input.fetcher, token: input.token, lookup: input.lookup,
+      method: "PATCH", path: `/repos/${input.lookup.owner}/${input.lookup.repo}/issues/comments/${input.existingID}`,
+      body: input.body })
+  } catch (error) {
+    if (error instanceof WorkspacePublicationError && [404, 410].includes(error.httpStatus ?? 0)) return undefined
+    throw error
+  }
 }
 
 /**
  * Post the marked evidence comment, or update the existing one in place.
  *
- * The marker binds the comment to one publication revision, so a retry
- * after a lost response updates the same record instead of duplicating it.
+ * The canonical and request markers bind the comment to one publication
+ * revision, so a retry or that revision's later publication updates the same
+ * comment instead of duplicating it. Only an exact marker line from the
+ * connected GitHub login is updated; quoted or foreign comments are ignored.
  */
 export async function upsertPullRequestComment(input: {
   repository: string
   pullNumber: number
   token: string
   marker: string
+  aliases?: string[]
+  existingID?: number
+  author?: string
   body: string
   fetcher?: typeof fetch
 }): Promise<PullRequestComment> {
-  if (!Number.isSafeInteger(input.pullNumber) || input.pullNumber < 1 ||
-      input.marker.length === 0 || input.marker.length > 512 ||
-      input.body.length === 0 || input.body.length > 65536) invalid()
+  validCommentWriteInput(input)
   const { owner, repo } = repositoryIdentity(input.repository)
   const lookup: CommentLookup = { owner, repo, pullNumber: input.pullNumber }
   const fetcher = input.fetcher ?? fetch
+  if (input.existingID !== undefined) {
+    const patched = await patchStoredComment({ fetcher, token: input.token, lookup, existingID: input.existingID, body: input.body })
+    if (patched) return patched
+  }
+  const markers = [input.marker, ...(input.aliases ?? [])]
   const listed = await listPullRequestComments({ fetcher, token: input.token, lookup })
-  const existing = listed.find((comment) => comment.body?.includes(input.marker))
+  const existing = listed.find((comment) => commentMatches(comment, markers, input.author))
   if (existing) {
     return writePullRequestComment({ fetcher, token: input.token, lookup, method: "PATCH",
       path: `/repos/${owner}/${repo}/issues/comments/${existing.id}`, body: input.body })

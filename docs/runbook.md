@@ -1086,13 +1086,40 @@ remote branch and pull request. Work offers an explicit retry. In Slack, use
 changed, refresh Review and inspect any reported partial effects before starting
 a new publication.
 
+Review evidence comments on the pull request are opt-in and off by default. A
+workspace owner enables them in Settings → GitHub → Code and publish after
+granting the fine-grained token `Issues: Read and write` or `Pull requests:
+Read and write` in addition to `Contents: Read and write`. When disabled or
+opted out, publication makes no evidence comment calls and reports
+`evidence.state = "disabled"`. When enabled, a completed draft receives one
+marked comment bound to the exact base, commit and tree with retained checks,
+provenance, cleanup and explicit unverified gaps; a later head gets its own
+comment and never inherits earlier results. Command arguments are redacted
+(tokens, URL credentials/query values, `KEY=value` assignments, local absolute
+paths and long opaque strings), mentions are neutralised, and the body is
+bounded with marker, header and footer intact. Re-publishing the same exact
+revision under another request ID updates the same revision-bound comment,
+and retries use the stored comment ID first or a bounded exact-marker,
+author-checked lookup so lost replies converge to one comment.
+
+Evidence delivery is independent of the draft receipt: a missing comment
+permission, GitHub rate limit, outage or timeout never rolls back, re-pushes or
+re-opens the draft. Work, GET status and Slack report `disabled`, `pending`,
+`delivered` or `failed` with a failure reason (for example
+`permission_denied`, `rate_limited` or `unavailable`). Retry explicitly with
+Work **Retry evidence**, the same `POST .../workspace/publish` body
+`{"requestID":"<uuid>"}`, or Slack `!publish retry <requestID>` while the
+publication and its evidence record are retained; there is no automatic retry
+loop or backfill. Opting out or replacing/disconnecting the connection refuses
+later retries as disabled. Local evidence keeps the newest eight records;
+GitHub comments remain until repository owners edit or delete them.
+
 The journal holds eight recent requests. Before replacing a completed or
 stale entry, the controller saves its outcome and hashes of the request and
 repository binding. Retrying the same ID alone or with the same reviewed
 input returns that outcome. An archived retry does not push, create a draft,
-or resend evidence. If evidence delivery failed, check the pull request.
-Changed input or a different binding returns a conflict. This cannot recover
-outcomes discarded before the archive existed.
+or resend evidence. Changed input or a different binding returns a conflict.
+This cannot recover outcomes discarded before the archive existed.
 
 Pending requests keep their slots. If all eight are pending, or an outcome
 cannot be saved, the controller refuses to start another publication.

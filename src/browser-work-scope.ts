@@ -242,7 +242,7 @@ function githubOperation(pathname: string, method: string) {
 }
 
 function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
-  if (!["GET", "POST", "PUT", "DELETE"].includes(request.method)) return denied()
+  if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return denied()
   const pathname = new URL(request.url).pathname
   const permission = githubPermission(pathname === githubStartPath ? "START" : request.method, pathname === githubCodePath ? "code" : "metadata")
   if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()

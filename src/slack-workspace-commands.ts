@@ -4,6 +4,7 @@ import { DEFAULT_WORKSPACE_CHECK_ARGV, parseWorkspaceCheckArgv, type WorkspaceCh
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositorySelection } from "./workspace-repository"
 import type { PublicationRequest } from "./workspace-publication"
 import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus } from "./workspace-publication-contract"
+import { REVIEW_EVIDENCE_FAILURE_REASONS, reviewEvidenceFailureGuidance, type ReviewEvidenceFailureReason } from "./workspace-review-evidence"
 import { parseWorkspaceRevision, type WorkspaceRevisionSelection } from "./workspace-revision"
 import type { SlackWorkspaceReview } from "./workspace-review"
 
@@ -221,18 +222,21 @@ function deliveredEvidenceLine(pullUrl: unknown, commentURL: unknown): string {
   return `\nReview evidence: <${mrkdwnEscape(url)}|GitHub evidence>.${diffText}`
 }
 
-function failedEvidenceLine(requestID: unknown): string {
+function failedEvidenceLine(requestID: unknown, reason?: unknown): string {
   const retry = typeof requestID === "string" && WORKSPACE_UUID.test(requestID)
     ? ` \`!publish retry ${requestID}\` can resend evidence only for recent publications.`
     : ""
-  return `\nReview evidence was not delivered. Check the pull request for an evidence comment.${retry}`
+  const guidance = typeof reason === "string" && (REVIEW_EVIDENCE_FAILURE_REASONS as readonly string[]).includes(reason)
+    ? " " + reviewEvidenceFailureGuidance(reason as ReviewEvidenceFailureReason) : ""
+  return `\nReview evidence was not delivered. Check the pull request for an evidence comment.${guidance}${retry}`
 }
 
 function publicationEvidenceLine(pullUrl: unknown, requestID: unknown, evidence: unknown): string {
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return ""
-  const { state, commentURL } = evidence as { state?: unknown; commentURL?: unknown }
+  const { state, commentURL, reason } = evidence as { state?: unknown; commentURL?: unknown; reason?: unknown }
   if (state === "delivered") return deliveredEvidenceLine(pullUrl, commentURL)
-  if (state === "failed") return failedEvidenceLine(requestID)
+  if (state === "failed") return failedEvidenceLine(requestID, reason)
+  if (state === "disabled") return "\nReview evidence comments are off for this agent's GitHub connection. A workspace owner can enable them in Settings → GitHub after granting Issues or Pull requests write access."
   return state === "pending" ? "\nReview evidence is pending delivery." : ""
 }
 

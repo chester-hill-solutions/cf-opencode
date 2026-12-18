@@ -52,6 +52,7 @@ async function client(env: Env, owner: Owner) {
   return {
     owner, call, view, saved, connect,
     check: (revision: string) => call(view, path, { expectedRevision: revision }),
+    toggle: (revision: string, reviewEvidence: boolean) => call(view, path, { expectedRevision: revision, reviewEvidence }, "PATCH"),
     remove: (revision: string) => call(view, path, { expectedRevision: revision }, "DELETE"),
     settings: env.SETTINGS.getByName(agentSettingsName(owner)),
   }
@@ -117,6 +118,34 @@ export function registerGithubCodeTests(environment: () => Env, login: () => Pro
         logs.mockRestore()
         vi.unstubAllGlobals()
       }
+    })
+
+    it("toggles review evidence comments only for the owner and resets them on replacement", async () => {
+      const app = await client(env, await login())
+      fakeGithub()
+      try {
+        const connected = await (await app.connect()).json<GithubCodeConnection>()
+        expect(connected.reviewEvidence).toBe(false)
+        const enabledResponse = await app.toggle(connected.revision, true)
+        expect(enabledResponse.status).toBe(200)
+        const enabled = await enabledResponse.json<GithubCodeConnection>()
+        expect(enabled.reviewEvidence).toBe(true)
+        expect(enabled.revision).not.toBe(connected.revision)
+        expect(enabled.connection).toEqual(connected.connection)
+        expect((await app.toggle(connected.revision, false)).status).toBe(409)
+        expect(await readGitHubCredential(app.settings, repositoryURL)).toBe(token)
+        const replacedResponse = await app.connect(enabled.revision, second)
+        expect(replacedResponse.status).toBe(200)
+        const replaced = await replacedResponse.json<GithubCodeConnection>()
+        expect(replaced.reviewEvidence).toBe(false)
+        expect(await readGitHubCredential(app.settings, repositoryURL)).toBe(second)
+        const disabledResponse = await app.toggle(replaced.revision, true)
+        expect(disabledResponse.status).toBe(200)
+        const disabled = await disabledResponse.json<GithubCodeConnection>()
+        const removed = await app.remove(disabled.revision)
+        expect(removed.status).toBe(200)
+        expect(await removed.json()).toMatchObject({ connection: null, reviewEvidence: false })
+      } finally { vi.unstubAllGlobals() }
     })
 
     it("disconnects atomically and refuses stale or replayed operations", async () => {

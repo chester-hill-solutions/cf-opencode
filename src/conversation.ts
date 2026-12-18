@@ -78,7 +78,7 @@ import { ConversationWorkspaceAccess } from "./conversation/workspace-access"
 import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./workspace-access"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
-import { readGitHubCredential, writeCredential } from "./credential-read"
+import { readGitHubCredential, readGitHubReviewEvidenceCapability, writeCredential } from "./credential-read"
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, publishFromReadyRuntime, workspacePublishRoute, type ReviewedConfirmationScope, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
@@ -496,7 +496,7 @@ export class Conversation extends DurableObject<Env> {
             return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
           }
         },
-        ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, ctx.storage),
+        ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, { storage: ctx.storage, evidenceCapability: (repository) => readGitHubReviewEvidenceCapability(this.settingsDO, repository) }),
       },
       observation: () => this.turnObservation(),
       controls: {
@@ -841,7 +841,7 @@ export class Conversation extends DurableObject<Env> {
     return workspacePublishRoute(request, this.publishDeps())
   }
   private publishDeps(): WorkspacePublishDeps {
-    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), token: (repository) => readGitHubCredential(this.settingsDO, repository),
+    return { state: () => this.store.get(), storage: this.ctx.storage, withLock: (task) => this.admissions.withLock(task), idle: async () => !await this.workspaceSyncBlocked(), useReadyControl: (init) => publishFromReadyRuntime(this.runtimeAccess, () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), init), reviewHead: (binding) => this.workspaceChecks.reviewHead(binding), reviewChecks: workspaceReviewChecks(this.store, () => this.workspaceChecks, () => this.checkDispatcher), evidenceCapability: (repository) => readGitHubReviewEvidenceCapability(this.settingsDO, repository), token: (repository) => readGitHubCredential(this.settingsDO, repository),
       preparePush: () => installPushGitEgress(this.ctx, this.ctx.container, this.key || this.ctx.id.name || this.ctx.id.toString()),
       now: () => Date.now() }
   }

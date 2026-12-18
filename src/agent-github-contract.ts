@@ -10,4 +10,6 @@ export type GithubConnection = {
 export type GithubCodeConnection = {
   revision: string
   connection: { login: string; resource: string; verifiedAt: number } | null
+  /** Owner opt-in for revision-bound PR evidence comments. Defaults off. */
+  reviewEvidence: boolean
 }
