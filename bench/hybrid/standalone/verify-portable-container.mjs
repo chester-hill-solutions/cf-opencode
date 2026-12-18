@@ -13,6 +13,8 @@ const IMAGE = "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b60
 const SOURCE_MANIFEST_PATHS = [
   "bench/hybrid/standalone/portable-opencode-plugin.ts",
   "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts",
+  "bench/hybrid/standalone/portable-joined-hooks.mjs",
   "runtime/opencode/server.ts",
   "runtime/opencode/options.ts",
   "runtime/opencode/package.json",
@@ -41,6 +43,7 @@ const SOURCE_FILES = [
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
   "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts", "bench/hybrid/standalone/portable-joined-hooks.mjs",
 ]
 const PRODUCT_SOURCE_FILES = [
   "bench/hybrid/standalone/product-source.mjs",

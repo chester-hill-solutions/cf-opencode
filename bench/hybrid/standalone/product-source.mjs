@@ -5,6 +5,8 @@ const productFiles = [
   "bench/hybrid/standalone/product-source.mjs",
   "bench/hybrid/standalone/portable-native-interruption.mjs",
   "bench/hybrid/standalone/product-session-episode.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts",
+  "bench/hybrid/standalone/portable-joined-hooks.mjs",
   "scripts/standalone-conversation-storage.ts",
   "scripts/standalone-session-admission.ts",
   "scripts/standalone-session-recovery.ts",

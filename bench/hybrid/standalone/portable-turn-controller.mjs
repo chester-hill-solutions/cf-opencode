@@ -117,8 +117,13 @@ async function serve(store, { readiness, admissionPath, held }) {
         const call = openCodeToolIdentity(context)
         if (body.generation !== generation || await owner.status() !== "active") return deny(409)
         admission ??= await Bun.file(admissionPath).json()
-        if (admission.owner !== "local-fixture-only" || sessionID !== admission.sessionID ||
-          body.operationID !== admission.operationID || body.operationID !== "portable-operation-" + sessionID) return deny(403)
+        // The fixture admission keeps its synthetic per-session operation id.
+        // A joined admission carries the Settings hold's reservation id, which
+        // the verifier wrote before dispatch; the controller never reads Settings.
+        const admissionOwners = ["local-fixture-only", "settings-reservation-hold"]
+        if (!admissionOwners.includes(admission.owner) || sessionID !== admission.sessionID ||
+          body.operationID !== admission.operationID) return deny(403)
+        if (admission.owner === "local-fixture-only" && body.operationID !== "portable-operation-" + sessionID) return deny(403)
         if (held && (tool.name !== editResult || body.input.candidateRevision !== held.pending.candidateID ||
           sessionID !== held.pending.sessionID || body.operationID !== held.pending.operationID)) return deny(403)
         if (tool.name === edit) {

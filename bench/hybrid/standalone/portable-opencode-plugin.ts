@@ -151,13 +151,26 @@ const ownerOrigin = process.env.PORTABLE_OWNER_ORIGIN
 const ownerPeer = process.env.PORTABLE_OWNER_PEER
 const nativeWriterEnabled = process.env.PORTABLE_NATIVE_WRITER === "1"
 const lockedTools = process.env.PORTABLE_LOCKED_TOOLS
+const lockedOperation = process.env.PORTABLE_LOCKED_OPERATION
 if (lockedTools && [ledgerStateDirectory, admissionPath, ownerOrigin, nativeWriterEnabled, eventState,
   process.env.PORTABLE_WORKSPACE_ORIGIN, process.env.PORTABLE_WORKSPACE_PEER].some(Boolean)) throw new Error("Ambiguous locked owner")
+if (lockedOperation && !lockedTools) throw new Error("Locked operation identity requires locked tools")
 if (!lockedTools && (!ledgerStateDirectory || (!admissionPath && !ownerOrigin))) throw new Error("a workspace ledger and admission owner are required")
 if (admissionPath && ownerOrigin) throw new Error("Ambiguous standalone admission owner")
 const provider = fixtureProvider()
 
-function peerTools(config: string): ScopedTool[] {
+// The joined trace binds the controller admission to the Settings reservation
+// written by the verifier before dispatch; the fixture keeps its synthetic id.
+function lockedOperationID(path: string | undefined, sessionID: string): string {
+  if (!path) return "portable-operation-" + sessionID
+  const ticket = JSON.parse(readFileSync(path, "utf8")) as { sessionID?: unknown; operationID?: unknown }
+  if (ticket.sessionID !== sessionID || typeof ticket.operationID !== "string") {
+    throw new Error("locked operation identity is outside the admitted session")
+  }
+  return ticket.operationID
+}
+
+function peerTools(config: string, operationPath?: string): ScopedTool[] {
   const { origin, peer, generation, tools } = JSON.parse(config)
   const names = [workspaceToolNames.head, workspaceToolNames.read, workspaceToolNames.edit, workspaceToolNames.editResult]
   if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin) || new URL(origin).origin !== origin ||
@@ -167,7 +180,7 @@ function peerTools(config: string): ScopedTool[] {
     ...tool,
     async execute(input: unknown, context: unknown) {
       const call = openCodeToolIdentity(context)
-      const body = JSON.stringify({ generation, operationID: "portable-operation-" + call.sessionID, call, input })
+      const body = JSON.stringify({ generation, operationID: lockedOperationID(operationPath, call.sessionID), call, input })
       if (Buffer.byteLength(body) > MAX_WORKSPACE_REQUEST_BYTES) throw new Error("Oversized tool request")
       const response = await fetch(new URL("/private/turn/" + tool.name, origin), {
         method: "POST", headers: { authorization: "Bearer " + peer, "content-type": "application/json" },
@@ -234,7 +247,7 @@ function hostedTool(tool: ScopedTool): ScopedTool {
 export default Plugin.define({ id: "portable-opencode-workspace-fixture", async setup(ctx) {
   await provider.setup(ctx)
   if (lockedTools) {
-    const scope = peerTools(lockedTools)
+    const scope = peerTools(lockedTools, lockedOperation)
     await ctx.tool.transform(tools => { for (const tool of scope) tools.add(tool) })
     return
   }

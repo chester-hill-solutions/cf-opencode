@@ -63,9 +63,10 @@ async function refusals(config, ticket) {
   } else await denied(403, workspaceToolNames.editResult, { input: { candidateRevision: crypto.randomUUID() } })
 }
 
-export async function lockedTurn(api, readiness, admissionPath, env) {
+export async function lockedTurn(api, readiness, admissionPath, env, options = {}) {
   assert.equal(process.platform, "linux", "locked turn requires Linux flock")
   const root = await mkdtemp("/tmp/port-journal-")
+  options.onRoot?.(root)
   const marker = crypto.randomUUID()
   const input = { root, marker, readiness, admissionPath }
   let controller
@@ -106,6 +107,7 @@ export async function lockedTurn(api, readiness, admissionPath, env) {
     const successorBusy = requireBusy(root, marker)
     await refusals(second, submitted)
     assert.deepEqual(await api.get(HEAD_KEY), before)
+    const headUnchangedAfterRefusals = true
 
     const conflict = await competingLookup(api, parent, candidate, lookup)
     const result = await controller.next("receipt")
@@ -118,7 +120,8 @@ export async function lockedTurn(api, readiness, admissionPath, env) {
     await controller.stop("SIGTERM")
     return { scope: "Linux locked PGlite, explicit OpenCode lookup, managed Stow", originalBusy, successorBusy,
       generation: first.generation, successor: second.generation, controllerSignal: "SIGKILL", openCodeSignal: server.signalCode,
-      staleDispatchRejected: true, stagedWrites: paused.writes, recoveryReads: result.reads, recoveryPUTs: result.writes, receipt: conflict }
+      staleDispatchRejected: true, headUnchangedAfterRefusals, stagedWrites: paused.writes,
+      recoveryReads: result.reads, recoveryPUTs: result.writes, receipt: conflict }
   }
   return { close, recover, beforePrompt: ticket => refusals(first, ticket) }
 }
