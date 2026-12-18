@@ -5,7 +5,7 @@ import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-works
 import { applyWorkspaceEdits, HEAD_KEY, readWorkspaceFile } from "../../../runtime/stow/workspace.mjs"
 import { acquire, bind } from "../storage/workspace-lifetime.ts"
 
-async function bounded(task, phase) {
+export async function bounded(task, phase) {
   let timer
   try {
     return await Promise.race([task, new Promise((_, reject) => {
@@ -14,6 +14,17 @@ async function bounded(task, phase) {
   } finally {
     clearTimeout(timer)
   }
+}
+
+// Independent edit, outside the recovery route's PUT counter.
+export async function competingLookup(api, parent, candidate, lookup) {
+  const later = await applyWorkspaceEdits(api, parent, [{ path: "README.md", data: "later\n" }])
+  assert.equal(later.status, "committed")
+  const head = await api.get(HEAD_KEY)
+  const conflict = { status: "conflict", parentRevision: parent, candidateRevision: candidate, headRevision: later.revisionID }
+  assert.deepEqual(await bounded(lookup(candidate), "receipt lookup"), conflict)
+  assert.deepEqual(await api.get(HEAD_KEY), head)
+  return conflict
 }
 
 export async function pausePublication(api, directory) {
@@ -88,17 +99,11 @@ export async function pausePublication(api, directory) {
     assert.equal(writes, stagedWrites)
     assert.deepEqual(await api.get(HEAD_KEY), before)
 
-    // Independent edit, outside the recovery route's PUT counter.
-    const later = await applyWorkspaceEdits(api, parent, [{ path: "README.md", data: "later\n" }])
-    assert.equal(later.status, "committed")
-    const head = await api.get(HEAD_KEY)
-    const conflict = { status: "conflict", parentRevision: parent, candidateRevision: candidate, headRevision: later.revisionID }
-    assert.deepEqual(await bounded(lookup(candidate), "receipt lookup"), conflict)
+    const conflict = await competingLookup(api, parent, candidate, lookup)
     assert.deepEqual(await pending(), { ...intent, result: conflict })
     assert.ok(recoveryReads > 0)
     assert.equal(attempts, 0)
     assert.equal(writes, stagedWrites)
-    assert.deepEqual(await api.get(HEAD_KEY), head)
     return { scope: "isolated OpenCode, SQLite, managed Stow", signal: server.signalCode,
       generation, successor: successor.generation, staleDispatchRejected: true, stagedWrites,
       recoveryReads, recoveryPUTs: attempts, receipt: conflict }

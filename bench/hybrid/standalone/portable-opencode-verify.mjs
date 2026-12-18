@@ -19,7 +19,9 @@ import { readWorkspaceHead, readWorkspaceRevision, tryReserveNativeWorkspaceWrit
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const [binaryPath, expectedBinarySHA256, mode] = process.argv.slice(2)
-const ownerMode = mode === "--owner-interruption"
+const lockedMode = mode === "--locked-turn"
+const ownerMode = mode === "--owner-interruption" || lockedMode
+if (lockedMode && process.platform !== "linux") throw new Error("--locked-turn requires Linux flock")
 if (mode !== undefined && !ownerMode && mode !== "--product" && mode !== "--native-writer" && mode !== "--native-interruption") throw new Error("unknown standalone verifier mode")
 const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
@@ -124,7 +126,7 @@ async function makeNativeBaseSnapshot() {
 
 try {
   await prepareDirectories()
-  if (!eventMode) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
+  if (!eventMode && !lockedMode) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
   await mkdir(pluginDirectory, { recursive: true, mode: 0o700 })
   await writeFile(join(pluginDirectory, "server.ts"), `export { default } from ${JSON.stringify(pathToFileURL(pluginSourcePath).href)}\n`, { mode: 0o600 })
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
@@ -177,13 +179,24 @@ async function verifyWorkspace() {
   const base = await createWorkspace(api, baseFiles, randomUUID())
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
-  const interruption = ownerMode ? await (await import("./portable-owner-interruption.mjs"))
-    .pausePublication(api, ledgerStateDirectory) : undefined
+  let interruption
+  if (lockedMode) {
+    delete baseEnvironment.PORTABLE_LEDGER_STATE
+    delete baseEnvironment.PORTABLE_ADMISSION
+    delete baseEnvironment.PORTABLE_WORKSPACE_ORIGIN
+    delete baseEnvironment.PORTABLE_WORKSPACE_PEER
+    const { lockedTurn } = await import("./portable-locked-turn.mjs")
+    interruption = await lockedTurn(api, managedStow.readiness, admissionPath, baseEnvironment)
+  } else if (ownerMode) {
+    interruption = await (await import("./portable-owner-interruption.mjs")).pausePublication(api, ledgerStateDirectory)
+  }
   if (interruption) interruptedProcessCleanup = interruption.close
-  workspaceRoute = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    return managedWorkspaceRoute(request, new URL(request.url).pathname, peerToken, () => interruption?.route ?? api)
-  } })
-  baseEnvironment.PORTABLE_WORKSPACE_ORIGIN = workspaceRoute.url.origin
+  if (!lockedMode) {
+    workspaceRoute = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      return managedWorkspaceRoute(request, new URL(request.url).pathname, peerToken, () => interruption?.route ?? api)
+    } })
+    baseEnvironment.PORTABLE_WORKSPACE_ORIGIN = workspaceRoute.url.origin
+  }
   if (productMode) {
     const { productSessionEpisode } = await import("./product-session-episode.mjs")
     if (nativeWriterMode && nativeBase) {
@@ -307,7 +320,7 @@ async function verifyWorkspace() {
   client = await startServer()
   const location = { directory: workspaceRoot }
   await waitForFixtureModel(client, location)
-  const submitted = product ? await product.submit() : await submitFixture(client)
+  const submitted = product ? await product.submit() : await submitFixture(client, interruption?.beforePrompt)
   const operationID = submitted.operationID
   const session = { id: submitted.sessionID }
   if (interruption) {
@@ -547,13 +560,14 @@ async function verifyWorkspace() {
   }
 }
 
-async function submitFixture(client) {
+async function submitFixture(client, beforePrompt) {
   const session = await client.session.create({
     location: { directory: workspaceRoot }, title: "Portable bounded CodeMode workspace fixture",
     model: { providerID: "portable-opencode-fixture", id: "bounded-workspace" },
   })
   const operationID = `portable-operation-${session.id}`
   await privateWrite(admissionPath, JSON.stringify({ owner: "local-fixture-only", sessionID: session.id, operationID }))
+  await beforePrompt?.({ sessionID: session.id, operationID })
   await client.session.prompt({ sessionID: session.id,
     text: "Use CodeMode to read README.md at the current revision, append the verification line, then read it back." })
   return { sessionID: session.id, operationID }
@@ -697,6 +711,10 @@ async function sourceManifest() {
   const base = [
     ...launch,
     ...(ownerMode ? ["bench/hybrid/standalone/portable-owner-interruption.mjs", "bench/hybrid/storage/workspace-lifetime.ts"] : []),
+    ...(lockedMode ? ["bench/hybrid/standalone/portable-locked-turn.mjs", "bench/hybrid/standalone/portable-turn-controller.mjs",
+      "bench/hybrid/storage/locked-owner.mjs", "bench/hybrid/standalone/pglite/owner.ts", "bench/hybrid/standalone/pglite/postgres-kv.ts",
+      "bench/hybrid/standalone/pglite/bun.lock", "bench/hybrid/standalone/pglite/journal/controller.ts",
+      "bench/hybrid/standalone/pglite/pair-store.ts", "bench/hybrid/harness/scoped-tool-fixture.ts", "src/control-auth.ts"] : []),
     "src/conversation/workspace-file-tools.ts",
     "src/conversation/native-check-tools.ts",
     "src/workspace-file-limits.ts",
