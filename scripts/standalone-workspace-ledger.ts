@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { constants } from "node:fs"
+import { closeSync, constants, fstatSync, fsyncSync, openSync } from "node:fs"
 import { lstat, open } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
 import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-file-tools"
@@ -24,6 +24,45 @@ export interface StandaloneWorkspaceLedger {
   close(): Promise<void>
 }
 
+/** The directory barrier failed after SQLite returned commit, or the handle it poisoned was reused. */
+export class StandaloneLedgerCommitUncertainError extends Error {
+  readonly code = "STANDALONE_LEDGER_COMMIT_UNCERTAIN"
+
+  constructor(message = "Commit uncertain. Inspect the original operation and reopen the standalone ledger before retrying.", options?: ErrorOptions) {
+    super(message, options)
+    this.name = "StandaloneLedgerCommitUncertainError"
+  }
+}
+
+export type StandaloneLedgerBarrierPhase = "provision" | "transaction"
+
+export interface StandaloneLedgerBarrierContext {
+  readonly phase: StandaloneLedgerBarrierPhase
+  readonly directory: string
+}
+
+/** Test-only fault injection seam. Production code never reads hooks or environment switches. */
+export interface StandaloneLedgerBarrierHooks {
+  readonly beforeDirectoryOpen?: (context: StandaloneLedgerBarrierContext) => void
+  readonly beforeDirectorySync?: (context: StandaloneLedgerBarrierContext) => void
+  readonly directorySync?: (context: StandaloneLedgerBarrierContext, sync: () => void) => void
+  readonly directoryClose?: (context: StandaloneLedgerBarrierContext, close: () => void) => void
+}
+
+let testBarrierHooks: StandaloneLedgerBarrierHooks | undefined
+
+export function setStandaloneLedgerBarrierHooksForTests(hooks: StandaloneLedgerBarrierHooks | undefined): void {
+  testBarrierHooks = hooks
+}
+
+type StateDirectory = {
+  path: string
+  dev: number
+  ino: number
+  uid: number
+  mode: number
+}
+
 function currentUID(): number {
   const uid = process.getuid?.()
   if (uid === undefined) throw new Error("Cannot verify standalone ledger ownership on this platform")
@@ -34,14 +73,99 @@ function isPrivate(mode: number): boolean {
   return (mode & 0o077) === 0
 }
 
-async function verifyStateDirectory(directory: string): Promise<string> {
+async function verifyStateDirectory(directory: string): Promise<StateDirectory> {
   if (!isAbsolute(directory)) throw new TypeError("Standalone ledger state directory must be absolute")
   const path = resolve(directory)
   const metadata = await lstat(path)
   if (metadata.isSymbolicLink() || !metadata.isDirectory() || metadata.uid !== currentUID() || !isPrivate(metadata.mode)) {
     throw new Error("Standalone ledger state directory must be an owned, private, real directory")
   }
-  return path
+  return { path, dev: metadata.dev, ino: metadata.ino, uid: metadata.uid, mode: metadata.mode }
+}
+
+function verifyOpenedDirectory(fd: number, directory: StateDirectory): void {
+  const current = fstatSync(fd)
+  if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
+      current.uid !== directory.uid || current.uid !== currentUID() ||
+      current.mode !== directory.mode || !isPrivate(current.mode)) {
+    throw new Error("Standalone ledger state directory identity changed")
+  }
+}
+
+function barrierError(phase: StandaloneLedgerBarrierPhase, cause: unknown): StandaloneLedgerCommitUncertainError {
+  const message = phase === "provision"
+    ? "Commit uncertain. Standalone ledger provisioning may not be durable; inspect the state directory before retrying."
+    : "Commit uncertain. Inspect the original operation and reopen the standalone ledger before retrying."
+  return new StandaloneLedgerCommitUncertainError(message, { cause })
+}
+
+function openVerifiedDirectory(
+  directory: StateDirectory,
+  hooks: StandaloneLedgerBarrierHooks | undefined,
+  context: StandaloneLedgerBarrierContext,
+): number {
+  hooks?.beforeDirectoryOpen?.(context)
+  const opened = openSync(directory.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  try {
+    verifyOpenedDirectory(opened, directory)
+    return opened
+  } catch (error) {
+    try {
+      closeSync(opened)
+    } catch {
+      // Preserve the identity failure; the descriptor close error is secondary.
+    }
+    throw error
+  }
+}
+
+function syncOpenedDirectory(
+  fd: number,
+  hooks: StandaloneLedgerBarrierHooks | undefined,
+  context: StandaloneLedgerBarrierContext,
+): void {
+  hooks?.beforeDirectorySync?.(context)
+  const sync = () => fsyncSync(fd)
+  if (hooks?.directorySync) hooks.directorySync(context, sync)
+  else sync()
+}
+
+function closeOpenedDirectory(
+  fd: number,
+  hooks: StandaloneLedgerBarrierHooks | undefined,
+  context: StandaloneLedgerBarrierContext,
+): void {
+  const close = () => closeSync(fd)
+  if (hooks?.directoryClose) hooks.directoryClose(context, close)
+  else close()
+}
+
+// SQLite DELETE/FULL fsyncs the journal and database but omits a post-unlink
+// directory sync. Verify the original private directory and fsync it before ACK.
+function syncStateDirectory(directory: StateDirectory, phase: StandaloneLedgerBarrierPhase): void {
+  const hooks = testBarrierHooks
+  const context: StandaloneLedgerBarrierContext = { phase, directory: directory.path }
+  let fd: number | undefined
+  let failure: unknown
+  let failed = false
+  try {
+    fd = openVerifiedDirectory(directory, hooks, context)
+    syncOpenedDirectory(fd, hooks, context)
+  } catch (error) {
+    failed = true
+    failure = error
+  }
+  if (fd !== undefined) {
+    try {
+      closeOpenedDirectory(fd, hooks, context)
+    } catch (error) {
+      if (!failed) {
+        failed = true
+        failure = error
+      }
+    }
+  }
+  if (failed) throw barrierError(phase, failure)
 }
 
 async function verifyPrivateDatabase(path: string): Promise<void> {
@@ -160,7 +284,7 @@ async function requireNoSidecars(databasePath: string): Promise<void> {
 /** Explicitly provision the private SQLite receipt ledger before starting standalone CodeMode. */
 export async function provisionStandaloneWorkspaceLedger(stateDirectory: string): Promise<void> {
   const root = await verifyStateDirectory(stateDirectory)
-  const databasePath = join(root, DATABASE_NAME)
+  const databasePath = join(root.path, DATABASE_NAME)
   await requireNoSidecars(databasePath)
   await createPrivateDatabase(databasePath)
   let db: Database | undefined
@@ -171,12 +295,13 @@ export async function provisionStandaloneWorkspaceLedger(stateDirectory: string)
   } finally {
     db?.close()
   }
+  syncStateDirectory(root, "provision")
 }
 
 /** Open an existing private SQLite receipt ledger without creating or repairing files. */
 export async function openStandaloneWorkspaceLedger(stateDirectory: string): Promise<StandaloneWorkspaceLedger> {
   const root = await verifyStateDirectory(stateDirectory)
-  const databasePath = join(root, DATABASE_NAME)
+  const databasePath = join(root.path, DATABASE_NAME)
   // Refuse absent or aliased state before SQLite opens it and can recover a hot journal.
   await verifyPrivateDatabase(databasePath)
   await verifySidecars(databasePath)
@@ -196,8 +321,35 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
   let tail: Promise<unknown> = Promise.resolve()
   let closing: Promise<void> | undefined
   let closed = false
+  let poisoned = false
+  let poisonedCause: unknown
+  let databaseClosed = false
+
+  function closeDatabase(): void {
+    if (databaseClosed) return
+    db.close()
+    databaseClosed = true
+  }
+
+  function poisonLedger(error: StandaloneLedgerCommitUncertainError): void {
+    poisoned = true
+    poisonedCause ??= error.cause ?? error
+    try {
+      closeDatabase()
+    } catch {
+      // The barrier failure stays primary; closing cannot restore certainty.
+    }
+  }
+
+  function poisonedError(): StandaloneLedgerCommitUncertainError {
+    return new StandaloneLedgerCommitUncertainError(
+      "Commit uncertain. The standalone ledger handle is poisoned after a failed directory barrier; reopen and inspect the original operation before retrying.",
+      { cause: poisonedCause },
+    )
+  }
 
   async function runTransaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
+    if (poisoned) throw poisonedError()
     if (closed) throw new Error("Standalone ledger is closed")
     db.exec("BEGIN IMMEDIATE")
     let active = true
@@ -230,15 +382,23 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
         return parseListedRows<TValue>(rows)
       },
     }
+    let committed = false
     try {
       const result = await callback(transaction)
       active = false
       // Retirement can run in a microtask after the last awaited write.
       if (current && !current()) throw new Error("Standalone transaction owner retired")
       db.exec("COMMIT")
+      committed = true
+      syncStateDirectory(root, "transaction")
       return result
     } catch (error) {
       active = false
+      if (committed) {
+        const failure = error instanceof StandaloneLedgerCommitUncertainError ? error : barrierError("transaction", error)
+        poisonLedger(failure)
+        throw failure
+      }
       // SQLite can roll back automatically on errors such as SQLITE_FULL.
       if (db.inTransaction) db.exec("ROLLBACK")
       throw error
@@ -246,6 +406,7 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
   }
 
   function schedule<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
+    if (poisoned) return Promise.reject(poisonedError())
     if (closed || closing) return Promise.reject(new Error("Standalone ledger is closing or closed"))
     const previous = tail
     const run = () => runTransaction(callback, current)
@@ -268,7 +429,7 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
       closing = (async () => {
         await tail
         closed = true
-        db.close()
+        closeDatabase()
       })()
       return closing
     },

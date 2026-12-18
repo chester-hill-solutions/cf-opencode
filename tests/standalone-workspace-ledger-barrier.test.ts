@@ -1,0 +1,428 @@
+import { Database } from "bun:sqlite"
+import { afterEach, expect, test } from "bun:test"
+import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  openStandaloneWorkspaceLedger,
+  provisionStandaloneWorkspaceLedger,
+  setStandaloneLedgerBarrierHooksForTests,
+  StandaloneLedgerCommitUncertainError,
+} from "../scripts/standalone-workspace-ledger"
+
+type OpenedLedger = Awaited<ReturnType<typeof openStandaloneWorkspaceLedger>>
+
+async function privateDirectory(): Promise<string> {
+  return mkdtemp(join(tmpdir(), "standalone-ledger-barrier-"))
+}
+
+async function provisionAndOpen(directory: string): Promise<OpenedLedger> {
+  await provisionStandaloneWorkspaceLedger(directory)
+  return openStandaloneWorkspaceLedger(directory)
+}
+
+async function expectUncertain(promise: Promise<unknown>): Promise<StandaloneLedgerCommitUncertainError> {
+  try {
+    await promise
+  } catch (error) {
+    expect(error).toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+    if (!(error instanceof StandaloneLedgerCommitUncertainError)) throw error
+    return error
+  }
+  throw new Error("expected the operation to reject with a commit-uncertain error")
+}
+
+function messageOf(value: unknown): string {
+  return value instanceof Error ? value.message : String(value)
+}
+
+function removeSymlinkIfPresent(path: string): void {
+  try {
+    if (lstatSync(path).isSymbolicLink()) unlinkSync(path)
+  } catch {
+    // The fixture may already be restored or removed.
+  }
+}
+
+afterEach(() => {
+  setStandaloneLedgerBarrierHooksForTests(undefined)
+})
+
+test("provisioning and every normal commit sync the verified directory after commit before acknowledging", async () => {
+  const directory = await privateDirectory()
+  try {
+    const databasePath = join(directory, "workspace-tools.sqlite")
+    const events: string[] = []
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectoryOpen(context) {
+        events.push(context.phase + ":open")
+        if (context.phase !== "transaction") return
+        const probe = new Database(databasePath, { readonly: true })
+        try {
+          const row = probe.query("SELECT value FROM kv WHERE key = ?").get("order") as { value: string } | null
+          events.push("tx-probe:" + (row ? String(JSON.parse(row.value)) : "missing"))
+        } finally {
+          probe.close()
+        }
+      },
+      beforeDirectorySync(context) {
+        events.push(context.phase + ":before-sync")
+        if (context.phase !== "provision") return
+        const probe = new Database(databasePath, { readonly: true })
+        try {
+          const table = probe.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get() as { name: string } | null
+          events.push("provision-schema:" + (table?.name ?? "missing"))
+        } finally {
+          probe.close()
+        }
+      },
+      directorySync(context, sync) {
+        events.push(context.phase + ":sync-start")
+        sync()
+        events.push(context.phase + ":sync-end")
+      },
+      directoryClose(context, close) {
+        close()
+        events.push(context.phase + ":closed")
+      },
+    })
+
+    await provisionStandaloneWorkspaceLedger(directory)
+    events.push("provision-ack")
+    expect(events).toEqual([
+      "provision:open", "provision:before-sync", "provision-schema:kv",
+      "provision:sync-start", "provision:sync-end", "provision:closed", "provision-ack",
+    ])
+
+    events.length = 0
+    const opened = await openStandaloneWorkspaceLedger(directory)
+    try {
+      const result = await opened.transaction(async transaction => {
+        events.push("tx-callback-start")
+        await transaction.put("order", "committed")
+        events.push("tx-callback-end")
+        return "result"
+      })
+      events.push("tx-ack")
+      expect(result).toBe("result")
+      expect(events).toEqual([
+        "tx-callback-start", "tx-callback-end",
+        "transaction:open", "tx-probe:committed", "transaction:before-sync",
+        "transaction:sync-start", "transaction:sync-end", "transaction:closed", "tx-ack",
+      ])
+
+      events.length = 0
+      const observed = await opened.ledger.transaction(async transaction => {
+        events.push("ledger-read-callback")
+        return transaction.get("order")
+      })
+      events.push("ledger-read-ack")
+      expect(observed).toBe("committed")
+      expect(events).toEqual([
+        "ledger-read-callback", "transaction:open", "tx-probe:committed",
+        "transaction:before-sync", "transaction:sync-start", "transaction:sync-end",
+        "transaction:closed", "ledger-read-ack",
+      ])
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a callback failure before commit rolls back without calling the barrier or poisoning the handle", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    try {
+      let barriers = 0
+      setStandaloneLedgerBarrierHooksForTests({ beforeDirectorySync() { barriers++ } })
+      await expect(opened.transaction(async transaction => {
+        await transaction.put("pre-commit", true)
+        throw new Error("injected pre-commit failure")
+      })).rejects.toThrow("injected pre-commit failure")
+      expect(barriers).toBe(0)
+      expect(await opened.transaction(transaction => transaction.get("pre-commit"))).toBeUndefined()
+      expect(barriers).toBe(1)
+      await opened.transaction(transaction => transaction.put("after-rollback", "committed"))
+      expect(barriers).toBe(2)
+      expect(await opened.transaction(transaction => transaction.get("after-rollback"))).toBe("committed")
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a directory fsync failure after commit poisons the handle, refuses queued work, and preserves the committed row for reopen", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    let signalEntered: (() => void) | undefined
+    const entered = new Promise<void>(resolve => { signalEntered = resolve })
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { releaseGate = resolve })
+    let barriers = 0
+    let queuedCallbackRan = false
+    let failOnce = true
+    setStandaloneLedgerBarrierHooksForTests({
+      directorySync(_context, sync) {
+        barriers++
+        if (failOnce) {
+          failOnce = false
+          throw new Error("injected directory fsync failure")
+        }
+        sync()
+      },
+    })
+    try {
+      const first = opened.transaction(async transaction => {
+        await transaction.put("receipt", { status: "held" })
+        signalEntered?.()
+        await gate
+        return "must-not-acknowledge"
+      })
+      await entered
+      const queued = opened.transaction(async transaction => {
+        queuedCallbackRan = true
+        await transaction.put("queued", true)
+        return "queued"
+      })
+      releaseGate?.()
+
+      const error = await expectUncertain(first)
+      expect(error.code).toBe("STANDALONE_LEDGER_COMMIT_UNCERTAIN")
+      expect(error.message).toMatch(/commit uncertain/i)
+      expect(error.message).toMatch(/reopen/i)
+      expect(messageOf(error.cause)).toContain("injected directory fsync failure")
+      const queuedError = await expectUncertain(queued)
+      expect(queuedError.message).toMatch(/poisoned/i)
+      expect(queuedCallbackRan).toBe(false)
+      expect(barriers).toBe(1)
+
+      await expect(opened.transaction(transaction => transaction.get("receipt"))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await expect(opened.ledger.transaction(transaction => transaction.put("later", true))).rejects.toThrow(/poisoned/i)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        const state = await reopened.ledger.transaction(async transaction => ({
+          receipt: await transaction.get("receipt"),
+          queued: await transaction.get("queued"),
+          later: await transaction.get("later"),
+        }))
+        expect(state).toEqual({ receipt: { status: "held" }, queued: undefined, later: undefined })
+        await reopened.ledger.transaction(transaction => transaction.put("after-reopen", "committed"))
+        expect(await reopened.ledger.transaction(transaction => transaction.get("after-reopen"))).toBe("committed")
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      releaseGate?.()
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("provisioning fails closed with a commit-uncertain error when its directory barrier fails", async () => {
+  const directory = await privateDirectory()
+  try {
+    let barriers = 0
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectorySync(context) {
+        if (context.phase === "provision") barriers++
+      },
+      directorySync(context, sync) {
+        if (context.phase === "provision") throw new Error("injected provisioning directory fsync failure")
+        sync()
+      },
+    })
+    const error = await expectUncertain(provisionStandaloneWorkspaceLedger(directory))
+    expect(error.message).toMatch(/commit uncertain/i)
+    expect(error.message).toMatch(/provision/i)
+    expect(messageOf(error.cause)).toContain("injected provisioning directory fsync failure")
+    expect(barriers).toBe(1)
+    expect(existsSync(join(directory, "workspace-tools.sqlite"))).toBe(true)
+    expect(existsSync(join(directory, "workspace-tools.sqlite-journal"))).toBe(false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a directory replacement after commit fails the barrier and preserves the committed row for reopen", async () => {
+  const directory = await privateDirectory()
+  const moved = directory + "-moved"
+  try {
+    const opened = await provisionAndOpen(directory)
+    let swapped = false
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectoryOpen(context) {
+        if (context.phase !== "transaction" || swapped) return
+        swapped = true
+        renameSync(directory, moved)
+        mkdirSync(directory, { mode: 0o700 })
+      },
+    })
+    try {
+      const error = await expectUncertain(opened.transaction(async transaction => {
+        await transaction.put("swapped", "replacement")
+        return "ack"
+      }))
+      expect(error.message).toMatch(/commit uncertain/i)
+      expect(messageOf(error.cause)).toContain("identity changed")
+      await expect(opened.transaction(transaction => transaction.put("later", true))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      rmSync(directory, { recursive: true, force: true })
+      renameSync(moved, directory)
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        expect(await reopened.transaction(transaction => transaction.get("swapped"))).toBe("replacement")
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+      rmSync(moved, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(moved, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a symlink swap after commit fails O_NOFOLLOW and preserves the committed row for reopen", async () => {
+  const directory = await privateDirectory()
+  const moved = directory + "-moved"
+  try {
+    const opened = await provisionAndOpen(directory)
+    let swapped = false
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectoryOpen(context) {
+        if (context.phase !== "transaction" || swapped) return
+        swapped = true
+        renameSync(directory, moved)
+        symlinkSync(moved, directory)
+      },
+    })
+    try {
+      const error = await expectUncertain(opened.transaction(async transaction => {
+        await transaction.put("swapped", "symlink")
+        return "ack"
+      }))
+      expect(error.message).toMatch(/commit uncertain/i)
+      const causeCode = (error.cause as NodeJS.ErrnoException | undefined)?.code
+      expect(causeCode === "ELOOP" || causeCode === "ENOTDIR").toBe(true)
+      await expect(opened.transaction(transaction => transaction.put("later", true))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      unlinkSync(directory)
+      renameSync(moved, directory)
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        expect(await reopened.transaction(transaction => transaction.get("swapped"))).toBe("symlink")
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+      removeSymlinkIfPresent(directory)
+      rmSync(moved, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(moved, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a directory permission widening after commit fails the barrier and preserves the committed row for reopen", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    let widened = false
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectoryOpen(context) {
+        if (context.phase !== "transaction" || widened) return
+        widened = true
+        chmodSync(directory, 0o755)
+      },
+    })
+    try {
+      const error = await expectUncertain(opened.transaction(async transaction => {
+        await transaction.put("widened", true)
+        return "ack"
+      }))
+      expect(error.message).toMatch(/commit uncertain/i)
+      expect(messageOf(error.cause)).toContain("identity changed")
+      await expect(opened.transaction(transaction => transaction.put("later", true))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      chmodSync(directory, 0o700)
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        expect(await reopened.transaction(transaction => transaction.get("widened"))).toBe(true)
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+      chmodSync(directory, 0o700)
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a directory close failure fails the barrier, closes the descriptor, and poisons the handle", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    let syncs = 0
+    let closes = 0
+    setStandaloneLedgerBarrierHooksForTests({
+      directorySync(_context, sync) {
+        syncs++
+        sync()
+      },
+      directoryClose(_context, close) {
+        closes++
+        close()
+        throw new Error("injected directory close failure")
+      },
+    })
+    try {
+      const error = await expectUncertain(opened.transaction(async transaction => {
+        await transaction.put("close-failure", "committed")
+        return "ack"
+      }))
+      expect(error.message).toMatch(/commit uncertain/i)
+      expect(messageOf(error.cause)).toContain("injected directory close failure")
+      expect(syncs).toBe(1)
+      expect(closes).toBe(1)
+      await expect(opened.transaction(transaction => transaction.get("close-failure"))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        expect(await reopened.transaction(transaction => transaction.get("close-failure"))).toBe("committed")
+        await reopened.transaction(transaction => transaction.put("after-close-failure", "committed"))
+        expect(await reopened.transaction(transaction => transaction.get("after-close-failure"))).toBe("committed")
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
