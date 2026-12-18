@@ -240,7 +240,10 @@ test("Caddy log classification accepts only the startup-only discard sequence", 
     JSON.stringify({ level: "info", msg: "redirected default logger", from: "stderr", to: "discard" }),
   ].join("\n") + "\n"
   expect(classifyCaddyLogs(startup)).toEqual({ status: "startup-only-discard" })
+  expect(classifyCaddyLogs(startup + JSON.stringify({ level: "info", msg: "shutting down apps, then terminating" }) + "\n").status)
+    .toBe("startup-only-discard")
   expect(classifyCaddyLogs(startup + JSON.stringify({ msg: "handled request" }) + "\n").status).toBe("unexpected")
+  expect(classifyCaddyLogs(startup + JSON.stringify({ level: "info", msg: "unexpected line" }) + "\n").status).toBe("unexpected")
   const wrongDestination = [
     JSON.parse(startup.split("\n")[0] ?? "{}"),
     JSON.parse(startup.split("\n")[1] ?? "{}"),

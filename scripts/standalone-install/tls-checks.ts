@@ -161,14 +161,38 @@ function startupLogFinding(record: Record<string, unknown>, expected: string) {
   return undefined
 }
 
+const shutdownLogMessages = new Set([
+  "shutting down apps, then terminating",
+  "servers shutting down; grace period initiated",
+  "servers shutting down with eternal grace period",
+  "exiting; bypassing further shutdown reloads",
+  "shutting down admin server",
+])
+
+function startupLogsFinding(lines: string[]) {
+  if (lines.length < startupLogMessages.length) return "unexpected log line count: " + lines.length
+  for (let index = 0; index < startupLogMessages.length; index++) {
+    const record = parseLogLine(lines[index] ?? "")
+    if (!record) return "non-JSON or non-object output"
+    const finding = startupLogFinding(record, startupLogMessages[index] ?? "")
+    if (finding) return finding
+  }
+  return undefined
+}
+
+function shutdownLogsFinding(lines: string[]) {
+  for (let index = startupLogMessages.length; index < lines.length; index++) {
+    const record = parseLogLine(lines[index] ?? "")
+    if (!record) return "non-JSON or non-object output"
+    if (record.level !== "info" || typeof record.msg !== "string" || !shutdownLogMessages.has(record.msg)) {
+      return "unexpected extra log line " + (index + 1) + ": " + String(record.msg ?? "unknown").slice(0, 80)
+    }
+  }
+  return undefined
+}
+
 export function classifyCaddyLogs(logs: string): CaddyLogClassification {
   const lines = logs.split("\n").map(line => line.trim()).filter(Boolean)
-  if (lines.length !== startupLogMessages.length) return { status: "unexpected", reason: "unexpected log line count" }
-  for (let index = 0; index < lines.length; index++) {
-    const record = parseLogLine(lines[index] ?? "")
-    if (!record) return { status: "unexpected", reason: "non-JSON or non-object output" }
-    const finding = startupLogFinding(record, startupLogMessages[index] ?? "")
-    if (finding) return { status: "unexpected", reason: finding }
-  }
-  return { status: "startup-only-discard" }
+  const reason = startupLogsFinding(lines) ?? shutdownLogsFinding(lines)
+  return reason ? { status: "unexpected", reason } : { status: "startup-only-discard" }
 }

@@ -655,8 +655,10 @@ async function failWithCleanup(context: Context, failure: unknown): Promise<neve
   rmSync(context.scratch, { recursive: true, force: true })
   const details = [...cleanupErrors]
   if (details.length > 0) details.push("teardown: " + JSON.stringify(teardown))
-  const caddyLogs = (context.running.caddyErr?.text() ?? "").trim().slice(0, 240)
-  if (caddyLogs) details.push("caddy: " + caddyLogs)
+  const caddyErr = (context.running.caddyErr?.text() ?? "").trim().slice(0, 800)
+  const caddyOut = (context.running.caddyOut?.text() ?? "").trim().slice(0, 400)
+  if (caddyErr) details.push("caddy stderr: " + caddyErr)
+  if (caddyOut) details.push("caddy stdout: " + caddyOut)
   throw new Error(message(failure) + (details.length > 0 ? "; cleanup: " + details.join("; ") : ""))
 }
 
