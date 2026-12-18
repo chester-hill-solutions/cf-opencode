@@ -715,3 +715,126 @@ and existing host tests ran.
   arm64, independent host/custody and backup freshness.
 - #456 remains a hard authority gate; no cutover, dispatch, production
   default or authority change is authorized.
+
+## Linux arm64 guest-reset CI profile, 2026-12-18 (checked in; hosted pending)
+
+**Scope:** branch `delivery/456-arm64-guest-eio` on base
+`80f7fb0533fa0181f5de45c89130617d3863f333`. This slice extends the existing
+QEMU abrupt-reset harness to the arm64 Linux target and adds a bounded
+GitHub-hosted arm64 CI job. It changes no production ledger behavior,
+default, schema, roadmap gate or Cloudflare surface; #456 remains a hard
+authority gate and the current store remains authoritative. The arm64 job
+has **not** run on GitHub-hosted CI yet, and this macOS host cannot execute
+arm64 QEMU; no arm64 guest-reset proof is claimed here.
+
+### Feasibility findings
+
+- GitHub-hosted arm64 runners are available for this public repository:
+  `chester-hill-solutions/cf-opencode` is public and the GitHub-hosted
+  runner reference lists `ubuntu-24.04-arm` (Ubuntu 24.04 arm64). Bun
+  1.4.5 publishes a `bun-linux-aarch64.zip` release asset, so the pinned
+  Bun version used by `guest-reset` is available for the runner.
+- Ubuntu 24.04 arm64 provides the bounded host packages: `qemu-system-arm`
+  contains `/usr/bin/qemu-system-aarch64`, `busybox-static` contains
+  `/usr/bin/busybox`, `cpio` contains `/usr/bin/cpio`, and `e2fsprogs`
+  provides `/usr/sbin/mkfs.ext4` plus `/etc/mke2fs.conf`.
+- Pinned Debian 13 arm64 packages were fetched from `deb.debian.org` and
+  SHA-256 verified for `stage-ubuntu.sh`:
+  - `linux-image-6.12.117+deb13-cloud-arm64_6.12.117-1_arm64.deb`
+    (`linux-signed-arm64`): `cc33e288505c3271539beab498aeb4f25e27b8f7c0c49ddb6c506b6d3c50c22f`.
+  - `dmsetup_1.02.205-2_arm64.deb`: `f802c1ec2d6f45a6544f09c5da72f9688e06208d12bb76ac9b25f2cfa8033306`.
+  - `libdevmapper1.02.1_1.02.205-2_arm64.deb`:
+    `4d783b235eb9857ec96fabd0f161a84426706d079ec82ef5a91cbbf9dd644904`.
+- The pinned arm64 kernel package contains `boot/vmlinuz-6.12.117+deb13-cloud-arm64`
+  (ARM64 boot Image with EFI signature and `ARMd` magic at offset 0x38;
+  QEMU 8.2 direct arm64 boot reads this format), `virtio_blk.ko.xz`,
+  `dm-mod.ko.xz` and `dm-flakey.ko.xz` at the same module paths as amd64.
+  Module metadata matches x86_64: `virtio_blk` and `dm_mod` have no
+  dependencies; `dm_flakey` depends on `dm-mod`. Its config has
+  `CONFIG_VIRTIO=y`, `CONFIG_VIRTIO_PCI=y`, `CONFIG_VIRTIO_BLK=m`,
+  `CONFIG_BLK_DEV_DM=m`, `CONFIG_DM_FLAKEY=m`, `CONFIG_EXT4_FS=y`,
+  `CONFIG_DEVTMPFS=y` and `CONFIG_SERIAL_AMBA_PL011_CONSOLE=y`.
+- On arm64 `virt`, QEMU's `if=virtio` shorthand selects `virtio-mmio`
+  (`CONFIG_VIRTIO_MMIO=m`, not staged), not PCI. The arm64 boot path
+  therefore attaches the disk explicitly as
+  `-drive if=none,id=port456disk,... -device virtio-blk-pci,drive=port456disk`,
+  using the kernel's built-in `virtio_pci` transport with the loaded
+  `virtio_blk` module. It uses `-machine virt`, `console=ttyAMA0` and the
+  same QEMU TCG (`-accel tcg,thread=multi -cpu max`) without KVM.
+- The arm64 `dmsetup` binary requires glibc 2.38 and its ldd closure needs
+  `libselinux` and `libudev`; Ubuntu 24.04 supplies glibc 2.39 and both
+  host libraries. `pack.sh` still fails fast on any unresolved `ldd` entry,
+  selects the host multiarch library directory (`x86_64-linux-gnu` or
+  `aarch64-linux-gnu`), and refuses a staged kernel that does not match the
+  host architecture.
+
+### What was added
+
+- [`vm/stage-ubuntu.sh`](../../bench/hybrid/standalone/pglite/vm/stage-ubuntu.sh)
+  now selects the pinned Debian package set from the host architecture
+  instead of hard-coding amd64, with the arm64 kernel, `dmsetup` and
+  `libdevmapper` URLs and SHA-256 digests above. The x86_64 package URLs and
+  hashes are unchanged. It checks the staged modules and helpers for the
+  selected multiarch path.
+- [`vm/pack.sh`](../../bench/hybrid/standalone/pglite/vm/pack.sh) derives the
+  multiarch library directory and kernel architecture from the host, copies
+  the matching Bun runtime libraries, stages the `libdevmapper` path under
+  that multiarch directory, and checks that the staged kernel matches the
+  host before building the initramfs.
+- [`vm/boot.py`](../../bench/hybrid/standalone/pglite/vm/boot.py) adds
+  `guest_arch()` and an arm64 QEMU invocation (`qemu-system-aarch64`,
+  `-machine virt`, `console=ttyAMA0`, explicit `virtio-blk-pci` disk) while
+  preserving the existing x86_64 `pc`/SeaBIOS/`ttyS0` invocation. The same
+  `ledger-barrier`, `ledger-faults`, `ledger-eio` and `sqlite-full`
+  profiles and strict Python observers are reused without a second harness.
+- [`vm/test_boot.py`](../../bench/hybrid/standalone/pglite/vm/test_boot.py)
+  adds host observer tests for arm64 and x86_64 boot arguments and
+  architecture-specific library paths.
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) adds job
+  `guest-reset-arm64` on `ubuntu-24.04-arm` (job timeout 30 minutes, step
+  timeout 25 minutes). It installs `qemu-system-arm`, `busybox-static`,
+  `cpio`, `e2fsprogs`, `xz-utils`, `ca-certificates` and `curl`, runs
+  `stage-ubuntu.sh`, then requires three `ledger-barrier` resets,
+  `ledger-faults` with all seven checks, `ledger-eio` with all five
+  phases/checks and the `sqlite-full` negative control to fail with loss.
+  It preserves `guest-reset-arm64-evidence` as a JSONL artifact. The
+  existing `guest-reset` job/artifact and its timeouts are unchanged.
+- [`vm/README.md`](../../bench/hybrid/standalone/pglite/vm/README.md)
+  documents the arm64 profile, pins, direct-boot/virtio details and limits.
+
+### Local checks on Darwin (not Linux/QEMU or arm64 proof)
+
+Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. No QEMU or Linux guest
+is available on this host, so the arm64 job and all QEMU profiles were
+**not** executed here.
+
+| Check | Result |
+| --- | --- |
+| `cd bench/hybrid/standalone/pglite/vm && python3 -B -m unittest discover` | 38 tests OK (3 new architecture/boot tests) |
+| `bash -n stage-ubuntu.sh pack.sh` and `sh -n init` | pass |
+| Python AST parse of `boot.py` and `test_boot.py` | pass |
+| Ruby YAML parse of `.github/workflows/ci.yml` | pass; jobs `check`, `guest-reset`, `guest-reset-arm64`, `container-smoke`, `container-handoff` |
+| `bun --no-env-file --no-install test tests/work-register.test.ts` | 5 pass, 0 fail (2013 assertions) |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts` | 36 pass, 0 fail (373 assertions) |
+| `bun install --frozen-lockfile --offline` | 629 packages from cache |
+| `bun run check:dry` | pass (51/30 clones, 433/270 duplicated lines) |
+| `bun run check:config` | pass |
+| `node scripts/check-lint-ratchet.mjs` | pass: 1666 files, 868 existing identities, no new debt |
+| `bun run check:file-size` | pass (4 existing files over 800 lines, no growth) |
+| `bun run check:telemetry` | pass |
+| `git diff --check` | pass |
+| Debian arm64 package fetch and SHA-256 check | kernel, `dmsetup` and `libdevmapper` match the three pinned digests |
+
+### Still pending before any authority transfer
+
+- Hosted `guest-reset-arm64` execution and `guest-reset-arm64-evidence`
+  artifact inspection on the exact PR head; arm64 guest-reset, ext4
+  ENOSPC/EIO, dm-flakey barrier and `sqlite-full` control remain unproven
+  until then.
+- Physical storage/power loss, host-crash behavior, target cache modes
+  other than `cache=writeback`, filesystems other than ext4, independent
+  host/custody and backup freshness.
+- The x86_64 `guest-reset` hosted evidence for `ledger-eio` remains a
+  separate pending check on its branch/PR; this slice changed no x86_64
+  pins or profiles. #456 remains a hard authority gate; no cutover,
+  dispatch, production default or authority change is authorized.

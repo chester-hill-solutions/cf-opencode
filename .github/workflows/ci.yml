@@ -242,6 +242,87 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  guest-reset-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install bounded arm64 guest-reset host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl qemu-system-arm busybox-static cpio e2fsprogs xz-utils
+      - name: Qualify the standalone ledger barrier and guest faults across abrupt ext4 resets on arm64
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux aarch64"
+          test "$(bun --version)" = "1.4.5"
+          stage=$(mktemp -d "$RUNNER_TEMP/port456-sysroot.XXXXXXXX")
+          evidence="$RUNNER_TEMP/port456-reset"
+          mkdir -p "$evidence"
+          trap 'rm -rf -- "$stage"' EXIT
+          bash bench/hybrid/standalone/pglite/vm/stage-ubuntu.sh "$stage/sys"
+          for trial in 1 2 3; do
+            python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-barrier \
+              | tee "$evidence/ledger-barrier-$trial.jsonl"
+          done
+          python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-faults \
+            | tee "$evidence/ledger-faults.jsonl"
+          python3 -c '
+          import json, sys
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          phases = {row.get("phase") for row in rows if "phase" in row}
+          assert phases == {"seed", "enospc", "read-enospc", "kill", "read-kill", "poison", "read-poison"}, rows
+          results = [row for row in rows if "status" in row]
+          assert len(results) == 1 and results[0]["status"] == "PASS", rows
+          assert results[0]["observed"]["checks"] == {
+            "seed": True, "enospc": True, "readEnospc": True, "kill": True,
+            "readKill": True, "poison": True, "readPoison": True}, rows
+          ' "$evidence/ledger-faults.jsonl"
+          python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-eio \
+            | tee "$evidence/ledger-eio.jsonl"
+          python3 -c '
+          import json, sys
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          phases = [row.get("phase") for row in rows if "phase" in row]
+          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier"], rows
+          assert [row["acknowledged"] for row in rows
+                  if row.get("phase") in {"precommit", "barrier"}] == [False, False], rows
+          results = [row for row in rows if "status" in row]
+          assert len(results) == 1 and results[0]["status"] == "PASS", rows
+          observed = results[0]["observed"]
+          assert observed["barrier"] in {"present", "absent"}, rows
+          assert observed["checks"] == {
+            "seed": True, "precommit": True, "readPrecommit": True,
+            "barrier": True, "readBarrier": True}, rows
+          ' "$evidence/ledger-eio.jsonl"
+          set +e
+          python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine sqlite-full \
+            > "$evidence/sqlite-full.jsonl" 2> "$evidence/sqlite-full.stderr"
+          control=$?
+          set -e
+          test "$control" -eq 1
+          python3 -c '
+          import json, sys
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          writes = [row for row in rows if "ack" in row]
+          results = [row for row in rows if "status" in row]
+          assert len(writes) == 1 and len(results) == 1, rows
+          assert results[0]["status"] == "FAIL", rows
+          observed = results[0]["observed"]
+          assert not (observed.get("receipts") == 1 and observed.get("wakes") == 1), rows
+          ' "$evidence/sqlite-full.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: guest-reset-arm64-evidence
+          path: ${{ runner.temp }}/port456-reset/
+          if-no-files-found: ignore
+          retention-days: 7
+
   container-smoke:
     runs-on: ubuntu-latest
     needs: check
