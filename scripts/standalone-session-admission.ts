@@ -658,7 +658,7 @@ async function createSessionHost(
   }
   let waking: Promise<boolean> | undefined
   function scanWakes(scan: Scan): Promise<boolean> {
-    if (!observer || shutdown.signal.aborted || waking) return Promise.resolve(false)
+    if (shutdown.signal.aborted || waking) return Promise.resolve(false)
     waking = runWakes(scan).catch(error => {
       if (closed) return false
       if (scan === "startup") closed = true
@@ -668,10 +668,8 @@ async function createSessionHost(
   }
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
-  const wakeTimer = observer
-    ? setInterval(() => { void scanWakes("sweep").catch(() => {}) }, WAKE_INTERVAL_MS)
-    : undefined
-  wakeTimer?.unref?.()
+  const wakeTimer = setInterval(() => { void scanWakes("sweep").catch(() => {}) }, WAKE_INTERVAL_MS)
+  wakeTimer.unref?.()
   function stopWakes() {
     shutdown.abort()
     if (wakeTimer) clearInterval(wakeTimer)

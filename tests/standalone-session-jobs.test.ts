@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
 import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
+import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
 import { newTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
@@ -96,7 +96,7 @@ test("standalone session jobs refuse every unclassified descriptor and ignore fo
 const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
-type FixtureMode = "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup"
+type FixtureMode = "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup" | "no-observer"
   | "prepare-create" | "prepare-context" | "reserve" | "reserve-immediate"
   | `reserved-${"restart" | "unknown" | "retired" | "cancel" | "generation" | "epoch" | "replace" | "late" | "lost"}`
 
@@ -135,6 +135,15 @@ async function readCommittedRetry(directory: string) {
   }
 }
 
+async function openJobView(directory: string, key = conversationID) {
+  const opened = await openStandaloneConversationStorage(directory, key)
+  return {
+    opened,
+    store: new ConversationStore(opened.storage),
+    jobs: standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction }),
+  }
+}
+
 async function expectPendingObservation(store: ConversationStore, jobs: ReturnType<typeof standaloneSessionJobs>,
   turnID: string, accepted: string) {
   const state = await store.get()
@@ -152,100 +161,114 @@ async function expectPendingObservation(store: ConversationStore, jobs: ReturnTy
 test("no-client restart drains a committed retry once and holds an unconfirmed prompt after SIGKILL", async () => {
   const directory = await mkdtemp(join(tmpdir(), "session-restart-"))
   const accepted = join(directory, "accepted")
-  let opened
+  let view: Awaited<ReturnType<typeof openJobView>> | undefined
   try {
     await runFixture(directory, "commit")
     expect(await Bun.file(accepted).exists()).toBe(false)
     const { original, turnID } = await readCommittedRetry(directory)
 
     await runFixture(directory, "accept", start + 1)
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
-    const store = new ConversationStore(opened.storage)
-    const { hold, observation } = await expectPendingObservation(store, jobs, turnID, accepted)
+    view = await openJobView(directory)
+    const { hold, observation } = await expectPendingObservation(view.store, view.jobs, turnID, accepted)
 
     // Deliver the original envelope again, including its token.
-    await opened.storage.put("sessionJob:admission:retry", original)
+    await view.opened.storage.put("sessionJob:admission:retry", original)
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick", start + 1)).toMatchObject({ progressed: true })
-    expect(await jobs.next()).toEqual(observation)
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toEqual(observation)
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick", observation.time - 1)).toMatchObject({ progressed: false })
-    expect(await jobs.next()).toEqual(observation)
-
-    expect((await store.get()).budgetReservation).toEqual(hold)
-    expect(await store.getTurn(turnID)).toMatchObject({ state: "dispatched", reservationID: hold.reservationID })
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toEqual(observation)
+    expect((await view.store.get()).budgetReservation).toEqual(hold)
+    expect(await view.store.getTurn(turnID)).toMatchObject({ state: "dispatched", reservationID: hold.reservationID })
+    await view.opened.close()
+    view = undefined
 
     const dispatch = { outcome: "unknown", operationID: hold.reservationID, action: "reconcile-before-retry" }
     expect(await runFixture(directory, "tick", observation.time)).toMatchObject({ progressed: true, dispatch })
-    const retry = await jobs.next()
+    view = await openJobView(directory)
+    const retry = await view.jobs.next()
     if (!retry) throw new Error("lost ambiguous dispatch wake")
     expect(retry).toMatchObject({
       kind: "turn:observe", payload: { reservationID: hold.reservationID, reason: "dispatch-outcome-unknown" },
     })
     expect(retry.time).toBeGreaterThan(observation.time)
-    expect(await jobs.acknowledge(observation.kind, observation.token)).toBe(false)
+    expect(await view.jobs.acknowledge(observation.kind, observation.token)).toBe(false)
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick", retry.time - 1)).toMatchObject({ progressed: false, dispatch })
-    expect(await jobs.next()).toEqual(retry)
-    expect((await store.get()).budgetReservation).toEqual(hold)
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toEqual(retry)
+    expect((await view.store.get()).budgetReservation).toEqual(hold)
     expect(await readFile(accepted, "utf8")).toBe(`msg_${hold.reservationID}\n`)
   } finally {
-    await opened?.close()
+    await view?.opened.close()
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
 
 test("a stale observation cannot renew itself against another dispatched operation", async () => {
   const directory = await mkdtemp(join(tmpdir(), "session-stale-"))
-  let opened
+  let view: Awaited<ReturnType<typeof openJobView>> | undefined
   try {
     await runFixture(directory, "commit")
     await runFixture(directory, "accept", start + 1)
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const store = new ConversationStore(opened.storage)
-    const before = await store.get()
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
-    const wake = await jobs.next()
+    view = await openJobView(directory)
+    const before = await view.store.get()
+    const wake = await view.jobs.next()
     if (!wake || !before.budgetReservation) throw new Error("missing dispatched owner")
-    await jobs.observe(wake.time, { ...wake.payload, reservationID: "previous-operation" })
+    await view.jobs.observe(wake.time, { ...wake.payload, reservationID: "previous-operation" })
+    await view.opened.close()
+    view = undefined
 
     expect(await runFixture(directory, "tick", wake.time)).toMatchObject({
       progressed: false,
       dispatch: { outcome: "unknown", operationID: before.budgetReservation.reservationID },
     })
-    expect(await jobs.next()).toBeUndefined()
-    expect(await store.get()).toEqual(before)
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toBeUndefined()
+    expect(await view.store.get()).toEqual(before)
     expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${before.budgetReservation.reservationID}\n`)
   } finally {
-    await opened?.close()
+    await view?.opened.close()
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
 
 test("startup finds the exact accepted user message without a client or another prompt", async () => {
   const directory = await mkdtemp(join(tmpdir(), "session-receipt-"))
-  let opened
+  let view: Awaited<ReturnType<typeof openJobView>> | undefined
   try {
     await runFixture(directory, "commit")
     await runFixture(directory, "accept", start + 1)
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const store = new ConversationStore(opened.storage)
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
-    const { turnID, budgetReservation: hold } = await store.get()
-    const due = await jobs.next()
+    view = await openJobView(directory)
+    const { turnID, budgetReservation: hold } = await view.store.get()
+    const due = await view.jobs.next()
     if (!turnID || !hold || !due) throw new Error("missing dispatch")
 
     // An earlier stale retry must not hide the overdue receipt from the startup sweep.
-    await jobs.schedule("admission:retry", 0, { queueID: "obsolete" })
+    await view.jobs.schedule("admission:retry", 0, { queueID: "obsolete" })
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "receipt", due.time)).toEqual({ progressed: true })
-    expect(await store.get()).toMatchObject({ phase: "running", turnID, budgetReservation: hold })
-    expect(await store.getTurn(turnID)).toMatchObject({ state: "running", reservationID: hold.reservationID })
-    const next = await jobs.next()
+    view = await openJobView(directory)
+    expect(await view.store.get()).toMatchObject({ phase: "running", turnID, budgetReservation: hold })
+    expect(await view.store.getTurn(turnID)).toMatchObject({ state: "running", reservationID: hold.reservationID })
+    const next = await view.jobs.next()
     expect(next).toMatchObject({ kind: "turn:observe", payload: { reason: "dispatch-reconciled", reservationID: hold.reservationID } })
-    expect(await jobs.acknowledge(due.kind, due.token)).toBe(false)
+    expect(await view.jobs.acknowledge(due.kind, due.token)).toBe(false)
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "receipt", due.time)).toEqual({ progressed: false })
-    expect(await jobs.next()).toEqual(next)
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toEqual(next)
     expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${hold.reservationID}\n`)
   } finally {
-    await opened?.close()
+    await view?.opened.close()
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
@@ -386,55 +409,66 @@ test("future observations and unsupported descriptors do not dispatch", () => wi
 
 test("startup skips an unowned queue and a cancelled retry cannot dispatch on reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "queue-cancel-"))
-  let opened
+  let view: Awaited<ReturnType<typeof openJobView>> | undefined
   try {
     await runFixture(directory, "commit")
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
-    const marker = await opened.storage.get(SESSION_OWNER_KEY)
-    await opened.storage.delete(SESSION_OWNER_KEY)
+    view = await openJobView(directory)
+    const marker = await view.opened.storage.get(SESSION_OWNER_KEY)
+    await view.opened.storage.delete(SESSION_OWNER_KEY)
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick")).toEqual({ progressed: false })
-    expect(await jobs.next()).toMatchObject({ kind: "admission:retry" })
-    await opened.storage.put(SESSION_OWNER_KEY, marker)
-    await jobs.cancelQueuedAdmission()
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toMatchObject({ kind: "admission:retry" })
+    await view.opened.storage.put(SESSION_OWNER_KEY, marker)
+    await view.jobs.cancelQueuedAdmission()
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick")).toEqual({ progressed: false })
     expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
   } finally {
-    await opened?.close()
+    await view?.opened.close()
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
 
 test("maintenance defers the due head until one eligible startup drains it exactly once", async () => {
   const directory = await mkdtemp(join(tmpdir(), "queue-maintenance-"))
-  let opened
+  let view: Awaited<ReturnType<typeof openJobView>> | undefined
   try {
     await runFixture(directory, "commit")
     const { original, turnID } = await readCommittedRetry(directory)
     expect(await runFixture(directory, "maintenance", start)).toEqual({ progressed: false })
-    opened = await openStandaloneConversationStorage(directory, conversationID)
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
-    const store = new ConversationStore(opened.storage)
-    const retry = await jobs.next()
+    view = await openJobView(directory)
+    const retry = await view.jobs.next()
     if (retry?.kind !== "admission:retry") throw new Error("maintenance lost the queued retry")
     expect(retry.payload.queueID).toBe(original.payload.queueID)
     expect(retry.time).toBeGreaterThan(start)
     expect(retry.time).toBeLessThanOrEqual(start + 30_000)
-    expect(await jobs.acknowledge(original.kind, original.token)).toBe(false)
-    expect((await store.get()).queue?.[0]).toMatchObject({ turnID, attempts: 0 })
+    expect(await view.jobs.acknowledge(original.kind, original.token)).toBe(false)
+    expect((await view.store.get()).queue?.[0]).toMatchObject({ turnID, attempts: 0 })
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick", retry.time - 1)).toEqual({ progressed: false })
-    expect(await jobs.next()).toEqual(retry)
+    view = await openJobView(directory)
+    expect(await view.jobs.next()).toEqual(retry)
     expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+    await view.opened.close()
+    view = undefined
 
     expect(await runFixture(directory, "tick", retry.time)).toEqual({ progressed: true })
-    const { budgetReservation, queue } = await store.get()
+    view = await openJobView(directory)
+    const { budgetReservation, queue } = await view.store.get()
     expect(queue).toEqual([])
-    expect((await store.getTurn(turnID))?.state).toBe("running")
-    expect((await jobs.next())?.kind).toBe("turn:observe")
+    expect((await view.store.getTurn(turnID))?.state).toBe("running")
+    const observation = await view.jobs.next()
+    expect(observation?.kind).toBe("turn:observe")
+    await view.opened.close()
+    view = undefined
     expect(await runFixture(directory, "tick", retry.time)).toEqual({ progressed: false })
     expect(await readFile(join(directory, "accepted"), "utf8")).toBe(`msg_${budgetReservation?.reservationID}\n`)
   } finally {
-    await opened?.close()
+    await view?.opened.close()
     await rm(directory, { recursive: true, force: true })
   }
 }, 15000)
@@ -633,3 +667,77 @@ test("an unbound legacy hold cannot be assigned to the waiting head on restart",
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test("a host without observation still drains a committed admission retry wake", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-no-observer-"))
+  try {
+    await runFixture(directory, "commit")
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+    const result = await runFixture(directory, "no-observer", start + 1)
+    expect(result).toMatchObject({ progressed: true })
+    const accepted = await readFile(join(directory, "accepted"), "utf8")
+    expect(accepted).toMatch(/^msg_[\w-]+\n$/)
+    const view = await openJobView(directory)
+    try {
+      const state = await view.store.get()
+      expect(state.phase).toBe("running")
+      expect(state.queue).toEqual([])
+      expect(state.budgetReservation?.reservationID).toBe(accepted.trim().slice(4))
+      expect((await view.jobs.next())?.kind).toBe("turn:observe")
+    } finally {
+      await view.opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 15000)
+
+test("corrupt supported wake rows refuse reads and acknowledgements without mutating durable state", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-corrupt-wake-"))
+  let opened
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    opened = await openStandaloneConversationStorage(directory, "conversation")
+    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction })
+    const deadline = Date.now() + 60_000
+    await jobs.observe(deadline, { sessionID: "session", reservationID: "operation" })
+    const valid = await jobs.next()
+    if (!valid) throw new Error("missing observation wake")
+    const before = await opened.transaction(tx => tx.list())
+    for (const corrupted of [
+      { ...valid, token: "not-a-token" },
+      { ...valid, kind: "admission:retry" },
+      { ...valid, payload: { ...valid.payload, dueAt: deadline + 1 } },
+      { ...valid, payload: { ...valid.payload, unexpected: true } },
+    ]) {
+      await opened.storage.put("sessionJob:turn:observe", corrupted)
+      await expect(jobs.next()).rejects.toThrow(/Invalid standalone session job/)
+      await expect(jobs.pending()).rejects.toThrow(/Invalid standalone session job/)
+      await expect(jobs.acknowledge(valid.kind, valid.token)).rejects.toThrow(/Invalid standalone session job/)
+    }
+    await opened.storage.put("sessionJob:turn:observe", valid)
+    expect(await opened.transaction(tx => tx.list())).toEqual(before)
+    expect(await jobs.next()).toEqual(valid)
+  } finally {
+    await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("unknown observation receipt renewal stays at the bounded retry cadence", () => withDispatch(async dispatch => {
+  const { storage, store, jobs } = dispatch
+  const before = Date.now()
+  const pendingWake = await jobs.next()
+  if (!pendingWake) throw new Error("missing observation")
+  await jobs.observe(0, pendingWake.payload)
+  const due = await jobs.next()
+  if (!due) throw new Error("missing due observation")
+  const result = await prepareObservation(storage, due, async () => [], new AbortController().signal)
+  expect(result).toBe("unknown")
+  const next = await jobs.next()
+  if (!next) throw new Error("missing renewal")
+  expect(next.kind).toBe("turn:observe")
+  expect(next.time).toBeGreaterThanOrEqual(before + OBSERVE_RETRY_MS)
+  expect(next.time).toBeLessThanOrEqual(Date.now() + OBSERVE_RETRY_MS)
+  expect((await store.get()).budgetReservation).toEqual(dispatch.hold)
+}))
