@@ -144,13 +144,15 @@ the prototype journal barrier, so only the checked directory barrier inside
 protects provisioning and each acknowledged transaction.
 
 The bounded `guest-reset` CI job on `ubuntu-24.04` installs host QEMU,
-BusyBox, cpio and e2fsprogs from apt, stages the pinned Debian 13 cloud
-kernel with `stage-ubuntu.sh` (35 MB, SHA-256 verified), then runs three
+BusyBox, cpio, e2fsprogs, libudev1 and libselinux1 from apt, stages the
+pinned Debian 13 cloud kernel and pinned Debian `dmsetup`/`libdevmapper`
+packages with `stage-ubuntu.sh` (all SHA-256 verified), then runs three
 fresh-ext4 abrupt resets of `ledger-barrier`, one bounded `ledger-faults`
-profile (below), and one `sqlite-full` negative control that must fail. It
-uses Bun 1.4.5 and QEMU TCG without KVM, with no added host packages or
-timeout changes. This is one virtualized guest-reset configuration on one
-runner, not physical power-loss, host-crash, real EIO or cross-host proof.
+profile, one bounded `ledger-eio` block-device EIO profile (both below),
+and one `sqlite-full` negative control that must fail. It uses Bun 1.4.5
+and QEMU TCG without KVM, with no timeout changes. This is one virtualized
+guest-reset configuration on one runner, not physical power-loss,
+host-crash, target hardware cache loss or cross-host proof.
 
 ## Guest fault profile on a small ext4 disk (`ledger-faults`)
 
@@ -201,13 +203,56 @@ discards guest kernel and page cache while host page cache survives
 
 ### Real EIO boundary
 
-The pinned Debian cloud kernel package lists `dm-mod.ko.xz` and
-`dm-flakey.ko.xz` (and no `dm-error.ko.xz`), but the guest initramfs
-stages only `virtio_blk.ko.xz`. Static BusyBox has no `dmsetup` or
-device-mapper control, and `stage-ubuntu.sh` installs no device-mapper
-userspace package. Real block-device EIO is therefore not achieved by this
-profile; no errno mock is used or reported as EIO. Real block-device EIO
-remains an explicit remaining gap.
+The `ledger-faults` profile above still uses a post-commit directory
+identity fault for poisoning, not EIO. The pinned Debian cloud kernel
+package lists `dm-mod.ko.xz` and `dm-flakey.ko.xz` (and no
+`dm-error.ko.xz`). The separate `ledger-eio` profile below stages those
+modules and a pinned Debian `dmsetup`/`libdevmapper` userland so real
+kernel block-device EIO is exercised without any errno mock.
+
+## Guest block-device EIO profile (`ledger-eio`)
+
+`python3 -B boot.py --sysroot "$stage/sys" --engine ledger-eio` drives the
+production [standalone ledger](../../../../../scripts/standalone-workspace-ledger.ts)
+across five abrupt QEMU resets on one fresh 32 MiB ext4 disk
+(`mkfs.ext4 -m 0`, `cache=writeback`). The guest loads `dm-mod.ko`,
+`dm-flakey.ko` and the SHA-256-pinned Debian `dmsetup` 1.02.205-2 with
+its ldd libraries, maps `/dev/vda` through device-mapper and mounts the
+mapped ext4 volume. The error table is
+`0 <sectors> flakey /dev/vda 0 0 1 1 error_writes`: every write bio fails
+with kernel EIO while reads continue. No simulated errno is used.
+
+1. `seed`: map the fresh ext4 disk with a healthy linear table, provision
+   the private ledger, commit the synthetic `op-1` pair through the
+   production directory barrier, emit `ACK`, then let the observer kill
+   QEMU.
+2. `precommit`: open the ledger, verify the baseline, stage and activate
+   the dm-flakey `error_writes` table, then attempt an `op-2` transaction
+   twice on the same handle with no test hooks. Both callbacks must run and
+   fail with typed SQLite `SQLITE_IOERR*` and `disk I/O error`; no ACK is
+   emitted. Production rolls back the pre-commit failure without poisoning;
+   the observer kills QEMU on `FAULT`.
+3. `read-precommit`: a fresh kernel opens the ledger through a healthy
+   linear table and must read exactly the acknowledged `op-1` pair, with no
+   `op-2` key, half pair or duplicate after replay.
+4. `barrier`: open the ledger, stage the inactive error table, and use the
+   test-only `beforeDirectorySync` hook only to suspend/reload/resume the
+   table to `error_writes` after SQLite `COMMIT` and before the production
+   directory fsync. The real kernel `EIO` from that fsync must surface as
+   typed `STANDALONE_LEDGER_COMMIT_UNCERTAIN` with cause code `EIO`;
+   the handle is poisoned and closes, queued and later transactions refuse
+   without running callbacks, and no ACK is emitted. The observer kills QEMU
+   on `POISON`.
+5. `read-barrier`: a fresh kernel reopens the ledger and requires exact
+   `op-1`, `op-3` either as a complete receipt/wake pair or completely
+   absent (never half), no queued/later keys, and no-duplicate replay.
+
+The final JSON row records the exact checks and whether the uncertain
+post-commit pair was present or absent. The hook only isolates the
+post-COMMIT fsync phase; the EIO itself comes from the Linux kernel block
+layer. This proves bounded guest ext4/device-mapper EIO behavior on one
+kernel/QEMU combination, not physical power loss, host-crash, target
+hardware cache loss or cross-platform storage safety.
 
 ## Opt-in controller recovery
 

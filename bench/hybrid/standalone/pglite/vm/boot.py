@@ -15,14 +15,31 @@ HERE = Path(__file__).resolve().parent
 ENGINES = ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir")
 JOURNALS = ("journal-dir", "journal-owner", "ledger-barrier")
 FAULTS = ("ledger-faults",)
+EIOS = ("ledger-eio",)
+SPECIAL = FAULTS + EIOS
 FAULT_EVENTS = ("ACK", "FAULT", "PENDING", "POISON", "READ")
 FAULT_KINDS = {
     "seed": "ACK", "enospc": "FAULT", "read-enospc": "READ", "kill": "PENDING",
     "read-kill": "READ", "poison": "POISON", "read-poison": "READ",
 }
+EIO_KINDS = {
+    "seed": "ACK", "precommit": "FAULT", "read-precommit": "READ",
+    "barrier": "POISON", "read-barrier": "READ",
+}
+EVENT_KINDS = {**FAULT_KINDS, **EIO_KINDS}
 BASELINE = {"receipt/op-1": "receipt-1", "wake/op-1": "wake-1"}
 KILL_PAIR = {"receipt/op-3": "receipt-3", "wake/op-3": "wake-3"}
 POISON_PAIR = {"receipt/op-4": "receipt-4", "wake/op-4": "wake-4"}
+EIO_PAIR = {"receipt/op-3": "receipt-3", "wake/op-3": "wake-3"}
+EIO_SQLITE_CODES = {
+    "SQLITE_IOERR", "SQLITE_IOERR_READ", "SQLITE_IOERR_SHORT_READ", "SQLITE_IOERR_WRITE",
+    "SQLITE_IOERR_FSYNC", "SQLITE_IOERR_DIR_FSYNC", "SQLITE_IOERR_TRUNCATE", "SQLITE_IOERR_FSTAT",
+    "SQLITE_IOERR_UNLOCK", "SQLITE_IOERR_RDLOCK", "SQLITE_IOERR_DELETE", "SQLITE_IOERR_BLOCKED",
+    "SQLITE_IOERR_ACCESS", "SQLITE_IOERR_CHECKRESERVEDLOCK", "SQLITE_IOERR_LOCK",
+    "SQLITE_IOERR_CLOSE", "SQLITE_IOERR_DIR_CLOSE", "SQLITE_IOERR_SHMOPEN", "SQLITE_IOERR_SHMSIZE",
+    "SQLITE_IOERR_SHMLOCK", "SQLITE_IOERR_SHMMAP", "SQLITE_IOERR_SEEK",
+    "SQLITE_IOERR_DELETE_NOENT", "SQLITE_IOERR_MMAP", "SQLITE_IOERR_DATA",
+}
 GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 
@@ -38,13 +55,13 @@ def environment(sysroot):
 def stage(sysroot, run, engine):
     seed = run / "seed"
     seed.mkdir()
-    if engine not in JOURNALS and engine not in FAULTS:
+    if engine not in JOURNALS and engine not in SPECIAL:
         sp.run(["bun", "--no-env-file", "--no-install", run.parent / "root/work/guest.ts", "seed", engine],
                check=True, cwd=seed, env={"PATH": os.environ["PATH"]}, timeout=90)
     with (run / "disk.raw").open("xb") as disk:
-        disk.truncate(32 * 1024 * 1024 if engine in FAULTS else 256 * 1024 * 1024)
+        disk.truncate(32 * 1024 * 1024 if engine in SPECIAL else 256 * 1024 * 1024)
     mkfs = [sysroot / "usr/sbin/mkfs.ext4", "-q", "-F"]
-    if engine in FAULTS:
+    if engine in SPECIAL:
         mkfs += ["-m", "0"]
     mkfs += ["-d", "seed", "disk.raw"]
     sp.run(mkfs, check=True, cwd=run, env=environment(sysroot), timeout=60)
@@ -106,7 +123,8 @@ def boot(sysroot, run, engine, phase, token, previous=None):
             "-no-reboot", "-kernel", kernel, "-initrd", run.parent / "initramfs",
             "-append", f"console=ttyS0 quiet loglevel=3 panic=-1 random.trust_cpu=on oracle={engine},{phase},{token}",
             "-drive", "if=virtio,format=raw,file=disk.raw,cache=writeback"]
-    kind = None if engine in FAULTS else {"bootstrap": "SEEDED", "write": "ACK", "read": "READ"}[phase]
+    special = engine in SPECIAL
+    kind = None if special else {"bootstrap": "SEEDED", "write": "ACK", "read": "READ"}[phase]
     expected = f"{kind} {engine} {token}" if kind else None
     handoff = engine == "journal-owner" and phase == "read"
     stdin = sp.PIPE if handoff else sp.DEVNULL
@@ -117,7 +135,7 @@ def boot(sysroot, run, engine, phase, token, previous=None):
                     raise RuntimeError("Missing controller handoff")
                 vm.stdin.write((previous + "\n").encode("ascii"))
                 vm.stdin.flush()
-            if engine in FAULTS:
+            if special:
                 observed_kind, payload = observe_event(vm.stdout, engine, token, 120)
             else:
                 line = observe(vm.stdout, kind + " ", 120)
@@ -127,8 +145,8 @@ def boot(sysroot, run, engine, phase, token, previous=None):
         finally:
             if vm.poll() is None:
                 vm.kill()
-    if engine in FAULTS:
-        if observed_kind != FAULT_KINDS[phase]:
+    if special:
+        if observed_kind != EVENT_KINDS[phase]:
             raise UnexpectedEvent(f"Unexpected serial event {observed_kind} for {engine} {phase}")
         return payload
     if phase == "bootstrap" and line == expected:
@@ -338,10 +356,128 @@ def fault_trial(sysroot, work, engine):
     return status == "PASS"
 
 
+def eio_message(value):
+    if not isinstance(value, str):
+        return False
+    text = value.lower()
+    return (text.startswith("eio") or "eio:" in text or "i/o error" in text
+            or "input/output" in text)
+
+
+def eio_sqlite_error(code, message):
+    return (code in EIO_SQLITE_CODES
+            and (message_matches(message, "disk i/o") or message_matches(message, "i/o error")
+                 or message_matches(message, "input/output")))
+
+
+def eio_precommit(data):
+    if type(data) is not dict or set(data) != {
+        "operation", "acknowledged", "firstCallbackRan", "secondCallbackRan",
+        "errorCode", "errorMessage", "repeatErrorCode", "repeatMessage",
+    }:
+        return False
+    return (data["operation"] == "op-2" and data["acknowledged"] is False
+            and data["firstCallbackRan"] is True and data["secondCallbackRan"] is True
+            and eio_sqlite_error(data["errorCode"], data["errorMessage"])
+            and eio_sqlite_error(data["repeatErrorCode"], data["repeatMessage"]))
+
+
+def eio_read_precommit(data):
+    return (type(data) is dict and set(data) == {"operation", "state", "replay", "stateAfter"}
+            and data["operation"] == "read-precommit"
+            and data["state"] == BASELINE and data["replay"] == BASELINE
+            and data["stateAfter"] == BASELINE)
+
+
+def eio_barrier(data):
+    if type(data) is not dict or set(data) != {
+        "operation", "acknowledged", "typedError", "errorName", "errorCode", "errorMessage",
+        "causeCode", "causeMessage", "queuedTypedError", "queuedCode", "queuedMessage",
+        "queuedCauseCode", "queuedRan", "laterTypedError", "laterCode", "laterMessage",
+        "laterCauseCode", "laterRan", "firstCallbackRuns", "hookSwitched",
+    }:
+        return False
+    return (data["operation"] == "op-3" and data["acknowledged"] is False
+            and data["typedError"] is True and data["errorName"] == "StandaloneLedgerCommitUncertainError"
+            and data["errorCode"] == "STANDALONE_LEDGER_COMMIT_UNCERTAIN"
+            and message_matches(data["errorMessage"], "commit uncertain", "reopen")
+            and data["causeCode"] == "EIO" and eio_message(data["causeMessage"])
+            and data["queuedTypedError"] is True
+            and data["queuedCode"] == "STANDALONE_LEDGER_COMMIT_UNCERTAIN"
+            and message_matches(data["queuedMessage"], "poisoned", "reopen")
+            and data["queuedCauseCode"] == "EIO" and data["queuedRan"] is False
+            and data["laterTypedError"] is True
+            and data["laterCode"] == "STANDALONE_LEDGER_COMMIT_UNCERTAIN"
+            and message_matches(data["laterMessage"], "poisoned", "reopen")
+            and data["laterCauseCode"] == "EIO" and data["laterRan"] is False
+            and type(data["firstCallbackRuns"]) is int and data["firstCallbackRuns"] == 1
+            and data["hookSwitched"] is True)
+
+
+def eio_read_barrier(data):
+    if type(data) is not dict or set(data) != {"operation", "state", "replay", "stateAfter"}:
+        return False
+    if data["operation"] != "read-barrier" or type(data["state"]) is not dict:
+        return False
+    state = data["state"]
+    if not set(state) <= set(BASELINE) | set(EIO_PAIR):
+        return False
+    if any(state.get(key) != value for key, value in BASELINE.items()):
+        return False
+    present = [key for key in EIO_PAIR if key in state]
+    if present and (len(present) != len(EIO_PAIR)
+                    or any(state.get(key) != value for key, value in EIO_PAIR.items())):
+        return False
+    expected = dict(BASELINE)
+    if present:
+        expected.update(EIO_PAIR)
+    return data["replay"] == expected and data["stateAfter"] == state
+
+
+def eio_trial(sysroot, work, engine):
+    run = work / engine
+    run.mkdir()
+    stage(sysroot, run, engine)
+    token = secrets.token_hex(16)
+    try:
+        seed = boot(sysroot, run, engine, "seed", token)
+        print(json.dumps(dict(engine=engine, phase="seed", ack=seed, signal="SIGKILL")), flush=True)
+        precommit = boot(sysroot, run, engine, "precommit", token)
+        print(json.dumps(dict(engine=engine, phase="precommit", fault=precommit, acknowledged=False,
+                              signal="SIGKILL")), flush=True)
+        read_precommit = boot(sysroot, run, engine, "read-precommit", token)
+        print(json.dumps(dict(engine=engine, phase="read-precommit", observed=read_precommit,
+                              signal="SIGKILL")), flush=True)
+        barrier = boot(sysroot, run, engine, "barrier", token)
+        print(json.dumps(dict(engine=engine, phase="barrier", event=barrier, acknowledged=False,
+                              signal="SIGKILL")), flush=True)
+        read_barrier = boot(sysroot, run, engine, "read-barrier", token)
+        print(json.dumps(dict(engine=engine, phase="read-barrier", observed=read_barrier,
+                              signal="SIGKILL")), flush=True)
+    except UnexpectedEvent as error:
+        print(json.dumps(dict(engine=engine, status="FAIL", error=str(error))), flush=True)
+        return False
+    barrier_read_ok = eio_read_barrier(read_barrier)
+    barrier_state = "invalid"
+    if barrier_read_ok:
+        barrier_state = "present" if "receipt/op-3" in read_barrier["state"] else "absent"
+    checks = dict(
+        seed=fault_seed_ack(seed),
+        precommit=eio_precommit(precommit),
+        readPrecommit=eio_read_precommit(read_precommit),
+        barrier=eio_barrier(barrier),
+        readBarrier=barrier_read_ok,
+    )
+    status = "PASS" if all(checks.values()) else "FAIL"
+    print(json.dumps(dict(engine=engine, observed=dict(barrier=barrier_state, checks=checks),
+                          status=status)), flush=True)
+    return status == "PASS"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sysroot", required=True, type=Path, help="extracted Debian guest and QEMU packages")
-    parser.add_argument("--engine", choices=(*ENGINES, "pg-syncfs", *JOURNALS, *FAULTS))
+    parser.add_argument("--engine", choices=(*ENGINES, "pg-syncfs", *JOURNALS, *SPECIAL))
     args = parser.parse_args()
     sysroot = args.sysroot.resolve(strict=True)
     passed = True
@@ -352,6 +488,8 @@ def main():
             try:
                 if engine in FAULTS:
                     passed &= fault_trial(sysroot, work, engine)
+                elif engine in EIOS:
+                    passed &= eio_trial(sysroot, work, engine)
                 else:
                     passed &= trial(sysroot, work, engine)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:

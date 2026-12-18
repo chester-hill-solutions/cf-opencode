@@ -34,6 +34,20 @@ if [[ "${2:-}" == ledger-faults ]]; then
   cp "$src/faults.ts" "$dest/vm/"
   cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
 fi
+if [[ "${2:-}" == ledger-eio ]]; then
+  dest=root/bench/hybrid/standalone/pglite
+  mkdir -p "$dest"/vm root/scripts root/usr/sbin root/usr/lib/x86_64-linux-gnu
+  cp "$src/eio.ts" "$dest/vm/"
+  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
+  xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-mod.ko.xz >root/dm-mod.ko
+  xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-flakey.ko.xz >root/dm-flakey.ko
+  # Pinned Debian dmsetup (extracted by stage-ubuntu.sh) plus its ldd dependencies.
+  cp "$sys/usr/sbin/dmsetup" root/usr/sbin/dmsetup
+  cp -L "$sys/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1" root/usr/lib/x86_64-linux-gnu/libdevmapper.so.1.02.1
+  prefix="${sys%/}/"
+  mapfile -t dmsetup_libs < <(LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu" ldd "$sys/usr/sbin/dmsetup" | awk -v prefix="$prefix" '$1 ~ /^\// { print $1 } $3 ~ /^\// && index($3, prefix) != 1 { print $3 }')
+  cp -L --parents "${dmsetup_libs[@]}" root/
+fi
 if [[ "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then
   cp "$src/../journal/controller.ts" "$dest/journal/"
   # The controller invokes util-linux by absolute path, not the BusyBox applet.
