@@ -1,0 +1,28 @@
+export interface JoinedP0Proof {
+  scope: string
+  baseRevision: string
+  binding: Record<string, unknown>
+  selection: { operationID: string; parentRevision: string; revisionID: string }
+  headAfterAdvance: string
+  check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
+  recovery: {
+    status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
+    identityRefusals: string[]
+  }
+  fencing: {
+    ownerGeneration: number; successorGeneration: number; staleFenceRejected: boolean
+    unknownHoldRetained: boolean; unknownEffectRetained: boolean; operationSettled: boolean
+    operationRetirement: boolean; unknown: { state: string; reason: string }
+  }
+  ownership: { before: number; after: number; staleHandleRejected: boolean }
+  conflict: {
+    status: string; candidateRevision: string; parentRevision: string; headRevision: string
+    headAfterDiscard: string; candidateMode: number; candidateBytes: string
+    writesDuringInspect: number; discardedReplayWrites: number
+  }
+  disposal: { before: string; after: string; disconnects: number; pendingReceipt: string; lateWriteRefused: boolean }
+  review: { candidateMatchesHead: boolean; restoredMatchesHead: boolean; selectedTree: string; restoredTree: string }
+  restore: { head: string; objects: number; bytes: number; excludedRejected: number }
+  writes: { conflict: number; discard: number; pending: number; recovery: number }
+}
+export function runJoinedP0Proof(): Promise<JoinedP0Proof>

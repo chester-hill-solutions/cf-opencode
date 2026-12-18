@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { exportWorkspaceObjects, readWorkspaceCheckpoint } from "./backup.mjs"
 import { startNativeWorkspaceStore } from "./native-service.mjs"
 import {
   applyWorkspaceEdits, digest, jsonBytes, normalizedEdits, readWorkspaceHead, readWorkspaceRevision,
@@ -151,6 +152,11 @@ async function openStore(directory) {
       return later.revisionID
     },
     async writes() { return priorWrites + service.api.writeCount() },
+    async backup(workspaceID) {
+      const checkpoint = await readWorkspaceCheckpoint(service.objects, workspaceID)
+      const snapshot = await exportWorkspaceObjects(service.objects, checkpoint.revisionID, workspaceID)
+      return { checkpoint, snapshot }
+    },
     async restart() {
       priorWrites += service.api.writeCount()
       await service.crash("objective acknowledgement lost")

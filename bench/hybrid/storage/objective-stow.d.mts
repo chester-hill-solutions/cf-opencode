@@ -19,5 +19,9 @@ export function openObjectiveStow(root: string, storeID?: string): Promise<{
   read(revisionID: string): Promise<Revision>
   lookup(operationID: string, fault?: { withholdRevision: string }): Promise<Outcome>
   writes(): Promise<number>
+  backup(workspaceID: string): Promise<{
+    checkpoint: { workspaceID: string; revisionID: string; sha256: string }
+    snapshot: unknown
+  }>
   close(): Promise<void>
 }>
