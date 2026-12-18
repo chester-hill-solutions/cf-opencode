@@ -16,16 +16,19 @@ import { managedWorkspaceRoute } from "../../../scripts/managed-workspace-routes
 import { readWorkspaceHead, readWorkspaceRevision, tryReserveNativeWorkspaceWriter,
   cancelUnissuedNativeWorkspaceWriter, inspectNativeWorkspaceWriter, abortNativeWorkspaceWriter,
   publishWorkspaceEditsWithWriter } from "../../../runtime/stow/workspace.mjs"
+import { createJoinedHooks, lockedProductReceipt } from "./portable-joined-hooks.mjs"
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const [binaryPath, expectedBinarySHA256, mode] = process.argv.slice(2)
 const lockedMode = mode === "--locked-turn"
-const ownerMode = mode === "--owner-interruption" || lockedMode
-if (lockedMode && process.platform !== "linux") throw new Error("--locked-turn requires Linux flock")
+const lockedProductMode = mode === "--locked-turn-product"
+const lockedSource = lockedMode || lockedProductMode
+const ownerMode = mode === "--owner-interruption" || lockedSource
+if (lockedSource && process.platform !== "linux") throw new Error(`${mode} requires Linux flock`)
 if (mode !== undefined && !ownerMode && mode !== "--product" && mode !== "--native-writer" && mode !== "--native-interruption") throw new Error("unknown standalone verifier mode")
 const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
-const productMode = mode === "--product" || nativeWriterMode
+const productMode = mode === "--product" || nativeWriterMode || lockedProductMode
 const eventMode = binaryPath === "--event-contract"
 if (productMode || eventMode) console.log = (...args) => console.error(...args)
 const contract = eventMode ? await import("./event-contract.mjs") : undefined
@@ -126,7 +129,7 @@ async function makeNativeBaseSnapshot() {
 
 try {
   await prepareDirectories()
-  if (!eventMode && !lockedMode) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
+  if (!eventMode && !lockedSource) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
   await mkdir(pluginDirectory, { recursive: true, mode: 0o700 })
   await writeFile(join(pluginDirectory, "server.ts"), `export { default } from ${JSON.stringify(pathToFileURL(pluginSourcePath).href)}\n`, { mode: 0o600 })
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
@@ -180,26 +183,32 @@ async function verifyWorkspace() {
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
   let interruption
-  if (lockedMode) {
+  let journalDirectory
+  if (lockedSource) {
     delete baseEnvironment.PORTABLE_LEDGER_STATE
     delete baseEnvironment.PORTABLE_ADMISSION
     delete baseEnvironment.PORTABLE_WORKSPACE_ORIGIN
     delete baseEnvironment.PORTABLE_WORKSPACE_PEER
     const { lockedTurn } = await import("./portable-locked-turn.mjs")
-    interruption = await lockedTurn(api, managedStow.readiness, admissionPath, baseEnvironment)
+    interruption = await lockedTurn(api, managedStow.readiness, admissionPath, baseEnvironment,
+      lockedProductMode ? { onRoot(root) { journalDirectory = root } } : undefined)
   } else if (ownerMode) {
     interruption = await (await import("./portable-owner-interruption.mjs")).pausePublication(api, ledgerStateDirectory)
   }
   if (interruption) interruptedProcessCleanup = interruption.close
-  if (!lockedMode) {
+  if (!lockedSource) {
     workspaceRoute = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
       return managedWorkspaceRoute(request, new URL(request.url).pathname, peerToken, () => interruption?.route ?? api)
     } })
     baseEnvironment.PORTABLE_WORKSPACE_ORIGIN = workspaceRoute.url.origin
   }
+  const joined = lockedProductMode ? createJoinedHooks(admission => privateWrite(admissionPath, JSON.stringify(admission))) : undefined
   if (productMode) {
     const { productSessionEpisode } = await import("./product-session-episode.mjs")
-    if (nativeWriterMode && nativeBase) {
+    if (lockedProductMode) {
+      baseEnvironment.PORTABLE_LOCKED_OPERATION = admissionPath
+      product = await productSessionEpisode(providerState, workspaceRoot, () => client, undefined, joined)
+    } else if (nativeWriterMode && nativeBase) {
       const { getOfflineQemuIdentity, PINNED_CHECKER_IMAGE } = await import("../vm/run.ts")
       const { StowNativeWriterHost } = await import("../../../src/conversation/stow-native-writer.ts")
       const { StowWorkspaceCheckSource } = await import("../../../src/stow-workspace-check-source.ts")
@@ -312,19 +321,31 @@ async function verifyWorkspace() {
       product = await productSessionEpisode(providerState, workspaceRoot, () => client)
     }
     delete baseEnvironment.PORTABLE_ADMISSION
-    baseEnvironment.PORTABLE_OWNER_ORIGIN = product.ownerOrigin
-    baseEnvironment.PORTABLE_OWNER_PEER = product.toolPeer
+    if (!lockedProductMode) {
+      baseEnvironment.PORTABLE_OWNER_ORIGIN = product.ownerOrigin
+      baseEnvironment.PORTABLE_OWNER_PEER = product.toolPeer
+    }
   }
   baseEnvironment.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(baseEnvironment).sort())
 
   client = await startServer()
   const location = { directory: workspaceRoot }
   await waitForFixtureModel(client, location)
-  const submitted = product ? await product.submit() : await submitFixture(client, interruption?.beforePrompt)
+  let submitted
+  try { submitted = product ? await product.submit() : await submitFixture(client, interruption?.beforePrompt) }
+  catch (error) { if (joined?.state.failure) throw joined.state.failure; throw error }
+  if (joined) {
+    assert.ifError(joined.state.failure)
+    assert.equal(joined.state.admission.operationID, submitted.operationID,
+      "the locked controller admission carries the dispatched Settings reservation")
+    assert.equal(joined.state.holdBefore.reservationID, submitted.operationID)
+  }
   const operationID = submitted.operationID
   const session = { id: submitted.sessionID }
   if (interruption) {
+    const lookupAccounting = []
     const evidence = await interruption.recover(server, submitted, baseRevision, fixtureTicket, async candidate => {
+      if (joined) lookupAccounting.push(await product.accounting())
       await stopServer()
       baseEnvironment.PORTABLE_RECEIPT = candidate
       baseEnvironment.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(baseEnvironment).sort())
@@ -339,6 +360,17 @@ async function verifyWorkspace() {
       return JSON.parse(answer.content.filter(part => part.type === "text").map(part => part.text).join(""))
     })
     assert.deepEqual(await sourceManifest(), initialManifest)
+    if (joined) {
+      assert.equal(lookupAccounting.length, 1, "the verifier snapshotted Settings before the conflict lookup")
+      const environmentReport = JSON.parse(await readFile(environmentReportPath, "utf8"))
+      assert.equal(environmentReport.clean, true)
+      const receipt = await lockedProductReceipt({ binaryPath, binarySHA256, submitted, joined, evidence,
+        lookupBefore: lookupAccounting[0], lookupAfter: await product.accounting(), state: await product.state(),
+        head: await readWorkspaceHead(api), baseRevision, journalDirectory, settingsDirectory: join(providerState, "settings"),
+        manifest: initialManifest, childEnvironment: environmentReport.actualEnvKeys })
+      process.stdout.write(JSON.stringify(receipt, null, 2) + "\n")
+      return
+    }
     process.stdout.write(JSON.stringify({ binarySHA256, sourceManifest: initialManifest, ...evidence }, null, 2) + "\n")
     return
   }
@@ -703,6 +735,8 @@ async function sourceManifest() {
   const launch = [
     "bench/hybrid/standalone/portable-opencode-plugin.ts",
     "bench/hybrid/standalone/portable-opencode-verify.mjs",
+    "bench/hybrid/standalone/portable-joined-accounting.ts",
+    "bench/hybrid/standalone/portable-joined-hooks.mjs",
     "runtime/opencode/server.ts",
     "runtime/opencode/options.ts",
     "runtime/opencode/package.json",
@@ -711,7 +745,7 @@ async function sourceManifest() {
   const base = [
     ...launch,
     ...(ownerMode ? ["bench/hybrid/standalone/portable-owner-interruption.mjs", "bench/hybrid/storage/workspace-lifetime.ts"] : []),
-    ...(lockedMode ? ["bench/hybrid/standalone/portable-locked-turn.mjs", "bench/hybrid/standalone/portable-turn-controller.mjs",
+    ...(lockedSource ? ["bench/hybrid/standalone/portable-locked-turn.mjs", "bench/hybrid/standalone/portable-turn-controller.mjs",
       "bench/hybrid/storage/locked-owner.mjs", "bench/hybrid/standalone/pglite/owner.ts", "bench/hybrid/standalone/pglite/postgres-kv.ts",
       "bench/hybrid/standalone/pglite/bun.lock", "bench/hybrid/standalone/pglite/journal/controller.ts",
       "bench/hybrid/standalone/pglite/pair-store.ts", "bench/hybrid/harness/scoped-tool-fixture.ts", "src/control-auth.ts"] : []),
