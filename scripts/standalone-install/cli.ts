@@ -32,7 +32,7 @@ async function operate(command: string, root: string) {
     const report = await inspectInstall(root)
     if (!report.ok) throw new Error("Invalid installation")
     const state = join(root, "state")
-    return { ok: true, unit: renderUnit({ root, stateDirectory: state, workingDirectory: state }) }
+    return { ok: true, unit: renderUnit({ root, statePath: state }) }
   }
   if (command !== "check" && command !== "inspect") throw new Error("Unknown operation")
   const report = await inspectInstall(root)

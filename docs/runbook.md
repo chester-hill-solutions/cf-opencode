@@ -107,20 +107,23 @@ unchanged and no listener left behind.
 template as `deploy/standalone/aboiteau.service`: non-root `aboiteau:aboiteau`,
 `ExecStart=<root>/current/bin/aboiteau` (no arguments), `Restart=on-failure`,
 `TimeoutStopSec=30s`, and systemd address/socket limits for loopback
-`127.0.0.1:8787` only. For an installer root, `StateDirectory` and
-`WorkingDirectory` are rendered as `<root>/state`, matching the state
-directory the installer initializes; the staged `/opt/aboiteau` template keeps
-`StateDirectory=aboiteau` (`/var/lib/aboiteau`). On a host, provision the
-non-login `aboiteau:aboiteau` account first, install the release tree so that
-account can read and execute `<root>/current`, and ensure `<root>/state` is
-owned by that account; then install the rendered unit as
+`127.0.0.1:8787` only. For an installer root, the unit renders
+`WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`
+and `ReadWritePaths=<root>/state`, matching the state directory the installer
+initializes and opening only that path for writing under `ProtectSystem=strict`.
+`StateDirectory=` stays a relative systemd name: the staged `/opt/aboiteau`
+template keeps `StateDirectory=aboiteau` (`/var/lib/aboiteau`). On a host,
+provision the non-login `aboiteau:aboiteau` account first, make
+`<root>/state` an owner-only directory owned by that account (a state path
+passed through `Environment` is not created by systemd), and give the account
+read/execute access to `<root>/current`; then install the rendered unit as
 `/etc/systemd/system/aboiteau.service`, run `systemctl daemon-reload` and
 `systemctl enable --now aboiteau.service`; check with
 `systemctl status aboiteau.service` (or `is-active`) and
 `journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
 `systemctl restart`. Host unit activation with that account and directory
 ownership is not yet rehearsed. The process reads `STATE_DIRECTORY` from
-systemd and never puts credentials in argv, unit text or logs. Keep the
+the unit and never puts credentials in argv, unit text or logs. Keep the
 listener on 127.0.0.1 only; direct local callers can bypass TLS, so do not
 expose it.
 

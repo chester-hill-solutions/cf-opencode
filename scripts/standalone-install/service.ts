@@ -11,7 +11,10 @@ export interface ServiceUnitOptions {
   root: string
   user?: string
   group?: string
+  /** Relative systemd StateDirectory name (resolved under /var/lib); the staged production layout. */
   stateDirectory?: string
+  /** Absolute installer state path, rendered with Environment=STATE_DIRECTORY and ReadWritePaths. */
+  statePath?: string
   workingDirectory?: string
 }
 
@@ -32,20 +35,32 @@ function named(value: string, label: string) {
   return value
 }
 
-function stateTarget(value: string) {
-  const target = value.startsWith("/") ? absolute(value, "state directory") : named(value, "state directory")
-  if (!target.startsWith("/") && !directoryName.test(target)) throw new Error("Unsafe state directory")
-  return target
+function explicitStateBlock(options: ServiceUnitOptions, value: string) {
+  if (options.stateDirectory !== undefined) throw new Error("Ambiguous state location")
+  const statePath = absolute(value, "state path")
+  if (options.workingDirectory !== undefined && absolute(options.workingDirectory, "working directory") !== statePath) {
+    throw new Error("Unsafe working directory")
+  }
+  return `WorkingDirectory=${statePath}
+Environment=STATE_DIRECTORY=${statePath}
+ReadWritePaths=${statePath}`
+}
+
+function stateBlock(options: ServiceUnitOptions) {
+  if (options.statePath !== undefined) return explicitStateBlock(options, options.statePath)
+  const stateDirectory = named(options.stateDirectory ?? "aboiteau", "state directory")
+  if (!directoryName.test(stateDirectory)) throw new Error("Unsafe state directory")
+  const workingDirectory = absolute(options.workingDirectory ?? "/var/lib/" + stateDirectory, "working directory")
+  return `StateDirectory=${stateDirectory}
+StateDirectoryMode=0700
+WorkingDirectory=${workingDirectory}`
 }
 
 export function renderUnit(options: ServiceUnitOptions) {
   const root = absolute(options.root, "installation root")
   const user = named(options.user ?? "aboiteau", "service user")
   const group = named(options.group ?? "aboiteau", "service group")
-  const stateDirectory = stateTarget(options.stateDirectory ?? "aboiteau")
   if (user === "root" || group === "root") throw new Error("Unprivileged service account required")
-  const workingDirectory = absolute(options.workingDirectory ??
-    (stateDirectory.startsWith("/") ? stateDirectory : "/var/lib/" + stateDirectory), "working directory")
   return `[Unit]
 Description=Aboiteau private Fetch controller
 After=local-fs.target
@@ -56,9 +71,7 @@ StartLimitBurst=3
 Type=exec
 User=${user}
 Group=${group}
-StateDirectory=${stateDirectory}
-StateDirectoryMode=0700
-WorkingDirectory=${workingDirectory}
+${stateBlock(options)}
 UMask=0077
 ExecStart=${root}/current/bin/aboiteau
 Restart=on-failure
@@ -131,7 +144,7 @@ const serviceSettings: [string, string][] = [
 const forbiddenKeys = new Set(["Environment", "PassEnvironment", "EnvironmentFile", "ExecStartPre", "ExecStartPost",
   "ExecReload", "ExecStop", "ExecStopPost", "SupplementaryGroups", "User", "Group"])
 
-export interface UnitExpectation { executable?: string; workingDirectory?: string }
+export interface UnitExpectation { executable?: string; workingDirectory?: string; statePath?: string }
 
 function single(entries: UnitEntry[], section: string, key: string) {
   const found = values(entries, section, key)
@@ -144,7 +157,10 @@ function checked<T extends string>(value: T | undefined, pattern: RegExp, label:
 }
 
 function settingFindings(entries: UnitEntry[]) {
-  return serviceSettings.filter(([key, value]) => !exactly(entries, "Service", key, value)).map(([key, value]) => "Expected " + key + "=" + value)
+  const stateMode = values(entries, "Service", "StateDirectory").length === 0
+  return serviceSettings
+    .filter(([key, value]) => !(stateMode && key === "StateDirectoryMode") && !exactly(entries, "Service", key, value))
+    .map(([key, value]) => "Expected " + key + "=" + value)
 }
 
 function execFindings(entries: UnitEntry[], expected: UnitExpectation) {
@@ -163,28 +179,76 @@ function accountFindings(entries: UnitEntry[]) {
   return findings
 }
 
-function validStateTarget(state: string) {
-  return state.startsWith("/") ? safePath.test(state) && state !== "/" && !state.endsWith("/") : directoryName.test(state)
+function absoluteStatePath(entries: UnitEntry[]) {
+  const environment = values(entries, "Service", "Environment")
+  if (environment.length !== 1 || !environment[0]?.startsWith("STATE_DIRECTORY=")) return undefined
+  const candidate = environment[0].slice("STATE_DIRECTORY=".length)
+  try { return absolute(candidate, "state path") === candidate ? candidate : undefined }
+  catch { return undefined }
 }
 
-function directoryFindings(entries: UnitEntry[], expected: UnitExpectation) {
-  const state = single(entries, "Service", "StateDirectory")
-  if (!state || !validStateTarget(state)) return ["Expected StateDirectory name or absolute path"]
-  const working = expected.workingDirectory ?? (state.startsWith("/") ? state : "/var/lib/" + state)
-  const directory = single(entries, "Service", "WorkingDirectory")
-  if (directory !== working || !safePath.test(working)) return ["Expected WorkingDirectory=" + working]
+function relativeStateFindings(entries: UnitEntry[], expected: UnitExpectation) {
+  const stateValues = values(entries, "Service", "StateDirectory")
+  const state = stateValues.length === 1 ? stateValues[0] ?? "" : ""
+  if (!state || !directoryName.test(state)) return ["Expected relative StateDirectory name"]
+  const expectedWorking = expected.workingDirectory ?? "/var/lib/" + state
+  if (single(entries, "Service", "WorkingDirectory") !== expectedWorking || !safePath.test(expectedWorking)) {
+    return ["Expected WorkingDirectory=" + expectedWorking]
+  }
   return []
 }
 
-function policyFindings(entries: UnitEntry[]) {
-  const findings = entries
-    .filter(entry => forbiddenKeys.has(entry.key) && entry.key !== "User" && entry.key !== "Group")
+function explicitStateFindings(entries: UnitEntry[], expected: UnitExpectation) {
+  const path = absoluteStatePath(entries)
+  if (!path) return ["Expected private state path"]
+  const findings: string[] = []
+  if (expected.statePath !== undefined && path !== expected.statePath) findings.push("Expected state path " + expected.statePath)
+  const working = single(entries, "Service", "WorkingDirectory")
+  if (working !== path) findings.push("Expected WorkingDirectory=" + path)
+  if (expected.workingDirectory !== undefined && working !== expected.workingDirectory) findings.push("Expected WorkingDirectory=" + expected.workingDirectory)
+  const readWrite = values(entries, "Service", "ReadWritePaths")
+  if (readWrite.length !== 1 || readWrite[0] !== path) findings.push("Expected ReadWritePaths=" + path)
+  return findings
+}
+
+function directoryFindings(entries: UnitEntry[], expected: UnitExpectation) {
+  const stateValues = values(entries, "Service", "StateDirectory")
+  if (stateValues.length > 0) {
+    return expected.statePath !== undefined ? ["Unexpected StateDirectory with state path"] : relativeStateFindings(entries, expected)
+  }
+  if (expected.statePath === undefined && expected.workingDirectory === undefined) return ["Expected StateDirectory name or state path"]
+  return explicitStateFindings(entries, expected)
+}
+
+function forbiddenServiceFindings(entries: UnitEntry[]) {
+  return entries
+    .filter(entry => entry.key !== "User" && entry.key !== "Group" && entry.key !== "Environment" && forbiddenKeys.has(entry.key))
     .map(entry => "Unexpected " + entry.key)
+}
+
+function environmentFindings(entries: UnitEntry[], stateMode: boolean, statePath: string | undefined) {
+  const environment = values(entries, "Service", "Environment")
+  const allowed = stateMode && statePath !== undefined && environment.length === 1 && environment[0] === "STATE_DIRECTORY=" + statePath
+  return environment.length > 0 && !allowed ? ["Unexpected Environment"] : []
+}
+
+function networkFindings(entries: UnitEntry[]) {
+  const findings: string[] = []
   const network = entries.some(entry => entry.section === "Unit" &&
     (entry.key === "Wants" || entry.key === "Requires" ||
       entry.key === "After" && /network|online|internet/i.test(entry.value)))
   if (network) findings.push("Unexpected network dependency")
   if (!exactly(entries, "Install", "WantedBy", "multi-user.target")) findings.push("Expected WantedBy=multi-user.target")
+  return findings
+}
+
+function policyFindings(entries: UnitEntry[]) {
+  const stateMode = values(entries, "Service", "StateDirectory").length === 0
+  const statePath = stateMode ? absoluteStatePath(entries) : undefined
+  const findings = [
+    ...forbiddenServiceFindings(entries), ...environmentFindings(entries, stateMode, statePath), ...networkFindings(entries),
+  ]
+  if (!stateMode && values(entries, "Service", "ReadWritePaths").length > 0) findings.push("Unexpected ReadWritePaths")
   return findings
 }
 
@@ -210,9 +274,14 @@ export function supervised(unit: string): SupervisedService {
     executable,
     workingDirectory: checked(single(entries, "Service", "WorkingDirectory"), safePath, "WorkingDirectory"),
     stateDirectory: (() => {
-      const value = single(entries, "Service", "StateDirectory")
-      if (!value || !validStateTarget(value)) throw new Error("Unsafe StateDirectory")
-      return value
+      const state = single(entries, "Service", "StateDirectory")
+      if (state !== undefined) {
+        if (!directoryName.test(state)) throw new Error("Unsafe StateDirectory")
+        return state
+      }
+      const path = absoluteStatePath(entries)
+      if (!path) throw new Error("Unsafe state path")
+      return path
     })(),
     umask: Number.parseInt(checked(single(entries, "Service", "UMask"), /^0[0-7]{3}$/, "UMask"), 8),
   }

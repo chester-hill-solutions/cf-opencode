@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statfsSync, writeFileSync } from "node:fs"
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync,
+} from "node:fs"
 import { get, request as httpRequest, type IncomingMessage } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -256,6 +258,22 @@ function verifyUnit(unit: string, directory: string) {
   }
 }
 
+function stateSnapshot(directory: string) {
+  const entries: string[] = []
+  const walk = (path: string) => {
+    for (const name of readdirSync(path).sort()) {
+      const full = join(path, name)
+      const info = statSync(full)
+      if (info.isDirectory()) {
+        entries.push("d " + full.slice(directory.length) + " " + (info.mode & 0o7777).toString(8))
+        walk(full)
+      } else entries.push("f " + full.slice(directory.length) + " " + info.size + " " + info.mtimeMs)
+    }
+  }
+  walk(directory)
+  return entries
+}
+
 async function duplicateRefused(second: ReturnType<typeof launch>) {
   const result = await race<number | "listening">(second.child.exited, "listening", 5000)
   second.cancel()
@@ -270,9 +288,9 @@ async function duplicateRefused(second: ReturnType<typeof launch>) {
 async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) {
   const { root, state, stage, guards } = trial
   const identity = currentIdentity()
-  const unit = renderUnit({ root, user: identity.user, group: identity.group, workingDirectory: state, stateDirectory: state })
+  const unit = renderUnit({ root, user: identity.user, group: identity.group, statePath: state })
   const expected = { executable: executable(join(root, "current")), workingDirectory: state }
-  assert.deepEqual(unitFindings(unit, expected), [])
+  assert.deepEqual(unitFindings(unit, { ...expected, statePath: state }), [])
   const plan = supervised(unit)
   assert.deepEqual(plan, { ...expected, stateDirectory: state, umask: 0o077 })
   const systemd = systemdProbe()
@@ -292,7 +310,9 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
     assert.deepEqual(await health({ origin: "http://" + address }), { status: 200, body: "ok" })
     await retained(path, reader, turnID)
     await stream(path, reader)
+    const beforeDuplicate = stateSnapshot(state)
     await duplicateRefused(launch(options))
+    assert.deepEqual(stateSnapshot(state), beforeDuplicate, "duplicate instance wrote to the live state")
     assert.deepEqual(await health({ origin: "http://" + address }), { status: 200, body: "ok" })
     await retained(path, reader, turnID)
     await terminate(running.child, 0)
@@ -357,8 +377,10 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       const inode = lstatSync(database).ino
       const profile = sockets ? writeFixtureProfile(state) : undefined
       const service = invoke(current, before, "service")
-      assert.equal(service.unit, renderUnit({ root, stateDirectory: state, workingDirectory: state }))
-      assert.deepEqual(unitFindings(service.unit, { executable: executable(join(root, "current")), workingDirectory: state }), [])
+      assert.equal(service.unit, renderUnit({ root, statePath: state }))
+      assert.deepEqual(unitFindings(service.unit, {
+        executable: executable(join(root, "current")), workingDirectory: state, statePath: state,
+      }), [])
       async function check(version: string, digest: string, recovered: boolean) {
         const result = invoke(current, digest, "check")
         assert.equal(result.version, version)

@@ -12,13 +12,19 @@ test("the staged systemd unit is exactly the installer's rendered production ser
   expect(unitFindings(staged, { executable: "/opt/aboiteau/current/bin/aboiteau" })).toEqual([])
 })
 
-test("an installer root binds StateDirectory and WorkingDirectory to its state directory", () => {
-  const unit = renderUnit({ root: "/opt/aboiteau", stateDirectory: "/opt/aboiteau/state", workingDirectory: "/opt/aboiteau/state" })
-  expect(unitFindings(unit, { executable: "/opt/aboiteau/current/bin/aboiteau", workingDirectory: "/opt/aboiteau/state" })).toEqual([])
+test("an installer root uses a relative StateDirectory or an explicit state path with systemd-safe directives", () => {
+  const unit = renderUnit({ root: "/opt/aboiteau", statePath: "/opt/aboiteau/state" })
+  expect(unitFindings(unit, {
+    executable: "/opt/aboiteau/current/bin/aboiteau", workingDirectory: "/opt/aboiteau/state", statePath: "/opt/aboiteau/state",
+  })).toEqual([])
   expect(supervised(unit).stateDirectory).toBe("/opt/aboiteau/state")
-  expect(unit).toContain("StateDirectory=/opt/aboiteau/state")
   expect(unit).toContain("WorkingDirectory=/opt/aboiteau/state")
-  expect(() => renderUnit({ root: "/opt/aboiteau", stateDirectory: "/opt/../etc" })).toThrow()
+  expect(unit).toContain("Environment=STATE_DIRECTORY=/opt/aboiteau/state")
+  expect(unit).toContain("ReadWritePaths=/opt/aboiteau/state")
+  expect(unit).not.toContain("StateDirectory=")
+  expect(() => renderUnit({ root: "/opt/aboiteau", stateDirectory: "/opt/aboiteau/state" })).toThrow()
+  expect(() => renderUnit({ root: "/opt/aboiteau", statePath: "/opt/../etc" })).toThrow()
+  expect(unitFindings(staged.replace("StateDirectory=aboiteau", "StateDirectory=/opt/aboiteau/state"))).not.toEqual([])
 })
 
 test("the unit runs one direct executable with private state, restart and loopback-only limits", () => {
@@ -83,7 +89,7 @@ test.skipIf(!Bun.which("systemd-analyze"))("systemd-analyze verifies the rendere
     await mkdir(join(root, "current/bin"), { recursive: true, mode: 0o700 })
     await writeFile(join(root, "current/bin/aboiteau"), "#!/bin/sh\nexit 0\n", { mode: 0o700 })
     await chmod(join(root, "current/bin/aboiteau"), 0o700)
-    const unit = renderUnit({ root, user: identity.user, group: identity.group, workingDirectory: directory })
+    const unit = renderUnit({ root, user: identity.user, group: identity.group, statePath: directory })
     const file = join(directory, "aboiteau.service")
     await writeFile(file, unit, { mode: 0o600 })
     const result = Bun.spawnSync([Bun.which("systemd-analyze") ?? "systemd-analyze", "verify", file])

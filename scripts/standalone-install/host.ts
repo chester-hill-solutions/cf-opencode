@@ -148,17 +148,24 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
 export async function serve(state: string) {
   const trace = ({ requestID, status }: RequestTrace) => console.log(JSON.stringify({ requestID, status }))
   const fixture = process.env[fixtureEnvironment] === "1"
-  const host = fixture
-    ? await openFixtureHost(state, await readFixtureProfile(state), { trace })
-    : await openStandaloneFetch({ origin, bindings: [], settings: new Map(), trace })
-  let server: ReturnType<typeof listen>
-  try { server = listen(host) }
-  catch (error) { await host.close().catch(() => undefined); throw error }
-  // Claim the single loopback listener before any state maintenance, so a
-  // duplicate instance exits without writing to the live state directory.
+  let host: Awaited<ReturnType<typeof openStandaloneFetch>> | undefined
+  // Claim the single loopback listener before opening storage or running
+  // maintenance, so a duplicate instance exits without touching live state.
+  const server = listen({ async fetch(request) {
+    return host ? host.fetch(request) : new Response(null, { status: 503 })
+  } })
   let startup: Awaited<ReturnType<typeof maintain>>
-  try { startup = await maintain(state) }
-  catch (error) { await server.stop(true); await host.close().catch(() => undefined); throw error }
+  try {
+    host = fixture
+      ? await openFixtureHost(state, await readFixtureProfile(state), { trace })
+      : await openStandaloneFetch({ origin, bindings: [], settings: new Map(), trace })
+    startup = await maintain(state)
+  } catch (error) {
+    await server.stop(true)
+    await host?.close().catch(() => undefined)
+    throw error
+  }
+  const activeHost = host
   let pending: Promise<unknown> | undefined
   const timer = setInterval(() => {
     pending ??= maintain(state).catch(() => {
@@ -171,7 +178,7 @@ export async function serve(state: string) {
     clearInterval(timer)
     await server.stop(true)
     await pending
-    await host.close()
+    await activeHost.close()
   }
   process.once("SIGTERM", stop)
   process.once("SIGINT", stop)

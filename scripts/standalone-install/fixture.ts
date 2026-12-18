@@ -42,7 +42,7 @@ async function checkedStateDirectory(state: string) {
   const directory = resolve(state)
   const entry = await lstat(directory).catch(() => undefined)
   if (!entry || entry.isSymbolicLink() || !entry.isDirectory() || entry.uid !== process.getuid?.() ||
-    (entry.mode & 0o777) !== 0o700) throw new Error("Unsafe fixture state directory")
+    (entry.mode & 0o7777) !== 0o700) throw new Error("Unsafe fixture state directory")
   return directory
 }
 
