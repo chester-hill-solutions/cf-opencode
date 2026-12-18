@@ -146,10 +146,68 @@ protects provisioning and each acknowledged transaction.
 The bounded `guest-reset` CI job on `ubuntu-24.04` installs host QEMU,
 BusyBox, cpio and e2fsprogs from apt, stages the pinned Debian 13 cloud
 kernel with `stage-ubuntu.sh` (35 MB, SHA-256 verified), then runs three
-fresh-ext4 abrupt resets of `ledger-barrier` and one `sqlite-full` negative
-control that must fail. It uses Bun 1.4.5 and QEMU TCG without KVM. This is
-one virtualized guest-reset configuration on one runner, not physical
-power-loss, host-crash, ENOSPC/EIO or cross-host proof.
+fresh-ext4 abrupt resets of `ledger-barrier`, one bounded `ledger-faults`
+profile (below), and one `sqlite-full` negative control that must fail. It
+uses Bun 1.4.5 and QEMU TCG without KVM, with no added host packages or
+timeout changes. This is one virtualized guest-reset configuration on one
+runner, not physical power-loss, host-crash, real EIO or cross-host proof.
+
+## Guest fault profile on a small ext4 disk (`ledger-faults`)
+
+`python3 -B boot.py --sysroot "$stage/sys" --engine ledger-faults` drives
+the production [standalone ledger](../../../../../scripts/standalone-workspace-ledger.ts)
+directly across seven abrupt QEMU resets on one fresh 32 MiB ext4 disk
+(`mkfs.ext4 -m 0`, `cache=writeback`). The guest script installs test-only
+module hooks from the ledger seam; no environment switch or simulated errno
+is used.
+
+1. `seed`: provision the private ledger, commit the synthetic `op-1`
+   receipt/wake pair through the production directory barrier, emit `ACK`,
+   then let the observer kill QEMU.
+2. `enospc`: open the ledger and fill the ext4 filesystem with bounded
+   writes and fsyncs until the Linux kernel returns `ENOSPC`. Attempt an
+   `op-2` transaction twice on the same handle. Both must fail with SQLite's
+   typed `SQLITE_FULL` diagnostic; no ACK is emitted. Production rolls back
+   the pre-commit failure without poisoning the handle (matching the barrier
+   tests), and the observer kills QEMU on `FAULT`.
+3. `read-enospc`: a fresh kernel unlinks the filler, reopens the ledger and
+   must read exactly the acknowledged `op-1` pair with no `op-2` key or
+   half pair. Same-key replay of `op-1` must preserve state and row count.
+4. `kill`: after opening the ledger, the test-only `beforeDirectorySync`
+   hook stops the process after SQLite `COMMIT` but before the production
+   directory fsync. The guest emits `PENDING`; the observer kills QEMU
+   without any ACK.
+5. `read-kill`: a fresh kernel opens the ledger and requires `op-1` exactly
+   plus `op-3` either as an exact receipt/wake pair or completely absent,
+   never a half pair. Present pairs replay without duplicates.
+6. `poison`: a healthy handle is closed and must refuse reuse. A new handle
+   uses the test-only `beforeDirectoryOpen` hook to change the private state
+   directory mode after SQLite `COMMIT`; the production identity check fails
+   with typed `STANDALONE_LEDGER_COMMIT_UNCERTAIN`, poisons and closes the
+   handle. A queued transaction and a later transaction both refuse without
+   running callbacks. The mode is restored and the handle closed before the
+   observer kills QEMU on `POISON`. This is an injected post-commit barrier
+   identity fault, not real ENOSPC or EIO.
+7. `read-poison`: a fresh kernel reopens the ledger with integrity
+   validation. `op-1` must be exact, the `op-3` outcome must match
+   `read-kill`, `op-4` must be a complete pair or absent (the barrier never
+   completed and no ACK was emitted), and queued/later keys must be absent.
+   Complete pairs replay without duplicates.
+
+The outside oracle emits JSON lines for each phase and a final `PASS` or
+`FAIL`. Every boot is a fresh kernel with a single ext4 disk; killing QEMU
+discards guest kernel and page cache while host page cache survives
+(`cache=writeback`). This is not physical power loss or host-crash proof.
+
+### Real EIO boundary
+
+The pinned Debian cloud kernel package lists `dm-mod.ko.xz` and
+`dm-flakey.ko.xz` (and no `dm-error.ko.xz`), but the guest initramfs
+stages only `virtio_blk.ko.xz`. Static BusyBox has no `dmsetup` or
+device-mapper control, and `stage-ubuntu.sh` installs no device-mapper
+userspace package. Real block-device EIO is therefore not achieved by this
+profile; no errno mock is used or reported as EIO. Real block-device EIO
+remains an explicit remaining gap.
 
 ## Opt-in controller recovery
 

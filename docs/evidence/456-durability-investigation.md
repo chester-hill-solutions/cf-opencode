@@ -443,3 +443,132 @@ it was not modified by this slice.
   independent custody.
 - Hosted CI evidence for this branch. #456 remains a hard gate; no cutover,
   dispatch or authority change is authorized.
+
+## Linux guest fault profile, 2026-12-18 (checked in; hosted pending)
+
+**Scope:** branch `delivery/456-guest-faults` on base
+`8d5fde53e409a3716d763c2737afad14bd412616`, rebased onto `974d99d2b88034fb24ff49e63ba9699f4251e8e3`. This slice adds a bounded
+Linux x64 guest fault profile to the QEMU abrupt-reset harness and the
+existing CI `guest-reset` job. It changes no production ledger behavior,
+default, schema, roadmap gate or Cloudflare surface; #456 remains a hard
+authority gate and the current store remains authoritative. The new profile
+has **not** run in Linux/QEMU on this host; hosted CI evidence is pending.
+
+### What was added
+
+- [`vm/faults.ts`](../../bench/hybrid/standalone/pglite/vm/faults.ts) drives
+  the production [standalone ledger](../../scripts/standalone-workspace-ledger.ts)
+  directly on one fresh 32 MiB ext4 disk (`mkfs.ext4 -m 0`,
+  `cache=writeback`) across seven abrupt QEMU resets. Each boot is a fresh
+  guest kernel; the observer kills only the QEMU child on a complete serial
+  event, so guest kernel and page cache are lost while host page cache
+  survives. No environment switch or simulated errno is used.
+- `ledger-faults` profile phases:
+  - `seed`: provision the private ledger, commit the synthetic `op-1`
+    receipt/wake pair through the production directory barrier, emit `ACK`
+    and let the observer kill QEMU.
+  - `enospc`: fill the ext4 filesystem with bounded writes and fsyncs until
+    the Linux kernel returns `ENOSPC`, then attempt an `op-2` transaction
+    twice on the same handle. Both must return SQLite's typed
+    `SQLITE_FULL` diagnostic; no ACK is emitted. The production ledger rolls
+    back the pre-commit failure without poisoning (matching the existing
+    barrier contract), and `FAULT` is followed by a QEMU kill.
+  - `read-enospc`: a fresh kernel unlinks only the filler, reopens the
+    ledger and must read exactly the acknowledged `op-1` pair with no
+    `op-2` key or half pair. Same-key replay preserves state and row count.
+  - `kill`: the test-only `beforeDirectorySync` hook stops the guest after
+    SQLite `COMMIT` and before the production directory fsync; the guest
+    emits `PENDING` and the observer kills QEMU with no ACK.
+  - `read-kill`: a fresh kernel requires `op-1` exactly plus `op-3`
+    either as an exact receipt/wake pair or completely absent, never a half
+    pair. Complete pairs replay without duplicates.
+  - `poison`: a healthy closed handle must refuse reuse. A new handle uses
+    the test-only `beforeDirectoryOpen` hook to change the private state
+    directory mode after SQLite `COMMIT`; the production identity check
+    throws typed `STANDALONE_LEDGER_COMMIT_UNCERTAIN`, poisons and closes
+    the handle. A queued transaction and a later transaction both refuse
+    without running callbacks. This is an injected post-commit barrier
+    identity fault, not real ENOSPC or EIO.
+  - `read-poison`: a fresh kernel reopens with integrity validation;
+    `op-1` exact, the `op-3` outcome consistent with `read-kill`, `op-4`
+    complete or absent (the barrier never completed and no ACK was emitted),
+    no queued/later keys, and complete-pair replay without duplicates.
+- [`vm/boot.py`](../../bench/hybrid/standalone/pglite/vm/boot.py) adds
+  `--engine ledger-faults`, event-line parsing, strict per-phase payload
+  oracles and final PASS/FAIL reporting. Existing `ledger-barrier` and
+  `sqlite-full` paths remain unchanged. [`vm/init`](../../bench/hybrid/standalone/pglite/vm/init)
+  and [`vm/pack.sh`](../../bench/hybrid/standalone/pglite/vm/pack.sh) stage
+  and mount the fault guest; [`vm/stage-ubuntu.sh`](../../bench/hybrid/standalone/pglite/vm/stage-ubuntu.sh)
+  still stages only the SHA-256 pinned Debian kernel.
+- [`vm/test_boot.py`](../../bench/hybrid/standalone/pglite/vm/test_boot.py)
+  adds deterministic host observer/oracle tests for fault event parsing,
+  small-ext4 staging, ENOSPC/kill/poison/readback oracles, seven-boot
+  orchestration and unexpected-event failure.
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs
+  `ledger-faults` once after the three `ledger-barrier` trials, validates
+  its seven phases and final PASS in JSONL, and preserves
+  `ledger-faults.jsonl` in the existing `guest-reset-evidence` artifact.
+  The job adds no host packages. Total QEMU boots rise from 11 to 18
+  (9 `ledger-barrier` + 7 `ledger-faults` + 2 `sqlite-full`); the existing
+  step timeout of 15 minutes and job timeout of 20 minutes are unchanged.
+
+### Exact fault oracle limits
+
+- Real Linux/ext4 ENOSPC surfaces through SQLite as a pre-commit
+  `SQLITE_FULL`; the production ledger rolls back and does not poison that
+  handle. The profile therefore requires typed `SQLITE_FULL` on both
+  attempts, no ACK, absent `op-2` keys after reopen, exact `op-1` readback
+  and no-duplicate replay. Poisoned-handle refusal is proven by the separate
+  post-commit identity-fault phase, not by claiming ENOSPC poisoned the
+  handle.
+- The kill phase kills QEMU after SQLite COMMIT and before directory fsync,
+  then reboots a fresh kernel. It accepts either a complete `op-3`
+  receipt/wake pair or an absent pair; a half pair or receipt-without-wake
+  fails. The kill window's completed-ACK replay is covered by `op-1` and
+  present-pair replay.
+- Neither phase establishes host crash, physical power loss, target storage
+  cache behavior or arm64.
+
+### Real EIO boundary
+
+The pinned Debian cloud kernel package file list (checked 2026-12-18)
+includes `dm-mod.ko.xz` and `dm-flakey.ko.xz`, and no `dm-error.ko.xz`.
+The staged initramfs contains only `virtio_blk.ko.xz`; its userspace is
+static BusyBox with no `dmsetup` or device-mapper control, and
+`stage-ubuntu.sh` installs no device-mapper userspace package. Real
+block-device EIO through device-mapper is therefore not achievable
+portably with the currently staged guest/packages. This slice does not fake
+errno or label a mock as EIO: real block-device EIO remains an explicit
+remaining gap. QEMU block-layer fault injection was not added or qualified.
+
+### Local checks on Darwin (not Linux/QEMU proof, hosted CI pending)
+
+Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. No QEMU or Linux guest
+is available on this host, so the `ledger-faults` profile was **not**
+executed here; only host Python observer tests, syntax/type checks and
+existing host tests ran. The harness enforces Bun 1.4.5 inside the guest.
+
+| Check | Result |
+| --- | --- |
+| `cd bench/hybrid/standalone/pglite/vm && python3 -B -m unittest discover` | 27 tests OK (9 new fault observer/oracle tests) |
+| `bash -n stage-ubuntu.sh pack.sh` and `sh -n init` | pass |
+| `python3 -m py_compile boot.py test_boot.py` | pass |
+| `bun build bench/hybrid/standalone/pglite/vm/faults.ts --target=bun` | bundled successfully |
+| Direct strict `tsc --noEmit` on `vm/faults.ts` and scoped ESLint | pass (0 diagnostics/errors) |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts` | 36 pass, 0 fail (373 assertions) |
+| `bun test tests/work-register.test.ts` | 5 pass, 0 fail (1913 assertions) |
+| `bun run check:dry` | pass, unchanged baseline (51/30 clones, 433/270 duplicated lines) |
+| `bun run check:config` | pass |
+| `bun run check:lint-ratchet`, `check:file-size`, `check:telemetry` | pass, no new debt or file-size growth |
+| `git diff --check` | pass |
+
+### Still pending before any authority transfer
+
+- Hosted `guest-reset` execution and artifact evidence for
+  `ledger-faults` on the exact PR head; hosted Linux validation remains
+  pending and not claimed here.
+- Real block-device/kernel EIO injection and qualification.
+- Physical storage/power loss, host-crash behavior, target cache modes,
+  arm64, independent host/custody and backup freshness.
+- #456 remains a hard authority gate; no cutover, dispatch, production
+  default or authority change is authorized.

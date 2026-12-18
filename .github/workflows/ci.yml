@@ -173,7 +173,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ca-certificates curl qemu-system-x86 busybox-static cpio e2fsprogs xz-utils
-      - name: Qualify the standalone ledger barrier across abrupt ext4 guest resets
+      - name: Qualify the standalone ledger barrier and guest faults across abrupt ext4 resets
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -188,6 +188,19 @@ jobs:
             python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-barrier \
               | tee "$evidence/ledger-barrier-$trial.jsonl"
           done
+          python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-faults \
+            | tee "$evidence/ledger-faults.jsonl"
+          python3 -c '
+          import json, sys
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          phases = {row.get("phase") for row in rows if "phase" in row}
+          assert phases == {"seed", "enospc", "read-enospc", "kill", "read-kill", "poison", "read-poison"}, rows
+          results = [row for row in rows if "status" in row]
+          assert len(results) == 1 and results[0]["status"] == "PASS", rows
+          assert results[0]["observed"]["checks"] == {
+            "seed": True, "enospc": True, "readEnospc": True, "kill": True,
+            "readKill": True, "poison": True, "readPoison": True}, rows
+          ' "$evidence/ledger-faults.jsonl"
           set +e
           python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine sqlite-full \
             > "$evidence/sqlite-full.jsonl" 2> "$evidence/sqlite-full.stderr"

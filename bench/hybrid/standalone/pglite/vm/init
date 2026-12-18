@@ -30,6 +30,11 @@ if grep -q 'oracle=transfer,' /proc/cmdline; then
   echo TRANSFER-END
   exec poweroff -f
 fi
+if grep -q 'oracle=ledger-faults,' /proc/cmdline; then
+  mount -t ext4 /dev/vda /data
+  cd /work
+  exec bun --no-env-file --no-install /bench/hybrid/standalone/pglite/vm/faults.ts
+fi
 if grep -Eq 'oracle=(journal-dir|journal-owner|ledger-barrier),' /proc/cmdline; then
   if grep -q 'oracle=journal-owner,read,' /proc/cmdline; then
     # Receive the killed owner's generation over serial, off the test disk.

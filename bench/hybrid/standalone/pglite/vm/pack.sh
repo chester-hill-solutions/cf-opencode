@@ -28,6 +28,12 @@ if [[ "${2:-}" == journal-dir || "${2:-}" == ledger-barrier || "${2:-}" == journ
   cp "$src/../journal/authority.ts" "$dest/journal/"
   cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
 fi
+if [[ "${2:-}" == ledger-faults ]]; then
+  dest=root/bench/hybrid/standalone/pglite
+  mkdir -p "$dest"/vm root/scripts
+  cp "$src/faults.ts" "$dest/vm/"
+  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
+fi
 if [[ "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then
   cp "$src/../journal/controller.ts" "$dest/journal/"
   # The controller invokes util-linux by absolute path, not the BusyBox applet.
